@@ -301,6 +301,13 @@ pub enum AgentRequest {
     },
     /// Rename in place; `new_name` must be a bare file name.
     Rename { path: PathBuf, new_name: String },
+    /// Plan an explicit-mapping batch rename (Leap-11,
+    /// read-only): validates chains/cycles/collisions and
+    /// returns the ordered plan without touching anything.
+    /// Each entry is `(path, new_name)` with a bare file name.
+    /// Execution stays with the host/GUI, which owns the
+    /// journal; the agent verb is preview-only by design.
+    BatchRenamePlan { renames: Vec<(PathBuf, String)> },
     /// Create one directory; its parent must exist.
     CreateDir { path: PathBuf },
     /// Create a `SHA256SUMS` checksum manifest in a folder
@@ -375,6 +382,7 @@ impl AgentRequest {
             AgentRequest::Copy { .. } => "copy",
             AgentRequest::Move { .. } => "move",
             AgentRequest::Rename { .. } => "rename",
+            AgentRequest::BatchRenamePlan { .. } => "batch_rename_plan",
             AgentRequest::CreateDir { .. } => "create_dir",
             AgentRequest::ChecksumCreate { .. } => "checksum_create",
             AgentRequest::ChecksumVerify { .. } => "checksum_verify",
@@ -399,6 +407,7 @@ impl AgentRequest {
                 | AgentRequest::ChecksumVerify { .. }
                 | AgentRequest::DuplicatesFind { .. }
                 | AgentRequest::StorageAnalyze { .. }
+                | AgentRequest::BatchRenamePlan { .. }
         )
     }
 
@@ -421,6 +430,9 @@ impl AgentRequest {
             }
             AgentRequest::Rename { path, new_name } => {
                 vec![path.clone(), PathBuf::from(new_name)]
+            }
+            AgentRequest::BatchRenamePlan { renames } => {
+                renames.iter().map(|(path, _)| path.clone()).collect()
             }
             AgentRequest::Undo | AgentRequest::Redo => Vec::new(),
         }
@@ -538,6 +550,11 @@ pub enum AgentResponse {
     Renamed {
         from: PathBuf,
         to: PathBuf,
+    },
+    /// Read-only batch rename plan (Leap-11): per-row analysis
+    /// plus ordered execution steps; nothing was renamed.
+    BatchRenamePlanned {
+        plan: crate::opjournal::BatchRenamePlan,
     },
     CreatedDir {
         path: PathBuf,
@@ -739,6 +756,9 @@ enum Validated {
         new_name: String,
         dest: PathBuf,
     },
+    BatchRenamePlan {
+        requests: Vec<crate::opjournal::RenameRequest>,
+    },
     CreateDir {
         path: PathBuf,
     },
@@ -800,6 +820,13 @@ impl Validated {
             Validated::Rename { path, dest, .. } => (
                 format!("Rename {} -> {}", path.display(), dest.display()),
                 vec![path.clone(), dest.clone()],
+            ),
+            Validated::BatchRenamePlan { requests } => (
+                format!(
+                    "Plan batch rename of {} item(s) (read-only preview)",
+                    requests.len()
+                ),
+                requests.iter().map(|r| r.from.clone()).collect(),
             ),
             Validated::CreateDir { path } => (
                 format!("Create folder {}", path.display()),
@@ -1288,6 +1315,10 @@ impl Agent {
                     AgentResponse::Renamed { from, to } => {
                         format!("Rename {} -> {}", from.display(), to.display())
                     }
+                    AgentResponse::BatchRenamePlanned { plan } => format!(
+                        "Plan batch rename: {} ready, {} blocked, {} unchanged (read-only)",
+                        plan.summary.ready, plan.summary.blocked, plan.summary.unchanged
+                    ),
                     AgentResponse::CreatedDir { path } => {
                         format!("Create folder {}", path.display())
                     }
@@ -1899,6 +1930,53 @@ impl Agent {
                     dest,
                 })
             }
+            AgentRequest::BatchRenamePlan { renames } => {
+                if renames.is_empty() {
+                    return Err(AgentError::InvalidInput {
+                        reason: "batch rename plan needs at least one rename".to_string(),
+                    });
+                }
+                if renames.len() > self.policy.max_entries {
+                    return Err(AgentError::LimitExceeded {
+                        reason: format!(
+                            "batch rename plan of {} exceeds cap {}",
+                            renames.len(),
+                            self.policy.max_entries
+                        ),
+                    });
+                }
+                let mut requests = Vec::with_capacity(renames.len());
+                for (path, new_name) in renames {
+                    if new_name.is_empty()
+                        || new_name.contains('/')
+                        || new_name.contains('\\')
+                        || new_name == "."
+                        || new_name == ".."
+                    {
+                        return Err(AgentError::InvalidInput {
+                            reason: format!("bad name: {new_name:?}"),
+                        });
+                    }
+                    if let Some(reason) = crabby_agent_types::windows_unsafe_name_reason(new_name) {
+                        return Err(AgentError::InvalidInput {
+                            reason: format!("unsafe name {new_name:?}: {reason}"),
+                        });
+                    }
+                    // Preview only: read access suffices, but
+                    // sensitive/denied paths stay invisible and
+                    // the destination must sit in a granted root.
+                    let path = self.resolve_existing(path, Access::ReadOnly)?;
+                    self.check_not_sensitive(&path)?;
+                    let dest = path
+                        .parent()
+                        .map(|p| p.join(new_name))
+                        .unwrap_or_else(|| PathBuf::from(new_name));
+                    self.require(&dest, Access::ReadOnly)?;
+                    self.check_not_sensitive(&dest)?;
+                    requests.push(crate::opjournal::RenameRequest::new(path, dest));
+                }
+                Ok(Validated::BatchRenamePlan { requests })
+            }
             AgentRequest::CreateDir { path } => {
                 let path = self.resolve_destination(path)?;
                 if fs::symlink_metadata(&path).is_ok() {
@@ -2207,6 +2285,16 @@ impl Agent {
                     from: path,
                     to: actual,
                 })
+            }
+            Validated::BatchRenamePlan { requests } => {
+                let plan = crate::opjournal::plan_batch_renames_fs(
+                    &requests,
+                    crate::opjournal::BatchRenameOptions::default(),
+                )
+                .map_err(|e| AgentError::InvalidInput {
+                    reason: e.to_string(),
+                })?;
+                Ok(AgentResponse::BatchRenamePlanned { plan })
             }
             Validated::CreateDir { path } => {
                 fs::create_dir(&path)?;
@@ -3176,6 +3264,56 @@ mod tests {
             );
         }
         assert_eq!(fs::read(f.root.join("a.txt")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn batch_rename_plan_is_read_only_preview() {
+        let f = fixture("agent-batch-plan");
+        fs::write(f.root.join("a.txt"), b"1").unwrap();
+        fs::write(f.root.join("b.txt"), b"2").unwrap();
+        // Read-only agent may preview a swap; nothing moves.
+        let mut agent = Agent::new(
+            "reader",
+            AgentPolicy::read_only(&f.root).with_trash(true),
+            &f.trash,
+        )
+        .unwrap();
+        let response = agent
+            .execute(AgentRequest::BatchRenamePlan {
+                renames: vec![
+                    (f.root.join("a.txt"), "b.txt".into()),
+                    (f.root.join("b.txt"), "a.txt".into()),
+                ],
+            })
+            .unwrap();
+        match response {
+            AgentResponse::BatchRenamePlanned { plan } => {
+                assert!(plan.can_execute());
+                assert_eq!(plan.summary.ready, 2);
+                assert_eq!(plan.summary.staged, 1);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert_eq!(fs::read(f.root.join("a.txt")).unwrap(), b"1");
+        assert_eq!(fs::read(f.root.join("b.txt")).unwrap(), b"2");
+        assert!(!agent.can_undo());
+        // Bad names and empty batches are refused.
+        assert!(agent
+            .execute(AgentRequest::BatchRenamePlan { renames: vec![] })
+            .is_err());
+        assert!(agent
+            .execute(AgentRequest::BatchRenamePlan {
+                renames: vec![(f.root.join("a.txt"), "../evil".into())],
+            })
+            .is_err());
+        // Outside-root sources stay denied.
+        fs::write(f.outside.join("x.txt"), b"x").unwrap();
+        assert!(matches!(
+            agent.execute(AgentRequest::BatchRenamePlan {
+                renames: vec![(f.outside.join("x.txt"), "y.txt".into())],
+            }),
+            Err(AgentError::OutsideRoot { .. })
+        ));
     }
 
     #[test]

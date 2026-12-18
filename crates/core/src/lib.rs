@@ -21,6 +21,9 @@
 //! - [`ntfs_acl`]: Windows NTFS DACL model (allow/deny, inheritance,
 //!   validation, SDDL) with a cfg(windows) read/apply path
 //! - [`rename`]: batch rename with pattern placeholders and find/replace
+//! - [`opjournal`]: explicit-mapping batch rename planner (chains,
+//!   cycles, collision policies, rollback) + persistent operation
+//!   journal with crash-recovery and undo/redo planning
 //! - [`sha256`]: SHA-256 file hashing (delegates to foundation crypto)
 //! - [`duplicates`]: duplicate finder (size grouping, then hashing)
 //! - [`storage`]: storage analytics (per-folder rollup, extension/
@@ -88,6 +91,7 @@ pub mod nearby;
 pub mod namecheck;
 pub mod net;
 pub mod ntfs_acl;
+pub mod opjournal;
 pub mod opqueue;
 pub mod ops;
 pub mod password_prompt;
@@ -175,6 +179,18 @@ pub use ntfs_acl::{
     acl_supported, apply_dacl, expand_generic, generic_mapping, read_dacl, resolve_principal,
     toggle_specific_right, write_set, AceEntry, AceKind, AclError, AclIssue, AclResult, Dacl,
     GenericMapping, IssueSeverity, RightsPreset, Sid, SpecificRight, SPECIFIC_RIGHTS,
+};
+pub use opjournal::{
+    assess_step, decode_journal, decode_journal_recover, encode_journal,
+    execute_batch_rename_plan, execute_recovery_actions, execute_redo, execute_undo,
+    plan_batch_renames, plan_batch_renames_fs, plan_recovery, plan_redo, plan_undo,
+    probe_existence, requests_from_spec, BatchExecutionReport, BatchRenameOptions,
+    BatchRenamePlan, BatchRenameSummary, CaseMode, CollisionPolicy, ExecutionStep, Existence,
+    Journal, JournalError, JournalStep, JournalStepKind, JournalStore, JournalTransaction,
+    PlanError, PlannedRename, RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport,
+    RenameIssue, RenameRequest, StepAssessment, StepKind, StepState, StepVerdict,
+    TransactionState, UndoPlan, MAX_BATCH_RENAMES, MAX_JOURNAL_BYTES, MAX_JOURNAL_STEPS,
+    MAX_JOURNAL_TRANSACTIONS,
 };
 pub use opqueue::{
     default_copy_workers, ConflictAnswer, ConflictChoice, JobControl, JobKind, JobOutcome, OpEvent,
