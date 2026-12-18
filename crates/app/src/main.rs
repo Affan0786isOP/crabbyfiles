@@ -774,6 +774,14 @@ struct App {
     folder_views: FolderViewStore,
     folder_views_path: PathBuf,
     folder_view_customized: bool,
+    /// Address-bar history (core `AddressHistory`, frecency
+    /// ranked) persisted to its sidecar on every navigation;
+    /// feeds Tab completion when no filesystem candidate
+    /// matches. `completion_cycle` is the in-progress
+    /// Tab/Shift+Tab walk, reset by any manual edit.
+    address_history: crabby_core::AddressHistory,
+    address_history_path: PathBuf,
+    completion_cycle: Option<crabby_core::CompletionCycle>,
     properties: Option<PropertiesDlg>,
     last_click: Option<(PathBuf, Instant)>,
     hover: Point,
@@ -966,6 +974,12 @@ impl App {
             },
             folder_views_path: settings::folder_views_path(),
             folder_view_customized: false,
+            address_history: crabby_core::AddressHistory::load_from(
+                &settings::address_history_path(),
+                crabby_core::DEFAULT_HISTORY_CAP,
+            ),
+            address_history_path: settings::address_history_path(),
+            completion_cycle: None,
             properties: None,
             last_click: None,
             hover: Point::ZERO,
@@ -1187,6 +1201,103 @@ impl App {
     fn sync_address(&mut self) {
         let p = self.tab_ref().current.display().to_string();
         self.address.set_text(p);
+        self.completion_cycle = None;
+    }
+
+    /// Tab completion in the address field (core path_input):
+    /// first Tab extends to the common prefix or a lone
+    /// candidate; when the prefix cannot extend, Tab walks
+    /// every candidate and back to the typed text
+    /// (Shift+Tab reverse). With no filesystem candidate,
+    /// frecency-ranked address-history suggestions cycle
+    /// instead. Any manual edit resets the walk.
+    fn complete_address(&mut self, reverse: bool) {
+        if let Some(cycle) = &mut self.completion_cycle {
+            let showing = self.address.text().to_string();
+            if cycle.current() == Some(showing.as_str()) {
+                let next = if reverse { cycle.prev() } else { cycle.next() };
+                if let Some(text) = next.map(|t| t.to_string()) {
+                    let position = cycle.position();
+                    self.address.set_text(text);
+                    if let Some((at, of)) = position {
+                        self.tab().status = i18n::tf(
+                            "main.completion_position",
+                            &[("at", &at.to_string()), ("of", &of.to_string())],
+                        );
+                    }
+                    return;
+                }
+            }
+            self.completion_cycle = None;
+        }
+        let typed = self.address.text().to_string();
+        let base = self.tab_ref().current.clone();
+        let resolve_options =
+            crabby_core::ResolveOptions::new(Some(base.to_string_lossy().into_owned()));
+        let completion_options = crabby_core::CompletionOptions {
+            include_hidden: self.show_hidden,
+            ..Default::default()
+        };
+        let result =
+            crabby_core::complete_path_input(&typed, &resolve_options, &completion_options);
+        if let Ok(result) = result {
+            if !result.candidates.is_empty() {
+                if let Some(replacement) = &result.replacement {
+                    if replacement != &typed {
+                        let count = result.candidates.len();
+                        self.address.set_text(replacement.clone());
+                        self.tab().status = if count == 1 {
+                            String::new()
+                        } else {
+                            i18n::tf("main.completions", &[("count", &count.to_string())])
+                        };
+                        return;
+                    }
+                }
+                // Prefix cannot extend: walk the candidates.
+                let mut cycle =
+                    crabby_core::CompletionCycle::new(typed.clone(), result.replacements());
+                let first = if reverse { cycle.prev() } else { cycle.next() };
+                if let Some(text) = first.map(|t| t.to_string()) {
+                    let position = cycle.position();
+                    self.address.set_text(text);
+                    self.completion_cycle = Some(cycle);
+                    if let Some((at, of)) = position {
+                        self.tab().status = i18n::tf(
+                            "main.completion_position",
+                            &[("at", &at.to_string()), ("of", &of.to_string())],
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        // No filesystem candidate: frecency history suggestions.
+        let home = crabby_core::home_dir().map(|h| h.to_string_lossy().into_owned());
+        let suggestions = self.address_history.suggestions(
+            crabby_core::PathFlavor::host(),
+            typed.trim(),
+            home.as_deref(),
+            20,
+        );
+        let mut cycle = crabby_core::CompletionCycle::new(typed, suggestions);
+        let first = if reverse { cycle.prev() } else { cycle.next() };
+        match first.map(|t| t.to_string()) {
+            Some(text) => {
+                let position = cycle.position();
+                self.address.set_text(text);
+                self.completion_cycle = Some(cycle);
+                if let Some((at, of)) = position {
+                    self.tab().status = i18n::tf(
+                        "main.completion_position",
+                        &[("at", &at.to_string()), ("of", &of.to_string())],
+                    );
+                }
+            }
+            None => {
+                self.tab().status = i18n::t("main.no_completions");
+            }
+        }
     }
     fn sync_title(&mut self) {
         if self.active_pane == 1 {
@@ -1632,7 +1743,11 @@ impl App {
         // folder instead of leaving the user to guess where
         // navigation landed.
         let here = self.tab_ref().current.display().to_string();
-        self.announce(here, false);
+        self.announce(here.clone(), false);
+        // Frecency address history for Tab completion;
+        // best-effort persistence, never blocks navigation.
+        self.address_history.push(here);
+        let _ = self.address_history.save_to(&self.address_history_path);
     }
 
     fn go_history(&mut self, delta: isize) {
@@ -4456,6 +4571,16 @@ impl App {
                 return false; // printable text arrives via on_text
             }
         }
+        // Tab in the address field completes the path
+        // (Shift+Tab walks candidates in reverse once a
+        // cycle is running; otherwise it still traverses
+        // focus backwards for keyboard users).
+        if key == Key::Tab && !mods.primary() && self.focus == Focus::Address {
+            if !mods.shift || self.completion_cycle.is_some() {
+                self.complete_address(mods.shift);
+                return false;
+            }
+        }
         // Keyboard focus traversal across tabs/toolbar/sidebar/list.
         if key == Key::Tab && !mods.primary() {
             if self.focus == Focus::Rename {
@@ -4626,14 +4751,49 @@ impl App {
                 match key {
                     Key::Enter => match self.focus {
                         Focus::Address => {
-                            let path = PathBuf::from(self.address.text().trim());
-                            if path.is_dir() {
-                                self.navigate(path);
-                            } else {
-                                self.tab().status = i18n::tf(
-                                    "main.not_folder",
-                                    &[("path", &path.display().to_string())],
-                                );
+                            // Full address-bar grammar (core
+                            // path_input): ~, %VAR%/$VAR, file://
+                            // URLs, quotes, and relative paths all
+                            // resolve against the current folder.
+                            let base = self.tab_ref().current.clone();
+                            let options = crabby_core::ResolveOptions::new(Some(
+                                base.to_string_lossy().into_owned(),
+                            ));
+                            let typed = self.address.text().to_string();
+                            match crabby_core::resolve_path_input(&typed, &options) {
+                                Ok(resolved) => {
+                                    let path = resolved.to_path_buf();
+                                    if path.is_dir() {
+                                        self.navigate(path);
+                                    } else if path.is_file() {
+                                        // A file path opens its folder
+                                        // with the file selected.
+                                        if let Some(parent) = path.parent().map(|p| p.to_path_buf())
+                                        {
+                                            self.navigate(parent);
+                                            self.tab().selected = HashSet::from([path]);
+                                        }
+                                    } else {
+                                        let probe = crabby_core::probe_resolved(&resolved);
+                                        self.tab().status = match probe.suggestions.first() {
+                                            Some(suggestion) => i18n::tf(
+                                                "main.did_you_mean",
+                                                &[
+                                                    ("path", &resolved.text),
+                                                    ("suggestion", suggestion),
+                                                ],
+                                            ),
+                                            None => i18n::tf(
+                                                "main.not_folder",
+                                                &[("path", &resolved.text)],
+                                            ),
+                                        };
+                                    }
+                                }
+                                Err(_) => {
+                                    self.tab().status =
+                                        i18n::tf("main.not_folder", &[("path", typed.trim())]);
+                                }
                             }
                         }
                         Focus::Search => self.focus = Focus::None,
@@ -4657,12 +4817,14 @@ impl App {
                         Focus::None => {}
                     },
                     Key::Backspace => {
+                        self.completion_cycle = None;
                         field.backspace();
                         if self.focus == Focus::Search {
                             self.refilter();
                         }
                     }
                     Key::Delete => {
+                        self.completion_cycle = None;
                         field.delete();
                         if self.focus == Focus::Search {
                             self.refilter();
@@ -4804,7 +4966,10 @@ impl App {
             return;
         }
         match self.focus {
-            Focus::Address => self.address.insert(s),
+            Focus::Address => {
+                self.completion_cycle = None;
+                self.address.insert(s);
+            }
             Focus::Search => {
                 self.search.insert(s);
                 self.refilter();
