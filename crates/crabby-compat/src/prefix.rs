@@ -869,7 +869,13 @@ pub fn execute_create_prefix(
         Ok(md) if !md.is_dir() => {
             errors.push(format!("prefix base {} is not a directory", base.display()))
         }
-        Ok(_) => {}
+        Ok(_) => {
+            // A symlinked ancestor would land the new prefix in
+            // the link target, not under the spelled base.
+            if let Err(e) = crate::detection::refuse_symlinked_dir_components(base, "prefix base") {
+                errors.push(e);
+            }
+        }
         Err(_) => errors.push(format!(
             "prefix base {} does not exist; create the dedicated base directory first",
             base.display()
@@ -1105,7 +1111,16 @@ pub fn execute_delete_prefix(
             "{} is not a directory; refusing to delete it as a prefix",
             prefix.path.display()
         )),
-        Ok(_) => {}
+        Ok(_) => {
+            // A symlinked parent component would delete the tree
+            // in the link target; the canonical name check below
+            // cannot tell that apart from the spelled path.
+            if let Err(e) =
+                crate::detection::refuse_symlinked_dir_components(&prefix.path, "prefix directory")
+            {
+                errors.push(e);
+            }
+        }
         Err(e) => errors.push(format!("cannot stat {}: {e}", prefix.path.display())),
     }
     if !errors.is_empty() {
@@ -1253,7 +1268,17 @@ pub fn plan_add_drive_mapping(
         Ok(md) if !md.is_dir() => {
             errors.push(format!("{} is not a directory", dosdevices.display()))
         }
-        Ok(_) => {}
+        Ok(_) => {
+            // Covers a symlinked prefix parent and a symlinked
+            // Proton `pfx`: the mapping would be created in the
+            // link target, not in the spelled prefix.
+            if let Err(e) = crate::detection::refuse_symlinked_dir_components(
+                &dosdevices,
+                "dosdevices directory",
+            ) {
+                errors.push(e);
+            }
+        }
         Err(_) => errors.push(format!("{} does not exist", dosdevices.display())),
     }
     let link = dosdevices.join(format!("{letter}:"));
@@ -1337,6 +1362,12 @@ pub fn plan_remove_drive_mapping(
                 "{} is a symlink; refusing to remove drives through it",
                 dosdevices.display()
             ));
+        } else if let Err(e) =
+            crate::detection::refuse_symlinked_dir_components(&dosdevices, "dosdevices directory")
+        {
+            // Symlinked prefix parent / Proton `pfx`: removal
+            // would unlink a mapping in the link target.
+            errors.push(e);
         }
     }
     let link = dosdevices.join(format!("{letter}:"));
@@ -1998,6 +2029,93 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("not initialized")));
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefix_executors_refuse_symlinked_parent_components() {
+        use std::time::Duration;
+        let home = fixture_dir("prefix-parent-link");
+        let victim = home.join("victim");
+        std::fs::create_dir_all(victim.join("prefixes")).unwrap();
+        make_wine_prefix(&victim.join("game-pfx"), true);
+        let alias = home.join("alias");
+        std::os::unix::fs::symlink(&victim, &alias).unwrap();
+
+        // Create: base is a real directory, but reached through a
+        // symlinked ancestor — nothing is created in the target.
+        let errs = execute_create_prefix(
+            &alias.join("prefixes"),
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+            Duration::from_secs(30),
+        )
+        .unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("symlinked")), "{errs:?}");
+        assert!(!victim.join("prefixes/game").exists());
+
+        // Delete: the spelled path's parent is a symlink; the
+        // tree in the target survives even with matching confirm.
+        let entry = ManagedPrefix {
+            id: "game".into(),
+            name: "Game".into(),
+            path: alias.join("game-pfx"),
+            kind: PrefixKind::Wine,
+            arch: PrefixArch::Win64,
+            runtime_id: None,
+            created_unix: 0,
+            last_used_unix: None,
+        };
+        let errs = execute_delete_prefix(&entry, "game-pfx").unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("symlinked")), "{errs:?}");
+        assert!(victim.join("game-pfx/drive_c").exists());
+
+        // Drive add/remove through the symlinked parent refuse;
+        // no mapping appears or disappears in the target.
+        let games = home.join("games");
+        std::fs::create_dir_all(&games).unwrap();
+        let errs = execute_add_drive_mapping(&alias.join("game-pfx"), 'd', &games).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("symlinked")), "{errs:?}");
+        assert!(victim
+            .join("game-pfx/dosdevices/d:")
+            .symlink_metadata()
+            .is_err());
+        let errs = execute_remove_drive_mapping(&alias.join("game-pfx"), 'z').unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("symlinked")), "{errs:?}");
+        assert!(victim
+            .join("game-pfx/dosdevices/z:")
+            .symlink_metadata()
+            .is_ok());
+
+        // Proton `pfx` itself a symlink: mappings would land in
+        // the linked tree, so add/remove refuse there too.
+        let compat = home.join("compatdata");
+        std::fs::create_dir_all(&compat).unwrap();
+        std::os::unix::fs::symlink(victim.join("game-pfx"), compat.join("pfx")).unwrap();
+        std::fs::write(compat.join("version"), "9.0-4\n").unwrap();
+        let errs = execute_add_drive_mapping(&compat, 'd', &games).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("symlinked")), "{errs:?}");
+        assert!(victim
+            .join("game-pfx/dosdevices/d:")
+            .symlink_metadata()
+            .is_err());
+
+        // The plain spelled paths still work.
+        let report = execute_create_prefix(
+            &victim.join("prefixes"),
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(report.path.is_dir());
+        assert!(execute_add_drive_mapping(&victim.join("game-pfx"), 'd', &games).is_ok());
+        assert!(execute_remove_drive_mapping(&victim.join("game-pfx"), 'd').is_ok());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

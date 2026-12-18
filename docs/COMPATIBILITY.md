@@ -173,7 +173,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   execution, the target must be an absolute existing directory
   (a relative symlink target would resolve against
   `dosdevices/`), an existing entry of any kind on the letter
-  is refused and never replaced, a symlinked `dosdevices` is
+  is refused and never replaced, a symlinked `dosdevices` (or a
+  symlinked prefix parent / Proton `pfx` component) is
   refused, and removal unlinks only a real mapping symlink —
   never `c:`, never a regular file squatting on the letter,
   never the target directory. Proton compatdata mappings land
@@ -182,7 +183,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   init command — it initializes on first launch. Creation also
   has a guarded executor (`prefix create <base> <name>
   [--execute]`, dry-run by default): the base must already exist
-  as a real directory, only the allocated target is created
+  as a real directory with no symlinked ancestor component,
+  only the allocated target is created
   (never replaced), Wine init runs the exact `wineboot --init`
   argv through the guarded exec harness from a probed runtime
   only (no runtime = refusal before anything is created), and
@@ -298,7 +300,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   Prefix deletion is implemented behind explicit confirmation
   (`prefix delete <dir> --confirm <dir-name>`; without
   `--confirm` it only prints the plan): the plan is re-run
-  against live state at execution, symlinked roots and
+  against live state at execution, symlinked roots, symlinked
+  parent components, and
   foreign/missing/shallow targets are refused, and symlinks
   inside the tree are unlinked, never followed. Evidence is
   fixture trees only; no real user prefix has been deleted.
@@ -306,7 +309,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   qcow2|raw] [--execute]`) is dry-run by default; `--execute`
   spawns the probed `qemu-img` through the same guarded executor
   (exact argv shape, size/format/extension re-validated at spawn,
-  destination absence re-checked, never overwrites). Evidence is
+  destination absence re-checked, never overwrites; create/clone
+  destinations under a symlinked parent component and dangling-
+  symlink destinations are refused in-plan and at spawn). Evidence is
   the fake-`qemu-img` fixture only; no real qemu-img run yet. No ISO download, Windows
   licensing, or guest-agent communication. A user-supplied ISO
   can be checked read-only (`media inspect`): ISO9660 volume
@@ -462,8 +467,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   existing socket refused, socket-ready wait, kill + socket
   cleanup on stop. The per-VM state directory holds TPM key
   material: explicit and absolute, created 0700 when missing,
-  refused when symlinked or group/world accessible, and never
-  deleted on stop. Evidence is a fake-`swtpm` fixture; no real
+  refused when symlinked, under a symlinked ancestor, or
+  group/world accessible, and never deleted on stop; a
+  symlinked socket parent is refused the same way. Evidence is a fake-`swtpm` fixture; no real
   swtpm/QEMU run or guest TPM is proven yet. `vm-run
   --execute` for a TPM spec now spawns the supervisor first
   (`--tpm-state-dir DIR [--swtpm PATH]`, also with

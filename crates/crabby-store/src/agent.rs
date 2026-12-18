@@ -43,6 +43,10 @@ use crate::deps::{
     merge_relations, relations_from_manifest, resolve_install, signed_install_blockers,
     AppRelations, ResolutionPlan,
 };
+use crate::entitlement::{
+    plan_update_access, resolve_channel, ChannelOffer, ChannelResolution, UpdateAccessInput,
+    UpdateAccessPlan,
+};
 use crate::schedule::{
     probe_real_host_conditions, AutoUpdatePolicy, DeviceConditions, HostProbe, PendingUpdate,
     QueuePlan,
@@ -928,6 +932,113 @@ impl AgentApi {
         }
     }
 
+    /// Leap-12 channel resolution: the best strictly-newer
+    /// offer this device's expected channel accepts for
+    /// `app_id`, with downgrade protection (same/older versions
+    /// are never updates) and channel-mismatch named. Offers
+    /// are caller-supplied facts from a verified manifest; this
+    /// verb fetches and installs nothing. Read-only; audited.
+    pub fn channel_resolution_plan(
+        &mut self,
+        app_id: &str,
+        offers: &[ChannelOffer],
+        now: i64,
+    ) -> Result<ChannelResolution, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "channel_resolution_plan",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let installed = self
+            .store
+            .installed()
+            .into_iter()
+            .find(|(id, _)| id.as_str() == app_id)
+            .map(|(_, v)| v.clone());
+        let channel = Channel::parse(&self.expected_channel);
+        match resolve_channel(&channel, installed.as_ref(), offers) {
+            Ok(resolution) => {
+                self.log(
+                    now,
+                    "channel_resolution_plan",
+                    format!("{app_id} on {}: {resolution:?}", channel.name()),
+                    matches!(resolution, ChannelResolution::Resolved(_)),
+                    "plan only; nothing downloaded or installed",
+                );
+                Ok(resolution)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "channel_resolution_plan",
+                    format!("{app_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Leap-12 update-channel + entitlement plan: channel
+    /// resolution with downgrade protection, entitlement state
+    /// (owned/trial/expired/refunded), offline grace, version
+    /// ceiling, and deterministic local staged-rollout
+    /// bucketing composed into one decision. Entitlement facts
+    /// are host-supplied; this facade holds no payment or
+    /// licensing state and invents none. An empty install id
+    /// inherits the host-configured device id so partial waves
+    /// bucket identically to `update_offers`. Plan only:
+    /// downloads, charges and installs nothing. Read-only;
+    /// audited.
+    pub fn entitlement_update_plan(
+        &mut self,
+        input: &UpdateAccessInput,
+        now: i64,
+    ) -> Result<UpdateAccessPlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "entitlement_update_plan",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let mut input = input.clone();
+        if input.install_id.is_empty() {
+            input.install_id = self.device_id.clone();
+        }
+        match plan_update_access(&input) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "entitlement_update_plan",
+                    plan.summary(),
+                    plan.decision.is_offer(),
+                    "plan only; nothing downloaded, charged or installed",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "entitlement_update_plan",
+                    format!("{}: {e}", input.app_id),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
     /// Probe real host device conditions (Leap-7): Linux sysfs
     /// power-supply/net facts for the scheduling planner, with
     /// unknowable fields named unknown instead of guessed.
@@ -1047,6 +1158,20 @@ impl AgentApi {
             mk(
                 "schedule_plan",
                 "When accepted updates should run (policy + conditions; plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "channel_resolution_plan",
+                "Best acceptable strictly-newer channel offer with downgrade protection (plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "entitlement_update_plan",
+                "Channel + entitlement (owned/trial/expired/refunded) + offline grace + rollout decision (plan only)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -2447,5 +2572,71 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap12_entitlement_and_channel_resolution_verbs() {
+        use crate::entitlement::{
+            ChannelOffer, Entitlement, EntitlementPolicy, EntitlementState, UpdateAccessInput,
+        };
+        let mut api = AgentApi::new(None, "stable", AgentPermissions::default());
+        api.store
+            .set_installed("com.crabbyfiles.files", Version::parse("1.0.0").unwrap());
+        // Downgrade/same-version offers never resolve as updates.
+        let offers = vec![
+            ChannelOffer::new(Channel::Stable, Version::parse("0.9.0").unwrap()),
+            ChannelOffer::new(Channel::Beta, Version::parse("2.0.0").unwrap()),
+        ];
+        assert!(matches!(
+            api.channel_resolution_plan("com.crabbyfiles.files", &offers, 100)
+                .unwrap(),
+            ChannelResolution::ChannelMismatch { .. }
+        ));
+        let input = UpdateAccessInput {
+            app_id: "com.crabbyfiles.files".into(),
+            install_id: String::new(),
+            installed: Some(Version::parse("1.0.0").unwrap()),
+            device_channel: Channel::Stable,
+            offers: vec![ChannelOffer::new(
+                Channel::Stable,
+                Version::parse("1.1.0").unwrap(),
+            )],
+            entitlement: Entitlement::new("com.crabbyfiles.files", EntitlementState::Owned),
+            policy: EntitlementPolicy::default(),
+            now_unix: 1_800_000_000,
+        };
+        assert!(api
+            .entitlement_update_plan(&input, 101)
+            .unwrap()
+            .decision
+            .is_offer());
+        let mut refunded = input.clone();
+        refunded.entitlement.state = EntitlementState::Refunded;
+        assert!(!api
+            .entitlement_update_plan(&refunded, 102)
+            .unwrap()
+            .decision
+            .is_offer());
+        for name in ["channel_resolution_plan", "entitlement_update_plan"] {
+            assert!(
+                api.actions()
+                    .iter()
+                    .any(|a| a.name == name && a.allowed && !a.requires_confirmation),
+                "{name}"
+            );
+            assert!(api.audit().iter().any(|e| e.action == name), "{name}");
+        }
+        let mut blind = AgentApi::new(
+            None,
+            "stable",
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind
+            .channel_resolution_plan("com.crabbyfiles.files", &offers, 1)
+            .is_err());
+        assert!(blind.entitlement_update_plan(&input, 1).is_err());
     }
 }

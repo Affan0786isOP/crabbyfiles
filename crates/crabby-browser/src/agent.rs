@@ -30,8 +30,13 @@
 //! link-local hosts are refused even with confirmation, so
 //! an agent call can never copy a local file (e.g. a private
 //! key) into Downloads or reach an internal service; the
-//! GUI's user-initiated file downloads are unaffected. There is no bookmark import (bulk
-//! state replacement); reading-list import/export exists
+//! GUI's user-initiated file downloads are unaffected. There is no bookmark import apply
+//! (bulk state replacement); Leap-12 adds read-gated dry-run
+//! planning verbs only (`plan_bookmark_import`,
+//! `plan_history_import`, `plan_library_export`,
+//! `plan_site_permission`): counts/outcomes only, never URLs
+//! or titles, applying an import stays a user/GUI act.
+//! Reading-list import/export exists
 //! (Leap-6) because the list is user-saved like bookmarks,
 //! with import always confirmation-gated and export audited
 //! as a bulk read. There is no way to read cookie/cache/storage
@@ -59,8 +64,12 @@
 //! Library facade only, not a network service or MCP endpoint;
 //! see README.
 
+use crate::import_export::{
+    plan_export, plan_import, ExportFormat, ExportPolicy, ImportPolicy, ImportTarget,
+};
 use crate::library::{Bookmark, Bookmarks, Download, Downloads, History, HistoryEntry};
 use crate::memory_saver::{ExceptionKind, MemorySaver};
+use crate::permission_planner::SessionPermissionPlanner;
 use crate::permissions::{Decision, PermissionKind, SitePermissions};
 use crate::reading_list::{ReadingItem, ReadingList};
 use crate::restore::{
@@ -299,6 +308,53 @@ pub struct DiscardExceptionView {
     pub custom_idle_secs: Option<i64>,
 }
 
+/// Dry-run import plan as an agent sees it (Leap-12): counts
+/// only. Planned URLs/titles/folders are user content and are
+/// never returned; applying an import is not delegable.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportPlanView {
+    pub format: &'static str,
+    pub total_candidates: usize,
+    pub add_bookmarks: usize,
+    pub update_bookmarks: usize,
+    pub add_history: usize,
+    pub update_history: usize,
+    pub duplicates_in_import: usize,
+    pub skipped_existing: usize,
+    pub skipped_over_limit: usize,
+    pub rejected: usize,
+    pub gated_bookmarklets: usize,
+    pub credentials_stripped: usize,
+    pub folders_to_create: usize,
+    pub parse_error: bool,
+}
+
+/// Dry-run export plan as an agent sees it (Leap-12): counts
+/// and byte size only, never the exported contents.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportPlanView {
+    pub format: &'static str,
+    pub bookmarks_included: usize,
+    pub history_included: usize,
+    pub excluded: usize,
+    pub bytes: usize,
+}
+
+/// Permission resolution plan as an agent sees it (Leap-12):
+/// outcome and source for one origin/kind, peeked without
+/// consuming a one-time decision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PermissionPlanView {
+    pub origin: Option<String>,
+    pub kind: String,
+    pub outcome: &'static str,
+    pub source: &'static str,
+    pub matched_origin: Option<String>,
+    pub expires_unix: Option<u64>,
+    pub would_consume_one_time: bool,
+    pub default_prompt_option: Option<&'static str>,
+}
+
 pub struct AgentApi {
     pub session: Session,
     pub history: History,
@@ -317,6 +373,10 @@ pub struct AgentApi {
     /// the profile's saver here; `new` starts at the balanced
     /// default so existing hosts keep working.
     pub memory_saver: MemorySaver,
+    /// Per-site permission planner (Leap-12): one-time
+    /// decisions and planner audit. Hosts assign the profile's
+    /// planner here; `new` starts empty.
+    pub permission_planner: SessionPermissionPlanner,
     pub downloads: Downloads,
     pub privacy: PrivacySettings,
     pub stores: DataStores,
@@ -342,6 +402,7 @@ impl AgentApi {
             site_permissions: SitePermissions::new(),
             restore_store: SnapshotStore::new(),
             memory_saver: MemorySaver::new(),
+            permission_planner: SessionPermissionPlanner::new(),
             downloads,
             privacy,
             stores: DataStores::default(),
@@ -730,7 +791,7 @@ impl AgentApi {
                 "Most-visited sites from history (audited)",
                 p.can_read_history,
                 false,
-                history_reason,
+                history_reason.clone(),
             ),
             info(
                 "suggestions",
@@ -1081,6 +1142,34 @@ impl AgentApi {
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),
+            ),
+            info(
+                "plan_bookmark_import",
+                "Dry-run a bookmark import file (Netscape HTML or JSON); counts only, nothing applied",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_history_import",
+                "Dry-run a history import file (JSON); counts only, nothing applied (audited)",
+                p.can_read_history,
+                false,
+                history_reason,
+            ),
+            info(
+                "plan_library_export",
+                "Dry-run a bookmarks/history export; counts and byte size only, contents never returned",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_site_permission",
+                "Resolve what a site permission request would do (outcome and source; one-time decisions peeked, not consumed)",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "enable_memory_saver",
@@ -2774,6 +2863,229 @@ impl AgentApi {
         Ok(removed)
     }
 
+    // ---- import/export + permission planning (Leap-12) ----
+    // Dry-run planning only: counts and outcomes, never URLs,
+    // titles or file contents. Applying an import, writing an
+    // export file, and granting a permission stay user/GUI
+    // acts. Every planning verb is audited with counts (and,
+    // for permissions, the canonical origin) only.
+
+    fn import_plan_view(
+        &mut self,
+        verb: &'static str,
+        text: &str,
+        target: ImportTarget,
+        now: i64,
+    ) -> ImportPlanView {
+        let policy = ImportPolicy {
+            target,
+            ..ImportPolicy::default()
+        };
+        let plan = plan_import(
+            text,
+            None,
+            &self.bookmarks,
+            &self.history,
+            &policy,
+            now.max(0) as u64,
+        );
+        let report = &plan.report;
+        self.log(
+            now,
+            verb,
+            format!(
+                "dry-run {} import of {} bytes: {} candidate(s), add {} bookmark(s)/{} history, update {} bookmark(s)/{} history, reject {}, parse error: {}",
+                report.format.name(),
+                text.len(),
+                report.total_candidates,
+                report.add_bookmarks,
+                report.add_history,
+                report.update_bookmarks,
+                report.update_history,
+                report.rejected,
+                report.parse_error.is_some(),
+            ),
+            report.parse_error.is_none(),
+            "read-only",
+        );
+        ImportPlanView {
+            format: report.format.name(),
+            total_candidates: report.total_candidates,
+            add_bookmarks: report.add_bookmarks,
+            update_bookmarks: report.update_bookmarks,
+            add_history: report.add_history,
+            update_history: report.update_history,
+            duplicates_in_import: report.duplicates_in_import,
+            skipped_existing: report.skipped_existing,
+            skipped_over_limit: report.skipped_over_limit,
+            rejected: report.rejected,
+            gated_bookmarklets: report.gated_bookmarklets,
+            credentials_stripped: report.credentials_stripped,
+            folders_to_create: report.folders_to_create,
+            parse_error: report.parse_error.is_some(),
+        }
+    }
+
+    /// Dry-run a bookmark import (Netscape HTML or JSON).
+    /// Bookmarks are user-saved, so the ordinary read grant
+    /// suffices; history candidates in the file are skipped.
+    pub fn plan_bookmark_import(&mut self, text: &str, now: i64) -> Result<ImportPlanView, String> {
+        if let Err(reason) = self.read_gate() {
+            self.log(
+                now,
+                "plan_bookmark_import",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        Ok(self.import_plan_view("plan_bookmark_import", text, ImportTarget::Bookmarks, now))
+    }
+
+    /// Dry-run a history import. Comparing against existing
+    /// history reveals history-derived counts, so this needs
+    /// the history grant and is audited either way.
+    pub fn plan_history_import(&mut self, text: &str, now: i64) -> Result<ImportPlanView, String> {
+        if !self.permissions.can_read_history {
+            self.log(
+                now,
+                "plan_history_import",
+                "refused: no history permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read browsing history".into());
+        }
+        Ok(self.import_plan_view("plan_history_import", text, ImportTarget::History, now))
+    }
+
+    /// Dry-run a library export: counts and exact byte size,
+    /// never the contents. Including history needs the
+    /// history grant.
+    pub fn plan_library_export(
+        &mut self,
+        format: &str,
+        include_history: bool,
+        now: i64,
+    ) -> Result<ExportPlanView, String> {
+        if let Err(reason) = self.read_gate() {
+            self.log(
+                now,
+                "plan_library_export",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        if include_history && !self.permissions.can_read_history {
+            self.log(
+                now,
+                "plan_library_export",
+                "refused: history export needs the history grant".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read browsing history".into());
+        }
+        let Some(format) = ExportFormat::from_name(format) else {
+            self.log(
+                now,
+                "plan_library_export",
+                "refused: unknown export format".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!("unknown export format: {format}"));
+        };
+        let policy = ExportPolicy {
+            format,
+            include_history,
+            history_as_folder: true,
+            ..ExportPolicy::default()
+        };
+        let plan = plan_export(&self.bookmarks, &self.history, &policy, now.max(0) as u64);
+        let report = &plan.report;
+        self.log(
+            now,
+            "plan_library_export",
+            format!(
+                "dry-run {} export: {} bookmark(s), {} history, {} bytes",
+                report.format.name(),
+                report.bookmarks_included,
+                report.history_included,
+                report.bytes,
+            ),
+            true,
+            "read-only",
+        );
+        Ok(ExportPlanView {
+            format: report.format.name(),
+            bookmarks_included: report.bookmarks_included,
+            history_included: report.history_included,
+            excluded: report.excluded_unsafe
+                + report.excluded_filter
+                + report.excluded_over_limit
+                + report.duplicates_excluded,
+            bytes: report.bytes,
+        })
+    }
+
+    /// Resolve what a permission request would do right now.
+    /// Peeks: a one-time decision is reported, not consumed,
+    /// and nothing is granted.
+    pub fn plan_site_permission(
+        &mut self,
+        origin: &str,
+        kind: &str,
+        top_level_origin: Option<&str>,
+        user_gesture: bool,
+        now: i64,
+    ) -> Result<PermissionPlanView, String> {
+        if let Err(reason) = self.read_gate() {
+            self.log(
+                now,
+                "plan_site_permission",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        let plan = self.permission_planner.plan_named(
+            &self.site_permissions,
+            origin,
+            kind,
+            top_level_origin,
+            user_gesture,
+            now.max(0) as u64,
+        );
+        self.log(
+            now,
+            "plan_site_permission",
+            format!(
+                "{} {} -> {} ({})",
+                plan.origin.as_deref().unwrap_or("(invalid origin)"),
+                plan.kind_name,
+                plan.outcome.name(),
+                plan.source.name(),
+            ),
+            true,
+            "read-only",
+        );
+        Ok(PermissionPlanView {
+            origin: plan.origin,
+            kind: plan.kind_name,
+            outcome: plan.outcome.name(),
+            source: plan.source.name(),
+            matched_origin: plan.matched_origin,
+            expires_unix: plan.expires_unix,
+            would_consume_one_time: plan.would_consume_one_time,
+            default_prompt_option: plan.prompt.map(|p| p.default_option.name()),
+        })
+    }
+
     // ---- memory saver (Leap-11) ----
     // Status/planning are counts and estimates only. Discard
     // and restore are ordinary confirmed control (reversible).
@@ -3964,5 +4276,89 @@ mod tests {
             .audit()
             .iter()
             .all(|e| !e.detail.contains("secret") && !e.detail.contains("/inbox")));
+    }
+
+    #[test]
+    fn leap12_planning_verbs_gated_counts_only_and_audited() {
+        let now = 1_700_000_200;
+        // Default grant: bookmark/export/permission planning is
+        // readable, history planning is not.
+        let mut api = demo_api(AgentPermissions::default());
+        let html = "<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p>\
+            <DT><A HREF=\"https://new.example/secret-path\">New</A>\
+            <DT><A HREF=\"javascript:alert(1)\">Evil</A></DL><p>";
+        let view = api.plan_bookmark_import(html, now).unwrap();
+        assert_eq!(view.format, "netscape_html");
+        assert_eq!(view.add_bookmarks, 1);
+        assert_eq!(view.rejected, 1);
+        assert!(!view.parse_error);
+        // Dry run applied nothing.
+        assert_eq!(api.bookmarks.len(), 1);
+        assert!(api.plan_history_import(html, now).is_err());
+        let export = api.plan_library_export("json", false, now).unwrap();
+        assert_eq!(export.bookmarks_included, 1);
+        assert_eq!(export.history_included, 0);
+        assert!(export.bytes > 0);
+        assert!(api.plan_library_export("json", true, now).is_err());
+        assert!(api.plan_library_export("yaml", false, now).is_err());
+        let plan = api
+            .plan_site_permission(
+                "https://meet.example/room?token=x",
+                "camera",
+                None,
+                false,
+                now,
+            )
+            .unwrap();
+        assert_eq!(plan.origin.as_deref(), Some("https://meet.example"));
+        assert_eq!(plan.outcome, "prompt");
+        assert_eq!(plan.default_prompt_option, Some("block_once"));
+        let plan = api
+            .plan_site_permission("https://meet.example", "usb", None, false, now)
+            .unwrap();
+        assert_eq!(plan.outcome, "block"); // deny-by-default device kind
+        let plan = api
+            .plan_site_permission("https://meet.example", "webcam", None, false, now)
+            .unwrap();
+        assert_eq!(plan.outcome, "block");
+        assert_eq!(plan.source, "unknown_kind");
+        // Audit carries counts/origins, never URLs or tokens.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("secret") && !e.detail.contains("token")));
+        // Catalog advertises the verbs with honest gating.
+        let actions = api.actions();
+        let find = |name: &str| actions.iter().find(|x| x.name == name).unwrap();
+        assert!(find("plan_bookmark_import").allowed);
+        assert!(!find("plan_history_import").allowed);
+        assert!(find("plan_library_export").allowed);
+        assert!(find("plan_site_permission").allowed);
+
+        // History grant unlocks history planning/export counts.
+        let mut api = demo_api(AgentPermissions {
+            can_read_history: true,
+            ..AgentPermissions::default()
+        });
+        let json = r#"{"history":[{"url":"https://example.com/","title":"Example","last_visited":1700000000,"visit_count":2}]}"#;
+        let view = api.plan_history_import(json, now).unwrap();
+        assert_eq!(view.update_history, 1);
+        let export = api.plan_library_export("netscape_html", true, now).unwrap();
+        assert_eq!(export.history_included, 2);
+
+        // No read grant: planning verbs refuse and audit.
+        let mut api = demo_api(AgentPermissions {
+            can_read: false,
+            can_read_history: false,
+            can_control: false,
+            require_confirmation: true,
+        });
+        assert!(api.plan_bookmark_import(html, now).is_err());
+        assert!(api.plan_library_export("json", false, now).is_err());
+        assert!(api
+            .plan_site_permission("https://meet.example", "camera", None, false, now)
+            .is_err());
+        assert_eq!(api.audit().len(), 3);
+        assert!(api.audit().iter().all(|e| !e.ok));
     }
 }

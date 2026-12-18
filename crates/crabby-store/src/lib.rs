@@ -100,6 +100,14 @@ pub use deps::{
     AppRelations, Dependency, ResolutionPlan, ResolveAction, ResolvedApp,
 };
 pub mod delta;
+pub mod entitlement;
+pub use entitlement::{
+    evaluate_entitlement, install_rollout_bucket, plan_update_access, plan_update_access_batch,
+    resolve_channel, transition as entitlement_transition, AccessDecision, ChannelOffer,
+    ChannelResolution, Entitlement, EntitlementAudit, EntitlementEvent, EntitlementPolicy,
+    EntitlementState, UpdateAccessBatch, UpdateAccessDecision, UpdateAccessInput, UpdateAccessPlan,
+    MAX_AUDIT_ENTRIES, MAX_CHANNEL_OFFERS, MAX_ENTITLEMENT_BATCH,
+};
 pub mod library;
 pub mod remote;
 pub mod schedule;
