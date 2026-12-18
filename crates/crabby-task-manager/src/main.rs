@@ -39,6 +39,8 @@
 //! CRABBY_TM_RENDER_STATE=end-tree-confirm|force-tree-confirm
 //! renders tree mode with the End tree / Force tree confirmation
 //! armed (descendants listed; arms only, never signals).
+//! CRABBY_TM_RENDER_STATE=history renders the History tab with
+//! sample recorded usage, labelled as sample data.
 //! CRABBY_TM_RENDER_STATE=insights|insights-alerts|paused renders
 //! the Insights health tab (alerts = live snapshot at strict
 //! sample thresholds) and the paused auto-refresh state.
@@ -275,6 +277,16 @@ struct App {
     refresh_secs: u64,
     /// Auto-refresh paused (manual F5 still samples once).
     paused: bool,
+    /// Recorded app usage history (Leap-3).
+    history: UsageHistory,
+    history_enabled: bool,
+    /// Where history persists; `None` in tests/render and
+    /// when the on-disk file was refused (never overwritten).
+    history_path: Option<std::path::PathBuf>,
+    history_selected: Option<String>,
+    history_scroll: usize,
+    history_clear_armed: bool,
+    history_unsaved: u32,
 }
 
 impl App {
@@ -327,6 +339,13 @@ impl App {
             ),
             refresh_secs: 1,
             paused: false,
+            history: UsageHistory::default(),
+            history_enabled: true,
+            history_path: None,
+            history_selected: None,
+            history_scroll: 0,
+            history_clear_armed: false,
+            history_unsaved: 0,
         };
         app.refresh();
         app
@@ -349,6 +368,25 @@ impl App {
             self.tracker.cpu_pct,
             self.thresholds,
         );
+        if self.history_enabled {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if self.history.ingest(
+                &self.rows,
+                self.tracker.cpu_pct,
+                self.snap.mem.used_pct(),
+                self.snap.load.0,
+                at,
+                dt_secs as f64,
+            ) {
+                self.history_unsaved += 1;
+                if self.history_unsaved >= 10 {
+                    self.save_history_file();
+                }
+            }
+        }
         self.apply_collapsed_names();
         self.last_refresh = Instant::now();
         // Keep selection if the process still exists.
@@ -385,6 +423,57 @@ impl App {
     fn selected_startup(&self) -> Option<&StartupEntry> {
         let id = self.startup_selected.as_ref()?;
         self.startup.entries.iter().find(|e| &e.id == id)
+    }
+
+    fn visible_history(&self) -> Vec<AppUsage> {
+        self.history.top(&self.query, usize::MAX)
+    }
+
+    fn move_history_selection(&mut self, delta: i32, page: usize) {
+        let vis = self.visible_history();
+        if vis.is_empty() {
+            return;
+        }
+        let cur = self
+            .history_selected
+            .as_ref()
+            .and_then(|n| vis.iter().position(|a| &a.name == n))
+            .unwrap_or(0) as i32;
+        let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
+        self.history_selected = Some(vis[next].name.clone());
+        if next < self.history_scroll {
+            self.history_scroll = next;
+        } else if next >= self.history_scroll + page {
+            self.history_scroll = next + 1 - page;
+        }
+    }
+
+    /// Load persisted usage history (interactive only). A
+    /// refused file is reported and never overwritten:
+    /// recording continues in memory only.
+    fn load_history_file(&mut self, path: std::path::PathBuf) {
+        match load_history(&path) {
+            Ok(h) => {
+                // Keep samples recorded since launch (first
+                // refresh) only when nothing was stored yet.
+                if !h.is_empty() {
+                    self.history = h;
+                }
+                self.history_path = Some(path);
+            }
+            Err(e) => {
+                self.status = format!("{e} — recording in memory only this session");
+            }
+        }
+    }
+
+    fn save_history_file(&mut self) {
+        self.history_unsaved = 0;
+        if let Some(path) = self.history_path.clone() {
+            if let Err(e) = save_history(&path, &self.history) {
+                self.status = format!("Usage history not saved: {e}");
+            }
+        }
     }
 
     fn move_startup_selection(&mut self, delta: i32, page: usize) {
@@ -567,6 +656,9 @@ impl App {
         if let Some(paused) = prefs.paused {
             self.paused = paused;
         }
+        if let Some(enabled) = prefs.history_enabled {
+            self.history_enabled = enabled;
+        }
         self.health = evaluate_health(
             &self.rows,
             &self.snap,
@@ -627,6 +719,7 @@ impl App {
             thresholds: Some(self.thresholds),
             refresh_secs: Some(self.refresh_secs),
             paused: Some(self.paused),
+            history_enabled: Some(self.history_enabled),
             unknown_lines: self.prefs_unknown_lines.clone(),
         };
         if let Err(e) = save_tree_prefs(&path, &prefs) {
@@ -942,18 +1035,24 @@ impl App {
                 "csv",
                 &export_findings_csv(&self.health),
             ),
+            write_unique(
+                "crabby-task-manager-history",
+                "csv",
+                &export_history_csv(&self.history),
+            ),
         ) {
-            (Ok(csv), Ok(json), Ok(findings)) => {
+            (Ok(csv), Ok(json), Ok(findings), Ok(history)) => {
                 self.status = format!(
-                    "Exported {} processes to {} and {}; {} findings to {}",
+                    "Exported {} processes to {} and {}; {} findings to {}; usage history to {}",
                     self.rows.len(),
                     csv.display(),
                     json.display(),
                     self.health.findings.len(),
-                    findings.display()
+                    findings.display(),
+                    history.display()
                 )
             }
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
                 self.status = format!("Export failed: {e}")
             }
         }
@@ -973,7 +1072,8 @@ impl App {
                 "1" => TabChoice::Performance,
                 "2" => TabChoice::Resource,
                 "3" => TabChoice::Startup,
-                _ => TabChoice::Insights,
+                "4" => TabChoice::Insights,
+                _ => TabChoice::History,
             };
             if self.tab == TabChoice::Startup {
                 self.rescan_startup();
@@ -1005,6 +1105,17 @@ impl App {
         }
         if let Some(id) = id.strip_prefix("startup:") {
             self.startup_selected = Some(id.to_string());
+            return;
+        }
+        if let Some(name) = id.strip_prefix("history-app:") {
+            if self.history_selected.as_deref() == Some(name) {
+                // Second activation jumps to the live rows.
+                self.tab = TabChoice::Processes;
+                self.query = name.to_string();
+                self.scroll = 0;
+            } else {
+                self.history_selected = Some(name.to_string());
+            }
             return;
         }
         match id {
@@ -1070,6 +1181,33 @@ impl App {
             }
             "force-kill" if self.tab == TabChoice::Processes => self.request_kill(KillSignal::Kill),
             "startup-toggle" if self.tab == TabChoice::Startup => self.toggle_selected_startup(),
+            "history-record-toggle" if self.tab == TabChoice::History => {
+                self.history_enabled = !self.history_enabled;
+                self.history_clear_armed = false;
+                if !self.history_enabled {
+                    self.save_history_file();
+                }
+                self.status = if self.history_enabled {
+                    "Usage-history recording on (names only, while this app runs)".into()
+                } else {
+                    "Usage-history recording off; stored history kept".into()
+                };
+                self.save_tree_prefs();
+            }
+            "history-clear" if self.tab == TabChoice::History => {
+                if self.history_clear_armed {
+                    self.history.clear();
+                    self.history_selected = None;
+                    self.history_scroll = 0;
+                    self.history_clear_armed = false;
+                    self.save_history_file();
+                    self.status = "Usage history cleared".into();
+                } else {
+                    self.history_clear_armed = true;
+                    self.status =
+                        "Clear all recorded usage history? Activate again to confirm".into();
+                }
+            }
             _ => {}
         }
         if id != "search" {
@@ -1083,7 +1221,11 @@ impl App {
             // Tab strip and process list follow focus, matching
             // the platform tab/list patterns; other controls
             // wait for Enter/Space.
-            if id.starts_with("tab:") || id.starts_with("proc:") || id.starts_with("startup:") {
+            if id.starts_with("tab:")
+                || id.starts_with("proc:")
+                || id.starts_with("startup:")
+                || id.starts_with("history-app:")
+            {
                 self.activate(&id);
             }
         }
@@ -1163,7 +1305,10 @@ impl App {
                 true
             }
             Key::Escape => {
-                if self.confirm.is_some() {
+                if self.history_clear_armed {
+                    self.history_clear_armed = false;
+                    self.status.clear();
+                } else if self.confirm.is_some() {
                     self.confirm = None;
                     self.status.clear();
                 } else if !self.query.is_empty() {
@@ -1183,6 +1328,8 @@ impl App {
             Key::Down if self.search_focus => {
                 if self.tab == TabChoice::Startup {
                     self.move_startup_selection(1, page);
+                } else if self.tab == TabChoice::History {
+                    self.move_history_selection(1, page);
                 } else {
                     self.move_selection(1, page);
                 }
@@ -1191,6 +1338,8 @@ impl App {
             Key::Up if self.search_focus => {
                 if self.tab == TabChoice::Startup {
                     self.move_startup_selection(-1, page);
+                } else if self.tab == TabChoice::History {
+                    self.move_history_selection(-1, page);
                 } else {
                     self.move_selection(-1, page);
                 }
@@ -1199,6 +1348,8 @@ impl App {
             Key::PageDown if self.search_focus => {
                 if self.tab == TabChoice::Startup {
                     self.move_startup_selection(page as i32, page);
+                } else if self.tab == TabChoice::History {
+                    self.move_history_selection(page as i32, page);
                 } else {
                     self.move_selection(page as i32, page);
                 }
@@ -1207,6 +1358,8 @@ impl App {
             Key::PageUp if self.search_focus => {
                 if self.tab == TabChoice::Startup {
                     self.move_startup_selection(-(page as i32), page);
+                } else if self.tab == TabChoice::History {
+                    self.move_history_selection(-(page as i32), page);
                 } else {
                     self.move_selection(-(page as i32), page);
                 }
@@ -1263,6 +1416,7 @@ impl App {
                     TabChoice::Resource => "tab:2",
                     TabChoice::Startup => "tab:3",
                     TabChoice::Insights => "tab:4",
+                    TabChoice::History => "tab:5",
                 };
                 self.a11y.focus(id);
                 self.search_focus = false;
@@ -1302,6 +1456,7 @@ impl App {
                         if action_id.starts_with("tab:")
                             || action_id.starts_with("proc:")
                             || action_id.starts_with("startup:")
+                            || action_id.starts_with("history-app:")
                         {
                             self.activate(&action_id);
                         }
@@ -1357,7 +1512,7 @@ struct Layout {
     theme_btns: [Rect; 3],
     refresh_btn: Rect,
     cards: [Rect; 4],
-    tabs: [Rect; 5],
+    tabs: [Rect; 6],
     search: Rect,
     tree_btn: Rect,
     details_btn: Rect,
@@ -1398,11 +1553,12 @@ fn layout(w: f32, h: f32) -> Layout {
     ];
     let tab_y = card_y + card_h + 14.0;
     let tabs = [
-        Rect::new(pad, tab_y, 138.0, 38.0),
-        Rect::new(pad + 146.0, tab_y, 150.0, 38.0),
-        Rect::new(pad + 304.0, tab_y, 190.0, 38.0),
-        Rect::new(pad + 502.0, tab_y, 124.0, 38.0),
-        Rect::new(pad + 634.0, tab_y, 124.0, 38.0),
+        Rect::new(pad, tab_y, 126.0, 38.0),
+        Rect::new(pad + 134.0, tab_y, 138.0, 38.0),
+        Rect::new(pad + 280.0, tab_y, 176.0, 38.0),
+        Rect::new(pad + 464.0, tab_y, 112.0, 38.0),
+        Rect::new(pad + 584.0, tab_y, 112.0, 38.0),
+        Rect::new(pad + 704.0, tab_y, 112.0, 38.0),
     ];
     let search = Rect::new(pad, tab_y + 50.0, 360.0, 38.0);
     let tree_btn = Rect::new(search.right() + 12.0, tab_y + 50.0, 104.0, 38.0);
@@ -1611,6 +1767,32 @@ fn insights_buttons(l: &Layout) -> (Rect, Rect) {
     )
 }
 
+/// History tab buttons (record toggle / clear / export),
+/// shared by draw + hit registration.
+fn history_buttons(l: &Layout) -> (Rect, Rect, Rect) {
+    let y = l.table.bottom() - 54.0;
+    (
+        Rect::new(l.table.x() + 18.0, y, 170.0, 38.0),
+        Rect::new(l.table.x() + 196.0, y, 170.0, 38.0),
+        Rect::new(l.table.x() + 374.0, y, 150.0, 38.0),
+    )
+}
+
+/// History rows geometry, shared by draw + hit registration.
+fn history_row_rect(l: &Layout, i: usize) -> Rect {
+    Rect::new(
+        l.table.x() + 12.0,
+        l.table.y() + 172.0 + i as f32 * 26.0,
+        l.table.width() - 24.0,
+        24.0,
+    )
+}
+
+fn history_visible_rows(l: &Layout) -> usize {
+    let avail = l.table.bottom() - 64.0 - (l.table.y() + 172.0);
+    ((avail / 26.0).floor() as usize).max(1)
+}
+
 fn register_hits(
     app: &App,
     l: &Layout,
@@ -1650,6 +1832,7 @@ fn register_hits(
         TabChoice::Resource,
         TabChoice::Startup,
         TabChoice::Insights,
+        TabChoice::History,
     ]
     .iter()
     .enumerate()
@@ -1702,6 +1885,7 @@ fn register_hits(
         HitMeta::button(if app.query.is_empty() {
             match app.tab {
                 TabChoice::Startup => tr(app.locale, "search_startup").to_string(),
+                TabChoice::History => tr(app.locale, "search_history").to_string(),
                 TabChoice::Resource => tr(app.locale, "filter_resources").to_string(),
                 _ => tr(app.locale, "search_processes").to_string(),
             }
@@ -1912,6 +2096,76 @@ fn register_hits(
                 );
             }
         }
+    }
+    if app.tab == TabChoice::History {
+        hits.push_semantic(
+            Rect::new(
+                l.table.x() + 18.0,
+                l.table.y() + 12.0,
+                l.table.width() - 36.0,
+                30.0,
+            ),
+            "history-summary",
+            HitMeta::button(format!(
+                "{}, {}",
+                tr(app.locale, "usage_history"),
+                app.history.summary_label()
+            ))
+            .role(ui::Role::StatusBar)
+            .disabled(true),
+        );
+        let total = app.history.total_cpu_secs();
+        for (i, a) in app
+            .visible_history()
+            .iter()
+            .skip(app.history_scroll)
+            .take(history_visible_rows(l))
+            .enumerate()
+        {
+            hits.push_semantic(
+                history_row_rect(l, i),
+                format!("history-app:{}", a.name),
+                HitMeta::button(format!(
+                    "{}, {}, activate again to show live processes",
+                    a.name,
+                    app_usage_label(a, total)
+                ))
+                .role(ui::Role::ListItem)
+                .group("Recorded apps")
+                .selected(app.history_selected.as_deref() == Some(a.name.as_str())),
+            );
+        }
+        let (record, clear, export) = history_buttons(l);
+        hits.push_semantic(
+            record,
+            "history-record-toggle",
+            HitMeta::button(if app.history_enabled {
+                format!(
+                    "{}, activate to stop recording",
+                    tr(app.locale, "recording")
+                )
+            } else {
+                format!("{}, activate to record", tr(app.locale, "record_off"))
+            })
+            .role(ui::Role::ToggleButton)
+            .checked(app.history_enabled)
+            .selected(app.history_enabled),
+        );
+        hits.push_semantic(
+            clear,
+            "history-clear",
+            HitMeta::button(if app.history_clear_armed {
+                tr(app.locale, "confirm_clear_history").to_string()
+            } else {
+                tr(app.locale, "clear_history").to_string()
+            })
+            .disabled(app.history.is_empty()),
+        );
+        hits.push_semantic(
+            export,
+            "export-snapshot",
+            HitMeta::button(tr(app.locale, "export")),
+        );
     }
     if app.tab == TabChoice::Startup {
         let page = visible_count(l);
@@ -2151,6 +2405,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             match app.tab {
                 TabChoice::Resource => tr(app.locale, "filter_hint"),
                 TabChoice::Startup => tr(app.locale, "search_startup"),
+                TabChoice::History => tr(app.locale, "search_history"),
                 _ => tr(app.locale, "search_hint"),
             },
             s.x() + 38.0,
@@ -2207,6 +2462,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             tr(app.locale, "health"),
             app.health.summary_label()
         ),
+        TabChoice::History => app.history.summary_label(),
     };
     // Fitted between the search-row controls and the
     // pause/interval buttons: a long summary must not draw
@@ -2333,6 +2589,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         TabChoice::Resource => draw_resource(app, text, &mut p, &l),
         TabChoice::Startup => draw_startup(app, text, &mut p, &l),
         TabChoice::Insights => draw_insights(app, text, &mut p, &l),
+        TabChoice::History => draw_history(app, text, &mut p, &l),
     }
     if app.tab == TabChoice::Processes && app.details_open {
         draw_details(app, text, &mut p, &l);
@@ -2568,6 +2825,7 @@ fn draw_tabs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         TabChoice::Resource,
         TabChoice::Startup,
         TabChoice::Insights,
+        TabChoice::History,
     ]
     .iter()
     .enumerate()
@@ -2609,7 +2867,7 @@ fn draw_tabs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw_right(
         p,
-        &text.fit(&info, 13.0, l.table.right() - l.tabs[4].right() - 20.0),
+        &text.fit(&info, 13.0, l.table.right() - l.tabs[5].right() - 20.0),
         l.table.right(),
         l.tabs[0].center().y + 5.0,
         13.0,
@@ -3145,6 +3403,208 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         12.0,
         t.text_faint,
     );
+}
+
+/// History tab (Leap-3): recorded per-app usage + system
+/// series. Recording runs only while the app is open; gaps
+/// are counted in the summary, never interpolated.
+fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    let area = l.table;
+    panel(app, p, area, t.radius_lg);
+    let accent = if t.is_glass() { BRAND } else { t.accent };
+    text.draw(
+        p,
+        &text.fit(
+            &format!(
+                "{} — {}",
+                tr(app.locale, "usage_history"),
+                if app.history_enabled {
+                    tr(app.locale, "recording")
+                } else {
+                    tr(app.locale, "record_off")
+                }
+            ),
+            16.0,
+            area.width() - 36.0,
+        ),
+        area.x() + 18.0,
+        area.y() + 36.0,
+        16.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &text.fit(&app.history.summary_label(), 12.5, area.width() - 36.0),
+        area.x() + 18.0,
+        area.y() + 58.0,
+        12.5,
+        t.text_faint,
+    );
+    // System series graph (CPU + memory, last 120 points).
+    let graph = Rect::new(area.x() + 18.0, area.y() + 68.0, area.width() * 0.58, 74.0);
+    let pts: Vec<_> = app.history.points.iter().rev().take(120).collect();
+    let cpu: Vec<f32> = pts.iter().rev().map(|pt| pt.cpu_pct).collect();
+    let mem: Vec<f32> = pts.iter().rev().map(|pt| pt.mem_pct).collect();
+    area_graph(
+        p,
+        graph,
+        &[(cpu, accent), (mem, Color::rgb(0x4c, 0xc2, 0xff))],
+        t.border,
+    );
+    let rx = graph.right() + 18.0;
+    let rw = area.right() - rx - 18.0;
+    let stats = [
+        format!("{} {}", tr(app.locale, "cpu"), "— orange"),
+        format!("{} {}", tr(app.locale, "memory"), "— blue"),
+        format!(
+            "{} samples · {} points · {} apps",
+            app.history.total_samples,
+            app.history.points.len(),
+            app.history.apps.len()
+        ),
+        "Names only — no command lines stored".to_string(),
+        "Recording only while this app runs".to_string(),
+    ];
+    for (i, line) in stats.iter().enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, rw),
+            rx,
+            area.y() + 84.0 + i as f32 * 19.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    text.draw(
+        p,
+        &tr(app.locale, "top_consumers").to_uppercase(),
+        area.x() + 18.0,
+        area.y() + 160.0,
+        12.0,
+        t.text_muted,
+    );
+    let vis = app.visible_history();
+    if vis.is_empty() {
+        text.draw(
+            p,
+            if app.query.is_empty() {
+                tr(app.locale, "no_history")
+            } else {
+                "No recorded apps match your search."
+            },
+            area.x() + 18.0,
+            area.y() + 190.0,
+            14.0,
+            t.text_muted,
+        );
+    }
+    let total = app.history.total_cpu_secs();
+    let max_share = vis
+        .first()
+        .map(|a| a.cpu_share_pct(total))
+        .unwrap_or(0.0)
+        .max(1.0);
+    for (i, a) in vis
+        .iter()
+        .skip(app.history_scroll)
+        .take(history_visible_rows(l))
+        .enumerate()
+    {
+        let r = history_row_rect(l, i);
+        if app.history_selected.as_deref() == Some(a.name.as_str()) {
+            p.rounded_rect(r, 8.0, accent.with_alpha(40));
+            p.border(r, 8.0, 1.0, accent.with_alpha(160));
+        }
+        let label = if a.peak_instances > 1 {
+            format!("{} ×{}", a.name, a.peak_instances)
+        } else {
+            a.name.clone()
+        };
+        text.draw(
+            p,
+            &text.fit(&label, 13.5, 220.0),
+            r.x() + 8.0,
+            r.center().y + 5.0,
+            13.5,
+            t.text,
+        );
+        let bar = Rect::new(r.x() + 240.0, r.center().y - 5.0, 180.0, 10.0);
+        meter(
+            p,
+            bar,
+            (a.cpu_share_pct(total) / max_share * 100.0) as f32,
+            accent,
+            t.control,
+        );
+        text.draw_right(
+            p,
+            &text.fit(
+                &format!(
+                    "{}{}",
+                    app_usage_label(a, total),
+                    if a.io_partial { " · io partial" } else { "" }
+                ),
+                12.5,
+                r.width() - 440.0,
+            ),
+            r.right() - 8.0,
+            r.center().y + 5.0,
+            12.5,
+            t.text_muted,
+        );
+    }
+    let (record, clear, export) = history_buttons(l);
+    for (b, label, on, danger) in [
+        (
+            record,
+            if app.history_enabled {
+                tr(app.locale, "recording").to_string()
+            } else {
+                tr(app.locale, "record_off").to_string()
+            },
+            app.history_enabled,
+            false,
+        ),
+        (
+            clear,
+            if app.history_clear_armed {
+                tr(app.locale, "confirm_clear_history").to_string()
+            } else {
+                tr(app.locale, "clear_history").to_string()
+            },
+            app.history_clear_armed,
+            true,
+        ),
+        (export, tr(app.locale, "export").to_string(), false, false),
+    ] {
+        if on {
+            suite::button_surface(
+                p,
+                b,
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
+            );
+        } else {
+            p.rounded_rect(b, 10.0, t.control);
+            p.border(b, 10.0, 1.0, if danger { t.danger } else { t.border });
+        }
+        text.draw_center(
+            p,
+            &label,
+            b.center().x,
+            b.center().y + 5.0,
+            14.0,
+            if on {
+                Color::WHITE
+            } else if danger {
+                t.danger
+            } else {
+                t.text_muted
+            },
+        );
+    }
 }
 
 /// Insights tab (Leap-2): health findings at the user's
@@ -4033,6 +4493,50 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         return;
     }
+    if app.tab == TabChoice::History {
+        let detail = match app
+            .history_selected
+            .as_ref()
+            .and_then(|n| app.history.apps.get(n))
+        {
+            Some(a) => format!(
+                "{}  ·  {}  ·  io {} read / {} written{}  ·  activate again to show live processes",
+                a.name,
+                app_usage_label(a, app.history.total_cpu_secs()),
+                human_bytes(a.io_read_bytes),
+                human_bytes(a.io_write_bytes),
+                if a.io_partial { " (partial)" } else { "" }
+            ),
+            None => "Select a recorded app; recording runs only while this app is open and stores names only, never command lines.".to_string(),
+        };
+        text.draw(
+            p,
+            &text.fit(&detail, 13.0, f.width()),
+            f.x(),
+            f.y() + 18.0,
+            13.0,
+            t.text_muted,
+        );
+        let hint = if app.status.is_empty() {
+            "F6 tabs · type to search · Up/Down select · gaps are counted, never interpolated"
+                .to_string()
+        } else {
+            app.status.clone()
+        };
+        text.draw(
+            p,
+            &text.fit(&hint, 13.0, f.width()),
+            f.x(),
+            f.bottom() - 18.0,
+            13.0,
+            if app.history_clear_armed {
+                t.danger
+            } else {
+                t.text_faint
+            },
+        );
+        return;
+    }
     // Selected process detail line.
     let priority_label = app.selected.and_then(process_priority_label);
     let priority_seg = priority_label
@@ -4908,6 +5412,16 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             app.status =
                 "Insights at strict sample thresholds (live snapshot, nothing acted on)".into();
         }
+        Some("history") => {
+            app.tab = TabChoice::History;
+            app.query.clear();
+            app.history = sample_history();
+            app.history_selected = Some("crabbyfiles".into());
+            app.history_scroll = 0;
+            app.status =
+                "Sample recorded usage (screenshot state) — the live tab records while the app runs."
+                    .into();
+        }
         Some("paused") => {
             app.paused = true;
             app.status = "Paused — F5 samples once".into();
@@ -5017,6 +5531,48 @@ fn main() {
         print_once();
         return;
     }
+    if args.history || args.export_history.is_some() {
+        let history = match history_path_from_env(|k| std::env::var(k).ok()) {
+            Some(path) => match load_history(&path) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("crabby-task-manager: {e}");
+                    std::process::exit(1);
+                }
+            },
+            None => {
+                eprintln!("crabby-task-manager: usage-history recording is disabled (CRABBY_TM_HISTORY empty or no config dir)");
+                std::process::exit(1);
+            }
+        };
+        if let Some(path) = &args.export_history {
+            match open_export_new(std::path::Path::new(path)) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    if let Err(e) = f.write_all(export_history_csv(&history).as_bytes()) {
+                        eprintln!("crabby-task-manager: export {path}: {e}");
+                        std::process::exit(1);
+                    }
+                    println!("exported {} recorded apps to {path}", history.apps.len());
+                }
+                Err(e) => {
+                    eprintln!("crabby-task-manager: export {path}: {e} (never overwrites)");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if args.history {
+            println!("Usage history: {}", history.summary_label());
+            let total = history.total_cpu_secs();
+            for a in history.top("", 25) {
+                println!("{:<24} {}", a.name, app_usage_label(&a, total));
+            }
+            if history.is_empty() {
+                println!("(recording runs while the GUI is open; nothing recorded yet)");
+            }
+        }
+        return;
+    }
     if args.health || args.export_insights.is_some() {
         let mut tracker = Tracker::new();
         let snap = sample_system();
@@ -5116,6 +5672,9 @@ fn main() {
     if let Some(path) = tree_prefs_path_from_env(|k| std::env::var(k).ok()) {
         app.load_tree_prefs(path, !std::env::args().any(|a| a == "--tab"));
     }
+    if let Some(path) = history_path_from_env(|k| std::env::var(k).ok()) {
+        app.load_history_file(path);
+    }
 
     let config = WindowConfig {
         title: "Crabby Task Manager".into(),
@@ -5162,6 +5721,11 @@ fn main() {
                     let max_scroll = n.saturating_sub(page);
                     app.startup_scroll =
                         (app.startup_scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                } else if app.tab == TabChoice::History {
+                    let n = app.visible_history().len();
+                    let max_scroll = n.saturating_sub(page);
+                    app.history_scroll =
+                        (app.history_scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
                 } else {
                     let n = app.visible().len();
                     let max_scroll = n.saturating_sub(page);
@@ -6029,6 +6593,8 @@ mod tests {
         assert!(dir.join("crabby-task-manager-snapshot-2.json").exists());
         assert!(dir.join("crabby-task-manager-findings.csv").exists());
         assert!(dir.join("crabby-task-manager-findings-2.csv").exists());
+        assert!(dir.join("crabby-task-manager-history.csv").exists());
+        assert!(dir.join("crabby-task-manager-history-2.csv").exists());
         assert!(app.status.contains("Exported"), "{}", app.status);
         let _ = std::fs::remove_dir_all(&dir);
         // Sort/tab prefs round-trip through the real file.
@@ -6078,13 +6644,49 @@ mod tests {
         app.activate(&format!("finding:{pid}"));
         assert_eq!(app.tab, TabChoice::Processes);
         assert_eq!(app.selected, Some(pid));
-        // F6 cycles through all five tabs and back.
+        // F6 cycles through all six tabs and back.
         let mut seen = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..6 {
             app.handle_key(Key::F(6), Modifiers::NONE, 10);
             seen.push(app.tab);
         }
         assert!(seen.contains(&TabChoice::Insights));
+        assert!(seen.contains(&TabChoice::History));
         assert_eq!(app.tab, TabChoice::Processes);
+    }
+
+    #[test]
+    fn history_tab_record_clear_and_jump() {
+        let mut app = synthetic_app(3);
+        apply_render_state(&mut app, Some("history"));
+        assert_eq!(app.tab, TabChoice::History);
+        assert_eq!(app.history.apps.len(), 5);
+        assert!(app.status.contains("Sample recorded usage"));
+        // Record toggle flips and persists via prefs struct.
+        app.activate("history-record-toggle");
+        assert!(!app.history_enabled);
+        app.activate("history-record-toggle");
+        assert!(app.history_enabled);
+        // Clear is two-step: first arms, second clears.
+        app.activate("history-clear");
+        assert!(app.history_clear_armed);
+        assert_eq!(app.history.apps.len(), 5);
+        app.activate("history-clear");
+        assert!(app.history.is_empty());
+        // Selecting a recorded app, then activating again,
+        // jumps to the live process search.
+        apply_render_state(&mut app, Some("history"));
+        app.activate("history-app:rustc");
+        assert_eq!(app.history_selected.as_deref(), Some("rustc"));
+        app.activate("history-app:rustc");
+        assert_eq!(app.tab, TabChoice::Processes);
+        assert_eq!(app.query, "rustc");
+        // Keyboard selection on the History tab.
+        app.tab = TabChoice::History;
+        app.query.clear();
+        app.search_focus = true;
+        app.history_selected = None;
+        app.handle_key(Key::Down, Modifiers::NONE, 10);
+        assert!(app.history_selected.is_some());
     }
 }

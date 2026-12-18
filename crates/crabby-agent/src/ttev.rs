@@ -683,6 +683,11 @@ impl SemanticApp for TaskManagerApp {
             ]))),
             "process_tree" => Some(read(schema(&[("pid", "integer", true)]))),
             "resource_summary" => Some(read(schema(&[]))),
+            "usage_history" => Some(read(schema(&[
+                ("query", "string", false),
+                ("limit", "integer", false),
+            ]))),
+            "history_series" => Some(read(schema(&[("limit", "integer", false)]))),
             "read_cmdline" => Some(sensitive_read(schema(&[("pid", "integer", true)]))),
             "refresh" => Some(control(schema(&[("dt_secs", "number", false)]))),
             "kill_process" => Some(destructive(schema(&[
@@ -750,6 +755,12 @@ impl SemanticApp for TaskManagerApp {
                 format!("Read subtree rollup for pid {}", arg_u64(args, "pid")?)
             }
             "resource_summary" => "Read network/disk rates and pressure (read-only)".into(),
+            "usage_history" => {
+                "Read recorded per-app usage history (names only, read-only)".into()
+            }
+            "history_series" => {
+                "Read recorded system CPU/memory/load series (read-only)".into()
+            }
             "list_startup_apps" => {
                 "List startup apps (Exec lines only with the cmdline capability)".into()
             }
@@ -1000,6 +1011,85 @@ impl SemanticApp for TaskManagerApp {
                     ("cpu_pressure_pct", opt_f32(r.cpu_pressure_pct)),
                     ("mem_pressure_pct", opt_f32(r.mem_pressure_pct)),
                     ("io_pressure_pct", opt_f32(r.io_pressure_pct)),
+                ])))
+            }
+            "usage_history" => {
+                let h = self
+                    .api
+                    .usage_history(
+                        opt_str(args, "query"),
+                        opt_usize(args, "limit").unwrap_or(usize::MAX),
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("available", Json::Bool(h.available)),
+                    (
+                        "note",
+                        h.note.as_ref().map(|n| Json::s(n)).unwrap_or(Json::Null),
+                    ),
+                    ("total_samples", Json::Num(h.total_samples as f64)),
+                    ("gap_count", Json::Num(h.gap_count as f64)),
+                    ("total_cpu_secs", Json::Num(h.total_cpu_secs)),
+                    (
+                        "apps",
+                        Json::Arr(
+                            h.apps
+                                .iter()
+                                .map(|a| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(&a.name)),
+                                        ("samples", Json::Num(a.samples as f64)),
+                                        ("cpu_secs", Json::Num(a.cpu_secs)),
+                                        (
+                                            "cpu_share_pct",
+                                            Json::Num(a.cpu_share_pct(h.total_cpu_secs)),
+                                        ),
+                                        ("peak_cpu_pct", Json::Num(a.peak_cpu_pct as f64)),
+                                        ("peak_rss_kb", Json::Num(a.peak_rss_kb as f64)),
+                                        ("last_rss_kb", Json::Num(a.last_rss_kb as f64)),
+                                        ("peak_instances", Json::Num(a.peak_instances as f64)),
+                                        ("io_read_bytes", Json::Num(a.io_read_bytes as f64)),
+                                        ("io_write_bytes", Json::Num(a.io_write_bytes as f64)),
+                                        ("io_partial", Json::Bool(a.io_partial)),
+                                        ("first_seen_unix", Json::Num(a.first_seen_unix as f64)),
+                                        ("last_seen_unix", Json::Num(a.last_seen_unix as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])))
+            }
+            "history_series" => {
+                let h = self
+                    .api
+                    .history_series(opt_usize(args, "limit").unwrap_or(usize::MAX))
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("available", Json::Bool(h.available)),
+                    (
+                        "note",
+                        h.note.as_ref().map(|n| Json::s(n)).unwrap_or(Json::Null),
+                    ),
+                    ("total_samples", Json::Num(h.total_samples as f64)),
+                    ("gap_count", Json::Num(h.gap_count as f64)),
+                    (
+                        "points",
+                        Json::Arr(
+                            h.points
+                                .iter()
+                                .map(|pt| {
+                                    Json::obj(vec![
+                                        ("at_unix", Json::Num(pt.at_unix as f64)),
+                                        ("cpu_pct", Json::Num(pt.cpu_pct as f64)),
+                                        ("mem_pct", Json::Num(pt.mem_pct as f64)),
+                                        ("load1", Json::Num(pt.load1 as f64)),
+                                        ("processes", Json::Num(pt.processes as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
                 ])))
             }
             "read_cmdline" => {
@@ -2188,22 +2278,6 @@ impl SemanticApp for ImageViewerApp {
                 ("vignette", "number", false),
                 ("reset", "boolean", false),
             ]))),
-            "find_duplicates" => Some(sensitive_read(schema(&[(
-                "max_distance",
-                "integer",
-                false,
-            )]))),
-            "batch_export" => Some(destructive(schema(&[
-                ("scope", "string", false),
-                ("format", "string", false),
-                ("max_dim", "integer", false),
-                ("jpeg_quality", "integer", false),
-            ]))),
-            "contact_sheet" => Some(destructive(schema(&[
-                ("format", "string", false),
-                ("jpeg_quality", "integer", false),
-                ("columns", "integer", false),
-            ]))),
             // Without a host-wired shared clipboard history the
             // verb is honestly unavailable in this host.
             "copy_to_clipboard" if has_clipboard => {
@@ -2255,18 +2329,6 @@ impl SemanticApp for ImageViewerApp {
                     .map(|i| i.to_string())
                     .unwrap_or_else(|| "current".into())
             ),
-            "find_duplicates" => {
-                "Scan gallery for duplicate groups with keeper recommendation (sensitive, audited; deletes nothing)"
-                    .into()
-            }
-            "batch_export" => format!(
-                "Batch-export gallery photos (scope {}) to a crabby-export subfolder; new files only, originals untouched",
-                args.get("scope").and_then(Json::as_str).unwrap_or("all")
-            ),
-            "contact_sheet" => {
-                "Write a labelled contact sheet of the gallery to a crabby-export subfolder; new file only"
-                    .into()
-            }
             "copy_to_clipboard" => format!(
                 "Copy path of image {} to the clipboard history",
                 opt_usize(args, "index")
@@ -2792,125 +2854,6 @@ impl SemanticApp for ImageViewerApp {
                     ]),
                 )
             }
-            "find_duplicates" => {
-                let scan = self
-                    .api
-                    .find_duplicates(opt_usize(args, "max_distance").map(|n| n as u32), now)
-                    .map_err(classify)?;
-                let groups: Vec<Json> = scan
-                    .groups
-                    .iter()
-                    .map(|g| {
-                        Json::obj(vec![
-                            (
-                                "members",
-                                Json::Arr(g.members.iter().map(|i| Json::Num(*i as f64)).collect()),
-                            ),
-                            ("keeper", Json::Num(g.keeper as f64)),
-                            ("kind", Json::s(g.kind.label())),
-                            ("max_distance", Json::Num(g.max_distance as f64)),
-                            ("reclaimable_bytes", Json::Num(g.reclaimable_bytes as f64)),
-                        ])
-                    })
-                    .collect();
-                Ok(CallOutcome::read(Json::obj(vec![
-                    ("groups", Json::Arr(groups)),
-                    ("group_count", Json::Num(scan.groups.len() as f64)),
-                    (
-                        "reclaimable_bytes",
-                        Json::Num(scan.reclaimable_bytes() as f64),
-                    ),
-                    ("scanned", Json::Num(scan.facts.len() as f64)),
-                    ("unreadable", Json::Num(scan.failures.len() as f64)),
-                ])))
-            }
-            "batch_export" | "contact_sheet" => {
-                // Writes land beside the gallery photos: confine
-                // the gallery folder to the host write roots.
-                let first = self
-                    .api
-                    .list_images(1)
-                    .map_err(classify)?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| BusError::NotFound {
-                        reason: "no gallery open".into(),
-                    })?;
-                let base = Path::new(&first.path)
-                    .parent()
-                    .map(|d| d.to_path_buf())
-                    .unwrap_or_default();
-                confine_existing(&base, &self.write_roots, "viewer batch export")?;
-                let format = match args.get("format").and_then(Json::as_str) {
-                    None | Some("jpg") | Some("jpeg") => crabby_image_viewer::ExportFormat::Jpeg,
-                    Some("png") => crabby_image_viewer::ExportFormat::Png,
-                    Some("ppm") => crabby_image_viewer::ExportFormat::Ppm,
-                    Some("bmp") => crabby_image_viewer::ExportFormat::Bmp,
-                    Some("qoi") => crabby_image_viewer::ExportFormat::Qoi,
-                    Some(other) => {
-                        return Err(BusError::InvalidInput {
-                            reason: format!("unknown export format {other:?}"),
-                        })
-                    }
-                };
-                let settings = crabby_image_viewer::BatchSettings {
-                    format,
-                    max_dim: opt_usize(args, "max_dim").unwrap_or(2048) as u32,
-                    jpeg_quality: opt_usize(args, "jpeg_quality").unwrap_or(90) as u8,
-                    scope: match args.get("scope").and_then(Json::as_str) {
-                        None | Some("all") => crabby_image_viewer::BatchScope::All,
-                        Some("keepers") => crabby_image_viewer::BatchScope::Keepers,
-                        Some(other) => {
-                            return Err(BusError::InvalidInput {
-                                reason: format!(
-                                    "unknown batch scope {other:?} (all|keepers; favorites is GUI-only)"
-                                ),
-                            })
-                        }
-                    },
-                    contact_cols: opt_usize(args, "columns").unwrap_or(4) as u32,
-                }
-                .clamped();
-                if action == "batch_export" {
-                    let report = self
-                        .api
-                        .batch_export(settings, confirmed, now)
-                        .map_err(classify)?;
-                    let written: Vec<Json> = report
-                        .written
-                        .iter()
-                        .map(|p| Json::s(p.to_string_lossy()))
-                        .collect();
-                    undoable(
-                        Json::obj(vec![
-                            ("written", Json::Arr(written.clone())),
-                            ("written_count", Json::Num(report.written.len() as f64)),
-                            (
-                                "failures",
-                                Json::Arr(report.failures.iter().map(|f| Json::s(f)).collect()),
-                            ),
-                        ]),
-                        format!("Delete {} exported copies", report.written.len()),
-                        Json::obj(vec![
-                            ("op", Json::s("delete_exports")),
-                            ("paths", Json::Arr(written)),
-                        ]),
-                    )
-                } else {
-                    let out = self
-                        .api
-                        .contact_sheet(settings, confirmed, now)
-                        .map_err(classify)?;
-                    undoable(
-                        Json::obj(vec![("path", Json::s(out.to_string_lossy()))]),
-                        "Delete the contact sheet".into(),
-                        Json::obj(vec![
-                            ("op", Json::s("delete_exports")),
-                            ("paths", Json::Arr(vec![Json::s(out.to_string_lossy())])),
-                        ]),
-                    )
-                }
-            }
             "copy_to_clipboard" => {
                 let Some(clipboard) = self.clipboard.clone() else {
                     return Err(BusError::Unavailable {
@@ -3075,26 +3018,6 @@ impl SemanticApp for ImageViewerApp {
                     ("index", Json::Num(index as f64)),
                     ("path", Json::s(expected_path)),
                 ]))
-            }
-            Some("delete_exports") => {
-                let paths = match token.payload.get("paths") {
-                    Some(Json::Arr(items)) => items
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect::<Vec<_>>(),
-                    _ => Vec::new(),
-                };
-                let mut deleted = 0usize;
-                for raw in &paths {
-                    // Only files this verb wrote, still inside
-                    // the write roots, are removed.
-                    let confined =
-                        confine_existing(Path::new(raw), &self.write_roots, "viewer export undo")?;
-                    if std::fs::remove_file(&confined).is_ok() {
-                        deleted += 1;
-                    }
-                }
-                Ok(Json::obj(vec![("deleted", Json::Num(deleted as f64))]))
             }
             Some("delete_clipboard_entry") => {
                 let Some(clipboard) = self.clipboard.clone() else {
