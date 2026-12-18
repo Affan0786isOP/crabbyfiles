@@ -1,0 +1,1239 @@
+//! Interchange codecs + metadata depth (Paint Leap-7).
+//!
+//! The crate already exports PNG (shared suite-ui encoder) and
+//! BMP, and imports through the engine decoder. What was
+//! missing is the long tail paint tools are expected to speak
+//! without a decoder dependency, plus any way to *inspect*
+//! metadata in files the user already has:
+//!
+//! - **QOI** ([`encode_qoi`]/[`decode_qoi`]): the Quite OK
+//!   Image format, full spec (index/diff/luma/run/RGB/RGBA
+//!   ops), alpha-aware, with hostile-header guards.
+//! - **TGA** ([`encode_tga`]/[`decode_tga`]): uncompressed
+//!   and RLE true-colour (24/32bpp) and greyscale (8bpp),
+//!   all four origin corners, colour-mapped files refused
+//!   with a clear error rather than mis-decoded.
+//! - **Netpbm** ([`encode_ppm`]/[`decode_netpbm`]): P6/P5
+//!   binary and P3/P2 ASCII, P4/P1 bitmaps on decode,
+//!   comments, 16-bit maxval scaling, `#` comment handling
+//!   and whitespace rules per spec.
+//! - **PNG metadata** ([`parse_png_metadata`]): chunk walk
+//!   with CRC verification, `tEXt`/`iTXt` (uncompressed)
+//!   text, `pHYs` physical dimensions -> DPI, `gAMA`,
+//!   `cHRM`, `sRGB` rendering intent, `tIME`, `iCCP`
+//!   profile name presence, `eXIf` presence/size. No image
+//!   data is decoded; this is an inspector.
+//! - **Format sniffing** ([`sniff_format`]) by magic bytes
+//!   for the formats above plus PNG/BMP/JPEG/GIF/WebP, and a
+//!   unified [`decode_interchange`] dispatch for the three
+//!   decoders implemented here.
+//!
+//! Hostile-input rules throughout (matching `imaging` /
+//! `pro_tools`): input byte length is capped before parsing,
+//! dimensions are checked in `u64` against
+//! [`MAX_CANVAS_DIM`] and a pixel-count cap before any
+//! allocation, every read is bounds-checked, RLE/run lengths
+//! can never write past the pixel buffer, and text metadata
+//! is capped in count and per-entry length with control
+//! characters stripped. Nothing here panics on hostile
+//! input; failures are `Err(String)` with a stable message.
+
+use crate::canvas::{Canvas, MAX_CANVAS_DIM};
+use crate::imaging::is_consistent_canvas;
+
+/// Largest input one decoder/inspector will look at. A
+/// 8192x8192 RGBA QOI/TGA worst case is ~256 MiB raw, but
+/// interchange files that large are not paint documents;
+/// 64 MiB keeps a hostile file from forcing huge scans.
+pub const MAX_CODEC_BYTES: usize = 64 * 1024 * 1024;
+/// Largest pixel count one decode will allocate
+/// (4096x4096), matching the resample cap in `imaging`.
+pub const MAX_CODEC_PIXELS: u64 = 16_777_216;
+/// Most text entries retained from PNG metadata.
+pub const MAX_PNG_TEXT_ENTRIES: usize = 64;
+/// Longest retained PNG text key/value (chars, after
+/// sanitising); longer values are truncated, not refused,
+/// because the rest of the metadata is still useful.
+pub const MAX_PNG_TEXT_CHARS: usize = 1024;
+/// Most PNG chunks walked before the inspector stops
+/// (a real PNG has dozens; thousands is a hostile file).
+pub const MAX_PNG_CHUNKS: usize = 4096;
+
+fn check_canvas(canvas: &Canvas) -> Result<(), String> {
+    if is_consistent_canvas(canvas) {
+        Ok(())
+    } else {
+        Err("canvas dimensions do not match its pixel buffer".into())
+    }
+}
+
+fn check_dims(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err("image has a zero dimension".into());
+    }
+    if width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+        return Err(format!(
+            "image dimension {width}x{height} exceeds the {MAX_CANVAS_DIM}px canvas cap"
+        ));
+    }
+    let pixels = width as u64 * height as u64;
+    if pixels > MAX_CODEC_PIXELS {
+        return Err(format!(
+            "image {width}x{height} exceeds the {MAX_CODEC_PIXELS}-pixel decode cap"
+        ));
+    }
+    Ok(pixels as usize)
+}
+
+fn check_input(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > MAX_CODEC_BYTES {
+        return Err(format!(
+            "input of {} bytes exceeds the {MAX_CODEC_BYTES}-byte codec cap",
+            bytes.len()
+        ));
+    }
+    Ok(())
+}
+
+fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+}
+
+fn channels(px: u32) -> (u8, u8, u8, u8) {
+    (
+        (px >> 24) as u8,
+        (px >> 16) as u8,
+        (px >> 8) as u8,
+        px as u8,
+    )
+}
+
+/// Image formats recognisable by magic bytes. Sniffing is
+/// identification only: JPEG/GIF/WebP still go through the
+/// engine decoder (`canvas::decode_to_canvas`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Bmp,
+    Qoi,
+    Tga,
+    Netpbm,
+    Jpeg,
+    Gif,
+    WebP,
+    Unknown,
+}
+
+impl ImageFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "png",
+            ImageFormat::Bmp => "bmp",
+            ImageFormat::Qoi => "qoi",
+            ImageFormat::Tga => "tga",
+            ImageFormat::Netpbm => "netpbm",
+            ImageFormat::Jpeg => "jpeg",
+            ImageFormat::Gif => "gif",
+            ImageFormat::WebP => "webp",
+            ImageFormat::Unknown => "unknown",
+        }
+    }
+    /// Whether [`decode_interchange`] can decode it here.
+    pub fn decodable_here(self) -> bool {
+        matches!(
+            self,
+            ImageFormat::Qoi | ImageFormat::Tga | ImageFormat::Netpbm
+        )
+    }
+}
+
+/// Identify a file by magic bytes. TGA has no magic, so it is
+/// recognised structurally (plausible header + exact length
+/// for uncompressed data, or a footer signature); a random
+/// buffer is `Unknown`, never guessed as TGA.
+pub fn sniff_format(bytes: &[u8]) -> ImageFormat {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return ImageFormat::Png;
+    }
+    if bytes.starts_with(b"qoif") {
+        return ImageFormat::Qoi;
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return ImageFormat::Jpeg;
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return ImageFormat::Gif;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return ImageFormat::WebP;
+    }
+    if bytes.len() >= 3
+        && bytes[0] == b'P'
+        && (b'1'..=b'6').contains(&bytes[1])
+        && bytes[2].is_ascii_whitespace()
+    {
+        return ImageFormat::Netpbm;
+    }
+    if bytes.starts_with(b"BM") && bytes.len() >= 14 {
+        // BMP: reserved bytes must be zero and the data
+        // offset must lie inside the file.
+        let offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+        if bytes[6..10] == [0, 0, 0, 0] && offset >= 14 && offset <= bytes.len() {
+            return ImageFormat::Bmp;
+        }
+    }
+    if looks_like_tga(bytes) {
+        return ImageFormat::Tga;
+    }
+    ImageFormat::Unknown
+}
+
+fn looks_like_tga(bytes: &[u8]) -> bool {
+    if bytes.len() < 18 {
+        return false;
+    }
+    // TGA 2.0 footer signature.
+    if bytes.len() >= 26 && &bytes[bytes.len() - 18..bytes.len() - 1] == b"TRUEVISION-XFILE" {
+        return true;
+    }
+    let id_len = bytes[0] as usize;
+    let cmap_type = bytes[1];
+    let image_type = bytes[2];
+    if cmap_type > 1 || !matches!(image_type, 1 | 2 | 3 | 9 | 10 | 11) {
+        return false;
+    }
+    let width = u16::from_le_bytes([bytes[12], bytes[13]]) as usize;
+    let height = u16::from_le_bytes([bytes[14], bytes[15]]) as usize;
+    let bpp = bytes[16] as usize;
+    if width == 0 || height == 0 || !matches!(bpp, 8 | 16 | 24 | 32) {
+        return false;
+    }
+    if matches!(image_type, 2 | 10) && !matches!(bpp, 24 | 32) {
+        return false;
+    }
+    if matches!(image_type, 3 | 11) && bpp != 8 {
+        return false;
+    }
+    // Uncompressed: exact length is strong evidence.
+    if matches!(image_type, 2 | 3) && cmap_type == 0 {
+        let want = 18usize
+            .checked_add(id_len)
+            .and_then(|n| n.checked_add(width.checked_mul(height)?.checked_mul(bpp / 8)?));
+        return want == Some(bytes.len());
+    }
+    false
+}
+
+/// Decode QOI/TGA/Netpbm by sniffing; other formats get a
+/// clear "use the engine decoder" error naming the format.
+pub fn decode_interchange(bytes: &[u8]) -> Result<Canvas, String> {
+    check_input(bytes)?;
+    match sniff_format(bytes) {
+        ImageFormat::Qoi => decode_qoi(bytes),
+        ImageFormat::Tga => decode_tga(bytes),
+        ImageFormat::Netpbm => decode_netpbm(bytes),
+        other => Err(format!(
+            "{} input is not decoded by the interchange codecs; use the engine decoder",
+            other.label()
+        )),
+    }
+}
+
+// ---------------------------------------------------------------- QOI
+
+const QOI_MAGIC: &[u8; 4] = b"qoif";
+const QOI_END: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1];
+
+fn qoi_hash(r: u8, g: u8, b: u8, a: u8) -> usize {
+    (r as usize * 3 + g as usize * 5 + b as usize * 7 + a as usize * 11) % 64
+}
+
+/// Encode as QOI. Channels byte is 4 when any pixel is not
+/// fully opaque, else 3; colours space byte is 0 (sRGB).
+pub fn encode_qoi(canvas: &Canvas) -> Result<Vec<u8>, String> {
+    check_canvas(canvas)?;
+    let has_alpha = canvas.pixels.iter().any(|&px| px >> 24 != 0xff);
+    let mut out = Vec::with_capacity(canvas.pixels.len() / 2 + 22);
+    out.extend_from_slice(QOI_MAGIC);
+    out.extend_from_slice(&canvas.width.to_be_bytes());
+    out.extend_from_slice(&canvas.height.to_be_bytes());
+    out.push(if has_alpha { 4 } else { 3 });
+    out.push(0);
+    let mut index = [0u32; 64];
+    let mut prev = argb(0xff, 0, 0, 0);
+    let mut run: u32 = 0;
+    let n = canvas.pixels.len();
+    for (i, &px) in canvas.pixels.iter().enumerate() {
+        if px == prev {
+            run += 1;
+            if run == 62 || i + 1 == n {
+                out.push(0xc0 | (run as u8 - 1));
+                run = 0;
+            }
+            continue;
+        }
+        if run > 0 {
+            out.push(0xc0 | (run as u8 - 1));
+            run = 0;
+        }
+        let (a, r, g, b) = channels(px);
+        let slot = qoi_hash(r, g, b, a);
+        if index[slot] == px {
+            out.push(slot as u8);
+        } else {
+            index[slot] = px;
+            let (pa, pr, pg, pb) = channels(prev);
+            if a == pa {
+                let dr = r.wrapping_sub(pr) as i8;
+                let dg = g.wrapping_sub(pg) as i8;
+                let db = b.wrapping_sub(pb) as i8;
+                let dr_dg = dr.wrapping_sub(dg);
+                let db_dg = db.wrapping_sub(dg);
+                if (-2..=1).contains(&dr) && (-2..=1).contains(&dg) && (-2..=1).contains(&db) {
+                    out.push(
+                        0x40 | (((dr + 2) as u8) << 4) | (((dg + 2) as u8) << 2) | ((db + 2) as u8),
+                    );
+                } else if (-32..=31).contains(&dg)
+                    && (-8..=7).contains(&dr_dg)
+                    && (-8..=7).contains(&db_dg)
+                {
+                    out.push(0x80 | (dg + 32) as u8);
+                    out.push((((dr_dg + 8) as u8) << 4) | ((db_dg + 8) as u8));
+                } else {
+                    out.push(0xfe);
+                    out.extend_from_slice(&[r, g, b]);
+                }
+            } else {
+                out.push(0xff);
+                out.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        prev = px;
+    }
+    out.extend_from_slice(&QOI_END);
+    Ok(out)
+}
+
+/// Decode QOI. The end marker is required (truncated files
+/// are refused, not padded), run lengths cannot overrun the
+/// declared pixel count, and trailing bytes after the end
+/// marker are refused so concatenated junk is not silent.
+pub fn decode_qoi(bytes: &[u8]) -> Result<Canvas, String> {
+    check_input(bytes)?;
+    if bytes.len() < 14 + 8 || &bytes[0..4] != QOI_MAGIC {
+        return Err("not a QOI file (bad magic or truncated header)".into());
+    }
+    let width = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let height = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let channels_byte = bytes[12];
+    if channels_byte != 3 && channels_byte != 4 {
+        return Err(format!("QOI channels byte {channels_byte} is not 3 or 4"));
+    }
+    if bytes[13] > 1 {
+        return Err(format!("QOI colorspace byte {} is not 0 or 1", bytes[13]));
+    }
+    let count = check_dims(width, height)?;
+    if !bytes.ends_with(&QOI_END) {
+        return Err("QOI stream is missing its end marker (truncated?)".into());
+    }
+    let body = &bytes[14..bytes.len() - 8];
+    let mut pixels = Vec::with_capacity(count);
+    let mut index = [0u32; 64];
+    let mut px = argb(0xff, 0, 0, 0);
+    let mut i = 0usize;
+    while pixels.len() < count {
+        let Some(&tag) = body.get(i) else {
+            return Err("QOI stream ended before all pixels were decoded".into());
+        };
+        i += 1;
+        if tag == 0xfe {
+            let rgb = body.get(i..i + 3).ok_or("QOI RGB op is truncated")?;
+            px = argb((px >> 24) as u8, rgb[0], rgb[1], rgb[2]);
+            i += 3;
+            index[qoi_hash(rgb[0], rgb[1], rgb[2], (px >> 24) as u8)] = px;
+            pixels.push(px);
+        } else if tag == 0xff {
+            let rgba = body.get(i..i + 4).ok_or("QOI RGBA op is truncated")?;
+            px = argb(rgba[3], rgba[0], rgba[1], rgba[2]);
+            i += 4;
+            index[qoi_hash(rgba[0], rgba[1], rgba[2], rgba[3])] = px;
+            pixels.push(px);
+        } else if tag & 0xc0 == 0x00 {
+            px = index[tag as usize];
+            pixels.push(px);
+        } else if tag & 0xc0 == 0x40 {
+            let (a, r, g, b) = channels(px);
+            let dr = ((tag >> 4) & 0x03) as i8 - 2;
+            let dg = ((tag >> 2) & 0x03) as i8 - 2;
+            let db = (tag & 0x03) as i8 - 2;
+            px = argb(
+                a,
+                r.wrapping_add(dr as u8),
+                g.wrapping_add(dg as u8),
+                b.wrapping_add(db as u8),
+            );
+            let (_, r, g, b) = channels(px);
+            index[qoi_hash(r, g, b, a)] = px;
+            pixels.push(px);
+        } else if tag & 0xc0 == 0x80 {
+            let second = *body.get(i).ok_or("QOI luma op is truncated")?;
+            i += 1;
+            let dg = (tag & 0x3f) as i8 - 32;
+            let dr = dg + ((second >> 4) as i8 - 8);
+            let db = dg + ((second & 0x0f) as i8 - 8);
+            let (a, r, g, b) = channels(px);
+            px = argb(
+                a,
+                r.wrapping_add(dr as u8),
+                g.wrapping_add(dg as u8),
+                b.wrapping_add(db as u8),
+            );
+            let (_, r, g, b) = channels(px);
+            index[qoi_hash(r, g, b, a)] = px;
+            pixels.push(px);
+        } else {
+            // Run: 1..=62 repeats of the previous pixel.
+            let run = (tag & 0x3f) as usize + 1;
+            if pixels.len() + run > count {
+                return Err("QOI run overruns the declared pixel count".into());
+            }
+            for _ in 0..run {
+                pixels.push(px);
+            }
+        }
+    }
+    if i != body.len() {
+        return Err("QOI stream has trailing ops after the last pixel".into());
+    }
+    Canvas::from_pixels(width, height, pixels)
+        .ok_or_else(|| "decoded QOI geometry is inconsistent".into())
+}
+
+// ---------------------------------------------------------------- TGA
+
+/// Encode as uncompressed true-colour TGA (32bpp when the
+/// canvas has alpha, else 24bpp), top-left origin.
+pub fn encode_tga(canvas: &Canvas) -> Result<Vec<u8>, String> {
+    check_canvas(canvas)?;
+    if canvas.width > u16::MAX as u32 || canvas.height > u16::MAX as u32 {
+        return Err("canvas exceeds TGA's 16-bit dimension fields".into());
+    }
+    let has_alpha = canvas.pixels.iter().any(|&px| px >> 24 != 0xff);
+    let bpp: u8 = if has_alpha { 32 } else { 24 };
+    let mut out = Vec::with_capacity(18 + canvas.pixels.len() * (bpp as usize / 8));
+    out.extend_from_slice(&[
+        0, // id length
+        0, // no colour map
+        2, // uncompressed true-colour
+        0, 0, 0, 0, 0, // colour map spec
+        0, 0, 0, 0, // x/y origin
+    ]);
+    out.extend_from_slice(&(canvas.width as u16).to_le_bytes());
+    out.extend_from_slice(&(canvas.height as u16).to_le_bytes());
+    out.push(bpp);
+    out.push(if has_alpha { 0x28 } else { 0x20 }); // top origin + alpha bits
+    for &px in &canvas.pixels {
+        let (a, r, g, b) = channels(px);
+        out.extend_from_slice(&[b, g, r]);
+        if has_alpha {
+            out.push(a);
+        }
+    }
+    Ok(out)
+}
+
+/// Decode TGA types 2/3 (uncompressed) and 10/11 (RLE),
+/// 24/32bpp true-colour and 8bpp greyscale, honouring all
+/// four origin corners. Colour-mapped (1/9) and 16bpp
+/// files are refused explicitly.
+pub fn decode_tga(bytes: &[u8]) -> Result<Canvas, String> {
+    check_input(bytes)?;
+    if bytes.len() < 18 {
+        return Err("TGA file is shorter than its 18-byte header".into());
+    }
+    let id_len = bytes[0] as usize;
+    let cmap_type = bytes[1];
+    let image_type = bytes[2];
+    if cmap_type != 0 {
+        return Err("colour-mapped TGA files are not supported".into());
+    }
+    if !matches!(image_type, 2 | 3 | 10 | 11) {
+        return Err(format!("TGA image type {image_type} is not supported"));
+    }
+    let width = u16::from_le_bytes([bytes[12], bytes[13]]) as u32;
+    let height = u16::from_le_bytes([bytes[14], bytes[15]]) as u32;
+    let bpp = bytes[16];
+    let descriptor = bytes[17];
+    let bytes_per_px = match (image_type, bpp) {
+        (2 | 10, 24) => 3usize,
+        (2 | 10, 32) => 4usize,
+        (3 | 11, 8) => 1usize,
+        _ => {
+            return Err(format!(
+                "TGA type {image_type} at {bpp}bpp is not supported"
+            ))
+        }
+    };
+    let count = check_dims(width, height)?;
+    let start = 18usize
+        .checked_add(id_len)
+        .filter(|&s| s <= bytes.len())
+        .ok_or("TGA image ID overruns the file")?;
+    let data = &bytes[start..];
+    let mut raw: Vec<u32> = Vec::with_capacity(count);
+    let read_px = |chunk: &[u8]| -> u32 {
+        match bytes_per_px {
+            1 => argb(0xff, chunk[0], chunk[0], chunk[0]),
+            3 => argb(0xff, chunk[2], chunk[1], chunk[0]),
+            _ => argb(chunk[3], chunk[2], chunk[1], chunk[0]),
+        }
+    };
+    if matches!(image_type, 2 | 3) {
+        let want = count.checked_mul(bytes_per_px).ok_or("TGA size overflow")?;
+        if data.len() < want {
+            return Err("TGA pixel data is truncated".into());
+        }
+        // A TGA 2.0 footer (26 bytes) may follow; anything
+        // else trailing is refused.
+        let trailing = data.len() - want;
+        if trailing != 0 && trailing != 26 {
+            return Err(format!("TGA has {trailing} unexpected trailing bytes"));
+        }
+        for chunk in data[..want].chunks_exact(bytes_per_px) {
+            raw.push(read_px(chunk));
+        }
+    } else {
+        let mut i = 0usize;
+        while raw.len() < count {
+            let Some(&packet) = data.get(i) else {
+                return Err("TGA RLE stream ended early".into());
+            };
+            i += 1;
+            let n = (packet & 0x7f) as usize + 1;
+            if raw.len() + n > count {
+                return Err("TGA RLE packet overruns the declared pixel count".into());
+            }
+            if packet & 0x80 != 0 {
+                let chunk = data
+                    .get(i..i + bytes_per_px)
+                    .ok_or("TGA RLE run pixel is truncated")?;
+                let px = read_px(chunk);
+                i += bytes_per_px;
+                raw.resize(raw.len() + n, px);
+            } else {
+                let want = n * bytes_per_px;
+                let chunk = data
+                    .get(i..i + want)
+                    .ok_or("TGA RLE raw packet is truncated")?;
+                for c in chunk.chunks_exact(bytes_per_px) {
+                    raw.push(read_px(c));
+                }
+                i += want;
+            }
+        }
+        let trailing = data.len() - i;
+        if trailing != 0 && trailing != 26 {
+            return Err(format!("TGA RLE stream has {trailing} trailing bytes"));
+        }
+    }
+    // Origin: bit 5 = top, bit 4 = right. Normalise to
+    // top-left row order.
+    let top = descriptor & 0x20 != 0;
+    let right = descriptor & 0x10 != 0;
+    let (w, h) = (width as usize, height as usize);
+    let mut pixels = vec![0u32; count];
+    for row in 0..h {
+        let src_row = if top { row } else { h - 1 - row };
+        for col in 0..w {
+            let src_col = if right { w - 1 - col } else { col };
+            pixels[row * w + col] = raw[src_row * w + src_col];
+        }
+    }
+    Canvas::from_pixels(width, height, pixels)
+        .ok_or_else(|| "decoded TGA geometry is inconsistent".into())
+}
+
+// ------------------------------------------------------------- Netpbm
+
+/// Encode as binary PPM (P6, maxval 255). Alpha is dropped
+/// (PPM has none); callers flatten first if that matters.
+pub fn encode_ppm(canvas: &Canvas) -> Result<Vec<u8>, String> {
+    check_canvas(canvas)?;
+    let mut out = format!("P6\n{} {}\n255\n", canvas.width, canvas.height).into_bytes();
+    out.reserve(canvas.pixels.len() * 3);
+    for &px in &canvas.pixels {
+        let (_, r, g, b) = channels(px);
+        out.extend_from_slice(&[r, g, b]);
+    }
+    Ok(out)
+}
+
+/// Encode as binary PGM (P5) from Rec.601 luma.
+pub fn encode_pgm(canvas: &Canvas) -> Result<Vec<u8>, String> {
+    check_canvas(canvas)?;
+    let mut out = format!("P5\n{} {}\n255\n", canvas.width, canvas.height).into_bytes();
+    out.reserve(canvas.pixels.len());
+    for &px in &canvas.pixels {
+        let (_, r, g, b) = channels(px);
+        out.push(((r as u32 * 299 + g as u32 * 587 + b as u32 * 114 + 500) / 1000) as u8);
+    }
+    Ok(out)
+}
+
+struct NetpbmHeader<'a> {
+    kind: u8,
+    width: u32,
+    height: u32,
+    maxval: u32,
+    rest: &'a [u8],
+}
+
+/// Tokeniser for Netpbm headers/ASCII data: whitespace and
+/// `#`-to-end-of-line comments separate tokens. Returns the
+/// token and the offset just past it.
+fn next_token(bytes: &[u8], mut pos: usize) -> Option<(&[u8], usize)> {
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b'#' {
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if pos >= bytes.len() {
+        return None;
+    }
+    let start = pos;
+    while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'#' {
+        pos += 1;
+    }
+    Some((&bytes[start..pos], pos))
+}
+
+fn parse_u32_token(token: &[u8], what: &str) -> Result<u32, String> {
+    if token.is_empty() || token.len() > 10 || !token.iter().all(|c| c.is_ascii_digit()) {
+        return Err(format!("Netpbm {what} is not a plain decimal number"));
+    }
+    let mut value: u64 = 0;
+    for &c in token {
+        value = value * 10 + (c - b'0') as u64;
+    }
+    u32::try_from(value).map_err(|_| format!("Netpbm {what} is too large"))
+}
+
+fn parse_netpbm_header(bytes: &[u8]) -> Result<NetpbmHeader<'_>, String> {
+    if bytes.len() < 2 || bytes[0] != b'P' || !(b'1'..=b'6').contains(&bytes[1]) {
+        return Err("not a Netpbm file (expected P1-P6)".into());
+    }
+    let kind = bytes[1];
+    let mut pos = 2usize;
+    let (w_tok, p) = next_token(bytes, pos).ok_or("Netpbm header is missing width")?;
+    pos = p;
+    let width = parse_u32_token(w_tok, "width")?;
+    let (h_tok, p) = next_token(bytes, pos).ok_or("Netpbm header is missing height")?;
+    pos = p;
+    let height = parse_u32_token(h_tok, "height")?;
+    let maxval = if kind == b'1' || kind == b'4' {
+        1
+    } else {
+        let (m_tok, p) = next_token(bytes, pos).ok_or("Netpbm header is missing maxval")?;
+        pos = p;
+        let m = parse_u32_token(m_tok, "maxval")?;
+        if m == 0 || m > 65535 {
+            return Err(format!("Netpbm maxval {m} is outside 1..=65535"));
+        }
+        m
+    };
+    // Binary kinds: exactly one whitespace byte separates
+    // header from raster (spec); ASCII kinds continue with
+    // the tokeniser, which skips whitespace itself.
+    let rest = if matches!(kind, b'4' | b'5' | b'6') {
+        if pos >= bytes.len() || !bytes[pos].is_ascii_whitespace() {
+            return Err("Netpbm binary raster must follow one whitespace byte".into());
+        }
+        &bytes[pos + 1..]
+    } else {
+        &bytes[pos..]
+    };
+    Ok(NetpbmHeader {
+        kind,
+        width,
+        height,
+        maxval,
+        rest,
+    })
+}
+
+fn scale_sample(value: u32, maxval: u32) -> u8 {
+    // Round to nearest; maxval <= 65535 so no overflow.
+    ((value as u64 * 255 + (maxval as u64) / 2) / maxval as u64) as u8
+}
+
+/// Decode P1-P6. 16-bit samples (maxval > 255) are
+/// big-endian per spec and scaled to 8-bit. Bitmaps map
+/// 1 -> black, 0 -> white (Netpbm convention).
+pub fn decode_netpbm(bytes: &[u8]) -> Result<Canvas, String> {
+    check_input(bytes)?;
+    let header = parse_netpbm_header(bytes)?;
+    let count = check_dims(header.width, header.height)?;
+    let channels_per_px = match header.kind {
+        b'3' | b'6' => 3usize,
+        _ => 1usize,
+    };
+    let samples = count
+        .checked_mul(channels_per_px)
+        .ok_or("Netpbm size overflow")?;
+    let mut values: Vec<u8> = Vec::with_capacity(samples);
+    match header.kind {
+        b'4' => {
+            // Packed bits, MSB first, rows padded to bytes.
+            let row_bytes = (header.width as usize).div_ceil(8);
+            let want = row_bytes
+                .checked_mul(header.height as usize)
+                .ok_or("Netpbm size overflow")?;
+            if header.rest.len() < want {
+                return Err("PBM raster is truncated".into());
+            }
+            for row in 0..header.height as usize {
+                for col in 0..header.width as usize {
+                    let byte = header.rest[row * row_bytes + col / 8];
+                    let bit = (byte >> (7 - (col % 8))) & 1;
+                    values.push(if bit == 1 { 0 } else { 255 });
+                }
+            }
+        }
+        b'5' | b'6' => {
+            let sample_bytes = if header.maxval > 255 { 2 } else { 1 };
+            let want = samples
+                .checked_mul(sample_bytes)
+                .ok_or("Netpbm size overflow")?;
+            if header.rest.len() < want {
+                return Err("Netpbm binary raster is truncated".into());
+            }
+            if sample_bytes == 1 {
+                for &v in &header.rest[..want] {
+                    if v as u32 > header.maxval {
+                        return Err("Netpbm sample exceeds maxval".into());
+                    }
+                    values.push(scale_sample(v as u32, header.maxval));
+                }
+            } else {
+                for pair in header.rest[..want].chunks_exact(2) {
+                    let v = u16::from_be_bytes([pair[0], pair[1]]) as u32;
+                    if v > header.maxval {
+                        return Err("Netpbm sample exceeds maxval".into());
+                    }
+                    values.push(scale_sample(v, header.maxval));
+                }
+            }
+        }
+        _ => {
+            // ASCII P1/P2/P3.
+            let mut pos = 0usize;
+            for _ in 0..samples {
+                let (tok, p) =
+                    next_token(header.rest, pos).ok_or("Netpbm ASCII raster ended early")?;
+                pos = p;
+                let v = parse_u32_token(tok, "sample")?;
+                if v > header.maxval {
+                    return Err("Netpbm sample exceeds maxval".into());
+                }
+                values.push(if header.kind == b'1' {
+                    if v == 1 {
+                        0
+                    } else {
+                        255
+                    }
+                } else {
+                    scale_sample(v, header.maxval)
+                });
+            }
+        }
+    }
+    let mut pixels = Vec::with_capacity(count);
+    if channels_per_px == 3 {
+        for rgb in values.chunks_exact(3) {
+            pixels.push(argb(0xff, rgb[0], rgb[1], rgb[2]));
+        }
+    } else {
+        for &v in &values {
+            pixels.push(argb(0xff, v, v, v));
+        }
+    }
+    Canvas::from_pixels(header.width, header.height, pixels)
+        .ok_or_else(|| "decoded Netpbm geometry is inconsistent".into())
+}
+
+// --------------------------------------------------------- PNG metadata
+
+/// One sanitised PNG text entry (`tEXt`/`iTXt`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PngTextEntry {
+    pub key: String,
+    pub value: String,
+}
+
+/// What [`parse_png_metadata`] found. All fields optional:
+/// a minimal PNG yields dimensions/bit depth/colour type
+/// and empty everything else.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PngMetadata {
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u8,
+    pub color_type: u8,
+    pub interlaced: bool,
+    /// Horizontal/vertical DPI from `pHYs` when the unit is
+    /// metres; `None` for unknown-unit `pHYs`.
+    pub dpi: Option<(f32, f32)>,
+    /// `gAMA` gamma value (e.g. 0.4545).
+    pub gamma: Option<f32>,
+    /// `sRGB` rendering intent byte (0..=3).
+    pub srgb_intent: Option<u8>,
+    /// `cHRM` white point + primaries (x,y pairs).
+    pub chromaticities: Option<[(f32, f32); 4]>,
+    /// `tIME` as (year, month, day, hour, minute, second) UTC.
+    pub modified: Option<(u16, u8, u8, u8, u8, u8)>,
+    /// `iCCP` profile name when present (profile bytes are
+    /// not inflated; presence + name is the honest report).
+    pub icc_profile_name: Option<String>,
+    /// Compressed ICC payload size when `iCCP` is present.
+    pub icc_compressed_bytes: Option<usize>,
+    /// `eXIf` payload size when present (not parsed further).
+    pub exif_bytes: Option<usize>,
+    pub text: Vec<PngTextEntry>,
+    /// Text entries dropped past [`MAX_PNG_TEXT_ENTRIES`].
+    pub text_dropped: usize,
+    /// Chunk type names in file order (capped walk).
+    pub chunks: Vec<String>,
+    /// Chunks whose stored CRC did not match the computed
+    /// CRC. Metadata from such chunks is still reported,
+    /// but callers should treat it as suspect.
+    pub crc_errors: usize,
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    // Bitwise CRC-32 (PNG polynomial); metadata chunks are
+    // small and the walk is capped, so no table is needed.
+    let mut crc: u32 = 0xffff_ffff;
+    for &byte in bytes {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn sanitize_text(raw: &[u8]) -> String {
+    // Latin-1-ish: bytes map to chars, controls become
+    // spaces (metadata lands in logs/UI), length capped.
+    raw.iter()
+        .take(MAX_PNG_TEXT_CHARS)
+        .map(|&b| {
+            let c = b as char;
+            if c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Walk PNG chunks and report metadata. Requires the PNG
+/// signature and a leading `IHDR`; stops at `IEND`.
+/// Compressed text (`zTXt`, compressed `iTXt`) is reported
+/// by key only with an empty value note — this inspector
+/// does not inflate (no dependency, and zip-bomb surface
+/// stays closed); the key still tells the caller it exists.
+pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
+    check_input(bytes)?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("not a PNG file (bad signature)".into());
+    }
+    let mut meta = PngMetadata::default();
+    let mut pos = 8usize;
+    let mut seen_ihdr = false;
+    for _ in 0..MAX_PNG_CHUNKS {
+        if pos + 8 > bytes.len() {
+            return Err("PNG chunk header is truncated".into());
+        }
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        if !kind.iter().all(|c| c.is_ascii_alphabetic()) {
+            return Err("PNG chunk type is not alphabetic".into());
+        }
+        let data_start = pos + 8;
+        let data_end = data_start
+            .checked_add(len)
+            .filter(|&e| e + 4 <= bytes.len())
+            .ok_or("PNG chunk overruns the file")?;
+        let data = &bytes[data_start..data_end];
+        let stored_crc = u32::from_be_bytes([
+            bytes[data_end],
+            bytes[data_end + 1],
+            bytes[data_end + 2],
+            bytes[data_end + 3],
+        ]);
+        if crc32(&bytes[pos + 4..data_end]) != stored_crc {
+            meta.crc_errors += 1;
+        }
+        let name = String::from_utf8_lossy(kind).into_owned();
+        meta.chunks.push(name.clone());
+        match kind {
+            b"IHDR" => {
+                if seen_ihdr || len != 13 {
+                    return Err("PNG has a duplicate or malformed IHDR".into());
+                }
+                seen_ihdr = true;
+                meta.width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                meta.height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                meta.bit_depth = data[8];
+                meta.color_type = data[9];
+                meta.interlaced = data[12] == 1;
+            }
+            b"pHYs" if len == 9 => {
+                let ppux = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let ppuy = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                if data[8] == 1 && ppux > 0 && ppuy > 0 {
+                    meta.dpi = Some((ppux as f32 * 0.0254, ppuy as f32 * 0.0254));
+                }
+            }
+            b"gAMA" if len == 4 => {
+                let raw = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                meta.gamma = Some(raw as f32 / 100_000.0);
+            }
+            b"sRGB" if len == 1 => meta.srgb_intent = Some(data[0]),
+            b"cHRM" if len == 32 => {
+                let mut pts = [(0f32, 0f32); 4];
+                for (i, pt) in pts.iter_mut().enumerate() {
+                    let x = u32::from_be_bytes([
+                        data[i * 8],
+                        data[i * 8 + 1],
+                        data[i * 8 + 2],
+                        data[i * 8 + 3],
+                    ]);
+                    let y = u32::from_be_bytes([
+                        data[i * 8 + 4],
+                        data[i * 8 + 5],
+                        data[i * 8 + 6],
+                        data[i * 8 + 7],
+                    ]);
+                    *pt = (x as f32 / 100_000.0, y as f32 / 100_000.0);
+                }
+                meta.chromaticities = Some(pts);
+            }
+            b"tIME" if len == 7 => {
+                meta.modified = Some((
+                    u16::from_be_bytes([data[0], data[1]]),
+                    data[2],
+                    data[3],
+                    data[4],
+                    data[5],
+                    data[6],
+                ));
+            }
+            b"iCCP" => {
+                if let Some(nul) = data.iter().position(|&b| b == 0) {
+                    meta.icc_profile_name = Some(sanitize_text(&data[..nul]));
+                    // 1 compression-method byte follows the NUL.
+                    meta.icc_compressed_bytes = Some(data.len().saturating_sub(nul + 2));
+                }
+            }
+            b"eXIf" => meta.exif_bytes = Some(len),
+            b"tEXt" | b"zTXt" => {
+                if let Some(nul) = data.iter().position(|&b| b == 0) {
+                    push_text(
+                        &mut meta,
+                        sanitize_text(&data[..nul]),
+                        if kind == b"tEXt" {
+                            sanitize_text(&data[nul + 1..])
+                        } else {
+                            String::new() // compressed; key only
+                        },
+                    );
+                }
+            }
+            b"iTXt" => {
+                // keyword NUL compression-flag compression-method
+                // language NUL translated NUL text
+                if let Some(nul) = data.iter().position(|&b| b == 0) {
+                    let key = sanitize_text(&data[..nul]);
+                    let rest = &data[nul + 1..];
+                    let value = if rest.len() >= 2 && rest[0] == 0 {
+                        // Uncompressed: skip language + translated.
+                        let after_lang = rest[2..]
+                            .iter()
+                            .position(|&b| b == 0)
+                            .map(|p| p + 3)
+                            .unwrap_or(rest.len());
+                        let after_translated = rest[after_lang.min(rest.len())..]
+                            .iter()
+                            .position(|&b| b == 0)
+                            .map(|p| after_lang + p + 1)
+                            .unwrap_or(rest.len());
+                        sanitize_text(&rest[after_translated.min(rest.len())..])
+                    } else {
+                        String::new()
+                    };
+                    push_text(&mut meta, key, value);
+                }
+            }
+            b"IEND" => {
+                if !seen_ihdr {
+                    return Err("PNG has no IHDR".into());
+                }
+                return Ok(meta);
+            }
+            _ => {}
+        }
+        pos = data_end + 4;
+    }
+    Err(format!("PNG has more than {MAX_PNG_CHUNKS} chunks"))
+}
+
+fn push_text(meta: &mut PngMetadata, key: String, value: String) {
+    if meta.text.len() >= MAX_PNG_TEXT_ENTRIES {
+        meta.text_dropped += 1;
+        return;
+    }
+    if !key.is_empty() {
+        meta.text.push(PngTextEntry { key, value });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Canvas {
+        let mut c = Canvas::new(5, 3, 0xff10_2030);
+        c.pixels[1] = 0xff10_2031; // diff op
+        c.pixels[2] = 0xff14_2838; // luma-ish
+        c.pixels[3] = 0x8010_2030; // alpha change
+        c.pixels[4] = 0x8010_2030; // run
+        c.pixels[5] = 0xff10_2030; // back to index/first colour
+        c.pixels[14] = 0xffff_ffff;
+        c
+    }
+
+    #[test]
+    fn qoi_round_trip_with_alpha_and_runs() {
+        let c = sample();
+        let bytes = encode_qoi(&c).unwrap();
+        assert_eq!(sniff_format(&bytes), ImageFormat::Qoi);
+        assert_eq!(decode_qoi(&bytes).unwrap(), c);
+        assert_eq!(decode_interchange(&bytes).unwrap(), c);
+        // Long run crosses the 62 cap.
+        let flat = Canvas::new(200, 2, 0xff33_6699);
+        assert_eq!(decode_qoi(&encode_qoi(&flat).unwrap()).unwrap(), flat);
+        // Opaque canvas declares 3 channels.
+        assert_eq!(encode_qoi(&flat).unwrap()[12], 3);
+        assert_eq!(encode_qoi(&c).unwrap()[12], 4);
+    }
+
+    #[test]
+    fn qoi_hostile_inputs_refused() {
+        let bytes = encode_qoi(&sample()).unwrap();
+        assert!(decode_qoi(&bytes[..bytes.len() - 1]).is_err()); // no end marker
+        let mut huge = bytes.clone();
+        huge[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_qoi(&huge).is_err());
+        let mut bad_chan = bytes.clone();
+        bad_chan[12] = 7;
+        assert!(decode_qoi(&bad_chan).is_err());
+        // Run overrun: 2x1 header, one run-of-62 op.
+        let mut run = b"qoif".to_vec();
+        run.extend_from_slice(&2u32.to_be_bytes());
+        run.extend_from_slice(&1u32.to_be_bytes());
+        run.extend_from_slice(&[3, 0, 0xc0 | 61]);
+        run.extend_from_slice(&QOI_END);
+        assert!(decode_qoi(&run).is_err());
+        // Trailing op after last pixel.
+        let mut trail = b"qoif".to_vec();
+        trail.extend_from_slice(&1u32.to_be_bytes());
+        trail.extend_from_slice(&1u32.to_be_bytes());
+        trail.extend_from_slice(&[3, 0, 0xc0, 0xc0]);
+        trail.extend_from_slice(&QOI_END);
+        assert!(decode_qoi(&trail).is_err());
+        assert!(decode_qoi(b"").is_err());
+        assert!(decode_qoi(&[0u8; 100]).is_err());
+    }
+
+    #[test]
+    fn tga_round_trip_and_origins() {
+        let c = sample();
+        let bytes = encode_tga(&c).unwrap();
+        assert_eq!(sniff_format(&bytes), ImageFormat::Tga);
+        assert_eq!(decode_tga(&bytes).unwrap(), c);
+        // Bottom-left origin: flip descriptor + row order.
+        let mut bl =
+            encode_tga(&Canvas::from_pixels(1, 2, vec![0xffff_0000, 0xff00_00ff]).unwrap())
+                .unwrap();
+        bl[17] = 0x00;
+        // Swap the two pixel records to bottom-first order.
+        let (a, b) = (bl[18..21].to_vec(), bl[21..24].to_vec());
+        bl[18..21].copy_from_slice(&b);
+        bl[21..24].copy_from_slice(&a);
+        let back = decode_tga(&bl).unwrap();
+        assert_eq!(back.pixels, vec![0xffff_0000, 0xff00_00ff]);
+    }
+
+    #[test]
+    fn tga_rle_and_greyscale() {
+        // 4x1 RLE true-colour: run of 3 red, raw 1 blue.
+        let mut tga = vec![0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        tga.extend_from_slice(&4u16.to_le_bytes());
+        tga.extend_from_slice(&1u16.to_le_bytes());
+        tga.extend_from_slice(&[24, 0x20]);
+        tga.extend_from_slice(&[0x82, 0, 0, 255]); // run 3, BGR red
+        tga.extend_from_slice(&[0x00, 255, 0, 0]); // raw 1, BGR blue
+        let c = decode_tga(&tga).unwrap();
+        assert_eq!(
+            c.pixels,
+            vec![0xffff_0000, 0xffff_0000, 0xffff_0000, 0xff00_00ff]
+        );
+        // Greyscale uncompressed.
+        let mut grey = vec![0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        grey.extend_from_slice(&2u16.to_le_bytes());
+        grey.extend_from_slice(&1u16.to_le_bytes());
+        grey.extend_from_slice(&[8, 0x20, 10, 200]);
+        assert_eq!(
+            decode_tga(&grey).unwrap().pixels,
+            vec![0xff0a_0a0a, 0xffc8_c8c8]
+        );
+        // Hostile: RLE overrun, colour map, truncation.
+        let mut over = tga.clone();
+        over[18] = 0x83;
+        assert!(decode_tga(&over).is_err());
+        let mut cmap = tga.clone();
+        cmap[1] = 1;
+        assert!(decode_tga(&cmap).is_err());
+        assert!(decode_tga(&tga[..20]).is_err());
+        assert!(decode_tga(&[]).is_err());
+    }
+
+    #[test]
+    fn netpbm_round_trips_and_ascii() {
+        let c = Canvas::from_pixels(
+            2,
+            2,
+            vec![0xffff_0000, 0xff00_ff00, 0xff00_00ff, 0xffffffff],
+        )
+        .unwrap();
+        assert_eq!(decode_netpbm(&encode_ppm(&c).unwrap()).unwrap(), c);
+        let pgm = decode_netpbm(&encode_pgm(&c).unwrap()).unwrap();
+        assert_eq!(pgm.pixels[3], 0xffffffff);
+        // P3 with comments and maxval scaling.
+        let p3 = b"P3\n# a comment\n2 1\n15\n15 0 0  0 15 0\n";
+        assert_eq!(
+            decode_netpbm(p3).unwrap().pixels,
+            vec![0xffff_0000, 0xff00_ff00]
+        );
+        // P1 bitmap: 1 = black.
+        assert_eq!(
+            decode_netpbm(b"P1\n2 1\n1 0\n").unwrap().pixels,
+            vec![0xff00_0000, 0xffffffff]
+        );
+        // P4 packed bitmap, width not a multiple of 8.
+        let mut p4 = b"P4\n3 1\n".to_vec();
+        p4.push(0b1010_0000);
+        assert_eq!(
+            decode_netpbm(&p4).unwrap().pixels,
+            vec![0xff00_0000, 0xffffffff, 0xff00_0000]
+        );
+        // 16-bit P6 big-endian.
+        let mut p6 = b"P6\n1 1\n65535\n".to_vec();
+        p6.extend_from_slice(&[0xff, 0xff, 0x80, 0x00, 0x00, 0x00]);
+        assert_eq!(decode_netpbm(&p6).unwrap().pixels, vec![0xffff_8000]);
+    }
+
+    #[test]
+    fn netpbm_hostile_inputs_refused() {
+        assert!(decode_netpbm(b"P6\n99999 99999\n255\n").is_err());
+        assert!(decode_netpbm(b"P6\n2 2\n255\n\x01\x02").is_err()); // truncated
+        assert!(decode_netpbm(b"P3\n1 1\n15\n16 0 0\n").is_err()); // > maxval
+        assert!(decode_netpbm(b"P9\n1 1\n255\n").is_err());
+        assert!(decode_netpbm(b"P6\n0 1\n255\n").is_err());
+        assert!(decode_netpbm(b"P6\n1 1\n0\n").is_err());
+        assert!(decode_netpbm(b"P3\n1 1\n255\n-1 0 0\n").is_err());
+        assert!(decode_netpbm(b"").is_err());
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[4..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn png_metadata_inspector() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&640u32.to_be_bytes());
+        ihdr.extend_from_slice(&480u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend(png_chunk(b"IHDR", &ihdr));
+        // pHYs: 2835 px/m ~= 72 dpi.
+        let mut phys = Vec::new();
+        phys.extend_from_slice(&2835u32.to_be_bytes());
+        phys.extend_from_slice(&2835u32.to_be_bytes());
+        phys.push(1);
+        png.extend(png_chunk(b"pHYs", &phys));
+        png.extend(png_chunk(b"gAMA", &45455u32.to_be_bytes()));
+        png.extend(png_chunk(b"tEXt", b"Title\x00Hello\x07World"));
+        png.extend(png_chunk(b"iCCP", b"sRGB IEC\x00\x00\x78\x9c\x00"));
+        png.extend(png_chunk(b"eXIf", &[0u8; 20]));
+        png.extend(png_chunk(b"IEND", &[]));
+        let meta = parse_png_metadata(&png).unwrap();
+        assert_eq!((meta.width, meta.height, meta.bit_depth), (640, 480, 8));
+        let (dx, dy) = meta.dpi.unwrap();
+        assert!((dx - 72.0).abs() < 0.1 && (dy - 72.0).abs() < 0.1);
+        assert!((meta.gamma.unwrap() - 0.45455).abs() < 1e-4);
+        assert_eq!(meta.text[0].key, "Title");
+        assert_eq!(meta.text[0].value, "Hello World"); // control stripped
+        assert_eq!(meta.icc_profile_name.as_deref(), Some("sRGB IEC"));
+        assert_eq!(meta.exif_bytes, Some(20));
+        assert_eq!(meta.crc_errors, 0);
+        assert_eq!(sniff_format(&png), ImageFormat::Png);
+        // Corrupt a CRC: reported, not fatal.
+        let mut bad = png.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        assert_eq!(parse_png_metadata(&bad).unwrap().crc_errors, 1);
+        // Hostile: truncated chunk, no signature.
+        assert!(parse_png_metadata(&png[..20]).is_err());
+        assert!(parse_png_metadata(b"not a png at all.....").is_err());
+    }
+
+    #[test]
+    fn sniffing_and_dispatch_errors() {
+        assert_eq!(sniff_format(b"\xff\xd8\xff\xe0...."), ImageFormat::Jpeg);
+        assert_eq!(sniff_format(b"GIF89a...."), ImageFormat::Gif);
+        assert_eq!(sniff_format(&[0u8; 64]), ImageFormat::Unknown);
+        assert!(decode_interchange(b"\xff\xd8\xff\xe0....")
+            .unwrap_err()
+            .contains("jpeg"));
+        // Inconsistent canvas refused by every encoder.
+        let bad = Canvas {
+            width: 4,
+            height: 4,
+            pixels: vec![0; 3],
+        };
+        assert!(encode_qoi(&bad).is_err());
+        assert!(encode_tga(&bad).is_err());
+        assert!(encode_ppm(&bad).is_err());
+    }
+}

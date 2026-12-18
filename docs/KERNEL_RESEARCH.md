@@ -68,6 +68,111 @@ reading subsystem docs, mapping where our userspace touches kernel
 interfaces (io_uring, fanotify/inotify, DRM/KMS, evdev, netlink),
 and keeping the interface inventory below current.
 
+### Track A questions 1–2, answered from Redox docs (2026-12-18)
+
+Sources, all Redox's own book at doc.redox-os.org, read
+2026-12-18 (the book carries no per-page dates and warns it is
+work-in-progress and sometimes outdated, so treat every claim
+below as "documented as of the read date", not as a stability
+promise): Windowing and Graphics
+(`book/graphics-windowing.html`), Schemes (`book/schemes.html`),
+Scheme Operation (`book/scheme-operation.html`), and System
+Services in User Space (`book/user-space.html`). No Redox code
+was read or run for this section, and nothing here is a port
+claim.
+
+**Q1 — Orbital compositor contract.** Orbital is one program
+that is simultaneously the display server, window manager, and
+effects compositor, with a single protocol-server implementation
+(unlike Wayland's compositor/client protocol split). Clients
+create a window and draw to it through the `orbclient` Rust
+library (or `liborbital` for C/C++); documented working client
+stacks are winit, softbuffer, SDL 1.2/2, and Mesa OSMesa, with
+Slint/Iced/egui arriving via winit/softbuffer/SDL. A client
+cannot read another client's input events or framebuffer —
+Wayland-like isolation, not X11-like openness. Rendering today
+is CPU software rendering: Redox documents no 2D/3D hardware
+acceleration yet (Mesa LLVMPipe/Lavapipe for OpenGL/Vulkan), a
+userspace implementation of the Linux DRM API to ease porting,
+firmware framebuffers via `vesad`, and an `ihdgd` modesetting
+driver for Intel Tiger Lake and later.
+
+What that means for the Crabby shell, whose platform layer
+(`crates/platform/`) currently speaks Wayland, X11, Win32, and
+macOS directly and assumes layer-shell, IME, drag-and-drop, and
+clipboard surfaces (`layer_shell.rs`, `ime.rs`, `dnd.rs`,
+`clipboard.rs`):
+
+- The minimal contract Crabby actually needs from a compositor
+  is: create/destroy a window, present a software-rendered
+  framebuffer, receive keyboard/pointer/resize/focus events,
+  and the shell-specific surfaces above. The first three map
+  onto orbclient/winit as documented; layer-shell-style
+  anchoring (panels, launcher, lock screen), IME, drag-and-drop,
+  and clipboard ownership are **not documented** in the pages
+  read and are open questions, not assumed equivalents.
+- Crabby's own window manager (`crates/crabby-wm/`) would have
+  no role: Orbital already is the window manager, so a Redox
+  Crabby would be a set of Orbital clients (shell surfaces as
+  windows), not a compositor. That is an architecture decision
+  for a human maintainer, recorded here so it is not discovered
+  mid-port.
+- Software rendering is the native path on both sides today,
+  which is the single most port-friendly fact in this section;
+  GPU acceleration is a gap Redox documents about itself, not
+  something Crabby would be giving up relative to its current
+  pure-Rust software renderer.
+
+**Q2 — Scheme IPC vs. the agent bus.** A Redox scheme is a
+uniquely named userspace daemon registered with the kernel
+(`File::create(":myscheme")` returns a message channel);
+clients use ordinary file operations on paths under the scheme
+(`/scheme/tcp/127.0.0.1/3000` is the book's example), the kernel
+translates each operation into a request packet for the daemon,
+and the daemon multiplexes with the kernel `event` scheme
+(epoll-like readiness). Processes live in namespaces that bound
+which schemes they can open; the book states all processes
+currently start in the root namespace, with sandboxing-by-
+namespace and a `null` namespace (open nothing by name, use
+only inherited descriptors) as the documented direction.
+Existing IPC-shaped schemes include `chan` and `shm` from
+`ipcd` (channel and shared-memory managers) plus ordinary
+pipes.
+
+The Crabby agent bus (`crates/crabby-agent/src/ipc.rs`) is one
+bounded JSON line per connection over an authenticated Unix
+socket (named pipe on Windows): a `0600` socket in a
+host-chosen runtime directory, a bearer token from a `0600`
+token file compared in constant time, no network listener, and
+host-owned grants/confirmation/audit above the transport.
+Mapping onto schemes without changing the verb catalog:
+
+- Transport maps cleanly: the host would register a scheme
+  (name TBD by a human, e.g. `crabby-agent:`) and each client
+  `open` + one bounded write/read pair replaces connect + one
+  JSON line. The one-request-per-connection framing and the
+  envelope format survive unchanged; only the byte pipe changes.
+- Authentication does **not** map automatically. The Unix
+  socket's same-user guarantee comes from filesystem
+  permissions plus the token file; the book's scheme pages
+  describe namespace visibility as the access boundary, with
+  root-namespace-for-everyone as the current state. Until
+  namespace sandboxing is real, the bearer token would have to
+  stay, and where its file lives (the `file:` scheme,
+  RedoxFS) and who can read it becomes the load-bearing
+  question. Peer-uid checks (`SO_PEERCRED`, 3 files in the
+  inventory below) have no documented scheme equivalent in the
+  pages read.
+- Grants, confirmation, audit, and undo are host logic above
+  the transport and are unaffected by the mapping — which is
+  exactly why the verb catalog does not change.
+
+Next dated step for Track A: questions 3–4 (RedoxFS semantics
+vs. Crabby file-operation invariants; device-class support),
+answered the same way, plus a human decision on whether the
+shell-as-Orbital-client shape is acceptable at all. Still
+documentation-only; no code, no upstream contact.
+
 ## Interface inventory (to keep current)
 
 The research surface is the set of kernel interfaces Crabby
@@ -126,10 +231,10 @@ Reading of the table (2026-12-18):
 - Zero-mention interfaces are the cheapest research win: a
   standing rule against adopting fanotify/io_uring/netlink/epoll
   without a measured need keeps the gap list from growing.
-- Next dated step: Track A questions 1–2 (Orbital compositor
-  contract, scheme-IPC mapping for the agent bus) answered from
-  Redox's own documentation, with sources and dates, by a human
-  or with human review — not from model memory.
+- Track A questions 1–2 were answered from Redox's own
+  documentation on 2026-12-18 (section above); questions 3–4
+  are the next dated step, same method, human review before
+  anything graduates past research.
 
 ## Evaluation gates
 
@@ -153,6 +258,8 @@ Research graduates to engineering only when all of these hold
 - No Redox port exists. No Rust-for-Linux contribution has been
   made. No kernel code of any kind is in this repository.
 - The dated interface inventory above was filled in from the
-  codebase on 2026-12-18. Next: the Redox display and IPC
-  questions, answered from Redox's own documentation with dates —
-  documentation-only, safe to do while earlier leaps finish.
+  codebase on 2026-12-18, and Track A questions 1–2 (Orbital
+  contract, scheme-IPC mapping) were answered from Redox's own
+  book the same day. Next: Track A questions 3–4 (RedoxFS
+  semantics, device-class support) — documentation-only, safe
+  to do while earlier leaps finish.

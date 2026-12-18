@@ -32,6 +32,8 @@ pub struct ListingHealth {
     pub empty_files: usize,
     pub encrypted: usize,
     pub links: usize,
+    /// Device/fifo/socket/anti-item entries (list only).
+    pub special: usize,
     pub split: usize,
     /// Names appearing more than once (exact).
     pub duplicate_names: Vec<String>,
@@ -61,6 +63,7 @@ impl ListingHealth {
             && self.case_collisions.is_empty()
             && self.unsafe_names.is_empty()
             && self.links == 0
+            && self.special == 0
             && self.split == 0
             && self.extreme_ratio.is_empty()
             && self.windows_hostile.is_empty()
@@ -88,6 +91,9 @@ impl ListingHealth {
         }
         if self.links > 0 {
             parts.push(format!("{} link(s)", self.links));
+        }
+        if self.special > 0 {
+            parts.push(format!("{} special file(s)", self.special));
         }
         if self.split > 0 {
             parts.push(format!("{} split", self.split));
@@ -168,6 +174,9 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         if e.is_link {
             h.links += 1;
         }
+        if e.special.is_some() {
+            h.special += 1;
+        }
         if e.split {
             h.split += 1;
         }
@@ -179,14 +188,14 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
             continue;
         }
         h.files += 1;
-        h.total_unpacked += e.size;
+        h.total_unpacked = h.total_unpacked.saturating_add(e.size);
         if e.size == 0 && !e.is_link {
             h.empty_files += 1;
         }
         match e.packed_size {
             Some(p) => {
-                h.total_packed_known += p;
-                known_unpacked += e.size;
+                h.total_packed_known = h.total_packed_known.saturating_add(p);
+                known_unpacked = known_unpacked.saturating_add(e.size);
             }
             None => h.packed_unknown += 1,
         }
@@ -329,7 +338,7 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
             pf.directories += 1;
         } else {
             pf.files += 1;
-            pf.total_bytes += item.data.len() as u64;
+            pf.total_bytes = pf.total_bytes.saturating_add(item.data.len() as u64);
             file_names.push(key);
         }
     }
@@ -370,6 +379,7 @@ mod tests {
             encryption: Encryption::No,
             decryptable: false,
             is_link: false,
+            special: None,
             crc32: None,
             solid: false,
             split: false,

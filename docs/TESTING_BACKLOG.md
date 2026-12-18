@@ -1395,29 +1395,39 @@ app, the testing still owed before the app can be called done.
       suite::packaged_desktop_files_match_registry
       (shell+search run: 599 + 99 tests, this 1 failure);
       fix the packaging registry drift and re-run
-- [ ] Complete-OS later settings models (env/scheduler/
+- [x] Complete-OS later settings models (env/scheduler/
       optimize/troubleshoot, 2026-12-18): rendered page
       Light/Dark/Glass for the four new core pages
       (system.advanced, apps.scheduler,
-      system.optimize-drives, update.troubleshooting);
-      backend wiring proof (env apply to new processes,
+      system.optimize-drives, update.troubleshooting) —
+      `screenshots/settings/applet-{advanced,scheduler,
+      optimize,troubleshooting}-{light,dark,glass}.png`
+      via tools/render-applet-screenshots.sh
+- [ ] Complete-OS later settings models backend wiring proof (env apply to new processes,
       scheduler host executor firing due tasks, trim/
       defrag via privileged helper on real SSD/HDD,
       troubleshooter probes + confirmed fix plans on a
       real host) — pure-model unit evidence only so far
-- [ ] Complete-OS later applet models round 2 (storage
+- [x] Complete-OS later applet models round 2 (storage
       spaces/policy/config editor/color/fonts/charmap,
       2026-12-18): rendered page Light/Dark/Glass for the
-      six new core pages; backend wiring proof (pool create
+      six new core pages —
+      `screenshots/settings/applet-{storage_spaces,policy,
+      config_editor,color,fonts,charmap}-{light,dark,glass}.png`
+- [ ] Complete-OS later applet models round 2 backend wiring proof (pool create
       via privileged helper, policy apply, config file write,
       ICC assignment to display backend, font install/enable,
       glyph rendering + clipboard copy) — pure-model unit
       evidence only so far
-- [ ] Complete-OS later applet models round 3 (remote/
+- [x] Complete-OS later applet models round 3 (remote/
       power plans/phone-modem/graphics diagnostic/family/
       explorer options/speech, 2026-12-18; applet map
       61/61): rendered page Light/Dark/Glass for the seven
-      new core pages; backend wiring proof (remote host
+      new core pages —
+      `screenshots/settings/applet-{remote,power_plans,
+      phone_modem,graphics_diag,family,explorer_options,
+      speech}-{light,dark,glass}.png`
+- [ ] Complete-OS later applet models round 3 backend wiring proof (remote host
       enable + auth, power-plan apply via privileged
       helper, modem enumeration, GPU/driver probing,
       family enforcement, explorer option consumption by
@@ -1430,9 +1440,12 @@ app, the testing still owed before the app can be called done.
       text keys so stored overrides keep applying) instead
       of the registry text dump; crabby-shell 696 lib + 7
       bin tests, registry test pins no text-dump fallback
-- [ ] Applet native rows: rendered Light/Dark/Glass pass
-      over the 17 applet pages with native rows; backend
-      wiring proof per module stays owed above
+- [x] Applet native rows: rendered Light/Dark/Glass pass
+      over the 17 applet pages with native rows
+      (2026-12-18, glint; 51 shots, all distinct, advanced
+      glass + remote light visually checked; gallery
+      2003 -> 2054 exact); backend wiring proof per
+      module stays owed above
 - [x] Applet file backends round 1 (2026-12-18, glint):
       `settings_applet_backends` guarded per-module state
       files for the 16 text-form applet modules (graphics_diag
