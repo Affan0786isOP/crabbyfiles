@@ -50,7 +50,7 @@ fn mail_verbs_registered_with_honest_gating() {
         .into_iter()
         .filter(|(d, _, _)| d.app == "mail")
         .collect();
-    assert_eq!(mail.len(), 39); // 37 + retention_plan/storage_report (Leap-13)
+    assert_eq!(mail.len(), 41); // 39 + plan_outbox_drain (Leap-14) + assess_message_safety
     let mutating: Vec<_> = mail.iter().filter(|(d, _, _)| d.mutates).collect();
     assert_eq!(mutating.len(), 17); // +filter_rules_apply + schedule/cancel_deferral
     assert!(
@@ -59,8 +59,8 @@ fn mail_verbs_registered_with_honest_gating() {
     );
     assert_eq!(
         mail.iter().filter(|(d, _, _)| d.sensitive).count(),
-        20,
-        "metadata lists, body read, exports, sieve, vacation, sender-authentication, filter-rule, deferral-list, threading-plan, retention-plan and storage-report verbs are sensitive"
+        22,
+        "metadata lists, body read, exports, sieve, vacation, sender-authentication, filter-rule, deferral-list, threading-plan, retention-plan, storage-report, outbox-drain-plan and message-safety verbs are sensitive"
     );
     let unavailable: Vec<&str> = mail
         .iter()

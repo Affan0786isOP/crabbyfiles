@@ -421,6 +421,10 @@ fn check_text(field: &str, value: &str, max_bytes: usize) -> Result<(), String> 
 /// each passing [`check_drag_name`]. Empty is valid here
 /// (the seam's "no current offer"); an offer message is
 /// only ever sent with a non-empty list.
+/// Validate a drag-drop name list's count cap and per-name
+/// rules. An empty list is valid here (the seam file's "no
+/// current offer" sentinel); the wire codec separately
+/// refuses an empty `DragDropOffer` frame.
 pub fn validate_drag_names(names: &[String]) -> Result<(), String> {
     if names.len() > MAX_DRAG_FILES {
         return Err(format!(
@@ -625,16 +629,13 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
             guest_to_host,
             names,
         } => {
-            if names.len() > MAX_DRAG_FILES {
-                return Err(format!(
-                    "drag-drop offer has {} files, over the {MAX_DRAG_FILES} cap",
-                    names.len()
-                ));
+            if names.is_empty() {
+                return Err("drag-drop offer has no files".into());
             }
+            validate_drag_names(names)?;
             body.push(u8::from(*guest_to_host));
             body.extend_from_slice(&(names.len() as u16).to_le_bytes());
             for name in names {
-                check_drag_name(name)?;
                 put_str(&mut body, name);
             }
         }
@@ -823,6 +824,9 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
         7 => {
             let direction = r.u8()?;
             let count = r.u16()? as usize;
+            if count == 0 {
+                return Err("drag-drop offer has no files".into());
+            }
             if count > MAX_DRAG_FILES {
                 return Err(format!(
                     "drag-drop offer has {count} files, over the {MAX_DRAG_FILES} cap"
@@ -1062,6 +1066,9 @@ impl AgentSession {
         size: u64,
         policy: &FileTransferPolicy,
     ) -> Result<(), String> {
+        if self.state != SessionState::Ready {
+            return Err("file offer noted outside a ready session".into());
+        }
         self.require_cap(caps::FILE_TRANSFER, "file-offer")?;
         if !policy.enabled || !policy.host_to_guest {
             return Err("host->guest file transfer disabled by policy".into());
@@ -1124,7 +1131,7 @@ impl AgentSession {
     /// reply legitimate.
     pub fn note_file_complete_sent(&mut self, transfer_id: u32) -> Result<(), String> {
         match self.outbound_transfers.get_mut(&transfer_id) {
-            Some(state) if state.accepted && state.received == state.size => {
+            Some(state) if state.accepted && !state.completed && state.received == state.size => {
                 state.completed = true;
                 Ok(())
             }
@@ -1185,6 +1192,14 @@ impl AgentSession {
         policy: &ClipboardPolicy,
         file_policy: &FileTransferPolicy,
     ) -> Result<Option<AgentMessage>, String> {
+        // Defense in depth for direct API consumers: re-run the
+        // codec's structural validation so a constructed message
+        // (oversize title/name/chunk, path-like drag or file
+        // names, over-cap counts) is refused exactly as the wire
+        // decoder would refuse it. Wire-originated messages
+        // already passed decode; the re-encode is bounded by
+        // MAX_FRAME_BYTES and discarded.
+        encode_message(msg)?;
         match self.state {
             SessionState::Closed => return Err("message after session closed".into()),
             SessionState::AwaitingHello => match msg {

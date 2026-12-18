@@ -370,7 +370,13 @@ refuse to launch, and `assoc decide` stays decision-only.
   header before allocation, every frame session-validated,
   one best-effort `Error` frame on violation, message cap,
   socket removed on exit — proven against a fake guest over
-  a real socket. The guest-side client also exists
+  a real socket. The codec and session validator carry a
+  deterministic malformed-frame/hostile-sequence audit
+  (`tests/guest_protocol_audit.rs`,
+  `tests/guest_session_audit.rs`): mutations never panic and
+  accepted frames re-encode canonically; `accept` re-runs
+  the codec's structural validation so constructed messages
+  are held to the same rules as wire frames. The guest-side client also exists
   (`guest_agent_client.rs`, CLI `guest-agent client <socket>`,
   dry-run unless `--execute`): the hello-ack is pinned to the
   offered caps/version, outbound messages are held to the
