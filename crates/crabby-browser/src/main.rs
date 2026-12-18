@@ -3,7 +3,8 @@
 //! no webview, no emojis: every icon is drawn vector geometry).
 //!
 //! Scope, honestly: tabs, address bar with search fallback,
-//! back/forward, history, bookmarks, downloads list, find-in-page,
+//! back/forward, history, bookmarks, reading list, downloads
+//! list, find-in-page,
 //! reader mode, privacy settings and clear-data, Light/Dark/Glass
 //! themes -- plus a minimal pure-Rust web engine slice: file://,
 //! data:text/html|plain, http:// and https:// (foundation TLS)
@@ -18,12 +19,13 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
 //! Keys: Ctrl+T/W/L/F/D/H/J, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T
-//! restore closed, Alt+Left/Right, Ctrl +/-/0 zoom, F5 reload.
+//! restore closed, Ctrl+Shift+L reading list, Alt+Left/Right,
+//! Ctrl +/-/0 zoom, F5 reload.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -519,6 +521,10 @@ enum Action {
     HistoryOpen(String),
     HistoryRemove(String),
     BookmarkRemove(u64),
+    ReadingOpen(u64),
+    ReadingToggleRead(u64),
+    ReadingRemove(u64),
+    ClearReadReading,
     DownloadPauseResume(u64),
     DownloadCancel(u64),
     ClearFinishedDownloads,
@@ -554,6 +560,7 @@ struct App {
     session: Session,
     history: History,
     bookmarks: Bookmarks,
+    reading_list: ReadingList,
     downloads: Downloads,
     privacy: PrivacySettings,
     stores: DataStores,
@@ -739,6 +746,7 @@ impl App {
             session: Session::new(),
             history: History::new(),
             bookmarks,
+            reading_list: ReadingList::new(),
             downloads: Downloads::new(),
             privacy: PrivacySettings::default(),
             stores: DataStores::default(),
@@ -846,6 +854,22 @@ impl App {
             .add("Rust", "https://www.rust-lang.org/", "Reading", now);
         self.bookmarks
             .add("Example", "https://example.com/", "", now);
+        self.reading_list.save(
+            "https://crabbyfiles.com/",
+            "CrabbyFiles - a pure Rust file explorer",
+            &["rust"],
+            "",
+            now - 7200,
+        );
+        if let Some(id) = self.reading_list.save(
+            "https://www.rust-lang.org/",
+            "Rust Programming Language",
+            &["rust", "docs"],
+            "",
+            now - 3600,
+        ) {
+            self.reading_list.mark_read(id, now - 1800);
+        }
         let done = self.downloads.start(
             "https://crabbyfiles.com/releases/crabbyfiles-0.1.3-linux-x86_64.zip",
             Some(4_812_544),
@@ -1632,6 +1656,13 @@ impl App {
                 .map(|b| format!("{} {}", b.title, b.url))
                 .collect::<Vec<_>>()
                 .join("\n"),
+            Some(InternalPage::ReadingList) => self
+                .reading_list
+                .items()
+                .iter()
+                .map(|i| format!("{} {}", i.title, i.url))
+                .collect::<Vec<_>>()
+                .join("\n"),
             Some(InternalPage::Downloads) => self
                 .downloads
                 .items()
@@ -1902,8 +1933,8 @@ impl App {
             // cache and site storage. The session is reset too,
             // or restored tabs would resurrect the very URLs
             // history-clearing was meant to erase. Bookmarks,
-            // settings and the downloads list are user-kept
-            // data and stay.
+            // the reading list, settings and the downloads list
+            // are user-kept data and stay.
             clear_cookies();
             clear_cache();
             clear_web_storage();
@@ -1922,6 +1953,7 @@ impl App {
         let profile = Profile {
             history: self.history.clone(),
             bookmarks: self.bookmarks.clone(),
+            reading_list: self.reading_list.clone(),
             downloads: self.downloads.clone(),
             privacy: self.privacy.clone(),
             session: Some(self.session.clone()),
@@ -1961,12 +1993,16 @@ impl App {
             Ok(profile) => {
                 let restored = !profile.history.is_empty()
                     || !profile.bookmarks.is_empty()
+                    || !profile.reading_list.is_empty()
                     || profile.session.is_some();
                 if !profile.history.is_empty() {
                     self.history = profile.history;
                 }
                 if !profile.bookmarks.is_empty() {
                     self.bookmarks = profile.bookmarks;
+                }
+                if !profile.reading_list.is_empty() {
+                    self.reading_list = profile.reading_list;
                 }
                 self.downloads = profile.downloads;
                 self.privacy = profile.privacy;
@@ -2369,6 +2405,19 @@ impl App {
                 match item {
                     "history" => self.navigate_input(InternalPage::History.url()),
                     "bookmarks" => self.navigate_input(InternalPage::Bookmarks.url()),
+                    "reading-list" => self.navigate_input(InternalPage::ReadingList.url()),
+                    "save-reading" => {
+                        let entry = self.session.active().current.clone();
+                        match self
+                            .reading_list
+                            .save(&entry.url, &entry.title, &[], "", now_secs())
+                        {
+                            Some(_) => self.status = self.tr("saved_to_reading"),
+                            None => {
+                                self.status = "This page cannot be saved to the reading list".into()
+                            }
+                        }
+                    }
                     "downloads" => self.navigate_input(InternalPage::Downloads.url()),
                     "settings" => self.navigate_input(InternalPage::Settings.url()),
                     "about" => self.navigate_input(InternalPage::About.url()),
@@ -2565,6 +2614,45 @@ impl App {
                 self.bookmarks.remove(id);
                 self.status = "Bookmark removed".into();
             }
+            Action::ReadingOpen(id) => {
+                let url = self
+                    .reading_list
+                    .items()
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| i.url.clone());
+                if let Some(url) = url {
+                    self.reading_list.mark_read(id, now_secs());
+                    self.navigate_input(&url);
+                }
+            }
+            Action::ReadingToggleRead(id) => {
+                let unread = self
+                    .reading_list
+                    .items()
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| i.is_unread());
+                match unread {
+                    Some(true) => {
+                        self.reading_list.mark_read(id, now_secs());
+                        self.status = self.tr("mark_read");
+                    }
+                    Some(false) => {
+                        self.reading_list.mark_unread(id);
+                        self.status = self.tr("mark_unread");
+                    }
+                    None => {}
+                }
+            }
+            Action::ReadingRemove(id) => {
+                self.reading_list.remove(id);
+                self.status = "Removed from reading list".into();
+            }
+            Action::ClearReadReading => {
+                let n = self.reading_list.clear_read();
+                self.status = format!("Cleared {n} read item(s) from the reading list");
+            }
             Action::DownloadPauseResume(id) => {
                 if !self.downloads.pause(id) {
                     self.downloads.resume(id);
@@ -2690,6 +2778,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Some(InternalPage::Start) => draw_start(app, text, &mut p, content),
         Some(InternalPage::History) => draw_history(app, text, &mut p, content),
         Some(InternalPage::Bookmarks) => draw_bookmarks_page(app, text, &mut p, content),
+        Some(InternalPage::ReadingList) => draw_reading_list(app, text, &mut p, content),
         Some(InternalPage::Downloads) => draw_downloads(app, text, &mut p, content),
         Some(InternalPage::Settings) => draw_settings(app, text, &mut p, content),
         Some(InternalPage::About) => draw_about(app, text, &mut p, content),
@@ -2774,6 +2863,19 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
         Action::AutofillClose => ("Close autofill".into(), Role::Button),
         Action::HistoryRemove(_) => (app.tr("remove_history"), Role::Button),
         Action::BookmarkRemove(_) => (app.tr("remove_bookmark"), Role::Button),
+        Action::ReadingOpen(id) => {
+            let title = app
+                .reading_list
+                .items()
+                .iter()
+                .find(|i| i.id == *id)
+                .map(|i| i.title.clone())
+                .unwrap_or_default();
+            (title, Role::Link)
+        }
+        Action::ReadingToggleRead(_) => (app.tr("mark_read"), Role::ToggleButton),
+        Action::ReadingRemove(_) => ("Remove from reading list".into(), Role::Button),
+        Action::ClearReadReading => (app.tr("clear_read"), Role::Button),
         Action::DownloadPauseResume(_) => (app.tr("pause_resume_download"), Role::Button),
         Action::DownloadCancel(_) => (app.tr("cancel_download"), Role::Button),
         Action::ClearFinishedDownloads => (app.tr("clear_finished_downloads"), Role::Button),
@@ -3641,7 +3743,7 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         15.0,
         t.text,
     );
-    let body = "Tabs, history, bookmarks, downloads, find and privacy are real. \
+    let body = "Tabs, history, bookmarks, reading list, downloads, find and privacy are real. \
                 Simple pages now render with Crabby's minimal pure-Rust HTML/CSS \
                 engine slice (file, data, http, https; clickable links, \
                 external CSS, gzip) with a JavaScript subset interpreter. \
@@ -3976,6 +4078,130 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
         icon_x(p, remove.center(), 5.0, t.text_faint);
         hit(app, remove, Action::BookmarkRemove(id));
         hit(app, rect, Action::Bookmark(url));
+        y += 56.0;
+    }
+}
+
+fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    let t = app.theme;
+    let col = column(content, 920.0);
+    let title = app.tr("reading_list");
+    let mut y = page_title(app, text, p, col, &title, &app.tr("reading_note"));
+    let clear_btn = Rect::new(col.right() - 170.0, content.y() + 30.0, 170.0, 36.0);
+    button(
+        app,
+        text,
+        p,
+        clear_btn,
+        &app.tr("clear_read"),
+        false,
+        Action::ClearReadReading,
+    );
+    let total = app.reading_list.len();
+    let unread = app.reading_list.unread_count();
+    let filtered: Vec<(u64, String, String, Vec<String>, bool)> = app
+        .reading_list
+        .search(&app.manager_query.clone())
+        .iter()
+        .map(|i| {
+            (
+                i.id,
+                i.title.clone(),
+                i.url.clone(),
+                i.tags.clone(),
+                i.is_unread(),
+            )
+        })
+        .collect();
+    y = manager_search(
+        app,
+        text,
+        p,
+        col,
+        y,
+        &app.tr("search_reading_hint"),
+        filtered.len(),
+        total,
+    );
+    if filtered.is_empty() {
+        let rect = Rect::new(col.x(), y, col.width(), 120.0);
+        card(p, app, rect);
+        icon_book(
+            p,
+            Point::new(rect.center().x, rect.y() + 42.0),
+            15.0,
+            t.text_faint,
+        );
+        let (head, sub) = if total == 0 {
+            (app.tr("no_reading"), app.tr("no_reading_sub"))
+        } else {
+            (app.tr("no_matches"), app.tr("try_other_search"))
+        };
+        text.draw_center(p, &head, rect.center().x, rect.y() + 82.0, 15.0, t.text);
+        text.draw_center(
+            p,
+            &sub,
+            rect.center().x,
+            rect.y() + 102.0,
+            13.0,
+            t.text_muted,
+        );
+        return;
+    }
+    if unread > 0 {
+        text.draw(
+            p,
+            &format!("{unread} {}", app.tr("unread").to_lowercase()),
+            col.x() + 4.0,
+            y + 16.0,
+            12.5,
+            t.text_muted,
+        );
+        y += 26.0;
+    }
+    let max_rows = (((content.bottom() - y - 24.0) / 56.0) as usize).clamp(1, 12);
+    let rows: Vec<(u64, String, String, Vec<String>, bool)> =
+        filtered.into_iter().take(max_rows).collect();
+    let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 56.0 + 12.0);
+    card(p, app, list);
+    y += 6.0;
+    for (id, title, url, tags, is_unread) in rows {
+        let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 56.0);
+        let mut sub = if tags.is_empty() {
+            url.clone()
+        } else {
+            let tag_text = tags
+                .iter()
+                .map(|tag| format!("#{tag}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("{url}  \u{b7}  {tag_text}")
+        };
+        if is_unread {
+            sub = format!("{sub}  \u{b7}  {}", app.tr("unread"));
+        }
+        // No meta column: the toggle button occupies that space
+        // and already labels the read state.
+        list_row(app, text, p, rect, &title, &sub, "");
+        let toggle = Rect::new(rect.right() - 196.0, rect.center().y - 15.0, 140.0, 30.0);
+        let toggle_label = if is_unread {
+            app.tr("mark_read")
+        } else {
+            app.tr("mark_unread")
+        };
+        button(
+            app,
+            text,
+            p,
+            toggle,
+            &toggle_label,
+            false,
+            Action::ReadingToggleRead(id),
+        );
+        let remove = Rect::new(rect.right() - 40.0, rect.center().y - 13.0, 26.0, 26.0);
+        icon_x(p, remove.center(), 5.0, t.text_faint);
+        hit(app, remove, Action::ReadingRemove(id));
+        hit(app, rect, Action::ReadingOpen(id));
         y += 56.0;
     }
 }
@@ -5511,9 +5737,11 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
     // (action key, i18n label key, shortcut)
-    let items: [(&str, &str, &str); 11] = [
+    let items: [(&str, &str, &str); 13] = [
         ("history", "history", "Ctrl+H"),
         ("bookmarks", "bookmarks", "Ctrl+D"),
+        ("reading-list", "reading_list", "Ctrl+Shift+L"),
+        ("save-reading", "save_for_later", ""),
         ("downloads", "downloads", "Ctrl+J"),
         ("find", "find", "Ctrl+F"),
         ("reader", "reader_view", ""),
@@ -5553,6 +5781,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         match *key {
             "history" => icon_clock(p, c, 8.0, t.text_muted),
             "bookmarks" => icon_star(p, c, 8.5, t.text_muted, false),
+            "reading-list" | "save-reading" => icon_book(p, c, 8.0, t.text_muted),
             "downloads" => icon_download(p, c, 8.0, t.text_muted),
             "find" => icon_search(p, c, 8.0, t.text_muted),
             "reader" => icon_book(p, c, 8.0, t.text_muted),
@@ -6541,7 +6770,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     );
     text.draw(
         p,
-        "Bookmarks are never cleared here.",
+        "Bookmarks and the reading list are never cleared here.",
         rect.x() + 56.0,
         rect.y() + 66.0,
         13.0,
@@ -6659,10 +6888,11 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
+      Ctrl+Shift+L reading list,\n\
       Alt+Left/Right back/forward, Ctrl +/-/0 zoom (per-site), Ctrl+P print/PDF, F5 reload.\n";
 
 fn parse_theme(s: &str) -> Option<ThemeKind> {
@@ -6717,6 +6947,7 @@ fn apply_page(app: &mut App, page: &str) {
     match page {
         "history" => app.navigate_input(InternalPage::History.url()),
         "bookmarks" => app.navigate_input(InternalPage::Bookmarks.url()),
+        "reading" => app.navigate_input(InternalPage::ReadingList.url()),
         "downloads" => app.navigate_input(InternalPage::Downloads.url()),
         "settings" => app.navigate_input(InternalPage::Settings.url()),
         "about" => app.navigate_input(InternalPage::About.url()),
@@ -7359,6 +7590,11 @@ fn main() {
                             if primary && modifiers.shift && c.eq_ignore_ascii_case(&'t') =>
                         {
                             app.apply(Action::MenuItem("restore"));
+                        }
+                        Key::Char(c)
+                            if primary && modifiers.shift && c.eq_ignore_ascii_case(&'l') =>
+                        {
+                            app.navigate_input(InternalPage::ReadingList.url());
                         }
                         Key::Char(c) if primary => match c.to_ascii_lowercase() {
                             't' => app.apply(Action::NewTab),

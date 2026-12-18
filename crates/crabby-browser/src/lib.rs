@@ -36,8 +36,8 @@
 //! (`@font-face` WOFF/TTF/OTF) fetch as subresources, decode
 //! (own WOFF unwrap), and measure/rasterize as the serving
 //! face. [`profile`]
-//! persists history, bookmarks, downloads, privacy settings,
-//! session and theme atomically.
+//! persists history, bookmarks, reading list, downloads,
+//! privacy settings, session and theme atomically.
 //!
 //! Honest limits (labeled in the UI): JS is a subset, not a full
 //! engine (see `js` module docs); WOFF2 webfonts need Brotli
