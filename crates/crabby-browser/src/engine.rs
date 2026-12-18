@@ -90,8 +90,8 @@
 //! match a static render and pseudo-elements generate no boxes;
 //! `@media` unknown features fail the query; WOFF2 webfonts
 //! need Brotli and `local()` faces are
-//! unresolved (WEBFONTS.md); service workers are designed but
-//! not wired (SERVICE_WORKER.md); no transforms; flex
+//! unresolved (WEBFONTS.md); service workers intercept controlled
+//! fetches synchronously (SERVICE_WORKER.md); no transforms; flex
 //! and grid are the subset above (no baseline alignment, no grid
 //! areas/named lines, shrink-to-fit is estimated from text),
 //! synchronous fetch. Custom properties have no `@property`
@@ -12429,6 +12429,13 @@ struct RequestContext {
     /// Agent downloads: every hop must stay on a public host
     /// (literal and, when resolvable without a proxy, DNS).
     require_public: bool,
+    /// Client (page) URL issuing the request, for service
+    /// worker control checks. None for top-level navigations.
+    client_url: Option<String>,
+    /// Service worker script update / importScripts fetch:
+    /// never intercepted (a worker must not intercept its own
+    /// update).
+    bypass_service_worker: bool,
 }
 
 impl RequestContext {
@@ -12437,6 +12444,8 @@ impl RequestContext {
             top_level_host: None,
             top_level_navigation: true,
             require_public: false,
+            client_url: None,
+            bypass_service_worker: false,
         }
     }
     fn subresource(top_level_url: Option<&str>) -> Self {
@@ -12446,8 +12455,44 @@ impl RequestContext {
                 .map(|u| u.host),
             top_level_navigation: false,
             require_public: false,
+            client_url: top_level_url.map(|u| u.to_string()),
+            bypass_service_worker: false,
         }
     }
+}
+
+/// A response supplied by a service worker fetch handler
+/// (`respondWith`), re-entering the normal pipeline through
+/// `fetched_from_parts` (content-type gating, caps, charset).
+/// Cookies are never stored from it and it never enters the
+/// HTTP cache: only network responses do either.
+#[derive(Clone, Debug)]
+pub struct InterceptedResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Fetch interception hook, installed by the JS layer (the
+/// engine cannot depend on the interpreter). Called at the
+/// `fetch_kind` choke point for http/https requests with
+/// (url, request, client_url, is_navigation). `None` falls
+/// through to the network; `Some(Err(msg))` is a network
+/// error (a rejected `respondWith`); `Some(Ok(parts))` is the
+/// worker's response.
+pub type FetchInterceptor =
+    fn(&str, &HttpRequest, Option<&str>, bool) -> Option<Result<InterceptedResponse, String>>;
+
+fn fetch_interceptor() -> &'static std::sync::OnceLock<FetchInterceptor> {
+    static HOOK: std::sync::OnceLock<FetchInterceptor> = std::sync::OnceLock::new();
+    &HOOK
+}
+
+/// Install the service worker fetch interceptor (first wins;
+/// the JS layer installs it when a page realm is created).
+pub fn set_fetch_interceptor(hook: FetchInterceptor) {
+    let _ = fetch_interceptor().set(hook);
 }
 
 /// Redirect handling for one request (fetch `redirect` init).
@@ -12569,6 +12614,8 @@ pub fn fetch_from(url: &str, initiator_url: &str) -> FetchResult<Fetched> {
         top_level_host: parse_absolute(initiator_url).map(|u| u.host),
         top_level_navigation: true,
         require_public: false,
+        client_url: None,
+        bypass_service_worker: false,
     };
     fetch_kind(url, FetchKind::Document, &HttpRequest::get(), &ctx)
 }
@@ -12618,6 +12665,18 @@ pub fn fetch_api(url: &str, top_level_url: &str, request: &HttpRequest) -> Fetch
         request,
         &RequestContext::subresource(Some(top_level_url)),
     )
+}
+
+/// Fetch a service worker script (or an `importScripts`
+/// target): subresource rules, but interception is bypassed
+/// and the HTTP cache is not consulted for the script itself
+/// per the update algorithm's default (`updateViaCache:
+/// imports` -- the main script bypasses, imports may cache;
+/// this slice bypasses both, labeled in SERVICE_WORKER.md).
+pub fn fetch_worker_script(url: &str, top_level_url: &str) -> FetchResult<Fetched> {
+    let mut ctx = RequestContext::subresource(Some(top_level_url));
+    ctx.bypass_service_worker = true;
+    fetch_kind(url, FetchKind::FetchApi, &HttpRequest::get(), &ctx)
 }
 
 /// Fetch a binary subresource (images). Same transports, redirect,
@@ -12693,7 +12752,41 @@ fn fetch_kind(
             }
             fetch_file(&parsed, kind)
         }
-        "http" | "https" => fetch_http(&parsed.display(), kind, request, ctx),
+        "http" | "https" => {
+            let url = parsed.display();
+            // Service worker interception at the single fetch
+            // choke point: controlled navigations, subresources
+            // and JS fetch() are offered to the worker first.
+            // Agent downloads (require_public) and worker script
+            // updates bypass. A rejected respondWith is a
+            // network error; no respondWith falls through.
+            if !ctx.bypass_service_worker && !ctx.require_public {
+                if let Some(hook) = fetch_interceptor().get() {
+                    if let Some(result) = hook(
+                        &url,
+                        request,
+                        ctx.client_url.as_deref(),
+                        ctx.top_level_navigation,
+                    ) {
+                        return match result {
+                            Ok(parts) => fetched_from_parts(
+                                &url,
+                                parts.status,
+                                &parts.status_text,
+                                &parts.headers,
+                                &parts.body,
+                                kind,
+                                false,
+                            ),
+                            Err(message) => Err(FetchError::Io(format!(
+                                "service worker fetch handler failed: {message}"
+                            ))),
+                        };
+                    }
+                }
+            }
+            fetch_http(&url, kind, request, ctx)
+        }
         other => Err(FetchError::Unsupported(format!(
             "scheme {other}:// cannot be loaded by the engine yet"
         ))),

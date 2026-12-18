@@ -14,8 +14,14 @@ what is real today; this file is the owed list.
   claimed as such anywhere.
 - Print paginates reader text extraction: layout/images not
   reproduced, no OS print spooler, non-Latin-1 becomes `?`.
-- No service-worker push, no WebRTC/media capture, no
-  extensions, no sync account, no password manager.
+- Service workers run (Leap-17: register/install/activate,
+  Cache Storage, fetch interception, persistence, clear-data)
+  but synchronously, with the realm re-created per event;
+  no push, background/periodic sync, navigation preload or
+  `postMessage`, and `clients.matchAll` has no live client
+  registry yet (empty list; `claim()` is real). No
+  WebRTC/media capture, no extensions, no sync account, no
+  password manager.
 - Site permissions (Leap-9) are a stored-decision manager
   only: camera/microphone/location/notifications/clipboard
   have no engine API yet, so no prompt ever fires and no

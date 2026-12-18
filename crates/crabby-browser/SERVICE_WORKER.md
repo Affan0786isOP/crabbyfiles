@@ -1,15 +1,37 @@
 # Crabby Browser service workers design
 
-Status: **design + pure model implemented** (`src/service_worker.rs`:
-registration validation, lifecycle state machine, longest-scope
-controller matching, fetch-interception decision, Cache Storage
-entry model, all unit-tested). **Nothing is wired yet**:
-`navigator.serviceWorker` does not exist in the JS subset, no
-worker script is fetched or run, and no fetch is intercepted.
-Pages feature-detect (`'serviceWorker' in navigator`) and degrade
-honestly, which is the correct behavior until the wiring below
-lands as coherent slices. This document is that wiring plan, so
-the model does not drift into a fake.
+Status: **wired (Leap-17)** -- phases 1-3 of the plan below
+landed as one bundle: `navigator.serviceWorker`
+(register/getRegistration(s)/ready/controller) in secure
+contexts, script fetch with interception bypass + JS
+content-type/scope/`Service-Worker-Allowed` validation,
+install/activate lifecycle (`waitUntil`, `skipWaiting`,
+waiting updates), a worker realm with no DOM
+(`self`/`registration`/`clients.claim`/`importScripts`/
+`caches`/`fetch`; `document`/`window`/storage absent), Cache
+Storage in page + worker realms (open/has/delete/keys/match,
+add/addAll-atomic/put/match/matchAll/delete/keys, quota),
+fetch interception at the engine `fetch_kind` choke point for
+controlled navigations/subresources/JS `fetch()`
+(respondWith re-enters content-type gating; fallthrough on no
+respondWith; rejected respondWith is a network error; worker
+responses never set cookies or enter the HTTP cache),
+persistence under the profile (`service-workers.txt`, atomic,
+owner-only), and clear-data/clear-on-exit removal. The
+sections below are the original design, kept for the
+remaining phases.
+
+Still not done, labeled: synchronous dispatch on the
+navigation thread; realm re-created per event (top-level
+state does not survive, per the killable-worker contract);
+`clients.matchAll` returns no live clients yet (`claim()` is
+real); no push/background sync/navigation preload/
+`postMessage` (APIs absent, pages feature-detect);
+`updateViaCache` bypasses the HTTP cache for the main script
+and imports alike; register() settles after install/activate
+in the synchronous subset; agent-facade registration listing
+is owed (shared lane); screenshot fixture (`--page sw`) owed
+with the gallery trio.
 
 ## Why this is a big slice, in dependency order
 
@@ -150,15 +172,16 @@ is worse than no worker (sites then assume offline support).
 
 ## Phased wiring plan
 
-1. **Registry persistence + register()** (no fetch events):
+1. **Registry persistence + register()** -- DONE (Leap-17,
+   with fetch events in the same bundle):
    page can register, install/activate run, `ready`/`controller`
    resolve, update/waiting lifecycle observable. Page note says
    fetch interception is not wired yet.
-2. **Cache Storage** in worker scope + `caches` in page scope
-   (spec allows both), quota + clear-data integration.
-3. **Fetch interception** in `fetch_kind` for navigations and
-   subresources, `respondWith` fallthrough, navigation preload
-   after that.
+2. **Cache Storage** -- DONE (Leap-17): worker + page scope,
+   quota + clear-data integration.
+3. **Fetch interception** -- DONE (Leap-17) in `fetch_kind`
+   for navigations, subresources and JS fetch, with
+   `respondWith` fallthrough; navigation preload still owed.
 4. **Clients/messaging**: `clients.claim/matchAll`, `postMessage`
    both ways, `controllerchange`.
 5. Later, with permission UX: push, background sync, periodic

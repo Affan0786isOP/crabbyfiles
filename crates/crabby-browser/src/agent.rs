@@ -2740,11 +2740,15 @@ impl AgentApi {
         // Counts come from the real engine jar/cache, and the
         // clear empties them, not just the counters.
         let (storage_origins, storage_entries) = crate::storage::storage_counts();
+        let (sw_registrations, _sw_origins, sw_cache_entries, _sw_bytes) =
+            crate::service_worker::sw_counts();
         self.stores = DataStores {
             cookie_count: crate::engine::cookie_count(),
             cache_bytes: crate::engine::cache_bytes(),
             storage_origins,
             storage_entries,
+            service_worker_registrations: sw_registrations,
+            cache_storage_entries: sw_cache_entries,
         };
         if selection.cookies {
             crate::engine::clear_cookies();
@@ -2754,6 +2758,9 @@ impl AgentApi {
         }
         if selection.storage {
             crate::storage::clear_web_storage();
+        }
+        if selection.service_workers {
+            crate::service_worker::clear_service_workers();
         }
         let report = apply_clear(
             selection,

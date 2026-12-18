@@ -1056,11 +1056,14 @@ impl App {
     /// engine stores (they are no longer modeled counters).
     fn sync_stores(&mut self) {
         let (storage_origins, storage_entries) = storage_counts();
+        let (sw_registrations, _sw_origins, sw_cache_entries, _sw_bytes) = sw_counts();
         self.stores = DataStores {
             cookie_count: cookie_count(),
             cache_bytes: cache_bytes(),
             storage_origins,
             storage_entries,
+            service_worker_registrations: sw_registrations,
+            cache_storage_entries: sw_cache_entries,
         };
     }
 
@@ -2099,6 +2102,7 @@ impl App {
             clear_cookies();
             clear_cache();
             clear_web_storage();
+            clear_service_workers();
             self.history.clear();
             self.session = Session::new();
             self.sync_stores();
@@ -2150,6 +2154,9 @@ impl App {
         };
         if let Err(e) = open_web_storage(&dir) {
             net_note = Some(format!("Site storage unavailable: {e}"));
+        }
+        if let Err(e) = open_service_workers(&dir) {
+            net_note = Some(format!("Service worker storage unavailable: {e}"));
         }
         match Profile::load_from(&dir) {
             Ok(profile) => {
@@ -2859,6 +2866,7 @@ impl App {
                         "cookies" => sel.cookies = !sel.cookies,
                         "cache" => sel.cache = !sel.cache,
                         "storage" => sel.storage = !sel.storage,
+                        "service_workers" => sel.service_workers = !sel.service_workers,
                         _ => {}
                     }
                 }
@@ -2875,6 +2883,9 @@ impl App {
                     if sel.storage {
                         clear_web_storage();
                     }
+                    if sel.service_workers {
+                        clear_service_workers();
+                    }
                     let report = apply_clear(
                         sel,
                         &mut self.history,
@@ -2882,12 +2893,13 @@ impl App {
                         &mut self.stores,
                     );
                     self.status = format!(
-                        "Cleared {} history, {} downloads, {} cookies, {} cache, {} storage entries",
+                        "Cleared {} history, {} downloads, {} cookies, {} cache, {} storage entries, {} service workers",
                         report.history_removed,
                         report.downloads_removed,
                         report.cookies_removed,
                         human_bytes(report.cache_bytes_removed),
-                        report.storage_entries_removed
+                        report.storage_entries_removed,
+                        report.service_workers_removed
                     );
                     self.sync_stores();
                     self.refresh_find();
@@ -8415,7 +8427,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     let t = app.theme;
     let sel = app.clear_dialog.unwrap_or_default();
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 130));
-    let rect = Rect::new((w - 480.0) / 2.0, (h - 454.0) / 2.0, 480.0, 454.0);
+    let rect = Rect::new((w - 480.0) / 2.0, (h - 508.0) / 2.0, 480.0, 508.0);
     p.shadow(
         rect,
         16.0,
@@ -8443,7 +8455,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         13.0,
         t.text_muted,
     );
-    let rows: [(&str, String, bool, &'static str); 5] = [
+    let rows: [(&str, String, bool, &'static str); 6] = [
         (
             "History",
             format!("{} entries on this device", app.history.len()),
@@ -8476,6 +8488,15 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             ),
             sel.storage,
             "storage",
+        ),
+        (
+            "Service workers",
+            format!(
+                "{} registration(s), {} cached response(s)",
+                app.stores.service_worker_registrations, app.stores.cache_storage_entries
+            ),
+            sel.service_workers,
+            "service_workers",
         ),
     ];
     for (i, (label, sub, on, name)) in rows.iter().enumerate() {
