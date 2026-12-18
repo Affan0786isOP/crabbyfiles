@@ -927,8 +927,23 @@ def test_portable_zips(rows, tmp):
                    "SHELL_INTEGRATION.md", "crates\\app\\Cargo.toml",
                    "Compress-Archive", "Get-FileHash",
                    "crabbyfiles-$Version-windows-x64",
-                   "-p crabbyfiles -p crabby-shell-dll"):
+                   "-p crabbyfiles -p crabby-shell-dll",
+                   # Same plain-version rule as package-zip.sh: the
+                   # version names the Remove-Item -Recurse'd stage
+                   # dir, so a path-shaped -Version must throw.
+                   r"'^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'",
+                   "$Version.Length -gt 64"):
         check(needle in ps1, f"package-zip.ps1 contains {needle!r}")
+    # Every shipped .ps1 is an advanced script: without
+    # [CmdletBinding()] an unknown/typoed named parameter silently
+    # lands in $args instead of erroring (e.g. -SmokeTest typo
+    # would skip the installer smoke and still exit 0).
+    for rel in ("packaging/windows/package-zip.ps1",
+                "packaging/windows/build-installer.ps1",
+                "packaging/windows/msix/build-msix.ps1",
+                ".github/scripts/windows-smoke.ps1"):
+        check("[CmdletBinding()]" in (ROOT / rel).read_text(),
+              f"{rel} is [CmdletBinding()] (unknown params error)")
 
 
 def test_workflow_wiring():
