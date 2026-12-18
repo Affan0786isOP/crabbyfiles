@@ -187,15 +187,15 @@ gaming import <settings.txt> [--program <exe>] |
   header before allocation, every frame session-validated,
   one best-effort `Error` frame on violation, message cap,
   socket removed on exit — proven against a fake guest over
-  a real socket. The virtio-serial wiring is planned
+  a real socket. What remains owed: the guest-side agent
+  binary and wiring this session loop to a real
+  virtio-serial/vdagent chardev; no live guest channel has
+  been verified. The virtio-serial wiring is planned
   (`virtio_serial.rs`, CLI `guest-agent channel-plan`): chardev
   Unix-socket + virtio-serial-pci + virtserialport
   (`org.crabbyfiles.guest-agent.0`) fragments with socket-path
   validation and per-OS guest steps — dry-run only, no QEMU
-  spawned. What remains owed: the guest-side agent
-  binary and wiring this session loop to a real
-  virtio-serial/vdagent chardev; no live guest channel has
-  been verified. Snapshot reconciliation against a
+  spawned and no live channel verified. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing
