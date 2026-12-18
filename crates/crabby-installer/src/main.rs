@@ -2421,6 +2421,19 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --write-install-probe-token TARGET_ROOT TOKEN
                         (write guest install-probe marker into a mounted
                         installed Crabby root; fail-closed validation)
+       crabby-installer --invoke-helper validate|execute
+                        --manifest FILE --typed-device DEV
+                        --approved-digest HEX [--helper PATH]
+                        [--audit-log PATH] [--secret-fd N]
+                        [--timeout-secs N] [--no-pkexec] [--dry-run]
+                        (GUI-side gate-1 helper invocation via polkit;
+                        secret only on inherited fd, never argv)
+       crabby-installer --wizard-run validate|execute
+                        --typed-device DEV --approved-digest HEX
+                        [--helper PATH] [--no-pkexec] [--dry-run]
+                        (wizard-to-helper bridge over the labelled
+                        demo state: seal, confirm binding, invoke;
+                        --dry-run prints the plan and spawns nothing)
        crabby-installer --demo            (labelled demo disks/requirements; default GUI probes this machine read-only, screenshots render demo unless --probed)
        crabby-installer --probed          (force probed state even when rendering)
 
@@ -2635,6 +2648,350 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
 }
 
+/// GUI-side gate-1 helper invocation (`helper_client`):
+/// preflight locally, launch the helper under pkexec, send
+/// the sealed request over its one-shot socket, render the
+/// verdict. Exit codes: 0 verdict not refused, 1 refused or
+/// invocation failed, 2 usage error. `--dry-run` prints the
+/// exact argv plan (never any secret) and spawns nothing.
+fn run_invoke_helper_cli(args: &[String]) -> i32 {
+    use crabby_installer::helper::{HelperRequest, Secret, MAX_REQUEST_BYTES, MAX_SECRET_BYTES};
+    use crabby_installer::helper_client::{
+        default_helper_path, invoke, plan_argv, preflight, HelperInvocation, HelperMode,
+    };
+    let usage = "usage: crabby-installer --invoke-helper validate|execute --manifest FILE \
+                 --typed-device DEV --approved-digest HEX [--helper PATH] \
+                 [--audit-log PATH] [--secret-fd N] [--timeout-secs N] \
+                 [--no-pkexec] [--dry-run]";
+    let mode = match args.get(1).map(|a| a.as_str()) {
+        Some("validate") => HelperMode::Validate,
+        Some("execute") => HelperMode::Execute,
+        _ => {
+            eprintln!("crabby-installer: {usage}");
+            return 2;
+        }
+    };
+    let mut manifest: Option<PathBuf> = None;
+    let mut typed_device: Option<String> = None;
+    let mut approved_digest: Option<String> = None;
+    let mut helper: Option<PathBuf> = None;
+    let mut audit_log: Option<PathBuf> = None;
+    let mut secret_fd: Option<i32> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut no_pkexec = false;
+    let mut dry_run = false;
+    let mut it = args.iter().skip(2);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| -> Result<String, i32> {
+            match it.next() {
+                Some(v) if !v.is_empty() && !v.starts_with('-') => Ok(v.clone()),
+                _ => {
+                    eprintln!("crabby-installer: {name} needs a value");
+                    Err(2)
+                }
+            }
+        };
+        macro_rules! slot {
+            ($slot:expr, $name:expr, $convert:expr) => {{
+                if $slot.is_some() {
+                    eprintln!("crabby-installer: repeated argument {} (try --help)", $name);
+                    return 2;
+                }
+                match value($name) {
+                    Ok(v) => $slot = Some($convert(v)),
+                    Err(code) => return code,
+                }
+            }};
+        }
+        match arg.as_str() {
+            "--manifest" => slot!(manifest, "--manifest", PathBuf::from),
+            "--typed-device" => slot!(typed_device, "--typed-device", |v| v),
+            "--approved-digest" => slot!(approved_digest, "--approved-digest", |v| v),
+            "--helper" => slot!(helper, "--helper", PathBuf::from),
+            "--audit-log" => slot!(audit_log, "--audit-log", PathBuf::from),
+            "--secret-fd" => {
+                if secret_fd.is_some() {
+                    eprintln!("crabby-installer: repeated argument --secret-fd (try --help)");
+                    return 2;
+                }
+                match value("--secret-fd") {
+                    Ok(v) => match v.parse::<i32>() {
+                        Ok(fd) if fd >= 3 => secret_fd = Some(fd),
+                        _ => {
+                            eprintln!("crabby-installer: --secret-fd must be an inherited fd >= 3");
+                            return 2;
+                        }
+                    },
+                    Err(code) => return code,
+                }
+            }
+            "--timeout-secs" => {
+                if timeout_secs.is_some() {
+                    eprintln!("crabby-installer: repeated argument --timeout-secs (try --help)");
+                    return 2;
+                }
+                match value("--timeout-secs") {
+                    Ok(v) => match v.parse::<u64>() {
+                        Ok(n) if (1..=3600).contains(&n) => timeout_secs = Some(n),
+                        _ => {
+                            eprintln!("crabby-installer: --timeout-secs must be 1..=3600");
+                            return 2;
+                        }
+                    },
+                    Err(code) => return code,
+                }
+            }
+            "--no-pkexec" if !no_pkexec => no_pkexec = true,
+            "--dry-run" if !dry_run => dry_run = true,
+            other => {
+                eprintln!("crabby-installer: unknown argument {other:?} (try --help)");
+                return 2;
+            }
+        }
+    }
+    let (Some(manifest), Some(typed_device), Some(approved_digest)) =
+        (manifest, typed_device, approved_digest)
+    else {
+        eprintln!("crabby-installer: {usage}");
+        return 2;
+    };
+    // Bounded regular-file manifest read: a fifo/huge manifest
+    // must not hang or load whole before preflight.
+    let manifest_text = {
+        use std::io::Read;
+        let meta = match std::fs::symlink_metadata(&manifest) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => {
+                eprintln!(
+                    "crabby-installer: manifest {} is not a regular file",
+                    manifest.display()
+                );
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("crabby-installer: manifest {}: {e}", manifest.display());
+                return 1;
+            }
+        };
+        if meta.len() > MAX_REQUEST_BYTES as u64 {
+            eprintln!("crabby-installer: manifest exceeds {MAX_REQUEST_BYTES} bytes");
+            return 1;
+        }
+        let mut text = String::new();
+        match std::fs::File::open(&manifest).and_then(|f| {
+            f.take(MAX_REQUEST_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+        }) {
+            Ok(n) if n <= MAX_REQUEST_BYTES => text,
+            Ok(_) => {
+                eprintln!("crabby-installer: manifest exceeds {MAX_REQUEST_BYTES} bytes");
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("crabby-installer: manifest {}: {e}", manifest.display());
+                return 1;
+            }
+        }
+    };
+    let request = HelperRequest {
+        typed_device,
+        approved_digest,
+        manifest_text,
+    };
+    let secret = match secret_fd {
+        None => None,
+        Some(fd) => {
+            #[cfg(unix)]
+            {
+                use std::io::Read;
+                use std::os::unix::io::FromRawFd;
+                // SAFETY: caller named an inherited fd for
+                // exactly this; we take ownership and read it
+                // bounded, mirroring the helper's own read.
+                let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                let mut bytes = Vec::new();
+                match file
+                    .take(MAX_SECRET_BYTES as u64 + 2)
+                    .read_to_end(&mut bytes)
+                {
+                    Ok(_) => match Secret::from_bytes(bytes) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            eprintln!("crabby-installer: secret fd: {e}");
+                            return 1;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("crabby-installer: secret fd: {e}");
+                        return 1;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = fd;
+                eprintln!("crabby-installer: --secret-fd requires Unix");
+                return 1;
+            }
+        }
+    };
+    if let Err(rs) = preflight(&request, mode, secret.is_some()) {
+        for r in &rs {
+            eprintln!("refused [{}] {}", r.code, r.message);
+        }
+        return 1;
+    }
+    let mut inv = HelperInvocation::new(mode, helper.unwrap_or_else(default_helper_path));
+    inv.use_pkexec = !no_pkexec;
+    inv.audit_log = audit_log;
+    inv.secret = secret;
+    if let Some(n) = timeout_secs {
+        inv.timeout = Duration::from_secs(n);
+    }
+    if dry_run {
+        let socket = std::env::temp_dir().join("crabby-helper-<pid>-0/helper.sock");
+        println!("would run: {}", plan_argv(&inv, &socket).join(" "));
+        println!("preflight: ok (helper not launched)");
+        return 0;
+    }
+    match invoke(&request, inv) {
+        Ok(outcome) => {
+            for event in &outcome.events {
+                let fields: Vec<String> = event
+                    .fields
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                println!("event={} {}", event.kind, fields.join(" "));
+            }
+            println!("verdict: {}", outcome.verdict);
+            if outcome.refused() {
+                1
+            } else {
+                0
+            }
+        }
+        Err(e) => {
+            eprintln!("crabby-installer: helper invocation failed: {e}");
+            1
+        }
+    }
+}
+
+/// Wizard-to-helper bridge (`wizard_run`) over the labelled
+/// demo state: seal the plan, bind the typed-device +
+/// approved-digest confirmation through the helper's own
+/// parser, then validate/execute via the pkexec transport.
+/// Exit codes: 0 validated/finished (or dry-run plan), 1
+/// refused/failed, 2 usage error. `--dry-run` spawns
+/// nothing. Demo state is unprobed, so a real helper run
+/// refuses honestly; nothing here writes a disk.
+fn run_wizard_run_cli(args: &[String]) -> i32 {
+    use crabby_installer::helper_client::{default_helper_path, HelperMode};
+    use crabby_installer::model::InstallerState;
+    use crabby_installer::wizard_run::{PkexecTransport, RunPhase, WizardRun};
+    let usage = "usage: crabby-installer --wizard-run validate|execute \
+                 --typed-device DEV --approved-digest HEX \
+                 [--helper PATH] [--no-pkexec] [--dry-run]";
+    let mode = match args.get(1).map(|a| a.as_str()) {
+        Some("validate") => HelperMode::Validate,
+        Some("execute") => HelperMode::Execute,
+        _ => {
+            eprintln!("crabby-installer: {usage}");
+            return 2;
+        }
+    };
+    let mut typed_device: Option<String> = None;
+    let mut approved_digest: Option<String> = None;
+    let mut helper: Option<PathBuf> = None;
+    let mut no_pkexec = false;
+    let mut dry_run = false;
+    let mut it = args.iter().skip(2);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| -> Result<String, i32> {
+            match it.next() {
+                Some(v) if !v.is_empty() && !v.starts_with('-') => Ok(v.clone()),
+                _ => {
+                    eprintln!("crabby-installer: {name} needs a value");
+                    Err(2)
+                }
+            }
+        };
+        macro_rules! slot {
+            ($slot:expr, $name:expr, $convert:expr) => {{
+                if $slot.is_some() {
+                    eprintln!("crabby-installer: repeated argument {} (try --help)", $name);
+                    return 2;
+                }
+                match value($name) {
+                    Ok(v) => $slot = Some($convert(v)),
+                    Err(code) => return code,
+                }
+            }};
+        }
+        match arg.as_str() {
+            "--typed-device" => slot!(typed_device, "--typed-device", |v| v),
+            "--approved-digest" => slot!(approved_digest, "--approved-digest", |v| v),
+            "--helper" => slot!(helper, "--helper", PathBuf::from),
+            "--no-pkexec" if !no_pkexec => no_pkexec = true,
+            "--dry-run" if !dry_run => dry_run = true,
+            other => {
+                eprintln!("crabby-installer: unknown argument {other:?} (try --help)");
+                return 2;
+            }
+        }
+    }
+    let (Some(typed_device), Some(approved_digest)) = (typed_device, approved_digest) else {
+        eprintln!("crabby-installer: {usage}");
+        return 2;
+    };
+    let mut state = InstallerState::demo();
+    state.erase_acknowledged = true;
+    let mut run = match WizardRun::prepare(&state) {
+        Ok(run) => run,
+        Err(errors) => {
+            eprintln!("crabby-installer: plan invalid: {}", errors.join("; "));
+            return 1;
+        }
+    };
+    println!("wizard run over labelled demo state (unprobed; helper refuses honestly)");
+    if let Err(refusals) = run.confirm(&typed_device, &approved_digest) {
+        for r in &refusals {
+            println!("refused [{}] {}", r.code, r.message);
+        }
+        return 1;
+    }
+    for line in run.summary_lines() {
+        println!("{line}");
+    }
+    if dry_run {
+        println!(
+            "dry run: would invoke helper {} ({}){}; nothing spawned",
+            helper.clone().unwrap_or_else(default_helper_path).display(),
+            mode.flag(),
+            if no_pkexec { "" } else { " via pkexec" }
+        );
+        return 0;
+    }
+    let mut transport = PkexecTransport::new(helper.unwrap_or_else(default_helper_path));
+    transport.use_pkexec = !no_pkexec;
+    let result = match mode {
+        HelperMode::Validate => run.run_validate(&mut transport),
+        HelperMode::Execute => run.run_execute(&mut transport, None),
+    };
+    for line in run.log() {
+        println!("{line}");
+    }
+    for line in run.summary_lines() {
+        println!("{line}");
+    }
+    match (result, run.phase()) {
+        (Ok(()), RunPhase::Ready { validated: true }) => 0,
+        (Ok(()), RunPhase::Finished { .. }) => 0,
+        _ => 1,
+    }
+}
+
 fn main() {
     let raw = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
@@ -2648,6 +3005,12 @@ fn main() {
         Some("--app-install" | "--app-uninstall")
     ) {
         std::process::exit(run_app_install_cli(&raw));
+    }
+    if raw.first().map(|a| a.as_str()) == Some("--invoke-helper") {
+        std::process::exit(run_invoke_helper_cli(&raw));
+    }
+    if raw.first().map(|a| a.as_str()) == Some("--wizard-run") {
+        std::process::exit(run_wizard_run_cli(&raw));
     }
     platform::enable_dpi_awareness();
     let args = match parse_args() {

@@ -180,7 +180,7 @@ LUKS + autologin seals with an explicit warning.
 `--preflight` enumerates every reason real execution refuses,
 gate by gate: typed-device confirmation missing/mismatched,
 approved-digest missing/mismatched, target unprobed (demo data)
-or the live boot medium, target mounted, no privileged helper,
+or the live boot medium, target mounted, helper not invoked/authorised,
 QEMU gate, real-hardware gate — and, finally, this prototype
 build itself, so no claimed combination of facts can talk it
 into writing a disk. The Summary step shows the short digest,
@@ -260,7 +260,7 @@ Light/Dark/Glass for partitions and Light for every step:
 
 ## Tests
 
-- `cargo test -p crabby-installer` — 106 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts (audio/Bluetooth categories, vendor-aware Wi-Fi 0280, modalias parsing, driver→firmware-package hints, read-only SecureBoot efivar + TPM presence), probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback), per-partition size/mounted-fs/by-label/by-uuid identity + fs magic fixtures (ext4/ext2-3/vfat/ntfs/LUKS/swap/iso9660, truncation-safe), sandbox executor (image-only deterministic layout metadata; device/symlink/virtual-path/system-dir/mounted/too-small/digest-mismatch refusals, refusal writes nothing), install-probe token marker writer (installed-root identity, symlink/traversal and bad-token refusals)
+- `cargo test -p crabby-installer` — 133 tests (plus 5 end-to-end in tests/dry_run_e2e.rs, 3 in tests/helper_peer_secret_e2e.rs, 3 in tests/helper_client_e2e.rs and 2 in tests/wizard_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts (audio/Bluetooth categories, vendor-aware Wi-Fi 0280, modalias parsing, driver→firmware-package hints, read-only SecureBoot efivar + TPM presence), probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback), per-partition size/mounted-fs/by-label/by-uuid identity + fs magic fixtures (ext4/ext2-3/vfat/ntfs/LUKS/swap/iso9660, truncation-safe), sandbox executor (image-only deterministic layout metadata; device/symlink/virtual-path/system-dir/mounted/too-small/digest-mismatch refusals, refusal writes nothing), install-probe token marker writer (installed-root identity, symlink/traversal and bad-token refusals), privileged helper core (strict sealed-manifest parser incl. resealed-hostile refusals, job allowlist/order/flags, geometry/file containment, typed/digest binding, re-probe identity + refusal mapping, request envelope strictness, audit-log symlink refusal, SO_PEERCRED peer policy, secret-fd shape/presence rules), GUI helper client (preflight before polkit prompt, pkexec argv plan without secret material, strict event-stream parse/verdict, relative helper path refusal), helper sandbox execution backend (real GPT bytes/CRC verification, target-tree config generation, locked account, image/target/LUKS refusals write nothing), wizard-to-helper run bridge (seal/confirm-binding/dispatch state machine, event-to-progress mapping, honest cancel/refusal rendering, secret-presence preflight)
   and install lock, boot-medium/small-disk refusal, layout sums,
   alongside/manual rules, user/password rules, erase
   acknowledgement, Calamares-shaped plan + password non-leak,
@@ -285,9 +285,14 @@ Light/Dark/Glass for partitions and Light for every step:
    IPC surface, helper-side plan validation + target re-probing,
    audit log) and the file-backed-image sandbox executor landed
    (`sandbox.rs`, `--sandbox-image`; inert layout metadata into
-   a regular file only). The helper itself is **not implemented
-   or shipped**; this gate stays open until it exists and is
-   reviewed.
+   a regular file only). The helper's validation/IPC/audit/
+   polkit surface is now **implemented and staged**
+   (`helper.rs` + `crabby-installer-helper` binary +
+   `org.crabbyfiles.installer.policy`, auth_admin only);
+   destructive execution behind it stays refused until gates
+   3/5 pass and the execution backend is reviewed. GUI
+   invocation via polkit and peer-credential checks are owed
+   (see `docs/DISTRO_HELPER.md`).
 2. Real disk probing replacing demo disks: read-only probe
    landed (`probe.rs`, `--probe-disks`/`--probe-requirements`:
    /proc/mounts + /sys/block classification with boot-medium/

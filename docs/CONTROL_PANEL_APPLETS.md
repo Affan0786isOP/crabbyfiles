@@ -1,6 +1,6 @@
 # Classic Control Panel Applets — registry, mapping & QA
 
-Status: **pure model landed, UI wiring pending** (2026-12-15; four later-applet models added 2026-12-18).
+Status: **pure model landed, UI wiring pending** (2026-12-15; seventeen later-applet models added 2026-12-18, completing the map).
 Code: `crates/crabby-shell/src/settings_control_applets.rs`
 (pure `std`, no new dependencies, no I/O, **no process execution**).
 Companions: `docs/SETTINGS_CONTROL_PANEL.md` (integration contract),
@@ -22,9 +22,9 @@ page deep-link, a collection view, or an explicit
 |---|---:|---|
 | Available | 8 | Sibling binary crate exists in the workspace |
 | Partial | 9 | Equivalent covers part of the classic applet |
-| Model only | 31 | `settings_*.rs` pure model exists; rendered UI / system wiring pending |
-| Not implemented | 13 | Honest gap, reason carried in the mapping |
-| **Mapped total** | **48 / 61 = 78.7%** | Available alone is 13.1% — do not quote 78.7% as "done" |
+| Model only | 44 | `settings_*.rs` pure model exists; rendered UI / system wiring pending |
+| Not implemented | 0 | No honest gaps remain in the catalogue |
+| **Mapped total** | **61 / 61 = 100%** | Available alone is 13.1% — do not quote 100% mapped as "done"; 44 are model-only |
 
 `coverage()` / `coverage_in(category)` compute this in code;
 `validate_catalogue()` (unique ids/names, allowlisted targets,
@@ -38,7 +38,7 @@ silently drift from the code.
 
 ### System and Security
 
-_total=22 avail=6 partial=4 model=9 gap=3_
+_total=22 avail=6 partial=4 model=12 gap=0_
 
 | Applet | Classic ref | Status | Crabby equivalent | Admin |
 |---|---|---|---|---|
@@ -51,12 +51,12 @@ _total=22 avail=6 partial=4 model=9 gap=3_
 | Disk Cleanup | `cleanmgr.exe` | Model only (UI wiring pending) | Settings > storage#cleanup | no |
 | Install Crabby Linux | `none (Crabby native)` | Partial | crabby-installer (dry-run prototype: digest-sealed manifest, real disk writes refused) | yes |
 | Event Viewer | `eventvwr.msc` | Available | crabby-eventviewer | no |
-| Group Policy Editor | `gpedit.msc` | Not implemented | not implemented: no policy engine by design; preferences are plain local config files | yes |
+| Group Policy Editor | `gpedit.msc` | Model only (UI wiring pending) | Settings > policy#computer | yes |
 | Performance Monitor | `perfmon.msc` | Partial | crabby-task-manager | no |
 | Recovery | `recovery (Control Panel)` | Available | crabby-recovery | yes |
-| Registry Editor | `regedit.exe` | Not implemented | not implemented: no registry by design; configuration is documented local files | yes |
+| Registry Editor | `regedit.exe` | Model only (UI wiring pending) | Settings > config_editor#tree | yes |
 | Services | `services.msc` | Available | crabby-services | yes |
-| Storage Spaces | `Storage Spaces (Control Panel)` | Not implemented | not implemented: no pooled-storage model; single-disk tools live in Disk Management | yes |
+| Storage Spaces | `Storage Spaces (Control Panel)` | Model only (UI wiring pending) | Settings > storage_spaces#pools | yes |
 | System | `sysdm.cpl` | Model only (UI wiring pending) | Settings > system-update#about | no |
 | System Configuration | `msconfig.exe` | Partial | Settings > apps#startup | yes |
 | Task Scheduler | `taskschd.msc` | Model only (UI wiring pending) | Settings > scheduler#tasks | yes |
@@ -67,33 +67,33 @@ _total=22 avail=6 partial=4 model=9 gap=3_
 
 ### Network and Internet
 
-_total=4 avail=0 partial=1 model=2 gap=1_
+_total=4 avail=0 partial=1 model=3 gap=0_
 
 | Applet | Classic ref | Status | Crabby equivalent | Admin |
 |---|---|---|---|---|
 | Internet Options | `inetcpl.cpl` | Partial | crabby-browser --settings | no |
 | Network Connections | `ncpa.cpl` | Model only (UI wiring pending) | Settings > network#adapters | yes |
 | Network and Sharing Center | `ncpa.cpl (sharing center)` | Model only (UI wiring pending) | Settings > network#status | no |
-| Remote Settings | `sysdm.cpl (Remote)` | Not implemented | not implemented: no remote-desktop host model | yes |
+| Remote Settings | `sysdm.cpl (Remote)` | Model only (UI wiring pending) | Settings > remote#desktop | yes |
 
 ### Hardware and Sound
 
-_total=13 avail=2 partial=2 model=5 gap=4_
+_total=13 avail=2 partial=2 model=9 gap=0_
 
 | Applet | Classic ref | Status | Crabby equivalent | Admin |
 |---|---|---|---|---|
 | AutoPlay | `AutoPlay (Control Panel)` | Partial | Settings > devices#autoplay | no |
 | Bluetooth & Devices | `Settings > Bluetooth & devices` | Model only (UI wiring pending) | Settings > devices#bluetooth | no |
-| Color Management | `colorcpl.exe` | Not implemented | not implemented: no ICC profile model; display basics are in Settings > Display | no |
+| Color Management | `colorcpl.exe` | Model only (UI wiring pending) | Settings > color#profiles | no |
 | Device Manager | `devmgmt.msc` | Available | crabby-devmgr | yes |
 | Devices and Printers | `Devices and Printers` | Model only (UI wiring pending) | Settings > devices#printers | no |
-| DirectX Diagnostic Tool | `dxdiag.exe` | Not implemented | not implemented: no hardware-diagnostics report model yet | no |
+| DirectX Diagnostic Tool | `dxdiag.exe` | Model only (UI wiring pending) | Settings > graphics_diag#report | no |
 | Disk Management | `diskmgmt.msc` | Available | crabby-diskmgr | yes |
 | Game Controllers | `joy.cpl` | Model only (UI wiring pending) | Settings > gaming#controllers | no |
 | Keyboard | `main.cpl (Keyboard)` | Model only (UI wiring pending) | Settings > input#keyboard | no |
 | Mouse | `main.cpl` | Model only (UI wiring pending) | Settings > input#mouse | no |
-| Phone and Modem | `telephon.cpl` | Not implemented | not implemented: obsolete on modern hardware; no modem model planned | no |
-| Power Options | `powercfg.cpl` | Not implemented | not implemented: no power-plan model yet; brightness lives in Settings > Display | no |
+| Phone and Modem | `telephon.cpl` | Model only (UI wiring pending) | Settings > phone_modem#locations | no |
+| Power Options | `powercfg.cpl` | Model only (UI wiring pending) | Settings > power_plans#plans | no |
 | Sound | `mmsys.cpl` | Partial | Settings > sound#output | no |
 
 ### Programs
@@ -109,24 +109,24 @@ _total=4 avail=0 partial=0 model=4 gap=0_
 
 ### User Accounts
 
-_total=4 avail=0 partial=1 model=2 gap=1_
+_total=4 avail=0 partial=1 model=3 gap=0_
 
 | Applet | Classic ref | Status | Crabby equivalent | Admin |
 |---|---|---|---|---|
 | Credential Manager | `Credential Manager (Control Panel)` | Model only (UI wiring pending) | Settings > accounts#credentials | no |
-| Family Safety | `Family Safety (Control Panel)` | Not implemented | not implemented: no parental-controls model | yes |
+| Family Safety | `Family Safety (Control Panel)` | Model only (UI wiring pending) | Settings > family#children | yes |
 | Mail | `mlcfg32.cpl` | Partial | crabby-mail | no |
 | User Accounts | `netplwiz / User Accounts` | Model only (UI wiring pending) | Settings > accounts#users | yes |
 
 ### Appearance and Personalization
 
-_total=8 avail=0 partial=1 model=5 gap=2_
+_total=8 avail=0 partial=1 model=7 gap=0_
 
 | Applet | Classic ref | Status | Crabby equivalent | Admin |
 |---|---|---|---|---|
 | Display | `desk.cpl` | Model only (UI wiring pending) | Settings > display#resolution | no |
-| File Explorer Options | `Folder Options (Control Panel)` | Not implemented | not implemented: CrabbyFiles view options live in the app; no shared settings model yet | no |
-| Fonts | `Fonts (Control Panel)` | Not implemented | not implemented: no font catalogue model yet | no |
+| File Explorer Options | `Folder Options (Control Panel)` | Model only (UI wiring pending) | Settings > explorer_options#view | no |
+| Fonts | `Fonts (Control Panel)` | Model only (UI wiring pending) | Settings > fonts#families | no |
 | Indexing Options | `Indexing Options (Control Panel)` | Model only (UI wiring pending) | Settings > search#indexing | no |
 | Notification Area Icons | `Notification Area Icons` | Model only (UI wiring pending) | Settings > notifications#icons | no |
 | Personalization | `Personalization (Control Panel)` | Partial | Settings > personalization#theme | no |
@@ -145,13 +145,13 @@ _total=3 avail=0 partial=0 model=3 gap=0_
 
 ### Ease of Access
 
-_total=3 avail=0 partial=0 model=1 gap=2_
+_total=3 avail=0 partial=0 model=3 gap=0_
 
 | Applet | Classic ref | Status | Crabby equivalent | Admin |
 |---|---|---|---|---|
-| Character Map | `charmap.exe` | Not implemented | not implemented: no character-picker model yet | no |
+| Character Map | `charmap.exe` | Model only (UI wiring pending) | Settings > charmap#browse | no |
 | Ease of Access Center | `Ease of Access Center` | Model only (UI wiring pending) | Settings > accessibility#overview | no |
-| Speech Recognition | `Speech Recognition (Control Panel)` | Not implemented | not implemented: no speech-recognition model | no |
+| Speech Recognition | `Speech Recognition (Control Panel)` | Model only (UI wiring pending) | Settings > speech#profiles | no |
 
 ## 3. Views and layout spec
 
@@ -170,7 +170,7 @@ Columns = `max(1, content_width / cell_w)`. Chrome, Explorer-like:
 breadcrumb `Control Panel` (+ `> Category` when drilled in),
 search box top-right ("Search Control Panel"), left nav with
 Favourites / Recent / Administrative Tools, status line showing
-item count + coverage ("61 items · 48 mapped · 13 not yet").
+item count + coverage ("61 items · 61 mapped · 0 not yet").
 Tiles for `NotImplemented` applets render at reduced opacity with
 a "Not yet" badge and open an explanation card (reason + nearest
 equivalent) instead of launching anything. `ModelOnly` tiles get

@@ -27,6 +27,7 @@
 //!   the machine.
 
 pub mod association;
+pub mod clipboard_bridge;
 pub mod daemon;
 pub mod detection;
 pub mod exec;
@@ -53,6 +54,7 @@ pub mod virtio_serial;
 pub mod vm;
 pub mod vmimage;
 pub mod vmstore;
+pub mod window_feed;
 
 pub use association::{
     association_status, decide_open, install_association, parse_lnk_target, uninstall_association,
@@ -86,7 +88,7 @@ pub use guest_agent_client::{
 pub use guest_agent_daemon::{
     diff_windows, offered_caps, parse_windows_feed, probe_environment, run_guest_agent,
     DisplayKind, EndReason, GuestAgentConfig, GuestAgentReport, GuestEnvironment, GuestWindow,
-    DEFAULT_DEVICE_PATH, VIRTIO_PORT_NAME,
+    DEFAULT_DEVICE_PATH, DEFAULT_HANDSHAKE_TIMEOUT, MAX_QUEUED_INBOUND_MESSAGES, VIRTIO_PORT_NAME,
 };
 pub use guest_transport::{serve_session, TransportReport, DEFAULT_MAX_MESSAGES};
 pub use launch::{

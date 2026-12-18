@@ -398,8 +398,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["storage pool", "raid", "mirrored volume"],
         description: "Pooled storage volumes across disks",
         windows_ref: "Storage Spaces (Control Panel)",
-        status: NotImplemented,
-        mapping: gap("no pooled-storage model; single-disk tools live in Disk Management"),
+        status: ModelOnly,
+        mapping: page("storage_spaces", "pools"),
         admin: true,
     },
     Applet {
@@ -491,8 +491,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["gpedit", "policy", "administrative templates"],
         description: "Local group policy settings",
         windows_ref: "gpedit.msc",
-        status: NotImplemented,
-        mapping: gap("no policy engine by design; preferences are plain local config files"),
+        status: ModelOnly,
+        mapping: page("policy", "computer"),
         admin: true,
     },
     Applet {
@@ -502,8 +502,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["regedit", "registry", "hkey"],
         description: "Edit the system registry",
         windows_ref: "regedit.exe",
-        status: NotImplemented,
-        mapping: gap("no registry by design; configuration is documented local files"),
+        status: ModelOnly,
+        mapping: page("config_editor", "tree"),
         admin: true,
     },
     Applet {
@@ -617,8 +617,8 @@ pub const APPLETS: &[Applet] = &[
         ],
         description: "Remote Desktop and Remote Assistance access",
         windows_ref: "sysdm.cpl (Remote)",
-        status: NotImplemented,
-        mapping: gap("no remote-desktop host model"),
+        status: ModelOnly,
+        mapping: page("remote", "desktop"),
         admin: true,
     },
     // ------------------------------------------ Hardware and Sound
@@ -696,8 +696,8 @@ pub const APPLETS: &[Applet] = &[
         ],
         description: "Power plans, sleep, and screen timeout",
         windows_ref: "powercfg.cpl",
-        status: NotImplemented,
-        mapping: gap("no power-plan model yet; brightness lives in Settings > Display"),
+        status: ModelOnly,
+        mapping: page("power_plans", "plans"),
         admin: false,
     },
     Applet {
@@ -756,8 +756,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["icc profile", "calibrate display", "color profile"],
         description: "Display and printer colour profiles",
         windows_ref: "colorcpl.exe",
-        status: NotImplemented,
-        mapping: gap("no ICC profile model; display basics are in Settings > Display"),
+        status: ModelOnly,
+        mapping: page("color", "profiles"),
         admin: false,
     },
     Applet {
@@ -767,8 +767,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["dialing rules", "modem", "area code"],
         description: "Dialing rules and modem settings",
         windows_ref: "telephon.cpl",
-        status: NotImplemented,
-        mapping: gap("obsolete on modern hardware; no modem model planned"),
+        status: ModelOnly,
+        mapping: page("phone_modem", "locations"),
         admin: false,
     },
     Applet {
@@ -778,8 +778,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["dxdiag", "graphics diagnostics", "gpu info"],
         description: "Graphics and sound hardware diagnostics",
         windows_ref: "dxdiag.exe",
-        status: NotImplemented,
-        mapping: gap("no hardware-diagnostics report model yet"),
+        status: ModelOnly,
+        mapping: page("graphics_diag", "report"),
         admin: false,
     },
     // ------------------------------------------------------ Programs
@@ -883,8 +883,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["parental controls", "child account", "screen time limits"],
         description: "Child accounts and parental controls",
         windows_ref: "Family Safety (Control Panel)",
-        status: NotImplemented,
-        mapping: gap("no parental-controls model"),
+        status: ModelOnly,
+        mapping: page("family", "children"),
         admin: true,
     },
     // ------------------------------- Appearance and Personalization
@@ -934,8 +934,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["install font", "font preview", "typefaces"],
         description: "Installed fonts and font installation",
         windows_ref: "Fonts (Control Panel)",
-        status: NotImplemented,
-        mapping: gap("no font catalogue model yet"),
+        status: ModelOnly,
+        mapping: page("fonts", "families"),
         admin: false,
     },
     Applet {
@@ -950,8 +950,8 @@ pub const APPLETS: &[Applet] = &[
         ],
         description: "Folder view, hidden files, and click behaviour",
         windows_ref: "Folder Options (Control Panel)",
-        status: NotImplemented,
-        mapping: gap("CrabbyFiles view options live in the app; no shared settings model yet"),
+        status: ModelOnly,
+        mapping: page("explorer_options", "view"),
         admin: false,
     },
     Applet {
@@ -1061,8 +1061,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["voice control", "dictation", "microphone setup"],
         description: "Voice control and dictation setup",
         windows_ref: "Speech Recognition (Control Panel)",
-        status: NotImplemented,
-        mapping: gap("no speech-recognition model"),
+        status: ModelOnly,
+        mapping: page("speech", "profiles"),
         admin: false,
     },
     Applet {
@@ -1072,8 +1072,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["symbols", "special characters", "unicode", "charmap"],
         description: "Browse and copy special characters",
         windows_ref: "charmap.exe",
-        status: NotImplemented,
-        mapping: gap("no character-picker model yet"),
+        status: ModelOnly,
+        mapping: page("charmap", "browse"),
         admin: false,
     },
 ];
@@ -1109,20 +1109,33 @@ pub const ALLOWED_PAGES: &[&str] = &[
     "advanced",
     "accounts",
     "apps",
+    "charmap",
+    "color",
+    "config_editor",
     "control-panel",
     "devices",
+    "explorer_options",
+    "family",
     "display",
+    "fonts",
     "gaming",
+    "graphics_diag",
     "input",
     "multitasking",
     "network",
     "notifications",
     "personalization",
+    "phone_modem",
+    "policy",
+    "power_plans",
     "privacy-security",
+    "remote",
     "scheduler",
     "search",
     "sound",
+    "speech",
     "storage",
+    "storage_spaces",
     "system-update",
     "time-language",
     "troubleshooting",
@@ -2551,10 +2564,20 @@ mod tests {
                 .unwrap()
                 .requires_confirmation
         );
-        assert!(matches!(
-            plan_launch("fonts", &[]),
-            Err(AppletsError::NotImplemented { .. })
-        ));
+        // Round 3 completed the map: no applet is a gap any more.
+        assert_eq!(coverage().not_implemented, 0);
+        match &plan_launch("speech-recognition", &[]).unwrap().kind {
+            LaunchKind::SettingsDeepLink { uri, .. } => {
+                assert_eq!(uri, "crabby://settings/speech#profiles")
+            }
+            other => panic!("expected deep link, got {other:?}"),
+        }
+        match &plan_launch("fonts", &[]).unwrap().kind {
+            LaunchKind::SettingsDeepLink { uri, .. } => {
+                assert_eq!(uri, "crabby://settings/fonts#families")
+            }
+            other => panic!("expected deep link, got {other:?}"),
+        }
         assert!(matches!(
             plan_launch("nope", &[]),
             Err(AppletsError::UnknownApplet(_))

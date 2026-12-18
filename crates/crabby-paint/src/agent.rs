@@ -16,6 +16,9 @@ use std::path::Path;
 use crate::canvas::{encode_bmp, Canvas, Histogram, History};
 use crate::imaging::{self, FillMetric, ImageStats, WandReport};
 use crate::png::encode_png_rgba;
+use crate::pro_tools::{
+    self, DitherMethod, DitherPreview, MeasureUnit, Measurement, PathStats, SeamScore,
+};
 use crate::studio::{self, ArrowHeads, SymmetryMode, TrimMode};
 
 /// Audit trail bound: refusal spam must not grow memory
@@ -293,6 +296,63 @@ impl AgentApi {
             .ok_or_else(|| format!("({x}, {y}) is outside the canvas"))
     }
 
+    /// Tile-seam score of the canvas (read-only): how visible
+    /// the edges would be if the canvas were tiled. Read-gated
+    /// like `histogram`; edge colours reveal image content.
+    pub fn seam_score(&self) -> Result<SeamScore, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        pro_tools::seam_score(&self.canvas)
+            .ok_or_else(|| "canvas dimensions do not match its pixel buffer".into())
+    }
+
+    /// Measure between two canvas points in a physical unit
+    /// at `dpi` (read-only; pure geometry, but gated like the
+    /// other reads so the verb surface stays uniform).
+    pub fn measure(
+        &self,
+        a: (f32, f32),
+        b: (f32, f32),
+        dpi: f32,
+        unit: MeasureUnit,
+    ) -> Result<Measurement, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        pro_tools::measure_points(a, b, dpi, unit)
+            .ok_or_else(|| "measurement points must be finite canvas coordinates".into())
+    }
+
+    /// What dithering to `palette` with `method` would change,
+    /// without changing it (read-only). The palette is capped
+    /// inside `pro_tools`; an empty one is refused.
+    pub fn dither_preview(
+        &self,
+        palette: &[u32],
+        method: DitherMethod,
+        strength: f32,
+    ) -> Result<DitherPreview, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        pro_tools::dither_preview(&self.canvas, palette, method, strength)
+            .ok_or_else(|| "palette must be non-empty and canvas consistent".into())
+    }
+
+    /// Path summary (length, bounds, simplified count, area,
+    /// centroid) for caller-supplied points (read-only; the
+    /// points are the caller's, but the verb stays read-gated
+    /// like the rest of the read surface).
+    pub fn path_stats(&self, points: &[(f32, f32)], epsilon: f32) -> Result<PathStats, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        Ok(pro_tools::path_stats(points, epsilon))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -350,6 +410,34 @@ impl AgentApi {
             ActionInfo {
                 name: "wand_probe",
                 description: "Preview a magic-wand/fill region without changing it (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "seam_score",
+                description: "Tile edge-seam score of the canvas (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "measure",
+                description: "Distance/angle between two points in a physical unit (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "dither_preview",
+                description: "Preview dithering to a palette without changing it (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "path_stats",
+                description: "Length/bounds/simplified count of a caller path (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason,
@@ -1562,6 +1650,51 @@ mod tests {
         assert!(denied
             .wand_probe(0, 0, 0, crate::imaging::FillMetric::Luma, false)
             .is_err());
+    }
+
+    #[test]
+    fn pro_tool_verbs_are_read_gated_and_read_only() {
+        let api = AgentApi::new(Canvas::new(8, 8, 0xff80_8080), AgentPermissions::default());
+        let before = api.canvas.pixels.clone();
+        let seam = api.seam_score().unwrap();
+        assert_eq!(seam.overall, 0.0, "uniform canvas tiles perfectly");
+        let m = api
+            .measure((0.0, 0.0), (96.0, 0.0), 96.0, MeasureUnit::Inches)
+            .unwrap();
+        assert!((m.distance - 1.0).abs() < 1e-4);
+        assert!(api
+            .measure((f32::NAN, 0.0), (1.0, 1.0), 96.0, MeasureUnit::Pixels)
+            .is_err());
+        let preview = api
+            .dither_preview(&[0xff00_0000, 0xffff_ffff], DitherMethod::Bayer4, 1.0)
+            .unwrap();
+        assert_eq!(preview.opaque_pixels, 64);
+        assert!(api.dither_preview(&[], DitherMethod::Bayer4, 1.0).is_err());
+        let stats = api
+            .path_stats(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], 0.1)
+            .unwrap();
+        assert_eq!(stats.length_px, 20.0);
+        assert_eq!(api.canvas.pixels, before, "read verbs never mutate");
+        for name in ["seam_score", "measure", "dither_preview", "path_stats"] {
+            let a = api.actions().into_iter().find(|a| a.name == name).unwrap();
+            assert!(a.allowed && !a.requires_confirmation, "{name}");
+        }
+        let denied = AgentApi::new(
+            Canvas::new(2, 2, 0xff000000),
+            AgentPermissions {
+                can_read: false,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.seam_score().is_err());
+        assert!(denied
+            .measure((0.0, 0.0), (1.0, 1.0), 96.0, MeasureUnit::Pixels)
+            .is_err());
+        assert!(denied
+            .dither_preview(&[0xff00_0000], DitherMethod::Bayer2, 1.0)
+            .is_err());
+        assert!(denied.path_stats(&[(0.0, 0.0)], 0.1).is_err());
     }
 
     #[test]

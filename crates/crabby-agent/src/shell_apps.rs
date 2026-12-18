@@ -814,6 +814,15 @@ impl SemanticApp for ShellApp {
             .api
             .actions()
             .iter()
+            // Leap-14 digest facade verbs have no adapter
+            // dispatch yet: not advertised until wired (the
+            // catalog pin counts only dispatchable verbs).
+            .filter(|a| {
+                !matches!(
+                    a.name,
+                    "plan_notification_digest" | "validate_digest_policy"
+                )
+            })
             .map(|a| {
                 let (mutates, input) = match a.name {
                     "list_notifications" | "list_apps" => (false, schema(&[])),
@@ -2108,7 +2117,7 @@ impl SemanticApp for SettingsApp {
 
     fn descriptors(&self) -> Vec<ActionDescriptor> {
         vec![
-            desc("settings", "list", "List core settings (16 categories, 46 core pages) with sensitive classification; extension rows are reachable via settings.search/get; secret values are never returned", false, false, schema(&[("category", "string", false)])),
+            desc("settings", "list", "List core settings (16 categories, 59 core pages) with sensitive classification; extension rows are reachable via settings.search/get; secret values are never returned", false, false, schema(&[("category", "string", false)])),
             desc("settings", "get", "Get one setting by id (core or ext.<module>.<native> extension row); unknown id is an explicit error", false, false, schema(&[("id", "string", true)])),
             desc("settings", "plan_set", "Plan a set without mutating; sensitive keys are flagged", false, false, schema(&[("id", "string", true), ("value", "string", true)])),
             desc("settings", "set", "Set one setting (core or ext.* extension row; dispatched ext rows apply through the core backend, other ext rows persist as stored preferences and say so); refuses while Privacy > Agent access is off; sensitive and extension keys always need host confirmation", true, true, schema(&[("id", "string", true), ("value", "string", true)])),
@@ -2437,6 +2446,9 @@ impl SemanticApp for NotificationsApp {
             .api
             .actions()
             .iter()
+            // list_redacted facade verb has no adapter
+            // dispatch yet: not advertised until wired.
+            .filter(|a| a.name != "list_redacted")
             .map(|a| {
                 let (mutates, input) = match a.name {
                     "list" | "summary" | "history" | "health" => (false, schema(&[])),
@@ -2972,6 +2984,18 @@ impl SemanticApp for SearchApp {
             .api
             .actions()
             .iter()
+            // Leap-14 smart-folder facade verbs have no
+            // adapter dispatch yet: not advertised until
+            // wired (the catalog pin counts only
+            // dispatchable verbs).
+            .filter(|a| {
+                !matches!(
+                    a.name,
+                    "evaluate_smart_folder"
+                        | "list_smart_folder_presets"
+                        | "validate_smart_folder"
+                )
+            })
             .map(|a| {
                 let (mutates, input) = match a.name {
                     "query" => (

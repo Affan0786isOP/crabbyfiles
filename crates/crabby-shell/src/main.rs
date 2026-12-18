@@ -7570,7 +7570,7 @@ fn settings_cli(args: &[String]) -> i32 {
             }
         },
         Some("pages") => {
-            // The 46 core pages (settings_core catalog) with
+            // The 59 core pages (settings_core catalog) with
             // honest backend status; `--ext` lists the 19
             // registered extension modules instead.
             if args.get(1).copied() == Some("--ext") {

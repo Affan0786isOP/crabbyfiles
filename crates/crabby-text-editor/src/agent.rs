@@ -38,11 +38,18 @@
 //!
 //! Library facade only, not a network service or MCP endpoint.
 
+use crate::breadcrumbs::{breadcrumb_trail, Crumb};
+use crate::column::ColumnSelection;
+use crate::conflicts::{conflict_report, ConflictReport};
 use crate::diff::{diff_texts, DiffStats};
 use crate::fuzzy::fuzzy_rank;
+use crate::guides::{indent_guides, whitespace_marks, LineGuides, WhitespaceMark, WhitespaceMode};
+use crate::largefile::{index_stats, IndexStats, LargeFilePolicy};
+use crate::patch::{apply_patch, parse_patch, ApplyOptions};
 use crate::save::write_atomic;
 use crate::sorting::SortMode;
 use crate::spell::{check_text, Dictionary, SpellReport};
+use crate::unicode_audit::{audit_unicode, UnicodeAudit};
 use crate::{Document, Editor};
 use std::path::{Path, PathBuf};
 
@@ -717,6 +724,55 @@ impl AgentApi {
                 p.can_control,
                 control_confirm,
                 control_reason.clone(),
+            ),
+            info(
+                "unicode_audit_tab",
+                "Audit a tab for bidi/zero-width/confusable Unicode hazards (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "conflict_report_tab",
+                "Report merge-conflict blocks in a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "patch_check_tab",
+                "Dry-run a unified patch against a tab without applying it (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "column_extract_tab",
+                "Extract a column/block rectangle from a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "breadcrumbs_tab",
+                "Symbol breadcrumb trail for a line in a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "guides_tab",
+                "Whitespace marks and indent guides for a line range (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "large_file_report_tab",
+                "Large-file stats and feature-degradation policy for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
             ),
             info(
                 "change_settings",
@@ -1711,6 +1767,244 @@ impl AgentApi {
         Ok(done)
     }
 
+    /// Unicode-safety audit of a tab (bidi controls,
+    /// zero-width/tag characters, homoglyph words). Needs
+    /// the body grant; the audit entry carries counts only.
+    pub fn unicode_audit_tab(&mut self, tab: usize, now: i64) -> Result<UnicodeAudit, String> {
+        self.body_gate("unicode_audit_tab", tab, now)?;
+        self.doc_or_err("unicode_audit_tab", tab, now)?;
+        let report = audit_unicode(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "unicode_audit_tab",
+            format!(
+                "unicode-audited tab {tab}: {} findings ({} high, {} medium)",
+                report.total_findings, report.high, report.medium
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Merge-conflict report for a tab. Needs the body grant
+    /// (labels and sides are body text); audit counts only.
+    pub fn conflict_report_tab(&mut self, tab: usize, now: i64) -> Result<ConflictReport, String> {
+        self.body_gate("conflict_report_tab", tab, now)?;
+        self.doc_or_err("conflict_report_tab", tab, now)?;
+        let report = conflict_report(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "conflict_report_tab",
+            format!(
+                "conflict-checked tab {tab}: {} conflicts, {} malformed",
+                report.total_conflicts,
+                report.malformed.len()
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Dry-run one file of a unified patch against a tab:
+    /// parses `patch_text`, applies file `file_index` in
+    /// memory only, and returns `(hunks, offsets, additions,
+    /// deletions)`. Needs the body grant (whether a patch
+    /// applies is a content oracle); the patch text itself is
+    /// never audited, and nothing is mutated.
+    pub fn patch_check_tab(
+        &mut self,
+        tab: usize,
+        patch_text: &str,
+        file_index: usize,
+        now: i64,
+    ) -> Result<(usize, Vec<isize>, usize, usize), String> {
+        self.body_gate("patch_check_tab", tab, now)?;
+        self.doc_or_err("patch_check_tab", tab, now)?;
+        let refuse = |api: &mut Self, detail: &str, err: String| {
+            api.log(
+                now,
+                "patch_check_tab",
+                detail.into(),
+                false,
+                "no state changed",
+            );
+            err
+        };
+        let patch =
+            parse_patch(patch_text).map_err(|e| refuse(self, "refused: unparseable patch", e))?;
+        let Some(file) = patch.files.get(file_index) else {
+            return Err(refuse(
+                self,
+                "refused: no such file in patch",
+                format!(
+                    "patch has {} file(s), no index {file_index}",
+                    patch.files.len()
+                ),
+            ));
+        };
+        let outcome = apply_patch(&self.editor.tabs[tab].text, file, ApplyOptions::default())
+            .map_err(|e| refuse(self, "patch does not apply", e))?;
+        self.log(
+            now,
+            "patch_check_tab",
+            format!(
+                "patch-checked tab {tab}: {} hunks apply (+{} -{})",
+                outcome.hunks_applied, outcome.additions, outcome.deletions
+            ),
+            true,
+            "no state changed",
+        );
+        Ok((
+            outcome.hunks_applied,
+            outcome.offsets,
+            outcome.additions,
+            outcome.deletions,
+        ))
+    }
+
+    /// Extract a column/block rectangle from a tab (visual
+    /// columns, tab width 4). Needs the body grant (the result
+    /// is body text); audit carries dimensions only.
+    pub fn column_extract_tab(
+        &mut self,
+        tab: usize,
+        start_line: usize,
+        start_col: usize,
+        end_line: usize,
+        end_col: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        self.body_gate("column_extract_tab", tab, now)?;
+        self.doc_or_err("column_extract_tab", tab, now)?;
+        let sel = ColumnSelection::new(start_line, start_col, end_line, end_col, 4);
+        let rect = sel.normalized();
+        let out = sel.extract(&self.editor.tabs[tab].text).map_err(|e| {
+            self.log(
+                now,
+                "column_extract_tab",
+                "refused: block too large".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        self.log(
+            now,
+            "column_extract_tab",
+            format!(
+                "column-extracted tab {tab}: {} lines x {} cols, {} bytes",
+                rect.height(),
+                rect.width(),
+                out.len()
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(out)
+    }
+
+    /// Breadcrumb symbol trail governing `line` in a tab.
+    /// Needs the body grant (symbol names are body-derived);
+    /// audit carries the trail length only.
+    pub fn breadcrumbs_tab(
+        &mut self,
+        tab: usize,
+        line: usize,
+        now: i64,
+    ) -> Result<Vec<Crumb>, String> {
+        self.body_gate("breadcrumbs_tab", tab, now)?;
+        self.doc_or_err("breadcrumbs_tab", tab, now)?;
+        let items = self.editor.tabs[tab].outline();
+        let trail = breadcrumb_trail(&items, line);
+        self.log(
+            now,
+            "breadcrumbs_tab",
+            format!(
+                "breadcrumbs for tab {tab} line {line}: {} crumbs",
+                trail.len()
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(trail)
+    }
+
+    /// Whitespace marks + indent guides for a line range of a
+    /// tab, under a named whitespace mode. Needs the body
+    /// grant (mark positions reveal layout); audit counts only.
+    pub fn guides_tab(
+        &mut self,
+        tab: usize,
+        start_line: usize,
+        count: usize,
+        mode: &str,
+        now: i64,
+    ) -> Result<(Vec<WhitespaceMark>, Vec<LineGuides>, bool), String> {
+        self.body_gate("guides_tab", tab, now)?;
+        let Some(mode) = WhitespaceMode::from_name(mode) else {
+            self.log(
+                now,
+                "guides_tab",
+                "refused: unknown whitespace mode".into(),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "unknown whitespace mode (none, selection, boundary, trailing, all)".into(),
+            );
+        };
+        self.doc_or_err("guides_tab", tab, now)?;
+        let count = count.min(MAX_LINES);
+        let doc = &self.editor.tabs[tab];
+        let selection = if doc.has_selection() {
+            Some(doc.selection())
+        } else {
+            None
+        };
+        let (marks, truncated) = whitespace_marks(&doc.text, start_line, count, mode, selection, 4);
+        let guides = indent_guides(&doc.text, start_line, count, 4, 4, None);
+        self.log(
+            now,
+            "guides_tab",
+            format!(
+                "guides for tab {tab} at line {start_line}: {} marks, {} guide rows{}",
+                marks.len(),
+                guides.len(),
+                if truncated { " (truncated)" } else { "" }
+            ),
+            true,
+            "no state changed",
+        );
+        Ok((marks, guides, truncated))
+    }
+
+    /// Large-file facts + degradation policy for a tab. Needs
+    /// the body grant (line lengths are content-derived);
+    /// audit carries the headline counts only.
+    pub fn large_file_report_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<(IndexStats, LargeFilePolicy), String> {
+        self.body_gate("large_file_report_tab", tab, now)?;
+        self.doc_or_err("large_file_report_tab", tab, now)?;
+        let stats = index_stats(self.editor.tabs[tab].text.as_bytes());
+        let policy = LargeFilePolicy::for_stats(&stats);
+        self.log(
+            now,
+            "large_file_report_tab",
+            format!(
+                "large-file report for tab {tab}: {} bytes, {} lines, large={}",
+                stats.bytes, stats.lines, policy.is_large
+            ),
+            true,
+            "no state changed",
+        );
+        Ok((stats, policy))
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -2528,6 +2822,89 @@ mod tests {
             "spell_check_tab",
             "fuzzy_rank_tabs",
             "sort_lines_mode",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn leap5_verbs_gated_and_audited_without_text() {
+        let now = 1_700_000_400;
+        let body = "<<<<<<< HEAD\nzebraunicorn\u{202e}\n=======\nother\n>>>>>>> branch\n";
+        // Default grant: all three body verbs refuse.
+        let mut api = AgentApi::new(editor_with(body), AgentPermissions::default());
+        assert!(api.unicode_audit_tab(0, now).is_err());
+        assert!(api.conflict_report_tab(0, now).is_err());
+        assert!(api
+            .patch_check_tab(0, "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+y\n", 0, now)
+            .is_err());
+        // Body grant: verbs work, audit leaks no body/patch text.
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with(body), perms);
+        assert_eq!(api.unicode_audit_tab(0, now).unwrap().high, 1);
+        assert_eq!(api.conflict_report_tab(0, now).unwrap().total_conflicts, 1);
+        let patch =
+            "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n <<<<<<< HEAD\n-zebraunicorn\u{202e}\n+clean\n";
+        let (hunks, offsets, additions, deletions) = api.patch_check_tab(0, patch, 0, now).unwrap();
+        assert_eq!((hunks, additions, deletions), (1, 1, 1));
+        assert_eq!(offsets, vec![0]);
+        // Dry run mutated nothing; bad patch/index refuse.
+        assert_eq!(api.editor.tabs[0].text, body);
+        assert!(api.patch_check_tab(0, "not a patch", 0, now).is_err());
+        assert!(api.patch_check_tab(0, patch, 9, now).is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("zebraunicorn")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "unicode_audit_tab",
+            "conflict_report_tab",
+            "patch_check_tab",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn leap6_read_verbs_are_body_gated_and_audited_counts_only() {
+        let now = 1_700_000_100;
+        let body = "name  age\nzebra 30 \nbob   7  \n";
+        // Default grant: all four refuse.
+        let mut api = AgentApi::new(editor_with(body), AgentPermissions::default());
+        assert!(api.column_extract_tab(0, 0, 6, 2, 9, now).is_err());
+        assert!(api.breadcrumbs_tab(0, 1, now).is_err());
+        assert!(api.guides_tab(0, 0, 3, "all", now).is_err());
+        assert!(api.large_file_report_tab(0, now).is_err());
+
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with(body), perms);
+        assert_eq!(
+            api.column_extract_tab(0, 0, 6, 2, 9, now).unwrap(),
+            "age\n30 \n7  "
+        );
+        assert!(api.breadcrumbs_tab(0, 1, now).unwrap().is_empty());
+        let (marks, guides, truncated) = api.guides_tab(0, 0, 3, "trailing", now).unwrap();
+        assert!(!truncated);
+        assert_eq!(guides.len(), 3);
+        assert!(marks.iter().all(|m| m.trailing));
+        assert!(api.guides_tab(0, 0, 3, "bogus", now).is_err());
+        let (stats, policy) = api.large_file_report_tab(0, now).unwrap();
+        assert_eq!(stats.lines, 4);
+        assert!(!policy.is_large);
+        assert!(api.audit().iter().all(|e| !e.detail.contains("zebra")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "column_extract_tab",
+            "breadcrumbs_tab",
+            "guides_tab",
+            "large_file_report_tab",
         ] {
             assert!(names.contains(&name), "{name}");
         }

@@ -106,6 +106,13 @@ pub enum AgentMessage {
     WindowClosed {
         id: u32,
     },
+    /// Guest -> host: no guest window holds focus any more
+    /// (focus moved to a host window, the desktop, or nowhere)
+    /// while the previously focused window stays open. Without
+    /// this the host keeps the last focused window indefinitely.
+    /// Idempotent: clearing when nothing is focused is accepted
+    /// as a state assertion, not an error.
+    WindowFocusCleared,
     /// Clipboard contents crossing the boundary. `guest_to_host`
     /// picks the direction the policy is checked against.
     Clipboard {
@@ -145,6 +152,7 @@ impl AgentMessage {
             Self::Heartbeat { .. } => 8,
             Self::Shutdown { .. } => 9,
             Self::Error { .. } => 10,
+            Self::WindowFocusCleared => 11,
         }
     }
 
@@ -165,6 +173,7 @@ impl AgentMessage {
             Self::WindowOpened { id, title } => format!("window-opened id={id} title={title:?}"),
             Self::WindowFocused { id } => format!("window-focused id={id}"),
             Self::WindowClosed { id } => format!("window-closed id={id}"),
+            Self::WindowFocusCleared => "window-focus-cleared".into(),
             Self::Clipboard {
                 guest_to_host,
                 format,
@@ -278,7 +287,7 @@ fn check_drag_name(name: &str) -> Result<(), String> {
 /// titles/names, which are chrome and refuse them. A consumer
 /// rendering clipboard text must treat it as untrusted plain
 /// text, never as markup or a terminal stream.
-fn check_clipboard_payload(format: ClipboardFormat, data: &[u8]) -> Result<(), String> {
+pub(crate) fn check_clipboard_payload(format: ClipboardFormat, data: &[u8]) -> Result<(), String> {
     match format {
         ClipboardFormat::Text => {
             let text = std::str::from_utf8(data)
@@ -364,6 +373,7 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
         AgentMessage::WindowFocused { id } | AgentMessage::WindowClosed { id } => {
             body.extend_from_slice(&id.to_le_bytes());
         }
+        AgentMessage::WindowFocusCleared => {}
         AgentMessage::Clipboard {
             guest_to_host,
             format,
@@ -507,6 +517,7 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
         },
         4 => AgentMessage::WindowFocused { id: r.u32()? },
         5 => AgentMessage::WindowClosed { id: r.u32()? },
+        11 => AgentMessage::WindowFocusCleared,
         6 => {
             let direction = r.u8()?;
             let format = ClipboardFormat::from_code(r.u8()?)?;
@@ -600,6 +611,7 @@ pub struct AgentSession {
     state: SessionState,
     negotiated_caps: u32,
     windows: BTreeSet<u32>,
+    focused: Option<u32>,
     last_heartbeat: Option<u64>,
 }
 
@@ -615,6 +627,7 @@ impl AgentSession {
             state: SessionState::AwaitingHello,
             negotiated_caps: 0,
             windows: BTreeSet::new(),
+            focused: None,
             last_heartbeat: None,
         }
     }
@@ -629,6 +642,13 @@ impl AgentSession {
 
     pub fn open_windows(&self) -> usize {
         self.windows.len()
+    }
+
+    /// The window the guest last reported focused, if any.
+    /// Cleared by `WindowFocusCleared`, by closing the focused
+    /// window, and by shutdown.
+    pub fn focused_window(&self) -> Option<u32> {
+        self.focused
     }
 
     fn require_cap(&self, cap: u32, what: &str) -> Result<(), String> {
@@ -700,12 +720,20 @@ impl AgentSession {
                         if !self.windows.contains(id) {
                             return Err(format!("focus for unknown window id {id}"));
                         }
+                        self.focused = Some(*id);
                     }
                     AgentMessage::WindowClosed { id } => {
                         self.require_cap(caps::WINDOWS, "window-closed")?;
                         if !self.windows.remove(id) {
                             return Err(format!("close for unknown window id {id}"));
                         }
+                        if self.focused == Some(*id) {
+                            self.focused = None;
+                        }
+                    }
+                    AgentMessage::WindowFocusCleared => {
+                        self.require_cap(caps::WINDOWS, "window-focus-cleared")?;
+                        self.focused = None;
                     }
                     AgentMessage::Clipboard {
                         guest_to_host,
@@ -755,6 +783,7 @@ impl AgentSession {
                     AgentMessage::Shutdown { .. } => {
                         self.state = SessionState::Closed;
                         self.windows.clear();
+                        self.focused = None;
                     }
                     AgentMessage::Error { .. } => {}
                 }
@@ -800,6 +829,7 @@ mod tests {
             },
             AgentMessage::WindowFocused { id: 7 },
             AgentMessage::WindowClosed { id: 7 },
+            AgentMessage::WindowFocusCleared,
             AgentMessage::Clipboard {
                 guest_to_host: true,
                 format: ClipboardFormat::Text,
@@ -962,6 +992,56 @@ mod tests {
         assert!(session
             .accept(&AgentMessage::WindowClosed { id: 1 }, &policy())
             .is_err()); // double close
+    }
+
+    #[test]
+    fn session_focus_tracking_and_clear() {
+        let mut session = AgentSession::new();
+        session.accept(&hello(caps::WINDOWS), &policy()).unwrap();
+        for id in [1, 2] {
+            session
+                .accept(
+                    &AgentMessage::WindowOpened {
+                        id,
+                        title: format!("W{id}"),
+                    },
+                    &policy(),
+                )
+                .unwrap();
+        }
+        assert_eq!(session.focused_window(), None);
+        // Clearing with nothing focused is an accepted no-op.
+        session
+            .accept(&AgentMessage::WindowFocusCleared, &policy())
+            .unwrap();
+        session
+            .accept(&AgentMessage::WindowFocused { id: 1 }, &policy())
+            .unwrap();
+        assert_eq!(session.focused_window(), Some(1));
+        // Focus moves, then clears while the window stays open.
+        session
+            .accept(&AgentMessage::WindowFocused { id: 2 }, &policy())
+            .unwrap();
+        session
+            .accept(&AgentMessage::WindowFocusCleared, &policy())
+            .unwrap();
+        assert_eq!(session.focused_window(), None);
+        assert_eq!(session.open_windows(), 2);
+        // Closing the focused window clears focus too.
+        session
+            .accept(&AgentMessage::WindowFocused { id: 1 }, &policy())
+            .unwrap();
+        session
+            .accept(&AgentMessage::WindowClosed { id: 1 }, &policy())
+            .unwrap();
+        assert_eq!(session.focused_window(), None);
+        // Without the WINDOWS cap, focus-clear is refused.
+        let mut bare = AgentSession::new();
+        bare.accept(&hello(caps::HEARTBEAT), &policy()).unwrap();
+        assert!(bare
+            .accept(&AgentMessage::WindowFocusCleared, &policy())
+            .unwrap_err()
+            .contains("not negotiated"));
     }
 
     #[test]

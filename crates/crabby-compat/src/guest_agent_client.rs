@@ -57,6 +57,7 @@ pub struct ClientSession {
     negotiated_caps: Option<u32>,
     clipboard_max_bytes: u32,
     windows: BTreeSet<u32>,
+    focused: Option<u32>,
     last_heartbeat: Option<u64>,
     closed: bool,
 }
@@ -70,6 +71,7 @@ impl ClientSession {
             negotiated_caps: None,
             clipboard_max_bytes: 0,
             windows: BTreeSet::new(),
+            focused: None,
             last_heartbeat: None,
             closed: false,
         }
@@ -85,6 +87,11 @@ impl ClientSession {
 
     pub fn clipboard_max_bytes(&self) -> u32 {
         self.clipboard_max_bytes
+    }
+
+    /// The window last reported focused outbound, if any.
+    pub fn focused_window(&self) -> Option<u32> {
+        self.focused
     }
 
     pub fn is_closed(&self) -> bool {
@@ -201,6 +208,7 @@ impl ClientSession {
                 if !self.windows.contains(id) {
                     return Err(format!("focus for unknown window id {id}"));
                 }
+                self.focused = Some(*id);
                 Ok(())
             }
             AgentMessage::WindowClosed { id } => {
@@ -208,6 +216,14 @@ impl ClientSession {
                 if !self.windows.remove(id) {
                     return Err(format!("close for unknown window id {id}"));
                 }
+                if self.focused == Some(*id) {
+                    self.focused = None;
+                }
+                Ok(())
+            }
+            AgentMessage::WindowFocusCleared => {
+                self.require_cap(caps::WINDOWS, "window-focus-cleared")?;
+                self.focused = None;
                 Ok(())
             }
             AgentMessage::Clipboard {
@@ -600,8 +616,24 @@ mod tests {
         assert!(s
             .check_outbound(&AgentMessage::WindowFocused { id: 9 })
             .is_err());
+        // Focus tracking: focus, clear while open, refocus, then
+        // closing the focused window clears it.
+        s.check_outbound(&AgentMessage::WindowFocused { id: 7 })
+            .unwrap();
+        assert_eq!(s.focused_window(), Some(7));
+        s.check_outbound(&AgentMessage::WindowFocusCleared).unwrap();
+        assert_eq!(s.focused_window(), None);
+        s.check_outbound(&AgentMessage::WindowFocused { id: 7 })
+            .unwrap();
         s.check_outbound(&AgentMessage::WindowClosed { id: 7 })
             .unwrap();
+        assert_eq!(s.focused_window(), None);
+        // Focus-clear without the WINDOWS cap is refused.
+        let mut bare = ClientSession::new(caps::HEARTBEAT);
+        bare.accept_ack(&ack(caps::HEARTBEAT, 0)).unwrap();
+        assert!(bare
+            .check_outbound(&AgentMessage::WindowFocusCleared)
+            .is_err());
         // Heartbeat sequence must advance.
         s.check_outbound(&AgentMessage::Heartbeat { seq: 5 })
             .unwrap();

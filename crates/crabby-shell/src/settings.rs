@@ -2109,6 +2109,47 @@ fn choice_labeled(
         },
     }
 }
+/// Row constructors shared with the `settings_*.rs` model
+/// modules' native `rows()` (registry extension pages). Ids are
+/// native (unprefixed); the registry adds `ext.<module>.`.
+pub(crate) fn row_info(id: &str, label: &str, desc: &str, value: String) -> Row {
+    info(id, label, desc, value)
+}
+pub(crate) fn row_toggle(id: &str, label: &str, desc: &str, on: bool) -> Row {
+    toggle(id, label, desc, on)
+}
+pub(crate) fn row_toggle_locked(id: &str, label: &str, desc: &str, on: bool) -> Row {
+    Row {
+        id: id.into(),
+        label: label.into(),
+        desc: desc.into(),
+        kind: RowKind::Toggle { on, locked: true },
+    }
+}
+pub(crate) fn row_choice(
+    id: &str,
+    label: &str,
+    desc: &str,
+    options: &[(&str, &str)],
+    selected: &str,
+) -> Row {
+    choice_labeled(id, label, desc, options, selected)
+}
+pub(crate) fn row_stepper_pct(id: &str, label: &str, desc: &str, pct: u16) -> Row {
+    slider(id, label, desc, pct.min(100), 0, 100)
+}
+pub(crate) fn row_button(id: &str, label: &str, desc: &str, button: &str, danger: bool) -> Row {
+    Row {
+        id: id.into(),
+        label: label.into(),
+        desc: desc.into(),
+        kind: RowKind::Button {
+            label: button.into(),
+            danger,
+        },
+    }
+}
+
 /// Choice whose options are runtime values (printer names, desktop
 /// ids, timezones, resolutions); the shell passes the chosen value
 /// back. Options are NEVER truncated here: an earlier 4-option cap

@@ -103,6 +103,15 @@ while IFS="$(printf '\037')" read -r id bin _rest; do
 done <<EOF
 $(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')
 EOF
+# The privileged installer helper is not a catalog app (no
+# desktop entry; invoked via polkit), but the live image must
+# ship it beside the installer, with the same preflight: a
+# missing or linked helper never leaves a partial suite behind.
+if [ -L "$BIN_DIR/crabby-installer-helper" ] \
+   || [ ! -f "$BIN_DIR/crabby-installer-helper" ] \
+   || [ ! -x "$BIN_DIR/crabby-installer-helper" ]; then
+  MISSING="$MISSING crabby-installer-helper"
+fi
 if [ "$ROWS" -eq 0 ]; then
   echo "FAIL: catalog '$MANIFEST' has no app rows" >&2
   exit 1
@@ -178,6 +187,9 @@ done <<EOF
 $(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')
 EOF
 
+check_no_symlink "$INC/usr/local/bin/crabby-installer-helper"
+install -m755 "$BIN_DIR/crabby-installer-helper" \
+        "$INC/usr/local/bin/crabby-installer-helper"
 check_no_symlink "$INC/usr/share/icons/hicolor/256x256/apps/crabbyfiles.png"
 install -m644 "$ROOT/assets/icons/crabbyfiles-256.png" \
         "$INC/usr/share/icons/hicolor/256x256/apps/crabbyfiles.png"

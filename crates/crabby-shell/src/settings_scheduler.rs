@@ -899,3 +899,58 @@ mod tests {
         assert!(messy.dropped >= 3);
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl SchedulerSettings {
+    /// Native Settings rows. The master-switch id matches the
+    /// serialized text key; tasks render as info rows (running
+    /// one is a confirmation-gated integrator action, never a
+    /// row toggle).
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_info, row_toggle};
+        let mut rows = vec![
+            row_toggle(
+                "scheduler.enabled",
+                "Task Scheduler",
+                "Master switch; off means nothing is due. Stored preference until the scheduler backend applies it",
+                self.scheduler.enabled,
+            ),
+            row_info(
+                "scheduler.task_count",
+                "Scheduled tasks",
+                "Tasks are plans (program + fixed arguments, never a shell string)",
+                format!(
+                    "{} total, {} enabled",
+                    self.scheduler.tasks.len(),
+                    self.scheduler.tasks.iter().filter(|t| t.enabled).count()
+                ),
+            ),
+        ];
+        for task in self.scheduler.tasks.iter().take(32) {
+            rows.push(row_info(
+                &format!("scheduler.task.{}", task.id),
+                &task.name,
+                &format!("{} — {}", task.program, task.trigger.describe()),
+                if task.enabled {
+                    "Enabled".into()
+                } else {
+                    "Disabled".into()
+                },
+            ));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_master_switch_key() {
+        let rows = SchedulerSettings::default().rows();
+        assert!(rows.iter().any(|r| r.id == "scheduler.enabled"));
+        assert!(rows.iter().any(|r| r.id == "scheduler.task_count"));
+    }
+}

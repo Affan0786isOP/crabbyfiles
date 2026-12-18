@@ -28,12 +28,16 @@ pub mod app_install;
 pub mod configgen;
 pub mod firstboot;
 pub mod hardware;
+pub mod helper;
+pub mod helper_client;
+pub mod helper_exec;
 pub mod installprobe;
 pub mod manifest;
 pub mod model;
 pub mod persistence;
 pub mod probe;
 pub mod sandbox;
+pub mod wizard_run;
 pub use crabby_suite_ui::png;
 
 /// Cap for installer bookkeeping / probe text files, matching the

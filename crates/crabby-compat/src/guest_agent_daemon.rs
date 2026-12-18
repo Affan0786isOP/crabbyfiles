@@ -24,13 +24,16 @@
 //! as files. Evidence is fixture hosts over real sockets;
 //! no live guest channel has been verified.
 
-use crate::guest_agent::{caps, AgentMessage, ClipboardFormat, MAX_TITLE_BYTES, MAX_WINDOWS};
+use crate::guest_agent::{
+    caps, check_clipboard_payload, AgentMessage, ClipboardFormat, MAX_TITLE_BYTES, MAX_WINDOWS,
+};
 use crate::guest_agent_client::{read_frame, write_frame, ClientSession, FrameReadError};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Default virtio-serial port name planned by
 /// `virtio_serial.rs`; inside a Linux guest udev exposes it
@@ -44,6 +47,20 @@ pub const DEFAULT_DEVICE_PATH: &str = "/dev/virtio-ports/org.crabbyfiles.guest-a
 pub const MAX_FEED_BYTES: u64 = 256 * 1024;
 pub const MAX_CLIPBOARD_FILE_BYTES: u64 = 1024 * 1024;
 
+/// Cap on host messages queued between the reader thread and
+/// the session loop. A host that floods past this does not
+/// queue unboundedly (each frame can carry ~1 MiB of
+/// clipboard): the reader stops and the session ends with a
+/// flood error instead of blocking forever or dropping
+/// messages silently.
+pub const MAX_QUEUED_INBOUND_MESSAGES: usize = 64;
+
+/// Default wait for the host hello-ack before the session
+/// gives up. Configurable per run
+/// ([`GuestAgentConfig::handshake_timeout`], CLI
+/// `--handshake-secs`) and always capped by `max_runtime`.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Debug)]
 pub struct GuestAgentConfig {
     pub agent_name: String,
@@ -56,6 +73,10 @@ pub struct GuestAgentConfig {
     pub clipboard_file: Option<PathBuf>,
     pub heartbeat_interval: Duration,
     pub poll_interval: Duration,
+    /// Wait for the host hello-ack. Capped by `max_runtime`
+    /// when that is set, so a short bounded run cannot hang
+    /// in the handshake past its deadline.
+    pub handshake_timeout: Duration,
     /// Stop cleanly after this long (`None` = run until host
     /// shutdown, EOF, or error). Bounds test/operator runs.
     pub max_runtime: Option<Duration>,
@@ -69,6 +90,7 @@ impl Default for GuestAgentConfig {
             clipboard_file: None,
             heartbeat_interval: Duration::from_secs(5),
             poll_interval: Duration::from_millis(250),
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             max_runtime: None,
         }
     }
@@ -173,6 +195,15 @@ pub fn parse_windows_feed(text: &str) -> Result<Vec<GuestWindow>, String> {
         let id: u32 = id_part
             .parse()
             .map_err(|_| format!("feed line {}: bad window id {id_part:?}", index + 1))?;
+        if id == 0 {
+            return Err(format!(
+                "feed line {}: window id 0 is not a real window",
+                index + 1
+            ));
+        }
+        if title.is_empty() {
+            return Err(format!("feed line {}: empty window title", index + 1));
+        }
         if title.len() > MAX_TITLE_BYTES {
             return Err(format!(
                 "feed line {}: title is {} bytes, over the {MAX_TITLE_BYTES}-byte cap",
@@ -207,6 +238,9 @@ pub fn parse_windows_feed(text: &str) -> Result<Vec<GuestWindow>, String> {
 /// Window lifecycle messages turning `old` into `new`: closes
 /// first (gone or retitled — the protocol has no retitle, so
 /// a title change is close+open), then opens, then focus.
+/// Focus clearing while the window stays open announces
+/// `WindowFocusCleared`; closing the focused window needs no
+/// extra message (the host clears focus on close).
 pub fn diff_windows(old: &[GuestWindow], new: &[GuestWindow]) -> Vec<AgentMessage> {
     let old_by_id: BTreeMap<u32, &GuestWindow> = old.iter().map(|w| (w.id, w)).collect();
     let new_by_id: BTreeMap<u32, &GuestWindow> = new.iter().map(|w| (w.id, w)).collect();
@@ -233,9 +267,21 @@ pub fn diff_windows(old: &[GuestWindow], new: &[GuestWindow]) -> Vec<AgentMessag
     }
     let old_focus = old.iter().find(|w| w.focused).map(|w| w.id);
     let new_focus = new.iter().find(|w| w.focused).map(|w| w.id);
-    if let Some(id) = new_focus {
-        if old_focus != Some(id) {
-            msgs.push(AgentMessage::WindowFocused { id });
+    match new_focus {
+        Some(id) => {
+            if old_focus != Some(id) {
+                msgs.push(AgentMessage::WindowFocused { id });
+            }
+        }
+        None => {
+            // Focus cleared. Announce it only when the previously
+            // focused window is still open; if it closed, the
+            // close already cleared host-side focus.
+            if let Some(id) = old_focus {
+                if new_by_id.contains_key(&id) {
+                    msgs.push(AgentMessage::WindowFocusCleared);
+                }
+            }
         }
     }
     msgs
@@ -270,7 +316,18 @@ pub struct GuestAgentReport {
     pub clipboard_sent: u64,
     pub clipboard_received: u64,
     pub drag_offers_received: u64,
+    /// Total seam error transitions (windows feed +
+    /// clipboard). Counts entries into a broken state, not
+    /// every poll while broken; recovery re-arms the count.
     pub feed_errors: u64,
+    /// Windows-feed error transitions (subset of
+    /// `feed_errors`).
+    pub windows_feed_errors: u64,
+    /// Clipboard seam error transitions: unreadable file,
+    /// payload that is neither valid text nor valid PNG, or
+    /// payload over the negotiated ceiling (subset of
+    /// `feed_errors`).
+    pub clipboard_errors: u64,
     pub end_reason: EndReason,
 }
 
@@ -297,6 +354,109 @@ fn read_windows_feed(path: &Path) -> Result<Vec<GuestWindow>, String> {
     parse_windows_feed(&text)
 }
 
+/// Counts transitions into a broken seam state: the first
+/// error after a success (or at start) counts, repeated
+/// polls while still broken do not, and a success re-arms.
+#[derive(Default)]
+struct SeamErrorTracker {
+    broken: bool,
+}
+
+impl SeamErrorTracker {
+    /// Record an error; returns true only on the transition
+    /// into the broken state.
+    fn record_error(&mut self) -> bool {
+        let transition = !self.broken;
+        self.broken = true;
+        transition
+    }
+
+    fn record_ok(&mut self) {
+        self.broken = false;
+    }
+}
+
+/// Cheap change stamp for a seam file, so an unchanged file
+/// is not re-read (and re-validated) every poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeamStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn seam_stamp(path: &Path) -> Option<SeamStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(SeamStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+/// True when the seam file provably did not change since
+/// `last`: same stamp, and the mtime is old enough that a
+/// same-size rewrite cannot hide inside filesystem timestamp
+/// granularity. A recently modified file is always re-read
+/// (content comparison then suppresses duplicate
+/// announcements), so a fast same-size edit is never missed.
+fn seam_unchanged(last: Option<SeamStamp>, current: Option<SeamStamp>, now: SystemTime) -> bool {
+    if last != current {
+        return false;
+    }
+    match current {
+        None => true,
+        Some(stamp) => match stamp.modified {
+            Some(modified) => modified
+                .checked_add(Duration::from_secs(2))
+                .is_some_and(|settled| settled <= now),
+            None => false,
+        },
+    }
+}
+
+/// What a clipboard seam payload may honestly be announced
+/// as. PNG-magic payloads must pass the protocol PNG check;
+/// anything else must pass text validation. Binary garbage
+/// is an error (skipped and counted by the caller), never
+/// announced as text. A file list is never inferred from
+/// seam bytes — it is indistinguishable from text.
+pub(crate) fn classify_clipboard_payload(data: &[u8]) -> Result<ClipboardFormat, String> {
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if data.starts_with(PNG_SIGNATURE) {
+        check_clipboard_payload(ClipboardFormat::Png, data)?;
+        Ok(ClipboardFormat::Png)
+    } else {
+        check_clipboard_payload(ClipboardFormat::Text, data)?;
+        Ok(ClipboardFormat::Text)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnqueueError {
+    /// Queue at cap: the host is flooding.
+    Full,
+    /// Session loop is gone.
+    Disconnected,
+}
+
+/// Non-blocking enqueue onto the bounded inbound queue.
+/// `Full` is returned to the reader thread, which stops and
+/// flags the flood so the session ends with an error —
+/// never an unbounded queue, a forever-blocked reader, or a
+/// silently dropped message.
+fn try_enqueue<T>(tx: &mpsc::SyncSender<T>, item: T) -> Result<(), EnqueueError> {
+    tx.try_send(item).map_err(|e| match e {
+        mpsc::TrySendError::Full(_) => EnqueueError::Full,
+        mpsc::TrySendError::Disconnected(_) => EnqueueError::Disconnected,
+    })
+}
+
+fn inbound_flood_error() -> String {
+    format!(
+        "host flooded the guest agent: over {MAX_QUEUED_INBOUND_MESSAGES} queued inbound \
+         messages; stopping the session"
+    )
+}
+
 /// Atomically replace the clipboard seam file with inbound
 /// host clipboard bytes: temp file in the same directory,
 /// 0600 on Unix, rename over. A symlinked parent component
@@ -312,9 +472,24 @@ fn write_clipboard_file(path: &Path, data: &[u8]) -> Result<(), String> {
     let file_name = path
         .file_name()
         .ok_or_else(|| format!("{} has no file name", path.display()))?
-        .to_string_lossy();
-    let tmp = parent.join(format!(".{file_name}.crabby-tmp-{}", std::process::id()));
-    let write_tmp = |tmp: &Path| -> Result<(), String> {
+        .to_string_lossy()
+        .into_owned();
+    // Unique temp name per attempt (pid + time + counter), so
+    // a stale or planted temp file from an earlier run cannot
+    // block the write — and is never deleted by us: only a
+    // temp file this call created is cleaned up on failure.
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut last_collision = String::new();
+    for _ in 0..16 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(
+            ".{file_name}.crabby-tmp-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -322,23 +497,32 @@ fn write_clipboard_file(path: &Path, data: &[u8]) -> Result<(), String> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts
-            .open(tmp)
-            .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
-        f.write_all(data)
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("cannot sync {}: {e}", tmp.display()))?;
-        Ok(())
-    };
-    if let Err(e) = write_tmp(&tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        let mut file = match opts.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_collision = format!("cannot create {}: {e}", tmp.display());
+                continue;
+            }
+            Err(e) => return Err(format!("cannot create {}: {e}", tmp.display())),
+        };
+        let written = file
+            .write_all(data)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()));
+        drop(file);
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        return std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("cannot replace {}: {e}", path.display())
+        });
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("cannot replace {}: {e}", path.display())
-    })
+    Err(format!(
+        "cannot create a unique clipboard temp file next to {}: {last_collision}",
+        path.display()
+    ))
 }
 
 enum Inbound {
@@ -366,17 +550,24 @@ where
     R: Read + Send + 'static,
     W: Write,
 {
-    if config.heartbeat_interval.is_zero() || config.poll_interval.is_zero() {
-        return Err("heartbeat and poll intervals must be non-zero".into());
+    if config.heartbeat_interval.is_zero()
+        || config.poll_interval.is_zero()
+        || config.handshake_timeout.is_zero()
+    {
+        return Err("heartbeat, poll, and handshake intervals must be non-zero".into());
     }
     // Validate seams before connecting the session so a bad
     // feed/clipboard path fails fast, not mid-handshake.
     let mut windows: Vec<GuestWindow> = Vec::new();
+    let mut windows_stamp: Option<SeamStamp> = None;
     if let Some(feed) = &config.windows_feed {
+        windows_stamp = seam_stamp(feed);
         windows = read_windows_feed(feed)?;
     }
     let mut clipboard_state: Option<Vec<u8>> = None;
+    let mut clipboard_stamp: Option<SeamStamp> = None;
     if let Some(file) = &config.clipboard_file {
+        clipboard_stamp = seam_stamp(file);
         // A missing clipboard file is an empty clipboard, not
         // an error: the bridge may create it later. Present
         // but non-regular/oversize is an error.
@@ -391,29 +582,52 @@ where
     let mut session = ClientSession::new(offered);
     let hello = session.hello(&config.agent_name)?;
 
-    let (tx, rx) = mpsc::channel::<Inbound>();
-    std::thread::spawn(move || loop {
-        match read_frame(&mut reader) {
-            Ok(Some(msg)) => {
-                if tx.send(Inbound::Message(msg)).is_err() {
+    // Bounded inbound queue: a flooding host fills it, the
+    // reader flags the flood and stops, and the session loop
+    // ends with an error (checked below) rather than queuing
+    // unboundedly, blocking the reader forever, or silently
+    // dropping frames.
+    let (tx, rx) = mpsc::sync_channel::<Inbound>(MAX_QUEUED_INBOUND_MESSAGES);
+    let inbound_flooded = Arc::new(AtomicBool::new(false));
+    let reader_flooded = Arc::clone(&inbound_flooded);
+    std::thread::spawn(move || {
+        let enqueue = |item: Inbound| -> bool {
+            match try_enqueue(&tx, item) {
+                Ok(()) => true,
+                Err(EnqueueError::Full) => {
+                    reader_flooded.store(true, Ordering::SeqCst);
+                    false
+                }
+                Err(EnqueueError::Disconnected) => false,
+            }
+        };
+        loop {
+            match read_frame(&mut reader) {
+                Ok(Some(msg)) => {
+                    if !enqueue(Inbound::Message(msg)) {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = enqueue(Inbound::Closed);
                     break;
                 }
-            }
-            Ok(None) => {
-                let _ = tx.send(Inbound::Closed);
-                break;
-            }
-            Err(FrameReadError::Timeout { partial: false }) => continue,
-            Err(e) => {
-                let _ = tx.send(Inbound::Failed(e.into_message()));
-                break;
+                Err(FrameReadError::Timeout { partial: false }) => continue,
+                Err(e) => {
+                    let _ = enqueue(Inbound::Failed(e.into_message()));
+                    break;
+                }
             }
         }
     });
 
     write_frame(&mut writer, &hello)?;
     let started = Instant::now();
-    let handshake_deadline = started + Duration::from_secs(30);
+    let handshake_wait = match config.max_runtime {
+        Some(max) => config.handshake_timeout.min(max),
+        None => config.handshake_timeout,
+    };
+    let handshake_deadline = started + handshake_wait;
     let ack = loop {
         let remaining = handshake_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -427,10 +641,16 @@ where
                 return Err("timed out waiting for host hello-ack".into())
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("host closed the connection before hello-ack".into())
+                if inbound_flooded.load(Ordering::SeqCst) {
+                    return Err(inbound_flood_error());
+                }
+                return Err("host closed the connection before hello-ack".into());
             }
         }
     };
+    if inbound_flooded.load(Ordering::SeqCst) {
+        return Err(inbound_flood_error());
+    }
     session.accept_ack(&ack)?;
     let negotiated = session.negotiated_caps().unwrap_or(0);
 
@@ -444,6 +664,8 @@ where
         clipboard_received: 0,
         drag_offers_received: 0,
         feed_errors: 0,
+        windows_feed_errors: 0,
+        clipboard_errors: 0,
         end_reason: EndReason::HostClosed,
     };
 
@@ -460,21 +682,43 @@ where
             report.window_messages_sent += 1;
         }
     }
+    let mut windows_error_tracker = SeamErrorTracker::default();
+    let mut clipboard_error_tracker = SeamErrorTracker::default();
     let mut last_clipboard_sent: Option<Vec<u8>> = None;
     if negotiated & caps::CLIPBOARD != 0 {
         if let Some(bytes) = &clipboard_state {
-            if !bytes.is_empty() && bytes.len() <= session.clipboard_max_bytes() as usize {
-                send(
-                    &mut writer,
-                    &mut session,
-                    &AgentMessage::Clipboard {
-                        guest_to_host: true,
-                        format: ClipboardFormat::Text,
-                        data: bytes.clone(),
-                    },
-                )?;
-                report.clipboard_sent += 1;
-                last_clipboard_sent = Some(bytes.clone());
+            if !bytes.is_empty() {
+                let announce = if bytes.len() > session.clipboard_max_bytes() as usize
+                    || session.clipboard_max_bytes() == 0
+                {
+                    Err("clipboard seam payload over the negotiated ceiling".to_string())
+                } else {
+                    classify_clipboard_payload(bytes)
+                };
+                match announce {
+                    Ok(format) => {
+                        send(
+                            &mut writer,
+                            &mut session,
+                            &AgentMessage::Clipboard {
+                                guest_to_host: true,
+                                format,
+                                data: bytes.clone(),
+                            },
+                        )?;
+                        report.clipboard_sent += 1;
+                        last_clipboard_sent = Some(bytes.clone());
+                    }
+                    Err(_) => {
+                        // Invalid/oversize seam payload: skip
+                        // the announcement, count the error
+                        // transition, keep the session alive.
+                        if clipboard_error_tracker.record_error() {
+                            report.clipboard_errors += 1;
+                            report.feed_errors += 1;
+                        }
+                    }
+                }
             }
         }
     }
@@ -494,6 +738,9 @@ where
     }
 
     loop {
+        if inbound_flooded.load(Ordering::SeqCst) {
+            return Err(inbound_flood_error());
+        }
         if let Some(max) = config.max_runtime {
             if started.elapsed() >= max {
                 report.end_reason = EndReason::MaxRuntime;
@@ -510,6 +757,8 @@ where
                         if let Some(file) = &config.clipboard_file {
                             write_clipboard_file(file, data)?;
                             clipboard_state = Some(data.clone());
+                            clipboard_stamp = seam_stamp(file);
+                            clipboard_error_tracker.record_ok();
                             // Echo suppression: what the host
                             // just gave us is not re-announced
                             // as a guest clipboard change.
@@ -539,6 +788,9 @@ where
             }
             Ok(Inbound::Failed(e)) => return Err(e),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if inbound_flooded.load(Ordering::SeqCst) {
+                    return Err(inbound_flood_error());
+                }
                 report.end_reason = EndReason::HostClosed;
                 break;
             }
@@ -558,20 +810,30 @@ where
 
         if negotiated & caps::WINDOWS != 0 {
             if let Some(feed) = &config.windows_feed {
-                match read_windows_feed(feed) {
-                    Ok(current) => {
-                        if current != windows {
-                            for msg in diff_windows(&windows, &current) {
-                                send(&mut writer, &mut session, &msg)?;
-                                report.window_messages_sent += 1;
+                let stamp = seam_stamp(feed);
+                if !seam_unchanged(windows_stamp, stamp, SystemTime::now()) {
+                    match read_windows_feed(feed) {
+                        Ok(current) => {
+                            windows_stamp = stamp;
+                            windows_error_tracker.record_ok();
+                            if current != windows {
+                                for msg in diff_windows(&windows, &current) {
+                                    send(&mut writer, &mut session, &msg)?;
+                                    report.window_messages_sent += 1;
+                                }
+                                windows = current;
                             }
-                            windows = current;
                         }
-                    }
-                    Err(_) => {
-                        // Keep last good state; a torn feed
-                        // write must not flap every window.
-                        report.feed_errors += 1;
+                        Err(_) => {
+                            // Keep last good state; a torn feed
+                            // write must not flap every window.
+                            // Count the transition into broken,
+                            // not every poll while broken.
+                            if windows_error_tracker.record_error() {
+                                report.windows_feed_errors += 1;
+                                report.feed_errors += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -579,32 +841,60 @@ where
 
         if negotiated & caps::CLIPBOARD != 0 {
             if let Some(file) = &config.clipboard_file {
-                match read_seam_file(file, MAX_CLIPBOARD_FILE_BYTES) {
-                    Ok(bytes) => {
-                        let changed = last_clipboard_sent.as_deref() != Some(bytes.as_slice())
-                            && clipboard_state.as_deref() != Some(bytes.as_slice());
-                        if changed {
-                            if bytes.len() <= session.clipboard_max_bytes() as usize
-                                && session.clipboard_max_bytes() > 0
-                            {
-                                send(
-                                    &mut writer,
-                                    &mut session,
-                                    &AgentMessage::Clipboard {
-                                        guest_to_host: true,
-                                        format: ClipboardFormat::Text,
-                                        data: bytes.clone(),
-                                    },
-                                )?;
-                                report.clipboard_sent += 1;
-                                last_clipboard_sent = Some(bytes.clone());
+                let stamp = seam_stamp(file);
+                if !seam_unchanged(clipboard_stamp, stamp, SystemTime::now()) {
+                    match read_seam_file(file, MAX_CLIPBOARD_FILE_BYTES) {
+                        Ok(bytes) => {
+                            clipboard_stamp = stamp;
+                            let changed = last_clipboard_sent.as_deref() != Some(bytes.as_slice())
+                                && clipboard_state.as_deref() != Some(bytes.as_slice());
+                            if changed {
+                                let announce = if bytes.len()
+                                    > session.clipboard_max_bytes() as usize
+                                    || session.clipboard_max_bytes() == 0
+                                {
+                                    Err(())
+                                } else {
+                                    classify_clipboard_payload(&bytes).map_err(|_| ())
+                                };
+                                match announce {
+                                    Ok(format) => {
+                                        send(
+                                            &mut writer,
+                                            &mut session,
+                                            &AgentMessage::Clipboard {
+                                                guest_to_host: true,
+                                                format,
+                                                data: bytes.clone(),
+                                            },
+                                        )?;
+                                        report.clipboard_sent += 1;
+                                        last_clipboard_sent = Some(bytes.clone());
+                                        clipboard_error_tracker.record_ok();
+                                    }
+                                    Err(()) => {
+                                        // Binary/invalid/oversize
+                                        // seam payload: skip, count
+                                        // the error transition, do
+                                        // not announce as text.
+                                        if clipboard_error_tracker.record_error() {
+                                            report.clipboard_errors += 1;
+                                            report.feed_errors += 1;
+                                        }
+                                    }
+                                }
+                                clipboard_state = Some(bytes);
                             }
-                            clipboard_state = Some(bytes);
                         }
-                    }
-                    Err(_) if !file.exists() => {}
-                    Err(_) => {
-                        report.feed_errors += 1;
+                        Err(_) if !file.exists() => {
+                            clipboard_stamp = None;
+                        }
+                        Err(_) => {
+                            if clipboard_error_tracker.record_error() {
+                                report.clipboard_errors += 1;
+                                report.feed_errors += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -629,6 +919,9 @@ mod tests {
         assert!(parse_windows_feed("1\n").is_err(), "missing title");
         assert!(parse_windows_feed("1\tA\tfocused\n2\tB\tfocused\n").is_err());
         assert!(parse_windows_feed("1\tA\tbogus\n").is_err());
+        assert!(parse_windows_feed("0\tA\n").is_err(), "window id 0");
+        assert!(parse_windows_feed("1\t\n").is_err(), "empty title");
+        assert!(parse_windows_feed("1\t\tfocused\n").is_err(), "empty title");
         assert!(parse_windows_feed(&format!("1\t{}\n", "x".repeat(MAX_TITLE_BYTES + 1))).is_err());
         assert_eq!(parse_windows_feed("").unwrap().len(), 0);
     }
@@ -677,6 +970,141 @@ mod tests {
             ]
         );
         assert!(diff_windows(&old, &old).is_empty());
+    }
+
+    #[test]
+    fn focus_clear_announced_while_window_stays_open() {
+        // Clearing focus while the window stays open announces
+        // WindowFocusCleared; closing the focused window
+        // announces only the close (host clears focus on close).
+        let focused = vec![GuestWindow {
+            id: 1,
+            title: "A".into(),
+            focused: true,
+        }];
+        let unfocused = vec![GuestWindow {
+            id: 1,
+            title: "A".into(),
+            focused: false,
+        }];
+        assert_eq!(
+            diff_windows(&focused, &unfocused),
+            vec![AgentMessage::WindowFocusCleared]
+        );
+        // No focus before or after: nothing to announce.
+        assert!(diff_windows(&unfocused, &unfocused).is_empty());
+        assert_eq!(
+            diff_windows(&focused, &[]),
+            vec![AgentMessage::WindowClosed { id: 1 }]
+        );
+    }
+
+    #[test]
+    fn inbound_queue_is_bounded() {
+        let (tx, _rx) = mpsc::sync_channel::<u32>(2);
+        assert_eq!(try_enqueue(&tx, 1), Ok(()));
+        assert_eq!(try_enqueue(&tx, 2), Ok(()));
+        assert_eq!(try_enqueue(&tx, 3), Err(EnqueueError::Full));
+        assert!(MAX_QUEUED_INBOUND_MESSAGES > 0);
+        assert!(inbound_flood_error().contains(&MAX_QUEUED_INBOUND_MESSAGES.to_string()));
+    }
+
+    #[test]
+    fn seam_errors_count_transitions_not_polls() {
+        let mut tracker = SeamErrorTracker::default();
+        assert!(tracker.record_error(), "first error counts");
+        assert!(!tracker.record_error(), "still broken: no recount");
+        assert!(!tracker.record_error());
+        tracker.record_ok();
+        assert!(tracker.record_error(), "recovery re-arms");
+    }
+
+    #[test]
+    fn seam_clipboard_classification_is_honest() {
+        assert_eq!(
+            classify_clipboard_payload(b"hello\nworld").unwrap(),
+            ClipboardFormat::Text
+        );
+        assert!(
+            classify_clipboard_payload(&[0xff, 0xfe, 0x00]).is_err(),
+            "binary"
+        );
+        assert!(
+            classify_clipboard_payload(b"\x1b[31mred").is_err(),
+            "escapes"
+        );
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&3u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            classify_clipboard_payload(&png).unwrap(),
+            ClipboardFormat::Png
+        );
+        assert!(
+            classify_clipboard_payload(b"\x89PNG\r\n\x1a\nrest").is_err(),
+            "PNG magic without a valid IHDR is not announced"
+        );
+    }
+
+    #[test]
+    fn seam_stamp_skips_only_settled_unchanged_files() {
+        let now = SystemTime::now();
+        let settled = SeamStamp {
+            len: 5,
+            modified: Some(now - Duration::from_secs(60)),
+        };
+        let recent = SeamStamp {
+            len: 5,
+            modified: Some(now),
+        };
+        assert!(seam_unchanged(Some(settled), Some(settled), now));
+        assert!(
+            !seam_unchanged(Some(recent), Some(recent), now),
+            "recent mtime is always re-read"
+        );
+        assert!(!seam_unchanged(
+            Some(settled),
+            Some(SeamStamp { len: 6, ..settled }),
+            now
+        ));
+        assert!(seam_unchanged(None, None, now));
+        assert!(!seam_unchanged(None, Some(settled), now));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_write_survives_stale_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-guest-agent-tmp-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clipboard.txt");
+        // Stale/planted temp under the old pid-only name.
+        let stale = dir.join(format!(".clipboard.txt.crabby-tmp-{}", std::process::id()));
+        std::fs::write(&stale, "stale").unwrap();
+        write_clipboard_file(&clip, b"fresh").unwrap();
+        assert_eq!(std::fs::read(&clip).unwrap(), b"fresh");
+        assert_eq!(
+            std::fs::read(&stale).unwrap(),
+            b"stale",
+            "stale temp is left alone, not deleted or followed"
+        );
+        write_clipboard_file(&clip, b"again").unwrap();
+        assert_eq!(std::fs::read(&clip).unwrap(), b"again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handshake_timeout_defaults_from_config() {
+        assert_eq!(
+            GuestAgentConfig::default().handshake_timeout,
+            DEFAULT_HANDSHAKE_TIMEOUT
+        );
     }
 
     #[test]

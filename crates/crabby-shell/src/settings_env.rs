@@ -580,3 +580,74 @@ mod tests {
         assert!(!EnvSettings::default().to_text().is_empty());
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl EnvSettings {
+    /// Native Settings rows. Scalar ids match the serialized
+    /// text keys so stored overrides keep applying; variable
+    /// values are never shown (they can hold secrets) — counts
+    /// and shadow state only.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_info, row_toggle};
+        let shadowed = self
+            .set
+            .system
+            .iter()
+            .filter(|v| self.set.user.iter().any(|u| u.name == v.name))
+            .count();
+        vec![
+            row_info(
+                "env.user_count",
+                "User variables",
+                "Per-user environment variables; values are not shown here",
+                format!("{} set", self.set.user.len()),
+            ),
+            row_info(
+                "env.system_count",
+                "System variables",
+                "System-wide variables; editing them asks for admin",
+                format!(
+                    "{} set, {shadowed} shadowed by user values",
+                    self.set.system.len()
+                ),
+            ),
+            row_toggle(
+                "env.expand_preview",
+                "Expand preview",
+                "Show the expanded value under each variable in the editor; stored preference",
+                self.expand_preview,
+            ),
+            row_toggle(
+                "env.show_system",
+                "Show system variables",
+                "Show the system scope in the editor; stored preference",
+                self.show_system,
+            ),
+            row_info(
+                "env.apply_note",
+                "When changes apply",
+                "Environment changes take effect for newly started processes only",
+                "New processes".into(),
+            ),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_keys_and_hide_values() {
+        let mut s = EnvSettings::default();
+        s.set.user.push(EnvVar {
+            name: "TOKEN".into(),
+            value: "secret".into(),
+        });
+        let rows = s.rows();
+        assert!(rows.iter().any(|r| r.id == "env.expand_preview"));
+        assert!(rows.iter().any(|r| r.id == "env.show_system"));
+        assert!(!format!("{rows:?}").contains("secret"));
+    }
+}

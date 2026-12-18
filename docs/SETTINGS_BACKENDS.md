@@ -146,7 +146,7 @@ reasons.
 
 ## Core pages + ext dispatch (LEAP 3, 2026-12-17)
 
-`settings_core.rs` catalogs the 46 core pages in eleven bundles
+`settings_core.rs` catalogs the 59 core pages in eleven bundles
 (System, Devices, Network, Personalization, Apps, Accounts,
 Time & Language, Gaming, Accessibility, Privacy, Update), each
 with an honest backend status: Live, Mixed, Stored, Sibling

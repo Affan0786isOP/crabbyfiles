@@ -25,6 +25,9 @@ gaming import <settings.txt> [--program <exe>] |
   guest-agent channel-plan | qmp plan <command> [tag] [vmstate] |
   qmp check <transcript.txt> |
   qmp exec <socket> <command> [tag] [vmstate] [--execute] |
+  vm control <registry.txt> <name> status|pause|resume|
+  powerdown|quit|snapshot-save|snapshot-load|snapshot-delete
+  [tag] [--execute] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -149,8 +152,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   a swtpm Unix socket — Windows 11's stated UEFI/Secure
   Boot/TPM requirements, with a warning when a Windows spec
   plans none of them. Paths are validated absolute/argv-safe;
-  `vm-run --execute` refuses TPM specs until a guarded swtpm
-  supervisor lands and refuses firmware specs whose code/vars
+  `vm-run --execute` spawns the guarded swtpm supervisor for
+  TPM specs (see below; without `--tpm-state-dir` it still
+  refuses) and refuses firmware specs whose code/vars
   files do not both exist. Plan-level only: no QEMU, OVMF, or
   swtpm on this VM, no guest boot verified. Clipboard policy (direction + 1 MiB cap),
   per-guest-window lifecycle, and snapshot/rollback gating on a
@@ -385,7 +389,28 @@ refuse to launch, and `assoc decide` stays decision-only.
   or the virtio-serial device
   (`/dev/virtio-ports/org.crabbyfiles.guest-agent.0`, char
   device required), dry-run unless `--execute`, `--probe`
-  reports the guest environment, optional bounded reconnect.
+  reports the guest environment, optional bounded reconnect
+  (the reconnect wait is capped by `--max-secs`, as is the
+  `--handshake-secs` hello-ack wait, default 30s). Inbound
+  host messages queue through a bounded channel (64); a
+  flooding host stops the session with an error rather than
+  queueing unboundedly. Seam files are re-read only when
+  their size/mtime stamp changes (a just-modified file is
+  always re-read), seam error counts record transitions
+  into a broken state (windows-feed and clipboard counted
+  separately), the windows feed refuses window id 0 and
+  empty titles, and clipboard seam bytes are announced only
+  as validated text or validated PNG — binary/invalid
+  payloads are skipped and counted, and a file list is never
+  inferred from seam bytes. Focus clearing is a first-class
+  message (`WindowFocusCleared`, kind 11): the daemon diff
+  announces it when focus clears while the window stays open
+  (closing the focused window clears host-side focus by
+  itself), the host session validator tracks the focused
+  window and holds the message to the WINDOWS cap
+  (idempotent when nothing is focused), the client outbound
+  check mirrors it, and `guest-agent client --focus-clear`
+  scripts it.
   Honest capability model: heartbeat is always real; windows
   and clipboard caps are offered only with their operator
   seams configured (`--windows-feed` file an external
@@ -393,7 +418,44 @@ refuse to launch, and `assoc decide` stays decision-only.
   bridge syncs) because this pure-std build has no display
   protocol — the agent never invents windows or clipboard
   contents, drag-and-drop is not offered, and inbound
-  drag-drop offers are recorded, never materialized. What
+  drag-drop offers are recorded, never materialized. The feed
+  file itself now has an in-tree producer
+  (`window_feed.rs`, CLI `crabby-guest-agent feed --from
+  wmctrl|sway|hyprland [--input FILE] [--out FILE]
+  [--execute]`): strict parsers for `wmctrl -l` (no focus
+  field exists, so none is invented), `swaymsg -t get_tree`
+  (scratchpad skipped), and `hyprctl clients -j`
+  (hidden/unmapped skipped, 64-bit addresses fold to the
+  protocol id, collisions refuse), titles sanitized and
+  truncated to the protocol cap, bounded input (4 MiB,
+  fifo/symlink-safe file read), dry-run print by default and
+  an atomic 0600 write with symlinked parent/target refusal
+  on `--execute`. The agent never spawns the enumerator; an
+  operator or guest service pipes its output in. Evidence is
+  fixture enumerator text round-tripping through the daemon
+  feed parser. The clipboard seam likewise now has an
+  in-tree bridge (`clipboard_bridge.rs`, CLI
+  `crabby-guest-agent clipboard --from xclip|xsel|wl
+  [--input FILE] [--out FILE] [--execute]` and
+  `clipboard --apply xclip|xsel|wl --seam FILE`): intake
+  bytes piped from a real clipboard reader (`xclip
+  -selection clipboard -o`, `xsel --clipboard --output`,
+  `wl-paste --no-newline`) are validated against exactly
+  what the daemon will announce (non-empty, 1 MiB seam cap,
+  validated text or PNG; binary/control/truncated-PNG
+  intake refuses here instead of being skipped and counted
+  by the daemon) and written atomically at 0600 with
+  symlinked parent/target refusal; dry-run reports byte
+  count and format only, never contents. The apply side
+  prints the exact format-aware writer command for the
+  seam's current bytes (`xclip -selection clipboard -i`,
+  `-t image/png` for PNG; `wl-copy [--type image/png]`;
+  `xsel` is text-only, so a PNG apply-plan for it refuses)
+  with the seam path shell-quoted, and runs nothing. The
+  agent never spawns a clipboard tool in either direction.
+  Evidence is fixture intake bytes and apply-plan strings;
+  no real `xclip`/`xsel`/`wl-clipboard` run has been
+  verified. What
   remains owed: a native display-protocol enumerator/clipboard
   inside the guest (replacing the seams) and live verification
   — no live guest channel has been verified; evidence is the
@@ -548,6 +610,19 @@ refuse to launch, and `assoc decide` stays decision-only.
   planned by default; QEMU creates the file at start (parent
   directory must exist) and its filesystem permissions are
   the only access control, since QMP has no authentication.
+  Managed lifecycle sits on top of the saved endpoint:
+  `vm control <registry.txt> <name> status|pause|resume|
+  powerdown|quit|snapshot-save|snapshot-load|snapshot-delete
+  [tag] [--execute]` resolves the registered spec's
+  `qmp-socket` (a spec registered without one is refused with
+  the re-register remedy; nothing is ever signalled by name),
+  dry-runs by default, and on `--execute` runs the same
+  allowlisted QMP exchange as `qmp exec`, printing the parsed
+  `state:`/`running:` for `status`. Snapshot tags are
+  validated by the encoder before the registry is read, and a
+  missing socket reports that QEMU creates it at start and
+  removes it at exit. Evidence is a fixture QMP server in the
+  CLI tests; no live QEMU session verified.
   `vm-run --execute` refuses when a file already sits at the
   QMP or SPICE socket path rather than letting QEMU unlink and
   replace it (plan-time validation only warns), matching the
