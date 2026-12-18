@@ -6,7 +6,8 @@ It is a single self-contained program: pure Rust on our own UI
 engine, with audited pure-Rust cryptography — no C, no frameworks,
 nothing else to install.
 
-> Status: pre-release (0.1.3), unsigned. The Linux build is the
+> Status: pre-release 0.2.0 in development; latest published
+> release is 0.1.3. Builds are unsigned. The Linux build is the
 > reference; Windows runs on real hardware (views, preview, menus,
 > GPU compositing verified; large-profile indexer RAM retest
 > pending) and macOS runs in CI (real-Mac checks pending). See
@@ -361,6 +362,18 @@ the file are preserved.
 folder beside the executable instead — handy for a USB stick.
 
 ## Install
+
+Downloads are published on
+[GitHub Releases](https://github.com/crabbyfiles/crabbyfiles/releases)
+(Windows, Linux and macOS zips, plus `SHA256SUMS.txt`). Verify the
+download before running it: its SHA-256 must match its line in
+`SHA256SUMS.txt` on the same release (`sha256sum -c SHA256SUMS.txt`
+on Linux, `shasum -a 256 -c SHA256SUMS.txt` on macOS,
+`Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell). Builds
+are unsigned, so SmartScreen/Gatekeeper will warn; checksums prove
+the file is the one published, they are not code signing. A
+mismatch means re-download from the releases page, never run it.
+Or build/install from a checkout:
 
 - **Linux:** `cargo build --release && packaging/linux/install.sh`
   (installs to `~/.local`; `--uninstall` removes it;
