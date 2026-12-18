@@ -217,12 +217,20 @@ pub enum PowerPhase {
 
 /// Power menu state machine. Confirmation produces a *plan*, not
 /// an action: there is no execution path in this crate at all.
+/// Seconds a power confirmation stays valid. A stale dialog
+/// must not be confirmable minutes later by a stray Enter.
+pub const POWER_CONFIRM_TIMEOUT_SECS: i64 = 30;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PowerMenu {
     pub phase: PowerPhase,
     /// Other users with live sessions; a real greeter warns (or
     /// requires auth) before restart/shutdown in that case.
     pub other_sessions: u32,
+    /// Deadline for the pending confirmation, when requested
+    /// via `request_at`. `None` = no deadline recorded (legacy
+    /// `request` path).
+    pub confirm_deadline_unix: Option<i64>,
 }
 
 impl Default for PowerMenu {
@@ -230,6 +238,7 @@ impl Default for PowerMenu {
         Self {
             phase: PowerPhase::Idle,
             other_sessions: 0,
+            confirm_deadline_unix: None,
         }
     }
 }
@@ -237,9 +246,35 @@ impl Default for PowerMenu {
 impl PowerMenu {
     pub fn request(&mut self, action: PowerAction) {
         self.phase = PowerPhase::Confirming(action);
+        self.confirm_deadline_unix = None;
+    }
+    /// Request with a confirmation deadline: confirming after
+    /// `now_unix + POWER_CONFIRM_TIMEOUT_SECS` is refused and
+    /// the dialog resets to idle instead of planning.
+    pub fn request_at(&mut self, action: PowerAction, now_unix: i64) {
+        self.phase = PowerPhase::Confirming(action);
+        self.confirm_deadline_unix = Some(now_unix.saturating_add(POWER_CONFIRM_TIMEOUT_SECS));
     }
     pub fn cancel(&mut self) {
         self.phase = PowerPhase::Idle;
+        self.confirm_deadline_unix = None;
+    }
+    /// True when a pending confirmation has passed its deadline.
+    pub fn confirmation_expired(&self, now_unix: i64) -> bool {
+        matches!(self.phase, PowerPhase::Confirming(_))
+            && self
+                .confirm_deadline_unix
+                .map(|deadline| now_unix > deadline)
+                .unwrap_or(false)
+    }
+    /// Confirm, honouring the deadline from `request_at`. An
+    /// expired confirmation resets to idle and plans nothing.
+    pub fn confirm_at(&mut self, now_unix: i64) -> Option<&'static str> {
+        if self.confirmation_expired(now_unix) {
+            self.cancel();
+            return None;
+        }
+        self.confirm()
     }
     /// Confirm the pending action. Returns the plan text. This is
     /// the terminal state — nothing is executed, ever.
@@ -247,6 +282,7 @@ impl PowerMenu {
         match self.phase {
             PowerPhase::Confirming(action) => {
                 self.phase = PowerPhase::PlannedNotExecuted(action);
+                self.confirm_deadline_unix = None;
                 Some(action.plan())
             }
             _ => None,
@@ -368,12 +404,43 @@ impl LocalePicker {
         &KEYBOARDS[self.keyboard.min(KEYBOARDS.len() - 1)]
     }
     /// Match a `LANG`-style value to a known locale, if present.
+    /// Accepts `de_DE.UTF-8`, `de_DE`, `de_DE@euro` and a bare
+    /// language (`de`); empty, `C`/`POSIX` and unknown values
+    /// keep the default. Matching is on whole components, so a
+    /// hostile or truncated value like `e` or `en_G` cannot
+    /// prefix-match its way to a locale.
     pub fn from_lang(lang: &str) -> Self {
         let mut p = Self::default();
+        let lang = lang.trim();
+        if lang.is_empty() || lang.len() > 64 {
+            return p;
+        }
         if let Some(i) = LOCALES.iter().position(|l| l.code == lang) {
             p.locale = i;
-        } else if let Some(prefix) = lang.split('.').next() {
-            if let Some(i) = LOCALES.iter().position(|l| l.code.starts_with(prefix)) {
+            return p;
+        }
+        // Strip `.encoding` and `@modifier` suffixes.
+        let base = lang.split(['.', '@']).next().unwrap_or("").trim();
+        if base.is_empty() || base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
+            return p;
+        }
+        // Full language_territory match on a component boundary.
+        if let Some(i) = LOCALES.iter().position(|l| {
+            l.code
+                .split('.')
+                .next()
+                .map(|code_base| code_base == base)
+                .unwrap_or(false)
+        }) {
+            p.locale = i;
+            return p;
+        }
+        // Bare language: first locale with that language.
+        if !base.contains('_') {
+            if let Some(i) = LOCALES
+                .iter()
+                .position(|l| l.code.split('_').next() == Some(base))
+            {
                 p.locale = i;
             }
         }
@@ -385,6 +452,9 @@ fn cycle(i: usize, len: usize, forward: bool) -> usize {
     if len == 0 {
         return 0;
     }
+    // Normalise first: the picker fields are public, so a stale
+    // or forged index (up to usize::MAX) must not overflow.
+    let i = i % len;
     if forward {
         (i + 1) % len
     } else {
@@ -457,11 +527,19 @@ pub enum GreeterPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitResult {
     AcceptedDemo,
-    Rejected { failures: u32, lockout_secs: i64 },
+    Rejected {
+        failures: u32,
+        lockout_secs: i64,
+    },
     BackendUnavailable,
-    LockedOut { remaining_secs: i64 },
+    LockedOut {
+        remaining_secs: i64,
+    },
     EntryTooShort,
     NoUserSelected,
+    /// Demo flow already signed in; submit again is refused
+    /// rather than re-running the authenticator.
+    AlreadySignedInDemo,
 }
 
 // ---------- entry feedback (wrong attempt / caps / shake) ----------
@@ -579,8 +657,10 @@ impl GreeterController {
             return false;
         }
         self.selected_session = index;
-        // A session change must not carry a typed entry across.
+        // A session change must not carry a typed entry across,
+        // and (like a user change) ends any demo signed-in state.
         self.entry.clear();
+        self.phase = GreeterPhase::Greeter;
         if let Some(s) = self.current_session() {
             self.announcement = format!("Session: {} ({}).", s.name, s.kind.label());
         }
@@ -626,7 +706,10 @@ impl GreeterController {
         }
         EntryFeedback::WrongEntry {
             failures: state.consecutive_failures,
-            attempts_before_lockout: (self.policy.free_attempts + 1)
+            attempts_before_lockout: self
+                .policy
+                .free_attempts
+                .saturating_add(1)
                 .saturating_sub(state.consecutive_failures),
         }
     }
@@ -635,6 +718,10 @@ impl GreeterController {
         let Some(username) = self.current_user().map(|u| u.username.clone()) else {
             return SubmitResult::NoUserSelected;
         };
+        if self.phase == GreeterPhase::SignedInDemo {
+            self.entry.clear();
+            return SubmitResult::AlreadySignedInDemo;
+        }
         let session_id = self
             .current_session()
             .map(|s| s.id.clone())
@@ -841,6 +928,7 @@ mod tests {
         let mut p = PowerMenu {
             phase: PowerPhase::Idle,
             other_sessions: 2,
+            confirm_deadline_unix: None,
         };
         assert_eq!(p.confirm(), None, "nothing pending");
         p.request(PowerAction::ShutDown);
@@ -956,5 +1044,76 @@ mod feedback_controller_tests {
         // Switching user does not carry the feedback across.
         assert!(c.select_user(1));
         assert_eq!(c.feedback(1_004), EntryFeedback::Ready);
+    }
+}
+
+#[cfg(test)]
+mod shell_depth_tests {
+    use super::*;
+
+    #[test]
+    fn power_confirmation_expires() {
+        let mut p = PowerMenu::default();
+        p.request_at(PowerAction::Restart, 1_000);
+        assert!(!p.confirmation_expired(1_000 + POWER_CONFIRM_TIMEOUT_SECS));
+        assert!(p.confirm_at(1_000 + POWER_CONFIRM_TIMEOUT_SECS).is_some());
+        p.request_at(PowerAction::ShutDown, 2_000);
+        assert!(p.confirmation_expired(2_000 + POWER_CONFIRM_TIMEOUT_SECS + 1));
+        assert_eq!(p.confirm_at(2_100), None, "stale dialog plans nothing");
+        assert_eq!(p.phase, PowerPhase::Idle);
+        // Overflow-safe deadline.
+        p.request_at(PowerAction::Sleep, i64::MAX - 1);
+        assert_eq!(p.confirm_deadline_unix, Some(i64::MAX));
+    }
+
+    #[test]
+    fn locale_picker_hostile_inputs() {
+        assert_eq!(LocalePicker::from_lang("").locale().code, "en_US.UTF-8");
+        assert_eq!(LocalePicker::from_lang("C").locale().code, "en_US.UTF-8");
+        assert_eq!(
+            LocalePicker::from_lang("POSIX").locale().code,
+            "en_US.UTF-8"
+        );
+        assert_eq!(LocalePicker::from_lang("e").locale().code, "en_US.UTF-8");
+        assert_eq!(LocalePicker::from_lang("en_G").locale().code, "en_US.UTF-8");
+        assert_eq!(LocalePicker::from_lang("de").locale().code, "de_DE.UTF-8");
+        assert_eq!(
+            LocalePicker::from_lang("fr_FR@euro").locale().code,
+            "fr_FR.UTF-8"
+        );
+        assert_eq!(
+            LocalePicker::from_lang(&"x".repeat(500)).locale().code,
+            "en_US.UTF-8"
+        );
+        // Forged indexes cycle without overflow.
+        let mut p = LocalePicker {
+            locale: usize::MAX,
+            keyboard: usize::MAX,
+        };
+        p.cycle_locale(true);
+        p.cycle_keyboard(false);
+        assert!(p.locale < LOCALES.len() && p.keyboard < KEYBOARDS.len());
+    }
+
+    #[test]
+    fn submit_after_demo_sign_in_and_session_switch_reset() {
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        for ch in "secret".chars() {
+            c.entry.push(ch);
+        }
+        assert_eq!(c.submit(&mut demo, 1_000), SubmitResult::AcceptedDemo);
+        for ch in "secret".chars() {
+            c.entry.push(ch);
+        }
+        assert_eq!(
+            c.submit(&mut demo, 1_001),
+            SubmitResult::AlreadySignedInDemo
+        );
+        assert_eq!(c.entry.len(), 0);
+        // Session switch ends the demo signed-in state.
+        assert!(c.select_session(1));
+        assert_eq!(c.phase, GreeterPhase::Greeter);
     }
 }

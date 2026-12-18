@@ -13,9 +13,14 @@
 //! Library facade only, not a network service; see README.
 
 use crate::model::{
-    AutoLockPolicy, BatteryState, BatteryStatus, LockController, LockPhase, MediaSession,
-    NetworkKind, NetworkStatus, PlaybackState,
+    AccessibilitySettings, AutoLockPolicy, BatteryState, BatteryStatus, LockController, LockPhase,
+    MediaSession, NetworkKind, NetworkStatus, PlaybackState,
 };
+use crate::shell::{self, AccessNode, Diagnostic};
+
+/// Bound so refusal-spam cannot grow the audit trail without
+/// limit. Oldest entries drop first and the drop is counted.
+pub const MAX_AUDIT_ENTRIES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AgentPermissions {
@@ -68,6 +73,7 @@ pub struct LockSnapshot {
 pub struct AgentApi {
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    audit_dropped: usize,
 }
 
 impl AgentApi {
@@ -75,16 +81,26 @@ impl AgentApi {
         Self {
             permissions,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+            self.audit_dropped = self.audit_dropped.saturating_add(1);
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
-            action: action.to_string(),
+            action: shell::sanitize_display_text(action, 64),
             detail,
             ok,
         });
+    }
+
+    /// Audit entries dropped because the trail hit its bound.
+    pub fn audit_dropped(&self) -> usize {
+        self.audit_dropped
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -104,14 +120,16 @@ impl AgentApi {
         let lockout = controller.current_lockout();
         Ok(LockSnapshot {
             locked: controller.phase == LockPhase::Locked,
-            selected_user: controller.current_user().map(|u| u.display_name.clone()),
+            selected_user: controller
+                .current_user()
+                .map(|u| shell::sanitize_display_text(&u.display_name, shell::MAX_LABEL_CHARS)),
             notification_count,
             media_playing: media
                 .map(|m| m.state == PlaybackState::Playing)
                 .unwrap_or(false),
             battery_percent: match battery.state {
                 BatteryState::NoBattery => None,
-                _ => Some(battery.percent),
+                _ => Some(battery.percent.min(100)),
             },
             battery_charging: battery.state == BatteryState::Charging,
             network: match network.kind {
@@ -141,6 +159,18 @@ impl AgentApi {
             ActionInfo {
                 name: "lock_snapshot",
                 description: "Read locked state, counts and status (privacy-filtered)",
+                allowed: self.permissions.can_read,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "accessibility_tree",
+                description: "Read the lock-screen accessibility/focus-order tree",
+                allowed: self.permissions.can_read,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "diagnostics",
+                description: "Read lock-screen validation diagnostics",
                 allowed: self.permissions.can_read,
                 reason: read_reason,
             },
@@ -188,6 +218,86 @@ impl AgentApi {
             false,
         );
         Err("refused: the agent API cannot unlock the session".into())
+    }
+
+    /// Read-gated accessibility/focus-order tree. Notification
+    /// count only, media state only, network kind only: no
+    /// content, metadata, SSID or entry length.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accessibility_tree(
+        &self,
+        controller: &LockController,
+        notification_count: usize,
+        media: Option<&MediaSession>,
+        battery: &BatteryStatus,
+        network: &NetworkStatus,
+        policy: &AutoLockPolicy,
+        a11y: &AccessibilitySettings,
+        now_unix: i64,
+    ) -> Result<Vec<AccessNode>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read lock state".into());
+        }
+        Ok(shell::accessibility_tree(
+            controller,
+            notification_count,
+            media,
+            battery,
+            network,
+            policy,
+            a11y,
+            now_unix,
+        ))
+    }
+
+    /// Read-gated validation diagnostics (stable codes, no
+    /// account ids, SSIDs or content in messages).
+    pub fn diagnostics(
+        &self,
+        controller: &LockController,
+        media: Option<&MediaSession>,
+        battery: &BatteryStatus,
+        network: &NetworkStatus,
+        policy: &AutoLockPolicy,
+        now_unix: i64,
+    ) -> Result<Vec<Diagnostic>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read lock state".into());
+        }
+        Ok(shell::diagnose(
+            controller, media, battery, network, policy, now_unix,
+        ))
+    }
+
+    /// Deny-by-default dispatch for mutating verbs: every
+    /// catalogue mutation — and every unknown verb — is refused
+    /// and audited, with or without `confirmed`. Confirmation
+    /// can never authorise unlocking, switching, credential
+    /// submission or policy changes from this API.
+    pub fn attempt_action(
+        &mut self,
+        action: &str,
+        confirmed: bool,
+        now_unix: i64,
+    ) -> Result<(), String> {
+        let known_read = matches!(
+            action,
+            "lock_snapshot" | "accessibility_tree" | "diagnostics"
+        );
+        let detail = if known_read {
+            format!("refused: {action} is a read verb; use its dedicated method")
+        } else if confirmed {
+            format!(
+                "refused: {action} is never allowed for agents, confirmation does not change that"
+            )
+        } else {
+            format!("refused: {action} is never allowed for agents")
+        };
+        self.log(now_unix, action, detail, false);
+        Err(format!(
+            "refused: the agent API cannot perform {action}",
+            action = shell::sanitize_display_text(action, 64)
+        ))
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
@@ -270,7 +380,10 @@ mod tests {
         assert!(!unlock.allowed);
         assert!(actions
             .iter()
-            .filter(|a| a.name != "lock_snapshot")
+            .filter(|a| !matches!(
+                a.name,
+                "lock_snapshot" | "accessibility_tree" | "diagnostics"
+            ))
             .all(|a| !a.allowed));
         assert!(api.attempt_unlock(1_000).is_err());
         assert_eq!(api.audit().len(), 1);
@@ -278,5 +391,78 @@ mod tests {
         // Read permission can be revoked entirely.
         let api = AgentApi::new(AgentPermissions { can_read: false });
         assert!(!api.actions()[0].allowed);
+    }
+}
+
+#[cfg(test)]
+mod shell_depth_tests {
+    use super::*;
+    use crate::model::{CredentialKind, UserAccount};
+
+    #[test]
+    fn read_verbs_gated_and_mutations_always_refused() {
+        let controller = LockController::new(
+            vec![UserAccount::new("roshan", "Roshan", "Signed in", true)],
+            CredentialKind::Pin,
+        );
+        let battery = BatteryStatus::new(82, BatteryState::Discharging, None);
+        let network = NetworkStatus {
+            kind: NetworkKind::Wifi,
+            ssid: Some("HomeNet".into()),
+            signal_bars: 3,
+            vpn_active: false,
+        };
+        let policy = AutoLockPolicy::default();
+        let mut api = AgentApi::new(AgentPermissions::default());
+        let tree = api
+            .accessibility_tree(
+                &controller,
+                2,
+                None,
+                &battery,
+                &network,
+                &policy,
+                &AccessibilitySettings::default(),
+                1_000,
+            )
+            .unwrap();
+        assert!(tree.iter().any(|n| n.id == "credential"));
+        assert!(!format!("{tree:?}").contains("HomeNet"));
+        assert!(api
+            .diagnostics(&controller, None, &battery, &network, &policy, 1_000)
+            .is_ok());
+        for action in ["unlock", "change_policy", "read_notifications", "bogus"] {
+            assert!(api.attempt_action(action, true, 1_000).is_err(), "{action}");
+            assert!(
+                api.attempt_action(action, false, 1_000).is_err(),
+                "{action}"
+            );
+        }
+        let blind = AgentApi::new(AgentPermissions { can_read: false });
+        assert!(blind
+            .accessibility_tree(
+                &controller,
+                0,
+                None,
+                &battery,
+                &network,
+                &policy,
+                &AccessibilitySettings::default(),
+                1_000
+            )
+            .is_err());
+        assert!(blind
+            .diagnostics(&controller, None, &battery, &network, &policy, 1_000)
+            .is_err());
+    }
+
+    #[test]
+    fn audit_trail_is_bounded_and_counted() {
+        let mut api = AgentApi::new(AgentPermissions::default());
+        for i in 0..(MAX_AUDIT_ENTRIES + 5) {
+            let _ = api.attempt_unlock(i as i64);
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.audit_dropped(), 5);
     }
 }

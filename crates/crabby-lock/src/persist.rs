@@ -16,7 +16,68 @@
 //! and every inhibitor carries an expiry so a stuck holder
 //! cannot disable auto-lock forever.
 
+use std::io::{Read, Write};
 use std::path::Path;
+
+/// Prefs files are tiny; anything larger is corrupt or forged.
+pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
+
+fn read_bounded(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_PREFS_BYTES).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Write via a fresh, exclusively-created temp file, then
+/// rename: a pre-planted symlink at a predictable temp path
+/// is never followed or truncated.
+fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "prefs".into());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp{}", std::process::id()));
+    // Only ever remove the temp file if we created it: a
+    // pre-existing file/symlink at that path is not ours.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let write_result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Strict flag parse: only `0`/`1` count. Garbage keeps the
+/// current (safe default) value instead of silently turning a
+/// lock protection off.
+fn parse_flag(raw: &str) -> Option<bool> {
+    match raw {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
 
 use crate::model::{
     should_lock, AccessibilitySettings, AutoLockPolicy, LockTrigger, NotificationPrivacy,
@@ -84,55 +145,82 @@ impl LockPrefs {
         )
     }
 
-    /// Tolerant parse with clamping: a hand-edited file cannot
-    /// set a 0-minute idle (instant lock loop) or a huge grace
-    /// (effectively no lock). Unknown privacy keeps HideBody.
+    /// Tolerant parse, fail-safe: a hand-edited or corrupt file
+    /// cannot weaken locking. A 0-minute idle clamps up, a huge
+    /// grace clamps down, and — critically — an unparseable
+    /// idle/flag value keeps the safe default instead of
+    /// becoming "never auto-lock" / "do not lock on suspend".
+    /// Unknown privacy keeps HideBody. First value wins per key.
     pub fn deserialize(text: &str) -> LockPrefs {
         let mut prefs = LockPrefs::default();
+        if text.len() as u64 > MAX_PREFS_BYTES {
+            return prefs;
+        }
         let mut lines = text.lines();
         match lines.next() {
             Some("crabby-lock\t1") => {}
             _ => return prefs,
         }
-        for line in lines {
+        let mut seen: Vec<&str> = Vec::new();
+        for line in lines.take(64) {
             let parts: Vec<&str> = line.split('\t').collect();
-            match parts.first().copied() {
-                Some("idle") if parts.len() == 2 => {
-                    prefs.policy.idle_minutes = if parts[1] == "never" {
-                        None
-                    } else {
-                        parts[1].parse::<u32>().ok().map(|m| m.clamp(1, 480))
-                    };
+            let Some(key) = parts.first().copied() else {
+                continue;
+            };
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            match key {
+                "idle" if parts.len() == 2 => {
+                    if parts[1] == "never" {
+                        prefs.policy.idle_minutes = None;
+                    } else if let Ok(m) = parts[1].parse::<u32>() {
+                        prefs.policy.idle_minutes = Some(m.clamp(1, 480));
+                    }
+                    // Unparseable: keep the default timeout.
                 }
-                Some("suspend") if parts.len() == 2 => {
-                    prefs.policy.lock_on_suspend = parts[1] == "1"
+                "suspend" if parts.len() == 2 => {
+                    if let Some(v) = parse_flag(parts[1]) {
+                        prefs.policy.lock_on_suspend = v;
+                    }
                 }
-                Some("lid") if parts.len() == 2 => prefs.policy.lock_on_lid_close = parts[1] == "1",
-                Some("grace") if parts.len() == 2 => {
+                "lid" if parts.len() == 2 => {
+                    if let Some(v) = parse_flag(parts[1]) {
+                        prefs.policy.lock_on_lid_close = v;
+                    }
+                }
+                "grace" if parts.len() == 2 => {
                     if let Ok(g) = parts[1].parse::<i64>() {
                         prefs.policy.grace_secs = g.clamp(0, 300);
                     }
                 }
-                Some("privacy") if parts.len() == 2 => {
+                "privacy" if parts.len() == 2 => {
                     if let Some(p) = parse_privacy(parts[1]) {
                         prefs.policy.privacy = p;
                     }
                 }
-                Some("media") if parts.len() == 2 => {
-                    prefs.policy.show_media_controls = parts[1] == "1"
+                "media" if parts.len() == 2 => {
+                    if let Some(v) = parse_flag(parts[1]) {
+                        prefs.policy.show_media_controls = v;
+                    }
                 }
-                Some("switching") if parts.len() == 2 => {
-                    prefs.policy.allow_user_switching = parts[1] == "1"
+                "switching" if parts.len() == 2 => {
+                    if let Some(v) = parse_flag(parts[1]) {
+                        prefs.policy.allow_user_switching = v;
+                    }
                 }
-                Some("a11y") if parts.len() == 6 => {
-                    let b = |i: usize| parts[i] == "1";
-                    prefs.accessibility = AccessibilitySettings {
-                        large_text: b(1),
-                        high_contrast: b(2),
-                        reduce_motion: b(3),
-                        announcements: b(4),
-                        focus_credential_first: b(5),
-                    };
+                "a11y" if parts.len() == 6 => {
+                    if parts[1..].iter().all(|p| parse_flag(p).is_some()) {
+                        let b = |i: usize| parts[i] == "1";
+                        prefs.accessibility = AccessibilitySettings {
+                            large_text: b(1),
+                            high_contrast: b(2),
+                            reduce_motion: b(3),
+                            announcements: b(4),
+                            focus_credential_first: b(5),
+                        };
+                    }
                 }
                 _ => continue,
             }
@@ -141,16 +229,11 @@ impl LockPrefs {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.serialize())?;
-        std::fs::rename(&tmp, path)
+        save_atomic(path, &self.serialize())
     }
 
     pub fn load_from(path: &Path) -> LockPrefs {
-        std::fs::read_to_string(path)
+        read_bounded(path)
             .map(|t| LockPrefs::deserialize(&t))
             .unwrap_or_default()
     }
@@ -169,6 +252,9 @@ pub struct LockInhibitor {
 
 pub const MAX_INHIBITOR_SECS: i64 = 4 * 3600;
 pub const WARN_BEFORE_LOCK_SECS: i64 = 30;
+/// Distinct inhibitor holders are capped so a buggy or hostile
+/// caller cannot grow the tracker without bound.
+pub const MAX_INHIBITORS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdleDecision {
@@ -188,6 +274,10 @@ pub struct IdleTracker {
     last_input_at: i64,
     woke_at: i64,
     inhibitors: Vec<LockInhibitor>,
+    /// Latest inhibitor expiry seen, so idle time is credited
+    /// from when inhibition actually ended even if `decide`
+    /// was not called while the inhibitor was live.
+    inhibited_until: i64,
 }
 
 impl IdleTracker {
@@ -196,41 +286,76 @@ impl IdleTracker {
             last_input_at: now,
             woke_at: now,
             inhibitors: Vec::new(),
+            inhibited_until: now,
         }
     }
 
     pub fn note_input(&mut self, now: i64) {
-        self.last_input_at = now;
+        // Monotonic: a backwards clock step must not make the
+        // session look freshly active forever, nor idle.
+        self.last_input_at = self.last_input_at.max(now);
     }
     pub fn note_wake(&mut self, now: i64) {
-        self.woke_at = now;
-        self.last_input_at = now;
+        self.woke_at = self.woke_at.max(now);
+        self.last_input_at = self.last_input_at.max(now);
     }
     pub fn idle_secs(&self, now: i64) -> i64 {
-        (now - self.last_input_at).max(0)
+        now.saturating_sub(self.last_input_at).max(0)
     }
 
     /// Take/renew an inhibitor. Duration clamps to
     /// MAX_INHIBITOR_SECS so no holder disables auto-lock
-    /// indefinitely; same holder renews in place.
-    pub fn inhibit(&mut self, holder: &str, reason: &str, now: i64, secs: i64) {
-        let expires_at = now + secs.clamp(1, MAX_INHIBITOR_SECS);
+    /// indefinitely; same holder renews in place. Returns
+    /// false when refused (empty/overlong holder, or the
+    /// distinct-holder cap is reached).
+    pub fn inhibit(&mut self, holder: &str, reason: &str, now: i64, secs: i64) -> bool {
+        let holder = crate::shell::sanitize_display_text(holder, 64);
+        if holder.is_empty() {
+            return false;
+        }
+        let reason = crate::shell::sanitize_display_text(reason, 128);
+        let expires_at = now.saturating_add(secs.clamp(1, MAX_INHIBITOR_SECS));
         if let Some(existing) = self.inhibitors.iter_mut().find(|i| i.holder == holder) {
-            existing.reason = reason.to_string();
+            existing.reason = reason;
             existing.expires_at = expires_at;
         } else {
+            // Prune expired holders before enforcing the cap.
+            self.inhibitors.retain(|i| i.expires_at > now);
+            if self.inhibitors.len() >= MAX_INHIBITORS {
+                return false;
+            }
             self.inhibitors.push(LockInhibitor {
-                holder: holder.to_string(),
-                reason: reason.to_string(),
+                holder,
+                reason,
                 expires_at,
             });
         }
+        self.inhibited_until = self.inhibited_until.max(expires_at);
+        true
     }
 
     pub fn release(&mut self, holder: &str) -> bool {
+        let holder = crate::shell::sanitize_display_text(holder, 64);
         let before = self.inhibitors.len();
         self.inhibitors.retain(|i| i.holder != holder);
+        if self.inhibitors.is_empty() {
+            // No idle credit beyond the release: without a
+            // timestamp, credit stops at the last known input.
+            self.inhibited_until = self.last_input_at;
+        }
         self.inhibitors.len() != before
+    }
+
+    /// Release with a timestamp: idle time counts from `now`,
+    /// so a film ending early does not cause an instant lock
+    /// and does not grant credit past the release either.
+    pub fn release_at(&mut self, holder: &str, now: i64) -> bool {
+        let released = self.release(holder);
+        if released && self.inhibitors.is_empty() {
+            self.last_input_at = self.last_input_at.max(now);
+            self.inhibited_until = self.last_input_at;
+        }
+        released
     }
 
     /// Live inhibitors at `now` (expired ones pruned).
@@ -247,16 +372,22 @@ impl IdleTracker {
             // Inhibited time does not count as idle: pushing
             // last_input forward prevents an instant lock the
             // moment a film ends.
-            self.last_input_at = now;
+            self.last_input_at = self.last_input_at.max(now);
             return IdleDecision::KeepUnlocked;
         }
+        // Inhibition ended since the last decision: idle counts
+        // from its expiry, not from before it started.
+        if self.inhibited_until > self.last_input_at && self.inhibited_until <= now {
+            self.last_input_at = self.inhibited_until;
+        }
         let idle = self.idle_secs(now);
-        let limit = mins as i64 * 60;
-        if should_lock(policy, LockTrigger::IdleTimeout, idle, now - self.woke_at) {
+        let limit = i64::from(mins) * 60;
+        let since_wake = now.saturating_sub(self.woke_at);
+        if should_lock(policy, LockTrigger::IdleTimeout, idle, since_wake) {
             return IdleDecision::LockNow;
         }
         let remaining = limit - idle;
-        if remaining <= WARN_BEFORE_LOCK_SECS && now - self.woke_at > policy.grace_secs {
+        if remaining <= WARN_BEFORE_LOCK_SECS && since_wake > policy.grace_secs.clamp(0, 300) {
             IdleDecision::Warn {
                 in_secs: remaining.max(0),
             }
@@ -326,5 +457,99 @@ mod tests {
         tracker.inhibit("stuck", "forever", 0, i64::MAX / 2);
         assert!(tracker.active_inhibitors(MAX_INHIBITOR_SECS + 1).is_empty());
         assert!(tracker.release("stuck") == false);
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_prefs_never_weaken_locking() {
+        // Regression: unparseable idle used to become None
+        // ("never auto-lock") and garbage flags turned lock
+        // protections off.
+        let prefs = LockPrefs::deserialize(
+            "crabby-lock\t1\nidle\tgarbage\nsuspend\tgarbage\nlid\tyes\ngrace\tgarbage\n",
+        );
+        assert_eq!(prefs.policy.idle_minutes, Some(5), "default kept");
+        assert!(prefs.policy.lock_on_suspend);
+        assert!(prefs.policy.lock_on_lid_close);
+        assert_eq!(prefs.policy.grace_secs, 0);
+        // Explicit values still apply; first value wins.
+        let prefs = LockPrefs::deserialize(
+            "crabby-lock\t1\nidle\tnever\nidle\t1\nsuspend\t0\nsuspend\t1\n",
+        );
+        assert_eq!(prefs.policy.idle_minutes, None);
+        assert!(!prefs.policy.lock_on_suspend);
+        // Garbage a11y keeps defaults whole.
+        let prefs = LockPrefs::deserialize("crabby-lock\t1\na11y\t1\t1\t1\tgarbage\t1\n");
+        assert_eq!(prefs.accessibility, AccessibilitySettings::default());
+        let huge = format!("crabby-lock\t1\nidle\tnever\n{}", "x".repeat(70_000));
+        assert_eq!(LockPrefs::deserialize(&huge), LockPrefs::default());
+    }
+
+    #[test]
+    fn inhibitor_cap_monotonic_clock_and_expiry_credit() {
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(1),
+            grace_secs: 0,
+            ..AutoLockPolicy::default()
+        };
+        // Cap on distinct holders; renewal still works.
+        let mut tracker = IdleTracker::new(0);
+        for i in 0..MAX_INHIBITORS {
+            assert!(tracker.inhibit(&format!("holder-{i}"), "r", 0, 60));
+        }
+        assert!(!tracker.inhibit("one-too-many", "r", 0, 60));
+        assert!(tracker.inhibit("holder-0", "renewed", 0, 60));
+        assert!(!tracker.inhibit("", "r", 0, 60));
+        assert!(!tracker.inhibit("\u{202e}", "r", 0, 60));
+        // Expiry overflow saturates instead of panicking.
+        let mut tracker = IdleTracker::new(i64::MAX - 10);
+        assert!(tracker.inhibit("late", "r", i64::MAX - 10, MAX_INHIBITOR_SECS));
+        // Idle counts from inhibitor expiry even when decide was
+        // never called while it was live: film 0..120, idle
+        // limit 60s, decision at 150 => 30s idle => warn;
+        // at 180 => lock.
+        let mut tracker = IdleTracker::new(0);
+        assert!(tracker.inhibit("video", "film", 0, 120));
+        assert_eq!(
+            tracker.decide(&policy, 150),
+            IdleDecision::Warn { in_secs: 30 }
+        );
+        assert_eq!(tracker.decide(&policy, 180), IdleDecision::LockNow);
+        // Backwards clock does not rewind idle tracking.
+        let mut tracker = IdleTracker::new(1_000);
+        tracker.note_input(500);
+        assert_eq!(tracker.idle_secs(1_000), 0);
+        assert_eq!(tracker.idle_secs(1_060), 60);
+        // release_at credits idle from the release moment.
+        let mut tracker = IdleTracker::new(0);
+        assert!(tracker.inhibit("video", "film", 0, 3600));
+        assert!(tracker.release_at("video", 100));
+        assert_eq!(
+            tracker.decide(&policy, 130),
+            IdleDecision::Warn { in_secs: 30 }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_never_follows_planted_temp_symlink() {
+        let base = std::env::temp_dir().join(format!("crabby-lock-prefs-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+        let path = base.join("prefs.txt");
+        let planted = base.join(format!(".prefs.txt.tmp{}", std::process::id()));
+        let _ = std::os::unix::fs::symlink(&victim, &planted);
+        let prefs = LockPrefs::default();
+        assert!(prefs.save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        std::fs::remove_file(&planted).unwrap();
+        prefs.save_to(&path).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
