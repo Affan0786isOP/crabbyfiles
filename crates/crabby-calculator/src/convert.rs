@@ -383,6 +383,99 @@ pub const CATEGORIES: &[Category] = &[
             u("Centistokes", "cSt", 0.000_001),
         ],
     },
+    // Leap-6 categories, appended so existing category indices
+    // (persisted UI state) keep their meaning. Bare single-letter
+    // symbols that already meant something else in typed
+    // quantities (C = Celsius, S = second, G = gram, H = hour,
+    // T = tonne) keep their old reading in `parse_quantity`;
+    // those units are reached by name or prefixed symbol.
+    Category {
+        name: "Electric charge",
+        units: &[
+            u("Coulomb", "C", 1.0),
+            u("Ampere-hour", "Ah", 3600.0),
+            u("Milliampere-hour", "mAh", 3.6),
+            u("Millicoulomb", "mC", 0.001),
+            u("Microcoulomb", "µC", 0.000_001),
+            // 1 statcoulomb = 1/(10c) coulombs exactly through c.
+            u("Statcoulomb", "statC", 3.335_640_951_981_520_4e-10),
+        ],
+    },
+    Category {
+        name: "Magnetic flux",
+        units: &[
+            u("Weber", "Wb", 1.0),
+            u("Milliweber", "mWb", 0.001),
+            u("Maxwell", "Mx", 0.000_000_01),
+        ],
+    },
+    Category {
+        name: "Magnetic field",
+        units: &[
+            u("Tesla", "T", 1.0),
+            u("Millitesla", "mT", 0.001),
+            u("Microtesla", "µT", 0.000_001),
+            u("Nanotesla", "nT", 0.000_000_001),
+            u("Gauss", "G", 0.000_1),
+        ],
+    },
+    Category {
+        name: "Inductance",
+        units: &[
+            u("Henry", "H", 1.0),
+            u("Millihenry", "mH", 0.001),
+            u("Microhenry", "µH", 0.000_001),
+            u("Nanohenry", "nH", 0.000_000_001),
+        ],
+    },
+    Category {
+        name: "Conductance",
+        units: &[
+            u("Siemens", "S", 1.0),
+            u("Millisiemens", "mS", 0.001),
+            u("Microsiemens", "µS", 0.000_001),
+            u("Nanosiemens", "nS", 0.000_000_001),
+        ],
+    },
+    Category {
+        name: "Luminous intensity",
+        units: &[
+            u("Candela", "cd", 1.0),
+            u("Millicandela", "mcd", 0.001),
+            u("Kilocandela", "kcd", 1000.0),
+        ],
+    },
+    Category {
+        name: "Radiation activity",
+        units: &[
+            u("Becquerel", "Bq", 1.0),
+            u("Kilobecquerel", "kBq", 1000.0),
+            u("Megabecquerel", "MBq", 1_000_000.0),
+            u("Gigabecquerel", "GBq", 1_000_000_000.0),
+            u("Curie", "Ci", 37_000_000_000.0),
+            u("Millicurie", "mCi", 37_000_000.0),
+            u("Microcurie", "µCi", 37_000.0),
+            u("Disintegrations / minute", "dpm", 1.0 / 60.0),
+        ],
+    },
+    Category {
+        name: "Absorbed dose",
+        units: &[
+            u("Gray", "Gy", 1.0),
+            u("Milligray", "mGy", 0.001),
+            u("Centigray", "cGy", 0.01),
+            u("Kilogray", "kGy", 1000.0),
+        ],
+    },
+    Category {
+        name: "Equivalent dose",
+        units: &[
+            u("Sievert", "Sv", 1.0),
+            u("Millisievert", "mSv", 0.001),
+            u("Microsievert", "µSv", 0.000_001),
+            u("Rem", "rem", 0.01),
+        ],
+    },
 ];
 
 pub fn category(name: &str) -> Option<&'static Category> {
@@ -904,6 +997,19 @@ pub fn parse_quantity(text: &str) -> Result<(f64, &'static Category, usize), Str
         if want == "F" && cat.name == "Capacitance" {
             continue;
         }
+        // Leap-6 categories: bare C/S/G/H/T keep their older
+        // typed readings (Celsius/second/gram/hour/tonne); the
+        // new units answer to their names and prefixed symbols.
+        if matches!(
+            (want, cat.name),
+            ("C", "Electric charge")
+                | ("S", "Conductance")
+                | ("G", "Magnetic field")
+                | ("H", "Inductance")
+                | ("T", "Magnetic field")
+        ) {
+            continue;
+        }
         if let Some(idx) = cat.units.iter().position(|u| u.symbol == want) {
             return Ok((value, cat, idx));
         }
@@ -1220,6 +1326,347 @@ impl BitOp {
         };
         word.apply(v)
     }
+}
+
+// ---------- compound (dimensional) units & log scales ----------
+
+/// SI dimension exponents in order: length, mass, time, current,
+/// temperature, amount, luminous intensity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dimension(pub [i32; 7]);
+
+impl Dimension {
+    pub const DIMENSIONLESS: Dimension = Dimension([0; 7]);
+
+    fn scaled(self, factor: i32) -> Option<Dimension> {
+        let mut out = [0i32; 7];
+        for (i, v) in self.0.iter().enumerate() {
+            out[i] = v.checked_mul(factor)?;
+            if out[i].abs() > 24 {
+                return None;
+            }
+        }
+        Some(Dimension(out))
+    }
+
+    fn combine(self, other: Dimension, sign: i32) -> Option<Dimension> {
+        let mut out = [0i32; 7];
+        for i in 0..7 {
+            out[i] = self.0[i].checked_add(sign.checked_mul(other.0[i])?)?;
+            if out[i].abs() > 24 {
+                return None;
+            }
+        }
+        Some(Dimension(out))
+    }
+
+    /// Human label like `L M T^-2`, or `dimensionless`.
+    pub fn label(self) -> String {
+        const NAMES: [&str; 7] = ["L", "M", "T", "I", "Theta", "N", "J"];
+        let parts: Vec<String> = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v != 0)
+            .map(|(i, v)| {
+                if *v == 1 {
+                    NAMES[i].to_string()
+                } else {
+                    format!("{}^{}", NAMES[i], v)
+                }
+            })
+            .collect();
+        if parts.is_empty() {
+            "dimensionless".into()
+        } else {
+            parts.join(" ")
+        }
+    }
+}
+
+/// One compound-unit atom: symbol, factor to SI base/derived, and
+/// its dimension. Symbols are case-sensitive here (`min` is a
+/// minute, `m` a metre; there is no case folding to guess with).
+const COMPOUND_ATOMS: &[(&str, f64, [i32; 7])] = &[
+    // length
+    ("m", 1.0, [1, 0, 0, 0, 0, 0, 0]),
+    ("km", 1000.0, [1, 0, 0, 0, 0, 0, 0]),
+    ("cm", 0.01, [1, 0, 0, 0, 0, 0, 0]),
+    ("mm", 0.001, [1, 0, 0, 0, 0, 0, 0]),
+    ("µm", 1e-6, [1, 0, 0, 0, 0, 0, 0]),
+    ("um", 1e-6, [1, 0, 0, 0, 0, 0, 0]),
+    ("nm", 1e-9, [1, 0, 0, 0, 0, 0, 0]),
+    ("in", 0.0254, [1, 0, 0, 0, 0, 0, 0]),
+    ("ft", 0.3048, [1, 0, 0, 0, 0, 0, 0]),
+    ("yd", 0.9144, [1, 0, 0, 0, 0, 0, 0]),
+    ("mi", 1609.344, [1, 0, 0, 0, 0, 0, 0]),
+    // mass
+    ("kg", 1.0, [0, 1, 0, 0, 0, 0, 0]),
+    ("g", 0.001, [0, 1, 0, 0, 0, 0, 0]),
+    ("mg", 1e-6, [0, 1, 0, 0, 0, 0, 0]),
+    ("t", 1000.0, [0, 1, 0, 0, 0, 0, 0]),
+    ("lb", 0.45359237, [0, 1, 0, 0, 0, 0, 0]),
+    ("oz", 0.028349523125, [0, 1, 0, 0, 0, 0, 0]),
+    // time
+    ("s", 1.0, [0, 0, 1, 0, 0, 0, 0]),
+    ("ms", 0.001, [0, 0, 1, 0, 0, 0, 0]),
+    ("min", 60.0, [0, 0, 1, 0, 0, 0, 0]),
+    ("h", 3600.0, [0, 0, 1, 0, 0, 0, 0]),
+    ("day", 86400.0, [0, 0, 1, 0, 0, 0, 0]),
+    // current, temperature, amount, luminous intensity
+    ("A", 1.0, [0, 0, 0, 1, 0, 0, 0]),
+    ("mA", 0.001, [0, 0, 0, 1, 0, 0, 0]),
+    ("K", 1.0, [0, 0, 0, 0, 1, 0, 0]),
+    ("mol", 1.0, [0, 0, 0, 0, 0, 1, 0]),
+    ("cd", 1.0, [0, 0, 0, 0, 0, 0, 1]),
+    // volume (length^3)
+    ("l", 0.001, [3, 0, 0, 0, 0, 0, 0]),
+    ("L", 0.001, [3, 0, 0, 0, 0, 0, 0]),
+    ("ml", 1e-6, [3, 0, 0, 0, 0, 0, 0]),
+    ("gal", 0.003785411784, [3, 0, 0, 0, 0, 0, 0]),
+    // derived
+    ("Hz", 1.0, [0, 0, -1, 0, 0, 0, 0]),
+    ("kHz", 1000.0, [0, 0, -1, 0, 0, 0, 0]),
+    ("MHz", 1e6, [0, 0, -1, 0, 0, 0, 0]),
+    ("GHz", 1e9, [0, 0, -1, 0, 0, 0, 0]),
+    ("N", 1.0, [1, 1, -2, 0, 0, 0, 0]),
+    ("kN", 1000.0, [1, 1, -2, 0, 0, 0, 0]),
+    ("Pa", 1.0, [-1, 1, -2, 0, 0, 0, 0]),
+    ("kPa", 1000.0, [-1, 1, -2, 0, 0, 0, 0]),
+    ("bar", 100000.0, [-1, 1, -2, 0, 0, 0, 0]),
+    ("atm", 101325.0, [-1, 1, -2, 0, 0, 0, 0]),
+    ("J", 1.0, [2, 1, -2, 0, 0, 0, 0]),
+    ("kJ", 1000.0, [2, 1, -2, 0, 0, 0, 0]),
+    ("cal", 4.184, [2, 1, -2, 0, 0, 0, 0]),
+    ("kcal", 4184.0, [2, 1, -2, 0, 0, 0, 0]),
+    ("Wh", 3600.0, [2, 1, -2, 0, 0, 0, 0]),
+    ("kWh", 3600000.0, [2, 1, -2, 0, 0, 0, 0]),
+    ("W", 1.0, [2, 1, -3, 0, 0, 0, 0]),
+    ("kW", 1000.0, [2, 1, -3, 0, 0, 0, 0]),
+    ("hp", 745.6998715822702, [2, 1, -3, 0, 0, 0, 0]),
+    ("C", 1.0, [0, 0, 1, 1, 0, 0, 0]),
+    ("V", 1.0, [2, 1, -3, -1, 0, 0, 0]),
+    ("mV", 0.001, [2, 1, -3, -1, 0, 0, 0]),
+    ("kV", 1000.0, [2, 1, -3, -1, 0, 0, 0]),
+    ("ohm", 1.0, [2, 1, -3, -2, 0, 0, 0]),
+    ("Ω", 1.0, [2, 1, -3, -2, 0, 0, 0]),
+    ("kohm", 1000.0, [2, 1, -3, -2, 0, 0, 0]),
+    ("S", 1.0, [-2, -1, 3, 2, 0, 0, 0]),
+    ("F", 1.0, [-2, -1, 4, 2, 0, 0, 0]),
+    ("H", 1.0, [2, 1, -2, -2, 0, 0, 0]),
+    ("Wb", 1.0, [2, 1, -2, -1, 0, 0, 0]),
+    ("T", 1.0, [0, 1, -2, -1, 0, 0, 0]),
+    ("lm", 1.0, [0, 0, 0, 0, 0, 0, 1]),
+    ("lx", 1.0, [-2, 0, 0, 0, 0, 0, 1]),
+    ("Gy", 1.0, [2, 0, -2, 0, 0, 0, 0]),
+    ("Sv", 1.0, [2, 0, -2, 0, 0, 0, 0]),
+    ("Bq", 1.0, [0, 0, -1, 0, 0, 0, 0]),
+];
+
+/// Parse a compound unit expression like `kg*m/s^2`, `km/h`,
+/// `g/cm^3`, `N·m`, `kWh` (atom), `(m/s)^2` into (factor to SI,
+/// dimension). Operators `*`, `·`, `/` and integer exponents
+/// (`^2`, `^-2`, `²`, `⁻¹`) are supported; length, term count,
+/// exponent and dimension magnitudes are capped.
+pub fn parse_compound_unit(text: &str) -> Result<(f64, Dimension), String> {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 128 {
+        return Err("unit expression is empty or too long".into());
+    }
+    // Normalize middle dots and superscript exponents to ASCII.
+    let mut normalized = String::new();
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '·' | '⋅' => normalized.push('*'),
+            '²' => normalized.push_str("^2"),
+            '³' => normalized.push_str("^3"),
+            '⁻' => {
+                normalized.push_str("^-");
+            }
+            '¹' => normalized.push_str("^1"),
+            ' ' | '\t' => {}
+            _ => normalized.push(c),
+        }
+    }
+    let bytes: Vec<char> = normalized.chars().collect();
+    let mut pos = 0usize;
+    let mut terms = 0usize;
+    let result = parse_compound_expr(&bytes, &mut pos, &mut terms, 0)?;
+    if pos != bytes.len() {
+        return Err(format!("unexpected character in unit {text:?}"));
+    }
+    Ok(result)
+}
+
+fn parse_compound_expr(
+    chars: &[char],
+    pos: &mut usize,
+    terms: &mut usize,
+    depth: u32,
+) -> Result<(f64, Dimension), String> {
+    if depth > 8 {
+        return Err("unit expression nested too deeply".into());
+    }
+    let (mut factor, mut dim) = parse_compound_factor(chars, pos, terms, depth)?;
+    while *pos < chars.len() && matches!(chars[*pos], '*' | '/') {
+        let divide = chars[*pos] == '/';
+        *pos += 1;
+        let (f, d) = parse_compound_factor(chars, pos, terms, depth)?;
+        if divide {
+            factor /= f;
+            dim = dim
+                .combine(d, -1)
+                .ok_or_else(|| "dimension exponent out of range".to_string())?;
+        } else {
+            factor *= f;
+            dim = dim
+                .combine(d, 1)
+                .ok_or_else(|| "dimension exponent out of range".to_string())?;
+        }
+        if !factor.is_finite() || factor == 0.0 {
+            return Err("unit factor out of range".into());
+        }
+    }
+    Ok((factor, dim))
+}
+
+fn parse_compound_factor(
+    chars: &[char],
+    pos: &mut usize,
+    terms: &mut usize,
+    depth: u32,
+) -> Result<(f64, Dimension), String> {
+    *terms += 1;
+    if *terms > 32 {
+        return Err("too many unit terms".into());
+    }
+    let (mut factor, mut dim) = if *pos < chars.len() && chars[*pos] == '(' {
+        *pos += 1;
+        let inner = parse_compound_expr(chars, pos, terms, depth + 1)?;
+        if *pos >= chars.len() || chars[*pos] != ')' {
+            return Err("unbalanced parenthesis in unit".into());
+        }
+        *pos += 1;
+        inner
+    } else {
+        let start = *pos;
+        while *pos < chars.len() && !matches!(chars[*pos], '*' | '/' | '^' | '(' | ')') {
+            *pos += 1;
+        }
+        if start == *pos {
+            return Err("expected a unit symbol".into());
+        }
+        let symbol: String = chars[start..*pos].iter().collect();
+        let (_, f, d) = COMPOUND_ATOMS
+            .iter()
+            .find(|(name, _, _)| *name == symbol)
+            .ok_or_else(|| format!("unknown unit symbol {symbol:?}"))?;
+        (*f, Dimension(*d))
+    };
+    if *pos < chars.len() && chars[*pos] == '^' {
+        *pos += 1;
+        let mut sign = 1i32;
+        if *pos < chars.len() && matches!(chars[*pos], '-' | '+') {
+            if chars[*pos] == '-' {
+                sign = -1;
+            }
+            *pos += 1;
+        }
+        let start = *pos;
+        while *pos < chars.len() && chars[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+        if start == *pos {
+            return Err("expected an exponent after ^".into());
+        }
+        let exponent: i32 = chars[start..*pos]
+            .iter()
+            .collect::<String>()
+            .parse()
+            .map_err(|_| "bad unit exponent".to_string())?;
+        let exponent = sign * exponent;
+        if exponent.abs() > 12 {
+            return Err("unit exponent out of range".into());
+        }
+        factor = factor.powi(exponent);
+        dim = dim
+            .scaled(exponent)
+            .ok_or_else(|| "dimension exponent out of range".to_string())?;
+        if !factor.is_finite() || factor == 0.0 {
+            return Err("unit factor out of range".into());
+        }
+    }
+    Ok((factor, dim))
+}
+
+/// Convert a value between compound unit expressions, refusing
+/// dimensionally incompatible units (`m` to `s` is an error, not
+/// a number).
+pub fn convert_compound(value: f64, from: &str, to: &str) -> Result<f64, String> {
+    if !value.is_finite() {
+        return Err("value is not finite".into());
+    }
+    let (from_factor, from_dim) = parse_compound_unit(from)?;
+    let (to_factor, to_dim) = parse_compound_unit(to)?;
+    if from_dim != to_dim {
+        return Err(format!(
+            "incompatible dimensions: {} is {}, {} is {}",
+            from,
+            from_dim.label(),
+            to,
+            to_dim.label()
+        ));
+    }
+    let result = value * (from_factor / to_factor);
+    if result.is_finite() {
+        Ok(result)
+    } else {
+        Err("conversion overflows the finite range".into())
+    }
+}
+
+/// Decibel conversions. Power ratios use 10 log10, amplitude
+/// ratios 20 log10; mixing them up is the classic error, so they
+/// are separate named functions.
+pub fn power_ratio_to_db(ratio: f64) -> Option<f64> {
+    (ratio > 0.0 && ratio.is_finite()).then(|| 10.0 * ratio.log10())
+}
+
+pub fn db_to_power_ratio(db: f64) -> Option<f64> {
+    let v = 10f64.powf(db / 10.0);
+    (db.is_finite() && v.is_finite()).then_some(v)
+}
+
+pub fn amplitude_ratio_to_db(ratio: f64) -> Option<f64> {
+    (ratio > 0.0 && ratio.is_finite()).then(|| 20.0 * ratio.log10())
+}
+
+pub fn db_to_amplitude_ratio(db: f64) -> Option<f64> {
+    let v = 10f64.powf(db / 20.0);
+    (db.is_finite() && v.is_finite()).then_some(v)
+}
+
+/// dBm (decibels relative to 1 mW) <-> watts.
+pub fn dbm_to_watts(dbm: f64) -> Option<f64> {
+    let v = 1e-3 * 10f64.powf(dbm / 10.0);
+    (dbm.is_finite() && v.is_finite()).then_some(v)
+}
+
+pub fn watts_to_dbm(watts: f64) -> Option<f64> {
+    (watts > 0.0 && watts.is_finite()).then(|| 10.0 * (watts / 1e-3).log10())
+}
+
+/// pH <-> hydrogen-ion concentration in mol/L. pH outside
+/// roughly [-1, 15] is arithmetic, not chemistry, but the
+/// conversion itself is exact and not refused.
+pub fn ph_to_hydrogen(ph: f64) -> Option<f64> {
+    let v = 10f64.powf(-ph);
+    (ph.is_finite() && v.is_finite() && v > 0.0).then_some(v)
+}
+
+pub fn hydrogen_to_ph(concentration: f64) -> Option<f64> {
+    (concentration > 0.0 && concentration.is_finite()).then(|| -concentration.log10())
 }
 
 #[cfg(test)]
@@ -1650,7 +2097,36 @@ mod tests {
                                 && pair.contains(&("Capacitance", "Farad")))
                             || (key == "mω"
                                 && pair.contains(&("Resistance", "Milliohm"))
-                                && pair.contains(&("Resistance", "Megaohm")));
+                                && pair.contains(&("Resistance", "Megaohm")))
+                            // Leap-6 case-only ambiguities, each
+                            // resolved by the case-sensitive pass
+                            // plus the bare-symbol preservation in
+                            // parse_quantity (C/S/G/H/T keep their
+                            // older typed readings).
+                            || (key == "c"
+                                && pair.contains(&("Temperature", "Celsius"))
+                                && pair.contains(&("Electric charge", "Coulomb")))
+                            || (key == "s"
+                                && pair.contains(&("Time", "Second"))
+                                && pair.contains(&("Conductance", "Siemens")))
+                            || (key == "g"
+                                && pair.contains(&("Mass", "Gram"))
+                                && pair.contains(&("Magnetic field", "Gauss")))
+                            || (key == "h"
+                                && pair.contains(&("Time", "Hour"))
+                                && pair.contains(&("Inductance", "Henry")))
+                            || (key == "t"
+                                && pair.contains(&("Mass", "Tonne"))
+                                && pair.contains(&("Magnetic field", "Tesla")))
+                            || (key == "ms"
+                                && pair.contains(&("Time", "Millisecond"))
+                                && pair.contains(&("Conductance", "Millisiemens")))
+                            || (key == "µs"
+                                && pair.contains(&("Time", "Microsecond"))
+                                && pair.contains(&("Conductance", "Microsiemens")))
+                            || (key == "ns"
+                                && pair.contains(&("Time", "Nanosecond"))
+                                && pair.contains(&("Conductance", "Nanosiemens")));
                         assert!(
                             documented || (*other_cat, *other_unit) == (cat.name, unit.name),
                             "unit key {key:?} is ambiguous"
@@ -1839,5 +2315,69 @@ mod tests {
                 assert!(convert(cat, 1.0, i, i).is_some(), "{}", unit.name);
             }
         }
+    }
+
+    #[test]
+    fn leap6_categories_compound_and_log_scales() {
+        // New categories convert within themselves.
+        close(
+            convert_named("Electric charge", 1.0, "Ah", "C").unwrap(),
+            3600.0,
+        );
+        close(
+            convert_named("Electric charge", 2500.0, "mAh", "Ah").unwrap(),
+            2.5,
+        );
+        close(
+            convert_named("Magnetic field", 1.0, "T", "G").unwrap(),
+            10_000.0,
+        );
+        close(
+            convert_named("Radiation activity", 1.0, "Ci", "Bq").unwrap(),
+            37_000_000_000.0,
+        );
+        close(
+            convert_named("Equivalent dose", 1.0, "Sv", "rem").unwrap(),
+            100.0,
+        );
+        close(convert_named("Inductance", 1.0, "H", "mH").unwrap(), 1000.0);
+        close(
+            convert_named("Conductance", 1.0, "S", "mS").unwrap(),
+            1000.0,
+        );
+        // Bare typed symbols keep their older readings.
+        assert_eq!(parse_quantity("72 C").unwrap().1.name, "Temperature");
+        assert_eq!(parse_quantity("5 S").unwrap().1.name, "Time");
+        assert_eq!(parse_quantity("5 T").unwrap().1.name, "Mass");
+        assert_eq!(parse_quantity("5 ms").unwrap().1.name, "Time");
+        // ...while case-exact new symbols resolve to the new units.
+        assert_eq!(parse_quantity("5 mS").unwrap().1.name, "Conductance");
+        assert_eq!(parse_quantity("2 Ah").unwrap().1.name, "Electric charge");
+        // Compound units with dimensional checking.
+        close(convert_compound(36.0, "km/h", "m/s").unwrap(), 10.0);
+        close(convert_compound(1.0, "kg*m/s^2", "N").unwrap(), 1.0);
+        close(convert_compound(1.0, "g/cm^3", "kg/m^3").unwrap(), 1000.0);
+        close(convert_compound(1.0, "kWh", "J").unwrap(), 3_600_000.0);
+        close(convert_compound(2.0, "(m/s)^2", "m^2/s^2").unwrap(), 2.0);
+        close(convert_compound(1.0, "N·m", "J").unwrap(), 1.0);
+        close(convert_compound(60.0, "l/min", "l/s").unwrap(), 1.0);
+        let (_, dim) = parse_compound_unit("kg*m/s^2").unwrap();
+        assert_eq!(dim.label(), "L M T^-2");
+        assert!(convert_compound(1.0, "m", "s").is_err());
+        assert!(convert_compound(1.0, "furlong", "m").is_err());
+        assert!(convert_compound(1.0, "m^99", "m").is_err());
+        assert!(convert_compound(1.0, "m/", "m").is_err());
+        assert!(convert_compound(f64::NAN, "m", "km").is_err());
+        // Log scales: power vs amplitude factors differ.
+        close(power_ratio_to_db(100.0).unwrap(), 20.0);
+        close(amplitude_ratio_to_db(100.0).unwrap(), 40.0);
+        close(db_to_power_ratio(20.0).unwrap(), 100.0);
+        close(db_to_amplitude_ratio(20.0).unwrap(), 10.0);
+        close(dbm_to_watts(30.0).unwrap(), 1.0);
+        close(watts_to_dbm(1.0).unwrap(), 30.0);
+        close(ph_to_hydrogen(7.0).unwrap(), 1e-7);
+        close(hydrogen_to_ph(1e-7).unwrap(), 7.0);
+        assert!(power_ratio_to_db(0.0).is_none());
+        assert!(hydrogen_to_ph(-1.0).is_none());
     }
 }

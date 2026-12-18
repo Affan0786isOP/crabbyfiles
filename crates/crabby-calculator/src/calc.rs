@@ -234,7 +234,7 @@ impl Calculator {
     /// incomplete exponent (`1e`) and identifier suffixes
     /// (`api`) do not count.
     fn ends_with_constant(&self) -> bool {
-        for name in ["egamma", "pi", "tau", "phi"] {
+        for name in ["catalan", "egamma", "apery", "pi", "tau", "phi"] {
             if let Some(head) = self.expr.strip_suffix(name) {
                 // A digit before the constant is implicit
                 // multiplication (`2pi` is a complete operand);
@@ -714,7 +714,7 @@ impl Calculator {
                 return;
             }
         }
-        for name in ["egamma", "pi", "tau", "phi"] {
+        for name in ["catalan", "egamma", "apery", "pi", "tau", "phi"] {
             if let Some(head) = self.expr.strip_suffix(name) {
                 if !head
                     .chars()

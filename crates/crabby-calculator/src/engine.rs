@@ -25,7 +25,15 @@
 //! `coth`) and their inverses, `log10`, `exp2`, `expm1`, `log1p`,
 //! and angle conversion `deg` (radians to degrees) / `rad`
 //! (degrees to radians), independent of the angle mode.
-//! Constants: `pi`, `e`, `tau`, `phi`, `egamma` (Euler-Mascheroni).
+//! Constants: `pi`, `e`, `tau`, `phi`, `egamma` (Euler-Mascheroni),
+//! `catalan`, `apery` (zeta(3)). Leap-6 functions: special
+//! functions `digamma`/`psi`, `trigamma`, `lambertw`,
+//! `besselj0`/`besselj1`/`besseli0`/`besseli1`, `zeta`, `dilog`,
+//! `harmonic` (H_n), two/three-argument `beta`, `ibeta` (regularized
+//! incomplete beta), `gammainc` (regularized lower incomplete
+//! gamma P), `roundto`, `pctchange`, `lerp`, and variadic
+//! statistics `variance`/`var`/`stdev`/`sd` (population), `mode`
+//! (smallest mode), `range`, `geomean`, `harmmean`, `rms`.
 //! Inside a multi-argument call a comma is the argument separator, so thousands grouping is not recognised
 //! there (`min(1,234)` is the smaller of 1 and 234; write
 //! `min(1234, 5)` for a grouped value). Everywhere else commas
@@ -431,6 +439,8 @@ impl Parser {
             "tau" => return Ok(std::f64::consts::TAU),
             "phi" => return Ok(std::f64::consts::GOLDEN_RATIO),
             "egamma" => return Ok(std::f64::consts::EULER_GAMMA),
+            "catalan" => return Ok(0.915_965_594_177_219),
+            "apery" => return Ok(1.202_056_903_159_594_2),
             "x" => {
                 if let Some(v) = self.var_x {
                     return Ok(v);
@@ -547,6 +557,21 @@ pub fn is_multi_arg_function(name: &str) -> bool {
             | "rem"
             | "powmod"
             | "modinv"
+            | "beta"
+            | "ibeta"
+            | "gammainc"
+            | "roundto"
+            | "pctchange"
+            | "lerp"
+            | "variance"
+            | "var"
+            | "stdev"
+            | "sd"
+            | "mode"
+            | "range"
+            | "geomean"
+            | "harmmean"
+            | "rms"
     )
 }
 
@@ -608,7 +633,24 @@ pub fn is_function(name: &str) -> bool {
                 | "divsum"
                 | "fib"
                 | "primepi"
+                | "digamma"
+                | "psi"
+                | "trigamma"
+                | "lambertw"
+                | "besselj0"
+                | "besselj1"
+                | "besseli0"
+                | "besseli1"
+                | "zeta"
+                | "dilog"
+                | "harmonic"
         )
+}
+
+/// Map an `applied` module `Option` into the engine's typed
+/// errors: `None` there means domain/overflow, never a value.
+fn applied_fn(name: &str, x: f64, value: Option<f64>) -> Result<f64, CalcError> {
+    value.ok_or_else(|| CalcError::Domain(format!("{name}({x}) is undefined there")))
 }
 
 fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError> {
@@ -776,6 +818,23 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
         "isprime" | "nextprime" | "prevprime" => return prime_function(name, x),
         "totient" | "mobius" | "divcount" | "divsum" | "fib" | "primepi" => {
             return number_theory_function(name, x)
+        }
+        "digamma" | "psi" => return applied_fn(name, x, crate::applied::digamma(x)),
+        "trigamma" => return applied_fn(name, x, crate::applied::trigamma(x)),
+        "lambertw" => return applied_fn(name, x, crate::applied::lambert_w(x)),
+        "besselj0" => return applied_fn(name, x, crate::applied::bessel_j0(x)),
+        "besselj1" => return applied_fn(name, x, crate::applied::bessel_j1(x)),
+        "besseli0" => return applied_fn(name, x, crate::applied::bessel_i0(x)),
+        "besseli1" => return applied_fn(name, x, crate::applied::bessel_i1(x)),
+        "zeta" => return applied_fn(name, x, crate::applied::zeta(x)),
+        "dilog" => return applied_fn(name, x, crate::applied::dilog(x)),
+        "harmonic" => {
+            if x.fract() != 0.0 || x < 0.0 || x > 10_000_000.0 {
+                return Err(CalcError::Domain(
+                    "harmonic needs an integer n in [0, 10000000]".into(),
+                ));
+            }
+            return applied_fn(name, x, crate::applied::harmonic_number(x as u64, 1.0));
         }
         "deg" => x * 180.0 / std::f64::consts::PI,
         "rad" => x * std::f64::consts::PI / 180.0,
@@ -1042,6 +1101,130 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
         "modinv" => {
             let (a, modulus) = two(name)?;
             return modinv(a, modulus);
+        }
+        "beta" => {
+            let (a, b) = two(name)?;
+            return crate::applied::beta_function(a, b)
+                .ok_or_else(|| CalcError::Domain("beta needs positive arguments".into()));
+        }
+        "gammainc" => {
+            let (a, x) = two(name)?;
+            return crate::applied::regularized_gamma_p(a, x)
+                .ok_or_else(|| CalcError::Domain("gammainc needs a > 0 and x >= 0".into()));
+        }
+        "ibeta" => match args {
+            [x, a, b] => {
+                return crate::applied::regularized_incomplete_beta(*x, *a, *b).ok_or_else(|| {
+                    CalcError::Domain("ibeta needs x in [0, 1] and a, b > 0".into())
+                });
+            }
+            _ => {
+                return Err(CalcError::WrongArity(format!(
+                    "ibeta takes exactly 3 arguments, got {}",
+                    args.len()
+                )))
+            }
+        },
+        "roundto" => {
+            let (x, places) = two(name)?;
+            if places.fract() != 0.0 || !(-15.0..=15.0).contains(&places) {
+                return Err(CalcError::Domain(
+                    "roundto needs integer places in [-15, 15]".into(),
+                ));
+            }
+            let factor = 10f64.powi(places as i32);
+            (x * factor).round() / factor
+        }
+        "pctchange" => {
+            let (old, new) = two(name)?;
+            if old == 0.0 {
+                return Err(CalcError::Domain("pctchange from zero is undefined".into()));
+            }
+            (new - old) / old.abs() * 100.0
+        }
+        "lerp" => match args {
+            [a, b, t] => a * (1.0 - t) + b * t,
+            _ => {
+                return Err(CalcError::WrongArity(format!(
+                    "lerp takes exactly 3 arguments, got {}",
+                    args.len()
+                )))
+            }
+        },
+        "variance" | "var" | "stdev" | "sd" => {
+            // Population variance/sd, scaled so stdev of huge
+            // cancelling values stays finite when it should.
+            let n = args.len() as f64;
+            let mean = compensated_sum(&args.iter().map(|a| a / n).collect::<Vec<_>>());
+            let scale = args.iter().map(|a| (a - mean).abs()).fold(0.0f64, f64::max);
+            if scale == 0.0 {
+                0.0
+            } else {
+                let scaled_var = compensated_sum(
+                    &args
+                        .iter()
+                        .map(|a| ((a - mean) / scale).powi(2) / n)
+                        .collect::<Vec<_>>(),
+                );
+                if name == "stdev" || name == "sd" {
+                    scale * scaled_var.sqrt()
+                } else {
+                    scale * scale * scaled_var
+                }
+            }
+        }
+        "mode" => {
+            let modes = crate::applied::mode_values(args)
+                .ok_or_else(|| CalcError::Domain("mode needs values".into()))?;
+            modes[0]
+        }
+        "range" => {
+            let lo = args.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = args.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            hi - lo
+        }
+        "geomean" => {
+            if args.iter().any(|a| *a < 0.0) {
+                return Err(CalcError::Domain(
+                    "geomean needs non-negative values".into(),
+                ));
+            }
+            if args.contains(&0.0) {
+                0.0
+            } else {
+                let n = args.len() as f64;
+                compensated_sum(&args.iter().map(|a| a.ln() / n).collect::<Vec<_>>()).exp()
+            }
+        }
+        "harmmean" => {
+            if args.contains(&0.0) {
+                return Err(CalcError::Domain(
+                    "harmmean is undefined when a value is zero".into(),
+                ));
+            }
+            let recip_sum = compensated_sum(&args.iter().map(|a| 1.0 / a).collect::<Vec<_>>());
+            if recip_sum == 0.0 {
+                return Err(CalcError::Domain(
+                    "harmmean is undefined when reciprocals cancel".into(),
+                ));
+            }
+            args.len() as f64 / recip_sum
+        }
+        "rms" => {
+            let scale = args.iter().map(|a| a.abs()).fold(0.0f64, f64::max);
+            if scale == 0.0 {
+                0.0
+            } else {
+                let n = args.len() as f64;
+                scale
+                    * compensated_sum(
+                        &args
+                            .iter()
+                            .map(|a| (a / scale).powi(2) / n)
+                            .collect::<Vec<_>>(),
+                    )
+                    .sqrt()
+            }
         }
         _ => return Err(CalcError::UnknownName(name.to_string())),
     };
@@ -2313,5 +2496,63 @@ mod tests {
         assert_eq!(prime_pi(MAX_PRIMEPI_N + 1), None);
         assert!(evaluate("primepi(-3)", AngleMode::Deg).is_err());
         assert!(evaluate("primepi(2.5)", AngleMode::Deg).is_err());
+    }
+
+    #[test]
+    fn leap6_special_functions_and_stats() {
+        let close = |expr: &str, want: f64| {
+            let got = ev(expr);
+            assert!((got - want).abs() < 1e-10, "{expr} = {got}, want {want}");
+        };
+        close("digamma(1)", -0.5772156649015329);
+        close("psi(1)", -0.5772156649015329);
+        close("trigamma(1)", std::f64::consts::PI.powi(2) / 6.0);
+        close("lambertw(e)", 1.0);
+        close("besselj0(0)", 1.0);
+        close("besselj1(1)", 0.4400505857449335);
+        close("besseli0(0)", 1.0);
+        close("zeta(2)", std::f64::consts::PI.powi(2) / 6.0);
+        close("zeta(3)", 1.2020569031595942);
+        close("apery", 1.2020569031595942);
+        close("catalan", 0.915965594177219);
+        close("dilog(1)", std::f64::consts::PI.powi(2) / 6.0);
+        close("harmonic(4)", 25.0 / 12.0);
+        close("beta(2,3)", 1.0 / 12.0);
+        close("ibeta(0.5,2,2)", 0.5);
+        close("gammainc(1,2)", 1.0 - (-2.0f64).exp());
+        close("roundto(3.14159,2)", 3.14);
+        close("roundto(1234.5,-2)", 1200.0);
+        close("pctchange(80,100)", 25.0);
+        close("lerp(0,10,0.25)", 2.5);
+        // Population variance/sd of 2,4,4,4,5,5,7,9 is 4/2.
+        close("variance(2,4,4,4,5,5,7,9)", 4.0);
+        close("stdev(2,4,4,4,5,5,7,9)", 2.0);
+        close("mode(1,2,2,3,3)", 2.0); // smallest mode
+        close("range(3,9,4)", 6.0);
+        close("geomean(2,8)", 4.0);
+        close("harmmean(2,2)", 2.0);
+        close("rms(3,4)", 12.5f64.sqrt());
+        // Huge cancelling values: stdev stays finite, variance
+        // honestly overflows.
+        assert!(ev("stdev(1e308,-1e308)").is_finite());
+        assert!(evaluate("variance(1e308,-1e308)", AngleMode::Deg).is_err());
+        for bad in [
+            "digamma(0)",
+            "lambertw(-1)",
+            "zeta(1)",
+            "beta(-1,2)",
+            "ibeta(2,1,1)",
+            "gammainc(0,1)",
+            "roundto(1.5,99)",
+            "pctchange(0,5)",
+            "geomean(-2,8)",
+            "harmmean(0,2)",
+            "harmonic(2.5)",
+            "harmonic(-1)",
+        ] {
+            assert!(evaluate(bad, AngleMode::Deg).is_err(), "{bad}");
+        }
+        assert!(is_function("digamma") && is_multi_arg_function("beta"));
+        assert!(is_multi_arg_function("variance"));
     }
 }
