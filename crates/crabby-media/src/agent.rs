@@ -90,6 +90,8 @@ pub struct AgentApi {
     pub player: Player,
     pub playlists: Vec<Playlist>,
     pub recent: RecentlyPlayed,
+    /// (track id, position secs, label) bookmarks.
+    pub bookmarks: Vec<(u64, f64, String)>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
@@ -101,6 +103,7 @@ impl AgentApi {
             player: Player::default(),
             playlists: Vec::new(),
             recent: RecentlyPlayed::new(50),
+            bookmarks: Vec::new(),
             permissions,
             audit: Vec::new(),
         }
@@ -252,6 +255,34 @@ impl AgentApi {
                 "Drop a catalog entry (file untouched)",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "settings",
+                "Read media settings (speed/EQ/crossfade/normalize/sleep/subtitles)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "set_setting",
+                "Set one media setting by key=value (validated)",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "ab_loop",
+                "Set or clear the A-B loop on the current track",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "bookmark",
+                "Add a bookmark at a position on a track; returns all bookmarks",
+                self.permissions.can_control,
+                false,
                 control_reason.clone(),
             ),
             mk(
@@ -537,6 +568,78 @@ impl AgentApi {
         Ok(report)
     }
 
+    pub fn settings(&self) -> Result<Vec<(&'static str, String)>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read settings".into());
+        }
+        Ok(self.player.settings.to_pairs())
+    }
+
+    pub fn set_setting(&mut self, key: &str, value: &str, now: i64) -> Result<(), String> {
+        self.gate_control("set_setting", now)?;
+        let mut next = self.player.settings.clone();
+        next.apply_pair(key, value).map_err(|e| {
+            self.log(now, "set_setting", e.clone(), false, "no state changed");
+            e
+        })?;
+        self.player.apply_settings(&self.library, next);
+        self.log(
+            now,
+            "set_setting",
+            format!("{key}={value}"),
+            true,
+            "set_setting back to undo",
+        );
+        Ok(())
+    }
+
+    pub fn set_ab_loop(
+        &mut self,
+        a: Option<f64>,
+        b: Option<f64>,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate_control("ab_loop", now)?;
+        let set = self.player.set_ab_loop(a, b);
+        self.log(
+            now,
+            "ab_loop",
+            format!("{a:?}..{b:?} set={set}"),
+            true,
+            "ab_loop clear to undo",
+        );
+        Ok(set)
+    }
+
+    pub fn add_bookmark(
+        &mut self,
+        id: u64,
+        position_secs: f64,
+        label: &str,
+        now: i64,
+    ) -> Result<Vec<(u64, f64, String)>, String> {
+        self.gate_control("bookmark", now)?;
+        if self.library.get(id).is_none() {
+            return Err(format!("no track with id {id}"));
+        }
+        if !position_secs.is_finite() || position_secs < 0.0 {
+            return Err("bookmark position must be finite and >= 0".into());
+        }
+        if self.bookmarks.len() >= crate::persist::MAX_BOOKMARKS {
+            return Err("bookmark cap reached".into());
+        }
+        let label: String = label.chars().take(200).collect();
+        self.bookmarks.push((id, position_secs, label));
+        self.log(
+            now,
+            "bookmark",
+            format!("track {id} at {position_secs:.1}s"),
+            true,
+            "bookmarks are additive",
+        );
+        Ok(self.bookmarks.clone())
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -601,5 +704,36 @@ mod tests {
             .unwrap()
             .undo_note
             .contains("not touched"));
+    }
+
+    #[test]
+    fn settings_ab_loop_bookmark_verbs() {
+        let (lib, _) = demo_library();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            can_scan: false,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(lib, perms);
+        assert!(api
+            .settings()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| *k == "playback_speed"));
+        api.set_setting("playback_speed", "1.5", 300).unwrap();
+        assert_eq!(api.player.settings.playback_speed, 1.5);
+        assert!(api.set_setting("bogus", "1", 301).is_err());
+        assert!(api.set_ab_loop(Some(1.0), Some(2.0), 302).unwrap());
+        assert!(!api.set_ab_loop(None, None, 303).unwrap());
+        let id = api.search("", 1).unwrap()[0].id;
+        assert_eq!(api.add_bookmark(id, 42.0, "chorus", 304).unwrap().len(), 1);
+        assert!(api.add_bookmark(id, f64::NAN, "", 305).is_err());
+        for name in ["settings", "set_setting", "ab_loop", "bookmark"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
     }
 }

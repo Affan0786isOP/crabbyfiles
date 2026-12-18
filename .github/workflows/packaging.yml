@@ -18,7 +18,10 @@
 # crates/crabby-installer/** are here because validate-distro.sh
 # (via test-packaging.py) drift-checks the installer test count
 # and distro current-state prose against that source; without
-# them the drift only surfaced on an unrelated packaging change
+# them the drift only surfaced on an unrelated packaging change.
+# crates/platform/src/shell.rs is here because
+# check-shell-integration.py pins the packaged Linux
+# shell-integration copies to its generated templates.
 # (found 2026-12-16: doc claimed 38 installer tests, source 48).
 # Keep push and pull_request lists
 # identical (test-packaging.py asserts both).
@@ -42,6 +45,7 @@ on:
       - "docs/DISTRO.md"
       - "docs/DISTRO_INSTALLER.md"
       - "crates/crabby-installer/**"
+      - "crates/platform/src/shell.rs"
       - ".github/workflows/distro-iso.yml"
   pull_request:
     paths:
@@ -61,6 +65,7 @@ on:
       - "docs/DISTRO.md"
       - "docs/DISTRO_INSTALLER.md"
       - "crates/crabby-installer/**"
+      - "crates/platform/src/shell.rs"
       - ".github/workflows/distro-iso.yml"
   workflow_dispatch:
     inputs:
@@ -84,6 +89,7 @@ jobs:
         run: |
           python3 tools/signing/test_generate_sha256sums.py
           python3 tools/signing/test_generate_winget.py
+          python3 tools/signing/test_verify_release.py
       - name: AUR PKGBUILD static check (not makepkg/namcap)
         run: python3 packaging/aur/check-aur.py
       - name: Distro profile validates against the catalog

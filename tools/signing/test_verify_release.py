@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Tests for verify-release.sh (stdlib unittest).
+
+Run: python3 tools/signing/test_verify_release.py
+The verifier must be at parity with generate-sha256sums.py: sums
+files the generator refuses to write or --check (empty, duplicate,
+malformed, path-like names) must not verify, while CRLF endings
+and uppercase hashes from Windows tooling are normalized.
+"""
+
+import hashlib
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE / "verify-release.sh"
+
+
+class VerifyReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        (self.dir / "a.zip").write_bytes(b"alpha")
+        (self.dir / "b.exe").write_bytes(b"beta")
+        self.hashes = {
+            name: hashlib.sha256((self.dir / name).read_bytes()).hexdigest()
+            for name in ("a.zip", "b.exe")
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_verify(self, sums_text):
+        (self.dir / "SHA256SUMS.txt").write_bytes(sums_text.encode())
+        return subprocess.run(
+            ["sh", str(SCRIPT), str(self.dir)],
+            capture_output=True, text=True)
+
+    def good(self):
+        return "".join(f"{h}  {n}\n" for n, h in sorted(self.hashes.items()))
+
+    def test_good_sums_pass(self):
+        self.assertEqual(self.run_verify(self.good()).returncode, 0)
+
+    def test_crlf_and_uppercase_normalized(self):
+        text = self.good().upper().replace("A.ZIP", "a.zip").replace(
+            "B.EXE", "b.exe").replace("\n", "\r\n")
+        self.assertEqual(self.run_verify(text).returncode, 0)
+
+    def test_binary_marker_separator(self):
+        text = self.good().replace("  a.zip", " *a.zip")
+        self.assertEqual(self.run_verify(text).returncode, 0)
+
+    def test_empty_sums_refused(self):
+        proc = self.run_verify("")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("no assets", proc.stderr)
+
+    def test_comment_only_sums_refused(self):
+        self.assertEqual(self.run_verify("# nothing\n").returncode, 1)
+
+    def test_duplicate_entry_refused(self):
+        line = f"{self.hashes['a.zip']}  a.zip\n"
+        proc = self.run_verify(self.good() + line)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("DUPLICATE", proc.stdout)
+
+    def test_trailing_junk_field_refused(self):
+        text = self.good().replace("  a.zip\n", "  a.zip extra\n")
+        self.assertEqual(self.run_verify(text).returncode, 1)
+
+    def test_path_like_name_refused(self):
+        text = self.good() + f"{self.hashes['a.zip']}  ../a.zip\n"
+        self.assertEqual(self.run_verify(text).returncode, 1)
+
+    def test_short_hash_refused(self):
+        text = self.good().replace(self.hashes["a.zip"], "abcd")
+        self.assertEqual(self.run_verify(text).returncode, 1)
+
+    def test_mismatch_and_unlisted_still_fail(self):
+        text = f"{'0' * 64}  a.zip\n"
+        proc = self.run_verify(text)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("MISMATCH", proc.stdout)
+        self.assertIn("UNLISTED b.exe", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

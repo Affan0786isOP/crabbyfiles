@@ -23,7 +23,14 @@ where:
   fails preflight and installs nothing;
 - macOS make-app.sh --suite=all: one .app per catalog row with
   matching Info.plist binary/display/bundle id and exec bit;
-  a missing binary fails preflight and writes no bundles.
+  a missing binary fails preflight and writes no bundles;
+- portable zips (fixture tree, stub binaries): macOS
+  package-zip.sh core + --apps staging, exec bits and SHA-256
+  line in the zip, unknown option/arch refusals; Windows
+  package-zip.sh SKIP_BUILD staging (exe + crabby_shell.dll
+  side by side, docs, version from Cargo.toml / VERSION
+  override, missing DLL refuses), and package-zip.ps1 pinned
+  to the same staged set (no PowerShell here to run it).
 
 What this cannot prove (no ISCC/Windows/macOS here): the ISCC
 compile and silent install/uninstall themselves run in the
@@ -123,6 +130,27 @@ def test_checker(rows, tmp):
     proc = winget_on_fixture()
     check(proc.returncode == 1 and "placeholder" in proc.stdout,
           "winget check fails on fake draft hash (drift guard)")
+    proc = run([sys.executable,
+                "packaging/linux/check-shell-integration.py"])
+    check(proc.returncode == 0,
+          f"shell-integration pin passes ({proc.stdout.strip()})")
+    shell_fixture = tmp / "shell-fixture"
+    shutil.copytree(ROOT / "packaging/linux",
+                    shell_fixture / "packaging/linux")
+    (shell_fixture / "crates/platform/src").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/platform/src/shell.rs",
+                shell_fixture / "crates/platform/src/shell.rs")
+    def shell_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "packaging/linux/check-shell-integration.py"),
+                    "--root", str(shell_fixture)])
+    check(shell_on_fixture().returncode == 0,
+          "shell-integration pin passes on unmutated fixture")
+    nemo = shell_fixture / "packaging/linux/shell/crabbyfiles.nemo_action"
+    nemo.write_text(nemo.read_text().replace("--select", "--open"))
+    proc = shell_on_fixture()
+    check(proc.returncode == 1 and "drifted" in proc.stdout,
+          "shell-integration pin fails on drifted Nemo action")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
 
@@ -162,6 +190,18 @@ def test_checker(rows, tmp):
     proc = checker_on_fixture()
     check(proc.returncode == 1 and "crabby-nonexistent" in proc.stdout,
           "checker fails on a stale exe in crabbyfiles.iss")
+    iss.write_text(iss.read_text().replace(
+        '\nSource: "x\\crabby-nonexistent.exe"\n', ""))
+    pdf_desktop = (fixture / "packaging/linux/suite"
+                   / "crabby-pdf.desktop")
+    pdf_desktop.write_text("\n".join(
+        line for line in pdf_desktop.read_text().splitlines()
+        if not line.startswith("MimeType=")) + "\n")
+    proc = checker_on_fixture()
+    check(proc.returncode == 1 and "crabby-pdf.desktop" in proc.stdout
+          and "MimeType" in proc.stdout,
+          "checker fails when a static desktop drops its catalog "
+          "MimeType (Open With drift guard)")
 
 
 def test_linux(rows, tmp):
@@ -300,6 +340,139 @@ def test_macos(rows, tmp):
 
 
 
+def test_portable_zips(rows, tmp):
+    """package-zip scripts stage exactly what the release ships."""
+    import hashlib
+    import zipfile
+    fix = tmp / "zip-fixture"
+    (fix / "packaging").mkdir(parents=True)
+    shutil.copytree(ROOT / "packaging/macos", fix / "packaging/macos")
+    shutil.copytree(ROOT / "packaging/windows", fix / "packaging/windows",
+                    ignore=shutil.ignore_patterns("msix", "store-listing",
+                                                  "winget"))
+    shutil.copy(ROOT / "packaging/suite-apps.tsv",
+                fix / "packaging/suite-apps.tsv")
+    (fix / "crates/app").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/app/Cargo.toml",
+                fix / "crates/app/Cargo.toml")
+    (fix / "docs").mkdir()
+    for name in ("LICENSE", "README.md"):
+        shutil.copy(ROOT / name, fix / name)
+    for name in ("USER_GUIDE.md", "SHELL_INTEGRATION.md"):
+        shutil.copy(ROOT / "docs" / name, fix / "docs" / name)
+    shutil.copytree(ROOT / "assets/icons", fix / "assets/icons")
+    shutil.copytree(ROOT / "brand", fix / "brand")
+    bins = tmp / "zip-bin"
+    stub_binaries(bins, rows)
+    mac = str(fix / "packaging/macos/package-zip.sh")
+
+    def zip_entries(path):
+        with zipfile.ZipFile(path) as zf:
+            return {i.filename: i for i in zf.infolist()}
+
+    def sha_line_ok(proc, path):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return f"{digest}  {path.name}" in proc.stdout
+
+    # macOS core zip: app bundle + install notes + license, the
+    # staged binary keeps its exec bit inside the zip, the
+    # printed SHA line matches the file, stage dir is cleaned.
+    proc = run(["sh", mac, str(bins / "crabbyfiles"), "arm64"])
+    zpath = fix / "dist/crabbyfiles-macos-arm64.zip"
+    check(proc.returncode == 0 and zpath.is_file(),
+          f"macos zip: core zip written ({proc.stderr})")
+    if zpath.is_file():
+        entries = zip_entries(zpath)
+        exe = entries.get("CrabbyFiles.app/Contents/MacOS/crabbyfiles")
+        check(exe is not None
+              and (exe.external_attr >> 16) & 0o111,
+              "macos zip: CrabbyFiles.app binary staged executable")
+        check("INSTALL-MACOS.md" in entries and "LICENSE" in entries,
+              "macos zip: INSTALL-MACOS.md + LICENSE staged")
+        check(sha_line_ok(proc, zpath),
+              "macos zip: printed SHA-256 line matches the zip")
+        check(not (fix / "dist/crabbyfiles-macos-arm64").exists(),
+              "macos zip: stage dir removed after zipping")
+
+    # macOS --apps zip: core + the selected suite bundle only.
+    proc = run(["sh", mac, "--apps=terminal",
+                str(bins / "crabbyfiles"), "x86_64"])
+    zpath = fix / "dist/crabby-suite-macos-x86_64.zip"
+    check(proc.returncode == 0 and zpath.is_file(),
+          f"macos zip: --apps suite zip written ({proc.stderr})")
+    if zpath.is_file():
+        entries = zip_entries(zpath)
+        check(any(n.startswith("Crabby Terminal.app/") for n in entries)
+              and any(n.startswith("CrabbyFiles.app/") for n in entries)
+              and not any(n.startswith("Crabby Paint.app/")
+                          for n in entries),
+              "macos zip: --apps=terminal stages core + terminal only")
+
+    # Refusals write no zip.
+    for args, label in ((["--bogus"], "unknown option"),
+                        ([str(bins / "crabbyfiles"), "ppc64"],
+                         "unsupported arch")):
+        proc = run(["sh", mac, *args])
+        check(proc.returncode != 0,
+              f"macos zip: {label} refused")
+
+    # Windows zip (cross script, SKIP_BUILD): exe + DLL side by
+    # side under the versioned stage dir, docs staged, version
+    # parsed from Cargo.toml.
+    rel = fix / "target/x86_64-pc-windows-gnu/release"
+    rel.mkdir(parents=True)
+    for name in ("crabbyfiles.exe", "crabby_shell.dll"):
+        (rel / name).write_text("stub\n")
+    win = str(fix / "packaging/windows/package-zip.sh")
+    env = dict(os.environ, SKIP_BUILD="1")
+    proc = run(["bash", win], env=env)
+    version = next(line.split('"')[1] for line in
+                   (ROOT / "crates/app/Cargo.toml").read_text()
+                   .splitlines() if line.startswith("version"))
+    stage = f"crabbyfiles-{version}-windows-x64"
+    zpath = fix / "dist" / f"{stage}.zip"
+    check(proc.returncode == 0 and zpath.is_file(),
+          f"windows zip: SKIP_BUILD zip written ({proc.stderr})")
+    if zpath.is_file():
+        names = set(zip_entries(zpath))
+        want = {f"{stage}/crabbyfiles.exe",
+                f"{stage}/crabby_shell.dll", f"{stage}/LICENSE",
+                f"{stage}/README.md", f"{stage}/docs/USER_GUIDE.md",
+                f"{stage}/docs/SHELL_INTEGRATION.md"}
+        check(want <= names,
+              "windows zip: exe + DLL + license + README + docs staged")
+        check(sha_line_ok(proc, zpath),
+              "windows zip: printed SHA-256 line matches the zip")
+
+    # Missing DLL: refuses, no new zip (the exe alone is an
+    # incomplete distribution -- no Explorer thumbnails).
+    (rel / "crabby_shell.dll").unlink()
+    zpath.unlink(missing_ok=True)
+    proc = run(["bash", win], env=env)
+    check(proc.returncode != 0 and not zpath.exists(),
+          "windows zip: missing crabby_shell.dll refused, no zip")
+
+    # VERSION override names the zip.
+    (rel / "crabby_shell.dll").write_text("stub\n")
+    proc = run(["bash", win],
+               env=dict(env, VERSION="9.9.9-test"))
+    check(proc.returncode == 0
+          and (fix / "dist/crabbyfiles-9.9.9-test-windows-x64.zip")
+          .is_file(),
+          "windows zip: VERSION override names the zip")
+
+    # The .ps1 twin cannot run here; pin it to the same staged
+    # set, version source, and SHA line as the .sh.
+    ps1 = (ROOT / "packaging/windows/package-zip.ps1").read_text()
+    for needle in ("crabbyfiles.exe", "crabby_shell.dll", "LICENSE",
+                   "README.md", "USER_GUIDE.md",
+                   "SHELL_INTEGRATION.md", "crates\\app\\Cargo.toml",
+                   "Compress-Archive", "Get-FileHash",
+                   "crabbyfiles-$Version-windows-x64",
+                   "-p crabbyfiles -p crabby-shell-dll"):
+        check(needle in ps1, f"package-zip.ps1 contains {needle!r}")
+
+
 def test_workflow_wiring():
     """Path filter + ISCC/QEMU CI wiring cannot silently rot."""
     import re
@@ -323,12 +496,16 @@ def test_workflow_wiring():
                 # both sides must trigger the workflow or drift
                 # hides until an unrelated packaging change.
                 "docs/DISTRO.md", "docs/DISTRO_INSTALLER.md",
-                "crates/crabby-installer/**"]
+                "crates/crabby-installer/**",
+                # check-shell-integration.py pins packaged
+                # shell-integration copies to these templates.
+                "crates/platform/src/shell.rs"]
     for path in required:
         check(f'"{path}"' in wf, f"packaging path filter covers {path}")
     check("validate-iss.py" in wf and
           "test_validate_iss.py" in wf and
-          "test_generate_sha256sums.py" in wf,
+          "test_generate_sha256sums.py" in wf and
+          "test_verify_release.py" in wf,
           "packaging.yml Linux job runs static .iss validation "
           "+ SHA256SUMS generator tests (not ISCC)")
     check("windows-installer:" in wf and "build-installer.ps1 -StubBinaries -SmokeTest" in wf,
@@ -363,6 +540,7 @@ def main():
         test_workflow_wiring()
         test_linux(rows, tmp)
         test_macos(rows, tmp)
+        test_portable_zips(rows, tmp)
     if FAILURES:
         print(f"\ntest-packaging: {len(FAILURES)} FAILURE(S)")
         return 1
