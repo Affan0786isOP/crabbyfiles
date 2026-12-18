@@ -28,7 +28,7 @@ history, `--timeline-at` point-in-time + restore-to-time plan
 vs latest, `--timeline-quota` forecast, bounded rows), scheduling due
 assessment, daemon tick, per-job inter-process lock with
 plan/confirm break, encrypted `.crabenc` exports, in-window job
-editor, progress/cancel, en/es/fr/de chrome (188 labels),
+editor, progress/cancel, en/es/fr/de chrome (195 labels),
 strict `--locale`, `--version`, diff detail with moved-file/
 kind-change detection plus the `KeepNewer` conflict policy and
 restore dry-run report (Leap-9: `--diff`, `--restore-plan
@@ -52,7 +52,14 @@ missing/corrupt chunks into the job chunk store from verified
 donor bytes (healing every snapshot sharing the chunk),
 empty dirs/symlinks recreated (Unix), unlisted content never
 deleted, post-repair verify in the report; exit 1 when not
-fully repaired. GUI/agent wiring still owed.
+fully repaired. Leap-17 wired it: GUI Repair button
+(two-step plan -> Confirm repair, plan bound to the
+selected job, healthy/unrecoverable-only snapshots store no
+plan) and agent facade verbs `plan_repair` (read-only,
+bounded view, stores the plan) / `execute_repair` (control +
+confirmation, runs the stored plan once, bounded report);
+bus registration in crabby-agent is still chief-batch
+shared work.
 
 Honest limits / not yet:
 
