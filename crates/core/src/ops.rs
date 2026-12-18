@@ -47,6 +47,31 @@ impl OpProgress {
     }
 }
 
+/// One item inside a tree operation that failed while its
+/// siblings were still attempted (see [`CopyReport`] /
+/// [`DeleteReport`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpFailure {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+/// Cap on individually recorded [`OpFailure`]s per operation.
+/// `total_failures` on the report/error keeps counting past the
+/// cap, so a tree with 100k failures cannot grow an unbounded
+/// report, and the truncation is never silent.
+pub const MAX_RECORDED_FAILURES: usize = 1000;
+
+fn record_failure(failures: &mut Vec<OpFailure>, total: &mut u64, path: &Path, message: String) {
+    *total += 1;
+    if failures.len() < MAX_RECORDED_FAILURES {
+        failures.push(OpFailure {
+            path: path.to_path_buf(),
+            message,
+        });
+    }
+}
+
 #[derive(Debug)]
 pub enum OpError {
     Io(io::Error),
@@ -54,6 +79,59 @@ pub enum OpError {
     Conflict(PathBuf),
     NotFound(PathBuf),
     InvalidInput(String),
+    /// A tree operation attempted every item it could, but some
+    /// failed. The successes stay in place; `failures` names the
+    /// first [`MAX_RECORDED_FAILURES`] of `total_failures`.
+    Partial {
+        failures: Vec<OpFailure>,
+        total_failures: u64,
+    },
+}
+
+/// Outcome of [`copy_path_report`]: what landed, and every item
+/// that did not. `destination` is `None` only when the conflict
+/// policy skipped the copy or nothing was created.
+#[derive(Debug, Clone)]
+pub struct CopyReport {
+    pub destination: Option<PathBuf>,
+    pub files_copied: u64,
+    pub bytes_copied: u64,
+    pub failures: Vec<OpFailure>,
+    pub total_failures: u64,
+}
+
+impl CopyReport {
+    pub fn is_complete(&self) -> bool {
+        self.total_failures == 0
+    }
+    pub fn summary(&self) -> String {
+        if self.is_complete() {
+            format!(
+                "copied {} file(s), {} byte(s)",
+                self.files_copied, self.bytes_copied
+            )
+        } else {
+            format!(
+                "copied {} file(s); {} item(s) failed",
+                self.files_copied, self.total_failures
+            )
+        }
+    }
+}
+
+/// Outcome of [`delete_path_report`].
+#[derive(Debug, Clone)]
+pub struct DeleteReport {
+    /// Files, links, and folders actually removed.
+    pub removed: u64,
+    pub failures: Vec<OpFailure>,
+    pub total_failures: u64,
+}
+
+impl DeleteReport {
+    pub fn is_complete(&self) -> bool {
+        self.total_failures == 0
+    }
 }
 
 impl std::fmt::Display for OpError {
@@ -64,6 +142,16 @@ impl std::fmt::Display for OpError {
             OpError::Conflict(p) => write!(f, "destination already exists: {}", p.display()),
             OpError::NotFound(p) => write!(f, "not found: {}", p.display()),
             OpError::InvalidInput(m) => write!(f, "invalid input: {m}"),
+            OpError::Partial {
+                failures,
+                total_failures,
+            } => {
+                write!(f, "{total_failures} item(s) failed")?;
+                if let Some(first) = failures.first() {
+                    write!(f, "; first: {}: {}", first.path.display(), first.message)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -249,35 +337,69 @@ struct Totals {
     bytes: u64,
 }
 
+/// Progress totals for a copy. Directory symlinks are followed
+/// (the copy dereferences them into real trees) but only down a
+/// canonical-ancestor chain: a link back to an ancestor, or
+/// nesting past the copy depth bound, contributes zero instead
+/// of recursing forever. The previous walk followed links via
+/// `DirEntry::metadata` with no cycle check, so copying a tree
+/// containing a link loop hung in measurement before the copy
+/// (which had the ancestor guard) ever started.
 fn measure(path: &Path) -> Totals {
+    measure_inner(path, &mut Vec::new())
+}
+
+fn measure_inner(path: &Path, ancestors: &mut Vec<PathBuf>) -> Totals {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(_) => return Totals { files: 0, bytes: 0 },
     };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Totals {
-            files: 1,
-            bytes: meta.len(),
+    if meta.file_type().is_symlink() {
+        return match fs::metadata(path) {
+            Ok(target) if target.is_dir() => measure_dir(path, ancestors),
+            Ok(target) => Totals {
+                files: 1,
+                bytes: target.len(),
+            },
+            // Broken link: recreated as a link, no bytes move.
+            Err(_) => Totals { files: 1, bytes: 0 },
         };
     }
-    let (mut files, mut bytes) = (0u64, 0u64);
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if let Ok(read) = fs::read_dir(&dir) {
-            for item in read.flatten() {
-                if let Ok(m) = item.metadata() {
-                    if m.is_dir() && !m.file_type().is_symlink() {
-                        stack.push(item.path());
-                    } else {
-                        files += 1;
-                        bytes = bytes.saturating_add(m.len());
-                    }
-                }
-            }
+    if meta.is_dir() {
+        measure_dir(path, ancestors)
+    } else {
+        Totals {
+            files: 1,
+            bytes: meta.len(),
         }
     }
+}
+
+fn measure_dir(path: &Path, ancestors: &mut Vec<PathBuf>) -> Totals {
+    if ancestors.len() > MAX_TREE_DEPTH {
+        return Totals { files: 0, bytes: 0 };
+    }
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| normalized_absolute(path));
+    if ancestors.contains(&canon) {
+        return Totals { files: 0, bytes: 0 };
+    }
+    ancestors.push(canon);
+    let (mut files, mut bytes) = (0u64, 0u64);
+    if let Ok(read) = fs::read_dir(path) {
+        for item in read.flatten() {
+            let child = measure_inner(&item.path(), ancestors);
+            files += child.files;
+            bytes = bytes.saturating_add(child.bytes);
+        }
+    }
+    ancestors.pop();
     Totals { files, bytes }
 }
+
+/// Deepest folder nesting a tree copy/delete/measure will walk.
+/// Bounds recursion (stack) on adversarial or pathological
+/// trees; deeper items are reported as failures, not crashed on.
+pub const MAX_TREE_DEPTH: usize = 256;
 
 struct ProgressState<'a> {
     totals: Totals,
@@ -285,6 +407,27 @@ struct ProgressState<'a> {
     bytes_done: u64,
     callback: &'a mut dyn FnMut(&OpProgress),
     cancel: &'a AtomicBool,
+    failures: Vec<OpFailure>,
+    total_failures: u64,
+}
+
+impl ProgressState<'_> {
+    fn record(&mut self, path: &Path, err: &OpError) {
+        record_failure(
+            &mut self.failures,
+            &mut self.total_failures,
+            path,
+            err.to_string(),
+        );
+    }
+    /// Error signalling "children failed and are already recorded
+    /// in this state" so ancestors do not record them again.
+    fn partial(&self) -> OpError {
+        OpError::Partial {
+            failures: self.failures.clone(),
+            total_failures: self.total_failures,
+        }
+    }
 }
 
 impl ProgressState<'_> {
@@ -312,8 +455,18 @@ fn copy_file(src: &Path, dest: &Path, overwrite: bool, state: &mut ProgressState
             return Err(OpError::Conflict(dest.to_path_buf()));
         }
     }
+    // Refuse fifos/sockets/devices before opening: opening a
+    // fifo for reading blocks until a writer appears, which
+    // would hang the whole operation on one stray special file.
+    let src_meta = fs::metadata(src)?;
+    if !src_meta.is_file() {
+        return Err(OpError::InvalidInput(format!(
+            "unsupported special file: {}",
+            src.display()
+        )));
+    }
     let mut input = fs::File::open(src)?;
-    let src_meta = fs::metadata(src).ok();
+    let src_meta = Some(src_meta);
     let (partial, mut output) = create_partial(dest)?;
     let result = (|| -> OpResult<()> {
         let mut buf = [0u8; 128 * 1024];
@@ -361,7 +514,7 @@ fn copy_recursive(
     ancestors: &mut Vec<PathBuf>,
 ) -> OpResult<()> {
     check_cancel(state.cancel)?;
-    if ancestors.len() > 256 {
+    if ancestors.len() > MAX_TREE_DEPTH {
         return Err(OpError::InvalidInput(format!(
             "folder nesting too deep to copy safely: {}",
             src.display()
@@ -372,18 +525,78 @@ fn copy_recursive(
         // Copy the link target's contents for files; a directory
         // link is copied as a real tree, but a link back to an
         // ancestor folder would recurse forever, so the canonical
-        // ancestor chain is checked in copy_dir.
-        let target_meta = fs::metadata(src)?;
-        if target_meta.is_dir() {
-            return copy_dir(src, dest, policy, state, ancestors);
+        // ancestor chain is checked in copy_dir. A broken link
+        // has no contents to copy: recreate the link itself
+        // (Unix) instead of failing the whole tree for it.
+        match fs::metadata(src) {
+            Ok(target_meta) if target_meta.is_dir() => {
+                return copy_dir(src, dest, policy, state, ancestors)
+            }
+            Ok(target_meta) if target_meta.is_file() => {
+                return copy_file(src, dest, policy == ConflictPolicy::Overwrite, state)
+            }
+            Ok(_) => {
+                return Err(OpError::InvalidInput(format!(
+                    "unsupported special file: {}",
+                    src.display()
+                )))
+            }
+            Err(_) => return copy_broken_link(src, dest, policy, state),
         }
-        return copy_file(src, dest, policy == ConflictPolicy::Overwrite, state);
     }
     if meta.is_dir() {
         copy_dir(src, dest, policy, state, ancestors)
-    } else {
+    } else if meta.is_file() {
         copy_file(src, dest, policy == ConflictPolicy::Overwrite, state)
+    } else {
+        Err(OpError::InvalidInput(format!(
+            "unsupported special file: {}",
+            src.display()
+        )))
     }
+}
+
+/// Recreate a broken symlink at the destination. Only Unix can
+/// do this unprivileged and type-agnostically; elsewhere it is
+/// an honest per-item failure (aggregated by the caller), never
+/// a silent skip.
+#[cfg(unix)]
+fn copy_broken_link(
+    src: &Path,
+    dest: &Path,
+    policy: ConflictPolicy,
+    state: &mut ProgressState,
+) -> OpResult<()> {
+    let target = fs::read_link(src)?;
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            return Err(OpError::InvalidInput(format!(
+                "destination is a folder: {}",
+                dest.display()
+            )));
+        }
+        if policy != ConflictPolicy::Overwrite {
+            return Err(OpError::Conflict(dest.to_path_buf()));
+        }
+        fs::remove_file(dest)?;
+    }
+    std::os::unix::fs::symlink(&target, dest)?;
+    state.files_done += 1;
+    state.report(src);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn copy_broken_link(
+    src: &Path,
+    _dest: &Path,
+    _policy: ConflictPolicy,
+    _state: &mut ProgressState,
+) -> OpResult<()> {
+    Err(OpError::InvalidInput(format!(
+        "broken link cannot be recreated on this platform: {}",
+        src.display()
+    )))
 }
 
 fn copy_dir(
@@ -400,40 +613,80 @@ fn copy_dir(
             src.display()
         )));
     }
+    // Merging into an existing real folder is the Explorer
+    // behaviour; merging through a symlink or onto a file is
+    // not: the first writes outside the chosen destination,
+    // the second can only fail cryptically inside create_dir_all.
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            return Err(OpError::InvalidInput(format!(
+                "destination is a link, refusing to copy a folder through it: {}",
+                dest.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(OpError::InvalidInput(format!(
+                "destination is a file: {}",
+                dest.display()
+            )));
+        }
+    }
     fs::create_dir_all(dest)?;
     ancestors.push(canon);
+    // Continue past per-child failures: one unreadable, special,
+    // or conflicting item must not abandon the rest of the tree.
+    // Failures are recorded in the state and surfaced once, at
+    // the top, as a Partial/report. Cancellation still stops
+    // immediately.
+    let failures_before = state.total_failures;
     let mut result = Ok(());
     match fs::read_dir(src) {
         Ok(read) => {
             for item in read {
-                let step = (|| -> OpResult<()> {
-                    check_cancel(state.cancel)?;
-                    let item = item?;
-                    let child_dest = dest.join(item.file_name());
-                    // Per-child conflicts follow the same policy.
-                    match resolve_conflict(&child_dest, policy)? {
-                        Some(resolved) => {
-                            copy_recursive(&item.path(), &resolved, policy, state, ancestors)
-                        }
-                        None => {
-                            let skipped = measure(&item.path());
-                            state.files_done += skipped.files;
-                            state.bytes_done = state.bytes_done.saturating_add(skipped.bytes);
-                            state.report(&item.path());
-                            Ok(())
-                        }
+                let item = match item {
+                    Ok(item) => item,
+                    Err(e) => {
+                        state.record(src, &OpError::Io(e));
+                        continue;
                     }
-                })();
-                if let Err(e) = step {
+                };
+                if let Err(e) = check_cancel(state.cancel) {
                     result = Err(e);
                     break;
+                }
+                let child_src = item.path();
+                let child_dest = dest.join(item.file_name());
+                let step = match resolve_conflict(&child_dest, policy) {
+                    Ok(Some(resolved)) => {
+                        copy_recursive(&child_src, &resolved, policy, state, ancestors)
+                    }
+                    Ok(None) => {
+                        let skipped = measure(&child_src);
+                        state.files_done += skipped.files;
+                        state.bytes_done = state.bytes_done.saturating_add(skipped.bytes);
+                        state.report(&child_src);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                match step {
+                    Ok(()) => {}
+                    Err(OpError::Cancelled) => {
+                        result = Err(OpError::Cancelled);
+                        break;
+                    }
+                    // Already recorded by the nested copy_dir.
+                    Err(OpError::Partial { .. }) => {}
+                    Err(e) => state.record(&child_src, &e),
                 }
             }
         }
         Err(e) => result = Err(e.into()),
     }
+    if result.is_ok() && state.total_failures > failures_before {
+        result = Err(state.partial());
+    }
     ancestors.pop();
-    result?;
     // Folder mtime/permissions after children (writing children
     // bumps the folder time, so stamp last), best-effort.
     if let Ok(meta) = fs::metadata(src) {
@@ -451,12 +704,76 @@ fn copy_dir(
             }
         }
     }
-    Ok(())
+    result
 }
 
 /// Copy a file or folder tree to `dest` (the full destination path,
-/// including the new name). Returns the actual destination used, or
-/// `None` if skipped due to [`ConflictPolicy::Skip`].
+/// including the new name), attempting every item in the tree.
+/// Per-item failures (unreadable, special file, link cycle,
+/// conflict under `Fail`, too-deep nesting) are aggregated into
+/// the returned [`CopyReport`] while siblings still copy;
+/// cancellation and top-level problems (missing source, skip
+/// resolution) are errors. [`copy_path`] is the strict wrapper.
+pub fn copy_path_report(
+    src: &Path,
+    dest: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&OpProgress),
+) -> OpResult<CopyReport> {
+    if fs::symlink_metadata(src).is_err() {
+        return Err(OpError::NotFound(src.to_path_buf()));
+    }
+    let resolved = match resolve_conflict(dest, policy)? {
+        Some(p) => p,
+        None => {
+            return Ok(CopyReport {
+                destination: None,
+                files_copied: 0,
+                bytes_copied: 0,
+                failures: Vec::new(),
+                total_failures: 0,
+            })
+        }
+    };
+    if let Some(parent) = resolved.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    guard_not_self_or_descendant(src, &resolved, "copy")?;
+    let mut state = ProgressState {
+        totals: measure(src),
+        files_done: 0,
+        bytes_done: 0,
+        callback: progress,
+        cancel,
+        failures: Vec::new(),
+        total_failures: 0,
+    };
+    state.report(src);
+    match copy_recursive(src, &resolved, policy, &mut state, &mut Vec::new()) {
+        Ok(()) | Err(OpError::Partial { .. }) => {}
+        Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+        Err(e) => state.record(src, &e),
+    }
+    Ok(CopyReport {
+        destination: if fs::symlink_metadata(&resolved).is_ok() {
+            Some(resolved)
+        } else {
+            None
+        },
+        files_copied: state.files_done,
+        bytes_copied: state.bytes_done,
+        failures: state.failures,
+        total_failures: state.total_failures,
+    })
+}
+
+/// Strict [`copy_path_report`]: any per-item failure becomes
+/// [`OpError::Partial`] (successes stay in place). Returns the
+/// actual destination used, or `None` if skipped due to
+/// [`ConflictPolicy::Skip`].
 pub fn copy_path(
     src: &Path,
     dest: &Path,
@@ -464,29 +781,15 @@ pub fn copy_path(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&OpProgress),
 ) -> OpResult<Option<PathBuf>> {
-    if fs::symlink_metadata(src).is_err() {
-        return Err(OpError::NotFound(src.to_path_buf()));
+    let report = copy_path_report(src, dest, policy, cancel, progress)?;
+    if report.is_complete() {
+        Ok(report.destination)
+    } else {
+        Err(OpError::Partial {
+            failures: report.failures,
+            total_failures: report.total_failures,
+        })
     }
-    let resolved = match resolve_conflict(dest, policy)? {
-        Some(p) => p,
-        None => return Ok(None),
-    };
-    if let Some(parent) = resolved.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let mut state = ProgressState {
-        totals: measure(src),
-        files_done: 0,
-        bytes_done: 0,
-        callback: progress,
-        cancel,
-    };
-    state.report(src);
-    guard_not_self_or_descendant(src, &resolved, "copy")?;
-    copy_recursive(src, &resolved, policy, &mut state, &mut Vec::new())?;
-    Ok(Some(resolved))
 }
 
 /// Move a file or folder. Uses rename when possible; falls back to
@@ -600,14 +903,159 @@ pub fn move_path(
     }
 }
 
-/// Permanently delete a file or folder tree.
+/// Permanently delete a file or folder tree, attempting every
+/// item: failures are aggregated into [`DeleteReport`] while
+/// siblings still delete. Symlinks are removed as links, never
+/// followed. Folders inside the tree that lack owner write
+/// permission get it added (best-effort, only within the tree
+/// being deleted) so a copied read-only tree can still be
+/// removed; the tree root's parent is never modified.
+/// Cancellation stops between items and is an error, with the
+/// already-deleted prefix honestly gone.
+pub fn delete_path_report(path: &Path, cancel: &AtomicBool) -> OpResult<DeleteReport> {
+    guard_not_root(path, "delete")?;
+    delete_impl(path, cancel)
+}
+
+/// Strict [`delete_path_report`]: any per-item failure becomes
+/// [`OpError::Partial`].
 pub fn delete_path(path: &Path, cancel: &AtomicBool) -> OpResult<()> {
     guard_not_root(path, "delete")?;
+    let report = delete_impl(path, cancel)?;
+    if report.is_complete() {
+        Ok(())
+    } else {
+        Err(OpError::Partial {
+            failures: report.failures,
+            total_failures: report.total_failures,
+        })
+    }
+}
+
+fn delete_impl(path: &Path, cancel: &AtomicBool) -> OpResult<DeleteReport> {
     if fs::symlink_metadata(path).is_err() {
         return Err(OpError::NotFound(path.to_path_buf()));
     }
     check_cancel(cancel)?;
-    remove_any(path)
+    let mut report = DeleteReport {
+        removed: 0,
+        failures: Vec::new(),
+        total_failures: 0,
+    };
+    // Iterative post-order: recursion depth is not bounded by
+    // tree depth, and a failure in one branch cannot strand
+    // the rest of the stack.
+    let mut stack: Vec<(PathBuf, bool)> = vec![(path.to_path_buf(), false)];
+    while let Some((item, expanded)) = stack.pop() {
+        check_cancel(cancel)?;
+        let meta = match fs::symlink_metadata(&item) {
+            Ok(m) => m,
+            // Raced with another deleter: already gone is the
+            // requested end state.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                report.removed += 1;
+                continue;
+            }
+            Err(e) => {
+                record_failure(
+                    &mut report.failures,
+                    &mut report.total_failures,
+                    &item,
+                    e.to_string(),
+                );
+                continue;
+            }
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            if !expanded {
+                make_owner_writable(&item);
+                stack.push((item.clone(), true));
+                match fs::read_dir(&item) {
+                    Ok(read) => {
+                        for child in read {
+                            match child {
+                                Ok(child) => stack.push((child.path(), false)),
+                                Err(e) => record_failure(
+                                    &mut report.failures,
+                                    &mut report.total_failures,
+                                    &item,
+                                    e.to_string(),
+                                ),
+                            }
+                        }
+                    }
+                    Err(e) => record_failure(
+                        &mut report.failures,
+                        &mut report.total_failures,
+                        &item,
+                        e.to_string(),
+                    ),
+                }
+            } else {
+                match fs::remove_dir(&item) {
+                    Ok(()) => report.removed += 1,
+                    Err(e) => record_failure(
+                        &mut report.failures,
+                        &mut report.total_failures,
+                        &item,
+                        e.to_string(),
+                    ),
+                }
+            }
+        } else {
+            match remove_file_retry(&item) {
+                Ok(()) => report.removed += 1,
+                Err(e) => record_failure(
+                    &mut report.failures,
+                    &mut report.total_failures,
+                    &item,
+                    e.to_string(),
+                ),
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Add owner rwx to a folder inside a tree being deleted, only
+/// when missing, best-effort (a folder owned by someone else
+/// keeps its mode and its children fail into the report).
+#[cfg(unix)]
+fn make_owner_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(dir) {
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_owner_writable(_dir: &Path) {}
+
+fn remove_file_retry(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Windows refuses to delete read-only files; clearing
+            // the attribute on a file being deleted is the
+            // Explorer behaviour. Elsewhere the error stands.
+            #[cfg(windows)]
+            {
+                if let Ok(meta) = fs::metadata(path) {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        if fs::set_permissions(path, perms).is_ok() {
+                            return fs::remove_file(path);
+                        }
+                    }
+                }
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Refuse whole-filesystem targets: a path with no file name and
@@ -634,13 +1082,16 @@ fn guard_not_root(path: &Path, verb: &str) -> OpResult<()> {
 }
 
 fn remove_any(path: &Path) -> OpResult<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        fs::remove_dir_all(path)?;
+    let cancel = AtomicBool::new(false);
+    let report = delete_impl(path, &cancel)?;
+    if report.is_complete() {
+        Ok(())
     } else {
-        fs::remove_file(path)?;
+        Err(OpError::Partial {
+            failures: report.failures,
+            total_failures: report.total_failures,
+        })
     }
-    Ok(())
 }
 
 /// Whether two paths name the same filesystem object (the
@@ -1536,5 +1987,199 @@ mod tests {
             .contains(&format!("b{}", MAX_UNDO_ACTIONS + 24)));
         assert_eq!(stack.redo_depth(), 0);
         assert!(stack.peek_redo().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_aggregates_special_file_failure_and_copies_siblings() {
+        let dir = TempDir::new("copyaggregate");
+        dir.write("src/good1.txt", b"one");
+        dir.write("src/sub/good2.txt", b"two");
+        // A unix socket is a special file: copying must report it,
+        // not hang opening it or abandon the rest of the tree.
+        let _sock = std::os::unix::net::UnixListener::bind(dir.path().join("src/sock")).unwrap();
+        let dest = dir.path().join("dst");
+        let report = copy_path_report(
+            &dir.path().join("src"),
+            &dest,
+            ConflictPolicy::Fail,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(!report.is_complete());
+        assert_eq!(report.total_failures, 1, "{:?}", report.failures);
+        assert!(report.failures[0].path.ends_with("sock"));
+        assert!(report.failures[0].message.contains("special file"));
+        assert_eq!(report.files_copied, 2);
+        assert_eq!(fs::read(dest.join("good1.txt")).unwrap(), b"one");
+        assert_eq!(fs::read(dest.join("sub/good2.txt")).unwrap(), b"two");
+        // Strict wrapper surfaces the same aggregation as Partial.
+        let dest2 = dir.path().join("dst2");
+        match copy_path(
+            &dir.path().join("src"),
+            &dest2,
+            ConflictPolicy::Fail,
+            &no_cancel(),
+            &mut |_| {},
+        ) {
+            Err(OpError::Partial { total_failures, .. }) => assert_eq!(total_failures, 1),
+            other => panic!("expected Partial, got {other:?}"),
+        }
+        assert!(dest2.join("good1.txt").exists(), "siblings still copied");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_broken_symlink_recreates_link_and_siblings() {
+        let dir = TempDir::new("copybrokenlink");
+        dir.write("src/good.txt", b"g");
+        std::os::unix::fs::symlink("no/such/target", dir.path().join("src/dangling")).unwrap();
+        let dest = dir.path().join("dst");
+        let report = copy_path_report(
+            &dir.path().join("src"),
+            &dest,
+            ConflictPolicy::Fail,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(report.is_complete(), "{:?}", report.failures);
+        assert_eq!(
+            fs::read_link(dest.join("dangling")).unwrap(),
+            PathBuf::from("no/such/target")
+        );
+        assert_eq!(fs::read(dest.join("good.txt")).unwrap(), b"g");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_link_cycle_copies_rest_and_reports_cycle() {
+        // Regression: measurement used to follow the loop forever
+        // before the copy's ancestor guard could run.
+        let dir = TempDir::new("copycycleaggregate");
+        dir.write("src/one.txt", b"1");
+        dir.write("src/sub/two.txt", b"2");
+        std::os::unix::fs::symlink(dir.path().join("src"), dir.path().join("src/loop")).unwrap();
+        let dest = dir.path().join("dst");
+        let mut totals = Vec::new();
+        let report = copy_path_report(
+            &dir.path().join("src"),
+            &dest,
+            ConflictPolicy::Fail,
+            &no_cancel(),
+            &mut |p| totals.push(p.files_total),
+        )
+        .unwrap();
+        assert_eq!(report.total_failures, 1, "{:?}", report.failures);
+        assert!(report.failures[0].message.contains("ancestor"));
+        assert_eq!(fs::read(dest.join("one.txt")).unwrap(), b"1");
+        assert_eq!(fs::read(dest.join("sub/two.txt")).unwrap(), b"2");
+        assert!(
+            totals.iter().all(|t| *t <= 3),
+            "measured totals must stay finite: {totals:?}"
+        );
+    }
+
+    #[test]
+    fn copy_too_deep_tree_reports_once_not_per_level() {
+        let dir = TempDir::new("copydeep");
+        let mut deep = dir.path().join("src");
+        for _ in 0..(MAX_TREE_DEPTH + 8) {
+            deep = deep.join("d");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("bottom.txt"), b"b").unwrap();
+        dir.write("src/top.txt", b"t");
+        let dest = dir.path().join("dst");
+        let report = copy_path_report(
+            &dir.path().join("src"),
+            &dest,
+            ConflictPolicy::Fail,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.total_failures, 1, "{:?}", report.failures);
+        assert!(report.failures[0].message.contains("too deep"));
+        assert_eq!(fs::read(dest.join("top.txt")).unwrap(), b"t");
+    }
+
+    #[test]
+    fn copy_dir_onto_file_and_through_link_refused() {
+        let dir = TempDir::new("copydironto");
+        dir.write("src/one.txt", b"1");
+        let file_dest = dir.write("afile", b"x");
+        let report = copy_path_report(
+            &dir.path().join("src"),
+            &file_dest,
+            ConflictPolicy::Overwrite,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.total_failures, 1);
+        assert!(report.failures[0].message.contains("destination is a file"));
+        assert_eq!(fs::read(&file_dest).unwrap(), b"x", "file untouched");
+        #[cfg(unix)]
+        {
+            let real = dir.mkdir("real");
+            std::os::unix::fs::symlink(&real, dir.path().join("linkdest")).unwrap();
+            let report = copy_path_report(
+                &dir.path().join("src"),
+                &dir.path().join("linkdest"),
+                ConflictPolicy::Overwrite,
+                &no_cancel(),
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(report.total_failures, 1);
+            assert!(report.failures[0].message.contains("destination is a link"));
+            assert!(
+                !real.join("one.txt").exists(),
+                "nothing written through link"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_report_counts_and_removes_tree_with_link() {
+        let dir = TempDir::new("deletereport");
+        dir.write("tree/a.txt", b"a");
+        dir.write("tree/sub/b.txt", b"b");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("tree/a.txt"), dir.path().join("tree/link"))
+            .unwrap();
+        let report = delete_path_report(&dir.path().join("tree"), &no_cancel()).unwrap();
+        assert!(report.is_complete(), "{:?}", report.failures);
+        // a.txt, b.txt, sub, tree (+ link on unix)
+        assert!(report.removed >= 4, "removed={}", report.removed);
+        assert!(!dir.path().join("tree").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_readonly_tree_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("deletereadonly");
+        dir.write("tree/sub/file.txt", b"x");
+        for rel in ["tree/sub", "tree"] {
+            fs::set_permissions(dir.path().join(rel), fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let report = delete_path_report(&dir.path().join("tree"), &no_cancel()).unwrap();
+        assert!(report.is_complete(), "{:?}", report.failures);
+        assert!(!dir.path().join("tree").exists());
+    }
+
+    #[test]
+    fn delete_cancelled_before_start_removes_nothing() {
+        let dir = TempDir::new("deletecancel");
+        dir.write("tree/a.txt", b"a");
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            delete_path_report(&dir.path().join("tree"), &cancel),
+            Err(OpError::Cancelled)
+        ));
+        assert!(dir.path().join("tree/a.txt").exists());
     }
 }

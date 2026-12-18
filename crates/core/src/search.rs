@@ -80,24 +80,40 @@ impl SearchIndex {
                     truncated = true;
                     break 'walk;
                 }
+                // DirEntry::metadata follows symlinks, so the
+                // old is_symlink check could never fire and a
+                // symlinked folder (including a link loop) was
+                // walked despite the documented no-follow rule.
+                // Decide dir-ness from the link itself; use the
+                // target only for a file link's size/date, and
+                // still index a broken link by name.
+                let link_type = match item.file_type() {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                };
                 let meta = match item.metadata() {
-                    Ok(m) => m,
+                    Ok(m) => Some(m),
+                    Err(_) if link_type.is_symlink() => None,
                     Err(_) => continue,
                 };
                 let path = item.path();
-                let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
+                let is_dir = link_type.is_dir();
                 self.entries.push(IndexEntry {
                     name: item.file_name().to_string_lossy().into_owned(),
                     extension: path
                         .extension()
                         .map(|e| e.to_string_lossy().to_ascii_lowercase())
                         .unwrap_or_default(),
-                    size: if is_dir { 0 } else { meta.len() },
+                    size: if is_dir {
+                        0
+                    } else {
+                        meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                    },
                     // Signed, like Entry: pre-1970 files keep
                     // their real date for dm: filters/sorting.
                     modified_unix: meta
-                        .modified()
-                        .ok()
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
                         .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
                             Ok(d) => d.as_secs() as i64,
                             Err(e) => -(e.duration().as_secs() as i64),
@@ -1421,5 +1437,29 @@ mod tests {
         let (results, truncated) = full.search_bounded("content:needle", usize::MAX, usize::MAX);
         assert_eq!(results.len(), 5);
         assert!(!truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_tree_does_not_follow_dir_links_and_indexes_broken_links() {
+        use crate::entry::testutil::TempDir;
+        let dir = TempDir::new("search-links");
+        dir.write("root/real.txt", b"r");
+        dir.write("outside/hidden.txt", b"h");
+        // Link loop back to the root plus a link out of the tree:
+        // neither may be walked (the loop previously recursed
+        // until the entry cap, the outside link leaked entries).
+        std::os::unix::fs::symlink(dir.path().join("root"), dir.path().join("root/loop")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside"), dir.path().join("root/escape"))
+            .unwrap();
+        std::os::unix::fs::symlink("gone/target", dir.path().join("root/dangling.txt")).unwrap();
+        let mut index = SearchIndex::new();
+        let added = index.add_tree(&dir.path().join("root"));
+        // real.txt, loop, escape, dangling.txt — links indexed by
+        // name, targets not walked.
+        assert_eq!(added, 4);
+        assert_eq!(index.search("dangling").len(), 1, "broken link findable");
+        assert!(index.search("hidden").is_empty(), "outside tree not leaked");
+        assert!(index.search("loop").iter().all(|e| !e.is_dir));
     }
 }

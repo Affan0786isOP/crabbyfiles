@@ -148,8 +148,9 @@ pub use opqueue::{
     OpJob, OpQueue, SMALL_FILE_THRESHOLD,
 };
 pub use ops::{
-    copy_path, delete_path, move_path, ConflictPolicy, OpError, OpProgress, OpResult, UndoAction,
-    UndoStack, MAX_UNDO_ACTIONS,
+    copy_path, copy_path_report, delete_path, delete_path_report, move_path, ConflictPolicy,
+    CopyReport, DeleteReport, OpError, OpFailure, OpProgress, OpResult, UndoAction, UndoStack,
+    MAX_RECORDED_FAILURES, MAX_TREE_DEPTH, MAX_UNDO_ACTIONS,
 };
 pub use permissions::{
     aggregate_modes, apply_bit_masks, apply_mode_batch, apply_uniform_mode, parse_octal_mode,
