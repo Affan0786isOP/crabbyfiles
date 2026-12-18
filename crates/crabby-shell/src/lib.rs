@@ -43,6 +43,7 @@ pub mod settings_color;
 pub mod settings_config_editor;
 pub mod settings_control_applets;
 pub mod settings_core;
+pub mod settings_deeplink;
 pub mod settings_devices;
 pub mod settings_display;
 pub mod settings_env;

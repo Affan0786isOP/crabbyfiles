@@ -45,7 +45,7 @@ only, the preview pane stays opaque paper in every theme.
 | Apps | Catalog only | 20 Crabby suite apps with keywords; launching needs Crabby Shell integration. |
 | Installed apps | Live / Not wired yet | OS enumeration (`src/installed_apps.rs`): Linux `.desktop` (XDG dirs incl. Flatpak/Snap exports, `NoDisplay`/`Hidden`/`OnlyShowIn` honored, `Exec=` reduced to the bare program name — arguments never stored), macOS `.app` bundles (`Info.plist` display name/bundle id, background `LSUIElement` skipped, binary-plist fallback to bundle name), Windows Start Menu `.lnk`/`.url` name-only (targets/URLs never read). Bounded (2,000 apps / 512 dirs / depth 4 / 256 KiB per entry), first-root-wins dedupe, control-char sanitized, truncation reported in the note. Enumeration never executes anything; launching still needs shell integration (`wired: false`). |
 | Files | Live scan / Live index / Demo data | Default: real bounded walk at startup: home `Documents`/`Downloads`/`Desktop` (or `--scan-root`), depth 3, 4000-entry cap, names + size + mtime only. With `--index` / `--index-cache PATH`: the persistent CrabbyFiles index (`src/file_search.rs` over `crabby-core`) — crawl once, cache validated against roots, mtime-pruned incremental update on reopen (full refresh also sees in-place edits), operator search (`ext:` `size:` `modified:`/`dm:` `path:` `name:` `kind:` `content:"phrase"`), ranked by name quality + content occurrences + recency with score breakdown, fuzzy fallback for plain typing, overlay caps 60k entries / 2k content docs with truncation reported in the provider note, progress + cooperative cancellation in the library API (cancelled refresh keeps the previous index). Saved searches (named queries) persist via `SavedSearchStore`. `--demo` swaps in a labelled fixture. Opening a file needs shell/CrabbyFiles integration. |
-| Settings | Catalog only | 13 settings pages with keywords (`wifi` → Network). No shell settings deep links yet. |
+| Settings | Catalog only | 21 settings pages with keywords (`wifi` → Network), each with a `crabby-settings://` deep link the shell resolves; overlay Enter explains until shell-hosted. |
 | Actions | Mixed | Theme switching and clear-recents are real inside the overlay (clear is undoable). Lock/sleep/restart/shut down/empty trash/screenshot/new folder/terminal-here are catalog-only. |
 | Calculator | Live | Own evaluator (`+ - * / % ^`, parens, postfix percent, `pi`/`e`, sqrt/abs/round/floor/ceil/ln/log10/sin/cos/tan); Enter copies the result via the platform clipboard. No units/variables — that is Crabby Calculator's job. |
 | Clipboard | Live store / Demo data / Not wired yet | With `--clipboard-store PATH`, real Crabby Clipboard history loaded once at startup via `crabby-clipboard`'s public load API (read-only, never saved back; corrupt/sensitive/duplicate drops reported by count in the provider note). Sensitive-looking entries are excluded at the provider boundary — no result field carries them and a secret-substring query matches nothing. Body-text token matching with provider rank hints; caps 50 (empty query) / 100 (query). Crabby Clipboard has no canonical default store path, so without the flag: no entries, labelled not wired. Demo entries under `--demo`; injected entries still accepted for host integration. No watcher: restart to refresh. |
@@ -135,7 +135,20 @@ data (decimal KB/MB and binary KiB/MiB kept distinct and
 labelled), speed, area, energy, and pressure. Currency is
 deliberately not converted: rates need a network source and a
 timestamp, so those queries stay ordinary search text, as do
-cross-dimension and malformed queries. Overlay provider wiring
-(offer the answer line above results, copy-on-Enter like the
-calculator path) is owed; parser/converter/formatter are
-complete and unit-tested standalone.
+cross-dimension and malformed queries. Wired (2026-12-18, chief lane 5): `UnitConversionProvider`
+in every provider assembly (demo/live/indexed), Calculator
+category, rank-hinted as an exact quick answer, copy-on-Enter
+copies the answer with its unit, preview shows long form,
+factor/affine rule, inverse and related units; `convert:` /
+`unit:` / `units:` scope prefixes, fractions (`1/2 inch in
+mm`) and scientific notation parse, agent execute rebuilds
+from the `convert:` id, and `explain_query` reports the
+conversion answer. Settings catalog expanded to 21 pages
+aligned with the shell's 16 categories, each carrying a
+`crabby-settings://<page>` deep link that the shell resolves
+(`crates/crabby-shell/src/settings_deeplink.rs`,
+`--open-settings=<link>` / `--settings-page=<slug>` opens
+Settings on that category; row-focus segment validated and
+scrolls that row into view via the registry deep link;
+unknown rows land on the category with an honest status). Overlay Enter for
+settings still explains until the shell hosts the overlay.

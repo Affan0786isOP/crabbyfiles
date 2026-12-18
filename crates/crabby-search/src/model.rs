@@ -814,6 +814,9 @@ const SCOPE_PREFIXES: &[(&str, Category)] = &[
     ("app:", Category::App),
     ("clip:", Category::Clipboard),
     ("calc:", Category::Calculator),
+    ("convert:", Category::Calculator),
+    ("units:", Category::Calculator),
+    ("unit:", Category::Calculator),
     ("set:", Category::Setting),
     ("act:", Category::Action),
 ];
@@ -851,11 +854,13 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
             // Calculator scope keeps the `=` marker so a bare
             // `calc:12` still answers (a bare number is
             // otherwise not treated as math).
-            let text = if *cat == Category::Calculator && !rest.starts_with('=') {
-                format!("={rest}")
-            } else {
-                rest.to_string()
-            };
+            let is_conversion_scope = matches!(*prefix, "convert:" | "units:" | "unit:");
+            let text =
+                if *cat == Category::Calculator && !is_conversion_scope && !rest.starts_with('=') {
+                    format!("={rest}")
+                } else {
+                    rest.to_string()
+                };
             return ParsedQuery {
                 text,
                 scope: Some(*cat),
@@ -1086,6 +1091,7 @@ impl Engine {
             // Calculator items are query-shaped; their id encodes
             // the expression so execute can rebuild them.
             .or_else(|| crate::providers::calculator_item_from_id(id))
+            .or_else(|| crate::providers::conversion_item_from_id(id))
     }
 }
 

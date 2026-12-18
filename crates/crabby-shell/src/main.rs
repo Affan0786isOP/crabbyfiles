@@ -10468,6 +10468,7 @@ fn main() {
     }
     let mut arg_view: Option<View> = None;
     let mut layer_taskbar_flag = false;
+    let mut arg_settings: Option<crabby_shell::settings_deeplink::SettingsDeepLink> = None;
     for arg in &args {
         match arg.as_str() {
             "--layer-taskbar" => layer_taskbar_flag = true,
@@ -10478,6 +10479,21 @@ fn main() {
             _ => {
                 if let Some(name) = arg.strip_prefix("--view=") {
                     arg_view = view_from_name(name);
+                }
+                if let Some(link) = arg
+                    .strip_prefix("--open-settings=")
+                    .or_else(|| arg.strip_prefix("--settings-page="))
+                {
+                    match crabby_shell::settings_deeplink::parse_settings_deeplink(link) {
+                        Ok(parsed) => {
+                            arg_settings = Some(parsed);
+                            arg_view = Some(View::Control);
+                        }
+                        Err(e) => {
+                            eprintln!("crabby-shell: {e}");
+                            std::process::exit(2);
+                        }
+                    }
                 }
             }
         }
@@ -10490,6 +10506,23 @@ fn main() {
         })
         .unwrap_or(View::Desktop);
     let mut shell = Shell::new(view);
+    if let Some(link) = arg_settings {
+        // Deep link wins over CRABBY_SETTINGS_CATEGORY. A row
+        // segment focuses that row through the registry deep
+        // link (scrolls it into view); an unknown row still
+        // lands on the category with an honest status.
+        shell.category = link.category;
+        if let Some(row) = &link.row {
+            let registry_link = format!("settings://{}/{row}", link.slug);
+            if !shell.open_settings_link(&registry_link) {
+                shell.category = link.category;
+                shell.status = format!(
+                    "Opened {}; row '{row}' was not found on that page",
+                    link.category.label()
+                );
+            }
+        }
+    }
     let text = Text::load();
 
     if std::env::var("CRABBY_SHELL_RENDER").is_ok() {
