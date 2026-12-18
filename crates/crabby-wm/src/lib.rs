@@ -6,6 +6,12 @@
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! renders the model on the shared Crabby UI engine.
+//! `shell` adds the shell-depth layer: an accessibility /
+//! focus-order tree over workspaces, monitors, windows and
+//! the task switcher, display-text sanitisation for
+//! app/persisted names, and identifier-free validation
+//! diagnostics; hostile geometry and restored state are
+//! clamped/repaired rather than panicked on.
 //!
 //! Honest limits: `ewmh` lists real windows read-only from an
 //! X11/EWMH window manager and syncs them into the model;
@@ -26,10 +32,12 @@ pub mod model;
 pub mod persist;
 pub use crabby_suite_ui::png;
 pub mod probe;
+pub mod shell;
 pub mod shortcuts;
 
 pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, MonitorView, WindowView, WorkspaceView,
+    MAX_AUDIT_ENTRIES,
 };
 pub use ewmh::{
     list_windows as ewmh_list_windows, sync_into as ewmh_sync_into, EwmhSnapshot, EwmhWindow,
@@ -49,6 +57,11 @@ pub use persist::{
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use probe::{probe_host, SessionKind, SessionProbe};
+pub use shell::{
+    accessibility_tree, diagnose, initial_focus, is_clean_label, is_healthy, next_focus,
+    sanitize_display_text, task_switcher_tree, AccessNode, AccessRole, Diagnostic,
+    DiagnosticSeverity, MAX_ACCESS_NODES, MAX_LABEL_CHARS,
+};
 pub use shortcuts::{Chord, ShortcutRegistry, WmAction};
 
 /// Wall-clock Unix seconds.

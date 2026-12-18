@@ -46,7 +46,17 @@ cargo run --manifest-path crates/crabby-wm/Cargo.toml -- --view overview --rende
   policies, directional focus, Alt-Tab session, demo desktop.
 - `src/shortcuts.rs` — chord parse/format, registry, defaults.
 - `src/probe.rs` — honest host readout + control-path notes.
-- `src/agent.rs` — deny-by-default semantic agent API + audit.
+- `src/shell.rs` — shell-depth layer: accessibility/focus-order
+  tree (workspaces, monitors, windows in MRU order, task
+  switcher), display-text sanitisation for app/persisted names,
+  and identifier-free validation diagnostics. Hostile geometry
+  and restored session state are clamped/repaired, never
+  panicked on; titles are announced sanitised and capped, and
+  window contents are never exposed.
+- `src/agent.rs` — deny-by-default semantic agent API + bounded
+  audit; read-gated accessibility tree/diagnostics, and a
+  generic `attempt_action` dispatch that refuses every
+  mutating/unknown verb (typed permission-gated methods only).
 - `src/main.rs` — GUI demo: tiling canvas, workspace overview,
   Alt-Tab overlay, opaque close-confirmation dialog.
 - `src/chrome.rs`, `src/png.rs` — suite chrome/palette and PNG
