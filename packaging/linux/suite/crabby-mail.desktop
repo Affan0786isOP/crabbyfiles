@@ -8,6 +8,5 @@ Exec=crabby-mail
 Icon=crabby-mail
 Terminal=false
 Categories=Network;
-MimeType=message/rfc822;application/mbox;
 Keywords=crabby;email;inbox;messages;imap;smtp;send;receive;
 StartupNotify=true
