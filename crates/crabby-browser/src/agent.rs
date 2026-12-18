@@ -64,6 +64,7 @@
 //! Library facade only, not a network service or MCP endpoint;
 //! see README.
 
+use crate::download_queue::{plan_download_queue, QueueCandidate, QueuePolicy, QueuePriority};
 use crate::import_export::{
     plan_export, plan_import, ExportFormat, ExportPolicy, ImportPolicy, ImportTarget,
 };
@@ -353,6 +354,35 @@ pub struct PermissionPlanView {
     pub expires_unix: Option<u64>,
     pub would_consume_one_time: bool,
     pub default_prompt_option: Option<&'static str>,
+}
+
+/// Download-queue plan as an agent sees it (Leap-13):
+/// counts, slots and budgets only. URLs/filenames of planned
+/// downloads are never returned, and planning starts nothing;
+/// starting a download stays the confirmed `start_download`
+/// act (executables therefore plan as held here).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DownloadQueuePlanView {
+    pub candidates: usize,
+    pub start_now: usize,
+    pub keep_active: usize,
+    pub restart_stalled: usize,
+    pub waiting: usize,
+    pub held: usize,
+    pub terminal: usize,
+    pub duplicates_held: usize,
+    pub executables_held: usize,
+    pub renamed_targets: usize,
+    pub slots_used: usize,
+    pub slots_total: usize,
+    pub hosts_running: usize,
+    pub remaining_known_bytes: u64,
+    pub unknown_size: usize,
+    pub disk_committed_bytes: u64,
+    pub bandwidth_allocated_bps: u64,
+    pub bandwidth_cap_bps: Option<u64>,
+    pub next_retry_at: Option<i64>,
+    pub running_eta_secs: Option<u64>,
 }
 
 pub struct AgentApi {
@@ -1167,6 +1197,13 @@ impl AgentApi {
             info(
                 "plan_site_permission",
                 "Resolve what a site permission request would do (outcome and source; one-time decisions peeked, not consumed)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_download_queue",
+                "Dry-run the download queue schedule (caps, budgets, backoff); counts only, nothing started",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -3086,6 +3123,92 @@ impl AgentApi {
         })
     }
 
+    /// Dry-run the download-queue schedule over the current
+    /// download list (Leap-13): concurrency/per-host caps,
+    /// priority aging, bandwidth/disk budgets, retry backoff,
+    /// stall restart and duplicate holds, as counts only.
+    /// Read-gated and audited; nothing is started, paused or
+    /// renamed -- execution stays with the GUI and the
+    /// confirmed `start_download`/`retry_download` verbs.
+    /// The facade has no progress/throughput signals, so
+    /// stall detection does not engage here; the GUI host
+    /// supplies those through `download_queue` directly.
+    pub fn plan_download_queue(
+        &mut self,
+        max_concurrent: usize,
+        max_per_host: usize,
+        bandwidth_cap_bps: Option<u64>,
+        now: i64,
+    ) -> Result<DownloadQueuePlanView, String> {
+        if let Err(reason) = self.read_gate() {
+            self.log(
+                now,
+                "plan_download_queue",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        let candidates: Vec<QueueCandidate> = self
+            .downloads
+            .items()
+            .iter()
+            .map(|d| {
+                QueueCandidate::from_download(
+                    d,
+                    QueuePriority::Normal,
+                    i64::try_from(d.started).unwrap_or(i64::MAX),
+                )
+            })
+            .collect();
+        let policy = QueuePolicy {
+            max_concurrent,
+            max_per_host,
+            bandwidth_cap_bps,
+            ..QueuePolicy::default()
+        };
+        let plan = plan_download_queue(&candidates, &policy, now);
+        let summary = plan.summary;
+        self.log(
+            now,
+            "plan_download_queue",
+            format!(
+                "dry-run queue: {} candidate(s), {} start, {} waiting, {} held, {}/{} slots",
+                summary.candidates,
+                summary.start_now,
+                summary.waiting,
+                summary.held,
+                summary.slots_used,
+                summary.slots_total,
+            ),
+            true,
+            "read-only",
+        );
+        Ok(DownloadQueuePlanView {
+            candidates: summary.candidates,
+            start_now: summary.start_now,
+            keep_active: summary.keep_active,
+            restart_stalled: summary.restart_stalled,
+            waiting: summary.waiting,
+            held: summary.held,
+            terminal: summary.terminal,
+            duplicates_held: summary.duplicates_held,
+            executables_held: summary.executables_held,
+            renamed_targets: summary.renamed_targets,
+            slots_used: summary.slots_used,
+            slots_total: summary.slots_total,
+            hosts_running: summary.hosts_running,
+            remaining_known_bytes: summary.remaining_known_bytes,
+            unknown_size: summary.unknown_size,
+            disk_committed_bytes: summary.disk_committed_bytes,
+            bandwidth_allocated_bps: summary.bandwidth_allocated_bps,
+            bandwidth_cap_bps: summary.bandwidth_cap_bps,
+            next_retry_at: summary.next_retry_at,
+            running_eta_secs: summary.running_eta_secs,
+        })
+    }
+
     // ---- memory saver (Leap-11) ----
     // Status/planning are counts and estimates only. Discard
     // and restore are ordinary confirmed control (reversible).
@@ -4334,6 +4457,12 @@ mod tests {
         assert!(!find("plan_history_import").allowed);
         assert!(find("plan_library_export").allowed);
         assert!(find("plan_site_permission").allowed);
+        assert!(find("plan_download_queue").allowed);
+        // Queue planning is counts-only and starts nothing.
+        let queue = api.plan_download_queue(4, 2, None, now).unwrap();
+        assert_eq!(queue.candidates, 0);
+        assert_eq!(queue.start_now, 0);
+        assert_eq!(queue.slots_total, 4);
 
         // History grant unlocks history planning/export counts.
         let mut api = demo_api(AgentPermissions {
@@ -4358,7 +4487,8 @@ mod tests {
         assert!(api
             .plan_site_permission("https://meet.example", "camera", None, false, now)
             .is_err());
-        assert_eq!(api.audit().len(), 3);
+        assert!(api.plan_download_queue(4, 2, None, now).is_err());
+        assert_eq!(api.audit().len(), 4);
         assert!(api.audit().iter().all(|e| !e.ok));
     }
 }

@@ -58,7 +58,12 @@
 //! history/bookmarks import-export planner (Netscape HTML +
 //! JSON format detection, canonical-URL dedupe, folder-tree
 //! merge, conflict policies, dry-run report, gated
-//! bookmarklets) and [`permission_planner`] the per-site
+//! bookmarklets), [`download_queue`] the Leap-13
+//! download-queue planner (concurrency/per-host caps,
+//! priority aging, bandwidth/disk budgets, retry backoff,
+//! stall restart, duplicate/filename de-collision) above
+//! the single-download state machine, and
+//! [`permission_planner`] the per-site
 //! permission planner above the Leap-9 store (strict origin
 //! canonicalisation, one-time allow/block, opt-in parent
 //! inheritance, embedded/gesture restrictions, deny-by-default
@@ -69,6 +74,7 @@
 
 pub mod agent;
 pub mod autofill;
+pub mod download_queue;
 pub mod downloads;
 pub mod engine;
 pub mod forms;
@@ -105,6 +111,16 @@ pub use agent::{
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
     FieldKind, FillDecision, PlannedFill,
+};
+pub use download_queue::{
+    allocate_bandwidth, canonical_queue_url, de_collide_filename, effective_tier,
+    plan_download_queue, queue_host, retry_backoff_secs, HoldReason, PlannedDownload,
+    QueueCandidate, QueueDecisionKind, QueuePlan, QueuePolicy, QueuePriority, QueueSummary,
+    ResumeKind, WaitReason, DEFAULT_AGING_STEP_SECS, DEFAULT_DISK_RESERVE_BYTES,
+    DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_PER_HOST, DEFAULT_MIN_SHARE_BPS, DEFAULT_RETRY_BASE_SECS,
+    DEFAULT_RETRY_MAX_SECS, DEFAULT_STALL_AFTER_SECS, DEFAULT_UNKNOWN_SIZE_ALLOWANCE,
+    MAX_BANDWIDTH_CAP_BPS, MAX_CONCURRENT, MAX_PER_HOST, MAX_QUEUE_CANDIDATES, MAX_RETRY_SECS,
+    MAX_STALL_AFTER_SECS, MIN_CONCURRENT, MIN_PER_HOST,
 };
 pub use downloads::{
     decide as decide_download, downloads_dir, is_executable_name, parse_content_disposition,
