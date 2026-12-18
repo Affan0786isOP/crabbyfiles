@@ -653,16 +653,50 @@ fn read_snapshot_info(path: &Path) -> String {
     String::from_utf8(buf).unwrap_or_default()
 }
 
+/// Bounds for snapshot-store listings: a planted huge directory
+/// must not exhaust memory or stall detection by sheer entry
+/// count. Real timeshift/snapper stores hold far fewer entries.
+const MAX_STORE_ENTRIES_SCANNED: usize = 8192;
+const MAX_STORE_SUBDIRS: usize = 4096;
+const MAX_SNAPPER_CONFIGS: usize = 256;
+
 fn list_subdirs(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+    list_subdirs_capped(path, MAX_STORE_ENTRIES_SCANNED, MAX_STORE_SUBDIRS)
+}
+
+fn list_subdirs_capped(
+    path: &Path,
+    max_scanned: usize,
+    max_collected: usize,
+) -> Result<Vec<PathBuf>, std::io::Error> {
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(path)? {
+    // Cap during iteration, not after collecting: collecting
+    // first is exactly the unbounded allocation being refused.
+    for entry in std::fs::read_dir(path)?.take(max_scanned) {
         let entry = entry?;
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             out.push(entry.path());
+            if out.len() >= max_collected {
+                break;
+            }
         }
     }
     out.sort();
     Ok(out)
+}
+
+/// Snapper config names, bounded the same way: only the first
+/// `MAX_SNAPPER_CONFIGS` names are kept for the status detail.
+fn snapper_config_names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.take(MAX_STORE_ENTRIES_SCANNED)
+                .filter_map(|e| e.ok())
+                .take(MAX_SNAPPER_CONFIGS)
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
@@ -758,13 +792,7 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
 
 fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
     let exe = find_in_path("snapper");
-    let config_names: Vec<String> = std::fs::read_dir("/etc/snapper/configs")
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    let config_names = snapper_config_names(Path::new("/etc/snapper/configs"));
     let store = Path::new("/.snapshots");
     let mut denied = false;
     let mut readable = false;
@@ -2693,6 +2721,32 @@ mod tests {
                 .success());
             assert_eq!(super::read_snapshot_info(&fifo), "");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_listings_are_bounded_during_iteration() {
+        let dir = std::env::temp_dir().join(format!("crabby-listbounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..20 {
+            std::fs::create_dir_all(dir.join(format!("snap{i:02}"))).unwrap();
+            std::fs::write(dir.join(format!("file{i:02}")), "x").unwrap();
+        }
+        // Collected cap honoured; result still sorted.
+        let capped = super::list_subdirs_capped(&dir, 8192, 5).unwrap();
+        assert_eq!(capped.len(), 5);
+        let mut sorted = capped.clone();
+        sorted.sort();
+        assert_eq!(capped, sorted);
+        // Scanned cap honoured: scanning 3 entries can collect
+        // at most 3 subdirs however many exist.
+        assert!(super::list_subdirs_capped(&dir, 3, 4096).unwrap().len() <= 3);
+        // Uncapped-shape call still lists every subdir, no files.
+        assert_eq!(super::list_subdirs(&dir).unwrap().len(), 20);
+        // Snapper config names are capped too.
+        let names = super::snapper_config_names(&dir);
+        assert_eq!(names.len(), 40.min(super::MAX_SNAPPER_CONFIGS));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
