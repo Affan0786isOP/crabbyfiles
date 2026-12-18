@@ -167,11 +167,123 @@ Mapping onto schemes without changing the verb catalog:
   the transport and are unaffected by the mapping — which is
   exactly why the verb catalog does not change.
 
-Next dated step for Track A: questions 3–4 (RedoxFS semantics
-vs. Crabby file-operation invariants; device-class support),
-answered the same way, plus a human decision on whether the
-shell-as-Orbital-client shape is acceptable at all. Still
-documentation-only; no code, no upstream contact.
+### Track A questions 3–4, answered from Redox docs (2026-12-18)
+
+Sources, same method and caveat as questions 1–2 (Redox's own
+book at doc.redox-os.org, read 2026-12-18, work-in-progress and
+sometimes outdated, no per-page dates): the RedoxFS page
+(`book/redoxfs.html` and its tooling/install sub-pages),
+Hardware Support (`book/hardware-support.html`), Schemes
+(`book/schemes.html`), and Boot Process
+(`book/boot-process.html`). No Redox code was read or run, and
+nothing here is a port or support claim.
+
+**Q3 — RedoxFS vs. Crabby file-operation invariants.** RedoxFS
+is Redox's default filesystem, ZFS-inspired and adapted to the
+microkernel design (an earlier read-only ZFS driver was
+abandoned as too monolithic). Documented current features:
+copy-on-write, data/metadata checksums, transparent (whole-
+disk, bootloader-supported) encryption, standard Unix file
+attributes, and very large file/count limits; it also runs on
+Linux via FUSE, and its tooling (`redoxfs-mkfs`, `redoxfs-ar`,
+`redoxfs-resize`, `redoxfs-clone`) is documented as experimental
+in places ("please backup first" warnings on resize). The
+`redoxfs` daemon serves it as the `file:` scheme, set as the
+default path handler at boot. What the pages read do **not**
+document: rename atomicity/durability semantics, fsync
+guarantees, extended attributes, ACLs, hard/symbolic link
+semantics, sparse files, reflinks, snapshots as a user surface,
+case sensitivity, or filename encoding rules. Absence from the
+book is not evidence of absence from the code — it is the list
+a human would have to verify against RedoxFS itself before
+relying on any of it.
+
+Against the invariants Crabby actually leans on today:
+
+- **Atomic rename for state files** (write temp + rename +
+  fsync, used across settings, clipboard persistence,
+  notifications, terminal/task-manager config, store
+  transactions). This is Crabby's single most load-bearing
+  filesystem assumption, and it is exactly the one the book
+  does not state. Copy-on-write plus checksums make crash
+  consistency plausible, but plausible is not documented: until
+  a human verifies rename-over-existing atomicity and fsync
+  durability on RedoxFS, every Crabby state writer is
+  unverified on Redox, not ported. Portable invariant,
+  unproven substrate.
+- **Trash** (move-to-trash with restore metadata, collision
+  handling, cross-device fallback). Trash is Crabby-side logic
+  over rename/copy/delete, so it ports as logic; its weak
+  points are the same rename semantics above plus two
+  Linux-shaped assumptions: trash directories keyed to mount
+  points / device identity, and `.trashinfo`-style metadata
+  conventions. RedoxFS-as-`file:`-scheme has no documented
+  mount/device identity surface in the pages read, so the
+  per-volume trash placement rule would need a Redox-shaped
+  replacement, not a translation.
+- **Metadata** (mode/owner/times preserved on copy/extract/
+  restore; ownership and xattrs already honestly unrecorded in
+  backup — see `crates/crabby-backup/GAPS.md`). "Standard Unix
+  file attributes" covers the mode/owner/time core Crabby
+  preserves today, which is the portable part. Xattrs/ACLs are
+  undocumented on the Redox side and unrecorded on the Crabby
+  side, so nothing Crabby currently promises would be lost —
+  and nothing new could be promised either. The ext4/btrfs
+  assumptions in disguise are elsewhere: case-sensitive
+  filenames, arbitrary non-UTF-8 filename bytes, hard links
+  for dedup-style layouts, and `statfs`-shaped free-space
+  reporting. None is documented for RedoxFS in the pages read;
+  each is a verify-first item, and filename encoding is the
+  one most likely to bite a file manager.
+
+**Q4 — Device classes the suite surfaces vs. documented Redox
+support.** The book's Hardware Support table (read 2026-12-18)
+lists: CPU x86_64/i586, aarch64 and riscv64gc with limitations;
+ACPI, PCI, USB interfaces; storage IDE (PATA), SATA (AHCI),
+NVMe; video BIOS VESA, UEFI GOP, Intel GPU; sound Intel and
+Realtek chipsets; input PS/2 and USB keyboards/mice/touchpads;
+Ethernet Intel gigabit/10-gigabit and Realtek. The Schemes and
+Boot Process pages name the matching userspace drivers:
+`ided`/`ahcid`/`nvmed`/`virtio-blkd` (disk), `e1000d`/
+`rtl8168d` (network, with `smolnetd` for IP/TCP/UDP),
+`sb16d`/`ac97d`/`ihdad` plus `audiod` (sound), `inputd`/`ps2d`
+(input), `vesad`/`virtio-gpud` (display), `xhcid` and friends
+(USB), `acpid`/`pcid` (platform). Drivers are ordinary
+userspace daemons in restricted namespaces, spawned per
+detected hardware by `pcid-spawner`. The book also states
+driver implementations are complete for QEMU and only some
+real hardware platforms are known to work well, with a
+tested-computers list (`HARDWARE.md` in the Redox repo) as the
+authority — a table entry is a driver existing, not a machine
+working.
+
+Mapped to what Crabby surfaces: storage, wired Ethernet,
+basic audio out, keyboard/pointer input, and a framebuffer
+display all have a documented Redox counterpart, which covers
+a shell-plus-suite proof on QEMU or known-good hardware. The
+gaps are equally clear and mostly sit where Crabby's Leap 5–7
+surfaces are richest: no documented Wi-Fi (Crabby's network
+settings/quick-settings Wi-Fi surface would be model-only, as
+its Bluetooth surface already is), no documented Bluetooth
+stack, no GPU acceleration beyond Intel modesetting
+(`ihdgd`, Tiger Lake+) and firmware framebuffers (Q1), no
+documented printer/camera/sensor classes, and USB documented
+for input/HID and storage-adjacent drivers rather than the
+general device zoo Crabby's device manager enumerates on
+Linux. Power/thermal/battery reporting (UPower/`/sys` in the
+inventory below) has no documented Redox equivalent in the
+pages read. None of this blocks a research proof; all of it
+blocks calling the result a daily-driver OS, which is why
+Leap 9 stays last.
+
+Next dated step for Track A: no further book questions are
+queued — Q1–Q4 are answered as far as Redox's own
+documentation goes. What remains is human work: verify the Q3
+rename/fsync/filename items against RedoxFS itself, decide
+whether the shell-as-Orbital-client shape (Q1) is acceptable,
+and re-date this section when the book or a Redox release
+changes the answers. Still documentation-only; no code, no
+upstream contact.
 
 ## Interface inventory (to keep current)
 
@@ -231,10 +343,11 @@ Reading of the table (2026-12-18):
 - Zero-mention interfaces are the cheapest research win: a
   standing rule against adopting fanotify/io_uring/netlink/epoll
   without a measured need keeps the gap list from growing.
-- Track A questions 1–2 were answered from Redox's own
-  documentation on 2026-12-18 (section above); questions 3–4
-  are the next dated step, same method, human review before
-  anything graduates past research.
+- Track A questions 1–4 were answered from Redox's own
+  documentation on 2026-12-18 (sections above); what remains
+  is human verification (Q3 rename/fsync/filename semantics)
+  and the shell-shape decision (Q1), before anything graduates
+  past research.
 
 ## Evaluation gates
 
@@ -258,8 +371,8 @@ Research graduates to engineering only when all of these hold
 - No Redox port exists. No Rust-for-Linux contribution has been
   made. No kernel code of any kind is in this repository.
 - The dated interface inventory above was filled in from the
-  codebase on 2026-12-18, and Track A questions 1–2 (Orbital
-  contract, scheme-IPC mapping) were answered from Redox's own
-  book the same day. Next: Track A questions 3–4 (RedoxFS
-  semantics, device-class support) — documentation-only, safe
-  to do while earlier leaps finish.
+  codebase on 2026-12-18, and Track A questions 1–4 (Orbital
+  contract, scheme-IPC mapping, RedoxFS semantics, device-class
+  support) were answered from Redox's own book the same day.
+  Next is human verification, not more book research —
+  documentation-only, safe to do while earlier leaps finish.
