@@ -43,6 +43,7 @@ name: Packaging
 on:
   push:
     paths:
+      - ".gitattributes"
       - "packaging/**"
       - "crates/*/Cargo.toml"
       - "crates/*/src/main.rs"
@@ -78,6 +79,7 @@ on:
       - "docs/DEPENDENCY_AUDIT.md"
   pull_request:
     paths:
+      - ".gitattributes"
       - "packaging/**"
       - "crates/*/Cargo.toml"
       - "crates/*/src/main.rs"
