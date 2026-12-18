@@ -3738,7 +3738,8 @@ fn main() -> ExitCode {
                 _ => return usage(),
             };
             let mut execute = false;
-            let mut timeout_secs: u64 = 0;
+            let mut timeout_secs: Option<u64> = None;
+            let mut client_seen = false;
             let mut client_dir: Option<PathBuf> = None;
             let mut tmpfiles_dir: Option<PathBuf> = None;
             let mut config_user: Option<String> = None;
@@ -3790,17 +3791,22 @@ fn main() -> ExitCode {
                         }
                         let Some(v) = value(&i) else { return usage() };
                         if flag == "--client" {
+                            if client_seen {
+                                eprintln!("--client may appear once");
+                                return usage();
+                            }
+                            client_seen = true;
                             req.client_binary = v;
                         } else {
                             let Ok(n) = v.parse::<u64>() else {
                                 eprintln!("--timeout-secs needs a number");
                                 return usage();
                             };
-                            if timeout_secs != 0 {
+                            if timeout_secs.is_some() {
                                 eprintln!("--timeout-secs may appear once");
                                 return usage();
                             }
-                            timeout_secs = n;
+                            timeout_secs = Some(n);
                         }
                         i += 1;
                     }
@@ -3882,10 +3888,11 @@ fn main() -> ExitCode {
                         }
                         // A GUI client normally runs until closed;
                         // no --timeout-secs means wait for it.
-                        let timeout = if timeout_secs == 0 {
-                            std::time::Duration::from_secs(365 * 24 * 3600)
-                        } else {
-                            std::time::Duration::from_secs(timeout_secs)
+                        let timeout = match timeout_secs {
+                            // No --timeout-secs (or an explicit 0):
+                            // wait for the GUI client to close.
+                            None | Some(0) => std::time::Duration::from_secs(365 * 24 * 3600),
+                            Some(n) => std::time::Duration::from_secs(n),
                         };
                         match spawn_client(&plan, timeout) {
                             Ok(outcome) => {
@@ -3899,7 +3906,10 @@ fn main() -> ExitCode {
                                     eprintln!("(client output truncated at capture cap)");
                                 }
                                 if outcome.timed_out {
-                                    eprintln!("client killed after {timeout_secs}s timeout");
+                                    eprintln!(
+                                        "client killed after {}s timeout",
+                                        timeout_secs.unwrap_or(0)
+                                    );
                                     return ExitCode::from(1);
                                 }
                                 match outcome.exit_code {

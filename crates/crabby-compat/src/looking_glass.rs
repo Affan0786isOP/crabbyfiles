@@ -482,6 +482,15 @@ pub fn plan_client_spawn(
             client_dir.display()
         ));
     }
+    if client_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        errors.push(format!(
+            "client dir {} is a symlink; refusing to spawn against it",
+            client_dir.display()
+        ));
+    }
     if !client_dir.is_dir() {
         errors.push(format!(
             "client dir {} does not exist; write the config first",
@@ -496,6 +505,13 @@ pub fn plan_client_spawn(
         )),
         Ok(meta) if !meta.is_file() => errors.push(format!(
             "client.ini {} exists and is not a regular file",
+            client_ini_path.display()
+        )),
+        // Size gate before reading: a multi-GB ini is refused by
+        // length alone, never read fully (Remy, #395).
+        Ok(meta) if meta.len() != plan.client_ini.len() as u64 => errors.push(format!(
+            "client.ini {} differs from the planned config; refusing to spawn \
+             against a config this plan did not write (reconcile it yourself)",
             client_ini_path.display()
         )),
         Ok(_) => match std::fs::read_to_string(&client_ini_path) {
@@ -599,17 +615,20 @@ const CLIENT_ENV_PASSTHROUGH: &[&str] = &[
     "XDG_RUNTIME_DIR",
     "XAUTHORITY",
     "HOME",
+    "PATH",
+    "DBUS_SESSION_BUS_ADDRESS",
     "LANG",
     "LC_ALL",
 ];
 
 const CLIENT_CAPTURE_CAP: usize = 64 * 1024;
 
-/// Spawn the client from a preflighted plan. Live state is
-/// re-checked at spawn (binary still executable, shm still the
-/// planned regular file, client.ini still the planned contents
-/// is the caller's preflight — contents are not re-read here,
-/// the file identity is). Output is captured up to a cap with
+/// Spawn the client from a preflighted plan. The plan shape is
+/// re-validated (exactly one argv entry, allowlisted env keys)
+/// and live state is re-checked at spawn (binary still
+/// executable, shm still the planned regular file, client.ini
+/// still a regular non-symlink file; its contents are the
+/// caller's preflight and are not re-read here). Output is captured up to a cap with
 /// truncation flagged; on timeout the direct child is killed.
 /// This proves spawn plumbing only — no guest host service or
 /// real frame flow is verified.
@@ -617,6 +636,33 @@ pub fn spawn_client(
     plan: &ClientSpawnPlan,
     timeout: std::time::Duration,
 ) -> Result<ClientOutcome, Vec<String>> {
+    // Re-validate the plan shape: fields are pub, so a
+    // hand-built plan must not panic on empty argv, smuggle
+    // extra arguments, or inject loader variables past the
+    // env allowlist (Remy, #395). Only the exact shape
+    // plan_client_spawn emits may spawn.
+    if plan.argv.len() != 1 {
+        return Err(vec![format!(
+            "client spawn plan argv must hold exactly the binary, got {} entries",
+            plan.argv.len()
+        )]);
+    }
+    for (key, _) in &plan.env {
+        if key != "XDG_CONFIG_HOME" && !CLIENT_ENV_PASSTHROUGH.contains(&key.as_str()) {
+            return Err(vec![format!(
+                "client spawn plan env key {key:?} is not allowlisted; refusing to spawn"
+            )]);
+        }
+    }
+    match std::fs::symlink_metadata(&plan.client_ini_path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        _ => {
+            return Err(vec![format!(
+                "client.ini {} changed since preflight; refusing to spawn",
+                plan.client_ini_path.display()
+            )])
+        }
+    }
     let binary = PathBuf::from(&plan.argv[0]);
     if !is_executable_file(&binary) {
         return Err(vec![format!(
@@ -1031,6 +1077,18 @@ mod tests {
             outcome.stdout
         );
         assert!(outcome.stdout.contains("ld=unset"), "{}", outcome.stdout);
+        // Hand-built hostile plans are refused, never panicked on.
+        let mut hostile = plan.clone();
+        hostile.argv.clear();
+        assert!(spawn_client(&hostile, std::time::Duration::from_secs(1)).is_err());
+        hostile.argv = vec![plan.argv[0].clone(), "--evil".into()];
+        assert!(spawn_client(&hostile, std::time::Duration::from_secs(1)).is_err());
+        hostile.argv = plan.argv.clone();
+        hostile
+            .env
+            .push(("LD_PRELOAD".into(), "/tmp/evil.so".into()));
+        let errors = spawn_client(&hostile, std::time::Duration::from_secs(1)).unwrap_err();
+        assert!(errors[0].contains("not allowlisted"), "{errors:?}");
         // Differing ini is refused at preflight.
         std::fs::write(client_dir.join("client.ini"), "[app]\nshmFile=/mine\n").unwrap();
         let errors = plan_client_spawn(&req, &client_dir, &[bin_dir.clone()]).unwrap_err();
