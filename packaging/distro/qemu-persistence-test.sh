@@ -27,14 +27,25 @@
 # enables persistence (write/check fail in-guest without the
 # explicit `persistence` parameter, absent fails with it).
 #
-# Unencrypted only, deliberately: this proves the live-boot
-# home-only union mechanism. The LUKS variant (test plan item 3)
-# needs interactive passphrase entry on the guest console and is
-# NOT implemented here; --luks refuses instead of faking it.
-# Real-USB/unclean-shutdown proof (item 4) is also still owed.
+# The LUKS variant (test plan item 3, --luks) builds a LUKS2
+# image host-side (cryptsetup + device-mapper, root required,
+# honest refusal without them) and answers the guest-console
+# passphrase prompt over the serial line via
+# qemu-serial-driver.py: write/check with
+# persistence-encryption=luks, a wrong-passphrase boot that
+# must fail closed (prompt answered, check marker never
+# appears), then the absent boot unchanged. The passphrase is
+# generated per run and passed only via stdin/fd -- never argv,
+# env, or the kernel command line -- and never logged.
+# Real-USB/unclean-shutdown proof (item 4) is still owed, and
+# a green LUKS run against a built ISO is owed until CI/manual
+# dispatch produces one; nothing here fakes that pass.
 #
 # Usage:
 #   packaging/distro/qemu-persistence-test.sh <iso> [log-dir]
+#   packaging/distro/qemu-persistence-test.sh --luks <iso> [log-dir]
+#     LUKS variant above; needs cryptsetup, root (device-mapper
+#     open for image construction), qemu and xorriso.
 #   packaging/distro/qemu-persistence-test.sh --dry-run [work-dir]
 #     Build + verify the persistence fixture image and print the
 #     three boot command lines, without an ISO or QEMU boot.
@@ -96,6 +107,42 @@ verify_image() { # image: label + conf read back, when tools exist
   echo "persistence image OK: $img (${IMAGE_MB}MB ext4, label persistence, home-only conf)"
 }
 
+make_luks_image() { # dest passphrase: LUKS2 container, ext4 inside
+  dest="$1"; pass="$2"
+  [ -f "$FIXTURE_CONF" ] || die "fixture conf missing: $FIXTURE_CONF"
+  [ ! -e "$dest" ] && [ ! -L "$dest" ] \
+    || die "LUKS image target already exists: $dest"
+  case "$dest" in
+    /dev/*|/proc/*|/sys/*) die "refusing system path for LUKS image: $dest" ;;
+  esac
+  python3 "$DISTRO/check-persistence.py" "$FIXTURE_CONF" >/dev/null \
+    || die "fixture persistence.conf rejected by check-persistence.py"
+  stage=$(mktemp -d)
+  cp "$FIXTURE_CONF" "$stage/persistence.conf"
+  truncate -s "${IMAGE_MB}M" "$dest" 2>/dev/null \
+    || dd if=/dev/zero of="$dest" bs=1M count="$IMAGE_MB" 2>/dev/null
+  # Passphrase via stdin only (--key-file -), never argv.
+  printf '%s' "$pass" | cryptsetup luksFormat --type luks2 \
+      --batch-mode --key-file - "$dest" \
+    || { rm -rf "$stage"; die "cryptsetup luksFormat failed on $dest"; }
+  cryptsetup isLuks "$dest" \
+    || { rm -rf "$stage"; die "$dest is not a LUKS container after luksFormat"; }
+  mapper="crabby-persistence-$$"
+  printf '%s' "$pass" | cryptsetup open --key-file - "$dest" "$mapper" \
+    || { rm -rf "$stage"; die "cryptsetup open failed on $dest"; }
+  if ! mke2fs -q -t ext4 -L persistence -d "$stage" -F \
+      "/dev/mapper/$mapper" 2>/dev/null; then
+    cryptsetup close "$mapper" || true
+    rm -rf "$stage"
+    die "mke2fs failed inside LUKS container $dest"
+  fi
+  verify_image "/dev/mapper/$mapper"
+  cryptsetup close "$mapper" \
+    || die "cryptsetup close failed for $mapper (mapper left open)"
+  rm -rf "$stage"
+  echo "LUKS persistence image OK: $dest (${IMAGE_MB}MB LUKS2, ext4 label persistence inside)"
+}
+
 boot_cmdline() { # mode token [persistence-params]
   printf 'boot=live components hostname=crabby username=crabby console=ttyS0,115200 crabby.smoke=1 crabby.persistprobe=%s crabby.persisttoken=%s%s' \
     "$1" "$2" "${3:-}"
@@ -107,9 +154,9 @@ case "${1:-}" in
     # labelled image, and print the exact LUKS plan that a future
     # run would execute against that regular file. cryptsetup is
     # never run here, no passphrase exists, nothing is encrypted,
-    # and no device path is ever accepted. The real variant still
-    # needs guest-console passphrase entry (wrong-passphrase boot
-    # included) and stays not implemented.
+    # and no device path is ever accepted. The real variant is
+    # --luks <iso> (guest-console passphrase entry included);
+    # its green run against a built ISO is still owed.
     WORK="${2:-$(mktemp -d)}"
     mkdir -p "$WORK"
     case "$WORK" in
@@ -127,20 +174,14 @@ case "${1:-}" in
       echo "passphrase_source=guest console prompt only; never argv, env, cmdline, or fixture"
       echo "planned_steps=cryptsetup luksFormat --type luks2 <file>; cryptsetup open <file> crabby-persistence; mke2fs -t ext4 -L persistence /dev/mapper/crabby-persistence; install persistence.conf; cryptsetup close"
       echo "boots=write/check with 'persistence persistence-encryption=luks', wrong-passphrase boot must fail closed, absent boot unchanged"
-      echo "status=plan only; cryptsetup not run; LUKS QEMU variant not implemented"
+      echo "status=plan only; cryptsetup not run in dry-run; real --luks harness implemented, green ISO run owed"
     } > "$WORK/luks-plan.txt"
     echo "luks dry-run: plan written to $WORK/luks-plan.txt"
     echo "  write:  $(boot_cmdline write "$TOKEN" ' persistence persistence-encryption=luks')"
     echo "  check:  $(boot_cmdline check "$TOKEN" ' persistence persistence-encryption=luks')"
     echo "  wrong-passphrase: guest console entry must fail closed (no marker)"
-    echo "qemu-persistence-test: LUKS DRY-RUN OK (plan + fixture only; not implemented, nothing encrypted)"
+    echo "qemu-persistence-test: LUKS DRY-RUN OK (plan + fixture only; nothing encrypted)"
     exit 0
-    ;;
-  --luks)
-    echo "FAIL: LUKS persistence QEMU test is not implemented" >&2
-    echo "It needs interactive passphrase entry on the guest console" >&2
-    echo "(PERSISTENCE.md test plan item 3); refusing to fake it." >&2
-    exit 2
     ;;
   --make-image)
     [ -n "${2:-}" ] || die "usage: qemu-persistence-test.sh --make-image <path>"
@@ -161,13 +202,21 @@ case "${1:-}" in
     ;;
 esac
 
-ISO="${1:?usage: qemu-persistence-test.sh <iso> [log-dir]}"
+LUKS=0
+if [ "${1:-}" = "--luks" ]; then LUKS=1; shift; fi
+ISO="${1:?usage: qemu-persistence-test.sh [--luks] <iso> [log-dir]}"
 LOG_DIR="${2:-}"
 [ -f "$ISO" ] || die "ISO not found: $ISO"
 command -v qemu-system-x86_64 >/dev/null \
   || die "qemu-system-x86_64 not installed"
 command -v xorriso >/dev/null \
   || die "xorriso not installed (needed to extract kernel/initrd)"
+if [ "$LUKS" = "1" ]; then
+  command -v cryptsetup >/dev/null \
+    || die "cryptsetup not installed (needed for --luks image construction)"
+  [ "$(id -u)" = "0" ] \
+    || die "--luks needs root for device-mapper open during image construction (re-run with sudo)"
+fi
 
 TOKEN="${PERSIST_TOKEN:-persist-$(date +%s)-$$}"
 case "$TOKEN" in
@@ -201,7 +250,15 @@ done
   || die "could not extract kernel/initrd from ISO (kernel=$KERNEL initrd=$INITRD)"
 echo "kernel: $KERNEL  initrd: $INITRD  token: $TOKEN"
 
-make_image "$WORK/persistence.img"
+if [ "$LUKS" = "1" ]; then
+  # Per-run test passphrase: generated here, held only in this
+  # shell variable, fed to cryptsetup/driver via stdin/fd.
+  LUKS_PASS=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32)
+  [ "${#LUKS_PASS}" = "32" ] || die "could not generate LUKS test passphrase"
+  make_luks_image "$WORK/persistence.img" "$LUKS_PASS"
+else
+  make_image "$WORK/persistence.img"
+fi
 
 ACCEL="tcg"; CPU="qemu64"
 if [ -w /dev/kvm ]; then ACCEL="kvm:tcg"; CPU="host"; fi
@@ -238,9 +295,55 @@ boot_once() { # mode expect-marker [persistence-params]
   echo "boot $mode: OK ($expect)"
 }
 
-PERSIST_PARAMS=" persistence persistence-encryption=none"
-boot_once write CRABBY_PERSIST_WRITE_OK "$PERSIST_PARAMS"
-boot_once check CRABBY_PERSIST_CHECK_OK "$PERSIST_PARAMS"
-boot_once absent CRABBY_PERSIST_ABSENT_OK ""
+boot_luks() { # mode expect-marker passphrase [fail-closed]
+  mode="$1"; expect="$2"; pass="$3"; fail_closed="${4:-}"
+  log="$WORK/serial-$mode.log"
+  echo "--- boot: $mode (expect $expect) ---"
+  set +e
+  if [ -n "$fail_closed" ]; then
+    printf '%s\n' "$pass" | python3 "$DISTRO/qemu-serial-driver.py" \
+      --log "$log" --timeout "$TIMEOUT" --fail-closed \
+      --expect-absent "$expect" --passphrase-fd 3 \
+      -- qemu-system-x86_64 \
+        -machine "accel=$ACCEL" -cpu "$CPU" -smp 2 -m "$MEMORY" \
+        -kernel "$WORK/vmlinuz" -initrd "$WORK/initrd" \
+        -append "$(boot_cmdline check "$TOKEN" ' persistence persistence-encryption=luks')" \
+        -cdrom "$ISO" -boot d \
+        -drive "file=$WORK/persistence.img,format=raw,if=ide,index=1,media=disk" \
+        -display none -serial stdio -monitor none -no-reboot 3<&0
+  else
+    printf '%s\n' "$pass" | python3 "$DISTRO/qemu-serial-driver.py" \
+      --log "$log" --timeout "$TIMEOUT" --expect "$expect" \
+      --expect-absent CRABBY_PERSIST_FAIL --passphrase-fd 3 \
+      -- qemu-system-x86_64 \
+        -machine "accel=$ACCEL" -cpu "$CPU" -smp 2 -m "$MEMORY" \
+        -kernel "$WORK/vmlinuz" -initrd "$WORK/initrd" \
+        -append "$(boot_cmdline "$mode" "$TOKEN" ' persistence persistence-encryption=luks')" \
+        -cdrom "$ISO" -boot d \
+        -drive "file=$WORK/persistence.img,format=raw,if=ide,index=1,media=disk" \
+        -display none -serial stdio -monitor none -no-reboot 3<&0
+  fi
+  rc=$?
+  set -e
+  [ -n "$LOG_DIR" ] && cp "$log" "$LOG_DIR/serial-$mode.log" 2>/dev/null || true
+  tail -n 30 "$log" 2>/dev/null || echo "(no serial log)"
+  [ "$rc" = "0" ] \
+    || die "$mode boot failed (driver rc=$rc; see $log)"
+  echo "boot $mode: OK ($expect)"
+}
 
-echo "qemu-persistence-test: OK (write+check persisted, plain boot stayed non-persistent)"
+if [ "$LUKS" = "1" ]; then
+  boot_luks write CRABBY_PERSIST_WRITE_OK "$LUKS_PASS"
+  boot_luks check CRABBY_PERSIST_CHECK_OK "$LUKS_PASS"
+  # Wrong passphrase must fail closed: prompt answered, check
+  # marker never appears, no half-mounted home.
+  boot_luks wrong CRABBY_PERSIST_CHECK_OK "wrong-$LUKS_PASS" fail-closed
+  boot_once absent CRABBY_PERSIST_ABSENT_OK ""
+  echo "qemu-persistence-test: LUKS OK (write+check persisted encrypted, wrong passphrase failed closed, plain boot stayed non-persistent)"
+else
+  PERSIST_PARAMS=" persistence persistence-encryption=none"
+  boot_once write CRABBY_PERSIST_WRITE_OK "$PERSIST_PARAMS"
+  boot_once check CRABBY_PERSIST_CHECK_OK "$PERSIST_PARAMS"
+  boot_once absent CRABBY_PERSIST_ABSENT_OK ""
+  echo "qemu-persistence-test: OK (write+check persisted, plain boot stayed non-persistent)"
+fi
