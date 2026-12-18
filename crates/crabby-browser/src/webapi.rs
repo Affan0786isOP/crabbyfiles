@@ -118,8 +118,7 @@ pub fn btoa(input: &str) -> Result<String, String> {
         let code = ch as u32;
         if code > 0xff {
             return Err(
-                "the string to be encoded contains characters outside of the Latin1 range"
-                    .into(),
+                "the string to be encoded contains characters outside of the Latin1 range".into(),
             );
         }
         bytes.push(code as u8);
@@ -445,7 +444,7 @@ pub fn wrap_int(value: f64, bits: u32) -> i64 {
     if !value.is_finite() {
         return 0;
     }
-    let modulus = 1f64.powi(bits as i32);
+    let modulus = 2f64.powi(bits as i32);
     let wrapped = value.trunc().rem_euclid(modulus);
     // wrapped < 2^32 fits i64 exactly.
     wrapped as i64
@@ -675,7 +674,10 @@ mod tests {
             Encoding::from_label("iso-8859-1"),
             Some(Encoding::Windows1252)
         );
-        assert_eq!(Encoding::from_label("us-ascii"), Some(Encoding::Windows1252));
+        assert_eq!(
+            Encoding::from_label("us-ascii"),
+            Some(Encoding::Windows1252)
+        );
         assert_eq!(Encoding::from_label("shift_jis"), None);
         assert_eq!(Encoding::from_label("nonsense"), None);
         assert_eq!(Encoding::Utf16Le.name(), "utf-16le");
@@ -714,13 +716,7 @@ mod tests {
         );
         // Surrogate pair, odd tail, unpaired surrogate.
         assert_eq!(
-            decode_bytes(
-                Encoding::Utf16Le,
-                &[0x3d, 0xd8, 0x00, 0xde],
-                false,
-                false
-            )
-            .unwrap(),
+            decode_bytes(Encoding::Utf16Le, &[0x3d, 0xd8, 0x00, 0xde], false, false).unwrap(),
             "\u{1f600}"
         );
         assert_eq!(
@@ -729,7 +725,13 @@ mod tests {
         );
         assert!(decode_bytes(Encoding::Utf16Le, &[0x3d, 0xd8], true, false).is_err());
         assert_eq!(
-            decode_bytes(Encoding::Windows1252, &[0x93, b'h', 0x94, 0x80], false, false).unwrap(),
+            decode_bytes(
+                Encoding::Windows1252,
+                &[0x93, b'h', 0x94, 0x80],
+                false,
+                false
+            )
+            .unwrap(),
             "\u{201c}h\u{201d}\u{20ac}"
         );
     }
@@ -737,8 +739,14 @@ mod tests {
     #[test]
     fn complete_prefix_for_streaming() {
         // "caf" + first byte of a 2-byte sequence.
-        assert_eq!(complete_prefix_len(Encoding::Utf8, &[b'c', b'a', b'f', 0xc3]), 3);
-        assert_eq!(complete_prefix_len(Encoding::Utf8, "caf\u{e9}".as_bytes()), 5);
+        assert_eq!(
+            complete_prefix_len(Encoding::Utf8, &[b'c', b'a', b'f', 0xc3]),
+            3
+        );
+        assert_eq!(
+            complete_prefix_len(Encoding::Utf8, "caf\u{e9}".as_bytes()),
+            5
+        );
         // Invalid byte: complete, so it errors/replaces now.
         assert_eq!(complete_prefix_len(Encoding::Utf8, &[b'a', 0xff]), 2);
         assert_eq!(complete_prefix_len(Encoding::Utf16Le, &[b'a', 0, b'b']), 2);
@@ -764,13 +772,19 @@ mod tests {
 
     #[test]
     fn typed_kind_conversions() {
-        assert_eq!(TypedKind::from_name("Uint8ClampedArray"), Some(TypedKind::Uint8Clamped));
+        assert_eq!(
+            TypedKind::from_name("Uint8ClampedArray"),
+            Some(TypedKind::Uint8Clamped)
+        );
         assert_eq!(TypedKind::from_name("BigInt64Array"), None);
         assert_eq!(TypedKind::Float64.bytes_per_element(), 8);
         // Wrap modulo, NaN/Infinity to 0, truncation.
         assert_eq!(TypedKind::Uint8.write_le(257.9), vec![1]);
         assert_eq!(TypedKind::Uint8.write_le(-1.0), vec![255]);
-        assert_eq!(TypedKind::Int8.read_le(&TypedKind::Int8.write_le(200.0)), -56.0);
+        assert_eq!(
+            TypedKind::Int8.read_le(&TypedKind::Int8.write_le(200.0)),
+            -56.0
+        );
         assert_eq!(TypedKind::Uint32.write_le(f64::NAN), vec![0, 0, 0, 0]);
         assert_eq!(TypedKind::Int16.read_le(&[0xff, 0xff]), -1.0);
         assert_eq!(TypedKind::Uint16.read_le(&[0x34, 0x12]), 0x1234 as f64);
@@ -789,9 +803,18 @@ mod tests {
 
     #[test]
     fn data_view_endianness() {
-        assert_eq!(DataViewKind::Uint16.read(&[0x12, 0x34], false), 0x1234 as f64);
-        assert_eq!(DataViewKind::Uint16.read(&[0x12, 0x34], true), 0x3412 as f64);
-        assert_eq!(DataViewKind::Int32.write(-2.0, false), vec![0xff, 0xff, 0xff, 0xfe]);
+        assert_eq!(
+            DataViewKind::Uint16.read(&[0x12, 0x34], false),
+            0x1234 as f64
+        );
+        assert_eq!(
+            DataViewKind::Uint16.read(&[0x12, 0x34], true),
+            0x3412 as f64
+        );
+        assert_eq!(
+            DataViewKind::Int32.write(-2.0, false),
+            vec![0xff, 0xff, 0xff, 0xfe]
+        );
         assert_eq!(DataViewKind::Float64.bytes(), 8);
         let bytes = DataViewKind::Float32.write(1.5, true);
         assert_eq!(DataViewKind::Float32.read(&bytes, true), 1.5);

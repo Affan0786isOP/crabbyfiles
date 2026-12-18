@@ -165,7 +165,33 @@ Real today:
   with `match.groups`/`$<name>`/`\k<name>`, lookahead and
   lookbehind, string
   match/replace/split/search, ReDoS step cap), and
-  **async/await** over the synchronous drain. Bounded by
+  **async/await** over the synchronous drain. Byte/text web
+  APIs (`src/webapi.rs` pure rules + `js.rs` wiring):
+  `atob`/`btoa` (WHATWG forgiving base64, Latin-1 checks),
+  `TextEncoder`/`encodeInto` and `TextDecoder` (utf-8,
+  utf-16le/be and windows-1252 labels, BOM handling,
+  `fatal`, streaming decode holding truncated sequences;
+  other labels throw `RangeError`), `ArrayBuffer` plus all
+  nine numeric typed arrays (shared-buffer views, wrap/
+  clamp/float conversion, `set`/`subarray`/`slice`/`fill`/
+  sort/map/filter/reduce/iterators, `from`/`of`) and
+  `DataView` (both endiannesses, bounds-checked), `Blob`/
+  `File` (parts, type normalization, `slice`/`text()`/
+  `arrayBuffer()`/`bytes()`; real fetch bodies with the
+  blob type as Content-Type; `Response.arrayBuffer()`/
+  `blob()`/`bytes()`), `AbortController`/`AbortSignal`
+  (`abort`/`timeout`/`any`, listeners, `throwIfAborted`;
+  fetch rejects pre-aborted signals with the reason),
+  `DOMException` with legacy codes, `structuredClone`
+  (cycles, Map/Set, views, Blob), `crypto.getRandomValues`
+  (OS randomness, 65,536-byte quota), `crypto.randomUUID`
+  and `crypto.subtle.digest` (SHA-256 only),
+  `history.pushState`/`replaceState`/`state` (same-origin
+  checked, location really updates; back/forward stay
+  shell-owned), `getComputedStyle` (inline style plus
+  defaults; full cascade not exposed yet), `performance.now`,
+  and Event/CustomEvent/Mouse/Keyboard/Pointer/Input/Focus
+  constructors honouring their init dicts. Bounded by
   step/depth/size caps. Architecture and limits:
   `JS_ARCHITECTURE.md`.
 - **SVG images** decode via the render crate's own rasterizer
@@ -399,6 +425,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/netstate.rs` -- cookie jar + HTTP cache.
 - `src/forms.rs` -- form model, encoding, submission.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
+- `src/webapi.rs` -- pure byte/text web-platform rules
+  (base64, encoding, typed arrays, Blob, DOMException,
+  UUID/random) behind the JS globals.
 - `src/regex.rs` -- own backtracking regex engine (step-capped).
 - `src/webfonts.rs` -- `@font-face` parsing/matching, WOFF
   decode, loaded-face model.
