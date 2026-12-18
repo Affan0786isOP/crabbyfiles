@@ -8,7 +8,9 @@
 //! the same labelled stub executor: state updates, hardware is
 //! not touched, the would-be command is in the plan/audit.
 
-use crate::model::{Change, MutationPlan, PowerProfile, QuickState, Slider, Toggle};
+use crate::model::{
+    AccessNode, Change, MutationPlan, PowerProfile, QuickState, ScheduleStatus, Slider, Toggle,
+};
 use crate::tray::{TrayItem, TrayRegistry};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,13 +66,26 @@ pub struct StateSnapshot {
     pub battery_label: Option<String>,
     pub tray_items: usize,
     pub tray_attention: usize,
+    pub tray_pinned: usize,
+    /// One-line panel summary (same text as the header/tooltip).
+    pub summary: String,
+    /// Schedule windows as "19:00-07:00", when configured.
+    pub night_schedule: Option<String>,
+    pub dnd_schedule: Option<String>,
 }
+
+/// Bounds so a long-lived agent session cannot grow audit/undo
+/// state without limit. Oldest entries are dropped first and
+/// the drop is counted, never silent.
+pub const MAX_AUDIT_ENTRIES: usize = 512;
+pub const MAX_UNDO_ENTRIES: usize = 128;
 
 pub struct AgentApi {
     pub state: QuickState,
     pub tray: TrayRegistry,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    audit_dropped: usize,
     undo_stack: Vec<Change>,
 }
 
@@ -81,11 +96,16 @@ impl AgentApi {
             tray,
             permissions,
             audit: Vec::new(),
+            audit_dropped: 0,
             undo_stack: Vec::new(),
         }
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+            self.audit_dropped += 1;
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -100,6 +120,10 @@ impl AgentApi {
     }
     pub fn undo_depth(&self) -> usize {
         self.undo_stack.len()
+    }
+    /// Audit entries dropped to enforce `MAX_AUDIT_ENTRIES`.
+    pub fn audit_dropped(&self) -> usize {
+        self.audit_dropped
     }
 
     pub fn get_state(&self) -> Result<StateSnapshot, String> {
@@ -121,6 +145,18 @@ impl AgentApi {
             battery_label: self.state.battery.as_ref().map(|b| b.label()),
             tray_items: self.tray.len(),
             tray_attention: self.tray.attention_count(),
+            tray_pinned: self.tray.pinned_count(),
+            summary: self.state.summary_line(),
+            night_schedule: self
+                .state
+                .night_schedule
+                .filter(|s| !s.is_empty())
+                .map(|s| s.label()),
+            dnd_schedule: self
+                .state
+                .dnd_schedule
+                .filter(|s| !s.is_empty())
+                .map(|s| s.label()),
         })
     }
 
@@ -172,6 +208,30 @@ impl AgentApi {
                 confirm,
             ),
             mk("tray_list", "List tray items in display order", read, false),
+            mk(
+                "tray_overflow",
+                "Split tray items into bar-visible vs overflow for a capacity",
+                read,
+                false,
+            ),
+            mk(
+                "set_tray_pinned",
+                "Pin/unpin a tray item to the bar (never hidden in overflow)",
+                control,
+                false,
+            ),
+            mk(
+                "schedule_status",
+                "Read night-light/DND schedule state at a minute of day",
+                read,
+                false,
+            ),
+            mk(
+                "accessibility_tree",
+                "Read the panel accessibility/focus-order tree",
+                read,
+                false,
+            ),
             mk("undo", "Undo the last applied change", control, false),
         ]
     }
@@ -214,6 +274,9 @@ impl AgentApi {
         }
         let desc = change.describe();
         let inverse = self.state.apply(&change);
+        if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+            self.undo_stack.remove(0);
+        }
         self.undo_stack.push(inverse);
         let note = format!("{desc} (stub executor: model updated, hardware untouched)");
         self.log(
@@ -233,7 +296,14 @@ impl AgentApi {
         on: bool,
         confirmed: bool,
     ) -> Result<String, String> {
-        let t = Toggle::from_id(id).ok_or_else(|| format!("unknown toggle {id:?}"))?;
+        let t = match Toggle::from_id(id) {
+            Some(t) => t,
+            None => {
+                let msg = format!("unknown toggle {id:?}");
+                self.log(now, "set_toggle", msg.clone(), false, "");
+                return Err(msg);
+            }
+        };
         self.apply_change(now, "set_toggle", Change::Toggle(t, on), confirmed)
     }
     pub fn set_slider(
@@ -243,7 +313,14 @@ impl AgentApi {
         value: i32,
         confirmed: bool,
     ) -> Result<String, String> {
-        let s = Slider::from_id(id).ok_or_else(|| format!("unknown slider {id:?}"))?;
+        let s = match Slider::from_id(id) {
+            Some(s) => s,
+            None => {
+                let msg = format!("unknown slider {id:?}");
+                self.log(now, "set_slider", msg.clone(), false, "");
+                return Err(msg);
+            }
+        };
         self.apply_change(
             now,
             "set_slider",
@@ -260,7 +337,14 @@ impl AgentApi {
         id: &str,
         confirmed: bool,
     ) -> Result<String, String> {
-        let p = PowerProfile::from_id(id).ok_or_else(|| format!("unknown power profile {id:?}"))?;
+        let p = match PowerProfile::from_id(id) {
+            Some(p) => p,
+            None => {
+                let msg = format!("unknown power profile {id:?}");
+                self.log(now, "set_power_profile", msg.clone(), false, "");
+                return Err(msg);
+            }
+        };
         self.apply_change(now, "set_power_profile", Change::PowerProfile(p), confirmed)
     }
 
@@ -269,6 +353,71 @@ impl AgentApi {
             return Err("permission denied: agent may not read quick settings".into());
         }
         Ok(self.tray.ordered().into_iter().cloned().collect())
+    }
+
+    /// Bar-visible vs overflow tray items for `capacity`
+    /// (attention and pinned items are always visible).
+    pub fn tray_overflow(&self, capacity: usize) -> Result<(Vec<TrayItem>, Vec<TrayItem>), String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read quick settings".into());
+        }
+        let (visible, overflow) = self.tray.split_visible(capacity);
+        Ok((
+            visible.into_iter().cloned().collect(),
+            overflow.into_iter().cloned().collect(),
+        ))
+    }
+
+    /// Pin/unpin a tray item. A Crabby-local display preference,
+    /// so no system confirmation; still control-gated and
+    /// audited. Not on the undo stack (pin again to revert).
+    pub fn set_tray_pinned(
+        &mut self,
+        now: i64,
+        service: &str,
+        path: &str,
+        pinned: bool,
+    ) -> Result<String, String> {
+        if !self.permissions.can_control {
+            let msg = "permission denied: agent may not control quick settings".to_string();
+            self.log(
+                now,
+                "set_tray_pinned",
+                format!("{service}{path}"),
+                false,
+                "",
+            );
+            return Err(msg);
+        }
+        if self.tray.set_pinned(service, path, pinned) {
+            let note = format!(
+                "{} tray item {service}{path}",
+                if pinned { "Pinned" } else { "Unpinned" }
+            );
+            self.log(now, "set_tray_pinned", note.clone(), true, "");
+            Ok(note)
+        } else {
+            let msg = format!("unknown tray item {service}{path}");
+            self.log(now, "set_tray_pinned", msg.clone(), false, "");
+            Err(msg)
+        }
+    }
+
+    /// Schedule evaluation at a minute of day (planning read;
+    /// never applies anything by itself).
+    pub fn schedule_status(&self, minute_of_day: u32) -> Result<ScheduleStatus, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read quick settings".into());
+        }
+        Ok(self.state.schedule_status(minute_of_day))
+    }
+
+    /// Panel accessibility/focus-order tree.
+    pub fn accessibility_tree(&self) -> Result<Vec<AccessNode>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read quick settings".into());
+        }
+        Ok(self.state.accessibility_tree())
     }
 
     pub fn undo(&mut self, now: i64) -> Result<String, String> {
@@ -359,5 +508,82 @@ mod tests {
         assert!(actions
             .iter()
             .any(|x| x.name == "set_toggle" && x.requires_confirmation));
+    }
+    #[test]
+    fn read_gated_schedule_a11y_and_overflow() {
+        let mut state = QuickState::default();
+        state.night_schedule = Some(crate::model::DaySchedule::new(19 * 60, 7 * 60));
+        let a = AgentApi::new(state, demo_registry(), AgentPermissions::default());
+        let status = a.schedule_status(23 * 60).unwrap();
+        assert_eq!(status.night_light, Some(true));
+        let tree = a.accessibility_tree().unwrap();
+        assert!(tree.iter().any(|n| n.id == "toggle:wifi"));
+        let (visible, overflow) = a.tray_overflow(1).unwrap();
+        // 2 attention + 1 pinned demo item are always visible.
+        assert_eq!(visible.len(), 3);
+        assert!(overflow.iter().all(|i| !i.pinned));
+        let snap = a.get_state().unwrap();
+        assert_eq!(snap.tray_pinned, 1);
+        assert_eq!(snap.night_schedule.as_deref(), Some("19:00-07:00"));
+        assert!(!snap.summary.is_empty());
+        let names: Vec<&str> = a.actions().iter().map(|x| x.name).collect();
+        for expected in [
+            "tray_overflow",
+            "set_tray_pinned",
+            "schedule_status",
+            "accessibility_tree",
+        ] {
+            assert!(names.contains(&expected), "{names:?}");
+        }
+
+        let blind = AgentApi::new(
+            QuickState::default(),
+            demo_registry(),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(blind.schedule_status(0).is_err());
+        assert!(blind.accessibility_tree().is_err());
+        assert!(blind.tray_overflow(4).is_err());
+    }
+
+    #[test]
+    fn tray_pinning_is_control_gated_and_audited() {
+        let mut a = api(AgentPermissions::default());
+        assert!(a
+            .set_tray_pinned(0, ":1.106", "/StatusNotifierItem", true)
+            .is_err());
+        assert_eq!(a.audit().len(), 1);
+        let mut a = api(control());
+        assert!(a
+            .set_tray_pinned(0, ":1.106", "/StatusNotifierItem", true)
+            .is_ok());
+        assert_eq!(a.tray.pinned_count(), 2);
+        assert!(a
+            .set_tray_pinned(0, ":9.9", "/StatusNotifierItem", true)
+            .is_err());
+        assert_eq!(a.audit().len(), 2);
+        assert!(a.audit()[0].ok && !a.audit()[1].ok);
+    }
+
+    #[test]
+    fn unknown_ids_are_audited_and_history_is_bounded() {
+        let mut a = api(control());
+        assert!(a.set_toggle(0, "gps", true, true).is_err());
+        assert_eq!(a.audit().len(), 1, "refused attempts are audited");
+        assert!(!a.audit()[0].ok);
+        // Audit and undo stay bounded under a chatty agent.
+        for i in 0..(MAX_AUDIT_ENTRIES + 50) {
+            let on = i % 2 == 0;
+            a.set_toggle(i as i64, "dnd", on, true).unwrap();
+        }
+        assert_eq!(a.audit().len(), MAX_AUDIT_ENTRIES);
+        assert!(a.audit_dropped() >= 50);
+        assert_eq!(a.undo_depth(), MAX_UNDO_ENTRIES);
+        // Undo still works at the cap.
+        assert!(a.undo(9999).is_ok());
     }
 }
