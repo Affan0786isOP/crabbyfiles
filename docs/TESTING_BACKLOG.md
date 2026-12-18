@@ -552,6 +552,9 @@ app, the testing still owed before the app can be called done.
       transition boundaries; focus/timer survival across restart
       and system sleep
 - [ ] Notification delivery on real Windows/Mac/Linux
+- [ ] Leap-1: native-speaker review of es/de/fr/pt chrome;
+      status sentences with embedded labels still English;
+      real-AT screen-reader pass
 - [x] Whole-app run (remy/clock-whole) owed at end gate: expanded
       world catalogue + Israel DST + solar sunrise/sunset vs
       known almanac values; accent/alias city search; i18n

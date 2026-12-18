@@ -22,7 +22,7 @@ pub mod strings;
 pub use crabby_suite_ui::png;
 pub mod time;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CityDetail};
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CityDetail, HealthInfo};
 pub use dst::{
     business_overlap, cities_by_offset, effective_offset, is_dst, minutes_until_transition,
     next_transition, resolve_local, rule_for_city, DstRule, LocalResolution,

@@ -13,10 +13,15 @@
 //! listed as an honest limit; city/country names stay in
 //! their catalogue spelling.
 //!
-//! Locale choice: `--lang` flag, then `CRABBY_CLOCK_LANG`,
-//! then the persisted preference, then `LC_ALL`/`LANG`,
-//! then English. Unknown values fall back to English
-//! instead of failing startup.
+//! Locale choice (Leap-1, suite pattern): `--locale` flag
+//! (strict: an unsupported or malformed tag exits 2; the
+//! legacy `--lang` spelling is kept and equally strict),
+//! then `CRABBY_CLOCK_LOCALE`, legacy `CRABBY_CLOCK_LANG`,
+//! `CRABBY_LOCALE`, then the persisted preference, then
+//! `LC_ALL`/`LANG`, then English. Environment values are
+//! lenient: unknown values fall through instead of failing
+//! startup. Regional tags (`fr_FR.UTF-8`, `pt-BR`) reduce
+//! to the primary language.
 
 use crate::time::Civil;
 
@@ -61,6 +66,34 @@ impl Locale {
         }
     }
 
+    /// Strict flag parse for `--locale`/`--lang`: the primary
+    /// subtag must be exactly a carried two-letter code,
+    /// optionally followed by a region/script/variant suffix
+    /// (`fr`, `fr-FR`, `fr_FR.UTF-8`, `de@euro`). A bare
+    /// language name (`french`), a glued tag (`fr123`) or an
+    /// unsupported language is refused so the caller can exit
+    /// 2 instead of silently starting in English.
+    pub fn parse_strict(tag: &str) -> Option<Locale> {
+        let tag = tag.trim();
+        let (primary, rest) = match tag.find(['-', '_', '.', '@']) {
+            Some(i) => (&tag[..i], &tag[i..]),
+            None => (tag, ""),
+        };
+        if primary.len() != 2 || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        // Suffix, when present, must carry something after
+        // its separator (`fr-` is malformed, not French).
+        if !rest.is_empty() && rest[1..].trim_matches(['-', '_', '.', '@']).is_empty() {
+            return None;
+        }
+        Locale::parse(primary)
+    }
+
+    pub fn all() -> [Locale; 5] {
+        [Locale::En, Locale::Es, Locale::De, Locale::Fr, Locale::Pt]
+    }
+
     /// One environment value as a locale choice: `C`/`POSIX`
     /// mean English explicitly; empty/unknown mean no choice.
     fn env_locale(value: &str) -> Option<Locale> {
@@ -86,24 +119,29 @@ impl Locale {
         Locale::En
     }
 
-    /// Full locale priority: `--lang` flag, then
-    /// `CRABBY_CLOCK_LANG`, then the persisted preference,
-    /// then `LC_ALL`/`LANG`, then English. (Previously the
-    /// environment was only consulted when the in-memory
+    /// Full locale priority: `--locale` flag, then app env
+    /// (`CRABBY_CLOCK_LOCALE`, legacy `CRABBY_CLOCK_LANG`,
+    /// `CRABBY_LOCALE`), then the persisted preference, then
+    /// `LC_ALL`/`LANG`, then English. Explicit environment
+    /// beats the persisted preference; the persisted
+    /// preference beats the system environment. (Previously
+    /// the environment was only consulted when the in-memory
     /// locale happened to be English, so a persisted Spanish
     /// silently beat `CRABBY_CLOCK_LANG=fr` while a persisted
     /// English silently lost to `LANG=de`.)
     pub fn resolve(
         flag: Option<Locale>,
-        app_env: Option<&str>,
+        app_env: &[Option<String>],
         persisted: Option<Locale>,
         system_env: &[Option<String>],
     ) -> Locale {
         if let Some(locale) = flag {
             return locale;
         }
-        if let Some(locale) = app_env.and_then(Locale::env_locale) {
-            return locale;
+        for value in app_env.iter().flatten() {
+            if let Some(locale) = Locale::env_locale(value) {
+                return locale;
+            }
         }
         if let Some(locale) = persisted {
             return locale;
@@ -113,7 +151,9 @@ impl Locale {
 
     pub fn detect() -> Locale {
         Locale::from_env_values(&[
+            std::env::var("CRABBY_CLOCK_LOCALE").ok(),
             std::env::var("CRABBY_CLOCK_LANG").ok(),
+            std::env::var("CRABBY_LOCALE").ok(),
             std::env::var("LC_ALL").ok(),
             std::env::var("LANG").ok(),
         ])
@@ -536,7 +576,7 @@ mod tests {
         assert_eq!(
             Locale::resolve(
                 Some(Locale::Pt),
-                Some("fr"),
+                &[Some("fr".into())],
                 Some(Locale::Es),
                 &[Some("de".into())]
             ),
@@ -545,21 +585,26 @@ mod tests {
         assert_eq!(
             Locale::resolve(
                 None,
-                Some("fr_FR.UTF-8"),
+                &[Some("fr_FR.UTF-8".into())],
                 Some(Locale::Es),
                 &[Some("de".into())]
             ),
             Locale::Fr
         );
         assert_eq!(
-            Locale::resolve(None, None, Some(Locale::En), &[Some("de_DE.UTF-8".into())]),
+            Locale::resolve(None, &[], Some(Locale::En), &[Some("de_DE.UTF-8".into())]),
             Locale::En
         );
         assert_eq!(
-            Locale::resolve(None, Some("ja"), None, &[Some("de_DE.UTF-8".into())]),
+            Locale::resolve(
+                None,
+                &[Some("ja".into())],
+                None,
+                &[Some("de_DE.UTF-8".into())]
+            ),
             Locale::De
         );
-        assert_eq!(Locale::resolve(None, None, None, &[]), Locale::En);
+        assert_eq!(Locale::resolve(None, &[], None, &[]), Locale::En);
     }
 
     #[test]
@@ -598,5 +643,95 @@ mod tests {
             Locale::Fr.format_date_long(&civil),
             "mardi 15 décembre 2026"
         );
+    }
+    #[test]
+    fn parse_strict_flag_tags() {
+        for (tag, want) in [
+            ("fr", Some(Locale::Fr)),
+            ("fr-FR", Some(Locale::Fr)),
+            ("fr_FR.UTF-8", Some(Locale::Fr)),
+            ("pt-BR", Some(Locale::Pt)),
+            ("de@euro", Some(Locale::De)),
+            ("ES", Some(Locale::Es)),
+            ("french", None),
+            ("fr123", None),
+            ("fr-", None),
+            ("ja", None),
+            ("ja_JP.UTF-8", None),
+            ("", None),
+            ("f", None),
+        ] {
+            assert_eq!(Locale::parse_strict(tag), want, "{tag}");
+        }
+        // App-env chain: first usable value wins, unknown
+        // values fall through, C means English explicitly.
+        assert_eq!(
+            Locale::resolve(
+                None,
+                &[None, Some("ja".into()), Some("de".into())],
+                Some(Locale::Es),
+                &[Some("fr".into())]
+            ),
+            Locale::De
+        );
+        assert_eq!(
+            Locale::resolve(
+                None,
+                &[Some("C".into())],
+                Some(Locale::Es),
+                &[Some("fr".into())]
+            ),
+            Locale::En
+        );
+    }
+
+    #[test]
+    fn every_chrome_string_present_in_every_locale() {
+        // Completeness: struct fields make a missing
+        // translation a compile error; this catches an empty
+        // or placeholder-bearing one. Chrome strings carry no
+        // format placeholders, so parity is "none anywhere".
+        for locale in Locale::all() {
+            let s = locale.strings();
+            let fields = [
+                s.subtitle,
+                s.world_clock,
+                s.dst_note,
+                s.search_placeholder,
+                s.clear,
+                s.prev,
+                s.next,
+                s.sort_w_e,
+                s.curated,
+                s.hour12,
+                s.hour24,
+                s.laps,
+                s.quick_timers,
+                s.alarms,
+                s.focus_cycle,
+                s.totals,
+                s.next_up,
+                s.start,
+                s.pause,
+                s.resume,
+                s.reset,
+                s.lap,
+                s.dismiss,
+                s.snooze,
+                s.restart,
+                s.skip_phase,
+                s.reset_set,
+                s.start_next,
+                s.no_laps,
+                s.no_timers,
+                s.no_alarms,
+                s.no_enabled_alarms,
+                s.demo_data,
+            ];
+            for f in fields.iter().chain(s.tabs.iter()) {
+                assert!(!f.trim().is_empty(), "{} empty string", locale.code());
+                assert!(!f.contains('{'), "{} placeholder in {f:?}", locale.code());
+            }
+        }
     }
 }

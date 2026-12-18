@@ -19,6 +19,9 @@ crate_name = "crabby-clock"
 binary_name = "crabby-clock"
 
 [associations]
+# Honest: a clock claims no file association. Its store file
+# is explicit CLI state (--store), never opened by
+# double-click, so no extension/MIME/default is proposed.
 status = "proposed-owner-confirm"  # not yet registered with any OS
 extensions = []
 mime_types = []
@@ -30,7 +33,8 @@ status = "not-yet-standalone-released"
 
 [listing]
 short_description = "World clock, stopwatch, countdown timers and alarms in one small app."
-long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+long_description_status = "hand-written"
+long_description = "Crabby Clock is a small world clock, stopwatch, countdown timer, alarm and focus (pomodoro) app on Crabby's own UI engine: pure Rust, no webview, no frameworks, no telemetry. The world clock covers 85 cities with current US, EU, AU/NZ, Egypt, Israel, Chile and Cuba DST rule families, solar day/night markers and approximate sunrise and sunset; it is a rules engine, not a full timezone database. Timers support presets, typed durations and repeat cycles, alarms repeat by weekday with snooze, and a running timer or focus phase keeps counting across a restart from its recorded end time. State persists only when you pass a store path, in an owner-only atomic file with a last-good backup; a corrupt primary recovers from the backup instead of being overwritten. Chrome is localized in English, Spanish, German, French and Portuguese, while status sentences with embedded labels and city names stay as written. Agents get semantic verbs with strict gates: health is counts only, and alarm or timer changes need explicit confirmation and are audited. Honest limits: alarms ring only while Crabby Clock is running, notification delivery on real Windows and Mac hardware is still owed, and as a tier 3 companion it is not yet released as a standalone download."
 keywords = ["clock", "timer", "stopwatch", "alarms"]
 license = "MIT"
 homepage = "https://crabbyfiles.com"
@@ -49,7 +53,7 @@ update_channel = "clock-stable"
 tag_prefix = "clock-v"
 
 [limits]
-honest_limits = ["Companion app (tier 3): page + bundled download, no solo launch.", "Not yet released as a standalone download."]
+honest_limits = ["Companion app (tier 3): page + bundled download, no solo launch.", "Not yet released as a standalone download; no signing or store submission claimed.", "Alarms ring only while Crabby Clock is running; real Windows/Mac notification delivery still owed.", "DST is a current-rules engine (US/EU/AU/NZ/Egypt/Israel/Chile/Cuba families), not a full timezone database; sunrise/sunset are NOAA approximations.", "Chrome is localized en/es/de/fr/pt; status sentences with embedded labels and city/country names stay as written, pending native-speaker review.", "No file associations are claimed; the store file is explicit CLI state, never opened by double-click.", "Screen-reader proof with a real AT (Orca/Narrator/VoiceOver) still owed."]
 
 [owner]
-todo = ["Confirm accent color (proposal)."]
+todo = ["Confirm accent color (proposal).", "Approve long listing copy and standalone release/signing route."]
