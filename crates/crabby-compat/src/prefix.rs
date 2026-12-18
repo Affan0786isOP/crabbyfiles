@@ -819,26 +819,40 @@ pub fn execute_delete_prefix(
     Ok(report)
 }
 
-fn remove_tree(path: &Path, report: &mut PrefixDeleteReport) -> std::io::Result<()> {
-    let md = std::fs::symlink_metadata(path)?;
-    let ft = md.file_type();
-    if ft.is_symlink() {
-        std::fs::remove_file(path)?;
-        report.symlinks_removed += 1;
-        return Ok(());
-    }
-    if ft.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            remove_tree(&entry?.path(), report)?;
+/// Iterative post-order removal: explicit stack, so a pathologically
+/// deep prefix cannot overflow the call stack. Every node is checked
+/// with `symlink_metadata` immediately before removal, so interior
+/// symlinks are unlinked, never followed — including one swapped in
+/// mid-delete. (The root itself was canonicalized and name-checked by
+/// the caller; a hostile local actor swapping the root between that
+/// check and here, keeping the name, is out of scope for a
+/// user-invoked CLI — there is no fd-relative unlink in std.)
+fn remove_tree(root: &Path, report: &mut PrefixDeleteReport) -> std::io::Result<()> {
+    // (path, children_expanded)
+    let mut stack: Vec<(std::path::PathBuf, bool)> = vec![(root.to_path_buf(), false)];
+    while let Some((path, expanded)) = stack.pop() {
+        let md = std::fs::symlink_metadata(&path)?;
+        let ft = md.file_type();
+        if ft.is_symlink() {
+            std::fs::remove_file(&path)?;
+            report.symlinks_removed = report.symlinks_removed.saturating_add(1);
+        } else if ft.is_dir() {
+            if expanded {
+                std::fs::remove_dir(&path)?;
+                report.dirs_removed = report.dirs_removed.saturating_add(1);
+            } else {
+                stack.push((path.clone(), true));
+                for entry in std::fs::read_dir(&path)? {
+                    stack.push((entry?.path(), false));
+                }
+            }
+        } else {
+            let len = md.len();
+            std::fs::remove_file(&path)?;
+            report.files_removed = report.files_removed.saturating_add(1);
+            report.bytes_removed = report.bytes_removed.saturating_add(len);
         }
-        std::fs::remove_dir(path)?;
-        report.dirs_removed += 1;
-        return Ok(());
     }
-    let len = md.len();
-    std::fs::remove_file(path)?;
-    report.files_removed += 1;
-    report.bytes_removed += len;
     Ok(())
 }
 
@@ -1146,6 +1160,33 @@ mod tests {
             assert!(real.join("drive_c").exists());
         }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn remove_tree_handles_deep_nesting_iteratively() {
+        // 300 levels: recursion depth would track tree depth; the
+        // explicit stack must not. (PATH_MAX keeps this finite on
+        // real filesystems; the point is no call-stack growth.)
+        let home = fixture_dir("prefix-delete-deep");
+        let mut deep = home.clone();
+        for _ in 0..300 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.txt"), b"1234567").unwrap();
+        let mut report = PrefixDeleteReport {
+            path: home.clone(),
+            files_removed: 0,
+            dirs_removed: 0,
+            symlinks_removed: 0,
+            bytes_removed: u64::MAX - 3,
+        };
+        remove_tree(&home, &mut report).unwrap();
+        assert!(!home.exists());
+        assert_eq!(report.files_removed, 1);
+        assert_eq!(report.dirs_removed, 301);
+        // Saturating: 7 more bytes would overflow; clamps, no panic.
+        assert_eq!(report.bytes_removed, u64::MAX);
     }
 
     #[test]
