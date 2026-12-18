@@ -23,6 +23,7 @@ Static only: a Gradle build and on-device run are still owed
 (docs/ANDROID.md); this proves source-level agreement, not that
 the app compiles or interoperates.
 """
+import argparse
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -65,6 +66,12 @@ def kotlin_const(src, name):
 
 
 def main():
+    global ROOT, APP
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--root", default=str(ROOT),
+                    help="repo root to check (fixture testing)")
+    ROOT = Path(ap.parse_args().root)
+    APP = ROOT / "android/app/src/main/java/com/crabbyfiles/app"
     nearby = read(ROOT / "crates/core/src/nearby.rs")
     protocol = read(APP / "Protocol.kt")
     noise = read(APP / "Noise.kt")

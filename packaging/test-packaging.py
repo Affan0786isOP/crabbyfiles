@@ -13,6 +13,9 @@ where:
 - packaging/aur/check-aur.py passes, and fails on a desynced
   .SRCINFO fixture (static PKGBUILD check only -- makepkg/namcap
   still owed on real Arch, issue #7);
+- android/check-android.py passes, and fails on a fixture whose
+  Protocol.kt frame kind drifts from crates/core/src/nearby.rs
+  (static lockstep only -- Gradle/device build still owed);
 - Linux install.sh --suite=all into a temp CRABBY_PREFIX:
   every catalog binary + .desktop, shell surfaces and the
   headless agent tools NoDisplay,
@@ -129,6 +132,32 @@ def test_checker(rows, tmp):
     proc = shell_on_fixture()
     check(proc.returncode == 1 and "drifted" in proc.stdout,
           "shell-integration pin fails on drifted Nemo action")
+    proc = run([sys.executable, "android/check-android.py"])
+    check(proc.returncode == 0,
+          f"android lockstep check passes ({proc.stdout.strip()})")
+    android_fixture = tmp / "android-fixture"
+    shutil.copytree(ROOT / "android", android_fixture / "android")
+    (android_fixture / "crates/core/src").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/core/src/nearby.rs",
+                android_fixture / "crates/core/src/nearby.rs")
+    (android_fixture / "crates/crabby-nearby-jni/src").mkdir(parents=True)
+    for name in ["Cargo.toml", "src/lib.rs"]:
+        shutil.copy(ROOT / "crates/crabby-nearby-jni" / name,
+                    android_fixture / "crates/crabby-nearby-jni" / name)
+    def android_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "android/check-android.py"),
+                    "--root", str(android_fixture)])
+    check(android_on_fixture().returncode == 0,
+          "android lockstep check passes on unmutated fixture")
+    protocol = (android_fixture / "android/app/src/main/java"
+                / "com/crabbyfiles/app/Protocol.kt")
+    protocol.write_text(protocol.read_text().replace(
+        "const val FRAME_ACK: Byte = 6",
+        "const val FRAME_ACK: Byte = 7"))
+    proc = android_on_fixture()
+    check(proc.returncode == 1 and "FRAME_ACK" in proc.stdout,
+          "android lockstep check fails on drifted FRAME_ACK")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
 
@@ -477,7 +506,11 @@ def test_workflow_wiring():
                 "crates/crabby-installer/**",
                 # check-shell-integration.py pins packaged
                 # shell-integration copies to these templates.
-                "crates/platform/src/shell.rs"]
+                "crates/platform/src/shell.rs",
+                # check-android.py pins the Android companion to
+                # nearby.rs + the JNI crate; all sides trigger.
+                "android/**", "crates/core/src/nearby.rs",
+                "crates/crabby-nearby-jni/**"]
     for path in required:
         check(f'"{path}"' in wf, f"packaging path filter covers {path}")
     check("validate-iss.py" in wf and
@@ -485,6 +518,8 @@ def test_workflow_wiring():
           "test_generate_sha256sums.py" in wf,
           "packaging.yml Linux job runs static .iss validation "
           "+ SHA256SUMS generator tests (not ISCC)")
+    check("check-android.py" in wf,
+          "packaging.yml Linux job runs android lockstep check")
     check("windows-installer:" in wf and "build-installer.ps1 -StubBinaries -SmokeTest" in wf,
           "packaging.yml runs ISCC stub compile + silent smoke on Windows")
     check("full_installer" in wf and "windows-installer-full:" in wf,
