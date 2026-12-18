@@ -64,6 +64,7 @@
     <!-- Nearby sharing discovers peers and transfers files over
          the local network only, after explicit PIN/QR accept. -->
     <Capability Name="privateNetworkClientServer" />
-    <Capability Name="internetClient" />
+    <!-- No internetClient: explorer works offline, no telemetry;
+         nearby sharing is LAN-only (capability above). -->
   </Capabilities>
 </Package>
