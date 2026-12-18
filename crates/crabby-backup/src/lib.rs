@@ -225,6 +225,7 @@ pub use retention::{
     MAX_POLICY_TEXT_BYTES, MAX_RETENTION_SNAPSHOTS,
 };
 pub mod timeline;
+pub mod verify_plan;
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
     CatchUpPolicy, DueAssessment, DueState, GfsDecision, GfsPolicy,
@@ -233,6 +234,13 @@ pub use timeline::{
     ChainHealth, Churn, ChurnEntry, ChurnKind, DeletedFile, FileVersion, QuotaForecast,
     SnapshotGrowth, Timeline, TimelineReportOptions, TimelineRestoreAction, TimelineRestoreKind,
     TimelineRestorePlan, MAX_TIMELINE_RESULTS, MAX_TIMELINE_SNAPSHOTS,
+};
+pub use verify_plan::{
+    plan_verification, prune_guard, ChecksumTier, FindingKind, PruneGuardReport, PruneRefusal,
+    RestorePointKind, RestorePointMeta, VerificationPlan, VerifyAction, VerifyDecision,
+    VerifyEntry, VerifyEntryKind, VerifyFinding, VerifyGate, VerifyPolicy, MAX_CHAIN_DEPTH,
+    MAX_FINDINGS_PER_POINT, MAX_SAMPLE_PATHS_LISTED, MAX_VERIFY_ENTRIES, MAX_VERIFY_POINTS,
+    MAX_VERIFY_POLICY_TEXT_BYTES,
 };
 
 pub const MANIFEST_VERSION: u32 = 1;

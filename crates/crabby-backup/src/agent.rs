@@ -35,6 +35,10 @@ use crate::diffplan::{
 use crate::integrity::verify_chain;
 use crate::planning::{assess_job, last_success_from_history, plan_gfs_retention, GfsPolicy};
 use crate::retention::{plan_prune, PrunePlan, PrunePolicy, SnapshotMeta};
+use crate::verify_plan::{
+    plan_verification, prune_guard, PruneGuardReport, RestorePointKind, RestorePointMeta,
+    VerificationPlan, VerifyEntry, VerifyPolicy,
+};
 use crate::{
     apply_retention, compare_snapshots, execute_bundle_import, execute_restore, export_bundle,
     inspect_bundle, list_snapshots, load_history, plan_bundle_import, plan_gc, plan_restore,
@@ -655,6 +659,177 @@ impl AgentApi {
                 self.log(
                     now,
                     "retention_dry_run",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Restore-point metas for the Leap-12 verification
+    /// planner, from the job's on-disk manifests. Snapshots
+    /// carry full manifests linked by a parent digest chain, so
+    /// a snapshot with a parent maps to `Incremental` (it
+    /// depends on its ancestor chain) and the root to `Full`.
+    /// This facade persists no verification history, so verify
+    /// state is honestly unknown (`None` = due), never assumed
+    /// verified.
+    fn restore_point_metas(&self, job_id: &str) -> Result<Vec<RestorePointMeta>, String> {
+        let job = self.job(job_id)?.clone();
+        Ok(list_snapshots(&job)
+            .into_iter()
+            .map(|snap| {
+                let m = &snap.manifest;
+                let mut entries: Vec<VerifyEntry> = m
+                    .files
+                    .iter()
+                    .map(|f| {
+                        let mut e =
+                            VerifyEntry::file(f.rel_path.clone(), f.size, f.sha256_hex.clone());
+                        e.hardlink_of = f.hardlink_of.clone();
+                        e
+                    })
+                    .collect();
+                entries.extend(
+                    m.symlinks
+                        .iter()
+                        .map(|l| VerifyEntry::symlink(l.rel_path.clone(), l.target.clone())),
+                );
+                entries.extend(m.dirs.iter().map(|d| VerifyEntry::dir(d.rel_path.clone())));
+                RestorePointMeta {
+                    id: snap.id.clone(),
+                    created_unix: m.created_unix,
+                    kind: if m.parent_id.is_some() {
+                        RestorePointKind::Incremental
+                    } else {
+                        RestorePointKind::Full
+                    },
+                    parent_id: m.parent_id.clone(),
+                    manifest_present: true,
+                    manifest_digest_ok: None,
+                    declared_file_count: Some(m.files.len()),
+                    declared_total_bytes: Some(m.total_bytes()),
+                    entries,
+                    last_verified_unix: None,
+                    last_verify_ok: None,
+                    last_full_verified_unix: None,
+                    pinned: false,
+                    locked: false,
+                }
+            })
+            .collect())
+    }
+
+    /// Leap-12 restore-point verification plan: manifest
+    /// completeness / hostile-entry findings, checksum tier
+    /// (sample/full) per point, chain integrity, corruption
+    /// quarantine, scheduling-window deferral, and safety
+    /// gates. Plan only; re-hashes and deletes nothing.
+    /// `policy_text` is the strict `VerifyPolicy` text form
+    /// (`None` = default). Read-only; audited.
+    pub fn restore_point_verify_plan(
+        &mut self,
+        job_id: &str,
+        policy_text: Option<&str>,
+        now: i64,
+    ) -> Result<VerificationPlan, String> {
+        self.read_gate("restore_point_verify_plan", now)?;
+        let policy = match policy_text {
+            Some(text) => VerifyPolicy::from_text(text).map_err(|e| {
+                self.log(
+                    now,
+                    "restore_point_verify_plan",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?,
+            None => VerifyPolicy::default(),
+        };
+        let metas = self.restore_point_metas(job_id)?;
+        match plan_verification(&metas, &policy, now.max(0) as u64) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "restore_point_verify_plan",
+                    format!("{job_id}: {}", plan.summary()),
+                    !plan.is_blocked(),
+                    "plan only; nothing verified or deleted",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "restore_point_verify_plan",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Leap-12 prune guard: which of `candidate_ids` a
+    /// retention executor may prune, refusing the last verified
+    /// restore point, its chain ancestors, the newest point,
+    /// and quarantined evidence. Plan only; deletes nothing.
+    /// Read-only; audited.
+    pub fn restore_point_prune_guard(
+        &mut self,
+        job_id: &str,
+        candidate_ids: &[String],
+        now: i64,
+    ) -> Result<PruneGuardReport, String> {
+        self.read_gate("restore_point_prune_guard", now)?;
+        if candidate_ids.len() > MAX_AGENT_LIST {
+            let e = format!("candidate id list over the {MAX_AGENT_LIST} limit");
+            self.log(
+                now,
+                "restore_point_prune_guard",
+                format!("{job_id}: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let metas = self.restore_point_metas(job_id)?;
+        let plan = plan_verification(&metas, &VerifyPolicy::default(), now.max(0) as u64).map_err(
+            |e| {
+                self.log(
+                    now,
+                    "restore_point_prune_guard",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                e
+            },
+        )?;
+        match prune_guard(&metas, &plan, candidate_ids) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "restore_point_prune_guard",
+                    format!(
+                        "{job_id}: {} allowed, {} refused, {} unknown",
+                        report.allowed.len(),
+                        report.refused.len(),
+                        report.unknown.len()
+                    ),
+                    report.refused.is_empty(),
+                    "guard only; nothing deleted",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "restore_point_prune_guard",
                     format!("{job_id}: {e}"),
                     false,
                     "no state changed",
@@ -1323,6 +1498,20 @@ impl AgentApi {
             mk(
                 "retention_dry_run",
                 "Full GFS prune dry run with safety gates; deletes nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "restore_point_verify_plan",
+                "Restore-point verification plan: completeness, checksum tier, quarantine, gates; plan only",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "restore_point_prune_guard",
+                "Refuse pruning the last verified restore point / ancestors / newest / quarantined evidence; deletes nothing",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -2513,6 +2702,73 @@ mod tests {
         assert!(blind.churn(&id, &first, &second, 10, 1).is_err());
         assert!(blind.inspect_bundle(&bundle2, 2).is_err());
         assert!(blind.plan_bundle_import(&bundle2, &dest2, 3).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leap12_restore_point_verify_plan_and_prune_guard_verbs() {
+        let (root, job) = setup("leap12-verify");
+        let id = job.id.clone();
+        let mut api = AgentApi::new(
+            vec![job],
+            AgentPermissions {
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        let first = api
+            .run_backup(&id, true, 1_700_000_000)
+            .unwrap()
+            .snapshot_id;
+        std::fs::write(root.join("src/a.txt"), b"alpha changed").unwrap();
+        let second = api
+            .run_backup(&id, true, 1_700_086_400)
+            .unwrap()
+            .snapshot_id;
+        // Always-open window: both points due (no persisted
+        // verify history in this facade), nothing quarantined.
+        let plan = api
+            .restore_point_verify_plan(&id, Some("window_minutes=1440"), 1_700_100_000)
+            .unwrap();
+        assert_eq!(plan.decisions.len(), 2);
+        assert!(plan.quarantined_ids.is_empty(), "{plan:?}");
+        assert_eq!(plan.last_verified_id, None);
+        // Prune guard refuses the newest point, allows the older
+        // (subject to retention's own gates), names unknowns.
+        let report = api
+            .restore_point_prune_guard(
+                &id,
+                &[first.clone(), second.clone(), "ghost".into()],
+                1_700_100_001,
+            )
+            .unwrap();
+        assert_eq!(report.allowed, vec![first]);
+        assert_eq!(report.refused.len(), 1);
+        assert_eq!(report.refused[0].point_id, second);
+        assert_eq!(report.unknown, vec!["ghost".to_string()]);
+        assert!(api
+            .restore_point_verify_plan(&id, Some("bogus=1"), 1)
+            .is_err());
+        let many = vec!["x".to_string(); MAX_AGENT_LIST + 1];
+        assert!(api.restore_point_prune_guard(&id, &many, 1).is_err());
+        for name in ["restore_point_verify_plan", "restore_point_prune_guard"] {
+            assert!(
+                api.actions()
+                    .iter()
+                    .any(|a| a.name == name && a.allowed && !a.requires_confirmation),
+                "{name}"
+            );
+            assert!(api.audit().iter().any(|e| e.action == name), "{name}");
+        }
+        let mut blind = AgentApi::new(
+            api.jobs.clone(),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind.restore_point_verify_plan(&id, None, 1).is_err());
+        assert!(blind.restore_point_prune_guard(&id, &[], 1).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
