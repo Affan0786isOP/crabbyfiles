@@ -22,6 +22,10 @@
 # crates/platform/src/shell.rs is here because
 # check-shell-integration.py pins the packaged Linux
 # shell-integration copies to its generated templates.
+# android/**, crates/core/src/nearby.rs and
+# crates/crabby-nearby-jni/** are here because
+# android/check-android.py pins the Android companion's
+# protocol/JNI/manifest to those Rust sources.
 # (found 2026-12-16: doc claimed 38 installer tests, source 48).
 # Keep push and pull_request lists
 # identical (test-packaging.py asserts both).
@@ -47,6 +51,9 @@ on:
       - "crates/crabby-installer/**"
       - "crates/platform/src/shell.rs"
       - ".github/workflows/distro-iso.yml"
+      - "android/**"
+      - "crates/core/src/nearby.rs"
+      - "crates/crabby-nearby-jni/**"
   pull_request:
     paths:
       - "packaging/**"
@@ -67,6 +74,9 @@ on:
       - "crates/crabby-installer/**"
       - "crates/platform/src/shell.rs"
       - ".github/workflows/distro-iso.yml"
+      - "android/**"
+      - "crates/core/src/nearby.rs"
+      - "crates/crabby-nearby-jni/**"
   workflow_dispatch:
     inputs:
       full_installer:
@@ -93,6 +103,8 @@ jobs:
           python3 tools/signing/test_signing_readiness.py
       - name: AUR PKGBUILD static check (not makepkg/namcap)
         run: python3 packaging/aur/check-aur.py
+      - name: Android companion lockstep (static, no SDK)
+        run: python3 android/check-android.py
       - name: Distro profile validates against the catalog
         run: sh packaging/distro/validate-distro.sh
       - name: Functional install/uninstall tests (temp prefix)
