@@ -1468,23 +1468,32 @@ def test_guest_agent(tmp):
     bindir = tmp / "guest-bin"
     bindir.mkdir()
     fake_agent = bindir / "crabby-guest-agent"
+    clip_state = tmp / "fake-clipboard"
     fake_agent.write_text(
         "#!/usr/bin/env python3\n"
-        "import pathlib, shutil, sys\n"
+        "import os, pathlib, sys, time\n"
         "args = sys.argv[1:]\n"
         "def val(flag):\n"
         "    return args[args.index(flag) + 1] if flag in args else None\n"
+        "clip = pathlib.Path(os.environ['CRABBY_FAKE_CLIPBOARD'])\n"
         "if '--apply' in args:\n"
         "    seam = pathlib.Path(val('--seam'))\n"
-        "    sys.exit(0 if seam.is_file() and seam.stat().st_size else 1)\n"
+        "    if not (seam.is_file() and seam.stat().st_size):\n"
+        "        sys.exit(1)\n"
+        "    if val('--apply') == 'x11' and '--execute' in args:\n"
+        "        clip.write_bytes(seam.read_bytes())\n"
+        "        time.sleep(2)\n"
+        "    sys.exit(0)\n"
         "src, out = val('--input'), val('--out')\n"
+        "if args and args[0] == 'clipboard' and val('--from') == 'x11':\n"
+        "    pathlib.Path(out).write_bytes(clip.read_bytes())\n"
+        "    sys.exit(0)\n"
         "if val('--from') == 'x11':\n"
         "    pathlib.Path(out).write_text('513\\tNative X11\\tfocused\\n')\n"
         "    sys.exit(0)\n"
         "data = pathlib.Path(src).read_bytes() if src else sys.stdin.buffer.read()\n"
         "pathlib.Path(out).write_bytes(data)\n")
     fake_agent.chmod(0o755)
-    clip_state = tmp / "fake-clipboard"
     clip_state.write_text("guest hello")
     fake_xclip = bindir / "xclip"
     fake_xclip.write_text(
@@ -1503,6 +1512,7 @@ def test_guest_agent(tmp):
     script = ROOT / "packaging/guest-agent/crabby-guest-sync.sh"
     state = tmp / "guest-state"
     env = dict(os.environ)
+    env["CRABBY_FAKE_CLIPBOARD"] = str(clip_state)
     env["CRABBY_GUEST_XCLIP_BIN"] = str(fake_xclip)
     env["CRABBY_GUEST_WMCTRL_BIN"] = str(fake_wmctrl)
     base = [str(script), "--once", "--state-dir", str(state),
@@ -1553,8 +1563,28 @@ def test_guest_agent(tmp):
           == "513\tNative X11\tfocused\n",
           f"guest sync x11 feed writes native feed rc{proc.returncode} "
           f"({proc.stderr.strip()})")
+    # Native X11 clipboard: intake reads the selection via
+    # the agent; host seam is served by a background agent
+    # process and its echo is suppressed.
+    clip_state.write_text("native guest")
+    xstate = tmp / "guest-state-x11"
+    xbase = [str(script), "--once", "--state-dir", str(xstate),
+             "--feed", "none", "--clipboard", "x11",
+             "--agent-bin", str(fake_agent)]
+    proc = run([*xbase, "--execute"], env=env)
+    xseam = xstate / "clipboard.seam"
+    check(proc.returncode == 0 and xseam.read_text() == "native guest",
+          f"guest sync x11 clipboard intakes native selection "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    xseam.write_text("native host")
+    proc = run([*xbase, "--execute"], env=env)
+    check(proc.returncode == 0 and clip_state.read_text() == "native host"
+          and xseam.read_text() == "native host",
+          f"guest sync x11 clipboard serves host seam without echo "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
     for bad in (["--bogus"], ["--once", "--once"],
-                ["--interval-ms", "5"], ["--feed", "bogus"]):
+                ["--interval-ms", "5"], ["--feed", "bogus"],
+                ["--clipboard", "bogus"]):
         proc = run([str(script), *bad], env=env)
         check(proc.returncode == 2,
               f"guest sync {bad} refused rc2 (got {proc.returncode})")

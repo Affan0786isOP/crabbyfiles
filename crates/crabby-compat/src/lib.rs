@@ -56,6 +56,7 @@ pub mod vm;
 pub mod vmimage;
 pub mod vmstore;
 pub mod window_feed;
+pub mod x11_clipboard;
 pub mod x11_enum;
 
 pub use association::{
