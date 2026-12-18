@@ -1179,3 +1179,197 @@ mod tests {
         );
     }
 }
+
+// ---------- Leap-3: meeting finder + conversion table ----------
+
+/// First business-hours overlap (see [`business_overlap`])
+/// that has not yet ended, scanning UTC days from the day
+/// containing `from_unix` up to `days_ahead` days (clamped
+/// 1..=31). The returned window is the full overlap, which
+/// may already be in progress at `from_unix`. `None` when no
+/// day in range overlaps — e.g. New York + Tokyo 9-17 never
+/// does, however far ahead you look.
+pub fn next_business_overlap(
+    cities: &[&WorldCity],
+    from_unix: i64,
+    days_ahead: u32,
+    start_hour: u32,
+    end_hour: u32,
+) -> Option<(i64, i64)> {
+    if cities.is_empty() || !in_range(from_unix) {
+        return None;
+    }
+    let first_day = from_unix.div_euclid(86_400) * 86_400;
+    for ahead in 0..days_ahead.clamp(1, 31) as i64 {
+        let day = first_day.checked_add(ahead * 86_400)?;
+        if let Some((start, end)) = business_overlap(cities, day, start_hour, end_hour) {
+            if end > from_unix {
+                return Some((start, end));
+            }
+        }
+    }
+    None
+}
+
+/// One row of a conversion table: a UTC hour and what the
+/// clock reads in each city then. `day_shift` is -1/0/+1
+/// relative to the UTC date (the date line made visible).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConversionRow {
+    pub utc_hour: u32,
+    /// `(city name, local hour, local minute, day shift)` in
+    /// the order the cities were passed in.
+    pub local: Vec<(&'static str, u32, u32, i32)>,
+}
+
+/// Hour-by-hour conversion table for the UTC day containing
+/// `day_unix`: 24 rows, effective offsets (DST applied) at
+/// each hour, so a transition day shows the jump. Empty for
+/// no cities or an out-of-range instant.
+pub fn conversion_table(cities: &[&WorldCity], day_unix: i64) -> Vec<ConversionRow> {
+    if cities.is_empty() || !in_range(day_unix) {
+        return Vec::new();
+    }
+    let day_start = day_unix.div_euclid(86_400) * 86_400;
+    (0..24u32)
+        .map(|utc_hour| {
+            let t = day_start + utc_hour as i64 * 3600;
+            ConversionRow {
+                utc_hour,
+                local: cities
+                    .iter()
+                    .map(|city| {
+                        let (offset, _) = effective_offset(city, t);
+                        let local = civil_from_unix(t, offset);
+                        let local_day = t.saturating_add(offset as i64 * 60).div_euclid(86_400);
+                        let day_shift = (local_day - day_start.div_euclid(86_400)) as i32;
+                        (city.name, local.hour, local.minute, day_shift)
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// Effective offset difference `b - a` in minutes at `unix`
+/// (positive: `b` is ahead). DST-aware, so the answer can
+/// change across the year for the same pair.
+pub fn offset_difference_min(a: &WorldCity, b: &WorldCity, unix: i64) -> i32 {
+    effective_offset(b, unix).0 - effective_offset(a, unix).0
+}
+
+/// `Tokyo is 14h ahead of New York`: the label names `b`
+/// relative to `a`. Same-offset pairs read `X and Y show the
+/// same time`. Half/quarter hours are spelled out (`5h 30m`).
+pub fn offset_difference_label(a: &WorldCity, b: &WorldCity, unix: i64) -> String {
+    let diff = offset_difference_min(a, b, unix);
+    if diff == 0 {
+        return format!("{} and {} show the same time", a.name, b.name);
+    }
+    let abs = diff.abs();
+    let span = if abs % 60 == 0 {
+        format!("{}h", abs / 60)
+    } else if abs < 60 {
+        format!("{abs}m")
+    } else {
+        format!("{}h {:02}m", abs / 60, abs % 60)
+    };
+    let direction = if diff > 0 { "ahead of" } else { "behind" };
+    format!("{} is {span} {direction} {}", b.name, a.name)
+}
+
+#[cfg(test)]
+mod leap3_tests {
+    use super::*;
+    use crate::model::WORLD_CITIES;
+
+    fn city(name: &str) -> &'static WorldCity {
+        WORLD_CITIES.iter().find(|c| c.name == name).unwrap()
+    }
+
+    fn utc(y: i64, m: u32, d: u32, h: u32) -> i64 {
+        days_from_civil(y, m, d) * 86_400 + h as i64 * 3600
+    }
+
+    #[test]
+    fn next_overlap_scans_ahead_and_skips_ended_windows() {
+        let ny = city("New York");
+        let london = city("London");
+        // Before today's window: today 14:00-17:00 UTC (January).
+        assert_eq!(
+            next_business_overlap(&[ny, london], utc(2026, 1, 15, 9), 7, 9, 17),
+            Some((utc(2026, 1, 15, 14), utc(2026, 1, 15, 17)))
+        );
+        // Inside the window: the in-progress window is returned.
+        assert_eq!(
+            next_business_overlap(&[ny, london], utc(2026, 1, 15, 15), 7, 9, 17),
+            Some((utc(2026, 1, 15, 14), utc(2026, 1, 15, 17)))
+        );
+        // After it ended: tomorrow's window.
+        assert_eq!(
+            next_business_overlap(&[ny, london], utc(2026, 1, 15, 18), 7, 9, 17),
+            Some((utc(2026, 1, 16, 14), utc(2026, 1, 16, 17)))
+        );
+        // NY + Tokyo never overlaps, even a month out; empty
+        // city list and inverted hours find nothing.
+        let tokyo = city("Tokyo");
+        assert_eq!(
+            next_business_overlap(&[ny, tokyo], utc(2026, 1, 15, 0), 31, 9, 17),
+            None
+        );
+        assert_eq!(
+            next_business_overlap(&[], utc(2026, 1, 15, 0), 7, 9, 17),
+            None
+        );
+        assert_eq!(
+            next_business_overlap(&[ny], utc(2026, 1, 15, 0), 7, 17, 9),
+            None
+        );
+    }
+
+    #[test]
+    fn conversion_table_shows_offsets_and_date_line() {
+        let ny = city("New York");
+        let tokyo = city("Tokyo");
+        let table = conversion_table(&[ny, tokyo], utc(2026, 1, 15, 12));
+        assert_eq!(table.len(), 24);
+        // 00:00 UTC = 19:00 previous day in NY, 09:00 in Tokyo.
+        assert_eq!(table[0].local[0], ("New York", 19, 0, -1));
+        assert_eq!(table[0].local[1], ("Tokyo", 9, 0, 0));
+        // 15:00 UTC = 10:00 NY, 00:00 next day in Tokyo.
+        assert_eq!(table[15].local[0], ("New York", 10, 0, 0));
+        assert_eq!(table[15].local[1], ("Tokyo", 0, 0, 1));
+        assert!(conversion_table(&[], utc(2026, 1, 15, 0)).is_empty());
+        // Half-hour city keeps its minutes.
+        let mumbai = city("Mumbai");
+        let table = conversion_table(&[mumbai], utc(2026, 1, 15, 0));
+        assert_eq!(table[0].local[0], ("Mumbai", 5, 30, 0));
+    }
+
+    #[test]
+    fn offset_difference_labels() {
+        let ny = city("New York");
+        let tokyo = city("Tokyo");
+        let london = city("London");
+        assert_eq!(offset_difference_min(ny, tokyo, utc(2026, 1, 15, 12)), 840);
+        assert_eq!(
+            offset_difference_label(ny, tokyo, utc(2026, 1, 15, 12)),
+            "Tokyo is 14h ahead of New York"
+        );
+        assert_eq!(
+            offset_difference_label(london, ny, utc(2026, 1, 15, 12)),
+            "New York is 5h behind London"
+        );
+        // DST changes the gap: in July London is on BST.
+        assert_eq!(offset_difference_min(ny, london, utc(2026, 7, 15, 12)), 300);
+        let mumbai = city("Mumbai");
+        assert_eq!(
+            offset_difference_label(london, mumbai, utc(2026, 1, 15, 12)),
+            "Mumbai is 5h 30m ahead of London"
+        );
+        assert_eq!(
+            offset_difference_label(ny, ny, utc(2026, 1, 15, 12)),
+            "New York and New York show the same time"
+        );
+    }
+}
