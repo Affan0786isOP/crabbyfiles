@@ -101,22 +101,17 @@ impl Document {
     /// for this call only and is not retained in the returned
     /// document.
     pub fn open_path_with_password(path: &Path, password: &[u8]) -> Result<Document, OpenError> {
-        // Bounded read: check metadata first, then read through
-        // a `take` cap so a file that grows (or lies about its
-        // size, e.g. a FIFO/device) still cannot exhaust memory.
-        use std::io::Read as _;
-        let meta = std::fs::metadata(path).map_err(OpenError::Io)?;
-        if meta.is_file() && meta.len() > MAX_PDF_BYTES {
-            return Err(OpenError::TooLarge(meta.len()));
-        }
-        let file = std::fs::File::open(path).map_err(OpenError::Io)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_PDF_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(OpenError::Io)?;
-        if bytes.len() as u64 > MAX_PDF_BYTES {
-            return Err(OpenError::TooLarge(bytes.len() as u64));
-        }
+        // Bounded regular-file read (shared helper): FIFO/
+        // device paths are refused instead of blocking or
+        // streaming forever, and growth past the cap is refused.
+        let bytes = crate::read_file_capped(path, MAX_PDF_BYTES).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::FileTooLarge {
+                let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                OpenError::TooLarge(len.max(MAX_PDF_BYTES + 1))
+            } else {
+                OpenError::Io(e)
+            }
+        })?;
         let mut doc = Self::open_bytes_with_password(&bytes, password)?;
         doc.path = Some(path.to_path_buf());
         if doc.scan.title.is_none() {

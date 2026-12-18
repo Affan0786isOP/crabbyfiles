@@ -26,7 +26,14 @@ use crate::annotations::{
     backup_corrupt_sidecar, sidecar_path, AnnotationStore, HighlightColor, PageRect,
 };
 use crate::document::Document;
-use crate::pages::{organize_pages, PageEntry, PagePlan, PlanSummary};
+use crate::pages::{organize_pages, PageEntry, PagePlan, PlanSummary, MAX_PLAN_PAGES};
+
+/// Audit entries retained. Every control/text attempt logs,
+/// so an agent spamming refused calls must not grow memory
+/// without bound; oldest entries drop and the drop count is
+/// reported via [`AgentApi::audit_dropped`] so the loss is
+/// visible, never silent.
+pub const MAX_AUDIT_ENTRIES: usize = 4096;
 use crate::scan::{DocumentProperties, LinkTarget};
 use crate::search::{find_all_capped, SearchHit, SearchOptions};
 use crate::view::ViewState;
@@ -134,6 +141,7 @@ pub struct AgentApi {
     organized_path: Option<PathBuf>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    audit_dropped: usize,
 }
 
 impl AgentApi {
@@ -154,6 +162,7 @@ impl AgentApi {
             organized_path: None,
             permissions,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
@@ -173,7 +182,16 @@ impl AgentApi {
         self.organized_path = Some(path);
     }
 
+    /// Audit entries dropped past [`MAX_AUDIT_ENTRIES`].
+    pub fn audit_dropped(&self) -> usize {
+        self.audit_dropped
+    }
+
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+            self.audit_dropped += 1;
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -524,6 +542,16 @@ impl AgentApi {
             );
             return Err("note must be 1..=4000 chars".into());
         }
+        if self.annotations.is_full() {
+            self.log(
+                now,
+                "add_note",
+                "refused: annotation store full".into(),
+                false,
+                "no state changed",
+            );
+            return Err("annotation store is full".into());
+        }
         let id = self
             .annotations
             .add_note(page, (36.0, 36.0), text.to_string(), now.max(0) as u64);
@@ -551,6 +579,31 @@ impl AgentApi {
                 "no state changed",
             );
             return Err(format!("page {page} out of range"));
+        }
+        if ![rect.x, rect.y, rect.w, rect.h]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 100_000.0)
+            || rect.w < 0.0
+            || rect.h < 0.0
+        {
+            self.log(
+                now,
+                "add_highlight",
+                "refused: bad rect".into(),
+                false,
+                "no state changed",
+            );
+            return Err("highlight rect must be finite, non-negative and in page space".into());
+        }
+        if self.annotations.is_full() {
+            self.log(
+                now,
+                "add_highlight",
+                "refused: annotation store full".into(),
+                false,
+                "no state changed",
+            );
+            return Err("annotation store is full".into());
         }
         let id = self.annotations.add_highlight(
             page,
@@ -821,6 +874,16 @@ impl AgentApi {
     /// Navigate by printed page label ("iii", "A-3").
     pub fn goto_label(&mut self, label: &str, now: i64) -> Result<usize, String> {
         self.gate_control("goto_label", now)?;
+        if label.chars().count() > 128 {
+            self.log(
+                now,
+                "goto_label",
+                "refused: label too long".into(),
+                false,
+                "no state changed",
+            );
+            return Err("page label too long".into());
+        }
         match self.document.page_for_label(label) {
             Some(page) => {
                 self.view.goto(page);
@@ -901,6 +964,16 @@ impl AgentApi {
                 "no file written",
             );
             return Err("rotations must be empty or parallel to order".into());
+        }
+        if order.len() > MAX_PLAN_PAGES {
+            self.log(
+                now,
+                "organize_pages",
+                "refused: plan too large".into(),
+                false,
+                "no file written",
+            );
+            return Err(format!("page plan exceeds {MAX_PLAN_PAGES} entries"));
         }
         let (blank_w, blank_h) = self
             .document
@@ -1199,5 +1272,36 @@ mod tests {
         assert_ne!(std::fs::read(&sidecar).unwrap(), corrupt);
         assert!(api.audit().last().unwrap().detail.contains("preserved"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_log_is_bounded_with_visible_drops() {
+        let mut api = AgentApi::new(
+            Document::sample(),
+            AnnotationStore::new(),
+            None,
+            AgentPermissions::default(),
+        );
+        for i in 0..(MAX_AUDIT_ENTRIES + 50) {
+            let _ = api.goto_page(0, i as i64);
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.audit_dropped(), 50);
+        // Bad highlight rect refused and audited.
+        let mut api = AgentApi::new(
+            Document::sample(),
+            AnnotationStore::new(),
+            None,
+            AgentPermissions {
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(api
+            .add_highlight(0, PageRect::new(f32::NAN, 0.0, 10.0, 10.0), 0)
+            .is_err());
+        assert!(api
+            .add_highlight(0, PageRect::new(0.0, 0.0, 10.0, 10.0), 0)
+            .is_ok());
     }
 }

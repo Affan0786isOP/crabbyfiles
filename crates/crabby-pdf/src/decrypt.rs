@@ -191,11 +191,31 @@ fn is_delim(b: u8) -> bool {
 struct Lexer<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Values left in this parse. Depth alone does not bound a
+    /// flat array/dict of millions of tiny values, whose
+    /// in-memory form amplifies the input many times over.
+    values_left: usize,
 }
+
+/// Per-object value budget for the decrypt lexer (see above).
+const MAX_LEXED_VALUES: usize = 2_000_000;
+/// Global object-stream decoded budget for one decrypted
+/// document, mirroring the scan layer: many small streams
+/// must not expand in aggregate past this.
+const MAX_TOTAL_OBJSTM_DECODED: usize = 128 * 1024 * 1024;
+/// Cap on the decrypted rewrite. The input is capped at
+/// 256 MiB by `Document`, but object-stream expansion plus
+/// hex-string re-emission can grow the rewrite well past the
+/// input; past this the file is refused, not OOMed on.
+const MAX_DECRYPTED_BYTES: usize = 512 * 1024 * 1024;
 
 impl<'a> Lexer<'a> {
     fn new(data: &'a [u8], pos: usize) -> Self {
-        Lexer { data, pos }
+        Lexer {
+            data,
+            pos,
+            values_left: MAX_LEXED_VALUES,
+        }
     }
 
     fn skip_ws(&mut self) {
@@ -237,6 +257,10 @@ impl<'a> Lexer<'a> {
         if depth > 64 {
             return Err(corrupt("object nesting too deep"));
         }
+        if self.values_left == 0 {
+            return Err(corrupt("object has too many values"));
+        }
+        self.values_left -= 1;
         match self
             .peek()
             .ok_or_else(|| corrupt("unexpected end of file"))?
@@ -333,7 +357,10 @@ impl<'a> Lexer<'a> {
                 if tok.parse::<f64>().is_ok() {
                     return Ok(Value::Number(tok));
                 }
-                Err(corrupt(format!("unexpected token {tok:?} in object")))
+                Err(corrupt(format!(
+                    "unexpected token {:?} in object",
+                    tok.chars().take(32).collect::<String>()
+                )))
             }
         }
     }
@@ -479,6 +506,17 @@ fn parse_indirect(
     offset: usize,
     length_of: &dyn Fn(u32) -> Option<usize>,
 ) -> Result<(u32, RawObject)> {
+    parse_indirect_end(data, offset, length_of).map(|(num, obj, _)| (num, obj))
+}
+
+/// [`parse_indirect`] plus the offset just past the object
+/// value/stream, so the plain scan can jump over a parsed
+/// object instead of reparsing digit lines inside its stream.
+fn parse_indirect_end(
+    data: &[u8],
+    offset: usize,
+    length_of: &dyn Fn(u32) -> Option<usize>,
+) -> Result<(u32, RawObject, usize)> {
     let mut lex = Lexer::new(data, offset);
     let num: u32 = lex
         .keyword()
@@ -494,6 +532,7 @@ fn parse_indirect(
     let value = lex.value(0)?;
     // Optional stream body.
     lex.skip_ws();
+    let mut end_pos = lex.pos;
     let stream =
         if data[lex.pos..].starts_with(b"stream") && !data[lex.pos..].starts_with(b"streamline") {
             let mut start = lex.pos + "stream".len();
@@ -511,7 +550,9 @@ fn parse_indirect(
                     _ => None,
                 });
             let bytes = match declared {
-                Some(len) if start + len <= data.len() => data[start..start + len].to_vec(),
+                Some(len) if start.checked_add(len).is_some_and(|e| e <= data.len()) => {
+                    data[start..start + len].to_vec()
+                }
                 _ => {
                     let end = find_bytes(&data[start..], b"endstream")
                         .map(|e| start + e)
@@ -523,11 +564,12 @@ fn parse_indirect(
                     slice
                 }
             };
+            end_pos = start + bytes.len();
             Some(bytes)
         } else {
             None
         };
-    Ok((num, RawObject { gen, value, stream }))
+    Ok((num, RawObject { gen, value, stream }, end_pos))
 }
 
 fn startxref_candidates(data: &[u8]) -> Vec<usize> {
@@ -540,6 +582,9 @@ fn startxref_candidates(data: &[u8]) -> Vec<usize> {
             if let Ok(offset) = tok.parse::<usize>() {
                 if offset < data.len() {
                     out.push(offset);
+                    if out.len() > 16 {
+                        out.remove(0);
+                    }
                 }
             }
         }
@@ -673,6 +718,11 @@ fn read_xref_chain(
     for (num, entry) in local {
         entries.entry(num).or_insert(entry);
     }
+    if entries.len() > 4_000_000 {
+        return Err(corrupt(
+            "cross-reference chain claims too many entries in total",
+        ));
+    }
     for next in [prev, companion_prev].into_iter().flatten() {
         if let Err(e) = read_xref_chain(data, next, entries, trailers, visited) {
             first_error.get_or_insert(e);
@@ -713,8 +763,11 @@ fn read_xref_section(
                 .keyword()
                 .and_then(|t| t.parse().ok())
                 .ok_or_else(|| corrupt("bad xref section count"))?;
-            if count > 4_000_000 {
+            if count > 4_000_000 || entries.len().saturating_add(count as usize) > 4_000_000 {
                 return Err(corrupt("xref section claims too many entries"));
+            }
+            if first.checked_add(count).is_none() {
+                return Err(corrupt("xref section overflows the object-number space"));
             }
             for i in 0..count {
                 let off: usize = lex
@@ -781,10 +834,26 @@ fn read_xref_section(
             }
             _ => vec![(0, size)],
         };
-        let total: usize = index.iter().map(|(_, c)| *c).sum();
-        if total > 4_000_000 {
+        let mut total: usize = 0;
+        for (first, count) in &index {
+            total = total
+                .checked_add(*count)
+                .ok_or_else(|| corrupt("xref stream /Index counts overflow"))?;
+            if first
+                .checked_add(*count)
+                .is_none_or(|end| end > u32::MAX as usize + 1)
+            {
+                return Err(corrupt(
+                    "xref stream /Index overflows the object-number space",
+                ));
+            }
+        }
+        if total > 4_000_000 || entries.len().saturating_add(total) > 4_000_000 {
             return Err(corrupt("xref stream claims too many entries"));
         }
+        let needed = total
+            .checked_mul(entry_len)
+            .ok_or_else(|| corrupt("xref stream size overflows"))?;
         // Reuse the scan layer's strict FlateDecode+predictor
         // decode; it takes the dictionary as text.
         let mut dict_text = Vec::new();
@@ -792,7 +861,7 @@ fn read_xref_section(
         let decoded =
             crate::scan::decode_stream_strict(&String::from_utf8_lossy(&dict_text), &stream)
                 .map_err(|e| corrupt(format!("xref stream: {e}")))?;
-        if decoded.len() < total * entry_len {
+        if decoded.len() < needed {
             return Err(corrupt("xref stream truncated"));
         }
         let field = |bytes: &[u8], width: usize, default: u64| -> u64 {
@@ -843,8 +912,13 @@ fn plain_scan(data: &[u8]) -> (BTreeMap<u32, RawObject>, Vec<Vec<(Vec<u8>, Value
     let mut i = 0;
     while i < data.len() {
         if data[i].is_ascii_digit() && (i == 0 || matches!(data[i - 1], b'\n' | b'\r')) {
-            if let Ok((num, obj)) = parse_indirect(data, i, &|_| None) {
+            if let Ok((num, obj, end)) = parse_indirect_end(data, i, &|_| None) {
                 objects.insert(num, obj);
+                // Jump past this object: reparsing every digit
+                // line inside its stream is quadratic on a
+                // hostile file.
+                i = end.max(i + 1);
+                continue;
             }
         }
         i += 1;
@@ -856,6 +930,9 @@ fn plain_scan(data: &[u8]) -> (BTreeMap<u32, RawObject>, Vec<Vec<(Vec<u8>, Value
         let mut lex = Lexer::new(data, at);
         if let Ok(Value::Dict(d)) = lex.value(0) {
             trailers.push(d);
+            if trailers.len() > 64 {
+                trailers.remove(0);
+            }
         }
         from = at;
     }
@@ -1395,6 +1472,14 @@ fn crypt_filter(dict: &[(Vec<u8>, Value)], key: &[u8], default: Cipher) -> Resul
 /// Authenticate `password` against the encryption dictionary
 /// and build the handler. Tries user, then owner.
 fn authenticate(dict: &[(Vec<u8>, Value)], id0: &[u8], password: &[u8]) -> Result<Handler> {
+    // No Standard handler accepts a password anywhere near
+    // this long (R2-R4 truncate at 32 bytes, R5/R6 at 127);
+    // refusing here keeps a hostile caller-supplied password
+    // out of the R6 hash loop, whose per-round allocation is
+    // proportional to password length.
+    if password.len() > 8192 {
+        return Err(DecryptError::WrongPassword);
+    }
     if let Some(sub) = dict_get(dict, b"SubFilter") {
         let _ = sub;
         return Err(unsupported(
@@ -1650,6 +1735,7 @@ pub fn decrypt_pdf(data: &[u8], password: &[u8]) -> Result<Option<DecryptedPdf>>
         nums
     };
     let mut contained: BTreeMap<u32, RawObject> = BTreeMap::new();
+    let mut objstm_decoded_total = 0usize;
     for stm in &objstm_nums {
         let Some(obj) = objects.get(stm).or_else(|| structure.plain.get(stm)) else {
             return Err(corrupt(format!(
@@ -1664,9 +1750,19 @@ pub fn decrypt_pdf(data: &[u8], password: &[u8]) -> Result<Option<DecryptedPdf>>
         let decrypted = handler.decrypt(handler.stream_cipher, *stm, obj.gen, stream)?;
         let mut dict_text = Vec::new();
         write_value(&mut dict_text, &Value::Dict(dict.clone()));
-        let decoded =
-            crate::scan::decode_stream_strict(&String::from_utf8_lossy(&dict_text), &decrypted)
-                .map_err(|e| corrupt(format!("object stream {stm}: {e}")))?;
+        let remaining = MAX_TOTAL_OBJSTM_DECODED.saturating_sub(objstm_decoded_total);
+        if remaining == 0 {
+            return Err(corrupt(
+                "object streams expand past the global decoded budget",
+            ));
+        }
+        let decoded = crate::scan::decode_stream_strict_capped(
+            &String::from_utf8_lossy(&dict_text),
+            &decrypted,
+            remaining,
+        )
+        .map_err(|e| corrupt(format!("object stream {stm}: {e}")))?;
+        objstm_decoded_total += decoded.len();
         let count = dict_get(&dict, b"N").and_then(Value::as_int).unwrap_or(0);
         let first = dict_get(&dict, b"First")
             .and_then(Value::as_int)
@@ -1674,9 +1770,19 @@ pub fn decrypt_pdf(data: &[u8], password: &[u8]) -> Result<Option<DecryptedPdf>>
         if count < 0 || first < 0 || first as usize > decoded.len() {
             return Err(corrupt(format!("object stream {stm} has a bad header")));
         }
+        // `/N` is producer-controlled: `count * 2` must not
+        // overflow before the header-length check can refuse.
+        let Some(needed_tokens) = (count as usize).checked_mul(2) else {
+            return Err(corrupt(format!("object stream {stm} has a bad header")));
+        };
+        if count as usize > 1_000_000 {
+            return Err(corrupt(format!(
+                "object stream {stm} claims too many contained objects"
+            )));
+        }
         let header = String::from_utf8_lossy(&decoded[..first as usize]).into_owned();
         let tokens: Vec<&str> = header.split_whitespace().collect();
-        if tokens.len() < count as usize * 2 {
+        if tokens.len() < needed_tokens {
             return Err(corrupt(format!("object stream {stm} header truncated")));
         }
         let mut pairs: Vec<(u32, usize)> = Vec::new();
@@ -1690,10 +1796,10 @@ pub fn decrypt_pdf(data: &[u8], password: &[u8]) -> Result<Option<DecryptedPdf>>
             pairs.push((num, off));
         }
         for (i, (num, off)) in pairs.iter().enumerate() {
-            let start = first as usize + off;
+            let start = (first as usize).saturating_add(*off);
             let end = pairs
                 .get(i + 1)
-                .map(|(_, next)| first as usize + next)
+                .map(|(_, next)| (first as usize).saturating_add(*next))
                 .unwrap_or(decoded.len());
             if start > end || end > decoded.len() {
                 return Err(corrupt(format!(
@@ -1813,12 +1919,15 @@ pub fn decrypt_pdf(data: &[u8], password: &[u8]) -> Result<Option<DecryptedPdf>>
             out.extend_from_slice(b"\nendstream");
         }
         out.extend_from_slice(b"\nendobj\n");
+        if out.len() > MAX_DECRYPTED_BYTES {
+            return Err(corrupt("decrypted rewrite exceeds the in-memory size cap"));
+        }
     }
     if offsets.is_empty() {
         return Err(corrupt("no objects recovered from encrypted PDF"));
     }
     let xref_at = out.len();
-    let size = offsets.keys().max().copied().unwrap_or(0) + 1;
+    let size = offsets.keys().max().copied().unwrap_or(0).saturating_add(1);
     out.extend_from_slice(b"xref\n");
     let nums: Vec<u32> = offsets.keys().copied().collect();
     let mut i = 0;
@@ -2538,5 +2647,14 @@ mod tests {
         assert_eq!(decrypted.info.permissions, -3904);
         // The rewrite itself is a plain PDF now.
         assert!(decrypt_pdf(&decrypted.bytes, b"").unwrap().is_none());
+    }
+
+    #[test]
+    fn oversized_password_refused_before_hashing() {
+        let huge = vec![b'x'; 8193];
+        assert!(matches!(
+            authenticate(&[], &[], &huge),
+            Err(DecryptError::WrongPassword)
+        ));
     }
 }

@@ -159,9 +159,13 @@ pub(crate) fn dict_numbers(dict: &str, key: &str) -> Option<Vec<f32>> {
     if close < open {
         return None;
     }
+    // Bounded and finite-only: `f32::from_str` accepts
+    // `inf`/`NaN`, which must never reach rect/height math or
+    // baked output numbers.
     after[open + 1..close]
         .split_whitespace()
-        .map(|t| t.parse::<f32>().ok())
+        .take(8192)
+        .map(|t| t.parse::<f32>().ok().filter(|v| v.is_finite()))
         .collect()
 }
 
@@ -176,7 +180,7 @@ pub(crate) fn page_height(page: u32, objects: &BTreeMap<u32, String>) -> f32 {
         let Some(dict) = objects.get(&num) else { break };
         if let Some(mb) = dict_numbers(dict, "MediaBox") {
             if mb.len() == 4 {
-                return (mb[3] - mb[1]).abs().max(1.0);
+                return (mb[3] - mb[1]).abs().clamp(1.0, 100_000.0);
             }
         }
         current = dict_ref(dict, "Parent");
@@ -201,6 +205,11 @@ pub(crate) fn existing_annots(dict: &str) -> Result<Vec<u32>> {
             if tokens.get(i + 2) == Some(&"R") {
                 if let Ok(n) = tokens[i].parse::<u32>() {
                     refs.push(n);
+                    if refs.len() > 100_000 {
+                        return err(
+                            "existing /Annots array is implausibly large; refusing to rewrite",
+                        );
+                    }
                 }
                 i += 3;
             } else {
@@ -348,11 +357,17 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
     }
     let mut store = AnnotationStore::new();
     for (page_idx, page_obj) in scanned.page_objects.iter().enumerate() {
+        if store.is_full() {
+            break;
+        }
         let Some(dict) = objects.get(page_obj) else {
             continue;
         };
         let height = page_height(*page_obj, &objects);
         for annot_ref in existing_annots(dict)? {
+            if store.is_full() {
+                break;
+            }
             let Some(adict) = objects.get(&annot_ref) else {
                 continue;
             };
@@ -460,6 +475,14 @@ fn nearest_color(c: Option<Vec<f32>>) -> HighlightColor {
 // ---------------------------------------------------------------- bake
 
 pub(crate) fn fmt_num(v: f32) -> String {
+    // Never emit `inf`/`NaN`/astronomical coordinates into a
+    // PDF content stream or dict: they are invalid numbers
+    // there and poison downstream readers.
+    let v = if v.is_finite() {
+        v.clamp(-1_000_000.0, 1_000_000.0)
+    } else {
+        0.0
+    };
     if v == v.trunc() {
         format!("{}", v as i64)
     } else {
@@ -558,6 +581,7 @@ fn appearance(kind: &AnnotationKind, height: f32) -> (String, String) {
                 }
                 lines.push(line);
             }
+            lines.truncate(1000);
             content.push_str(&format!(
                 "BT /F1 11 Tf 0 0 0 rg {} {} Td 13 TL\n",
                 fmt_num(rect.x + 4.0),
@@ -598,6 +622,9 @@ fn appearance(kind: &AnnotationKind, height: f32) -> (String, String) {
 }
 
 pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) -> Result<Vec<u8>> {
+    if store.items.len() > crate::annotations::MAX_ANNOTATIONS {
+        return err("annotation store exceeds the annotation cap; refusing to bake");
+    }
     if !data.starts_with(b"%PDF-") {
         return err("not a PDF file");
     }
@@ -624,8 +651,14 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
     }
     let size: u32 = trailer_value(data, "Size")
         .and_then(|v| v.split_whitespace().next().and_then(|n| n.parse().ok()))
-        .unwrap_or_else(|| objects.keys().max().copied().unwrap_or(0) + 1);
-    let mut next_obj = size.max(objects.keys().max().copied().unwrap_or(0) + 1);
+        .unwrap_or_else(|| objects.keys().max().copied().unwrap_or(0).saturating_add(1));
+    let mut next_obj = size.max(objects.keys().max().copied().unwrap_or(0).saturating_add(1));
+    // A trailer claiming /Size near u32::MAX would make the
+    // incremental writer wrap and reuse existing object
+    // numbers, forging replacements for unrelated objects.
+    if next_obj > u32::MAX - 1_000_000 {
+        return err("object-number space exhausted; refusing to append");
+    }
 
     // Group annotations by page, validate range first.
     let mut by_page: BTreeMap<usize, Vec<&crate::annotations::Annotation>> = BTreeMap::new();

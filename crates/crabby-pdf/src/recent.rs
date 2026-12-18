@@ -49,6 +49,7 @@ impl RecentFiles {
     /// Record an open (or re-open): moves the path to the front,
     /// updates title/page, caps the list.
     pub fn record(&mut self, path: PathBuf, title: String, last_page: usize, opened_unix: u64) {
+        let title: String = title.chars().take(512).collect();
         // Reopening must not wipe the remembered reading state.
         let previous = self.entries.iter().find(|e| e.path == path).cloned();
         self.entries.retain(|e| e.path != path);
@@ -138,14 +139,20 @@ impl RecentFiles {
         let mut out = RecentFiles::new();
         if let Some(arr) = v.get("recent").and_then(|a| a.as_arr()) {
             for item in arr {
+                // Cap during the loop, not after: a planted
+                // recent file must not materialise every entry
+                // (with cloned strings) before truncation.
+                if out.entries.len() >= MAX_RECENT {
+                    break;
+                }
                 if let Some(path) = item.get("path").and_then(|p| p.as_str()) {
+                    let cap = |s: &str, max: usize| -> String { s.chars().take(max).collect() };
                     out.entries.push(RecentEntry {
-                        path: PathBuf::from(path),
-                        title: item
-                            .get("title")
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("")
-                            .to_string(),
+                        path: PathBuf::from(cap(path, 4096)),
+                        title: cap(
+                            item.get("title").and_then(|t| t.as_str()).unwrap_or(""),
+                            512,
+                        ),
                         last_page: item.get("last_page").and_then(|n| n.as_u64()).unwrap_or(0)
                             as usize,
                         opened_unix: item
@@ -161,7 +168,7 @@ impl RecentFiles {
                         tab: item
                             .get("tab")
                             .and_then(|t| t.as_str())
-                            .map(|t| t.to_string()),
+                            .map(|t| t.chars().take(64).collect()),
                     });
                 }
             }
@@ -172,6 +179,18 @@ impl RecentFiles {
 
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
         if let Some(parent) = file.parent() {
+            // Config dir holds reading history: create it
+            // private (0700) on Unix instead of inheriting a
+            // permissive umask. Existing dirs are untouched.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            #[cfg(not(unix))]
             std::fs::create_dir_all(parent)?;
         }
         crate::atomic_write(file, self.to_json().to_pretty().as_bytes())

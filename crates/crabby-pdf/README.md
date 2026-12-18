@@ -140,11 +140,22 @@ rotated in-file).
   atomically next to the PDF (a planted symlink at the export
   path is replaced, never followed). Annotation undo/redo
   (Ctrl+Z / Ctrl+Y) covers highlight/note add, edit and delete.
-- Containment: opening is size-capped (256 MiB, metadata +
-  bounded read) so a planted multi-GB file cannot OOM the app
-  before parsing; sidecar/recent reads and JSON nesting are
-  capped; bake/export temp files are `create_new` under
-  unpredictable names.
+- Containment: opening is size-capped (256 MiB, regular-file
+  bounded read; FIFO/device paths refused) so a planted
+  multi-GB file cannot OOM or hang the app before parsing;
+  sidecar/recent reads and JSON nesting are capped;
+  bake/export temp files are `create_new` under unpredictable
+  names, and attachment save-out is no-clobber by construction
+  (hard-link into place, suffix retry — no check-then-write
+  race). Leap-4 (shared/security) added aggregate budgets on
+  top of the per-stream caps — object-stream expansion,
+  extracted text, xref entries, form fields, annotation
+  text, agent audit entries — checked arithmetic on every
+  producer-controlled count/offset, cycle guards on the
+  AcroForm field tree, and a deterministic truncation/
+  mutation sweep (`tests/hostile_input.rs`) over every sample
+  PDF and parser entry point. The password prompt localizes
+  fully (en/fr/de/es, accessible name included).
 - Layout extraction (`src/extract.rs`): positioned text runs
   (Tm/Td/Tf/Tc/Tw/Tz/TJ) grouped into lines/words in reading
   order, paragraph gaps, dehyphenation.
@@ -183,12 +194,21 @@ rotated in-file).
 
 - Hardening caps: embedded files 64 MiB each / 128 MiB
   aggregate retained, content-stream decode 64 MiB,
-  search hits/rects 10,000 (truncation signalled), scanned
-  pages 100,000 (honest `scan.error`), annotations
-  10,000 items / 1,000 rects each with finite geometry.
-  A corrupt annotations sidecar is backed up
-  byte-identical (`.corrupt-<unix>`) before overwrite;
-  atomic writes are 0600 on Unix.
+  object-stream expansion 128 MiB decoded / 1M contained
+  objects aggregate, extracted text 128 MiB aggregate,
+  xref entries 4M per chain, search hits/rects 10,000
+  (truncation signalled), scanned pages 100,000 (honest
+  `scan.error`), annotations 10,000 items / 1,000 rects /
+  16,384 text chars each with finite geometry, form fields
+  10,000 (depth 32, cycles refused), signatures verified
+  64 per document, agent audit 4,096 entries (drops counted
+  and reported). Past a cap the reader degrades honestly
+  (scan error / refusal), never silently. A corrupt
+  annotations sidecar is backed up byte-identical
+  (`.corrupt-<unix>`) before overwrite; atomic writes are
+  0600 on Unix. The mutation sweep is deterministic and
+  sample-based, not a coverage-guided fuzz run — that, an
+  Acrobat corpus, and a real screen-reader pass remain owed.
 
 - Outline/metadata/text/form scanning resolves xref tables and
   xref streams (`/W`, entry types 0/1/2, `/Index`, `/Prev`,

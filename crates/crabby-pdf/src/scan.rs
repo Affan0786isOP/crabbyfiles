@@ -307,13 +307,48 @@ fn scan_inner(
     // Take the model out while pages accumulate evaluation
     // warnings into it, then put it back.
     let optional_content = std::mem::take(&mut out.optional_content);
+    let mut text_budget = MAX_TOTAL_EXTRACTED_TEXT_BYTES;
+    let mut text_budget_exhausted = false;
     for page_obj in &out.page_objects {
-        let (text, runs) = objects
+        if text_budget == 0 {
+            text_budget_exhausted = true;
+            out.page_texts.push(String::new());
+            out.page_runs.push(Vec::new());
+            continue;
+        }
+        let (mut text, mut runs) = objects
             .get(page_obj)
             .map(|o| page_text_and_runs(*page_obj, o, objects, &optional_content))
             .unwrap_or_default();
+        let runs_bytes: usize = runs.iter().map(|r| r.text.len() + 64).sum();
+        if text.len() > text_budget {
+            // Truncate on a char boundary; runs no longer match
+            // the retained text, so they drop for this page.
+            let mut end = text_budget;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            runs = Vec::new();
+            text_budget_exhausted = true;
+        } else if runs_bytes > text_budget - text.len() {
+            runs = Vec::new();
+            text_budget_exhausted = true;
+        }
+        text_budget -= text.len() + runs.iter().map(|r| r.text.len() + 64).sum::<usize>();
         out.page_texts.push(text);
         out.page_runs.push(runs);
+    }
+    if text_budget_exhausted {
+        let msg = format!(
+            "extracted text stopped at the {MAX_TOTAL_EXTRACTED_TEXT_BYTES}-byte \
+             aggregate budget; later pages have no searchable text"
+        );
+        out.error = Some(match out.error.take() {
+            Some(prev) => format!("{prev}; {msg}"),
+            None => msg,
+        });
+        out.complete = false;
     }
     out.optional_content = optional_content;
     out
@@ -327,6 +362,13 @@ pub const MAX_EMBEDDED_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// Scanned-page cap: page-tree leaves past this are not
 /// collected or text-extracted, and `Scan::error` says so.
 pub const MAX_SCANNED_PAGES: usize = 100_000;
+/// Aggregate retained extracted-text budget (page texts +
+/// positioned runs) across the whole document. Per-page caps
+/// alone do not bound a document whose many pages share one
+/// large content stream: each page would retain its own copy.
+/// Past the budget, later pages keep their page slot with
+/// empty text/runs and `Scan::error` says extraction stopped.
+pub const MAX_TOTAL_EXTRACTED_TEXT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Embedded files from catalog `/Names /EmbeddedFiles`.
 /// Name-tree `/Kids` are walked depth-first with cycle and
@@ -748,10 +790,18 @@ fn parse_objects_plain(data: &[u8]) -> HashMap<u32, Object> {
         if data[i].is_ascii_digit() && (i == 0 || matches!(data[i - 1], b'\n' | b'\r')) {
             if let Some((num, body_start)) = parse_obj_header(&data[i..]) {
                 let body = &data[i + body_start..];
-                if let Some(end) = find_bytes(body, b"endobj") {
-                    objects.insert(num, split_stream(&body[..end]));
-                    i += body_start + end + "endobj".len();
-                    continue;
+                match find_bytes(body, b"endobj") {
+                    Some(end) => {
+                        objects.insert(num, split_stream(&body[..end]));
+                        i += body_start + end + "endobj".len();
+                        continue;
+                    }
+                    // No `endobj` remains in the file, so no
+                    // later header can complete either.
+                    // Without this break every fake header line
+                    // rescans to EOF: quadratic CPU on a hostile
+                    // file full of `N G obj` lines.
+                    None => break,
                 }
             }
         }
@@ -801,7 +851,9 @@ fn split_stream(raw: &[u8]) -> Object {
             _ => dict_number(&dict, "Length"),
         };
         let data = match direct_length {
-            Some(len) if start + len <= raw.len() => raw[start..start + len].to_vec(),
+            Some(len) if start.checked_add(len).is_some_and(|end| end <= raw.len()) => {
+                raw[start..start + len].to_vec()
+            }
             _ => {
                 let end = find_bytes(&raw[start..], b"endstream")
                     .map(|e| start + e)
@@ -837,6 +889,28 @@ const MAX_DECODED_STREAM: usize = 64 * 1024 * 1024;
 /// Cap on xref entries honoured from one chain, so a corrupt
 /// `/Size`/`/Index` cannot make the scan allocate unboundedly.
 const MAX_XREF_ENTRIES: usize = 4_000_000;
+/// Global object-stream budgets across one document. The
+/// per-stream decoded cap alone does not bound a file carrying
+/// many small FlateDecode object streams that each expand
+/// toward 64 MiB: retained contained objects would grow far
+/// past the input size (a decompression bomb in aggregate).
+const MAX_TOTAL_OBJSTM_DECODED: usize = 128 * 1024 * 1024;
+const MAX_CONTAINED_OBJECTS: usize = 1_000_000;
+/// Structural errors retained for the scan report. A hostile
+/// file can fail millions of objects; the report keeps the
+/// first errors plus a suppressed count, never an unbounded
+/// joined string.
+const MAX_SCAN_ERRORS: usize = 32;
+/// Trailer dictionaries retained from the broken-xref fallback.
+const MAX_RECOVERED_TRAILERS: usize = 64;
+
+fn push_scan_error(errors: &mut Vec<String>, suppressed: &mut usize, error: String) {
+    if errors.len() < MAX_SCAN_ERRORS {
+        errors.push(error);
+    } else {
+        *suppressed += 1;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum XrefEntry {
@@ -886,6 +960,7 @@ pub(crate) fn object_set(data: &[u8]) -> ObjectSet {
 
 fn parse_document(data: &[u8]) -> Parsed {
     let mut errors: Vec<String> = Vec::new();
+    let mut suppressed_errors = 0usize;
     let mut entries: BTreeMap<u32, XrefEntry> = BTreeMap::new();
     let mut trailers: Vec<String> = Vec::new();
     let mut linearization = crate::linearized::validate_linearized(data);
@@ -902,12 +977,13 @@ fn parse_document(data: &[u8]) -> Parsed {
                 // A working chain supersedes errors from stray
                 // startxref candidates tried before it.
                 errors.clear();
+                suppressed_errors = 0;
                 visited_offsets = visited;
                 break;
             }
             Ok(()) => {}
             Err(e) => {
-                errors.push(e);
+                push_scan_error(&mut errors, &mut suppressed_errors, e);
                 if !entries.is_empty() || !trailers.is_empty() {
                     // Partial chain (e.g. corrupt /Prev): keep
                     // what the newer sections gave us.
@@ -1020,16 +1096,19 @@ fn parse_document(data: &[u8]) -> Parsed {
     // whose xref offset did not parse (a common producer bug).
     // Later plain revisions win within the fallback itself.
     let plain = parse_objects_plain(data);
+    let failed_set: HashSet<u32> = failed_offsets.iter().copied().collect();
     for (num, obj) in plain {
-        if !claimed.contains(&num) || failed_offsets.contains(&num) {
+        if !claimed.contains(&num) || failed_set.contains(&num) {
             objects.entry(num).or_insert(obj);
         }
     }
     for num in &failed_offsets {
         if !objects.contains_key(num) {
-            errors.push(format!(
-                "object {num}: xref offset does not point at a readable object"
-            ));
+            push_scan_error(
+                &mut errors,
+                &mut suppressed_errors,
+                format!("object {num}: xref offset does not point at a readable object"),
+            );
         }
     }
     // No usable trailer (broken xref): recover trailer dicts
@@ -1044,58 +1123,113 @@ fn parse_document(data: &[u8]) -> Parsed {
     // a table xref at all); contained objects only fill numbers
     // not already resolved by a newer revision.
     let mut compressed_objects = 0usize;
+    let mut objstm_decoded_total = 0usize;
+    let mut objstm_budget_exhausted = false;
+    // Group type-2 claims by stream once: scanning every claim
+    // per stream is quadratic on a hostile xref.
+    let mut wanted_by_stream: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+    for (num, stm, index) in &compressed_wanted {
+        wanted_by_stream
+            .entry(*stm)
+            .or_default()
+            .push((*num, *index));
+    }
     let objstm_nums: Vec<u32> = {
-        let mut nums: Vec<u32> = objects
-            .iter()
-            .filter(|(_, o)| o.stream.is_some() && has_type(&o.dict, "ObjStm"))
-            .map(|(n, _)| *n)
-            .collect();
-        for (_, stm, _) in &compressed_wanted {
-            if !nums.contains(stm) {
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut nums: Vec<u32> = Vec::new();
+        for (n, o) in &objects {
+            if o.stream.is_some() && has_type(&o.dict, "ObjStm") && seen.insert(*n) {
+                nums.push(*n);
+            }
+        }
+        for stm in wanted_by_stream.keys() {
+            if seen.insert(*stm) {
                 nums.push(*stm);
             }
         }
         nums.sort_unstable();
         nums
     };
+    let mut reported_streams: HashSet<u32> = HashSet::new();
     for stm in objstm_nums {
+        if objstm_budget_exhausted {
+            break;
+        }
         let Some(obj) = objects.get(&stm) else {
-            errors.push(format!(
-                "object stream {stm} is referenced by the xref but missing"
-            ));
+            reported_streams.insert(stm);
+            push_scan_error(
+                &mut errors,
+                &mut suppressed_errors,
+                format!("object stream {stm} is referenced by the xref but missing"),
+            );
             continue;
         };
         let Some(stream) = &obj.stream else {
-            errors.push(format!("object stream {stm} has no stream body"));
+            reported_streams.insert(stm);
+            push_scan_error(
+                &mut errors,
+                &mut suppressed_errors,
+                format!("object stream {stm} has no stream body"),
+            );
             continue;
         };
-        let decoded = match decode_stream_strict(&obj.dict, stream) {
-            Ok(d) => d,
-            Err(e) => {
-                errors.push(format!("object stream {stm}: {e}"));
-                continue;
-            }
-        };
+        // Decode under the remaining global budget, not just
+        // the per-stream cap, so aggregate expansion is bounded
+        // before allocation.
+        let remaining = MAX_TOTAL_OBJSTM_DECODED.saturating_sub(objstm_decoded_total);
+        if remaining == 0 {
+            objstm_budget_exhausted = true;
+            break;
+        }
+        let decoded =
+            match decode_stream_strict_capped(&obj.dict, stream, remaining.min(MAX_DECODED_STREAM))
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    reported_streams.insert(stm);
+                    let over_budget = e.contains("exceeds the");
+                    push_scan_error(
+                        &mut errors,
+                        &mut suppressed_errors,
+                        format!("object stream {stm}: {e}"),
+                    );
+                    if over_budget {
+                        objstm_budget_exhausted = true;
+                    }
+                    continue;
+                }
+            };
+        objstm_decoded_total += decoded.len();
         match parse_object_stream(&obj.dict, &decoded) {
             Ok(contained) => {
                 // Cross-check the xref's type-2 claims against
                 // the stream header: a mismatch means the file
                 // is corrupt, and the header identity wins.
-                for (num, want_stm, index) in &compressed_wanted {
-                    if *want_stm == stm {
+                if let Some(claims) = wanted_by_stream.get(&stm) {
+                    for (num, index) in claims {
                         match contained.get(*index as usize) {
                             Some((header_num, _)) if header_num == num => {}
-                            Some((header_num, _)) => errors.push(format!(
-                                "object {num}: xref says object stream {stm} index \
-                                 {index}, but that slot holds object {header_num}"
-                            )),
-                            None => errors.push(format!(
-                                "object {num}: object stream {stm} has no index {index}"
-                            )),
+                            Some((header_num, _)) => push_scan_error(
+                                &mut errors,
+                                &mut suppressed_errors,
+                                format!(
+                                    "object {num}: xref says object stream {stm} index \
+                                     {index}, but that slot holds object {header_num}"
+                                ),
+                            ),
+                            None => push_scan_error(
+                                &mut errors,
+                                &mut suppressed_errors,
+                                format!("object {num}: object stream {stm} has no index {index}"),
+                            ),
                         }
                     }
                 }
                 for (num, body) in contained {
+                    if compressed_objects >= MAX_CONTAINED_OBJECTS {
+                        objstm_budget_exhausted = true;
+                        break;
+                    }
                     if !objects.contains_key(&num)
                         && !matches!(entries.get(&num), Some(XrefEntry::Free))
                     {
@@ -1104,22 +1238,43 @@ fn parse_document(data: &[u8]) -> Parsed {
                     }
                 }
             }
-            Err(e) => errors.push(format!("object stream {stm}: {e}")),
+            Err(e) => {
+                reported_streams.insert(stm);
+                push_scan_error(
+                    &mut errors,
+                    &mut suppressed_errors,
+                    format!("object stream {stm}: {e}"),
+                );
+            }
         }
+    }
+    if objstm_budget_exhausted {
+        push_scan_error(
+            &mut errors,
+            &mut suppressed_errors,
+            format!(
+                "object-stream expansion stopped at the global budget \
+                 ({MAX_TOTAL_OBJSTM_DECODED} decoded bytes / \
+                 {MAX_CONTAINED_OBJECTS} contained objects); later \
+                 object streams were not expanded"
+            ),
+        );
     }
     // Type-2 objects whose stream was never expanded above
     // (missing stream object already reported per stream).
     for (num, stm, _) in &compressed_wanted {
-        if !objects.contains_key(num)
-            && !errors.iter().any(|e| e.contains(&format!("stream {stm}")))
-            && !errors
-                .iter()
-                .any(|e| e.starts_with(&format!("object {num}:")))
-        {
-            errors.push(format!(
-                "object {num}: compressed in object stream {stm} but not recovered"
-            ));
+        if !objects.contains_key(num) && !reported_streams.contains(stm) {
+            push_scan_error(
+                &mut errors,
+                &mut suppressed_errors,
+                format!("object {num}: compressed in object stream {stm} but not recovered"),
+            );
         }
+    }
+    if suppressed_errors > 0 {
+        errors.push(format!(
+            "({suppressed_errors} further structural errors suppressed)"
+        ));
     }
 
     Parsed {
@@ -1146,6 +1301,12 @@ fn startxref_candidates(data: &[u8]) -> Vec<usize> {
             if let Ok(offset) = tok.parse::<usize>() {
                 if offset < data.len() {
                     out.push(offset);
+                    // Only the last candidates are ever tried;
+                    // a file full of `startxref` tokens must not
+                    // materialise millions of offsets first.
+                    if out.len() > 16 {
+                        out.remove(0);
+                    }
                 }
             }
         }
@@ -1265,6 +1426,14 @@ fn read_xref_chain(
     for (num, entry) in local {
         entries.entry(num).or_insert(entry);
     }
+    // The per-section cap does not bound a 64-section chain of
+    // distinct object numbers; the retained map is capped as a
+    // whole (older sections past the cap are refused, newer
+    // entries already merged stay usable).
+    if entries.len() > MAX_XREF_ENTRIES {
+        first_error.get_or_insert("cross-reference chain claims too many entries in total".into());
+        return Err(first_error.unwrap());
+    }
     for next in [prev, companion_prev].into_iter().flatten() {
         if let Err(e) = read_xref_chain(data, next, entries, trailers, visited) {
             first_error.get_or_insert(e);
@@ -1321,8 +1490,11 @@ fn read_xref_table(
         let count: u32 = count_tok
             .parse()
             .map_err(|_| format!("bad xref section count {count_tok:?}"))?;
-        if entries.len() + count as usize > MAX_XREF_ENTRIES {
+        if entries.len().saturating_add(count as usize) > MAX_XREF_ENTRIES {
             return Err("xref table claims too many entries".into());
+        }
+        if first.checked_add(count).is_none() {
+            return Err("xref table section overflows the object-number space".into());
         }
         for i in 0..count {
             let (off_tok, n1) = next_token(data, pos).ok_or("xref entry truncated")?;
@@ -1373,13 +1545,31 @@ fn read_xref_stream(
         Some(_) => return Err("xref stream has invalid /Index".into()),
         None => vec![(0, size)],
     };
-    let total: usize = index.iter().map(|(_, count)| *count).sum();
-    if total > MAX_XREF_ENTRIES {
+    // Checked arithmetic throughout: `/Index` counts are
+    // producer-controlled usize values, and an unchecked sum
+    // or `first + i` panics (debug) / wraps (release) instead
+    // of being refused.
+    let mut total: usize = 0;
+    for (first, count) in &index {
+        total = total
+            .checked_add(*count)
+            .ok_or("xref stream /Index counts overflow")?;
+        if first
+            .checked_add(*count)
+            .is_none_or(|end| end > u32::MAX as usize + 1)
+        {
+            return Err("xref stream /Index overflows the object-number space".into());
+        }
+    }
+    if total > MAX_XREF_ENTRIES || entries.len().saturating_add(total) > MAX_XREF_ENTRIES {
         return Err("xref stream claims too many entries".into());
     }
+    let needed = total
+        .checked_mul(entry_len)
+        .ok_or("xref stream size overflows")?;
     let decoded =
         decode_stream_strict(&obj.dict, stream).map_err(|e| format!("xref stream: {e}"))?;
-    if decoded.len() < total * entry_len {
+    if decoded.len() < needed {
         return Err(format!(
             "xref stream truncated: {} entries of {entry_len} bytes claimed, \
              {} bytes decoded",
@@ -1425,8 +1615,11 @@ fn read_xref_stream(
 /// xref type-1 / xref-stream case, where the header need not
 /// sit at a line boundary the plain scan would recognise).
 fn parse_indirect_at(data: &[u8], offset: usize) -> Option<(u32, Object)> {
-    let (num, body_start) = parse_obj_header(&data[offset..])?;
-    let body = &data[offset + body_start..];
+    // Xref offsets are producer-controlled and can point past
+    // EOF (or near usize::MAX from a wide /W field): refuse,
+    // never slice-panic. Found by the hostile-input sweep.
+    let (num, body_start) = parse_obj_header(data.get(offset..)?)?;
+    let body = data.get(offset.checked_add(body_start)?..)?;
     let end = find_bytes(body, b"endobj")?;
     Some((num, split_stream(&body[..end])))
 }
@@ -1463,7 +1656,7 @@ fn parse_object_stream(dict: &str, decoded: &[u8]) -> Result<Vec<(u32, Vec<u8>)>
         let off: usize = tokens[i * 2 + 1]
             .parse()
             .map_err(|_| format!("bad offset {:?} in header", tokens[i * 2 + 1]))?;
-        if first + off > decoded.len() {
+        if first.checked_add(off).is_none_or(|end| end > decoded.len()) {
             return Err(format!(
                 "object {num} offset {off} is past the {} decoded bytes",
                 decoded.len()
@@ -1501,6 +1694,11 @@ fn recover_trailers(data: &[u8]) -> Vec<String> {
             }
         }
         from = start;
+        // Keep only the newest dictionaries: a file full of
+        // `trailer <<>>` tokens must not materialise them all.
+        if out.len() > MAX_RECOVERED_TRAILERS {
+            out.remove(0);
+        }
     }
     out.reverse();
     out
@@ -1528,7 +1726,10 @@ fn next_token(data: &[u8], mut pos: usize) -> Option<(String, usize)> {
     while pos < data.len() && !data[pos].is_ascii_whitespace() {
         pos += 1;
     }
-    Some((latin1(&data[start..pos]), pos))
+    // Tokens here are xref numbers/kinds; cap the retained
+    // text so a megabyte-long token cannot end up whole in an
+    // error string (the offset still advances past it).
+    Some((latin1(&data[start..pos.min(start + 128)]), pos))
 }
 
 /// Integers in `/Key [a b c]` (the `/W` and `/Index` arrays).
@@ -1553,7 +1754,11 @@ pub(crate) fn decode_stream_strict(dict: &str, stream: &[u8]) -> Result<Vec<u8>,
     decode_stream_strict_capped(dict, stream, MAX_DECODED_STREAM)
 }
 
-fn decode_stream_strict_capped(dict: &str, stream: &[u8], cap: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_stream_strict_capped(
+    dict: &str,
+    stream: &[u8],
+    cap: usize,
+) -> Result<Vec<u8>, String> {
     let filters = filter_names(dict);
     let parms = decode_parms(dict);
     let over_cap = || format!("decoded stream exceeds the {cap}-byte cap");
@@ -1929,6 +2134,14 @@ fn points_at_xref_table(data: &[u8], offset: usize) -> bool {
 
 /// String value for `/Key (literal)` or `/Key <hex>`.
 fn dict_string(dict: &str, key: &str) -> Option<String> {
+    // Every caller is metadata (Info fields, outline titles,
+    // attachment names/descriptions): cap the retained string
+    // so a multi-megabyte /Title cannot ride into the UI,
+    // recent-files JSON and audit details.
+    dict_string_uncapped(dict, key).map(|s| s.chars().take(8192).collect())
+}
+
+fn dict_string_uncapped(dict: &str, key: &str) -> Option<String> {
     let pos = find_key(dict, &format!("/{key}"))?;
     let rest = dict[pos + key.len() + 1..].trim_start();
     if let Some(stripped) = rest.strip_prefix('(') {
@@ -5350,5 +5563,43 @@ mod tests {
         assert!(!truncated);
         assert_eq!(MAX_SCANNED_PAGES, 100_000);
         assert_eq!(MAX_EMBEDDED_TOTAL_BYTES, 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn hostile_counts_overflow_is_refused_not_panicking() {
+        // /Length near usize::MAX: checked, falls back to the
+        // endstream slice instead of overflowing start+len.
+        let obj = split_stream(b"<< /Length 18446744073709551615 >>\nstream\nabc\nendstream");
+        assert_eq!(obj.stream.as_deref(), Some(&b"abc"[..]));
+        // Object-stream header offset near usize::MAX.
+        let header = "1 18446744073709551615 ";
+        let mut decoded = header.as_bytes().to_vec();
+        decoded.extend_from_slice(b"<<>>");
+        let dict = format!("<< /N 1 /First {} >>", header.len());
+        assert!(parse_object_stream(&dict, &decoded).is_err());
+        // Xref table section overflowing the u32 object space.
+        let mut entries = BTreeMap::new();
+        let table = b"4294967295 2\n0000000000 65535 f \n0000000000 65535 f \ntrailer <<>>";
+        assert!(read_xref_table(table, 0, &mut entries).is_err());
+        // Scan-error report is capped with a suppressed count.
+        let mut errors = Vec::new();
+        let mut suppressed = 0;
+        for i in 0..100 {
+            push_scan_error(&mut errors, &mut suppressed, format!("e{i}"));
+        }
+        assert_eq!(errors.len(), MAX_SCAN_ERRORS);
+        assert_eq!(suppressed, 100 - MAX_SCAN_ERRORS);
+    }
+
+    #[test]
+    fn plain_scan_without_endobj_terminates() {
+        // Many fake headers, no endobj anywhere: the scan must
+        // stop at the first uncompletable header instead of
+        // rescanning to EOF per line (quadratic).
+        let mut data = Vec::new();
+        for i in 0..5000 {
+            data.extend_from_slice(format!("{i} 0 obj\n<<>>\n").as_bytes());
+        }
+        assert!(parse_objects_plain(&data).is_empty());
     }
 }

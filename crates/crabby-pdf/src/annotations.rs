@@ -19,6 +19,29 @@ use crate::json::Json;
 /// at 16 MiB on load). Items/rects past the cap are dropped.
 pub const MAX_ANNOTATIONS: usize = 10_000;
 pub const MAX_RECTS_PER_ANNOTATION: usize = 1_000;
+/// Per-annotation text caps, enforced on every entry path
+/// (GUI/agent add, sidecar load, PDF /Annots import): one
+/// annotation must not carry megabytes of note text into the
+/// sidecar, markdown export, bake appearance or undo snapshots.
+pub const MAX_ANNOTATION_TEXT_CHARS: usize = 16_384;
+pub const MAX_ANNOTATION_QUOTE_CHARS: usize = 4_096;
+pub const MAX_ANNOTATION_AUTHOR_CHARS: usize = 512;
+
+pub(crate) fn cap_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// Coordinates are producer/user floats: non-finite values
+/// become 0 and magnitudes clamp to a generous page-space
+/// bound, so a rect can never poison rendering, hit-testing,
+/// JSON (`inf` is not JSON) or baked PDF numbers.
+fn sanitize_coord(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(-10_000.0, 100_000.0)
+    } else {
+        0.0
+    }
+}
 
 /// Rectangle in PDF points, origin top-left of the page
 /// (display coordinates, y grows downward).
@@ -46,6 +69,15 @@ impl PageRect {
             y: y1.min(y2),
             w: (x2 - x1).abs(),
             h: (y2 - y1).abs(),
+        }
+    }
+    /// Finite, magnitude-clamped copy (see `sanitize_coord`).
+    pub fn sanitized(self) -> PageRect {
+        PageRect {
+            x: sanitize_coord(self.x),
+            y: sanitize_coord(self.y),
+            w: sanitize_coord(self.w).abs(),
+            h: sanitize_coord(self.h).abs(),
         }
     }
     pub fn contains(&self, x: f32, y: f32) -> bool {
@@ -162,6 +194,44 @@ impl AnnotationKind {
             | AnnotationKind::Underline { rects, .. }
             | AnnotationKind::Strikeout { rects, .. } => rects,
             _ => &[],
+        }
+    }
+    /// Caps/sanitization applied to every annotation entering
+    /// the store, whatever the source.
+    pub(crate) fn sanitized(self) -> AnnotationKind {
+        let rects = |rects: Vec<PageRect>| {
+            // Non-finite rects drop (same as sidecar load);
+            // finite ones clamp. Zeroing an infinite rect
+            // would silently move the markup to the origin.
+            rects
+                .into_iter()
+                .filter(|r| [r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()))
+                .take(MAX_RECTS_PER_ANNOTATION)
+                .map(|r| r.sanitized())
+                .collect()
+        };
+        match self {
+            AnnotationKind::Highlight { rects: r, color } => AnnotationKind::Highlight {
+                rects: rects(r),
+                color,
+            },
+            AnnotationKind::Underline { rects: r, color } => AnnotationKind::Underline {
+                rects: rects(r),
+                color,
+            },
+            AnnotationKind::Strikeout { rects: r, color } => AnnotationKind::Strikeout {
+                rects: rects(r),
+                color,
+            },
+            AnnotationKind::FreeText { rect, text, color } => AnnotationKind::FreeText {
+                rect: rect.sanitized(),
+                text: cap_chars(&text, MAX_ANNOTATION_TEXT_CHARS),
+                color,
+            },
+            AnnotationKind::Note { at, text } => AnnotationKind::Note {
+                at: (sanitize_coord(at.0), sanitize_coord(at.1)),
+                text: cap_chars(&text, MAX_ANNOTATION_TEXT_CHARS),
+            },
         }
     }
     pub fn color(&self) -> Option<HighlightColor> {
@@ -294,7 +364,7 @@ impl Annotation {
         let quote = v
             .get("quote")
             .and_then(|q| q.as_str())
-            .map(|s| s.to_string());
+            .map(|s| cap_chars(s, MAX_ANNOTATION_QUOTE_CHARS));
         let kind = match v.get("kind")?.as_str()? {
             "highlight" => {
                 let rects = v
@@ -345,25 +415,27 @@ impl Annotation {
                 }
                 AnnotationKind::Note {
                     at: (x, y),
-                    text: v
-                        .get("text")
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("")
-                        .to_string(),
+                    text: cap_chars(
+                        v.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+                        MAX_ANNOTATION_TEXT_CHARS,
+                    ),
                 }
             }
             _ => return None,
         };
+        if id == 0 {
+            return None; // 0 is the refused-add sentinel
+        }
         Some(Annotation {
             id,
             page,
-            kind,
+            kind: kind.sanitized(),
             created_unix,
             quote,
             author: v
                 .get("author")
                 .and_then(|a| a.as_str())
-                .map(|s| s.to_string()),
+                .map(|s| cap_chars(s, MAX_ANNOTATION_AUTHOR_CHARS)),
             modified_unix: v.get("modified_unix").and_then(|n| n.as_u64()).unwrap_or(0),
             resolved: v.get("resolved").and_then(|b| b.as_bool()).unwrap_or(false),
         })
@@ -381,9 +453,21 @@ impl AnnotationStore {
         Self::default()
     }
 
-    fn alloc_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
+    /// Next id, or `None` when the store is at
+    /// [`MAX_ANNOTATIONS`] or the id space is exhausted (a
+    /// sidecar can carry `u64::MAX` as an id). Callers surface
+    /// the refusal as id 0 / `None`, never a wrapped duplicate.
+    fn alloc_id(&mut self) -> Option<u64> {
+        if self.items.len() >= MAX_ANNOTATIONS {
+            return None;
+        }
+        self.next_id = self.next_id.checked_add(1)?;
+        Some(self.next_id)
+    }
+
+    /// True when no further annotation can be added.
+    pub fn is_full(&self) -> bool {
+        self.items.len() >= MAX_ANNOTATIONS
     }
 
     pub fn add_highlight(
@@ -394,13 +478,15 @@ impl AnnotationStore {
         quote: Option<String>,
         created_unix: u64,
     ) -> u64 {
-        let id = self.alloc_id();
+        let Some(id) = self.alloc_id() else {
+            return 0;
+        };
         self.items.push(Annotation {
             id,
             page,
-            kind: AnnotationKind::Highlight { rects, color },
+            kind: AnnotationKind::Highlight { rects, color }.sanitized(),
             created_unix,
-            quote,
+            quote: quote.map(|q| cap_chars(&q, MAX_ANNOTATION_QUOTE_CHARS)),
             author: None,
             modified_unix: created_unix,
             resolved: false,
@@ -415,11 +501,13 @@ impl AnnotationStore {
         text: String,
         created_unix: u64,
     ) -> u64 {
-        let id = self.alloc_id();
+        let Some(id) = self.alloc_id() else {
+            return 0;
+        };
         self.items.push(Annotation {
             id,
             page,
-            kind: AnnotationKind::Note { at, text },
+            kind: AnnotationKind::Note { at, text }.sanitized(),
             created_unix,
             quote: None,
             author: None,
@@ -436,13 +524,15 @@ impl AnnotationStore {
         quote: Option<String>,
         created_unix: u64,
     ) -> u64 {
-        let id = self.alloc_id();
+        let Some(id) = self.alloc_id() else {
+            return 0;
+        };
         self.items.push(Annotation {
             id,
             page,
-            kind,
+            kind: kind.sanitized(),
             created_unix,
-            quote,
+            quote: quote.map(|q| cap_chars(&q, MAX_ANNOTATION_QUOTE_CHARS)),
             author: None,
             modified_unix: created_unix,
             resolved: false,
@@ -480,7 +570,9 @@ impl AnnotationStore {
     pub fn set_author(&mut self, id: u64, author: Option<String>) -> bool {
         match self.items.iter_mut().find(|a| a.id == id) {
             Some(item) => {
-                item.author = author.filter(|a| !a.trim().is_empty());
+                item.author = author
+                    .filter(|a| !a.trim().is_empty())
+                    .map(|a| cap_chars(&a, MAX_ANNOTATION_AUTHOR_CHARS));
                 true
             }
             None => false,
@@ -504,7 +596,7 @@ impl AnnotationStore {
         // items or whole fake annotations in the export.
         let mut out = format!("# Annotations: {}\n", flatten_line(document_name));
         let mut current_page: Option<usize> = None;
-        for ann in self.sorted() {
+        for ann in self.sorted().into_iter().take(MAX_ANNOTATIONS) {
             if current_page != Some(ann.page) {
                 current_page = Some(ann.page);
                 out.push_str(&format!("\n## Page {}\n\n", ann.page + 1));
@@ -550,7 +642,7 @@ impl AnnotationStore {
                 match &mut item.kind {
                     AnnotationKind::Note { text: t, .. }
                     | AnnotationKind::FreeText { text: t, .. } => {
-                        *t = text;
+                        *t = cap_chars(&text, MAX_ANNOTATION_TEXT_CHARS);
                         return true;
                     }
                     _ => return false,
@@ -583,6 +675,18 @@ impl AnnotationStore {
     /// counter continues past the largest adopted id, so later
     /// additions cannot collide with remapped annotations.
     pub fn from_items(items: Vec<Annotation>) -> AnnotationStore {
+        let mut seen = std::collections::HashSet::new();
+        let items: Vec<Annotation> = items
+            .into_iter()
+            .filter(|a| a.id != 0 && seen.insert(a.id))
+            .take(MAX_ANNOTATIONS)
+            .map(|mut a| {
+                a.kind = a.kind.sanitized();
+                a.quote = a.quote.map(|q| cap_chars(&q, MAX_ANNOTATION_QUOTE_CHARS));
+                a.author = a.author.map(|x| cap_chars(&x, MAX_ANNOTATION_AUTHOR_CHARS));
+                a
+            })
+            .collect();
         let next_id = items.iter().map(|a| a.id).max().unwrap_or(0);
         AnnotationStore { items, next_id }
     }
@@ -594,21 +698,33 @@ impl AnnotationStore {
             ("document", Json::Str(document_name.into())),
             (
                 "annotations",
-                Json::Arr(self.items.iter().map(|a| a.to_json()).collect()),
+                Json::Arr(
+                    self.items
+                        .iter()
+                        .take(MAX_ANNOTATIONS)
+                        .map(|a| a.to_json())
+                        .collect(),
+                ),
             ),
         ])
     }
 
     pub fn from_json(v: &Json) -> AnnotationStore {
         let mut store = AnnotationStore::new();
+        // Duplicate ids in a planted sidecar would make
+        // remove/edit act on several annotations at once; the
+        // first occurrence wins.
+        let mut seen = std::collections::HashSet::new();
         if let Some(arr) = v.get("annotations").and_then(|a| a.as_arr()) {
             for item in arr {
                 if store.items.len() >= MAX_ANNOTATIONS {
                     break;
                 }
                 if let Some(a) = Annotation::from_json(item) {
-                    store.next_id = store.next_id.max(a.id);
-                    store.items.push(a);
+                    if seen.insert(a.id) {
+                        store.next_id = store.next_id.max(a.id);
+                        store.items.push(a);
+                    }
                 }
             }
         }
@@ -639,25 +755,28 @@ impl AnnotationStore {
     /// points. Positions clamp at the page origin; the caller
     /// clamps to page bounds when it knows them.
     pub fn move_annotation(&mut self, id: u64, dx: f32, dy: f32) -> bool {
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
         let Some(item) = self.items.iter_mut().find(|a| a.id == id) else {
             return false;
         };
         match &mut item.kind {
             AnnotationKind::Note { at, .. } => {
-                at.0 = (at.0 + dx).max(0.0);
-                at.1 = (at.1 + dy).max(0.0);
+                at.0 = sanitize_coord(at.0 + dx).max(0.0);
+                at.1 = sanitize_coord(at.1 + dy).max(0.0);
             }
             AnnotationKind::Highlight { rects, .. }
             | AnnotationKind::Underline { rects, .. }
             | AnnotationKind::Strikeout { rects, .. } => {
                 for r in rects {
-                    r.x = (r.x + dx).max(0.0);
-                    r.y = (r.y + dy).max(0.0);
+                    r.x = sanitize_coord(r.x + dx).max(0.0);
+                    r.y = sanitize_coord(r.y + dy).max(0.0);
                 }
             }
             AnnotationKind::FreeText { rect, .. } => {
-                rect.x = (rect.x + dx).max(0.0);
-                rect.y = (rect.y + dy).max(0.0);
+                rect.x = sanitize_coord(rect.x + dx).max(0.0);
+                rect.y = sanitize_coord(rect.y + dy).max(0.0);
             }
         }
         true
@@ -683,14 +802,16 @@ impl AnnotationStore {
         let Some(item) = self.items.iter_mut().find(|a| a.id == id) else {
             return false;
         };
-        item.quote = quote.filter(|q| !q.trim().is_empty());
+        item.quote = quote
+            .filter(|q| !q.trim().is_empty())
+            .map(|q| cap_chars(&q, MAX_ANNOTATION_QUOTE_CHARS));
         true
     }
 
     /// Duplicate offset by (12, 12) so the copy is visible.
     pub fn duplicate(&mut self, id: u64, created_unix: u64) -> Option<u64> {
         let mut copy = self.items.iter().find(|a| a.id == id)?.clone();
-        copy.id = self.alloc_id();
+        copy.id = self.alloc_id()?;
         copy.created_unix = created_unix;
         match &mut copy.kind {
             AnnotationKind::Note { at, .. } => {
@@ -710,6 +831,7 @@ impl AnnotationStore {
                 rect.y += 12.0;
             }
         }
+        copy.kind = copy.kind.sanitized();
         copy.resolved = false;
         let new_id = copy.id;
         self.items.push(copy);
@@ -728,27 +850,75 @@ pub struct EditHistory {
 }
 
 pub const MAX_UNDO_STEPS: usize = 100;
+/// Total estimated bytes of undo+redo snapshots. Step count
+/// alone does not bound memory when the store itself is large
+/// (10k annotations x 100 snapshots); oldest snapshots drop
+/// first past this budget.
+pub const MAX_HISTORY_BYTES: usize = 32 * 1024 * 1024;
+
+fn store_estimated_bytes(store: &AnnotationStore) -> usize {
+    store
+        .items
+        .iter()
+        .map(|a| {
+            let text = match &a.kind {
+                AnnotationKind::Note { text, .. } | AnnotationKind::FreeText { text, .. } => {
+                    text.len()
+                }
+                AnnotationKind::Highlight { rects, .. }
+                | AnnotationKind::Underline { rects, .. }
+                | AnnotationKind::Strikeout { rects, .. } => {
+                    rects.len() * std::mem::size_of::<PageRect>()
+                }
+            };
+            128 + text
+                + a.quote.as_ref().map_or(0, |q| q.len())
+                + a.author.as_ref().map_or(0, |x| x.len())
+        })
+        .sum()
+}
 
 impl EditHistory {
     pub fn new() -> Self {
         Self::default()
     }
+    fn trim(&mut self) {
+        while self.undo.len() > MAX_UNDO_STEPS {
+            self.undo.remove(0);
+        }
+        while self.redo.len() > MAX_UNDO_STEPS {
+            self.redo.remove(0);
+        }
+        let total =
+            |stack: &[AnnotationStore]| -> usize { stack.iter().map(store_estimated_bytes).sum() };
+        while total(&self.undo) + total(&self.redo) > MAX_HISTORY_BYTES {
+            // Drop the oldest snapshot from the larger stack,
+            // keeping at least the newest step on each side.
+            if self.undo.len() > 1 && total(&self.undo) >= total(&self.redo) {
+                self.undo.remove(0);
+            } else if self.redo.len() > 1 {
+                self.redo.remove(0);
+            } else {
+                break;
+            }
+        }
+    }
     /// Record the state *before* an edit. Clears redo.
     pub fn checkpoint(&mut self, before: &AnnotationStore) {
         self.undo.push(before.clone());
-        if self.undo.len() > MAX_UNDO_STEPS {
-            self.undo.remove(0);
-        }
         self.redo.clear();
+        self.trim();
     }
     pub fn undo(&mut self, current: &AnnotationStore) -> Option<AnnotationStore> {
         let prev = self.undo.pop()?;
         self.redo.push(current.clone());
+        self.trim();
         Some(prev)
     }
     pub fn redo(&mut self, current: &AnnotationStore) -> Option<AnnotationStore> {
         let next = self.redo.pop()?;
         self.undo.push(current.clone());
+        self.trim();
         Some(next)
     }
     pub fn can_undo(&self) -> bool {
@@ -1164,5 +1334,50 @@ mod tests {
         assert!(!md.contains("\n- forged item"), "{md}");
         // Note lines stay quoted, content preserved.
         assert!(md.contains("  > # not a heading"), "{md}");
+    }
+
+    #[test]
+    fn store_caps_sanitizes_and_dedupes() {
+        let mut store = AnnotationStore::new();
+        let id = store.add_note(0, (f32::NAN, f32::INFINITY), "x".repeat(100_000), 1);
+        assert_ne!(id, 0);
+        match &store.items[0].kind {
+            AnnotationKind::Note { at, text } => {
+                assert_eq!(*at, (0.0, 0.0));
+                assert_eq!(text.chars().count(), MAX_ANNOTATION_TEXT_CHARS);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Full store refuses further adds with the 0 sentinel.
+        store.items = (0..MAX_ANNOTATIONS)
+            .map(|i| Annotation {
+                id: i as u64 + 1,
+                page: 0,
+                kind: AnnotationKind::Note {
+                    at: (0.0, 0.0),
+                    text: String::new(),
+                },
+                created_unix: 0,
+                quote: None,
+                author: None,
+                modified_unix: 0,
+                resolved: false,
+            })
+            .collect();
+        assert!(store.is_full());
+        assert_eq!(store.add_note(0, (0.0, 0.0), "nope".into(), 2), 0);
+        assert_eq!(store.items.len(), MAX_ANNOTATIONS);
+        // Duplicate ids in a sidecar: first wins.
+        let v = Json::parse(
+            r#"{"annotations":[
+              {"id":7,"page":0,"kind":"note","x":1,"y":2,"text":"first"},
+              {"id":7,"page":0,"kind":"note","x":1,"y":2,"text":"second"},
+              {"id":0,"page":0,"kind":"note","x":1,"y":2,"text":"zero"}
+            ]}"#,
+        )
+        .unwrap();
+        let loaded = AnnotationStore::from_json(&v);
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(loaded.items[0].label(), "first");
     }
 }
