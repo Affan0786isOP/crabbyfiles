@@ -15,6 +15,11 @@
 *.gif binary
 *.webp binary
 *.opus binary
+*.mp4 binary
+*.m4a binary
+*.aac binary
+*.wav binary
+*.pdf binary
 *.woff binary
 *.woff2 binary
 *.ttf binary
