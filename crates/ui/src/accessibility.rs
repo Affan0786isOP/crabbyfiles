@@ -410,6 +410,156 @@ impl A11yNode {
             stack.extend(node.children.iter().rev());
         }
     }
+
+    /// (node_count, max_depth), iterative and bounded.
+    pub fn shape(&self) -> (usize, usize) {
+        let mut count = 0usize;
+        let mut max_depth = 0usize;
+        let mut stack = vec![(self, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            count += 1;
+            max_depth = max_depth.max(depth);
+            if depth < 512 {
+                stack.extend(node.children.iter().map(|c| (c, depth + 1)));
+            }
+        }
+        (count, max_depth)
+    }
+
+    /// True when `sanitized()` would return this tree unchanged
+    /// (lets `A11yShared::set` skip the clone on the hot path).
+    pub fn is_sanitized(&self) -> bool {
+        let mut count = 0usize;
+        let mut stack = vec![(self, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            count += 1;
+            if count > 50_000 || depth > 128 {
+                return false;
+            }
+            let b = node.bounds;
+            if !(b.x().is_finite()
+                && b.y().is_finite()
+                && b.width().is_finite()
+                && b.height().is_finite()
+                && b.width() >= 0.0
+                && b.height() >= 0.0)
+                || node.name.len() > 1024
+                || node.value.as_deref().is_some_and(|v| v.len() > 4096)
+                || node.action_id.as_deref().is_some_and(|v| v.len() > 512)
+                || node
+                    .range
+                    .is_some_and(|r| !r.is_sane() || r.value != r.clamped_value())
+                || node.text_selection.is_some_and(|(a, b)| a > b)
+            {
+                return false;
+            }
+            stack.extend(node.children.iter().map(|c| (c, depth + 1)));
+        }
+        true
+    }
+
+    /// Bounded copy safe to hand to platform bridges: depth and
+    /// node-count caps, text fields truncated on char
+    /// boundaries, non-finite bounds zeroed, range values
+    /// clamped to their sane envelope. Iterative construction
+    /// (explicit stack) so hostile depth cannot overflow.
+    pub fn sanitized(&self) -> A11yNode {
+        const MAX_DEPTH: usize = 128;
+        const MAX_NODES: usize = 50_000;
+        fn trunc(s: &str, max: usize) -> String {
+            if s.len() <= max {
+                return s.to_string();
+            }
+            let mut cut = max;
+            while cut > 0 && !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            s[..cut].to_string()
+        }
+        fn clean(node: &A11yNode) -> A11yNode {
+            let b = node.bounds;
+            let bounds = if b.x().is_finite()
+                && b.y().is_finite()
+                && b.width().is_finite()
+                && b.height().is_finite()
+            {
+                Rect::new(b.x(), b.y(), b.width().max(0.0), b.height().max(0.0))
+            } else {
+                Rect::ZERO
+            };
+            let mut out = A11yNode::new(node.id, node.role, trunc(&node.name, 1024), bounds)
+                .state(node.state)
+                .live(node.live);
+            out.value = node.value.as_deref().map(|v| trunc(v, 4096));
+            out.action_id = node.action_id.as_deref().map(|v| trunc(v, 512));
+            out.range = node.range.map(|r| {
+                // Derive an ordered finite envelope first: a
+                // finite min with an infinite max must not
+                // sanitise into an inverted range.
+                let min = if r.min.is_finite() {
+                    r.min
+                } else if r.max.is_finite() {
+                    r.max.min(0.0)
+                } else {
+                    0.0
+                };
+                let max = if r.max.is_finite() {
+                    r.max.max(min)
+                } else {
+                    min
+                };
+                RangeValue {
+                    value: r.clamped_value().clamp(min, max),
+                    min,
+                    max,
+                    step: if r.step.is_finite() {
+                        r.step.max(0.0)
+                    } else {
+                        0.0
+                    },
+                }
+            });
+            out.text_selection = node.text_selection.map(|(a, b)| (a.min(b), a.max(b)));
+            out
+        }
+        // Build bottom-up via an explicit work stack of frames.
+        struct Frame<'a> {
+            src: &'a A11yNode,
+            depth: usize,
+            next_child: usize,
+            built: A11yNode,
+        }
+        let mut budget = MAX_NODES;
+        let mut stack = vec![Frame {
+            src: self,
+            depth: 0,
+            next_child: 0,
+            built: clean(self),
+        }];
+        budget -= 1;
+        loop {
+            let frame = stack.last_mut().unwrap();
+            if frame.depth < MAX_DEPTH && frame.next_child < frame.src.children.len() && budget > 0
+            {
+                let child = &frame.src.children[frame.next_child];
+                frame.next_child += 1;
+                budget -= 1;
+                let depth = frame.depth + 1;
+                stack.push(Frame {
+                    src: child,
+                    depth,
+                    next_child: 0,
+                    built: clean(child),
+                });
+            } else {
+                let done = stack.pop().unwrap().built;
+                match stack.last_mut() {
+                    Some(parent) => parent.built.children.push(done),
+                    None => return done,
+                }
+            }
+        }
+    }
 }
 
 /// Incremental builder with auto-assigned ids.
@@ -457,6 +607,14 @@ impl A11yShared {
     /// nodes); bumps the generation so bridges can tell a stale
     /// provider/element from a current one.
     pub fn set(&self, tree: A11yNode) {
+        // Bridges consume this snapshot: store only the bounded,
+        // sanitized form so one bad surface cannot hand AT a
+        // 10k-deep tree or megabyte names.
+        let tree = if tree.is_sanitized() {
+            tree
+        } else {
+            tree.sanitized()
+        };
         let mut guard = self.tree.write().unwrap_or_else(|e| e.into_inner());
         guard.0 = Some(tree);
         guard.1 = guard.1.wrapping_add(1);
@@ -736,5 +894,38 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+    #[test]
+    fn sanitized_bounds_hostile_trees() {
+        let mut node = A11yNode::new(
+            1,
+            Role::Button,
+            "x".repeat(5000),
+            Rect::new(f32::NAN, 0.0, -5.0, 10.0),
+        )
+        .range(RangeValue::new(f64::NAN, 0.0, 100.0));
+        node.text_selection = Some((9, 2));
+        for i in 0..300u64 {
+            node = A11yNode::new(100 + i, Role::Group, "g", Rect::ZERO).child(node);
+        }
+        let clean = node.sanitized();
+        let (count, depth) = clean.shape();
+        assert!(depth <= 128, "depth {depth}");
+        assert!(count <= 129);
+        // Shared store only ever holds the sanitized form.
+        let shared = A11yShared::new();
+        shared.set(node);
+        let (snapshot, generation) = shared.snapshot();
+        assert_eq!(generation, 1);
+        assert!(snapshot.unwrap().shape().1 <= 128);
+        // Range envelope: finite min + infinite max stays ordered.
+        let r = A11yNode::new(1, Role::ProgressBar, "p", Rect::ZERO)
+            .range(RangeValue::new(50.0, 10.0, f64::INFINITY))
+            .sanitized()
+            .range
+            .unwrap();
+        assert!(r.is_sane() && r.min <= r.value && r.value <= r.max, "{r:?}");
+        assert!(!A11yNode::new(1, Role::Button, "x".repeat(5000), Rect::ZERO).is_sanitized());
+        assert!(A11yNode::new(1, Role::Button, "ok", Rect::ZERO).is_sanitized());
     }
 }
