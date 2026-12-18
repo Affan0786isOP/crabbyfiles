@@ -70,8 +70,10 @@ pub use exec::{
     ExecOutcome, PlanKind, Route, RouteDecision, Sniffed, ToolAvailability, ToolKind, ToolProbe,
 };
 pub use gaming::{
-    expand_prefix_path, gaming_import_to_store, gaming_profile_to_settings, parse_gaming_compat,
-    GamingCompatImport, GamingCompatProfile, GamingGameAssignment, GamingRuntime, GamingSync,
+    expand_prefix_path, gaming_import_to_store, gaming_profile_to_settings,
+    load_profile_store_for_merge, merge_import_into_store, parse_gaming_compat,
+    save_merged_profile_store, GamingCompatImport, GamingCompatProfile, GamingGameAssignment,
+    GamingRuntime, GamingStoreMerge, GamingSync, MAX_PROFILE_STORE_BYTES,
 };
 pub use guest_agent::{
     decode_frame, decode_stream, encode_message, AgentMessage, AgentSession, ClipboardFormat,
