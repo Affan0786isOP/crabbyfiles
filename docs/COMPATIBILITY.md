@@ -3,7 +3,8 @@
 Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> | open <program> |
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
-[--win32] | prefix plan-delete <dir> | assoc decide <file> |
+[--win32] | prefix plan-delete <dir> |
+prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
 image inspect <disk> |
 profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
@@ -138,8 +139,13 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
   tool unavailable), so execution evidence is fixture scripts
   plus native ELF/script launches only. `qemu-img` operations
   (create/snapshot/clone) remain argv plans, not executed.
-  Prefix deletion has no implementation at all in this crate
-  (recursive delete needs confirmation at execution).
+  Prefix deletion is implemented behind explicit confirmation
+  (`prefix delete <dir> --confirm <dir-name>`; without
+  `--confirm` it only prints the plan): the plan is re-run
+  against live state at execution, symlinked roots and
+  foreign/missing/shallow targets are refused, and symlinks
+  inside the tree are unlinked, never followed. Evidence is
+  fixture trees only; no real user prefix has been deleted.
 - No disk-image creation, ISO download, Windows licensing, or
   guest-agent communication. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
