@@ -67,6 +67,7 @@ pub mod start_search_federation;
 pub mod suite;
 pub mod system_tray_model;
 pub mod taskbar_pins;
+pub mod taskbar_progress_model;
 
 pub use suite::{
     desktop_entry, exe_dir, launcher_apps, merge_launcher_apps, pinned_defaults, program_name,
