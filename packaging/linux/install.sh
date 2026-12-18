@@ -70,6 +70,21 @@ while IFS=$'\037' read -r id binary display group categories comment \
     PACKAGES+=("$package") TERMINALS+=("$terminal")
 done < <(tr '\t' '\037' < "$CATALOG")
 
+icon_asset_for() { # binary -> suite SVG basename (no ext), or empty
+    # Per-app icons live in assets/icons/suite/; a few asset names
+    # differ from the binary/desktop Icon name they serve.
+    local asset
+    case "$1" in
+        crabby-devmgr) asset=crabby-device-manager ;;
+        crabby-diskmgr) asset=crabby-disk-management ;;
+        crabby-eventviewer) asset=crabby-event-viewer ;;
+        crabby-wm) asset=crabby-window-management ;;
+        *) asset="$1" ;;
+    esac
+    [[ -f "$REPO_ROOT/assets/icons/suite/$asset.svg" ]] && echo "$asset"
+    return 0
+}
+
 index_of() { # id -> index, or fail
     local i
     for i in "${!IDS[@]}"; do
@@ -142,6 +157,8 @@ if [[ "$UNINSTALL" == 1 ]]; then
     for id in "${SELECTED[@]}"; do
         i="$(index_of "$id")"
         rm -f "$BIN_DIR/${BINARIES[$i]}" "$APP_DIR/${BINARIES[$i]}.desktop"
+        [[ "${BINARIES[$i]}" == crabbyfiles ]] ||
+            rm -f "$ICON_BASE/scalable/apps/${BINARIES[$i]}.svg"
         [[ "$id" == files ]] && removed_core=1
         echo "removed ${DISPLAYS[$i]}"
     done
@@ -210,12 +227,21 @@ for id in "${SELECTED[@]:-}"; do
     i="$(index_of "$id")"
     binary="${BINARIES[$i]}"
     install -Dm755 "$SOURCE_DIR/$binary" "$BIN_DIR/$binary"
+    # Per-app icon from assets/icons/suite/ when one exists,
+    # installed under the binary name the desktop entry uses;
+    # otherwise the shared CrabbyFiles icon.
+    icon_asset="$(icon_asset_for "$binary")"
+    icon_name=crabbyfiles
+    if [[ -n "$icon_asset" ]]; then
+        install -Dm644 "$REPO_ROOT/assets/icons/suite/$icon_asset.svg" \
+            "$ICON_BASE/scalable/apps/$binary.svg"
+        icon_name="$binary"
+    fi
     if [[ "$id" == shell && -f "$SCRIPT_DIR/crabby-shell.desktop" ]]; then
         install -Dm644 "$SCRIPT_DIR/crabby-shell.desktop" "$APP_DIR/$binary.desktop"
         sed -i "s|^Exec=crabby-shell|Exec=$BIN_DIR/crabby-shell|" "$APP_DIR/$binary.desktop"
+        sed -i "s|^Icon=.*|Icon=$icon_name|" "$APP_DIR/$binary.desktop"
     else
-        # Per-app icons do not exist yet; the shared CrabbyFiles
-        # icon is used until each app ships its own.
         mkdir -p "$APP_DIR"
         {
             echo "[Desktop Entry]"
@@ -229,7 +255,7 @@ for id in "${SELECTED[@]:-}"; do
             else
                 echo "Exec=$BIN_DIR/$binary"
             fi
-            echo "Icon=crabbyfiles"
+            echo "Icon=$icon_name"
             echo "Terminal=${TERMINALS[$i]}"
             echo "Categories=${CATEGORIES[$i]}"
             [[ -n "${MIMETYPES[$i]}" ]] && echo "MimeType=${MIMETYPES[$i]}"
