@@ -206,8 +206,12 @@ gaming import <settings.txt> [--program <exe>] |
   dry-run unless `--execute`): the hello-ack is pinned to the
   offered caps/version, outbound messages are held to the
   negotiated caps and the advertised clipboard ceiling, and
-  inbound host messages are validated over a Unix socket that
-  must already exist (never created). The virtio-serial wiring
+  inbound host messages are validated (including a 1 MiB
+  guest-side inbound clipboard ceiling) over a Unix socket
+  that must already exist (never created); the collection
+  wait is a total deadline and a mid-frame timeout is an
+  error, not a clean end. The session validator is portable;
+  the socket transport is Unix-only with a non-Unix stub. The virtio-serial wiring
   is planned (`virtio_serial.rs`, CLI
   `guest-agent channel-plan`): chardev Unix-socket +
   virtio-serial-pci + virtserialport
