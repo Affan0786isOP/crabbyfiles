@@ -1397,7 +1397,7 @@ const DE: LocaleNames = LocaleNames {
     override_of_label: "Ausnahme von",
     occurrence_template: "Vorkommen am {}",
     event_no_longer_exists: "Termin existiert nicht mehr",
-    name_label: "Name",
+    name_label: "Bezeichnung",
     calendar_name_placeholder: "Kalendername",
     colour_label: "Farbe",
     default_reminder_label: "Standarderinnerung",
