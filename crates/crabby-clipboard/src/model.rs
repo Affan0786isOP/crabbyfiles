@@ -391,6 +391,12 @@ pub fn looks_sensitive(text: &str) -> bool {
     if t.contains("-----BEGIN") && t.contains("PRIVATE KEY") {
         return true;
     }
+    // Encrypted-message blocks are secrets even though the
+    // armour itself is not a key.
+    if t.contains("-----BEGIN PGP MESSAGE-----") || t.contains("-----BEGIN AGE ENCRYPTED FILE-----")
+    {
+        return true;
+    }
     // Known token shapes anywhere in the text, not only at the
     // start: "token is ghp_...", quoted JSON, URLs with embedded
     // credentials and log lines are common copy sources. The
@@ -409,6 +415,24 @@ pub fn looks_sensitive(text: &str) -> bool {
         "glpat-",
         "npm_",
         "pypi-",
+        // Leap-3 additions: Shopify, Linear, Notion, Slack
+        // app-level, HashiCorp Vault, DigitalOcean, Google
+        // OAuth access tokens, SendGrid, age secret keys.
+        // The trailing-length check below keeps bare mentions
+        // of these prefixes visible, as with the originals.
+        "shpat_",
+        "shppa_",
+        "lin_api_",
+        "ntn_",
+        "xapp-",
+        "hvs.",
+        "dop_v1_",
+        "ya29.",
+        "SG.",
+        "AGE-SECRET-KEY-1",
+        "ghu_",
+        "ghs_",
+        "ghr_",
     ] {
         // Every occurrence: a short first mention must not
         // shield a real token later in the same text.
@@ -495,6 +519,12 @@ pub fn looks_sensitive(text: &str) -> bool {
         "aws_secret_access_key",
         "refresh_token",
         "access_token",
+        "private_key_id",
+        "database_url",
+        "connection_string",
+        "master_key",
+        "encryption_key",
+        "signing_key",
     ] {
         if has_secret_assignment(&lower_early, name) {
             return true;
@@ -567,6 +597,12 @@ pub fn looks_sensitive(text: &str) -> bool {
         {
             return true;
         }
+    }
+    // IBAN anywhere in the text (spaced groups or compact),
+    // validated by the ISO 13616 mod-97 check so random
+    // uppercase codes stay visible.
+    if contains_iban(t) {
+        return true;
     }
     // Credit-card-like anywhere: a run of digit groups
     // (spaces/dashes between groups) totalling 13-19 digits
@@ -644,6 +680,91 @@ fn has_secret_assignment(lower: &str, name: &str) -> bool {
         }
     }
     false
+}
+
+/// IBAN (ISO 13616) anywhere in `t`: two-letter country code
+/// from a known set, two check digits, then 11-30
+/// alphanumeric BBAN characters, optionally space-grouped.
+/// The mod-97 remainder must be 1, which keeps lookalike
+/// order/reference codes (a 1-in-97 accident at worst, and
+/// only for known country codes) from masking.
+fn contains_iban(t: &str) -> bool {
+    #[rustfmt::skip]
+    const COUNTRIES: &[&str] = &[
+        "AD", "AE", "AL", "AT", "AZ", "BA", "BE", "BG", "BH", "BR", "BY", "CH", "CR", "CY", "CZ",
+        "DE", "DJ", "DK", "DO", "EE", "EG", "ES", "FI", "FO", "FR", "GB", "GE", "GI", "GL", "GR",
+        "GT", "HR", "HU", "IE", "IL", "IQ", "IS", "IT", "JO", "KW", "KZ", "LB", "LC", "LI", "LT",
+        "LU", "LV", "LY", "MC", "MD", "ME", "MK", "MR", "MT", "MU", "NL", "NO", "PK", "PL", "PS",
+        "PT", "QA", "RO", "RS", "SA", "SC", "SD", "SE", "SI", "SK", "SM", "SO", "ST", "SV", "TL",
+        "TN", "TR", "UA", "VA", "VG", "XK",
+    ];
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i + 15 <= bytes.len() {
+        // Candidate start: CCdd at a token boundary.
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if !boundary
+            || !bytes[i].is_ascii_uppercase()
+            || !bytes[i + 1].is_ascii_uppercase()
+            || !bytes[i + 2].is_ascii_digit()
+            || !bytes[i + 3].is_ascii_digit()
+            || !COUNTRIES.contains(&&t[i..i + 2])
+        {
+            i += 1;
+            continue;
+        }
+        // Collect the compact form: alphanumerics and single
+        // spaces between groups, at most 34 significant chars.
+        let mut compact = String::new();
+        let mut j = i;
+        while j < bytes.len() && compact.len() < 34 {
+            let b = bytes[j];
+            if b.is_ascii_alphanumeric() {
+                if b.is_ascii_lowercase() {
+                    break; // IBANs are uppercase; prose is not
+                }
+                compact.push(b as char);
+                j += 1;
+            } else if b == b' '
+                && bytes.get(j + 1).is_some_and(|n| n.is_ascii_alphanumeric())
+                && compact.len() >= 4
+            {
+                j += 1; // group separator
+            } else {
+                break;
+            }
+        }
+        // Try every plausible length: the longest valid IBAN
+        // wins, shorter prefixes are tried so a trailing
+        // reference group does not hide a real IBAN.
+        let mut len = compact.len();
+        while len >= 15 {
+            if iban_mod97_valid(&compact[..len]) {
+                return true;
+            }
+            len -= 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn iban_mod97_valid(compact: &str) -> bool {
+    // Rearranged: BBAN + country + check digits, letters as
+    // A=10..Z=35; remainder computed incrementally so no
+    // big-integer is needed.
+    let mut remainder: u32 = 0;
+    for c in compact[4..].chars().chain(compact[..4].chars()) {
+        match c {
+            '0'..='9' => remainder = (remainder * 10 + (c as u32 - '0' as u32)) % 97,
+            'A'..='Z' => {
+                let value = c as u32 - 'A' as u32 + 10;
+                remainder = (remainder * 100 + value) % 97;
+            }
+            _ => return false,
+        }
+    }
+    remainder == 1
 }
 
 /// Luhn-valid 13-19 digit card number as digit groups
@@ -2170,5 +2291,39 @@ mod tests {
         );
         assert_eq!(texts(&h, "after:2026-12-01").len(), 2);
         assert!(texts(&h, "ghp_1234").is_empty());
+    }
+
+    #[test]
+    fn sensitive_detection_leap3_patterns() {
+        // New known-token prefixes, embedded in prose.
+        for text in [
+            "shopify token shpat_1234567890abcdef",
+            "linear lin_api_1234567890abcdef",
+            "notion ntn_1234567890abcdef",
+            "vault hvs.CAESIJ1234567890",
+            "sendgrid SG.1234567890abcdefghijkl.mnopqrstuvwxyz1234567890",
+            "age AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ",
+            "oauth ya29.AHES6ZRn1234567890",
+            "-----BEGIN PGP MESSAGE-----\nxyz",
+            "DATABASE_URL=postgres://user:pass@host/db",
+            "private_key_id: abc123",
+        ] {
+            assert!(looks_sensitive(text), "{text:?} must mask");
+        }
+        // Bare prefix mentions stay visible.
+        for text in [
+            "Shopify tokens start with shpat_",
+            "the ntn_ prefix is Notion's",
+            "database_url is a config key name",
+        ] {
+            assert!(!looks_sensitive(text), "{text:?} must stay visible");
+        }
+        // IBANs: spaced and compact, embedded in text.
+        assert!(looks_sensitive("pay DE89 3704 0044 0532 0130 00 please"));
+        assert!(looks_sensitive("IBAN GB29NWBK60161331926819"));
+        // Wrong check digits / unknown country stay visible.
+        assert!(!looks_sensitive("DE88 3704 0044 0532 0130 00"));
+        assert!(!looks_sensitive("XX89 3704 0044 0532 0130 00"));
+        assert!(!looks_sensitive("order DE89 items shipped"));
     }
 }
