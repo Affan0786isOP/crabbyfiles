@@ -116,6 +116,7 @@ pub mod storage;
 pub mod strip;
 pub mod tools;
 pub mod url;
+pub mod webapi;
 pub mod webfonts;
 
 pub use agent::{
@@ -274,4 +275,10 @@ pub use tools::{
 pub use url::{
     is_local_host, parse_absolute, parse_address, preprocess_url_input, Address, InternalPage,
     ParsedUrl, SearchEngine,
+};
+pub use webapi::{
+    atob, base64_decode_forgiving, base64_encode, btoa, clamp_u8, complete_prefix_len,
+    decode_bytes, decode_windows_1252, dom_exception_code, encode_into, format_uuid_v4,
+    normalize_blob_type, random_bytes, slice_range, DataViewKind, Encoding, TypedKind,
+    MAX_RANDOM_VALUES_BYTES, MAX_WEBAPI_BYTES,
 };

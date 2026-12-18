@@ -41,6 +41,9 @@
 //!
 //! Library facade only, not a network service or MCP endpoint.
 
+use crate::drop_quote::{plan_drop, ShellDialect};
+use crate::env_model::parse_dotenv;
+use crate::graphics::{parse_kitty, parse_sixel};
 use crate::profiles::{resolve_current, Os, ProfileKind, ResolvedProfile};
 use crate::search::{find_matches_checked, SearchOptions};
 use crate::session::TabSession;
@@ -550,6 +553,128 @@ impl AgentApi {
         Ok((hits, total))
     }
 
+    /// Leap-7 planner (read-gated, audited, no execution):
+    /// quote dropped/pasted items for a shell dialect. The
+    /// items are caller-supplied; the audit records counts
+    /// only, never the items themselves (paths are private).
+    pub fn plan_drop_quote(
+        &mut self,
+        dialect_name: &str,
+        items: &[&str],
+        now: i64,
+    ) -> Result<crate::drop_quote::DropPlan, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_drop_quote",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let dialect = ShellDialect::from_name(dialect_name)
+            .ok_or_else(|| format!("unknown shell dialect '{dialect_name}'"))?;
+        let plan = plan_drop(items, dialect, true);
+        self.log(
+            now,
+            "plan_drop_quote",
+            format!(
+                "planned {} item(s) for {}, {} refused",
+                plan.items.len(),
+                dialect.name(),
+                plan.refused.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-7 planner (read-gated, audited): validate dotenv
+    /// text and return the *redacted* pairs plus per-line
+    /// errors. Secret values never reach the caller or audit.
+    pub fn check_env(
+        &mut self,
+        dotenv_text: &str,
+        now: i64,
+    ) -> Result<(Vec<(String, String)>, Vec<(usize, String)>), String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "check_env",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let report = parse_dotenv(dotenv_text);
+        self.log(
+            now,
+            "check_env",
+            format!(
+                "checked env text: {} var(s), {} secret(s) redacted, {} error(s)",
+                report.set.len(),
+                report.set.secret_count(),
+                report.errors.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok((report.set.redacted(), report.errors))
+    }
+
+    /// Leap-7 planner (read-gated, audited): describe a sixel
+    /// or kitty-graphics payload (dimensions, caps verdict)
+    /// without rendering or echoing the payload back.
+    pub fn describe_graphics(&mut self, payload: &[u8], now: i64) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "describe_graphics",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let summary = if payload.first() == Some(&b'G') {
+            parse_kitty(payload).map(|cmd| {
+                format!(
+                    "kitty {:?} {:?} {}x{} id={:?} payload={} decoded byte(s), more_chunks={}",
+                    cmd.action,
+                    cmd.format,
+                    cmd.width.unwrap_or(0),
+                    cmd.height.unwrap_or(0),
+                    cmd.image_id,
+                    cmd.payload_decoded_len,
+                    cmd.more_chunks
+                )
+            })
+        } else {
+            parse_sixel(payload).map(|img| {
+                format!(
+                    "sixel {}x{} px, {} band(s), {} colour(s), {} RGBA byte(s)",
+                    img.width,
+                    img.height,
+                    img.bands,
+                    img.colors.len(),
+                    img.rgba_bytes()
+                )
+            })
+        }
+        .map_err(|e| e.to_string())?;
+        self.log(
+            now,
+            "describe_graphics",
+            format!("described {}-byte graphics payload", payload.len()),
+            true,
+            "read-only",
+        );
+        Ok(summary)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -587,10 +712,13 @@ impl AgentApi {
         vec![
             info("health", "Counts-only health summary (no titles, paths or output)", p.can_read, false, read_reason.clone()),
             info("list_profiles", "List shell profiles and install state", p.can_read, false, read_reason.clone()),
-            info("list_tabs", "List tab metadata (titles/cwd need output grant)", p.can_read, false, read_reason),
+            info("list_tabs", "List tab metadata (titles/cwd need output grant)", p.can_read, false, read_reason.clone()),
             info("read_output", "Read visible screen text of a tab (audited)", output_allowed, false, output_reason.clone()),
             info("read_scrollback", "Read a bounded page of scrollback history (audited)", output_allowed, false, output_reason.clone()),
             info("search_tab", "Search a tab's scrollback and screen (audited, bounded hits)", output_allowed, false, output_reason),
+            info("plan_drop_quote", "Quote dropped/pasted items for a shell dialect (planner, no insertion)", p.can_read, false, read_reason.clone()),
+            info("check_env", "Validate dotenv text, redacted pairs only (planner)", p.can_read, false, read_reason.clone()),
+            info("describe_graphics", "Describe a sixel/kitty payload and caps verdict (planner, no rendering)", p.can_read, false, read_reason),
             // requires_confirmation is only meaningful on an
             // allowed verb; a denied verb reports false.
             info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
@@ -1340,6 +1468,48 @@ mod tests {
         assert!(!find("activate_tab").requires_confirmation);
         assert!(!find("execute_shell_string").allowed);
         assert!(!find("send_input").allowed);
+    }
+
+    #[test]
+    fn leap7_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_100;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let plan = api
+            .plan_drop_quote("bash", &["/tmp/a b.txt", "bad\nname"], now)
+            .unwrap();
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.refused.len(), 1);
+        assert!(api.plan_drop_quote("tcsh", &["x"], now).is_err());
+
+        let (pairs, errors) = api
+            .check_env("EDITOR=vim\nAPI_KEY=supersecretvalue\nBAD LINE\n", now)
+            .unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(pairs.iter().any(|(k, v)| k == "EDITOR" && v == "vim"));
+        assert!(pairs.iter().all(|(_, v)| !v.contains("supersecretvalue")));
+
+        let desc = api
+            .describe_graphics(b"Ga=T,s=1,v=1,i=7;AAAAAA==", now)
+            .unwrap();
+        assert!(desc.contains("kitty"), "{desc}");
+        assert!(api.describe_graphics(b"q\"1;1;60000;60000~", now).is_err());
+        // Audit carries counts, never caller content.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("supersecret") && !e.detail.contains("/tmp")));
+
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.plan_drop_quote("bash", &["x"], now).is_err());
+        assert!(denied.check_env("A=1", now).is_err());
+        assert!(denied.describe_graphics(b"q~~", now).is_err());
+        let actions = api.actions();
+        for name in ["plan_drop_quote", "check_env", "describe_graphics"] {
+            assert!(actions.iter().find(|a| a.name == name).unwrap().allowed);
+        }
     }
 
     #[test]

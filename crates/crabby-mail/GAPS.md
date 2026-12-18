@@ -62,6 +62,9 @@ Known gaps / not proven:
   window sizes owed.
 - Screen-reader pass (Orca/Narrator/VoiceOver) over the a11y
   registry owed; real Windows/macOS runs owed.
+- Address book (Leap-9): local contacts/groups/vCard/CSV/
+  autocomplete in `src/contacts.rs`; no CardDAV sync, no GUI
+  surface yet.
 - Not yet released as a standalone download; .eml/mbox
   associations proposed only, nothing registered with any OS.
 
