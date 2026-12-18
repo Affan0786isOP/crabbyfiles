@@ -115,6 +115,26 @@ Rejected alternatives:
   (`src/webfonts.rs`, `Document::load_webfonts`), measured and
   rasterized as the serving face; WOFF2/`local()` fail honestly
   in the banner note. See `WEBFONTS.md`.
+- **Byte/text web APIs** (`src/webapi.rs` pure rules, wired
+  in `js.rs` as marker objects with dynamic properties):
+  `atob`/`btoa`, `TextEncoder`/`TextDecoder`
+  (utf-8/utf-16le/utf-16be/windows-1252 labels, BOM, fatal,
+  streaming), `ArrayBuffer`, the nine numeric typed arrays
+  (shared buffers, conversion rules, full method surface),
+  `DataView`, `Blob`/`File` (also real fetch bodies and
+  `Response.arrayBuffer()`/`blob()`/`bytes()`),
+  `AbortController`/`AbortSignal` (incl. `timeout`/`any`;
+  fetch honours pre-aborted signals), `DOMException`,
+  `structuredClone` with cycles, `crypto`
+  (getRandomValues/randomUUID/subtle.digest SHA-256),
+  `history.pushState`/`replaceState`/`state`,
+  `getComputedStyle` (inline + defaults), `performance.now`,
+  and init-honouring Event constructors. Limits: no BigInt
+  typed arrays, no resizable/detachable buffers (transfer
+  copies), no Blob.stream(), subtle is digest-only, other
+  TextDecoder labels throw RangeError, AbortSignal.timeout
+  fires on the post-load timer drain regardless of delay,
+  fetch cannot abort mid-flight (synchronous).
 - **Service workers**: registry/lifecycle/cache model in
   `src/service_worker.rs`, not wired into JS yet
   (`navigator.serviceWorker` absent). Plan: `SERVICE_WORKER.md`.

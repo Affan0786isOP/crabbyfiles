@@ -159,6 +159,8 @@ pub enum IterSource {
     Map(Rc<RefCell<MapData>>, IterKind),
     Set(Rc<RefCell<SetData>>, IterKind),
     Array(Rc<RefCell<Vec<Value>>>, IterKind),
+    /// Snapshot values (typed-array keys/values/entries).
+    Snapshot(Vec<Value>, IterKind),
     /// Snapshot pairs for the entry lists
     /// (Headers/FormData/URLSearchParams), whose storage is a
     /// plain pair array replaced on mutation.
@@ -315,12 +317,36 @@ impl Value {
                 })
                 .collect::<Vec<_>>()
                 .join(","),
-            Value::Object(_) => match entry_list_type(self).as_deref() {
-                Some("URLSearchParams") => {
-                    encode_entry_list(&entry_list_entries(self).unwrap_or_default())
+            Value::Object(_) => match webapi_type(self).as_deref() {
+                Some(name) if crate::webapi::TypedKind::from_name(name).is_some() => {
+                    typed_values(self)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|v| format_js_number(*v))
+                        .collect::<Vec<_>>()
+                        .join(",")
                 }
-                Some(name @ ("FormData" | "Headers")) => format!("[object {name}]"),
-                _ => "[object Object]".into(),
+                Some("DOMException") => {
+                    let name = object_get_own(self, "name")
+                        .map(|v| v.to_js_string())
+                        .unwrap_or_default();
+                    let message = object_get_own(self, "message")
+                        .map(|v| v.to_js_string())
+                        .unwrap_or_default();
+                    if message.is_empty() {
+                        name
+                    } else {
+                        format!("{name}: {message}")
+                    }
+                }
+                Some(name) => format!("[object {name}]"),
+                None => match entry_list_type(self).as_deref() {
+                    Some("URLSearchParams") => {
+                        encode_entry_list(&entry_list_entries(self).unwrap_or_default())
+                    }
+                    Some(name @ ("FormData" | "Headers")) => format!("[object {name}]"),
+                    _ => "[object Object]".into(),
+                },
             },
             Value::Promise(_) => "[object Object]".into(),
             Value::Map(_) => "[object Map]".into(),
@@ -572,6 +598,19 @@ fn iterator_next(data: &Rc<RefCell<IteratorData>>) -> Value {
                 }),
                 None => Step::Done,
             },
+            IterSource::Snapshot(values, kind) => {
+                if index >= values.len() {
+                    Step::Done
+                } else {
+                    Step::Value(match kind {
+                        IterKind::Keys => Value::Num(index as f64),
+                        IterKind::Values => values[index].clone(),
+                        IterKind::Entries => {
+                            Value::arr(vec![Value::Num(index as f64), values[index].clone()])
+                        }
+                    })
+                }
+            }
             IterSource::Text(chars) => match chars.get(index) {
                 Some(c) => Step::Value(Value::Str(c.to_string())),
                 None => Step::Done,
@@ -618,6 +657,17 @@ fn default_iterator(value: &Value) -> Option<Value> {
             "Set Iterator",
         )),
         Value::Iterator(_) => Some(value.clone()),
+        Value::Object(_) if typed_values(value).is_some() => Some(make_iterator(
+            IterSource::Snapshot(
+                typed_values(value)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(Value::Num)
+                    .collect(),
+                IterKind::Values,
+            ),
+            "Array Iterator",
+        )),
         Value::Object(_) if entry_list_type(value).is_some() => Some(make_iterator(
             IterSource::Pairs(
                 entry_list_entries(value).unwrap_or_default(),
@@ -4264,7 +4314,15 @@ impl<'d> Interp<'d> {
             "in" => {
                 let key = left.to_js_string();
                 Value::Bool(match right {
-                    Value::Object(pairs) => pairs.borrow().iter().any(|(k, _)| *k == key),
+                    Value::Object(pairs) => {
+                        pairs.borrow().iter().any(|(k, _)| *k == key)
+                            || typed_parts(right)
+                                .map(|(_, _, _, length)| {
+                                    key == "length"
+                                        || key.parse::<usize>().map(|i| i < length).unwrap_or(false)
+                                })
+                                .unwrap_or(false)
+                    }
                     Value::Array(items) => {
                         key == "length"
                             || key
@@ -4462,6 +4520,9 @@ impl<'d> Interp<'d> {
                 _ => fresh,
             });
         };
+        if is_webapi_ctor(&name) {
+            return construct_webapi(&name, args, is_new);
+        }
         let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
         Ok(match name.as_str() {
             "String" => Value::Str(arg0.to_js_string()),
@@ -4749,6 +4810,10 @@ fn instanceof(left: &Value, right: &Value) -> bool {
         Some(name @ ("Headers" | "FormData" | "URLSearchParams" | "Response" | "Request")) => {
             entry_list_type(left).as_deref() == Some(name)
         }
+        Some(name) if is_webapi_ctor(name) => match webapi_type(left).as_deref() {
+            Some(actual) => actual == name || (name == "Blob" && actual == "File"),
+            None => false,
+        },
         Some(
             name @ ("Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
             | "AggregateError"),
@@ -6049,6 +6114,22 @@ fn serialize_children(el: &Element) -> String {
     out
 }
 
+fn kebab_to_camel(name: &str) -> String {
+    let mut out = String::new();
+    let mut upper = false;
+    for ch in name.chars() {
+        if ch == '-' {
+            upper = true;
+        } else if upper {
+            out.extend(ch.to_uppercase());
+            upper = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn camel_to_kebab(name: &str) -> String {
     let mut out = String::new();
     for ch in name.chars() {
@@ -6161,6 +6242,9 @@ impl<'d> Interp<'d> {
                 object.to_js_string()
             ))),
             Value::Object(pairs) => {
+                if let Some(result) = webapi_prop(self, object, name) {
+                    return result;
+                }
                 if let Some((_, value)) = pairs.borrow().iter().find(|(k, _)| k == name) {
                     return Ok(value.clone());
                 }
@@ -6403,6 +6487,9 @@ impl<'d> Interp<'d> {
     }
 
     pub fn set_prop(&mut self, object: &Value, name: &str, value: Value) -> JsResult<()> {
+        if webapi_set(object, name, value.clone()) {
+            return Ok(());
+        }
         // Setters run before plain assignment (object-literal
         // { set name(v) {} } and class setters), unless an own
         // data property already shadows them.
@@ -6576,7 +6663,35 @@ impl<'d> Interp<'d> {
                 .as_ref()
                 .map(|p| format!("{}://{}", p.scheme, p.host))
                 .unwrap_or_default(),
-            _ => return Value::Undefined,
+            "hash" => url
+                .split_once('#')
+                .map(|(_, fragment)| format!("#{fragment}"))
+                .unwrap_or_default(),
+            "port" => parsed
+                .as_ref()
+                .and_then(|p| p.port)
+                .map(|port| port.to_string())
+                .unwrap_or_default(),
+            "username" | "password" => String::new(),
+            _ => {
+                return match name {
+                    "assign" | "replace" => Value::native(name, |interp, _t, args| {
+                        if let Some(target) = args.first() {
+                            interp.navigation = Some(target.to_js_string());
+                        }
+                        Ok(Value::Undefined)
+                    }),
+                    "reload" => Value::native("reload", |interp, _t, _a| {
+                        interp.navigation = Some(interp.doc.source_url.clone());
+                        Ok(Value::Undefined)
+                    }),
+                    "toString" => {
+                        let href = url.clone();
+                        Value::native("toString", move |_i, _t, _a| Ok(Value::Str(href.clone())))
+                    }
+                    _ => Value::Undefined,
+                }
+            }
         };
         Value::Str(text)
     }
@@ -8304,6 +8419,23 @@ fn json_stringify(value: &Value, depth: usize) -> Option<String> {
             format!("[{}]", parts.join(","))
         }
         Value::Object(pairs) => {
+            // Typed arrays stringify by index, like arrays
+            // with numeric keys: {"0":7,"1":8}.
+            if let Some(values) = typed_values(value) {
+                let parts: Vec<String> = values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        format!(
+                            "{}:{}",
+                            json_escape(&i.to_string()),
+                            json_stringify(&Value::Num(*v), depth + 1)
+                                .unwrap_or_else(|| "null".into())
+                        )
+                    })
+                    .collect();
+                return Some(format!("{{{}}}", parts.join(",")));
+            }
             let parts: Vec<String> = pairs
                 .borrow()
                 .iter()
@@ -8482,9 +8614,10 @@ fn ctor_object(name: &str, props: Vec<(String, Value)>) -> Value {
 // `entries()`/`keys()`/`values()` return real iterator
 // objects over a snapshot of the pair list, and the lists
 // themselves are iterable (entries). Honest limits: no
-// `Blob`/`File`/`Request`/`AbortSignal` yet -- a Blob body
-// stringifies like any other value; fetch is synchronous
-// under the hood, so the promise is already settled.
+// `Request` object yet (fetch takes url + init directly);
+// `Blob`/`File` bodies and `AbortSignal` are real (see the
+// webapi section); fetch is synchronous under the hood, so
+// the promise is already settled.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntryListKind {
@@ -8810,7 +8943,8 @@ fn pairs_from_init(value: &Value) -> Result<Vec<(String, String)>, String> {
 /// `new FormData(formElement)`: the form's successful controls
 /// from current DOM state (script-set `value` attributes are
 /// reflected; file inputs contribute nothing without a chosen
-/// file -- labeled limit, no Blob/File yet).
+/// file -- labeled limit; Blob/File exist as values but
+/// chosen-file entries are not modelled here yet).
 fn form_element_entries(form: &Element) -> Vec<(String, String)> {
     fn walk(el: &Element, out: &mut Vec<(String, String)>) {
         match el.tag.as_str() {
@@ -8922,6 +9056,17 @@ fn response_object(
     let json_used = used.clone();
     let json_body = body.clone();
     let clone_used = used.clone();
+    let buffer_used = used.clone();
+    let buffer_body = body.clone();
+    let blob_used = used.clone();
+    let blob_body = body.clone();
+    let bytes_used = used.clone();
+    let bytes_body = body.clone();
+    let blob_type = visible
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| crate::webapi::normalize_blob_type(value))
+        .unwrap_or_default();
     let clone_parts = (
         status,
         status_text.clone(),
@@ -8983,6 +9128,64 @@ fn response_object(
                         ("message".into(), Value::Str(e)),
                     ])),
                 })
+            }),
+        ),
+        (
+            "arrayBuffer".into(),
+            Value::native("arrayBuffer", move |_i, _t, _a| {
+                if buffer_used.replace(true) {
+                    return Ok(rejected_promise(Value::obj(vec![
+                        ("name".into(), Value::Str("TypeError".into())),
+                        (
+                            "message".into(),
+                            Value::Str("body stream already read".into()),
+                        ),
+                    ])));
+                }
+                Ok(resolved_promise(make_array_buffer(
+                    buffer_body.clone().into_bytes(),
+                )))
+            }),
+        ),
+        (
+            "blob".into(),
+            Value::native("blob", move |_i, _t, _a| {
+                if blob_used.replace(true) {
+                    return Ok(rejected_promise(Value::obj(vec![
+                        ("name".into(), Value::Str("TypeError".into())),
+                        (
+                            "message".into(),
+                            Value::Str("body stream already read".into()),
+                        ),
+                    ])));
+                }
+                Ok(resolved_promise(make_blob(
+                    blob_body.clone().into_bytes(),
+                    blob_type.clone(),
+                    None,
+                )))
+            }),
+        ),
+        (
+            "bytes".into(),
+            Value::native("bytes", move |_i, _t, _a| {
+                if bytes_used.replace(true) {
+                    return Ok(rejected_promise(Value::obj(vec![
+                        ("name".into(), Value::Str("TypeError".into())),
+                        (
+                            "message".into(),
+                            Value::Str("body stream already read".into()),
+                        ),
+                    ])));
+                }
+                let bytes = bytes_body.clone().into_bytes();
+                let len = bytes.len();
+                Ok(resolved_promise(make_typed(
+                    TypedKind::Uint8,
+                    make_array_buffer(bytes),
+                    0,
+                    len,
+                )))
             }),
         ),
         (
@@ -10121,8 +10324,24 @@ impl<'d> Interp<'d> {
                     ),
                 ),
                 ("language".into(), Value::Str("en".into())),
+                (
+                    "languages".into(),
+                    Value::arr(vec![Value::Str("en".into())]),
+                ),
                 ("platform".into(), Value::Str("Crabby".into())),
                 ("onLine".into(), Value::Bool(true)),
+                ("cookieEnabled".into(), Value::Bool(true)),
+                (
+                    "hardwareConcurrency".into(),
+                    Value::Num(
+                        std::thread::available_parallelism()
+                            .map(|n| n.get() as f64)
+                            .unwrap_or(1.0),
+                    ),
+                ),
+                ("maxTouchPoints".into(), Value::Num(0.0)),
+                ("vendor".into(), Value::Str("Crabby".into())),
+                ("product".into(), Value::Str("Gecko".into())),
             ];
             if matches!(self.realm, Realm::Page)
                 && sw::is_secure_context(&self.doc.source_url.clone())
@@ -10140,24 +10359,137 @@ impl<'d> Interp<'d> {
         set(
             "screen",
             Value::obj(vec![
-                ("width".into(), Value::Num(1280.0)),
-                ("height".into(), Value::Num(800.0)),
+                ("width".into(), Value::Num(media_env.width as f64)),
+                ("height".into(), Value::Num(media_env.height as f64)),
+                ("availWidth".into(), Value::Num(media_env.width as f64)),
+                ("availHeight".into(), Value::Num(media_env.height as f64)),
+                ("colorDepth".into(), Value::Num(24.0)),
+                ("pixelDepth".into(), Value::Num(24.0)),
             ]),
+        );
+        set("scrollX", Value::Num(0.0));
+        set("scrollY", Value::Num(0.0));
+        set("pageXOffset", Value::Num(0.0));
+        set("pageYOffset", Value::Num(0.0));
+        set(
+            "scrollTo",
+            Value::native("scrollTo", |_i, _t, _a| Ok(Value::Undefined)),
         );
         set(
-            "history",
-            Value::obj(vec![
-                (
-                    "back".into(),
-                    Value::native("back", |_i, _t, _a| Ok(Value::Undefined)),
-                ),
-                (
-                    "forward".into(),
-                    Value::native("forward", |_i, _t, _a| Ok(Value::Undefined)),
-                ),
-                ("length".into(), Value::Num(1.0)),
-            ]),
+            "scrollBy",
+            Value::native("scrollBy", |_i, _t, _a| Ok(Value::Undefined)),
         );
+        {
+            let time_origin = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as f64)
+                .unwrap_or(0.0);
+            let started = std::time::Instant::now();
+            set(
+                "performance",
+                Value::obj(vec![
+                    ("timeOrigin".into(), Value::Num(time_origin)),
+                    (
+                        "now".into(),
+                        Value::native("now", move |_i, _t, _a| {
+                            Ok(Value::Num(started.elapsed().as_secs_f64() * 1000.0))
+                        }),
+                    ),
+                ]),
+            );
+        }
+        {
+            // Session-history state for pushState/replaceState.
+            // The shell owns real back/forward navigation, so
+            // back/forward/go stay no-ops here (labeled), but
+            // push/replace really update location + state and
+            // are same-origin checked.
+            let history_state: Rc<RefCell<(Value, usize)>> =
+                Rc::new(RefCell::new((Value::Null, 1)));
+            let state_getter = history_state.clone();
+            let length_getter = history_state.clone();
+            let push_state = history_state.clone();
+            let replace_state = history_state.clone();
+            let apply_history = |interp: &mut Interp,
+                                 shared: &Rc<RefCell<(Value, usize)>>,
+                                 args: &[Value],
+                                 push: bool|
+             -> JsResult<Value> {
+                let state = args.first().cloned().unwrap_or(Value::Null);
+                // State must be structured-cloneable.
+                let mut memo = HashMap::new();
+                let state = structured_clone(&state, &mut memo, 0)?;
+                if let Some(url_value) = args.get(2) {
+                    if !matches!(url_value, Value::Undefined | Value::Null) {
+                        let raw = url_value.to_js_string();
+                        let current = interp.doc.source_url.clone();
+                        let resolved = resolve_url(&current, &raw).unwrap_or(raw);
+                        let origin_of = |u: &str| {
+                            crate::url::parse_absolute(u)
+                                .map(|p| format!("{}://{}", p.scheme, p.host))
+                        };
+                        if origin_of(&resolved) != origin_of(&current)
+                            && origin_of(&current).is_some()
+                        {
+                            return Err(throw_dom(
+                                "SecurityError",
+                                "pushState/replaceState URL must be same-origin",
+                            ));
+                        }
+                        interp.doc.source_url = resolved.clone();
+                        interp.doc.base_url = resolved;
+                    }
+                }
+                let mut shared = shared.borrow_mut();
+                shared.0 = state;
+                if push {
+                    shared.1 += 1;
+                }
+                Ok(Value::Undefined)
+            };
+            set(
+                "history",
+                Value::obj(vec![
+                    (
+                        "back".into(),
+                        Value::native("back", |_i, _t, _a| Ok(Value::Undefined)),
+                    ),
+                    (
+                        "forward".into(),
+                        Value::native("forward", |_i, _t, _a| Ok(Value::Undefined)),
+                    ),
+                    (
+                        "go".into(),
+                        Value::native("go", |_i, _t, _a| Ok(Value::Undefined)),
+                    ),
+                    (
+                        "__crabby_get_state".into(),
+                        Value::native("state", move |_i, _t, _a| {
+                            Ok(state_getter.borrow().0.clone())
+                        }),
+                    ),
+                    (
+                        "__crabby_get_length".into(),
+                        Value::native("length", move |_i, _t, _a| {
+                            Ok(Value::Num(length_getter.borrow().1 as f64))
+                        }),
+                    ),
+                    ("scrollRestoration".into(), Value::Str("auto".into())),
+                    (
+                        "pushState".into(),
+                        Value::native("pushState", move |interp, _t, args| {
+                            apply_history(interp, &push_state, args, true)
+                        }),
+                    ),
+                    (
+                        "replaceState".into(),
+                        Value::native("replaceState", move |interp, _t, args| {
+                            apply_history(interp, &replace_state, args, false)
+                        }),
+                    ),
+                ]),
+            );
+        }
 
         let console_method = |level: &'static str| {
             Value::native(level, move |interp, _t, args| {
@@ -10786,27 +11118,139 @@ impl<'d> Interp<'d> {
                 Ok(Value::Null)
             }),
         );
-        for event_ctor in ["Event", "CustomEvent", "MouseEvent", "KeyboardEvent"] {
+        for event_ctor in [
+            "Event",
+            "CustomEvent",
+            "MouseEvent",
+            "KeyboardEvent",
+            "PointerEvent",
+            "InputEvent",
+            "FocusEvent",
+        ] {
             set(
                 event_ctor,
-                Value::native(event_ctor, |_i, _t, args| {
+                Value::native(event_ctor, move |_i, _t, args| {
                     let event_type = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                    if event_type.is_empty() && args.is_empty() {
+                        return Err(type_error(format!(
+                            "Failed to construct '{event_ctor}': type is required"
+                        )));
+                    }
                     let init = args.get(1).cloned().unwrap_or(Value::Undefined);
-                    let detail = object_get_own(&init, "detail").unwrap_or(Value::Null);
-                    Ok(Value::obj(vec![
+                    let init_bool = |name: &str| {
+                        object_get_own(&init, name)
+                            .map(|v| v.truthy())
+                            .unwrap_or(false)
+                    };
+                    let init_num = |name: &str| {
+                        object_get_own(&init, name)
+                            .map(|v| v.to_number())
+                            .unwrap_or(0.0)
+                    };
+                    let init_str = |name: &str| {
+                        object_get_own(&init, name)
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default()
+                    };
+                    let cancelable = init_bool("cancelable");
+                    let prevented = Rc::new(Cell::new(false));
+                    let prevented_getter = prevented.clone();
+                    let prevented_setter = prevented.clone();
+                    let mut pairs: Vec<(String, Value)> = vec![
                         ("type".into(), Value::Str(event_type)),
-                        ("bubbles".into(), Value::Bool(true)),
-                        ("cancelable".into(), Value::Bool(true)),
-                        ("detail".into(), detail),
+                        ("bubbles".into(), Value::Bool(init_bool("bubbles"))),
+                        ("cancelable".into(), Value::Bool(cancelable)),
+                        ("composed".into(), Value::Bool(init_bool("composed"))),
+                        ("isTrusted".into(), Value::Bool(false)),
+                        ("target".into(), Value::Null),
+                        ("currentTarget".into(), Value::Null),
+                        (
+                            "timeStamp".into(),
+                            Value::Num(
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as f64)
+                                    .unwrap_or(0.0),
+                            ),
+                        ),
+                        (
+                            "__crabby_get_defaultPrevented".into(),
+                            Value::native("defaultPrevented", move |_i, _t, _a| {
+                                Ok(Value::Bool(prevented_getter.get()))
+                            }),
+                        ),
                         (
                             "preventDefault".into(),
-                            Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+                            Value::native("preventDefault", move |_i, _t, _a| {
+                                if cancelable {
+                                    prevented_setter.set(true);
+                                }
+                                Ok(Value::Undefined)
+                            }),
                         ),
                         (
                             "stopPropagation".into(),
                             Value::native("stopPropagation", |_i, _t, _a| Ok(Value::Undefined)),
                         ),
-                    ]))
+                        (
+                            "stopImmediatePropagation".into(),
+                            Value::native("stopImmediatePropagation", |_i, _t, _a| {
+                                Ok(Value::Undefined)
+                            }),
+                        ),
+                        (
+                            "composedPath".into(),
+                            Value::native("composedPath", |_i, _t, _a| Ok(Value::arr(Vec::new()))),
+                        ),
+                    ];
+                    if event_ctor == "CustomEvent" {
+                        pairs.push((
+                            "detail".into(),
+                            object_get_own(&init, "detail").unwrap_or(Value::Null),
+                        ));
+                    }
+                    if matches!(event_ctor, "MouseEvent" | "PointerEvent") {
+                        for name in [
+                            "clientX", "clientY", "pageX", "pageY", "screenX", "screenY",
+                            "offsetX", "offsetY", "button", "buttons",
+                        ] {
+                            pairs.push((name.into(), Value::Num(init_num(name))));
+                        }
+                        for name in ["altKey", "ctrlKey", "metaKey", "shiftKey"] {
+                            pairs.push((name.into(), Value::Bool(init_bool(name))));
+                        }
+                    }
+                    if event_ctor == "PointerEvent" {
+                        pairs.push(("pointerId".into(), Value::Num(init_num("pointerId"))));
+                        pairs.push((
+                            "pointerType".into(),
+                            Value::Str({
+                                let t = init_str("pointerType");
+                                if t.is_empty() {
+                                    "mouse".into()
+                                } else {
+                                    t
+                                }
+                            }),
+                        ));
+                        pairs.push(("isPrimary".into(), Value::Bool(init_bool("isPrimary"))));
+                    }
+                    if event_ctor == "KeyboardEvent" {
+                        for name in ["key", "code"] {
+                            pairs.push((name.into(), Value::Str(init_str(name))));
+                        }
+                        for name in ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat"] {
+                            pairs.push((name.into(), Value::Bool(init_bool(name))));
+                        }
+                    }
+                    if event_ctor == "InputEvent" {
+                        pairs.push((
+                            "data".into(),
+                            object_get_own(&init, "data").unwrap_or(Value::Null),
+                        ));
+                        pairs.push(("inputType".into(), Value::Str(init_str("inputType"))));
+                    }
+                    Ok(Value::obj(pairs))
                 }),
             );
         }
@@ -10816,9 +11260,12 @@ impl<'d> Interp<'d> {
                 // Synchronous fetch (labeled): the engine fetch is
                 // blocking, so the promise is already settled.
                 // Init is real: method/headers/body/redirect.
-                // `credentials`/`mode`/`signal` are accepted and
+                // `credentials`/`mode` are accepted and
                 // ignored (cookies follow the jar's SameSite and
-                // third-party rules; no AbortSignal yet).
+                // third-party rules). `signal` is real: an
+                // already-aborted signal rejects with its
+                // reason before any request; the synchronous
+                // fetch cannot be aborted mid-flight (labeled).
                 let reject = |message: String| {
                     Ok(rejected_promise(Value::obj(vec![
                         ("name".into(), Value::Str("TypeError".into())),
@@ -10843,6 +11290,16 @@ impl<'d> Interp<'d> {
                     resolve_url(&interp.doc.base_url.clone(), &raw).unwrap_or_else(|| raw.clone());
                 let init = args.get(1).cloned().unwrap_or(Value::Undefined);
                 let init_prop = |name: &str| object_get_own(&init, name);
+                if let Some(signal) = init_prop("signal") {
+                    if !matches!(signal, Value::Undefined | Value::Null) {
+                        if abort_state(&signal).is_none() {
+                            return reject("fetch: signal is not an AbortSignal".into());
+                        }
+                        if signal_aborted(&signal) {
+                            return Ok(rejected_promise(signal_reason(&signal)));
+                        }
+                    }
+                }
                 let method = init_prop("method")
                     .map(|v| v.to_js_string())
                     .or_else(|| {
@@ -10919,9 +11376,21 @@ impl<'d> Interp<'d> {
                         _ => match &body_value {
                             Value::Undefined | Value::Null => {}
                             other => {
-                                body = other.to_js_string().into_bytes();
-                                content_type = Some("text/plain;charset=UTF-8".into());
-                                has_body = true;
+                                if let Some(bytes) = view_bytes(other) {
+                                    // Blob/File/typed-array/
+                                    // ArrayBuffer/DataView body:
+                                    // real bytes; a Blob's type
+                                    // becomes the Content-Type.
+                                    body = bytes;
+                                    content_type = object_get_own(other, "__crabby_blob_type")
+                                        .map(|v| v.to_js_string())
+                                        .filter(|t| !t.is_empty());
+                                    has_body = true;
+                                } else {
+                                    body = other.to_js_string().into_bytes();
+                                    content_type = Some("text/plain;charset=UTF-8".into());
+                                    has_body = true;
+                                }
                             }
                         },
                     }
@@ -10975,6 +11444,335 @@ impl<'d> Interp<'d> {
                     ))),
                     Err(e) => reject(e.to_string()),
                 }
+            }),
+        );
+
+        // Byte/text web platform APIs (see webapi_prop and
+        // crate::webapi): atob/btoa, TextEncoder/TextDecoder,
+        // ArrayBuffer + typed arrays + DataView, Blob/File,
+        // AbortController/AbortSignal, DOMException,
+        // structuredClone, crypto.
+        set(
+            "atob",
+            Value::native("atob", |_i, _t, args| {
+                let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                crate::webapi::atob(&text)
+                    .map(Value::Str)
+                    .map_err(|e| throw_dom("InvalidCharacterError", &e))
+            }),
+        );
+        set(
+            "btoa",
+            Value::native("btoa", |_i, _t, args| {
+                let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                crate::webapi::btoa(&text)
+                    .map(Value::Str)
+                    .map_err(|e| throw_dom("InvalidCharacterError", &e))
+            }),
+        );
+        set(
+            "structuredClone",
+            Value::native("structuredClone", |_i, _t, args| {
+                let value = args.first().cloned().unwrap_or(Value::Undefined);
+                let mut memo = HashMap::new();
+                structured_clone(&value, &mut memo, 0)
+            }),
+        );
+        set("crypto", crypto_object());
+        set(
+            "ArrayBuffer",
+            ctor_object(
+                "ArrayBuffer",
+                vec![(
+                    "isView".into(),
+                    Value::native("isView", |_i, _t, args| {
+                        let value = args.first().cloned().unwrap_or(Value::Undefined);
+                        Ok(Value::Bool(
+                            typed_parts(&value).is_some()
+                                || webapi_type(&value).as_deref() == Some("DataView"),
+                        ))
+                    }),
+                )],
+            ),
+        );
+        for kind in TypedKind::ALL {
+            let from_kind = kind;
+            let of_kind = kind;
+            set(
+                kind.name(),
+                ctor_object(
+                    kind.name(),
+                    vec![
+                        (
+                            "BYTES_PER_ELEMENT".into(),
+                            Value::Num(kind.bytes_per_element() as f64),
+                        ),
+                        (
+                            "from".into(),
+                            Value::native("from", move |interp, _t, args| {
+                                let source = args.first().cloned().unwrap_or(Value::Undefined);
+                                let map_fn = args.get(1).cloned();
+                                let mut values: Vec<f64> = if let Some(vals) = typed_values(&source)
+                                {
+                                    vals
+                                } else {
+                                    match iterable_items(&source) {
+                                        Ok(items) => items.iter().map(|v| v.to_number()).collect(),
+                                        Err(_) => {
+                                            let len = object_get_own(&source, "length")
+                                                .map(|v| v.to_number())
+                                                .unwrap_or(0.0);
+                                            let len = if len.is_finite() && len > 0.0 {
+                                                len as usize
+                                            } else {
+                                                0
+                                            };
+                                            (0..len)
+                                                .map(|i| {
+                                                    object_get_own(&source, &i.to_string())
+                                                        .map(|v| v.to_number())
+                                                        .unwrap_or(0.0)
+                                                })
+                                                .collect()
+                                        }
+                                    }
+                                };
+                                if let Some(map_fn) = &map_fn {
+                                    if is_callable(map_fn) {
+                                        let this_arg =
+                                            args.get(2).cloned().unwrap_or(Value::Undefined);
+                                        let mut mapped = Vec::with_capacity(values.len());
+                                        for (i, value) in values.into_iter().enumerate() {
+                                            mapped.push(
+                                                interp
+                                                    .call_value(
+                                                        map_fn,
+                                                        this_arg.clone(),
+                                                        &[Value::Num(value), Value::Num(i as f64)],
+                                                    )?
+                                                    .to_number(),
+                                            );
+                                        }
+                                        values = mapped;
+                                    }
+                                }
+                                check_webapi_len(values.len() * from_kind.bytes_per_element())?;
+                                let mut bytes = Vec::new();
+                                for value in &values {
+                                    bytes.extend_from_slice(&from_kind.write_le(*value));
+                                }
+                                Ok(make_typed(
+                                    from_kind,
+                                    make_array_buffer(bytes),
+                                    0,
+                                    values.len(),
+                                ))
+                            }),
+                        ),
+                        (
+                            "of".into(),
+                            Value::native("of", move |_i, _t, args| {
+                                let values: Vec<f64> = args.iter().map(|v| v.to_number()).collect();
+                                let mut bytes = Vec::new();
+                                for value in &values {
+                                    bytes.extend_from_slice(&of_kind.write_le(*value));
+                                }
+                                Ok(make_typed(
+                                    of_kind,
+                                    make_array_buffer(bytes),
+                                    0,
+                                    values.len(),
+                                ))
+                            }),
+                        ),
+                    ],
+                ),
+            );
+        }
+        for ctor_name in [
+            "DataView",
+            "Blob",
+            "File",
+            "TextEncoder",
+            "TextDecoder",
+            "AbortController",
+            "DOMException",
+        ] {
+            set(ctor_name, ctor_object(ctor_name, Vec::new()));
+        }
+        set(
+            "AbortSignal",
+            ctor_object(
+                "AbortSignal",
+                vec![
+                    (
+                        "abort".into(),
+                        Value::native("abort", |_i, _t, args| {
+                            let signal = make_abort_signal();
+                            if let Some(state) = abort_state(&signal) {
+                                object_set_own(&state, "aborted", Value::Bool(true));
+                                object_set_own(
+                                    &state,
+                                    "reason",
+                                    match args.first() {
+                                        None | Some(Value::Undefined) => default_abort_reason(),
+                                        Some(v) => v.clone(),
+                                    },
+                                );
+                            }
+                            Ok(signal)
+                        }),
+                    ),
+                    (
+                        "timeout".into(),
+                        Value::native("timeout", |interp, _t, args| {
+                            // Timers drain after load in this
+                            // subset, so the timeout fires then
+                            // regardless of the requested delay
+                            // (labeled); the reason is a real
+                            // TimeoutError.
+                            let _ms = args.first().map(|v| v.to_number()).unwrap_or(0.0);
+                            let signal = make_abort_signal();
+                            let timer_signal = signal.clone();
+                            interp.timers.push(Value::native(
+                                "abortTimeout",
+                                move |interp, _t, _a| {
+                                    fire_abort(
+                                        interp,
+                                        &timer_signal,
+                                        dom_exception("TimeoutError", "signal timed out"),
+                                    );
+                                    Ok(Value::Undefined)
+                                },
+                            ));
+                            Ok(signal)
+                        }),
+                    ),
+                    (
+                        "any".into(),
+                        Value::native("any", |interp, _t, args| {
+                            let signal = make_abort_signal();
+                            let inputs = args.first().cloned().unwrap_or(Value::Undefined);
+                            for input in iterable_items(&inputs)? {
+                                if abort_state(&input).is_none() {
+                                    return Err(type_error(
+                                        "AbortSignal.any: input is not an AbortSignal".into(),
+                                    ));
+                                }
+                                if signal_aborted(&input) {
+                                    fire_abort(interp, &signal, signal_reason(&input));
+                                    return Ok(signal);
+                                }
+                                // Follow the input: an internal
+                                // abort listener forwards its
+                                // reason when it fires.
+                                let target = signal.clone();
+                                let source = input.clone();
+                                if let Some(state) = abort_state(&input) {
+                                    if let Some(Value::Array(listeners)) =
+                                        object_get_own(&state, "listeners")
+                                    {
+                                        listeners.borrow_mut().push(Value::arr(vec![
+                                            Value::Str("abort".into()),
+                                            Value::native("abortAny", move |interp, _t, _a| {
+                                                fire_abort(interp, &target, signal_reason(&source));
+                                                Ok(Value::Undefined)
+                                            }),
+                                        ]));
+                                    }
+                                }
+                            }
+                            Ok(signal)
+                        }),
+                    ),
+                ],
+            ),
+        );
+        set(
+            "getComputedStyle",
+            Value::native("getComputedStyle", |interp, _t, args| {
+                // Inline style plus honest defaults; the full
+                // cascade lives in the layout engine and is not
+                // exposed per-element to JS yet (labeled).
+                let target = args.first().cloned().unwrap_or(Value::Undefined);
+                let element = match &target {
+                    Value::Element(path) => element_at(&interp.doc.root, path).cloned(),
+                    Value::Detached(index) => interp.detached.get(*index).cloned(),
+                    _ => None,
+                };
+                let Some(element) = element else {
+                    return Err(type_error(
+                        "getComputedStyle: argument is not an element".into(),
+                    ));
+                };
+                let mut decls: Vec<(String, String)> = vec![
+                    ("display".into(), "block".into()),
+                    ("color".into(), "rgb(0, 0, 0)".into()),
+                    ("background-color".into(), "rgba(0, 0, 0, 0)".into()),
+                    ("font-size".into(), "16px".into()),
+                    ("font-family".into(), "sans-serif".into()),
+                    ("visibility".into(), "visible".into()),
+                    ("opacity".into(), "1".into()),
+                    ("position".into(), "static".into()),
+                ];
+                for (name, value) in
+                    crate::engine::parse_declarations(element.attr("style").unwrap_or(""))
+                {
+                    if let Some(slot) = decls.iter_mut().find(|(k, _)| *k == name) {
+                        slot.1 = value;
+                    } else {
+                        decls.push((name, value));
+                    }
+                }
+                let mut pairs: Vec<(String, Value)> = Vec::new();
+                for (name, value) in &decls {
+                    pairs.push((kebab_to_camel(name), Value::Str(value.clone())));
+                }
+                pairs.push(("length".into(), Value::Num(decls.len() as f64)));
+                let lookup = decls.clone();
+                pairs.push((
+                    "getPropertyValue".into(),
+                    Value::native("getPropertyValue", move |_i, _t, args| {
+                        let name = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        Ok(Value::Str(
+                            lookup
+                                .iter()
+                                .find(|(k, _)| *k == name)
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default(),
+                        ))
+                    }),
+                ));
+                pairs.push((
+                    "getPropertyPriority".into(),
+                    Value::native("getPropertyPriority", |_i, _t, _a| {
+                        Ok(Value::Str(String::new()))
+                    }),
+                ));
+                let items = decls.clone();
+                pairs.push((
+                    "item".into(),
+                    Value::native("item", move |_i, _t, args| {
+                        let index = args.first().map(|v| v.to_number()).unwrap_or(-1.0);
+                        Ok(Value::Str(
+                            items
+                                .get(index as usize)
+                                .map(|(k, _)| k.clone())
+                                .unwrap_or_default(),
+                        ))
+                    }),
+                ));
+                pairs.push((
+                    "cssText".into(),
+                    Value::Str(
+                        decls
+                            .iter()
+                            .map(|(k, v)| format!("{k}: {v};"))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                ));
+                Ok(Value::obj(pairs))
             }),
         );
         // Web Storage: localStorage persists per origin via
@@ -11255,6 +12053,19 @@ fn make_session_storage(
 }
 
 fn object_keys(value: Option<&Value>) -> Vec<String> {
+    if let Some(values) = value.and_then(typed_values) {
+        let mut keys: Vec<String> = (0..values.len()).map(|i| i.to_string()).collect();
+        if let Some(Value::Object(pairs)) = value {
+            keys.extend(
+                pairs
+                    .borrow()
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .filter(|k| !k.starts_with("__crabby")),
+            );
+        }
+        return keys;
+    }
     match value {
         Some(Value::Object(pairs)) => pairs
             .borrow()
@@ -11277,6 +12088,9 @@ fn object_keys(value: Option<&Value>) -> Vec<String> {
 }
 
 fn object_values(value: Option<&Value>) -> Vec<Value> {
+    if let Some(values) = value.and_then(typed_values) {
+        return values.into_iter().map(Value::Num).collect();
+    }
     match value {
         Some(Value::Object(pairs)) => pairs
             .borrow()
@@ -11587,6 +12401,1567 @@ pub fn dispatch_page_event(
     }
     let runtime = interp.into_runtime();
     (outcome, runtime)
+}
+
+// ---------------------------------------------------------- web platform byte/text APIs
+//
+// `atob`/`btoa`, `TextEncoder`/`TextDecoder`, `ArrayBuffer`,
+// the numeric typed arrays, `DataView`, `Blob`/`File`,
+// `AbortController`/`AbortSignal`, `DOMException`,
+// `structuredClone` and `crypto` (getRandomValues,
+// randomUUID, subtle.digest SHA-256). Pure rules live in
+// `crate::webapi`; here values are plain objects carrying a
+// `__crabby_webapi` type marker plus hidden storage, the
+// same marker pattern as the entry lists. Dynamic properties
+// (length, indices, size, aborted, ...) and methods are
+// served from `webapi_prop` so they never appear as own
+// enumerable properties; script-assigned custom properties
+// still work through the ordinary object path.
+//
+// Honest limits: no BigInt typed arrays (no BigInt in the
+// subset), no resizable/detachable ArrayBuffers, no
+// Blob.stream(), subtle is digest-only, TextDecoder labels
+// outside utf-8/utf-16le/utf-16be/windows-1252 throw
+// RangeError like unknown labels, and fetch abort is checked
+// before the synchronous request (there is no in-flight
+// request to cancel).
+
+use crate::webapi::{DataViewKind, Encoding, TypedKind};
+
+fn webapi_type(value: &Value) -> Option<String> {
+    match object_get_own(value, "__crabby_webapi") {
+        Some(Value::Str(name)) => Some(name),
+        _ => None,
+    }
+}
+
+fn dom_exception(name: &str, message: &str) -> Value {
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("DOMException".into())),
+        ("name".into(), Value::Str(name.into())),
+        ("message".into(), Value::Str(message.into())),
+    ])
+}
+
+fn throw_dom(name: &str, message: &str) -> Flow {
+    Flow::Throw(dom_exception(name, message))
+}
+
+fn check_webapi_len(len: usize) -> JsResult<()> {
+    if len > crate::webapi::MAX_WEBAPI_BYTES {
+        return Err(throw_error(
+            "RangeError",
+            "byte length exceeds the Crabby JS subset cap".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn bytes_value(bytes: &[u8]) -> Value {
+    Value::arr(bytes.iter().map(|b| Value::Num(*b as f64)).collect())
+}
+
+fn value_bytes(value: &Value) -> Vec<u8> {
+    match value {
+        Value::Array(items) => items
+            .borrow()
+            .iter()
+            .map(|v| crate::webapi::clamp_u8(v.to_number()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The shared hidden byte storage (`__crabby_bytes` array of
+/// numbers) behind an ArrayBuffer or Blob.
+fn shared_bytes(value: &Value) -> Option<Rc<RefCell<Vec<Value>>>> {
+    match object_get_own(value, "__crabby_bytes") {
+        Some(Value::Array(items)) => Some(items),
+        _ => None,
+    }
+}
+
+fn make_array_buffer(bytes: Vec<u8>) -> Value {
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("ArrayBuffer".into())),
+        ("__crabby_bytes".into(), bytes_value(&bytes)),
+    ])
+}
+
+fn make_typed(kind: TypedKind, buffer: Value, offset: usize, length: usize) -> Value {
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str(kind.name().into())),
+        ("__crabby_buffer".into(), buffer),
+        ("__crabby_offset".into(), Value::Num(offset as f64)),
+        ("__crabby_length".into(), Value::Num(length as f64)),
+    ])
+}
+
+fn typed_parts(value: &Value) -> Option<(TypedKind, Value, usize, usize)> {
+    let kind = TypedKind::from_name(&webapi_type(value)?)?;
+    let buffer = object_get_own(value, "__crabby_buffer")?;
+    let offset = object_get_own(value, "__crabby_offset")?.to_number() as usize;
+    let length = object_get_own(value, "__crabby_length")?.to_number() as usize;
+    Some((kind, buffer, offset, length))
+}
+
+fn typed_values(value: &Value) -> Option<Vec<f64>> {
+    let (kind, buffer, offset, length) = typed_parts(value)?;
+    let bytes = value_bytes(&object_get_own(&buffer, "__crabby_bytes")?);
+    let step = kind.bytes_per_element();
+    let mut out = Vec::with_capacity(length);
+    for i in 0..length {
+        let start = offset + i * step;
+        if start + step <= bytes.len() {
+            out.push(kind.read_le(&bytes[start..start + step]));
+        } else {
+            out.push(0.0);
+        }
+    }
+    Some(out)
+}
+
+fn typed_write(value: &Value, index: usize, number: f64) {
+    let Some((kind, buffer, offset, length)) = typed_parts(value) else {
+        return;
+    };
+    if index >= length {
+        return;
+    }
+    if let Some(storage) = shared_bytes(&buffer) {
+        let encoded = kind.write_le(number);
+        let mut storage = storage.borrow_mut();
+        for (i, byte) in encoded.into_iter().enumerate() {
+            let at = offset + index * kind.bytes_per_element() + i;
+            if at < storage.len() {
+                storage[at] = Value::Num(byte as f64);
+            }
+        }
+    }
+}
+
+/// Bytes visible through a buffer/view/blob value, if it is
+/// one of those.
+fn view_bytes(value: &Value) -> Option<Vec<u8>> {
+    match webapi_type(value).as_deref() {
+        Some("ArrayBuffer" | "Blob" | "File") => {
+            Some(value_bytes(&object_get_own(value, "__crabby_bytes")?))
+        }
+        Some("DataView") => {
+            let buffer = object_get_own(value, "__crabby_buffer")?;
+            let offset = object_get_own(value, "__crabby_offset")?.to_number() as usize;
+            let length = object_get_own(value, "__crabby_length")?.to_number() as usize;
+            let bytes = value_bytes(&object_get_own(&buffer, "__crabby_bytes")?);
+            Some(
+                bytes
+                    .get(offset..offset.saturating_add(length))
+                    .unwrap_or(&[])
+                    .to_vec(),
+            )
+        }
+        Some(name) if TypedKind::from_name(name).is_some() => {
+            let (kind, buffer, offset, length) = typed_parts(value)?;
+            let bytes = value_bytes(&object_get_own(&buffer, "__crabby_bytes")?);
+            let end = offset + length * kind.bytes_per_element();
+            Some(bytes.get(offset..end).unwrap_or(&[]).to_vec())
+        }
+        _ => None,
+    }
+}
+
+fn make_blob(bytes: Vec<u8>, blob_type: String, file: Option<(String, f64)>) -> Value {
+    let mut pairs = vec![
+        (
+            "__crabby_webapi".into(),
+            Value::Str(if file.is_some() { "File" } else { "Blob" }.into()),
+        ),
+        ("__crabby_bytes".into(), bytes_value(&bytes)),
+        ("__crabby_blob_type".into(), Value::Str(blob_type)),
+    ];
+    if let Some((name, last_modified)) = file {
+        pairs.push(("name".into(), Value::Str(name)));
+        pairs.push(("lastModified".into(), Value::Num(last_modified)));
+    }
+    Value::obj(pairs)
+}
+
+fn blob_parts_bytes(parts: &Value) -> JsResult<Vec<u8>> {
+    if matches!(parts, Value::Undefined | Value::Null) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in iterable_items(parts)? {
+        match view_bytes(&part) {
+            Some(bytes) => out.extend_from_slice(&bytes),
+            None => out.extend_from_slice(part.to_js_string().as_bytes()),
+        }
+        check_webapi_len(out.len())?;
+    }
+    Ok(out)
+}
+
+fn make_data_view(buffer: Value, offset: usize, byte_length: usize) -> Value {
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("DataView".into())),
+        ("__crabby_buffer".into(), buffer),
+        ("__crabby_offset".into(), Value::Num(offset as f64)),
+        ("__crabby_length".into(), Value::Num(byte_length as f64)),
+    ])
+}
+
+/// ToIndex-ish: truncate, NaN/negative handling per caller.
+fn to_length_arg(value: Option<&Value>) -> f64 {
+    match value {
+        None | Some(Value::Undefined) => 0.0,
+        Some(v) => {
+            let n = v.to_number();
+            if n.is_nan() {
+                0.0
+            } else {
+                n.trunc()
+            }
+        }
+    }
+}
+
+fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value> {
+    let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
+    if !is_new {
+        return Err(type_error(format!("Constructor {name} requires 'new'")));
+    }
+    Ok(match name {
+        "ArrayBuffer" => {
+            let len = to_length_arg(args.first());
+            if len < 0.0 {
+                return Err(throw_error(
+                    "RangeError",
+                    "invalid array buffer length".into(),
+                ));
+            }
+            check_webapi_len(len as usize)?;
+            make_array_buffer(vec![0u8; len as usize])
+        }
+        "DataView" => {
+            if webapi_type(&arg0).as_deref() != Some("ArrayBuffer") {
+                return Err(type_error(
+                    "DataView constructor: first argument is not an ArrayBuffer".into(),
+                ));
+            }
+            let total = view_bytes(&arg0).map(|b| b.len()).unwrap_or(0);
+            let offset = to_length_arg(args.get(1));
+            if offset < 0.0 || offset as usize > total {
+                return Err(throw_error(
+                    "RangeError",
+                    "start offset is outside the bounds of the buffer".into(),
+                ));
+            }
+            let offset = offset as usize;
+            let byte_length = match args.get(2) {
+                None | Some(Value::Undefined) => total - offset,
+                Some(v) => {
+                    let len = to_length_arg(Some(v));
+                    if len < 0.0 || offset + len as usize > total {
+                        return Err(throw_error(
+                            "RangeError",
+                            "byte length is outside the bounds of the buffer".into(),
+                        ));
+                    }
+                    len as usize
+                }
+            };
+            make_data_view(arg0, offset, byte_length)
+        }
+        "Blob" | "File" => {
+            let bytes = if name == "File" {
+                blob_parts_bytes(&arg0)?
+            } else {
+                blob_parts_bytes(&arg0)?
+            };
+            let options = if name == "File" {
+                args.get(2).cloned().unwrap_or(Value::Undefined)
+            } else {
+                args.get(1).cloned().unwrap_or(Value::Undefined)
+            };
+            let raw_type = object_get_own(&options, "type")
+                .map(|v| v.to_js_string())
+                .unwrap_or_default();
+            let blob_type = crate::webapi::normalize_blob_type(&raw_type);
+            if name == "File" {
+                let file_name = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
+                let last_modified = object_get_own(&options, "lastModified")
+                    .map(|v| v.to_number())
+                    .unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as f64)
+                            .unwrap_or(0.0)
+                    });
+                make_blob(bytes, blob_type, Some((file_name, last_modified)))
+            } else {
+                make_blob(bytes, blob_type, None)
+            }
+        }
+        "TextEncoder" => Value::obj(vec![(
+            "__crabby_webapi".into(),
+            Value::Str("TextEncoder".into()),
+        )]),
+        "TextDecoder" => {
+            let label = match &arg0 {
+                Value::Undefined => "utf-8".to_string(),
+                other => other.to_js_string(),
+            };
+            let Some(encoding) = Encoding::from_label(&label) else {
+                return Err(throw_error(
+                    "RangeError",
+                    format!("the given encoding '{label}' is not supported"),
+                ));
+            };
+            let options = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let fatal = object_get_own(&options, "fatal")
+                .map(|v| v.truthy())
+                .unwrap_or(false);
+            let ignore_bom = object_get_own(&options, "ignoreBOM")
+                .map(|v| v.truthy())
+                .unwrap_or(false);
+            Value::obj(vec![
+                ("__crabby_webapi".into(), Value::Str("TextDecoder".into())),
+                (
+                    "__crabby_encoding".into(),
+                    Value::Str(encoding.name().into()),
+                ),
+                ("__crabby_fatal".into(), Value::Bool(fatal)),
+                ("__crabby_ignore_bom".into(), Value::Bool(ignore_bom)),
+                ("__crabby_pending".into(), Value::arr(Vec::new())),
+            ])
+        }
+        "AbortController" => {
+            let signal = make_abort_signal();
+            Value::obj(vec![
+                (
+                    "__crabby_webapi".into(),
+                    Value::Str("AbortController".into()),
+                ),
+                ("__crabby_signal".into(), signal),
+            ])
+        }
+        "AbortSignal" => {
+            return Err(type_error("Illegal constructor".into()));
+        }
+        "DOMException" => {
+            let message = match &arg0 {
+                Value::Undefined => String::new(),
+                other => other.to_js_string(),
+            };
+            let exc_name = args
+                .get(1)
+                .map(|v| v.to_js_string())
+                .unwrap_or_else(|| "Error".into());
+            dom_exception(&exc_name, &message)
+        }
+        _ => {
+            // Typed arrays.
+            let Some(kind) = TypedKind::from_name(name) else {
+                return Err(type_error(format!("{name} is not a constructor")));
+            };
+            let step = kind.bytes_per_element();
+            match &arg0 {
+                Value::Undefined => make_typed(kind, make_array_buffer(Vec::new()), 0, 0),
+                Value::Num(_) => {
+                    let len = to_length_arg(Some(&arg0));
+                    if len < 0.0 {
+                        return Err(throw_error("RangeError", format!("invalid {name} length")));
+                    }
+                    check_webapi_len(len as usize * step)?;
+                    make_typed(
+                        kind,
+                        make_array_buffer(vec![0u8; len as usize * step]),
+                        0,
+                        len as usize,
+                    )
+                }
+                _ if webapi_type(&arg0).as_deref() == Some("ArrayBuffer") => {
+                    let total = view_bytes(&arg0).map(|b| b.len()).unwrap_or(0);
+                    let offset = to_length_arg(args.get(1));
+                    if offset < 0.0 || offset as usize > total {
+                        return Err(throw_error(
+                            "RangeError",
+                            "start offset is outside the bounds of the buffer".into(),
+                        ));
+                    }
+                    let offset = offset as usize;
+                    if offset % step != 0 {
+                        return Err(throw_error(
+                            "RangeError",
+                            format!("start offset of {name} should be a multiple of {step}"),
+                        ));
+                    }
+                    let length = match args.get(2) {
+                        None | Some(Value::Undefined) => {
+                            if (total - offset) % step != 0 {
+                                return Err(throw_error(
+                                    "RangeError",
+                                    format!("byte length of {name} should be a multiple of {step}"),
+                                ));
+                            }
+                            (total - offset) / step
+                        }
+                        Some(v) => {
+                            let len = to_length_arg(Some(v));
+                            if len < 0.0 || offset + len as usize * step > total {
+                                return Err(throw_error(
+                                    "RangeError",
+                                    "length is outside the bounds of the buffer".into(),
+                                ));
+                            }
+                            len as usize
+                        }
+                    };
+                    make_typed(kind, arg0, offset, length)
+                }
+                _ if typed_parts(&arg0).is_some() => {
+                    // Copy-convert from another typed array.
+                    let values = typed_values(&arg0).unwrap_or_default();
+                    check_webapi_len(values.len() * step)?;
+                    let mut bytes = Vec::with_capacity(values.len() * step);
+                    for value in &values {
+                        bytes.extend_from_slice(&kind.write_le(*value));
+                    }
+                    make_typed(kind, make_array_buffer(bytes), 0, values.len())
+                }
+                other => {
+                    // Iterable or array-like.
+                    let values: Vec<f64> = match iterable_items(other) {
+                        Ok(items) => items.iter().map(|v| v.to_number()).collect(),
+                        Err(_) => {
+                            let len = object_get_own(other, "length")
+                                .map(|v| v.to_number())
+                                .unwrap_or(f64::NAN);
+                            if !len.is_finite() || len < 0.0 {
+                                return Err(type_error(format!(
+                                    "{name} constructor: argument is not iterable or array-like"
+                                )));
+                            }
+                            let len = (len as usize).min(crate::webapi::MAX_WEBAPI_BYTES);
+                            (0..len)
+                                .map(|i| {
+                                    object_get_own(other, &i.to_string())
+                                        .map(|v| v.to_number())
+                                        .unwrap_or(0.0)
+                                })
+                                .collect()
+                        }
+                    };
+                    check_webapi_len(values.len() * step)?;
+                    let mut bytes = Vec::with_capacity(values.len() * step);
+                    for value in &values {
+                        bytes.extend_from_slice(&kind.write_le(*value));
+                    }
+                    make_typed(kind, make_array_buffer(bytes), 0, values.len())
+                }
+            }
+        }
+    })
+}
+
+fn is_webapi_ctor(name: &str) -> bool {
+    matches!(
+        name,
+        "ArrayBuffer"
+            | "DataView"
+            | "Blob"
+            | "File"
+            | "TextEncoder"
+            | "TextDecoder"
+            | "AbortController"
+            | "AbortSignal"
+            | "DOMException"
+    ) || TypedKind::from_name(name).is_some()
+}
+
+// ------------------------------------------------------------ abort
+
+fn make_abort_signal() -> Value {
+    let state = Value::obj(vec![
+        ("aborted".into(), Value::Bool(false)),
+        ("reason".into(), Value::Undefined),
+        ("listeners".into(), Value::arr(Vec::new())),
+        ("onabort".into(), Value::Null),
+    ]);
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("AbortSignal".into())),
+        ("__crabby_abort_state".into(), state),
+    ])
+}
+
+fn abort_state(signal: &Value) -> Option<Value> {
+    if webapi_type(signal).as_deref() != Some("AbortSignal") {
+        return None;
+    }
+    object_get_own(signal, "__crabby_abort_state")
+}
+
+fn signal_aborted(signal: &Value) -> bool {
+    abort_state(signal)
+        .and_then(|state| object_get_own(&state, "aborted"))
+        .map(|v| v.truthy())
+        .unwrap_or(false)
+}
+
+fn signal_reason(signal: &Value) -> Value {
+    abort_state(signal)
+        .and_then(|state| object_get_own(&state, "reason"))
+        .unwrap_or(Value::Undefined)
+}
+
+/// Flip a signal to aborted (first reason wins) and fire its
+/// `abort` listeners synchronously, in registration order.
+fn fire_abort(interp: &mut Interp, signal: &Value, reason: Value) {
+    let Some(state) = abort_state(signal) else {
+        return;
+    };
+    if object_get_own(&state, "aborted")
+        .map(|v| v.truthy())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    object_set_own(&state, "aborted", Value::Bool(true));
+    object_set_own(&state, "reason", reason);
+    let listeners = match object_get_own(&state, "listeners") {
+        Some(Value::Array(items)) => items.borrow().clone(),
+        _ => Vec::new(),
+    };
+    object_set_own(&state, "listeners", Value::arr(Vec::new()));
+    let event = Value::obj(vec![
+        ("type".into(), Value::Str("abort".into())),
+        ("target".into(), signal.clone()),
+        ("currentTarget".into(), signal.clone()),
+        ("bubbles".into(), Value::Bool(false)),
+        ("cancelable".into(), Value::Bool(false)),
+        ("defaultPrevented".into(), Value::Bool(false)),
+        (
+            "preventDefault".into(),
+            Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+        (
+            "stopPropagation".into(),
+            Value::native("stopPropagation", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+        (
+            "stopImmediatePropagation".into(),
+            Value::native("stopImmediatePropagation", |_i, _t, _a| {
+                Ok(Value::Undefined)
+            }),
+        ),
+    ]);
+    let mut handlers: Vec<Value> = listeners
+        .iter()
+        .filter_map(|entry| match entry {
+            Value::Array(pair) => pair.borrow().get(1).cloned(),
+            _ => None,
+        })
+        .collect();
+    if let Some(onabort) = object_get_own(&state, "onabort") {
+        if is_callable(&onabort) {
+            handlers.push(onabort);
+        }
+    }
+    for handler in handlers {
+        // A throwing abort listener does not stop the rest.
+        let _ = interp.call_value(&handler, signal.clone(), &[event.clone()]);
+    }
+}
+
+fn default_abort_reason() -> Value {
+    dom_exception("AbortError", "signal is aborted without reason")
+}
+
+// ------------------------------------------------------------ webapi properties
+
+/// Dynamic property/method access for webapi objects.
+/// `None` falls through to ordinary own-property handling
+/// (custom script properties).
+fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsResult<Value>> {
+    let kind_name = webapi_type(object)?;
+    let this = object.clone();
+    let num = |n: f64| Some(Ok(Value::Num(n)));
+    // Typed-array indices and shared view properties.
+    if let Some(kind) = TypedKind::from_name(&kind_name) {
+        let (_, buffer, offset, length) = typed_parts(object)?;
+        if let Ok(index) = name.parse::<usize>() {
+            if name == index.to_string() {
+                return Some(Ok(
+                    match typed_values(object).and_then(|v| v.get(index).copied()) {
+                        Some(value) => Value::Num(value),
+                        None => Value::Undefined,
+                    },
+                ));
+            }
+        }
+        return Some(Ok(match name {
+            "length" => Value::Num(length as f64),
+            "byteLength" => Value::Num((length * kind.bytes_per_element()) as f64),
+            "byteOffset" => Value::Num(offset as f64),
+            "buffer" => buffer,
+            "BYTES_PER_ELEMENT" => Value::Num(kind.bytes_per_element() as f64),
+            "constructor" => return None,
+            _ => return typed_method(kind, this, name),
+        }));
+    }
+    Some(Ok(match (kind_name.as_str(), name) {
+        ("ArrayBuffer", "byteLength") => {
+            return num(view_bytes(object).map(|b| b.len()).unwrap_or(0) as f64)
+        }
+        ("ArrayBuffer", "detached") => Value::Bool(false),
+        ("ArrayBuffer", "resizable") => Value::Bool(false),
+        ("ArrayBuffer", "maxByteLength") => {
+            return num(view_bytes(object).map(|b| b.len()).unwrap_or(0) as f64)
+        }
+        ("ArrayBuffer", "slice") => Value::native("slice", move |_i, _t, args| {
+            let bytes = view_bytes(&this).unwrap_or_default();
+            let (from, to) = crate::webapi::slice_range(
+                bytes.len(),
+                args.first().map(|v| v.to_number()),
+                args.get(1).map(|v| v.to_number()),
+            );
+            Ok(make_array_buffer(bytes[from..to].to_vec()))
+        }),
+        ("ArrayBuffer", "transfer") => Value::native("transfer", move |_i, _t, args| {
+            // No detach in this slice: transfer copies (and
+            // resizes to the requested length); the source
+            // stays usable, labeled in docs.
+            let bytes = view_bytes(&this).unwrap_or_default();
+            let len = match args.first() {
+                None | Some(Value::Undefined) => bytes.len(),
+                Some(v) => {
+                    let n = to_length_arg(Some(v));
+                    if n < 0.0 {
+                        return Err(throw_error(
+                            "RangeError",
+                            "invalid array buffer length".into(),
+                        ));
+                    }
+                    check_webapi_len(n as usize)?;
+                    n as usize
+                }
+            };
+            let mut out = vec![0u8; len];
+            let copy = len.min(bytes.len());
+            out[..copy].copy_from_slice(&bytes[..copy]);
+            Ok(make_array_buffer(out))
+        }),
+        ("DataView", "buffer") => object_get_own(object, "__crabby_buffer")?,
+        ("DataView", "byteOffset") => {
+            return num(object_get_own(object, "__crabby_offset")?.to_number())
+        }
+        ("DataView", "byteLength") => {
+            return num(object_get_own(object, "__crabby_length")?.to_number())
+        }
+        ("DataView", _) => return data_view_method(this, name),
+        ("Blob" | "File", "size") => {
+            return num(view_bytes(object).map(|b| b.len()).unwrap_or(0) as f64)
+        }
+        ("Blob" | "File", "type") => object_get_own(object, "__crabby_blob_type")?,
+        ("Blob" | "File", "slice") => Value::native("slice", move |_i, _t, args| {
+            let bytes = view_bytes(&this).unwrap_or_default();
+            let (from, to) = crate::webapi::slice_range(
+                bytes.len(),
+                args.first().map(|v| v.to_number()),
+                args.get(1).map(|v| v.to_number()),
+            );
+            let raw_type = args.get(2).map(|v| v.to_js_string()).unwrap_or_default();
+            Ok(make_blob(
+                bytes[from..to].to_vec(),
+                crate::webapi::normalize_blob_type(&raw_type),
+                None,
+            ))
+        }),
+        ("Blob" | "File", "text") => Value::native("text", move |_i, _t, _a| {
+            let bytes = view_bytes(&this).unwrap_or_default();
+            Ok(resolved_promise(Value::Str(
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )))
+        }),
+        ("Blob" | "File", "arrayBuffer") => Value::native("arrayBuffer", move |_i, _t, _a| {
+            Ok(resolved_promise(make_array_buffer(
+                view_bytes(&this).unwrap_or_default(),
+            )))
+        }),
+        ("Blob" | "File", "bytes") => Value::native("bytes", move |_i, _t, _a| {
+            let bytes = view_bytes(&this).unwrap_or_default();
+            let len = bytes.len();
+            Ok(resolved_promise(make_typed(
+                TypedKind::Uint8,
+                make_array_buffer(bytes),
+                0,
+                len,
+            )))
+        }),
+        ("TextEncoder", "encoding") => Value::Str("utf-8".into()),
+        ("TextEncoder", "encode") => Value::native("encode", |_i, _t, args| {
+            let text = match args.first() {
+                None | Some(Value::Undefined) => String::new(),
+                Some(v) => v.to_js_string(),
+            };
+            let bytes = text.into_bytes();
+            check_webapi_len(bytes.len())?;
+            let len = bytes.len();
+            Ok(make_typed(
+                TypedKind::Uint8,
+                make_array_buffer(bytes),
+                0,
+                len,
+            ))
+        }),
+        ("TextEncoder", "encodeInto") => Value::native("encodeInto", |_i, _t, args| {
+            let text = match args.first() {
+                None | Some(Value::Undefined) => String::new(),
+                Some(v) => v.to_js_string(),
+            };
+            let dest = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let Some((TypedKind::Uint8, buffer, offset, length)) = typed_parts(&dest) else {
+                return Err(type_error(
+                    "encodeInto: destination is not a Uint8Array".into(),
+                ));
+            };
+            let Some(storage) = shared_bytes(&buffer) else {
+                return Err(type_error("encodeInto: destination has no buffer".into()));
+            };
+            let mut window = vec![0u8; length];
+            let (read, written) = crate::webapi::encode_into(&text, &mut window);
+            {
+                let mut storage = storage.borrow_mut();
+                for (i, byte) in window.into_iter().take(written).enumerate() {
+                    if offset + i < storage.len() {
+                        storage[offset + i] = Value::Num(byte as f64);
+                    }
+                }
+            }
+            Ok(Value::obj(vec![
+                ("read".into(), Value::Num(read as f64)),
+                ("written".into(), Value::Num(written as f64)),
+            ]))
+        }),
+        ("TextDecoder", "encoding") => object_get_own(object, "__crabby_encoding")?,
+        ("TextDecoder", "fatal") => object_get_own(object, "__crabby_fatal")?,
+        ("TextDecoder", "ignoreBOM") => object_get_own(object, "__crabby_ignore_bom")?,
+        ("TextDecoder", "decode") => Value::native("decode", move |_i, _t, args| {
+            let encoding_name = object_get_own(&this, "__crabby_encoding")
+                .map(|v| v.to_js_string())
+                .unwrap_or_else(|| "utf-8".into());
+            let encoding = Encoding::from_label(&encoding_name).unwrap_or(Encoding::Utf8);
+            let fatal = object_get_own(&this, "__crabby_fatal")
+                .map(|v| v.truthy())
+                .unwrap_or(false);
+            let ignore_bom = object_get_own(&this, "__crabby_ignore_bom")
+                .map(|v| v.truthy())
+                .unwrap_or(false);
+            let input = args.first().cloned().unwrap_or(Value::Undefined);
+            let fresh = if matches!(input, Value::Undefined | Value::Null) {
+                Vec::new()
+            } else {
+                view_bytes(&input)
+                    .ok_or_else(|| type_error("decode: argument is not a BufferSource".into()))?
+            };
+            let pending = object_get_own(&this, "__crabby_pending")
+                .map(|v| value_bytes(&v))
+                .unwrap_or_default();
+            let mut bytes = pending;
+            bytes.extend_from_slice(&fresh);
+            let options = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let stream = object_get_own(&options, "stream")
+                .map(|v| v.truthy())
+                .unwrap_or(false);
+            let (decode_now, keep) = if stream {
+                let complete = crate::webapi::complete_prefix_len(encoding, &bytes);
+                (bytes[..complete].to_vec(), bytes[complete..].to_vec())
+            } else {
+                (bytes, Vec::new())
+            };
+            object_set_own(&this, "__crabby_pending", bytes_value(&keep));
+            match crate::webapi::decode_bytes(encoding, &decode_now, fatal, ignore_bom) {
+                Ok(text) => Ok(Value::Str(text)),
+                Err(message) => Err(throw_dom("EncodingError", &message)),
+            }
+        }),
+        ("AbortController", "signal") => object_get_own(object, "__crabby_signal")?,
+        ("AbortController", "abort") => Value::native("abort", move |interp, _t, args| {
+            let signal = object_get_own(&this, "__crabby_signal").unwrap_or(Value::Undefined);
+            let reason = match args.first() {
+                None | Some(Value::Undefined) => default_abort_reason(),
+                Some(v) => v.clone(),
+            };
+            fire_abort(interp, &signal, reason);
+            Ok(Value::Undefined)
+        }),
+        ("AbortSignal", "aborted") => Value::Bool(signal_aborted(object)),
+        ("AbortSignal", "reason") => signal_reason(object),
+        ("AbortSignal", "onabort") => abort_state(object)
+            .and_then(|state| object_get_own(&state, "onabort"))
+            .unwrap_or(Value::Null),
+        ("AbortSignal", "throwIfAborted") => Value::native("throwIfAborted", move |_i, _t, _a| {
+            if signal_aborted(&this) {
+                Err(Flow::Throw(signal_reason(&this)))
+            } else {
+                Ok(Value::Undefined)
+            }
+        }),
+        ("AbortSignal", "addEventListener") => {
+            Value::native("addEventListener", move |_i, _t, args| {
+                let event = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                if event == "abort" {
+                    if let (Some(state), Some(handler)) = (abort_state(&this), args.get(1)) {
+                        if is_callable(handler) && !signal_aborted(&this) {
+                            if let Some(Value::Array(listeners)) =
+                                object_get_own(&state, "listeners")
+                            {
+                                listeners
+                                    .borrow_mut()
+                                    .push(Value::arr(vec![Value::Str(event), handler.clone()]));
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            })
+        }
+        ("AbortSignal", "removeEventListener") => {
+            Value::native("removeEventListener", move |_i, _t, args| {
+                if let (Some(state), Some(handler)) = (abort_state(&this), args.get(1)) {
+                    if let Some(Value::Array(listeners)) = object_get_own(&state, "listeners") {
+                        listeners.borrow_mut().retain(|entry| match entry {
+                            Value::Array(pair) => !pair
+                                .borrow()
+                                .get(1)
+                                .map(|h| same_handler(h, handler))
+                                .unwrap_or(false),
+                            _ => true,
+                        });
+                    }
+                }
+                Ok(Value::Undefined)
+            })
+        }
+        ("DOMException", "code") => {
+            let exc_name = object_get_own(object, "name")
+                .map(|v| v.to_js_string())
+                .unwrap_or_default();
+            return num(crate::webapi::dom_exception_code(&exc_name) as f64);
+        }
+        ("DOMException", "toString") => Value::native("toString", move |_i, _t, _a| {
+            let exc_name = object_get_own(&this, "name")
+                .map(|v| v.to_js_string())
+                .unwrap_or_default();
+            let message = object_get_own(&this, "message")
+                .map(|v| v.to_js_string())
+                .unwrap_or_default();
+            Ok(Value::Str(if message.is_empty() {
+                exc_name
+            } else {
+                format!("{exc_name}: {message}")
+            }))
+        }),
+        _ => return None,
+    }))
+}
+
+/// Assignment into webapi objects: typed indices write
+/// through to the buffer; read-only dynamic properties are
+/// ignored (sloppy mode); `onabort` registers. Returns true
+/// when handled.
+fn webapi_set(object: &Value, name: &str, value: Value) -> bool {
+    let Some(kind_name) = webapi_type(object) else {
+        return false;
+    };
+    if TypedKind::from_name(&kind_name).is_some() {
+        if let Ok(index) = name.parse::<usize>() {
+            if name == index.to_string() {
+                typed_write(object, index, value.to_number());
+                return true;
+            }
+        }
+        if matches!(
+            name,
+            "length" | "byteLength" | "byteOffset" | "buffer" | "BYTES_PER_ELEMENT"
+        ) {
+            return true;
+        }
+        return false;
+    }
+    match (kind_name.as_str(), name) {
+        ("AbortSignal", "onabort") => {
+            if let Some(state) = abort_state(object) {
+                object_set_own(
+                    &state,
+                    "onabort",
+                    if is_callable(&value) {
+                        value
+                    } else {
+                        Value::Null
+                    },
+                );
+            }
+            true
+        }
+        ("ArrayBuffer", "byteLength" | "detached" | "resizable" | "maxByteLength")
+        | ("DataView", "buffer" | "byteOffset" | "byteLength")
+        | ("Blob" | "File", "size" | "type")
+        | ("TextEncoder", "encoding")
+        | ("TextDecoder", "encoding" | "fatal" | "ignoreBOM")
+        | ("AbortController", "signal")
+        | ("AbortSignal", "aborted" | "reason")
+        | ("DOMException", "name" | "message" | "code") => true,
+        _ => false,
+    }
+}
+
+fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Value>> {
+    let values = |v: &Value| typed_values(v).unwrap_or_default();
+    let rebuild = move |vals: &[f64]| {
+        let step = kind.bytes_per_element();
+        let mut bytes = Vec::with_capacity(vals.len() * step);
+        for value in vals {
+            bytes.extend_from_slice(&kind.write_le(*value));
+        }
+        make_typed(kind, make_array_buffer(bytes), 0, vals.len())
+    };
+    Some(Ok(match name {
+        "set" => Value::native("set", move |_i, _t, args| {
+            let source = args.first().cloned().unwrap_or(Value::Undefined);
+            let offset = to_length_arg(args.get(1));
+            if offset < 0.0 {
+                return Err(throw_error("RangeError", "offset is out of bounds".into()));
+            }
+            let offset = offset as usize;
+            let incoming: Vec<f64> = if let Some(vals) = typed_values(&source) {
+                vals
+            } else {
+                iterable_items(&source)?
+                    .iter()
+                    .map(|v| v.to_number())
+                    .collect()
+            };
+            let length = typed_parts(&this).map(|p| p.3).unwrap_or(0);
+            if offset + incoming.len() > length {
+                return Err(throw_error("RangeError", "source array is too long".into()));
+            }
+            for (i, value) in incoming.into_iter().enumerate() {
+                typed_write(&this, offset + i, value);
+            }
+            Ok(Value::Undefined)
+        }),
+        "subarray" => Value::native("subarray", move |_i, _t, args| {
+            let Some((k, buffer, offset, length)) = typed_parts(&this) else {
+                return Err(type_error("illegal invocation".into()));
+            };
+            let (from, to) = crate::webapi::slice_range(
+                length,
+                args.first().map(|v| v.to_number()),
+                args.get(1).map(|v| v.to_number()),
+            );
+            Ok(make_typed(
+                k,
+                buffer,
+                offset + from * k.bytes_per_element(),
+                to - from,
+            ))
+        }),
+        "slice" => Value::native("slice", move |_i, _t, args| {
+            let vals = values(&this);
+            let (from, to) = crate::webapi::slice_range(
+                vals.len(),
+                args.first().map(|v| v.to_number()),
+                args.get(1).map(|v| v.to_number()),
+            );
+            Ok(rebuild(&vals[from..to]))
+        }),
+        "fill" => Value::native("fill", move |_i, _t, args| {
+            let value = args.first().map(|v| v.to_number()).unwrap_or(0.0);
+            let length = typed_parts(&this).map(|p| p.3).unwrap_or(0);
+            let (from, to) = crate::webapi::slice_range(
+                length,
+                args.get(1).map(|v| v.to_number()),
+                args.get(2).map(|v| v.to_number()),
+            );
+            for i in from..to {
+                typed_write(&this, i, value);
+            }
+            Ok(this.clone())
+        }),
+        "indexOf" | "includes" => {
+            let want_includes = name == "includes";
+            Value::native(name, move |_i, _t, args| {
+                let vals = values(&this);
+                let target = args.first().map(|v| v.to_number()).unwrap_or(f64::NAN);
+                let from = match args.get(1) {
+                    None => 0,
+                    Some(v) => {
+                        let n = to_length_arg(Some(v));
+                        if n < 0.0 {
+                            vals.len().saturating_sub((-n) as usize)
+                        } else {
+                            (n as usize).min(vals.len())
+                        }
+                    }
+                };
+                // indexOf uses strict equality (NaN never
+                // found); includes uses SameValueZero.
+                let found = (from..vals.len()).find(|&i| {
+                    vals[i] == target || (want_includes && vals[i].is_nan() && target.is_nan())
+                });
+                Ok(if want_includes {
+                    Value::Bool(found.is_some())
+                } else {
+                    Value::Num(found.map(|i| i as f64).unwrap_or(-1.0))
+                })
+            })
+        }
+        "lastIndexOf" => Value::native("lastIndexOf", move |_i, _t, args| {
+            let vals = values(&this);
+            let target = args.first().map(|v| v.to_number()).unwrap_or(f64::NAN);
+            let found = (0..vals.len()).rev().find(|&i| vals[i] == target);
+            Ok(Value::Num(found.map(|i| i as f64).unwrap_or(-1.0)))
+        }),
+        "join" => Value::native("join", move |_i, _t, args| {
+            let sep = match args.first() {
+                None | Some(Value::Undefined) => ",".to_string(),
+                Some(v) => v.to_js_string(),
+            };
+            Ok(Value::Str(
+                values(&this)
+                    .iter()
+                    .map(|v| format_js_number(*v))
+                    .collect::<Vec<_>>()
+                    .join(&sep),
+            ))
+        }),
+        "toString" | "toLocaleString" => Value::native(name, move |_i, _t, _a| {
+            Ok(Value::Str(
+                values(&this)
+                    .iter()
+                    .map(|v| format_js_number(*v))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ))
+        }),
+        "at" => Value::native("at", move |_i, _t, args| {
+            let vals = values(&this);
+            let n = to_length_arg(args.first());
+            let index = if n < 0.0 { vals.len() as f64 + n } else { n };
+            Ok(if index >= 0.0 && (index as usize) < vals.len() {
+                Value::Num(vals[index as usize])
+            } else {
+                Value::Undefined
+            })
+        }),
+        "reverse" => Value::native("reverse", move |_i, _t, _a| {
+            let mut vals = values(&this);
+            vals.reverse();
+            for (i, value) in vals.into_iter().enumerate() {
+                typed_write(&this, i, value);
+            }
+            Ok(this.clone())
+        }),
+        "toReversed" => Value::native("toReversed", move |_i, _t, _a| {
+            let mut vals = values(&this);
+            vals.reverse();
+            Ok(rebuild(&vals))
+        }),
+        "sort" | "toSorted" => {
+            let in_place = name == "sort";
+            Value::native(name, move |interp, _t, args| {
+                let mut vals = values(&this);
+                match args.first() {
+                    Some(callback) if is_callable(callback) => {
+                        // Insertion sort with the page comparator
+                        // (bounded sizes in practice).
+                        for i in 1..vals.len() {
+                            let mut j = i;
+                            while j > 0 {
+                                let order = interp
+                                    .call_value(
+                                        callback,
+                                        Value::Undefined,
+                                        &[Value::Num(vals[j - 1]), Value::Num(vals[j])],
+                                    )?
+                                    .to_number();
+                                if order > 0.0 {
+                                    vals.swap(j - 1, j);
+                                    j -= 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => vals.sort_by(|a, b| {
+                        // Typed sort: numeric, NaN last, -0 before +0.
+                        match (a.is_nan(), b.is_nan()) {
+                            (true, true) => std::cmp::Ordering::Equal,
+                            (true, false) => std::cmp::Ordering::Greater,
+                            (false, true) => std::cmp::Ordering::Less,
+                            (false, false) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+                        }
+                    }),
+                }
+                if in_place {
+                    for (i, value) in vals.into_iter().enumerate() {
+                        typed_write(&this, i, value);
+                    }
+                    Ok(this.clone())
+                } else {
+                    Ok(rebuild(&vals))
+                }
+            })
+        }
+        "copyWithin" => Value::native("copyWithin", move |_i, _t, args| {
+            let vals = values(&this);
+            let len = vals.len();
+            let rel = |v: Option<&Value>, default: usize| match v {
+                None | Some(Value::Undefined) => default,
+                Some(v) => {
+                    let n = to_length_arg(Some(v));
+                    if n < 0.0 {
+                        len.saturating_sub((-n) as usize)
+                    } else {
+                        (n as usize).min(len)
+                    }
+                }
+            };
+            let target = rel(args.first(), 0);
+            let start = rel(args.get(1), 0);
+            let end = rel(args.get(2), len);
+            let count = end.saturating_sub(start).min(len.saturating_sub(target));
+            for i in 0..count {
+                typed_write(&this, target + i, vals[start + i]);
+            }
+            Ok(this.clone())
+        }),
+        "with" => Value::native("with", move |_i, _t, args| {
+            let mut vals = values(&this);
+            let n = to_length_arg(args.first());
+            let index = if n < 0.0 { vals.len() as f64 + n } else { n };
+            if index < 0.0 || index as usize >= vals.len() {
+                return Err(throw_error("RangeError", "index is out of bounds".into()));
+            }
+            vals[index as usize] = args.get(1).map(|v| v.to_number()).unwrap_or(f64::NAN);
+            Ok(rebuild(&vals))
+        }),
+        "keys" | "values" | "entries" => {
+            let iter_kind = match name {
+                "keys" => IterKind::Keys,
+                "entries" => IterKind::Entries,
+                _ => IterKind::Values,
+            };
+            Value::native(name, move |_i, _t, _a| {
+                let vals: Vec<Value> = values(&this).into_iter().map(Value::Num).collect();
+                Ok(make_iterator(
+                    IterSource::Snapshot(vals, iter_kind),
+                    "Array Iterator",
+                ))
+            })
+        }
+        "forEach" | "map" | "filter" | "every" | "some" | "find" | "findIndex" => {
+            let op = name.to_string();
+            Value::native(name, move |interp, _t, args| {
+                let callback = args.first().cloned().unwrap_or(Value::Undefined);
+                if !is_callable(&callback) {
+                    return Err(type_error(format!("{op}: callback is not a function")));
+                }
+                let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+                let vals = values(&this);
+                let mut mapped = Vec::new();
+                for (i, value) in vals.iter().enumerate() {
+                    let result = interp.call_value(
+                        &callback,
+                        this_arg.clone(),
+                        &[Value::Num(*value), Value::Num(i as f64), this.clone()],
+                    )?;
+                    match op.as_str() {
+                        "map" => mapped.push(result.to_number()),
+                        "filter" => {
+                            if result.truthy() {
+                                mapped.push(*value);
+                            }
+                        }
+                        "every" => {
+                            if !result.truthy() {
+                                return Ok(Value::Bool(false));
+                            }
+                        }
+                        "some" => {
+                            if result.truthy() {
+                                return Ok(Value::Bool(true));
+                            }
+                        }
+                        "find" => {
+                            if result.truthy() {
+                                return Ok(Value::Num(*value));
+                            }
+                        }
+                        "findIndex" => {
+                            if result.truthy() {
+                                return Ok(Value::Num(i as f64));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(match op.as_str() {
+                    "map" | "filter" => rebuild(&mapped),
+                    "every" => Value::Bool(true),
+                    "some" => Value::Bool(false),
+                    "find" => Value::Undefined,
+                    "findIndex" => Value::Num(-1.0),
+                    _ => Value::Undefined,
+                })
+            })
+        }
+        "reduce" | "reduceRight" => {
+            let right = name == "reduceRight";
+            Value::native(name, move |interp, _t, args| {
+                let callback = args.first().cloned().unwrap_or(Value::Undefined);
+                if !is_callable(&callback) {
+                    return Err(type_error("reduce: callback is not a function".into()));
+                }
+                let vals = values(&this);
+                let mut indices: Vec<usize> = (0..vals.len()).collect();
+                if right {
+                    indices.reverse();
+                }
+                let mut acc = match args.get(1) {
+                    Some(v) => v.clone(),
+                    None => match indices.first() {
+                        Some(&first) => {
+                            indices.remove(0);
+                            Value::Num(vals[first])
+                        }
+                        None => {
+                            return Err(type_error(
+                                "reduce of empty array with no initial value".into(),
+                            ))
+                        }
+                    },
+                };
+                for i in indices {
+                    acc = interp.call_value(
+                        &callback,
+                        Value::Undefined,
+                        &[acc, Value::Num(vals[i]), Value::Num(i as f64), this.clone()],
+                    )?;
+                }
+                Ok(acc)
+            })
+        }
+        _ => return None,
+    }))
+}
+
+fn data_view_method(this: Value, name: &str) -> Option<JsResult<Value>> {
+    let (kind, is_set) = match name {
+        "getInt8" => (DataViewKind::Int8, false),
+        "getUint8" => (DataViewKind::Uint8, false),
+        "getInt16" => (DataViewKind::Int16, false),
+        "getUint16" => (DataViewKind::Uint16, false),
+        "getInt32" => (DataViewKind::Int32, false),
+        "getUint32" => (DataViewKind::Uint32, false),
+        "getFloat32" => (DataViewKind::Float32, false),
+        "getFloat64" => (DataViewKind::Float64, false),
+        "setInt8" => (DataViewKind::Int8, true),
+        "setUint8" => (DataViewKind::Uint8, true),
+        "setInt16" => (DataViewKind::Int16, true),
+        "setUint16" => (DataViewKind::Uint16, true),
+        "setInt32" => (DataViewKind::Int32, true),
+        "setUint32" => (DataViewKind::Uint32, true),
+        "setFloat32" => (DataViewKind::Float32, true),
+        "setFloat64" => (DataViewKind::Float64, true),
+        _ => return None,
+    };
+    Some(Ok(Value::native(name, move |_i, _t, args| {
+        let buffer = object_get_own(&this, "__crabby_buffer").unwrap_or(Value::Undefined);
+        let view_offset = object_get_own(&this, "__crabby_offset")
+            .map(|v| v.to_number() as usize)
+            .unwrap_or(0);
+        let view_length = object_get_own(&this, "__crabby_length")
+            .map(|v| v.to_number() as usize)
+            .unwrap_or(0);
+        let at = to_length_arg(args.first());
+        if at < 0.0 || at as usize + kind.bytes() > view_length {
+            return Err(throw_error(
+                "RangeError",
+                "offset is outside the bounds of the DataView".into(),
+            ));
+        }
+        let at = view_offset + at as usize;
+        let little_endian = if is_set {
+            args.get(2).map(|v| v.truthy()).unwrap_or(false)
+        } else {
+            args.get(1).map(|v| v.truthy()).unwrap_or(false)
+        };
+        if is_set {
+            let value = args.get(1).map(|v| v.to_number()).unwrap_or(0.0);
+            let encoded = kind.write(value, little_endian);
+            if let Some(storage) = shared_bytes(&buffer) {
+                let mut storage = storage.borrow_mut();
+                for (i, byte) in encoded.into_iter().enumerate() {
+                    if at + i < storage.len() {
+                        storage[at + i] = Value::Num(byte as f64);
+                    }
+                }
+            }
+            Ok(Value::Undefined)
+        } else {
+            let bytes =
+                value_bytes(&object_get_own(&buffer, "__crabby_bytes").unwrap_or(Value::Undefined));
+            Ok(Value::Num(
+                kind.read(&bytes[at..at + kind.bytes()], little_endian),
+            ))
+        }
+    })))
+}
+
+// ------------------------------------------------------------ structuredClone / crypto
+
+/// Deep clone for `structuredClone`: plain objects, arrays,
+/// Map/Set, RegExp, ArrayBuffer/views/DataView, Blob/File and
+/// DOMException, with cycle support through an identity memo.
+/// Functions, elements and class instances with methods are a
+/// `DataCloneError`, per spec (class instances clone as plain
+/// objects of their own properties in browsers; here the
+/// class marker is dropped and own props are cloned).
+fn structured_clone(
+    value: &Value,
+    memo: &mut HashMap<usize, Value>,
+    depth: usize,
+) -> JsResult<Value> {
+    if depth > 512 {
+        return Err(throw_dom(
+            "DataCloneError",
+            "value is nested too deeply to clone",
+        ));
+    }
+    Ok(match value {
+        Value::Undefined | Value::Null | Value::Bool(_) | Value::Num(_) | Value::Str(_) => {
+            value.clone()
+        }
+        Value::Array(items) => {
+            let id = Rc::as_ptr(items) as usize;
+            if let Some(existing) = memo.get(&id) {
+                return Ok(existing.clone());
+            }
+            let out = Value::arr(Vec::new());
+            memo.insert(id, out.clone());
+            let cloned: Vec<Value> = items
+                .borrow()
+                .clone()
+                .iter()
+                .map(|item| structured_clone(item, memo, depth + 1))
+                .collect::<JsResult<Vec<_>>>()?;
+            if let Value::Array(out_items) = &out {
+                *out_items.borrow_mut() = cloned;
+            }
+            out
+        }
+        Value::Map(data) => {
+            let id = Rc::as_ptr(data) as usize;
+            if let Some(existing) = memo.get(&id) {
+                return Ok(existing.clone());
+            }
+            let out = new_map();
+            memo.insert(id, out.clone());
+            let slots = data.borrow().slots.clone();
+            for slot in slots.into_iter().flatten() {
+                let key = structured_clone(&slot.0, memo, depth + 1)?;
+                let entry = structured_clone(&slot.1, memo, depth + 1)?;
+                if let Value::Map(out_data) = &out {
+                    map_set(out_data, key, entry)?;
+                }
+            }
+            out
+        }
+        Value::Set(data) => {
+            let id = Rc::as_ptr(data) as usize;
+            if let Some(existing) = memo.get(&id) {
+                return Ok(existing.clone());
+            }
+            let out = new_set();
+            memo.insert(id, out.clone());
+            let slots = data.borrow().slots.clone();
+            for slot in slots.into_iter().flatten() {
+                let entry = structured_clone(&slot, memo, depth + 1)?;
+                if let Value::Set(out_data) = &out {
+                    set_add(out_data, entry)?;
+                }
+            }
+            out
+        }
+        Value::RegExp(re) => {
+            let regex = crate::regex::Regex::compile(
+                &re.regex.source,
+                &re.regex.flags.to_string_canonical(),
+            )
+            .map_err(|e| throw_dom("DataCloneError", &e))?;
+            Value::RegExp(Rc::new(RegExpValue {
+                regex,
+                last_index: RefCell::new(*re.last_index.borrow()),
+            }))
+        }
+        Value::Object(pairs) => {
+            if let Some(kind_name) = webapi_type(value) {
+                return Ok(match kind_name.as_str() {
+                    "ArrayBuffer" => make_array_buffer(view_bytes(value).unwrap_or_default()),
+                    "DataView" => {
+                        let bytes = view_bytes(value).unwrap_or_default();
+                        let len = bytes.len();
+                        make_data_view(make_array_buffer(bytes), 0, len)
+                    }
+                    "Blob" | "File" => {
+                        let blob_type = object_get_own(value, "__crabby_blob_type")
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default();
+                        let file = if kind_name == "File" {
+                            Some((
+                                object_get_own(value, "name")
+                                    .map(|v| v.to_js_string())
+                                    .unwrap_or_default(),
+                                object_get_own(value, "lastModified")
+                                    .map(|v| v.to_number())
+                                    .unwrap_or(0.0),
+                            ))
+                        } else {
+                            None
+                        };
+                        make_blob(view_bytes(value).unwrap_or_default(), blob_type, file)
+                    }
+                    "DOMException" => dom_exception(
+                        &object_get_own(value, "name")
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default(),
+                        &object_get_own(value, "message")
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default(),
+                    ),
+                    name if TypedKind::from_name(name).is_some() => {
+                        let kind = TypedKind::from_name(name).unwrap();
+                        let bytes = view_bytes(value).unwrap_or_default();
+                        let len = bytes.len() / kind.bytes_per_element();
+                        make_typed(kind, make_array_buffer(bytes), 0, len)
+                    }
+                    _ => {
+                        return Err(throw_dom(
+                            "DataCloneError",
+                            &format!("{kind_name} object could not be cloned"),
+                        ))
+                    }
+                });
+            }
+            if entry_list_type(value).is_some() {
+                return Err(throw_dom(
+                    "DataCloneError",
+                    "entry-list object could not be cloned",
+                ));
+            }
+            let id = Rc::as_ptr(pairs) as usize;
+            if let Some(existing) = memo.get(&id) {
+                return Ok(existing.clone());
+            }
+            let out = Value::obj(Vec::new());
+            memo.insert(id, out.clone());
+            let mut cloned_pairs = Vec::new();
+            for (key, item) in pairs.borrow().clone() {
+                if key.starts_with("__crabby") {
+                    continue;
+                }
+                cloned_pairs.push((key, structured_clone(&item, memo, depth + 1)?));
+            }
+            if let Value::Object(out_pairs) = &out {
+                *out_pairs.borrow_mut() = cloned_pairs;
+            }
+            out
+        }
+        _ => return Err(throw_dom("DataCloneError", "value could not be cloned")),
+    })
+}
+
+fn crypto_object() -> Value {
+    Value::obj(vec![
+        (
+            "getRandomValues".into(),
+            Value::native("getRandomValues", |_i, _t, args| {
+                let target = args.first().cloned().unwrap_or(Value::Undefined);
+                let Some((kind, buffer, offset, length)) = typed_parts(&target) else {
+                    return Err(type_error(
+                        "getRandomValues: argument is not an integer typed array".into(),
+                    ));
+                };
+                if kind.is_float() {
+                    return Err(type_error(
+                        "getRandomValues: argument is not an integer typed array".into(),
+                    ));
+                }
+                let byte_len = length * kind.bytes_per_element();
+                if byte_len > crate::webapi::MAX_RANDOM_VALUES_BYTES {
+                    return Err(throw_dom(
+                        "QuotaExceededError",
+                        "the requested length exceeds 65,536 bytes",
+                    ));
+                }
+                let (bytes, _from_os) = crate::webapi::random_bytes(byte_len);
+                if let Some(storage) = shared_bytes(&buffer) {
+                    let mut storage = storage.borrow_mut();
+                    for (i, byte) in bytes.into_iter().enumerate() {
+                        if offset + i < storage.len() {
+                            storage[offset + i] = Value::Num(byte as f64);
+                        }
+                    }
+                }
+                Ok(target)
+            }),
+        ),
+        (
+            "randomUUID".into(),
+            Value::native("randomUUID", |_i, _t, _a| {
+                let (bytes, _from_os) = crate::webapi::random_bytes(16);
+                let mut fixed = [0u8; 16];
+                fixed.copy_from_slice(&bytes);
+                Ok(Value::Str(crate::webapi::format_uuid_v4(fixed)))
+            }),
+        ),
+        (
+            "subtle".into(),
+            Value::obj(vec![(
+                "digest".into(),
+                Value::native("digest", |_i, _t, args| {
+                    let algorithm = match args.first() {
+                        Some(Value::Str(name)) => name.clone(),
+                        Some(other) => object_get_own(other, "name")
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    if !algorithm.eq_ignore_ascii_case("SHA-256") {
+                        return Ok(rejected_promise(dom_exception(
+                            "NotSupportedError",
+                            "only SHA-256 digest is implemented",
+                        )));
+                    }
+                    let data = args.get(1).cloned().unwrap_or(Value::Undefined);
+                    let Some(bytes) = view_bytes(&data) else {
+                        return Ok(rejected_promise(Value::obj(vec![
+                            ("name".into(), Value::Str("TypeError".into())),
+                            (
+                                "message".into(),
+                                Value::Str("digest: data is not a BufferSource".into()),
+                            ),
+                        ])));
+                    };
+                    Ok(resolved_promise(make_array_buffer(
+                        foundation::crypto::sha256(&bytes).to_vec(),
+                    )))
+                }),
+            )]),
+        ),
+    ])
 }
 
 // ------------------------------------------------------------------ tests
@@ -13256,6 +15631,237 @@ mod tests {
             doc.plain_text().contains("xput-err"),
             "{}",
             doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn webapi_base64_and_text_codec() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            out.push(btoa("hello"), atob("aGVsbG8="), atob("Zg"));
+            try { btoa("\u0100"); out.push("no-throw"); }
+            catch (e) { out.push(e.name + ":" + e.code + ":" + (e instanceof DOMException)); }
+            try { atob("!!!"); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            const enc = new TextEncoder();
+            const bytes = enc.encode("caf\u00e9");
+            out.push(enc.encoding, bytes instanceof Uint8Array, bytes.length,
+                     Array.from(bytes).join("."));
+            const dec = new TextDecoder();
+            out.push(dec.encoding, dec.decode(bytes));
+            out.push(new TextDecoder("utf-16le").decode(new Uint8Array([97,0,98,0])));
+            out.push(new TextDecoder("iso-8859-1").decode(new Uint8Array([147,104,148])));
+            try { new TextDecoder("shift_jis"); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            try { new TextDecoder("utf-8", {fatal: true}).decode(new Uint8Array([255])); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            const stream = new TextDecoder();
+            const part1 = stream.decode(new Uint8Array([99,97,102,195]), {stream: true});
+            const part2 = stream.decode(new Uint8Array([169]));
+            out.push(part1 + "|" + part2);
+            const dest = new Uint8Array(4);
+            const into = enc.encodeInto("a\u{1f600}b", dest);
+            out.push(into.read + "/" + into.written);
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "aGVsbG8= | hello | f | InvalidCharacterError:5:true | InvalidCharacterError | utf-8 | true | 5 | 99.97.102.195.169 | utf-8 | caf\u{e9} | ab | \u{201c}h\u{201d} | RangeError | EncodingError | caf|\u{e9} | 1/1"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn webapi_typed_arrays_and_data_view() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const buf = new ArrayBuffer(8);
+            const u8 = new Uint8Array(buf);
+            const u32 = new Uint32Array(buf);
+            u32[0] = 0x12345678;
+            out.push(u8[0].toString(16), u8.length, u8.byteLength, u8.buffer === buf,
+                     ArrayBuffer.isView(u8), ArrayBuffer.isView(buf));
+            const clamped = new Uint8ClampedArray([0.5, 1.5, 2.5, 300, -1]);
+            out.push(Array.from(clamped).join(","));
+            const i16 = Int16Array.of(1, -2, 3);
+            out.push(i16.join("/"), i16.map(x => x * 10).join("/"),
+                     i16.filter(x => x > 0).join("/"), i16.reduce((a, b) => a + b, 0));
+            const sub = new Uint8Array([10, 20, 30, 40]).subarray(1, 3);
+            sub[0] = 99;
+            out.push(sub.join(","), sub.byteOffset);
+            const f = new Float32Array([0.1]);
+            out.push(f[0] !== 0.1, Float64Array.BYTES_PER_ELEMENT);
+            out.push([...new Uint8Array([1,2])].join("+"),
+                     Object.keys(new Uint8Array([7,8])).join(","),
+                     JSON.stringify(new Uint8Array([7,8])),
+                     String(new Uint8Array([7,8])),
+                     1 in new Uint8Array([7,8]), 5 in new Uint8Array([7,8]));
+            const dv = new DataView(new ArrayBuffer(4));
+            dv.setUint16(0, 0x1234, false);
+            dv.setInt8(2, -5);
+            out.push(dv.getUint16(0, false).toString(16), dv.getUint16(0, true).toString(16),
+                     dv.getInt8(2), dv.byteLength);
+            try { dv.getUint32(1); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            try { new Uint16Array(new ArrayBuffer(3)); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            const sorted = new Int32Array([3, 1, 2]).sort();
+            out.push(sorted.join(","), new Uint8Array([5,6]).at(-1),
+                     new Uint8Array([5,6]).includes(6), new Uint8Array([5,6]).indexOf(9));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "78 | 8 | 8 | true | true | false | 0,2,2,255,0 | 1/-2/3 | 10/-20/30 | 1/3 | 2 | 99,30 | 1 | true | 8 | 1+2 | 0,1 | {\"0\":7,\"1\":8} | 7,8 | true | false | 1234 | 3412 | -5 | 4 | RangeError | RangeError | 1,2,3 | 6 | true | -1"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn webapi_blob_file_abort_clone_crypto() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const blob = new Blob(["hello ", new Uint8Array([119,111,114,108,100])],
+                                  {type: "Text/Plain"});
+            out.push(blob.size, blob.type, blob instanceof Blob);
+            const file = new File(["data"], "a.txt", {type: "text/plain", lastModified: 42});
+            out.push(file.name, file.size, file.lastModified, file instanceof Blob,
+                     file instanceof File);
+            blob.text().then(t => out.push("text:" + t));
+            blob.slice(0, 5).arrayBuffer().then(b =>
+              out.push("slice:" + new TextDecoder().decode(b)));
+            const controller = new AbortController();
+            let fired = 0;
+            controller.signal.addEventListener("abort", e => { fired++; out.push("abort:" + e.type); });
+            controller.signal.onabort = () => { fired++; };
+            out.push(controller.signal.aborted);
+            controller.abort();
+            controller.abort(new Error("second"));
+            out.push(controller.signal.aborted, controller.signal.reason.name, fired);
+            try { controller.signal.throwIfAborted(); out.push("no-throw"); }
+            catch (e) { out.push("threw:" + e.name); }
+            const pre = AbortSignal.abort("custom reason");
+            out.push(pre.aborted, pre.reason);
+            const anySignal = AbortSignal.any([new AbortController().signal, pre]);
+            out.push(anySignal.aborted, anySignal.reason);
+            fetch("data:text/plain,hi", {signal: pre})
+              .then(() => out.push("fetch-ok"))
+              .catch(e => out.push("fetch-rejected:" + e));
+            const original = {a: [1, {b: 2}], m: new Map([["k", new Uint8Array([9])]])};
+            original.self = original;
+            const copy = structuredClone(original);
+            out.push(copy !== original, copy.a[1].b, copy.self === copy,
+                     copy.m.get("k")[0], copy.m instanceof Map);
+            try { structuredClone(() => 1); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            const rand = new Uint8Array(16);
+            crypto.getRandomValues(rand);
+            out.push(rand.length, crypto.randomUUID().length,
+                     crypto.randomUUID()[14]);
+            try { crypto.getRandomValues(new Float64Array(2)); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            try { crypto.getRandomValues(new Uint8Array(65537)); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc"))
+              .then(d => out.push("sha:" + Array.from(new Uint8Array(d))
+                .map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 16)));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "11 | text/plain | true | a.txt | 4 | 42 | true | true | false | abort:abort | true | AbortError | 2 | threw:AbortError | true | custom reason | true | custom reason | true | 2 | true | 9 | true | DataCloneError | 16 | 36 | 4 | TypeError | QuotaExceededError"
+            ),
+            "{text}"
+        );
+        // Promise continuations drain after the script; the
+        // synchronous textContent write above captured only
+        // synchronous entries, so check the console-free
+        // report instead for async completion via a second run.
+        let (doc2, report2) = run(&page(
+            r#"
+            const blob = new Blob(["hello world"], {type: "text/plain"});
+            Promise.all([blob.text(), blob.slice(6).text(),
+                         crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc"))])
+              .then(([t, s, d]) => {
+                document.getElementById("h").textContent = t + "|" + s + "|" +
+                  Array.from(new Uint8Array(d)).map(b => b.toString(16).padStart(2, "0"))
+                    .join("").slice(0, 16);
+              });
+            fetch("data:text/plain,hi", {signal: AbortSignal.abort("nope")})
+              .catch(e => console.log("rejected", e));
+            "#,
+        ));
+        assert_eq!(report2.failed, 0, "{:?}", report2.errors);
+        assert!(
+            doc2.plain_text()
+                .contains("hello world|world|ba7816bf8f01cfea"),
+            "{}",
+            doc2.plain_text()
+        );
+        assert!(
+            report2
+                .console
+                .iter()
+                .any(|line| line.contains("rejected nope")),
+            "{:?}",
+            report2.console
+        );
+    }
+
+    #[test]
+    fn webapi_history_event_computed_style() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            out.push(history.length, history.state, location.pathname);
+            history.pushState({page: 2}, "", "/next?x=1#frag");
+            out.push(history.length, history.state.page, location.pathname,
+                     location.search, location.hash, location.href);
+            history.replaceState({page: 3}, "");
+            out.push(history.length, history.state.page);
+            try { history.pushState({}, "", "https://other.example/"); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            const ev = new CustomEvent("ping", {detail: 7, bubbles: true});
+            out.push(ev.type, ev.detail, ev.bubbles, ev.cancelable, ev.defaultPrevented);
+            ev.preventDefault();
+            out.push(ev.defaultPrevented);
+            const ev2 = new Event("x", {cancelable: true});
+            ev2.preventDefault();
+            out.push(ev2.defaultPrevented, ev2.bubbles);
+            const key = new KeyboardEvent("keydown", {key: "Enter", code: "Enter", ctrlKey: true});
+            out.push(key.key, key.ctrlKey);
+            const el = document.getElementById("h");
+            el.style.color = "red";
+            const style = getComputedStyle(el);
+            out.push(style.color, style.getPropertyValue("color"), style.display,
+                     style.fontSize);
+            out.push(navigator.onLine, navigator.languages[0],
+                     typeof performance.now(), performance.now() >= 0,
+                     screen.colorDepth, typeof AbortSignal.timeout);
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "1 | | /page.html | 2 | 2 | /next | ?x=1 | #frag | https://example.com/next?x=1#frag | 2 | 3 | SecurityError | ping | 7 | true | false | false | false | true | false | Enter | true | red | red | block | 16px | true | en | number | true | 24 | function"
+            ),
+            "{text}"
         );
     }
 }
