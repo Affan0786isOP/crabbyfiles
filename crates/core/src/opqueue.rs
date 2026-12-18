@@ -1023,7 +1023,28 @@ fn copy_one(
 /// (e.g. from a merge-replace) are ignored; every source file must have
 /// an identical counterpart.
 fn verify_tree(src: &Path, dest: &Path) -> Result<(), String> {
+    verify_tree_depth(src, dest, 0)
+}
+
+/// Post-copy verification. Bounded depth (a pathological tree
+/// must not overflow the stack), both directions checked: a
+/// destination entry with no source counterpart is a mismatch,
+/// not just a missing one. Broken links compare by target,
+/// since the copy recreates them as links.
+fn verify_tree_depth(src: &Path, dest: &Path, depth: usize) -> Result<(), String> {
+    if depth > crate::ops::MAX_TREE_DEPTH {
+        return Err(format!("tree too deep to verify: {}", src.display()));
+    }
     let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() && std::fs::metadata(src).is_err() {
+        let want = std::fs::read_link(src).map_err(|e| e.to_string())?;
+        let got = std::fs::read_link(dest)
+            .map_err(|_| format!("broken link not recreated at {}", dest.display()))?;
+        if want != got {
+            return Err(format!("link target mismatch for {}", src.display()));
+        }
+        return Ok(());
+    }
     if !meta.is_dir() || meta.file_type().is_symlink() {
         let a = hash_file(src).map_err(|e| e.to_string())?;
         let b = hash_file(dest).map_err(|e| e.to_string())?;
@@ -1032,10 +1053,25 @@ fn verify_tree(src: &Path, dest: &Path) -> Result<(), String> {
         }
         return Ok(());
     }
-    let entries = std::fs::read_dir(src).map_err(|e| e.to_string())?;
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        verify_tree(&entry.path(), &dest.join(entry.file_name()))?;
+    let names = |dir: &Path| -> Result<std::collections::BTreeSet<std::ffi::OsString>, String> {
+        let mut out = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            out.insert(entry.map_err(|e| e.to_string())?.file_name());
+        }
+        Ok(out)
+    };
+    let src_names = names(src)?;
+    let dest_names = names(dest)?;
+    if src_names != dest_names {
+        let extra: Vec<_> = dest_names.difference(&src_names).collect();
+        let missing: Vec<_> = src_names.difference(&dest_names).collect();
+        return Err(format!(
+            "entry mismatch in {}: missing {missing:?}, extra {extra:?}",
+            src.display()
+        ));
+    }
+    for name in &src_names {
+        verify_tree_depth(&src.join(name), &dest.join(name), depth + 1)?;
     }
     Ok(())
 }
@@ -1392,5 +1428,33 @@ mod tests {
         let b = dir.write("b.txt", b"bbb");
         assert!(verify_tree(&a, &b).is_err());
         assert!(verify_tree(&a, &a).is_ok());
+    }
+
+    #[test]
+    fn verify_tree_detects_extra_and_missing_entries() {
+        let dir = TempDir::new("opqueue-verify-extra");
+        dir.write("src/one.txt", b"1");
+        dir.write("dst/one.txt", b"1");
+        dir.write("dst/stale.txt", b"old");
+        let err = verify_tree(&dir.path().join("src"), &dir.path().join("dst")).unwrap_err();
+        assert!(err.contains("extra"), "{err}");
+        std::fs::remove_file(dir.path().join("dst/stale.txt")).unwrap();
+        std::fs::remove_file(dir.path().join("dst/one.txt")).unwrap();
+        let err = verify_tree(&dir.path().join("src"), &dir.path().join("dst")).unwrap_err();
+        assert!(err.contains("missing"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_tree_broken_link_by_target() {
+        let dir = TempDir::new("opqueue-verify-link");
+        dir.write("src/good.txt", b"g");
+        std::os::unix::fs::symlink("gone/target", dir.path().join("src/dangling")).unwrap();
+        dir.write("dst/good.txt", b"g");
+        std::os::unix::fs::symlink("gone/target", dir.path().join("dst/dangling")).unwrap();
+        assert!(verify_tree(&dir.path().join("src"), &dir.path().join("dst")).is_ok());
+        std::fs::remove_file(dir.path().join("dst/dangling")).unwrap();
+        std::os::unix::fs::symlink("other/target", dir.path().join("dst/dangling")).unwrap();
+        assert!(verify_tree(&dir.path().join("src"), &dir.path().join("dst")).is_err());
     }
 }
