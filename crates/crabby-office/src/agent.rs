@@ -11,6 +11,7 @@
 //! allowed or refused, is appended to an in-memory audit log the
 //! host can show the user. Text inputs are bounded.
 
+use crate::compare::{compare_documents, plan_merge, MergePolicy};
 use crate::history::{decode_entries, plan_history, recovery_candidate, HistoryPolicy};
 use crate::sheet::{CellAddr, Sheet};
 use crate::slides::{Deck, Layout};
@@ -58,6 +59,17 @@ pub enum OfficeAction {
     /// (see `history::encode_entries`): keep/prune summary plus
     /// any crash-recovery candidate. Read-only; deletes nothing.
     HistoryPlan { entries_text: String, now_unix: u64 },
+    /// Leap-13 compare: current Writer document against a
+    /// supplied plain-text draft (one paragraph per line).
+    /// Read-only; mutates neither side.
+    WriterComparePlan { other_text: String },
+    /// Leap-13 three-way merge plan: current document is
+    /// "ours", against supplied base and theirs plain text.
+    /// Read-only plan; conflicts are reported, never applied.
+    WriterMergePlan {
+        base_text: String,
+        theirs_text: String,
+    },
 }
 
 impl OfficeAction {
@@ -86,6 +98,8 @@ impl OfficeAction {
             Self::SlideAdd { .. } => "slides.add",
             Self::SlideSetNotes { .. } => "slides.set_notes",
             Self::HistoryPlan { .. } => "history.plan",
+            Self::WriterComparePlan { .. } => "writer.compare_plan",
+            Self::WriterMergePlan { .. } => "writer.merge_plan",
         }
     }
 }
@@ -334,6 +348,26 @@ impl OfficeAgent {
                     None => "; no recovery candidate".into(),
                 };
                 Ok(format!("history dry run: {}{recovery}", plan.summary()))
+            }
+            OfficeAction::WriterComparePlan { other_text } => {
+                if other_text.len() > 100_000 {
+                    return Err("compare text over the 100000-byte agent limit".into());
+                }
+                let other = Document::from_plain_text("other", other_text);
+                let report = compare_documents(models.doc, &other)?;
+                Ok(format!("compare plan only: {}", report.summary()))
+            }
+            OfficeAction::WriterMergePlan {
+                base_text,
+                theirs_text,
+            } => {
+                if base_text.len() > 100_000 || theirs_text.len() > 100_000 {
+                    return Err("merge text over the 100000-byte agent limit".into());
+                }
+                let base = Document::from_plain_text("base", base_text);
+                let theirs = Document::from_plain_text("theirs", theirs_text);
+                let plan = plan_merge(&base, models.doc, &theirs, MergePolicy::Manual)?;
+                Ok(format!("merge plan only (manual): {}", plan.summary()))
             }
         }
     }

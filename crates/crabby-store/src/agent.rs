@@ -47,6 +47,10 @@ use crate::entitlement::{
     plan_update_access, resolve_channel, ChannelOffer, ChannelResolution, UpdateAccessInput,
     UpdateAccessPlan,
 };
+use crate::rollout_plan::{
+    device_wave_decision, plan_channel_promotion, plan_rollout, DeviceWave, PromotionFacts,
+    PromotionGate, PromotionPlan, RolloutPlan, RolloutSchedule, WaveOutcomes,
+};
 use crate::schedule::{
     probe_real_host_conditions, AutoUpdatePolicy, DeviceConditions, HostProbe, PendingUpdate,
     QueuePlan,
@@ -1039,6 +1043,114 @@ impl AgentApi {
         }
     }
 
+    /// Leap-13 fleet rollout-wave plan: advance / hold / halt /
+    /// rollback-recommended / complete for the current wave from
+    /// caller-supplied aggregate outcomes, plus where this
+    /// device (host-configured id; empty = no bucket guess)
+    /// falls relative to current/next wave. Advice only: the
+    /// signed manifest percentage remains the enforcement
+    /// point; downloads and installs nothing. Read-only; audited.
+    pub fn rollout_wave_plan(
+        &mut self,
+        app_id: &str,
+        schedule: &RolloutSchedule,
+        current_wave: usize,
+        wave_started_unix: u64,
+        outcomes: &WaveOutcomes,
+        now: i64,
+    ) -> Result<(RolloutPlan, Option<DeviceWave>), String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "rollout_wave_plan",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let plan = plan_rollout(
+            app_id,
+            schedule,
+            current_wave,
+            wave_started_unix,
+            outcomes,
+            now.max(0) as u64,
+        )
+        .map_err(|e| {
+            self.log(
+                now,
+                "rollout_wave_plan",
+                format!("{app_id}: {e}"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        let device = if self.device_id.is_empty() {
+            None
+        } else {
+            device_wave_decision(app_id, &self.device_id, schedule, current_wave).ok()
+        };
+        self.log(
+            now,
+            "rollout_wave_plan",
+            format!("{}; this device {device:?}", plan.summary()),
+            matches!(
+                plan.decision,
+                crate::rollout_plan::RolloutDecision::Advance { .. }
+                    | crate::rollout_plan::RolloutDecision::Complete
+            ),
+            "plan only; nothing downloaded or installed",
+        );
+        Ok((plan, device))
+    }
+
+    /// Leap-13 beta -> stable promotion gate: soak, installs,
+    /// failure ceiling and open-critical checklist over
+    /// caller-supplied aggregates. Promoting (signing/publishing
+    /// a stable manifest) stays with the publisher pipeline.
+    /// Read-only; audited.
+    pub fn channel_promotion_plan(
+        &mut self,
+        gate: &PromotionGate,
+        facts: &PromotionFacts,
+        now: i64,
+    ) -> Result<PromotionPlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "channel_promotion_plan",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        match plan_channel_promotion(gate, facts, now.max(0) as u64) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "channel_promotion_plan",
+                    plan.summary(),
+                    plan.promotable,
+                    "plan only; nothing signed, published or installed",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "channel_promotion_plan",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
     /// Probe real host device conditions (Leap-7): Linux sysfs
     /// power-supply/net facts for the scheduling planner, with
     /// unknowable fields named unknown instead of guessed.
@@ -1172,6 +1284,20 @@ impl AgentApi {
             mk(
                 "entitlement_update_plan",
                 "Channel + entitlement (owned/trial/expired/refunded) + offline grace + rollout decision (plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "rollout_wave_plan",
+                "Fleet rollout wave decision (advance/hold/halt/rollback) + this device wave (plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "channel_promotion_plan",
+                "Beta to stable promotion gate checklist (plan only)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
