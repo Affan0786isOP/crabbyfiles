@@ -1482,7 +1482,9 @@ def test_guest_agent(tmp):
         "        sys.exit(1)\n"
         "    if val('--apply') in ('x11', 'wayland') and '--execute' in args:\n"
         "        clip.write_bytes(seam.read_bytes())\n"
-        "        time.sleep(2)\n"
+        "        with open(str(clip) + '.applies', 'a') as fh:\n"
+        "            fh.write('apply\\n')\n"
+        "        time.sleep(float(os.environ.get('CRABBY_FAKE_SERVE_SLEEP', '2')))\n"
         "    sys.exit(0)\n"
         "src, out = val('--input'), val('--out')\n"
         "if args and args[0] == 'clipboard' and val('--from') in ('x11', 'wayland'):\n"
@@ -1610,6 +1612,40 @@ def test_guest_agent(tmp):
           and wseam.read_text() == "wayland host",
           f"guest sync wayland clipboard serves host seam without echo "
           f"rc{proc.returncode} ({proc.stderr.strip()})")
+    # Serve liveness (loop mode): the fake serve process
+    # dies ~0.3s after each apply; the loop must notice and
+    # re-apply the unchanged seam instead of silently
+    # leaving the host bytes unserved.
+    import time as time_mod
+    lstate = tmp / "guest-state-liveness"
+    lstate.mkdir()
+    (lstate / "clipboard.seam").write_text("liveness host")
+    clip_state.write_text("stale guest")
+    applies = pathlib.Path(str(clip_state) + ".applies")
+    applies.write_text("")
+    lenv = dict(env)
+    lenv["CRABBY_FAKE_SERVE_SLEEP"] = "0.3"
+    loop = subprocess.Popen(
+        [str(script), "--loop", "--execute",
+         "--interval-ms", "100",
+         "--state-dir", str(lstate), "--feed", "none",
+         "--clipboard", "x11",
+         "--agent-bin", str(fake_agent)],
+        env=lenv, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL)
+    try:
+        deadline = time_mod.time() + 10
+        while time_mod.time() < deadline:
+            if applies.read_text().count("apply") >= 2:
+                break
+            time_mod.sleep(0.1)
+    finally:
+        loop.terminate()
+        loop.wait(timeout=10)
+    check(applies.read_text().count("apply") >= 2
+          and clip_state.read_text() == "liveness host"
+          and (lstate / "clipboard.seam").read_text() == "liveness host",
+          "guest sync loop re-applies seam after serve death")
     for bad in (["--bogus"], ["--once", "--once"],
                 ["--interval-ms", "5"], ["--feed", "bogus"],
                 ["--clipboard", "bogus"]):

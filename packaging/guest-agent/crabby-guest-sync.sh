@@ -362,9 +362,46 @@ publish_intake() {
     fi
 }
 
+native_intake() {
+    # Guest -> host for the native tools: intake current
+    # clipboard to a private temp seam via the Rust bridge
+    # (validation + caps), publish only on real change.
+    if "$agent_bin" clipboard --from "$clip_tool" \
+            --out "$intake_file" --execute \
+            >/dev/null 2>"$state_dir/.clip.err"; then
+        publish_intake
+    elif grep -q "no CLIPBOARD\|no Wayland selection\|refused the conversion\|intake is empty" \
+            "$state_dir/.clip.err" 2>/dev/null; then
+        : # nothing copied / no owner: not an error
+    else
+        log "clipboard intake refused, seam kept: $(head -c 200 "$state_dir/.clip.err" 2>/dev/null)"
+        rc=1
+    fi
+    rm -f "$state_dir/.clip.err"
+}
+
 sync_clipboard() {
     [ "$clip_tool" = none ] && return 0
     rc=0
+    # Serve liveness (native tools): if the background serve
+    # process died after a successful apply (display
+    # disconnect, owner race), the seam bytes silently stop
+    # being served. Intake first in that case — if the guest
+    # copied something new, that wins and clears the pid;
+    # only re-apply when intake shows echo/empty/no-owner.
+    if { [ "$clip_tool" = x11 ] || [ "$clip_tool" = wayland ]; } \
+            && [ -n "$serve_pid" ] \
+            && ! kill -0 "$serve_pid" 2>/dev/null \
+            && [ -f "$seam_file" ] && [ -f "$applied_file" ] \
+            && cmp -s "$seam_file" "$applied_file"; then
+        log "clipboard serve process exited; checking guest clipboard before re-applying seam"
+        native_intake
+        if [ -n "$serve_pid" ]; then
+            serve_pid=
+            apply_seam || rc=1
+        fi
+        return $rc
+    fi
     # Host -> guest first: a seam differing from the last
     # applied copy (and not already refused) is host-written.
     if [ -f "$seam_file" ]; then
@@ -374,22 +411,8 @@ sync_clipboard() {
             fi
         fi
     fi
-    # Guest -> host: intake current clipboard to a private
-    # temp seam via the Rust bridge (validation + caps),
-    # then publish only on real change.
     if [ "$clip_tool" = x11 ] || [ "$clip_tool" = wayland ]; then
-        if "$agent_bin" clipboard --from "$clip_tool" \
-                --out "$intake_file" --execute \
-                >/dev/null 2>"$state_dir/.clip.err"; then
-            publish_intake
-        elif grep -q "no CLIPBOARD\|no Wayland selection\|refused the conversion\|intake is empty" \
-                "$state_dir/.clip.err" 2>/dev/null; then
-            : # nothing copied / no owner: not an error
-        else
-            log "clipboard intake refused, seam kept: $(head -c 200 "$state_dir/.clip.err" 2>/dev/null)"
-            rc=1
-        fi
-        rm -f "$state_dir/.clip.err"
+        native_intake
         return $rc
     fi
     case $clip_tool in

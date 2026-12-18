@@ -301,6 +301,13 @@ impl App {
         if mods.ctrl || mods.alt || mods.meta {
             return;
         }
+        // The paired Text(" ") for a Space activation arrives
+        // before the next key; if a platform never delivers
+        // it, do not let the suppression swallow a later
+        // genuine space typed into a field.
+        if key != PKey::Space {
+            self.suppress_space_text = false;
+        }
         let in_text = self.focus.text_entry_id().is_some();
         match key {
             PKey::Tab => self.focus_key(if mods.shift {
@@ -312,8 +319,11 @@ impl App {
             PKey::Down => self.focus_key(FocusKey::Down),
             PKey::Left => self.focus_key(FocusKey::Left),
             PKey::Right => self.focus_key(FocusKey::Right),
-            PKey::Home => self.focus_key(FocusKey::Home),
-            PKey::End => self.focus_key(FocusKey::End),
+            // No text-cursor model yet: Home/End in a field
+            // are consumed, not a silent jump out of it
+            // (mid-passphrase especially).
+            PKey::Home if !in_text => self.focus_key(FocusKey::Home),
+            PKey::End if !in_text => self.focus_key(FocusKey::End),
             PKey::Enter => {
                 if in_text {
                     self.focus_key(FocusKey::Tab);
@@ -884,16 +894,15 @@ fn row(
     } else {
         format!("{label} ({detail})")
     };
-    hits.push_semantic(
-        r,
-        id.to_string(),
-        HitMeta::button(meta_label)
-            .role(role)
-            .selected(selected)
-            .checked(selected)
-            .disabled(disabled)
-            .group(group),
-    );
+    let mut meta = HitMeta::button(meta_label)
+        .role(role)
+        .selected(selected)
+        .checked(selected)
+        .disabled(disabled);
+    if !group.is_empty() {
+        meta = meta.group(group);
+    }
+    hits.push_semantic(r, id.to_string(), meta);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2566,7 +2575,10 @@ fn draw_firstboot(
                     app.hover,
                     &mut app.hits,
                     id,
-                    "Language and region",
+                    // Cycle buttons, not radios: no roving
+                    // group, so arrows do not move focus
+                    // between them without selecting.
+                    "",
                     ui::Role::Button,
                     false,
                 );
@@ -4489,6 +4501,31 @@ mod keyboard_nav_tests {
         key(&mut app, &text, PKey::Escape);
         assert_eq!(app.state.step, Step::Welcome);
         assert_eq!(app.focus.focused_id(), Some("lang:0"));
+    }
+
+    #[test]
+    fn home_end_stay_in_text_field_and_space_suppression_expires() {
+        let text = Text::load();
+        let mut app = installer_at(Step::Users);
+        frame(&mut app, &text);
+        assert_eq!(app.focus.focused_id(), Some("field:full_name"));
+        // Home/End have no cursor to move yet; they must not
+        // silently jump focus out of the field.
+        key(&mut app, &text, PKey::End);
+        assert_eq!(app.focus.focused_id(), Some("field:full_name"));
+        key(&mut app, &text, PKey::Home);
+        assert_eq!(app.focus.focused_id(), Some("field:full_name"));
+        // Space activation outside a field arms suppression of
+        // the paired Text(" "); if that event never arrives,
+        // the next key disarms it so a later genuine space
+        // typed into a field is not swallowed.
+        let mut app = installer_at(Step::Partitions);
+        frame(&mut app, &text);
+        app.focus.focus("disk:1");
+        key(&mut app, &text, PKey::Space);
+        assert!(app.suppress_space_text);
+        key(&mut app, &text, PKey::Tab);
+        assert!(!app.suppress_space_text, "suppression expires on next key");
     }
 
     #[test]

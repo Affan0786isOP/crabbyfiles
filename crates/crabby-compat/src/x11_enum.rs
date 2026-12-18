@@ -299,6 +299,7 @@ pub(crate) fn connect_x11_at(
         rid_base: 0,
         rid_mask: 0,
         rid_next: 0,
+        pending: Vec::new(),
     };
     let root = conn.handshake(cookie, screen)?;
     Ok((conn, root))
@@ -311,6 +312,30 @@ pub(crate) struct XConn {
     rid_base: u32,
     rid_mask: u32,
     rid_next: u32,
+    /// Bytes already read from the socket toward an
+    /// incomplete message when a read timed out or failed.
+    /// They belong at the head of the next read, so a
+    /// mid-message timeout never misaligns the stream.
+    pending: Vec<u8>,
+}
+
+/// A failed X read. `Timeout` is kept distinct so event
+/// waits can report "nothing yet" and resume later on the
+/// same (still aligned) stream.
+#[cfg(unix)]
+pub(crate) enum XReadError {
+    Timeout,
+    Other(String),
+}
+
+#[cfg(unix)]
+impl From<XReadError> for String {
+    fn from(err: XReadError) -> String {
+        match err {
+            XReadError::Timeout => "X read timed out".into(),
+            XReadError::Other(message) => message,
+        }
+    }
 }
 
 /// One server message that is not a reply: the events the
@@ -348,10 +373,42 @@ impl XConn {
             .map_err(|e| format!("X write failed: {e}"))
     }
 
-    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
-        self.stream
-            .read_exact(buf)
-            .map_err(|e| format!("X read failed: {e}"))
+    /// Fill `buf` completely. A timeout or failure part-way
+    /// through stashes the bytes already read in `pending`,
+    /// so retrying the read resumes the same message
+    /// instead of parsing the remainder as a new one.
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), XReadError> {
+        let mut filled = 0;
+        if !self.pending.is_empty() {
+            let take = self.pending.len().min(buf.len());
+            buf[..take].copy_from_slice(&self.pending[..take]);
+            self.pending.drain(..take);
+            filled = take;
+        }
+        while filled < buf.len() {
+            match self.stream.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    self.pending.extend_from_slice(&buf[..filled]);
+                    return Err(XReadError::Other("X read failed: connection closed".into()));
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    self.pending.extend_from_slice(&buf[..filled]);
+                    return Err(XReadError::Timeout);
+                }
+                Err(e) => {
+                    self.pending.extend_from_slice(&buf[..filled]);
+                    return Err(XReadError::Other(format!("X read failed: {e}")));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Connection setup; returns the root window of `screen`.
@@ -566,17 +623,12 @@ impl XConn {
     /// never has a reply outstanding while waiting).
     pub(crate) fn read_event(&mut self) -> Result<Option<XEvent>, String> {
         let mut head = [0u8; 32];
-        match self.stream.read_exact(&mut head) {
+        match self.read_exact(&mut head) {
             Ok(()) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Ok(None)
-            }
-            Err(e) => return Err(format!("X read failed: {e}")),
+            // Partial bytes stay buffered in the connection,
+            // so the next call resumes this same event.
+            Err(XReadError::Timeout) => return Ok(None),
+            Err(err) => return Err(err.into()),
         }
         let u32at =
             |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
@@ -1034,5 +1086,35 @@ mod tests {
         assert!(err.contains("_NET_CLIENT_LIST"), "{err}");
         let _ = server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_event_timeout_resumes_the_same_event() {
+        // A read timeout part-way through a 32-byte event
+        // must not consume the partial bytes: the next
+        // read_event resumes and parses the whole event.
+        let (mut peer, stream) = UnixStream::pair().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut conn = XConn {
+            stream,
+            seq: 0,
+            rid_base: 0,
+            rid_mask: 0,
+            rid_next: 0,
+            pending: Vec::new(),
+        };
+        let mut event = [0u8; 32];
+        event[0] = 29; // SelectionClear
+        event[12..16].copy_from_slice(&0x1234u32.to_le_bytes());
+        peer.write_all(&event[..10]).unwrap();
+        assert_eq!(conn.read_event().unwrap(), None, "partial event times out");
+        peer.write_all(&event[10..]).unwrap();
+        assert_eq!(
+            conn.read_event().unwrap(),
+            Some(XEvent::SelectionClear { selection: 0x1234 }),
+            "resumed event parses whole, stream still aligned"
+        );
     }
 }

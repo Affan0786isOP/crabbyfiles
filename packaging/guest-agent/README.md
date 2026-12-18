@@ -76,6 +76,15 @@ crabby-guest-sync.sh --once --execute  # one real sync cycle
 crabby-guest-agent --probe
 ```
 
+Note: with a native clipboard (`x11`/`wayland`),
+`--once --execute` leaves a background serve process
+owning the selection (up to its 24 h serve window, like
+`xclip -i` forking). No pid is recorded; the next apply
+takes ownership and the stale server exits on
+SelectionClear, but until then it can outlive the seam it
+serves if nothing else takes the clipboard. The loop
+mode tracks and restarts its serve process if it dies.
+
 ## Honest limits
 
 - Evidence is fixture enumerator/clipboard bytes and fake
