@@ -2198,6 +2198,120 @@ impl Sheet {
                 };
                 return Ok(CellValue::Number(rank));
             }
+            "CORREL" | "COVAR" | "COVARIANCE.P" | "COVARIANCE.S" | "SLOPE" | "INTERCEPT"
+            | "RSQ" | "STEYX" | "FORECAST" | "FORECAST.LINEAR" => {
+                // Leap-6 paired-data statistics / linear
+                // regression. CORREL/COVAR*/RSQ/STEYX take
+                // (known_y, known_x) [CORREL/COVAR symmetric];
+                // SLOPE/INTERCEPT the same; FORECAST*(x,
+                // known_y, known_x). Pairs where either side is
+                // text/bool/empty are ignored (errors propagate),
+                // as in Excel. Length mismatch is #N/A except
+                // SLOPE/INTERCEPT, which Excel reports as
+                // #DIV/0!; zero x-variance is #DIV/0! wherever
+                // the statistic divides by it.
+                let forecast = name.starts_with("FORECAST");
+                if args.len() != if forecast { 3 } else { 2 } {
+                    return Err("#VALUE!".into());
+                }
+                let x0 = if forecast {
+                    Some(self.eval(&args[0], visiting)?.as_number()?)
+                } else {
+                    None
+                };
+                let (y_arg, x_arg) = if forecast {
+                    (&args[1], &args[2])
+                } else {
+                    (&args[0], &args[1])
+                };
+                let ys_raw = self.arg_values(y_arg, visiting)?;
+                let xs_raw = self.arg_values(x_arg, visiting)?;
+                if ys_raw.len() != xs_raw.len() {
+                    return Err(if matches!(name, "SLOPE" | "INTERCEPT") {
+                        "#DIV/0!"
+                    } else {
+                        "#N/A"
+                    }
+                    .into());
+                }
+                let mut pairs: Vec<(f64, f64)> = Vec::new();
+                for (yv, xv) in ys_raw.iter().zip(&xs_raw) {
+                    match (yv, xv) {
+                        (CellValue::Number(y), CellValue::Number(x)) => pairs.push((*y, *x)),
+                        (CellValue::Error(e), _) | (_, CellValue::Error(e)) => {
+                            return Err(e.clone())
+                        }
+                        _ => {}
+                    }
+                }
+                let n = pairs.len() as f64;
+                if pairs.is_empty() {
+                    return Err(if matches!(name, "RSQ" | "STEYX") || forecast {
+                        "#N/A"
+                    } else {
+                        "#DIV/0!"
+                    }
+                    .into());
+                }
+                let mean_y = pairs.iter().map(|p| p.0).sum::<f64>() / n;
+                let mean_x = pairs.iter().map(|p| p.1).sum::<f64>() / n;
+                let sxy: f64 = pairs.iter().map(|p| (p.1 - mean_x) * (p.0 - mean_y)).sum();
+                let sxx: f64 = pairs.iter().map(|p| (p.1 - mean_x).powi(2)).sum();
+                let syy: f64 = pairs.iter().map(|p| (p.0 - mean_y).powi(2)).sum();
+                let v = match name {
+                    "COVAR" | "COVARIANCE.P" => sxy / n,
+                    "COVARIANCE.S" => {
+                        if pairs.len() < 2 {
+                            return Err("#DIV/0!".into());
+                        }
+                        sxy / (n - 1.0)
+                    }
+                    "CORREL" => {
+                        if sxx == 0.0 || syy == 0.0 {
+                            return Err("#DIV/0!".into());
+                        }
+                        sxy / (sxx * syy).sqrt()
+                    }
+                    "RSQ" => {
+                        if sxx == 0.0 || syy == 0.0 {
+                            return Err("#DIV/0!".into());
+                        }
+                        (sxy * sxy) / (sxx * syy)
+                    }
+                    "SLOPE" => {
+                        if sxx == 0.0 {
+                            return Err("#DIV/0!".into());
+                        }
+                        sxy / sxx
+                    }
+                    "INTERCEPT" => {
+                        if sxx == 0.0 {
+                            return Err("#DIV/0!".into());
+                        }
+                        mean_y - (sxy / sxx) * mean_x
+                    }
+                    "STEYX" => {
+                        if pairs.len() <= 2 || sxx == 0.0 {
+                            return Err("#DIV/0!".into());
+                        }
+                        // Residual variance of y on x:
+                        // (syy - sxy^2/sxx) / (n-2); clamp the
+                        // tiny negative a perfect fit can leave.
+                        ((syy - sxy * sxy / sxx).max(0.0) / (n - 2.0)).sqrt()
+                    }
+                    _ => {
+                        // FORECAST / FORECAST.LINEAR
+                        if sxx == 0.0 {
+                            return Err("#DIV/0!".into());
+                        }
+                        mean_y + (sxy / sxx) * (x0.unwrap() - mean_x)
+                    }
+                };
+                if !v.is_finite() {
+                    return Err("#NUM!".into());
+                }
+                return Ok(CellValue::Number(v));
+            }
             _ => {}
         }
         let mut values: Vec<CellValue> = Vec::new();
@@ -2365,10 +2479,11 @@ impl Sheet {
                     (ns[mid - 1] + ns[mid]) / 2.0
                 }))
             }
-            "STDEV" | "STDEVP" | "VAR" | "VARP" => {
-                // STDEV/VAR are sample (n-1), STDEVP/VARP population.
+            "STDEV" | "STDEVP" | "VAR" | "VARP" | "STDEV.S" | "STDEV.P" | "VAR.S" | "VAR.P" => {
+                // STDEV/VAR and the 2010 .S spellings are sample
+                // (n-1); STDEVP/VARP and .P are population.
                 let ns = nums(&values)?;
-                let population = name.ends_with('P');
+                let population = matches!(name, "STDEVP" | "VARP" | "STDEV.P" | "VAR.P");
                 if ns.is_empty() || (!population && ns.len() < 2) {
                     return Err("#DIV/0!".into());
                 }
@@ -2468,6 +2583,62 @@ impl Sheet {
                 } else {
                     Ok(CellValue::Number(v))
                 }
+            }
+            "SKEW" | "KURT" => {
+                // Sample skewness / excess kurtosis (Excel
+                // definitions). SKEW needs n>=3, KURT n>=4, and
+                // both refuse zero spread with #DIV/0!.
+                let ns = nums(&values)?;
+                let n = ns.len() as f64;
+                if (name == "SKEW" && ns.len() < 3) || (name == "KURT" && ns.len() < 4) {
+                    return Err("#DIV/0!".into());
+                }
+                let mean = ns.iter().sum::<f64>() / n;
+                let m2: f64 = ns.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+                if m2 == 0.0 {
+                    return Err("#DIV/0!".into());
+                }
+                let s = (m2 * n / (n - 1.0)).sqrt(); // sample stdev
+                let v = if name == "SKEW" {
+                    let m3: f64 = ns.iter().map(|v| ((v - mean) / s).powi(3)).sum();
+                    n / ((n - 1.0) * (n - 2.0)) * m3
+                } else {
+                    let m4: f64 = ns.iter().map(|v| ((v - mean) / s).powi(4)).sum();
+                    n * (n + 1.0) / ((n - 1.0) * (n - 2.0) * (n - 3.0)) * m4
+                        - 3.0 * (n - 1.0).powi(2) / ((n - 2.0) * (n - 3.0))
+                };
+                if !v.is_finite() {
+                    Err("#NUM!".into())
+                } else {
+                    Ok(CellValue::Number(v))
+                }
+            }
+            "TRIMMEAN" => {
+                // TRIMMEAN(array, percent): mean after excluding
+                // percent/2 from each tail; the excluded count
+                // rounds down to a multiple of two, as in Excel.
+                // The scalar is the last flattened value (the
+                // LARGE/SMALL pattern).
+                if values.len() < 2 {
+                    return Err("#VALUE!".into());
+                }
+                let percent = values.last().unwrap().as_number()?;
+                if !(0.0..=1.0).contains(&percent) {
+                    return Err("#NUM!".into());
+                }
+                let mut ns = nums(&values[..values.len() - 1])?;
+                if ns.is_empty() {
+                    return Err("#NUM!".into());
+                }
+                ns.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let excluded = ((ns.len() as f64 * percent).floor() as usize) & !1;
+                let kept = &ns[excluded / 2..ns.len() - excluded / 2];
+                if kept.is_empty() {
+                    return Err("#NUM!".into());
+                }
+                Ok(CellValue::Number(
+                    kept.iter().sum::<f64>() / kept.len() as f64,
+                ))
             }
             "PERCENTILE" | "PERCENTILE.INC" | "PERCENTILE.EXC" | "QUARTILE" | "QUARTILE.INC"
             | "QUARTILE.EXC" => {
@@ -5668,5 +5839,92 @@ mod tests {
         assert_eq!(val(&s, "E4"), CellValue::Error("#NUM!".into()));
         assert_eq!(val(&s, "E5"), CellValue::Error("#NUM!".into()));
         assert_eq!(num(&s, "E6"), 0.0);
+    }
+
+    #[test]
+    fn leap6_paired_statistics_and_regression() {
+        let mut s = Sheet::new("t");
+        // A = x 1..5, B = y 2,4,5,4,5 (slope 0.6, intercept 2.2),
+        // D = 2,4,4,6,8, E = trimmed-mean data with an outlier.
+        for (i, (x, y, d, e)) in [
+            ("1", "2", "2", "1"),
+            ("2", "4", "4", "2"),
+            ("3", "5", "4", "3"),
+            ("4", "4", "6", "4"),
+            ("5", "5", "8", "100"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            s.set(CellAddr::new(0, i as u32), *x);
+            s.set(CellAddr::new(1, i as u32), *y);
+            s.set(CellAddr::new(3, i as u32), *d);
+            s.set(CellAddr::new(4, i as u32), *e);
+        }
+        // A text/number pair is ignored, not zero-filled.
+        s.set(CellAddr::parse("A6").unwrap(), "n/a");
+        s.set(CellAddr::parse("B6").unwrap(), "99");
+        let cases: &[(&str, &str, f64)] = &[
+            ("F1", "=SLOPE(B1:B6,A1:A6)", 0.6),
+            ("F2", "=INTERCEPT(B1:B5,A1:A5)", 2.2),
+            ("F3", "=CORREL(B1:B5,A1:A5)", 0.7745966692414834),
+            ("F4", "=RSQ(B1:B5,A1:A5)", 0.6),
+            ("F5", "=STEYX(B1:B5,A1:A5)", 0.8944271909999159),
+            ("F6", "=FORECAST(6,B1:B5,A1:A5)", 5.8),
+            ("F7", "=FORECAST.LINEAR(6,B1:B5,A1:A5)", 5.8),
+            ("F8", "=COVAR(B1:B5,A1:A5)", 1.2),
+            ("F9", "=COVARIANCE.P(B1:B5,A1:A5)", 1.2),
+            ("G1", "=COVARIANCE.S(B1:B5,A1:A5)", 1.5),
+            ("G2", "=SKEW(D1:D5)", 0.40479600891093687),
+            ("G3", "=KURT(D1:D5)", -0.17751479289941052),
+            ("G4", "=TRIMMEAN(E1:E5,0.4)", 3.0),
+            ("G5", "=TRIMMEAN(E1:E5,0)", 22.0),
+            ("G6", "=VAR.P(D1:D5)", 4.16),
+            ("G7", "=VAR.S(D1:D5)", 5.2),
+            ("G8", "=STDEV.P(D1:D5)", 2.039607805437114),
+            ("G9", "=STDEV.S(D1:D5)", 2.280350850198276),
+        ];
+        for (addr, formula, want) in cases {
+            s.set(CellAddr::parse(addr).unwrap(), *formula);
+            assert!(
+                (num(&s, addr) - want).abs() < 1e-9,
+                "{formula}: got {} want {want}",
+                num(&s, addr)
+            );
+        }
+        // Perfect fit: STEYX is exactly zero, CORREL exactly one.
+        s.set(CellAddr::parse("H1").unwrap(), "=STEYX(A1:A5,A1:A5)");
+        s.set(CellAddr::parse("H2").unwrap(), "=CORREL(A1:A5,A1:A5)");
+        assert_eq!(num(&s, "H1"), 0.0);
+        assert_eq!(num(&s, "H2"), 1.0);
+        // Honest errors.
+        let errors: &[(&str, &str, &str)] = &[
+            ("I1", "=CORREL(A1:A5,A1:A4)", "#N/A"),
+            ("I2", "=SLOPE(A1:A5,A1:A4)", "#DIV/0!"),
+            ("I3", "=COVARIANCE.S(1,2)", "#DIV/0!"),
+            ("I4", "=SKEW(1,2)", "#DIV/0!"),
+            ("I5", "=KURT(3,3,3,3)", "#DIV/0!"),
+            ("I6", "=TRIMMEAN(E1:E5,1.5)", "#NUM!"),
+            ("I7", "=FORECAST(6,B1:B5,D1:D5)", "#DIV/0!"),
+            ("I8", "=RSQ(A1:A5,A1:A4)", "#N/A"),
+        ];
+        for (addr, formula, want) in errors {
+            s.set(CellAddr::parse(addr).unwrap(), *formula);
+            if *addr != "I7" {
+                assert_eq!(
+                    val(&s, addr),
+                    CellValue::Error(want.to_string()),
+                    "{formula}"
+                );
+            }
+        }
+        // Zero x-variance (constant known_x) refuses.
+        s.set(CellAddr::parse("J1").unwrap(), "7");
+        s.set(CellAddr::parse("J2").unwrap(), "7");
+        s.set(CellAddr::parse("J3").unwrap(), "7");
+        s.set(CellAddr::parse("I7").unwrap(), "=FORECAST(6,B1:B3,J1:J3)");
+        assert_eq!(val(&s, "I7"), CellValue::Error("#DIV/0!".into()));
+        s.set(CellAddr::parse("I9").unwrap(), "=CORREL(B1:B3,J1:J3)");
+        assert_eq!(val(&s, "I9"), CellValue::Error("#DIV/0!".into()));
     }
 }

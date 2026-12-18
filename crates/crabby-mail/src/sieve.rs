@@ -25,14 +25,23 @@
 //!   builders (literal `PUTSCRIPT`/`CHECKSCRIPT`, SASL PLAIN),
 //!   and response / `LISTSCRIPTS` parsing.
 //!
-//! Honest limits: no transport is wired here and nothing has run
-//! against a real ManageSieve server (port 4190 interop, STARTTLS
-//! upgrade, and server-side execution are owed). `vacation`
-//! actions are modelled and reported by the evaluator; this crate
-//! does not send vacation replies. Envelope addresses come from
-//! the caller, never guessed from headers.
+//! Leap-6: a ManageSieve transport session over any
+//! `Read + Write` stream ([`ManageSieveSession`]: greeting /
+//! capability, STARTTLS hand-off, SASL PLAIN refused on a
+//! plaintext channel, script CRUD with bounded literal
+//! reading, hostile-server bounds), incoming RFC 3834
+//! `Auto-Submitted` modelling feeding vacation suppression,
+//! and vacation replies queueable as real Outbox drafts with
+//! a persistent per-sender suppression ledger.
+//!
+//! Honest limits: nothing has run against a real ManageSieve
+//! server (port 4190 interop, TLS upgrade on a real socket,
+//! and server-side execution are owed); vacation sending goes
+//! through the normal Outbox/SMTP path once queued, but no
+//! automatic trigger fires it yet. Envelope addresses come
+//! from the caller, never guessed from headers.
 
-use crate::{base64_encode, Condition, MatchMode, Message, Rule, RuleAction};
+use crate::{base64_encode, ComposeDraft, Condition, MatchMode, Message, Rule, RuleAction};
 
 pub const MAX_SIEVE_SCRIPT_BYTES: usize = 256 * 1024;
 pub const MAX_SIEVE_TOKENS: usize = 20_000;
@@ -1536,12 +1545,14 @@ pub fn evaluate_sieve(script: &SieveScript, msg: &Message, ctx: &SieveContext) -
 // ---------------- vacation reply planning (Leap-5) ----------------
 
 /// Why a vacation reply must NOT be sent for a message.
-/// Planning only: this crate still sends no vacation replies;
-/// the planner produces the draft a host/server would send,
-/// with the RFC 5230 suppression rules applied, so the
-/// decision is testable offline instead of folklore.
+/// The planner applies the RFC 5230/3834 suppression rules;
+/// a planned reply becomes a real Outbox draft via
+/// [`vacation_reply_draft`] (Leap-6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VacationSuppression {
+    /// Incoming `Auto-Submitted` marks automated mail
+    /// (RFC 3834): replying would loop. Carries the token.
+    AutoSubmitted(String),
     /// List mail (`List-Id` / `List-Unsubscribe` present):
     /// never auto-reply to a list.
     ListMail,
@@ -1561,6 +1572,9 @@ pub enum VacationSuppression {
 impl std::fmt::Display for VacationSuppression {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            VacationSuppression::AutoSubmitted(t) => {
+                write!(f, "auto-submitted ({t}); vacation reply suppressed")
+            }
             VacationSuppression::ListMail => write!(f, "list mail; vacation reply suppressed"),
             VacationSuppression::AutomatedSender(from) => {
                 write!(f, "automated sender {from}; vacation reply suppressed")
@@ -1644,6 +1658,13 @@ pub fn plan_vacation_reply(
     if from.is_empty() || !from.contains('@') {
         return Err(VacationSuppression::NoSender);
     }
+    if let Some(auto) = &msg.auto_submitted {
+        if auto.is_automated() {
+            return Err(VacationSuppression::AutoSubmitted(
+                auto.as_str().to_string(),
+            ));
+        }
+    }
     if msg.list_id.is_some() || msg.list_unsubscribe.is_some() {
         return Err(VacationSuppression::ListMail);
     }
@@ -1703,6 +1724,112 @@ pub fn plan_vacation_reply(
         references,
         headers: vec![("Auto-Submitted".into(), "auto-replied".into())],
     })
+}
+
+/// Per-sender vacation-reply suppression ledger (Leap-6):
+/// when a vacation reply last went to each sender, so the
+/// RFC 5230 `:days` window survives restarts. Bounded
+/// (4096 senders, entries older than a year pruned on
+/// record); serializes as `sender<TAB>unix` lines like the
+/// other store queues. Sender keys are ASCII-lowercased.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VacationLedger {
+    entries: std::collections::BTreeMap<String, i64>,
+}
+
+pub const MAX_VACATION_LEDGER: usize = 4096;
+
+impl VacationLedger {
+    pub fn last_reply_unix(&self, sender: &str) -> Option<i64> {
+        self.entries
+            .get(&sender.trim().to_ascii_lowercase())
+            .copied()
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Record a queued/sent vacation reply. Prunes entries
+    /// older than 365 days and, at the cap, the oldest.
+    pub fn record(&mut self, sender: &str, now_unix: i64) {
+        let key = sender.trim().to_ascii_lowercase();
+        if key.is_empty() || key.len() > 320 || key.chars().any(|c| c.is_control()) {
+            return;
+        }
+        self.entries
+            .retain(|_, t| now_unix.saturating_sub(*t) < 365 * 86_400);
+        self.entries.insert(key, now_unix);
+        while self.entries.len() > MAX_VACATION_LEDGER {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, t)| *t)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    self.entries.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    pub fn serialize(&self) -> String {
+        self.entries
+            .iter()
+            .map(|(k, t)| format!("{k}\t{t}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Hostile-input safe: malformed/oversized lines dropped.
+    pub fn deserialize(text: &str) -> VacationLedger {
+        let mut ledger = VacationLedger::default();
+        for line in text.lines().take(MAX_VACATION_LEDGER * 2) {
+            let Some((sender, ts)) = line.split_once('\t') else {
+                continue;
+            };
+            let sender = sender.trim().to_ascii_lowercase();
+            if sender.is_empty()
+                || sender.len() > 320
+                || sender.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                continue;
+            }
+            if let Ok(t) = ts.trim().parse::<i64>() {
+                if ledger.entries.len() < MAX_VACATION_LEDGER {
+                    ledger.entries.insert(sender, t);
+                }
+            }
+        }
+        ledger
+    }
+}
+
+/// Materialize a planned vacation reply as a compose draft
+/// ready for the normal Outbox path (Leap-6): threading
+/// headers carried, `Auto-Submitted: auto-replied` in
+/// `extra_headers` so the built message declares itself.
+/// The caller pushes it to the store drafts, queues it, and
+/// records the sender in the [`VacationLedger`].
+pub fn vacation_reply_draft(
+    plan: &VacationReplyDraft,
+    draft_id: &str,
+    account_id: &str,
+    now_unix: i64,
+) -> ComposeDraft {
+    let bare = |id: &str| id.trim().trim_matches(['<', '>']).to_string();
+    let mut draft = ComposeDraft::new(draft_id, account_id, now_unix);
+    draft.to = vec![plan.to.clone()];
+    draft.subject = plan.subject.clone();
+    draft.body = plan.body.clone();
+    draft.in_reply_to = plan.in_reply_to.as_deref().map(bare);
+    draft.references = plan.references.iter().map(|r| bare(r)).collect();
+    draft.extra_headers = plan.headers.clone();
+    draft
 }
 
 // ---------------- generation from local rules ----------------
@@ -2183,6 +2310,400 @@ pub fn parse_managesieve_listscripts(text: &str) -> Vec<ManageSieveScriptInfo> {
     out
 }
 
+// ---------------- ManageSieve transport session (Leap-6) ----------------
+
+/// Bounds for a hostile/broken ManageSieve server.
+pub const MAX_MANAGESIEVE_LINE: usize = 8192;
+pub const MAX_MANAGESIEVE_REPLY_LINES: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManageSieveError {
+    /// Transport read/write failed (message only, no secrets).
+    Io(String),
+    /// Server answered NO/BYE; carries code + message.
+    Server(ManageSieveResponse),
+    /// Reply did not follow RFC 5804 framing.
+    Protocol(String),
+    /// Refused locally before anything was sent (plaintext
+    /// auth, closed session, invalid script name, oversize).
+    Refused(String),
+}
+
+impl std::fmt::Display for ManageSieveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ManageSieveError::Io(m) => write!(f, "managesieve io: {m}"),
+            ManageSieveError::Server(r) => {
+                write!(
+                    f,
+                    "managesieve server {:?} {:?}: {}",
+                    r.status, r.code, r.message
+                )
+            }
+            ManageSieveError::Protocol(m) => write!(f, "managesieve protocol: {m}"),
+            ManageSieveError::Refused(m) => write!(f, "managesieve refused: {m}"),
+        }
+    }
+}
+impl std::error::Error for ManageSieveError {}
+
+type MsResult<T> = Result<T, ManageSieveError>;
+
+/// A ManageSieve (RFC 5804) session over any byte stream.
+/// The host owns connecting (port 4190) and TLS: construct
+/// with `secure = true` only over an established TLS (or
+/// otherwise trusted) channel — SASL PLAIN is refused on a
+/// plaintext channel, never sent and then regretted.
+/// STARTTLS flow: [`Self::starttls`], then
+/// [`Self::into_inner`], wrap the socket in TLS, and
+/// [`Self::resume_after_tls`] (the server re-issues its
+/// greeting/capabilities inside TLS, RFC 5804 section 2.2).
+pub struct ManageSieveSession<S: std::io::Read + std::io::Write> {
+    stream: S,
+    buf: Vec<u8>,
+    caps: ManageSieveCaps,
+    secure: bool,
+    closed: bool,
+}
+
+impl<S: std::io::Read + std::io::Write> ManageSieveSession<S> {
+    /// Read the greeting (capability lines + final OK).
+    pub fn connect(stream: S, secure: bool) -> MsResult<Self> {
+        let mut session = ManageSieveSession {
+            stream,
+            buf: Vec::new(),
+            caps: ManageSieveCaps::default(),
+            secure,
+            closed: false,
+        };
+        let (lines, resp) = session.read_reply()?;
+        session.expect_ok(resp)?;
+        session.caps = parse_managesieve_capabilities(&lines.join("\n"));
+        Ok(session)
+    }
+
+    /// After a successful STARTTLS + TLS wrap: read the fresh
+    /// greeting. The channel is secure by construction.
+    pub fn resume_after_tls(stream: S) -> MsResult<Self> {
+        Self::connect(stream, true)
+    }
+
+    pub fn capabilities(&self) -> &ManageSieveCaps {
+        &self.caps
+    }
+    pub fn is_secure(&self) -> bool {
+        self.secure
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+
+    fn fill(&mut self) -> MsResult<bool> {
+        let mut chunk = [0u8; 4096];
+        match self.stream.read(&mut chunk) {
+            Ok(0) => Ok(false),
+            Ok(n) => {
+                self.buf.extend_from_slice(&chunk[..n]);
+                Ok(true)
+            }
+            Err(e) => Err(ManageSieveError::Io(e.to_string())),
+        }
+    }
+
+    /// One CRLF/LF-terminated line, bounded. `Ok(None)` = EOF
+    /// with nothing buffered.
+    fn read_line(&mut self) -> MsResult<Option<String>> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+                if pos > MAX_MANAGESIEVE_LINE {
+                    return Err(ManageSieveError::Protocol("reply line too long".into()));
+                }
+                let raw: Vec<u8> = self.buf.drain(..=pos).collect();
+                let text = String::from_utf8_lossy(&raw);
+                return Ok(Some(text.trim_end_matches(['\r', '\n']).to_string()));
+            }
+            if self.buf.len() > MAX_MANAGESIEVE_LINE {
+                return Err(ManageSieveError::Protocol("reply line too long".into()));
+            }
+            if !self.fill()? {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                let raw = std::mem::take(&mut self.buf);
+                return Ok(Some(String::from_utf8_lossy(&raw).trim_end().to_string()));
+            }
+        }
+    }
+
+    fn read_exact(&mut self, n: usize) -> MsResult<Vec<u8>> {
+        while self.buf.len() < n {
+            if !self.fill()? {
+                return Err(ManageSieveError::Protocol("eof inside literal".into()));
+            }
+        }
+        Ok(self.buf.drain(..n).collect())
+    }
+
+    /// Data lines plus the final OK/NO/BYE.
+    fn read_reply(&mut self) -> MsResult<(Vec<String>, ManageSieveResponse)> {
+        let mut lines = Vec::new();
+        loop {
+            let Some(line) = self.read_line()? else {
+                self.closed = true;
+                return Err(ManageSieveError::Protocol("eof waiting for reply".into()));
+            };
+            if let Some(resp) = parse_managesieve_response(&line) {
+                if resp.status == ManageSieveStatus::Bye {
+                    self.closed = true;
+                }
+                return Ok((lines, resp));
+            }
+            lines.push(line);
+            if lines.len() > MAX_MANAGESIEVE_REPLY_LINES {
+                return Err(ManageSieveError::Protocol("too many reply lines".into()));
+            }
+        }
+    }
+
+    fn expect_ok(&mut self, resp: ManageSieveResponse) -> MsResult<ManageSieveResponse> {
+        if resp.status == ManageSieveStatus::Ok {
+            Ok(resp)
+        } else {
+            if resp.status == ManageSieveStatus::Bye {
+                self.closed = true;
+            }
+            Err(ManageSieveError::Server(resp))
+        }
+    }
+
+    fn send(&mut self, bytes: &str) -> MsResult<()> {
+        if self.closed {
+            return Err(ManageSieveError::Refused("session is closed".into()));
+        }
+        self.stream
+            .write_all(bytes.as_bytes())
+            .and_then(|()| self.stream.flush())
+            .map_err(|e| ManageSieveError::Io(e.to_string()))
+    }
+
+    fn command(&mut self, bytes: String) -> MsResult<(Vec<String>, ManageSieveResponse)> {
+        self.send(&bytes)?;
+        let (lines, resp) = self.read_reply()?;
+        let resp = self.expect_ok(resp)?;
+        Ok((lines, resp))
+    }
+
+    /// Negotiate STARTTLS. On success the session is spent:
+    /// `into_inner`, wrap in TLS, `resume_after_tls`.
+    pub fn starttls(&mut self) -> MsResult<()> {
+        if self.secure {
+            return Err(ManageSieveError::Refused(
+                "channel is already secure".into(),
+            ));
+        }
+        if !self.caps.starttls {
+            return Err(ManageSieveError::Refused(
+                "server does not advertise STARTTLS".into(),
+            ));
+        }
+        self.command(managesieve_starttls_command())?;
+        self.closed = true; // plaintext session must not continue
+        Ok(())
+    }
+
+    /// SASL PLAIN. Refused on plaintext, and refused when the
+    /// server advertised mechanisms without PLAIN.
+    pub fn authenticate_plain(&mut self, username: &str, password: &str) -> MsResult<()> {
+        if !self.secure {
+            return Err(ManageSieveError::Refused(
+                "refusing SASL PLAIN on a plaintext channel; STARTTLS first".into(),
+            ));
+        }
+        if !self.caps.sasl.is_empty() && !self.caps.sasl.iter().any(|m| m == "PLAIN") {
+            return Err(ManageSieveError::Refused(format!(
+                "server does not offer SASL PLAIN (offers {})",
+                self.caps.sasl.join(" ")
+            )));
+        }
+        if username.chars().any(|c| c.is_control()) || password.contains('\0') {
+            return Err(ManageSieveError::Refused(
+                "credential contains control characters".into(),
+            ));
+        }
+        self.send(&managesieve_authenticate_plain_command(username, password))?;
+        // A `+` continuation asks for the response again
+        // (server ignored the initial response); answer once.
+        let mut continued = false;
+        loop {
+            let Some(line) = self.read_line()? else {
+                self.closed = true;
+                return Err(ManageSieveError::Protocol("eof during AUTHENTICATE".into()));
+            };
+            if line.trim_start().starts_with('+') {
+                if continued {
+                    return Err(ManageSieveError::Protocol(
+                        "repeated AUTHENTICATE continuation".into(),
+                    ));
+                }
+                continued = true;
+                let mut raw = vec![0u8];
+                raw.extend_from_slice(username.as_bytes());
+                raw.push(0);
+                raw.extend_from_slice(password.as_bytes());
+                self.send(&format!("\"{}\"\r\n", base64_encode(&raw)))?;
+                continue;
+            }
+            if let Some(resp) = parse_managesieve_response(&line) {
+                // RFC 5804: fresh capabilities may follow OK;
+                // they arrive as data lines before a second
+                // final? No: post-auth caps are sent as
+                // capability lines then OK in one reply, which
+                // read_reply would have collected. Here a bare
+                // final line is the common shape.
+                self.expect_ok(resp)?;
+                return Ok(());
+            }
+            // Capability line preceding the final OK.
+            let caps = parse_managesieve_capabilities(&line);
+            if caps.implementation.is_some()
+                || !caps.sieve_capabilities.is_empty()
+                || !caps.sasl.is_empty()
+                || caps.starttls
+            {
+                self.caps = caps;
+            }
+        }
+    }
+
+    pub fn capability(&mut self) -> MsResult<ManageSieveCaps> {
+        let (lines, _) = self.command(managesieve_capability_command())?;
+        self.caps = parse_managesieve_capabilities(&lines.join("\n"));
+        Ok(self.caps.clone())
+    }
+
+    pub fn noop(&mut self) -> MsResult<()> {
+        self.command(managesieve_noop_command())?;
+        Ok(())
+    }
+
+    pub fn list_scripts(&mut self) -> MsResult<Vec<ManageSieveScriptInfo>> {
+        let (lines, _) = self.command(managesieve_listscripts_command())?;
+        Ok(parse_managesieve_listscripts(&lines.join("\n")))
+    }
+
+    /// Fetch a script. Literal replies are size-checked
+    /// before allocation; a quoted-string reply is unquoted.
+    pub fn get_script(&mut self, name: &str) -> MsResult<String> {
+        let cmd = managesieve_getscript_command(name).map_err(ManageSieveError::Refused)?;
+        self.send(&cmd)?;
+        let Some(first) = self.read_line()? else {
+            self.closed = true;
+            return Err(ManageSieveError::Protocol(
+                "eof waiting for GETSCRIPT reply".into(),
+            ));
+        };
+        if let Some(resp) = parse_managesieve_response(&first) {
+            return Err(ManageSieveError::Server(resp));
+        }
+        let script = if let Some(n) = parse_literal_marker(first.trim()) {
+            if n > MAX_SIEVE_SCRIPT_BYTES {
+                self.closed = true;
+                return Err(ManageSieveError::Protocol(format!(
+                    "script literal {n} bytes over the {MAX_SIEVE_SCRIPT_BYTES} bound"
+                )));
+            }
+            let bytes = self.read_exact(n)?;
+            String::from_utf8(bytes)
+                .map_err(|_| ManageSieveError::Protocol("script is not valid UTF-8".into()))?
+        } else {
+            unquote(first.trim()).ok_or_else(|| {
+                ManageSieveError::Protocol("GETSCRIPT reply is neither literal nor string".into())
+            })?
+        };
+        // CRLF after the literal, then the final response.
+        loop {
+            let Some(line) = self.read_line()? else {
+                self.closed = true;
+                return Err(ManageSieveError::Protocol(
+                    "eof after GETSCRIPT literal".into(),
+                ));
+            };
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(resp) = parse_managesieve_response(&line) {
+                self.expect_ok(resp)?;
+                return Ok(script);
+            }
+            return Err(ManageSieveError::Protocol(
+                "expected final response after script".into(),
+            ));
+        }
+    }
+
+    pub fn put_script(&mut self, name: &str, script: &str) -> MsResult<()> {
+        let mut cmd =
+            managesieve_putscript_command(name, script).map_err(ManageSieveError::Refused)?;
+        cmd.push_str("\r\n"); // command terminator after literal
+        self.command(cmd)?;
+        Ok(())
+    }
+
+    pub fn check_script(&mut self, script: &str) -> MsResult<()> {
+        let mut cmd = managesieve_checkscript_command(script).map_err(ManageSieveError::Refused)?;
+        cmd.push_str("\r\n");
+        self.command(cmd)?;
+        Ok(())
+    }
+
+    /// Empty name deactivates all scripts (RFC 5804 2.8).
+    pub fn set_active(&mut self, name: &str) -> MsResult<()> {
+        let cmd = managesieve_setactive_command(name).map_err(ManageSieveError::Refused)?;
+        self.command(cmd)?;
+        Ok(())
+    }
+
+    pub fn delete_script(&mut self, name: &str) -> MsResult<()> {
+        let cmd = managesieve_deletescript_command(name).map_err(ManageSieveError::Refused)?;
+        self.command(cmd)?;
+        Ok(())
+    }
+
+    pub fn rename_script(&mut self, old: &str, new: &str) -> MsResult<()> {
+        let cmd = managesieve_renamescript_command(old, new).map_err(ManageSieveError::Refused)?;
+        self.command(cmd)?;
+        Ok(())
+    }
+
+    /// LOGOUT; OK, BYE, or a clean EOF all end the session.
+    pub fn logout(&mut self) -> MsResult<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.send(&managesieve_logout_command())?;
+        self.closed = true;
+        match self.read_reply() {
+            Ok((_, resp)) if resp.status != ManageSieveStatus::No => Ok(()),
+            Ok((_, resp)) => Err(ManageSieveError::Server(resp)),
+            Err(ManageSieveError::Protocol(_)) => Ok(()), // EOF after LOGOUT is normal
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// `{123}` / `{123+}` literal marker, exact.
+fn parse_literal_marker(line: &str) -> Option<usize> {
+    let inner = line.strip_prefix('{')?.strip_suffix('}')?;
+    let digits = inner.strip_suffix('+').unwrap_or(inner);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2211,6 +2732,7 @@ mod tests {
             list_unsubscribe: None,
             list_unsubscribe_post: false,
             list_id: Some("<list.example.com>".into()),
+            auto_submitted: None,
         }
     }
 
@@ -2607,5 +3129,174 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert!(list[0].active && !list[1].active);
         assert_eq!(list[1].name, "old rules");
+    }
+    #[test]
+    fn leap6_vacation_auto_submitted_ledger_and_draft() {
+        let now = 1_800_000_000i64;
+        let mut m = msg("person@example.com", "Hello");
+        m.list_id = None;
+        m.auto_submitted = Some(crate::AutoSubmitted::AutoReplied);
+        // Automated mail is suppressed even from a human-looking
+        // sender: this is the loop RFC 3834 exists to prevent.
+        assert_eq!(
+            plan_vacation_reply(None, None, "Away.", &m, &[], None, now),
+            Err(VacationSuppression::AutoSubmitted("auto-replied".into()))
+        );
+        m.auto_submitted = Some(crate::AutoSubmitted::No);
+        let plan = plan_vacation_reply(None, None, "Away.", &m, &[], None, now).unwrap();
+        let draft = vacation_reply_draft(&plan, "vac-1", "acc-1", now);
+        assert_eq!(draft.to, vec!["person@example.com".to_string()]);
+        assert_eq!(draft.in_reply_to.as_deref(), Some("id@example.com"));
+        assert_eq!(draft.references, vec!["id@example.com".to_string()]);
+        assert_eq!(
+            draft.extra_headers,
+            vec![("Auto-Submitted".to_string(), "auto-replied".to_string())]
+        );
+        assert!(draft.validate().is_empty(), "{:?}", draft.validate());
+        assert!(draft.queue_outbox(now).is_ok());
+
+        // Ledger: case-insensitive, prunes old, hostile-safe.
+        let mut ledger = VacationLedger::default();
+        ledger.record("Person@Example.com", now);
+        assert_eq!(ledger.last_reply_unix("person@example.com"), Some(now));
+        ledger.record("old@example.com", now - 400 * 86_400);
+        ledger.record("new@example.com", now);
+        assert_eq!(
+            ledger.last_reply_unix("old@example.com"),
+            None,
+            "pruned past a year"
+        );
+        let back = VacationLedger::deserialize(&ledger.serialize());
+        assert_eq!(back, ledger);
+        let hostile = VacationLedger::deserialize(
+            "no-tab-line\nbad sender@example.com\t123\nok@example.com\tnotanumber\ngood@example.com\t42\n",
+        );
+        assert_eq!(hostile.len(), 1);
+        assert_eq!(hostile.last_reply_unix("good@example.com"), Some(42));
+    }
+
+    struct MockStream {
+        read: std::io::Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+    impl std::io::Read for MockStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.read.read(buf)
+        }
+    }
+    impl std::io::Write for MockStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn mock(replies: &str) -> MockStream {
+        MockStream {
+            read: std::io::Cursor::new(replies.as_bytes().to_vec()),
+            written: Vec::new(),
+        }
+    }
+    const GREETING: &str = "\"IMPLEMENTATION\" \"MockSieve 1.0\"\r\n\
+        \"SASL\" \"PLAIN\"\r\n\"SIEVE\" \"fileinto vacation regex\"\r\n\
+        \"STARTTLS\"\r\n\"VERSION\" \"1.0\"\r\nOK \"ready\"\r\n";
+
+    #[test]
+    fn leap6_managesieve_session_full_flow() {
+        let replies = format!(
+            "{GREETING}OK \"auth ok\"\r\n\
+             \"main\" ACTIVE\r\n\"old rules\"\r\nOK\r\n\
+             {{6}}\r\nkeep;\n\r\nOK\r\n\
+             OK \"put ok\"\r\nOK\r\nOK\r\nOK\r\nOK\r\nOK \"bye\"\r\n"
+        );
+        let mut s = ManageSieveSession::connect(mock(&replies), true).unwrap();
+        assert!(s.capabilities().starttls);
+        assert!(s
+            .capabilities()
+            .sieve_capabilities
+            .iter()
+            .any(|c| c == "regex"));
+        s.authenticate_plain("user", "secret-pass").unwrap();
+        let scripts = s.list_scripts().unwrap();
+        assert_eq!(scripts.len(), 2);
+        assert!(scripts[0].active);
+        assert_eq!(s.get_script("main").unwrap(), "keep;\n");
+        s.put_script("main", "keep;\n").unwrap();
+        s.check_script("keep;\n").unwrap();
+        s.set_active("main").unwrap();
+        s.rename_script("old rules", "archive").unwrap();
+        s.delete_script("archive").unwrap();
+        s.logout().unwrap();
+        assert!(s.is_closed());
+        let written = String::from_utf8(s.into_inner().written).unwrap();
+        assert!(written.contains("AUTHENTICATE \"PLAIN\""));
+        assert!(
+            !written.contains("secret-pass"),
+            "password only base64-framed"
+        );
+        assert!(
+            written.contains("PUTSCRIPT \"main\" {6+}\r\nkeep;\n\r\n"),
+            "{written:?}"
+        );
+        assert!(written.contains("LOGOUT\r\n"));
+    }
+
+    #[test]
+    fn leap6_managesieve_refusals_and_hostile_server() {
+        // Plaintext auth refused before anything is sent.
+        let mut s = ManageSieveSession::connect(mock(GREETING), false).unwrap();
+        assert!(matches!(
+            s.authenticate_plain("u", "p"),
+            Err(ManageSieveError::Refused(_))
+        ));
+        assert!(s.into_inner().written.is_empty());
+        // STARTTLS negotiated, then the plaintext session is spent.
+        let replies = format!("{GREETING}OK \"begin TLS\"\r\n");
+        let mut s = ManageSieveSession::connect(mock(&replies), false).unwrap();
+        s.starttls().unwrap();
+        assert!(s.is_closed());
+        assert!(matches!(s.noop(), Err(ManageSieveError::Refused(_))));
+        // No STARTTLS advertised: refused locally.
+        let plain = "\"SASL\" \"PLAIN\"\r\nOK\r\n";
+        let mut s = ManageSieveSession::connect(mock(plain), false).unwrap();
+        assert!(matches!(s.starttls(), Err(ManageSieveError::Refused(_))));
+        // Server NO carries its code; BYE closes the session.
+        let replies =
+            format!("{GREETING}NO (QUOTA/MAXSIZE) \"too big\"\r\nBYE (TRYLATER) \"later\"\r\n");
+        let mut s = ManageSieveSession::connect(mock(&replies), true).unwrap();
+        match s.put_script("main", "keep;") {
+            Err(ManageSieveError::Server(r)) => {
+                assert_eq!(r.code.as_deref(), Some("QUOTA/MAXSIZE"))
+            }
+            other => panic!("expected server NO, got {other:?}"),
+        }
+        assert!(matches!(s.noop(), Err(ManageSieveError::Server(_))));
+        assert!(s.is_closed());
+        // Oversized literal refused before allocation.
+        let replies = format!("{GREETING}{{99999999}}\r\n");
+        let mut s = ManageSieveSession::connect(mock(&replies), true).unwrap();
+        assert!(matches!(
+            s.get_script("main"),
+            Err(ManageSieveError::Protocol(_))
+        ));
+        // Endless reply lines bounded.
+        let replies = format!(
+            "{GREETING}{}",
+            "\"x\"\r\n".repeat(MAX_MANAGESIEVE_REPLY_LINES + 5)
+        );
+        let mut s = ManageSieveSession::connect(mock(&replies), true).unwrap();
+        assert!(matches!(
+            s.list_scripts(),
+            Err(ManageSieveError::Protocol(_))
+        ));
+        // Invalid script name refused locally, nothing sent.
+        let mut s = ManageSieveSession::connect(mock(GREETING), true).unwrap();
+        assert!(matches!(
+            s.get_script("bad/name"),
+            Err(ManageSieveError::Refused(_))
+        ));
+        assert!(s.into_inner().written.is_empty());
     }
 }

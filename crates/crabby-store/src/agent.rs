@@ -39,6 +39,7 @@
 use std::path::Path;
 
 use crate::channels::Channel;
+use crate::deps::{resolve_install, AppRelations, ResolutionPlan};
 use crate::schedule::{AutoUpdatePolicy, DeviceConditions, PendingUpdate, QueuePlan};
 use crate::{
     apply_update_offers, assess_manifest_freshness, build_install_plan, builtin_catalog,
@@ -600,6 +601,101 @@ impl AgentApi {
         Ok(plan)
     }
 
+    /// Resolve a multi-app install against caller-declared
+    /// dependency/conflict relations (Leap-6 wiring of the
+    /// Leap-2 `deps` planner, which was library-only). Plan
+    /// only: installs and removes nothing. Offered versions
+    /// come solely from the verified manifest this facade
+    /// accepted — with none loaded the plan carries that as an
+    /// explicit blocker and only already-satisfied installed
+    /// apps can resolve; caller relations are never trusted
+    /// for versions, sizes or revocation. The signed manifest
+    /// still carries no dependency lines, so relations remain
+    /// host-declared until it does. Read-only; audited.
+    /// Oversized inputs are refused, not truncated.
+    pub fn resolve_plan(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        now: i64,
+    ) -> Result<ResolutionPlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "resolve_plan",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        if requested.len() > crate::deps::MAX_RESOLVE_APPS
+            || relations.len() > crate::deps::MAX_RELATIONS
+        {
+            self.log(
+                now,
+                "resolve_plan",
+                format!(
+                    "refused: {} requested / {} relation rows over cap",
+                    requested.len(),
+                    relations.len()
+                ),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "resolution input too large (max {} requested, {} relation rows)",
+                crate::deps::MAX_RESOLVE_APPS,
+                crate::deps::MAX_RELATIONS
+            ));
+        }
+        let installed: Vec<(String, crate::Version)> = self
+            .store
+            .installed()
+            .into_iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
+        let (offered, manifest_blocker) = match &self.verified_manifest {
+            Some(m) => (m.entries.clone(), None),
+            None => (
+                Vec::new(),
+                Some(
+                    "no verified manifest loaded; offered versions are unknown, so only                      already-satisfied installed apps can resolve"
+                        .to_string(),
+                ),
+            ),
+        };
+        let mut plan = resolve_install(requested, relations, &offered, &installed);
+        if let Some(blocker) = manifest_blocker {
+            // An all-satisfied plan needs no offered bytes, so
+            // the missing manifest only blocks when something
+            // would actually download (or already blocked).
+            let needs_offer = plan
+                .ordered
+                .iter()
+                .any(|a| a.action != crate::ResolveAction::AlreadySatisfied)
+                || !plan.blockers.is_empty();
+            if needs_offer && !requested.is_empty() {
+                plan.blockers.insert(0, blocker);
+            }
+        }
+        self.log(
+            now,
+            "resolve_plan",
+            format!(
+                "requested {requested:?}: {}",
+                if plan.can_proceed() {
+                    plan.summary()
+                } else {
+                    format!("blocked: {}", plan.summary())
+                }
+            ),
+            plan.can_proceed(),
+            "plan only; nothing downloaded, installed or removed",
+        );
+        Ok(plan)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -683,6 +779,13 @@ impl AgentApi {
             mk(
                 "schedule_plan",
                 "When accepted updates should run (policy + conditions; plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "resolve_plan",
+                "Dependency/conflict resolution over caller relations + verified manifest (plan only)",
                 self.permissions.can_read,
                 false,
                 read_reason,
@@ -1728,5 +1831,105 @@ mod tests {
         assert!(blind
             .schedule_plan(&auto, &pending, &DeviceConditions::default(), 0, 0, None)
             .is_err());
+    }
+
+    #[test]
+    fn leap6_resolve_plan_uses_only_verified_manifest() {
+        use crate::deps::Dependency;
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-resolve-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let mut api = AgentApi::new(
+            Some(pubkey),
+            "stable",
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        let relations = vec![AppRelations {
+            app_id: "com.crabbyfiles.files".into(),
+            depends_on: vec![Dependency {
+                app_id: "com.crabbyfiles.store".into(),
+                min_version: Some(crate::Version::parse("0.9.0").unwrap()),
+            }],
+            conflicts_with: Vec::new(),
+        }];
+        let requested = vec!["com.crabbyfiles.files".to_string()];
+        // No verified manifest: explicit blocker, nothing invented.
+        let plan = api.resolve_plan(&requested, &relations, 100).unwrap();
+        assert!(!plan.can_proceed());
+        assert!(
+            plan.blockers[0].contains("no verified manifest"),
+            "{:?}",
+            plan.blockers
+        );
+        // Verified manifest + satisfied installed dependency:
+        // dependency first (already satisfied), then the install.
+        api.store.set_installed(
+            "com.crabbyfiles.store",
+            crate::Version::parse("1.0.0").unwrap(),
+        );
+        let good = manifest_file(&dir, "2026-12-16T00:00:00Z", "stable");
+        api.load_manifest(&good, true, 1_797_379_200 + 300).unwrap();
+        let plan = api
+            .resolve_plan(&requested, &relations, 1_797_379_200 + 301)
+            .unwrap();
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        let ids: Vec<&str> = plan.ordered.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(ids, vec!["com.crabbyfiles.store", "com.crabbyfiles.files"]);
+        assert_eq!(
+            plan.ordered[0].action,
+            crate::ResolveAction::AlreadySatisfied
+        );
+        assert_eq!(plan.total_download_bytes, ARTIFACT.len() as u64);
+        // Conflict with an installed app blocks; never proposes
+        // removing it.
+        let conflicting = vec![AppRelations {
+            app_id: "com.crabbyfiles.files".into(),
+            depends_on: Vec::new(),
+            conflicts_with: vec!["com.crabbyfiles.store".into()],
+        }];
+        let plan = api
+            .resolve_plan(&requested, &conflicting, 1_797_379_200 + 302)
+            .unwrap();
+        assert!(!plan.can_proceed());
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|b| b.contains("conflicts with installed")),
+            "{:?}",
+            plan.blockers
+        );
+        // Registered read-only, audited, bounds refused.
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "resolve_plan" && a.allowed && !a.requires_confirmation));
+        assert_eq!(
+            api.audit()
+                .iter()
+                .filter(|e| e.action == "resolve_plan")
+                .count(),
+            3
+        );
+        let many: Vec<String> = (0..=crate::deps::MAX_RESOLVE_APPS)
+            .map(|i| format!("app-{i}"))
+            .collect();
+        assert!(api.resolve_plan(&many, &[], 1).is_err());
+        let mut blind = AgentApi::new(
+            None,
+            "stable",
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind.resolve_plan(&requested, &relations, 1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
