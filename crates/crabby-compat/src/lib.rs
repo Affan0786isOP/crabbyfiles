@@ -31,6 +31,7 @@ pub mod detection;
 pub mod exec;
 pub mod gaming;
 pub mod guest_agent;
+pub mod guest_transport;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
@@ -68,6 +69,7 @@ pub use guest_agent::{
     decode_frame, decode_stream, encode_message, AgentMessage, AgentSession, ClipboardFormat,
     SessionState, MAX_STREAM_MESSAGES,
 };
+pub use guest_transport::{serve_session, TransportReport, DEFAULT_MAX_MESSAGES};
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
     RuntimeChoice,
