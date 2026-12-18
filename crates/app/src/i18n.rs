@@ -1232,6 +1232,67 @@ const STRINGS: &[(&str, [&str; 7])] = &[
             "عملاق (> 4 GB)",
         ],
     ),
+    // Filename portability audit (Explorer Leap-7)
+    (
+        "menu.name_audit",
+        [
+            "Check Filename Portability",
+            "Comprobar portabilidad de nombres",
+            "Vérifier la portabilité des noms",
+            "Dateinamen-Portabilität prüfen",
+            "Проверить переносимость имён",
+            "ファイル名の互換性を確認",
+            "فحص توافق أسماء الملفات",
+        ],
+    ),
+    (
+        "cmd.name_audit",
+        [
+            "Check Filename Portability in Folder",
+            "Comprobar portabilidad de nombres en la carpeta",
+            "Vérifier la portabilité des noms du dossier",
+            "Dateinamen-Portabilität im Ordner prüfen",
+            "Проверить переносимость имён в папке",
+            "フォルダー内のファイル名の互換性を確認",
+            "فحص توافق أسماء الملفات في المجلد",
+        ],
+    ),
+    (
+        "name_audit.clean",
+        [
+            "Filename check: {count} items scanned, all names portable",
+            "Nombres: {count} elementos revisados, todos portables",
+            "Noms : {count} éléments vérifiés, tous portables",
+            "Dateinamen: {count} Einträge geprüft, alle portabel",
+            "Имена: проверено {count}, все переносимые",
+            "ファイル名チェック: {count} 件確認、すべて互換性あり",
+            "فحص الأسماء: تم فحص {count} عنصرًا، كل الأسماء متوافقة",
+        ],
+    ),
+    (
+        "name_audit.found",
+        [
+            "Filename check: {count} problem names in {scanned} items ({detail})",
+            "Nombres: {count} nombres problemáticos en {scanned} elementos ({detail})",
+            "Noms : {count} noms problématiques sur {scanned} éléments ({detail})",
+            "Dateinamen: {count} problematische Namen in {scanned} Einträgen ({detail})",
+            "Имена: проблемных имён {count} из {scanned} ({detail})",
+            "ファイル名チェック: {scanned} 件中 {count} 件に問題 ({detail})",
+            "فحص الأسماء: {count} اسمًا فيه مشكلة من {scanned} عنصرًا ({detail})",
+        ],
+    ),
+    (
+        "name_audit.truncated",
+        [
+            "Filename check stopped early: {count} problem names so far in {scanned} items ({detail})",
+            "Revisión detenida antes: {count} nombres problemáticos hasta ahora en {scanned} elementos ({detail})",
+            "Vérification interrompue : {count} noms problématiques pour l'instant sur {scanned} éléments ({detail})",
+            "Prüfung vorzeitig gestoppt: bisher {count} problematische Namen in {scanned} Einträgen ({detail})",
+            "Проверка остановлена досрочно: пока проблемных имён {count} из {scanned} ({detail})",
+            "ファイル名チェックを途中で停止: {scanned} 件中 {count} 件に問題 ({detail})",
+            "توقف فحص الأسماء مبكرًا: {count} اسمًا فيه مشكلة حتى الآن من {scanned} عنصرًا ({detail})",
+        ],
+    ),
     (
         "menu.terminal",
         [
@@ -2699,6 +2760,39 @@ mod tests {
         assert_eq!(
             group_key_label(crabby_core::GroupKey::Modified),
             "Date modified"
+        );
+    }
+
+    #[test]
+    fn group_and_name_audit_strings_in_partial_languages() {
+        // Leap-7 closes the Leap-6 owed item: every group.* key
+        // (and the Leap-7 name-audit keys) has a partial-language
+        // row, so hi/pt/zh/ko/it no longer fall back to English
+        // for the group-by menu/status/bands.
+        let extra: std::collections::HashSet<&str> = crate::i18n_extra::EXTRA_STRINGS
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        let mut checked = 0;
+        for (key, _) in STRINGS {
+            if key.starts_with("group.") || key.starts_with("name_audit.") {
+                assert!(extra.contains(key), "missing partial row for {key}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 38, "35 group + 3 name_audit keys");
+        for key in ["menu.name_audit", "cmd.name_audit"] {
+            assert!(extra.contains(key), "missing partial row for {key}");
+        }
+        // Spot-check placeholder substitution in a partial language.
+        let cat = catalog();
+        assert_eq!(
+            cat.format(
+                &Locale::parse("zh"),
+                "group.status",
+                &[("key", "大小"), ("count", "3")],
+            ),
+            "按大小分组 · 3 个组"
         );
     }
 
