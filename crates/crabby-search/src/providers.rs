@@ -579,6 +579,13 @@ pub struct ClipboardProvider {
     now_unix: i64,
 }
 
+/// Snapshot cap: a hostile or corrupted store must not make
+/// the overlay clone an unbounded history at startup.
+pub const MAX_CLIPBOARD_SNAPSHOT: usize = 1_000;
+/// Body-match scan cap per entry (chars): title/keyword
+/// fuzzy still applies past it.
+const CLIPBOARD_BODY_SCAN_CHARS: usize = 65_536;
+
 impl ClipboardProvider {
     fn from_snapshot(
         entries: Vec<ClipboardEntrySnapshot>,
@@ -603,7 +610,7 @@ impl ClipboardProvider {
     ) -> (Vec<ClipboardEntrySnapshot>, usize) {
         let mut hidden = 0;
         let mut entries = Vec::new();
-        for (i, text) in texts.into_iter().enumerate() {
+        for (i, text) in texts.into_iter().take(MAX_CLIPBOARD_SNAPSHOT).enumerate() {
             let entry = crabby_clipboard::Entry {
                 id: i as u64,
                 kind: crabby_clipboard::classify(&text),
@@ -681,10 +688,20 @@ impl ClipboardProvider {
         sensitive_dropped: usize,
         duplicates_dropped: usize,
     ) -> Self {
-        let total = history.entries.len();
-        let entries: Vec<ClipboardEntrySnapshot> =
-            history.entries.iter().filter_map(snapshot_entry).collect();
-        let hidden = total - entries.len() + sensitive_dropped;
+        // Count sensitive entries actually examined; entries
+        // past the snapshot cap are neither shown nor counted
+        // as hidden-sensitive.
+        let mut entries: Vec<ClipboardEntrySnapshot> = Vec::new();
+        let mut hidden = sensitive_dropped;
+        for entry in &history.entries {
+            if entries.len() >= MAX_CLIPBOARD_SNAPSHOT {
+                break;
+            }
+            match snapshot_entry(entry) {
+                Some(snap) => entries.push(snap),
+                None => hidden += 1,
+            }
+        }
         let mut note = format!(
             "Live Crabby Clipboard store · {} entries · loaded once at startup",
             entries.len()
@@ -840,7 +857,11 @@ impl Provider for ClipboardProvider {
         self.note.clone()
     }
     fn items(&self, query: &str) -> Vec<SearchItem> {
-        let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .take(crate::model::MAX_QUERY_TOKENS)
+            .map(|t| t.to_lowercase())
+            .collect();
         if tokens.is_empty() {
             return self
                 .entries
@@ -859,7 +880,12 @@ impl Provider for ClipboardProvider {
             // content; title-only fuzzy would miss line 3 of
             // a multi-line clip). Sensitive entries are not
             // in the snapshot, so this is never an oracle.
-            let lower = entry.text.to_lowercase();
+            let lower: String = entry
+                .text
+                .chars()
+                .take(CLIPBOARD_BODY_SCAN_CHARS)
+                .collect::<String>()
+                .to_lowercase();
             let body_match = tokens.iter().all(|t| lower.contains(t.as_str()));
             let mut it = self.entry_item(entry);
             if body_match {
@@ -894,12 +920,28 @@ pub fn looks_sensitive(text: &str) -> bool {
         "xoxb-",
         "-----BEGIN",
     ];
-    if PREFIXES.iter().any(|p| t.starts_with(p)) {
+    // Embedded, not only at the start: "token: ghp_…" pasted
+    // from a log line is still a credential.
+    if PREFIXES.iter().any(|p| t.contains(p)) {
         return true;
     }
     let lower = t.to_ascii_lowercase();
-    (lower.contains("api_key") || lower.contains("password") || lower.contains("secret"))
-        && t.contains('=')
+    if lower.contains("private key-----") {
+        return true;
+    }
+    // `Bearer <long token>` authorization headers.
+    if let Some(pos) = lower.find("bearer ") {
+        let token = t[pos + 7..].trim();
+        if token.len() >= 16 && !token.contains(char::is_whitespace) {
+            return true;
+        }
+    }
+    (lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("password")
+        || lower.contains("secret")
+        || lower.contains("access_token"))
+        && (t.contains('=') || t.contains(':'))
 }
 
 // ---------- files: live bounded scan or demo fixture ----------
@@ -942,6 +984,12 @@ impl FilesProvider {
         max_entries: usize,
         now_unix: i64,
     ) -> Self {
+        // Caller-supplied bounds are clamped: an unbounded
+        // depth would recurse until the stack gives out on a
+        // deep tree, and an unbounded count defeats the
+        // bounded-scan promise.
+        let max_depth = max_depth.min(32);
+        let max_entries = max_entries.min(50_000);
         let deny: Vec<PathBuf> = deny_roots
             .iter()
             .filter_map(|d| std::fs::canonicalize(d).ok())
@@ -1092,6 +1140,7 @@ impl Provider for FilesProvider {
     fn items(&self, _query: &str) -> Vec<SearchItem> {
         self.entries
             .iter()
+            .take(10_000)
             .map(|e| {
                 let name = e
                     .path
@@ -1440,7 +1489,7 @@ mod tests {
         // real Crabby Clipboard detector catches it. The entry
         // is pushed unflagged, bypassing model insert checks.
         let bearer = ["Bearer ", "abcdef1234567890ABCDEF"].concat();
-        assert!(!looks_sensitive(&bearer));
+        assert!(looks_sensitive(&bearer));
         assert!(crabby_clipboard::looks_sensitive(&bearer));
         let provider = ClipboardProvider::from_history(
             history_of(vec![
@@ -1666,5 +1715,40 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn sensitive_shapes_embedded_and_bearer() {
+        assert!(looks_sensitive("token: ghp_0123456789abcdef"));
+        assert!(looks_sensitive("Authorization: Bearer abcdef0123456789xyz"));
+        assert!(looks_sensitive("-----BEGIN OPENSSH PRIVATE KEY-----"));
+        assert!(looks_sensitive("access_token: abc"));
+        assert!(!looks_sensitive("the bearer of good news"));
+        assert!(!looks_sensitive("quarterly report draft"));
+        // Embedded secrets never become clipboard items.
+        let provider = ClipboardProvider::injected(vec![
+            "ordinary note".into(),
+            "see ghp_0123456789abcdef in the log".into(),
+        ]);
+        let items = provider.items("");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "ordinary note");
+    }
+
+    #[test]
+    fn scan_bounds_are_clamped() {
+        // Absurd caller bounds do not hang or crash; the scan
+        // still returns the bounded fixture entries.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-search-scan-clamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a/b/c")).unwrap();
+        std::fs::write(dir.join("a/b/c/deep.txt"), b"x").unwrap();
+        let provider = FilesProvider::scan(&[dir.clone()], usize::MAX, usize::MAX, NOW);
+        assert!(provider.entries.len() <= 50_000);
+        assert!(provider
+            .entries
+            .iter()
+            .any(|e| e.path.ends_with("deep.txt")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

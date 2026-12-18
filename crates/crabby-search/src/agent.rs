@@ -27,6 +27,7 @@ pub const MAX_QUERY_CHARS: usize = 512;
 pub const MAX_QUERY_LIMIT: usize = 100;
 pub const MAX_EXECUTE_ID_CHARS: usize = 1_024;
 pub const MAX_AUDIT_ENTRIES: usize = 10_000;
+pub const MAX_UNDO_ENTRIES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -150,6 +151,14 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        // Audit details carry caller-supplied ids: strip
+        // control characters so an id cannot forge log lines,
+        // and bound the length.
+        let detail: String = detail
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(512)
+            .collect();
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
             // Bounded ring: oldest dropped, never unbounded growth.
             self.audit.drain(..self.audit.len() - MAX_AUDIT_ENTRIES + 1);
@@ -165,17 +174,23 @@ impl AgentApi {
 
     fn view(&self, scored: &ScoredItem) -> ResultView {
         let item = &scored.item;
-        let mask = item.category == Category::Clipboard
-            && item.sensitive
-            && !self.permissions.can_read_sensitive;
+        // Any sensitive item is masked, not only clipboard
+        // ones, and the subtitle is masked with the title:
+        // subtitles carry paths and previews that can leak
+        // exactly what the title mask was hiding.
+        let mask = item.sensitive && !self.permissions.can_read_sensitive;
         ResultView {
             id: item.id.clone(),
             title: if mask {
-                "Sensitive clipboard entry (hidden)".into()
+                "Sensitive entry (hidden)".into()
             } else {
                 item.title.clone()
             },
-            subtitle: item.subtitle.clone(),
+            subtitle: if mask {
+                "Hidden without the sensitive-content permission".into()
+            } else {
+                item.subtitle.clone()
+            },
             category: item.category.singular().to_string(),
             provider: item.provider.clone(),
             status: item.status.label().to_string(),
@@ -307,6 +322,20 @@ impl AgentApi {
             );
             return Err(format!("no search result with id {id}"));
         };
+        if item.sensitive && !self.permissions.can_read_sensitive {
+            // Executing would hand back the payload (e.g. a
+            // sensitive entry's copy text) even though query
+            // masked it: the mask must not be an oracle with
+            // an execute-shaped hole.
+            self.log(
+                now,
+                "execute",
+                format!("{id}: sensitive permission refused"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: sensitive results need can_read_sensitive".into());
+        }
         if item.category == Category::Clipboard && !self.permissions.can_read_clipboard {
             self.log(
                 now,
@@ -355,6 +384,9 @@ impl AgentApi {
                 "clear-recents" => {
                     let snapshot = self.engine.history.clone();
                     let removed = self.engine.history.clear();
+                    if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+                        self.undo_stack.remove(0);
+                    }
                     self.undo_stack.push(Undo::RestoreHistory(snapshot));
                     execution.wired = true;
                     execution.undoable = true;
@@ -560,5 +592,68 @@ mod tests {
         api.undo(NOW + 1).unwrap();
         assert_eq!(api.engine.history.entries.len(), 1);
         assert!(api.undo(NOW + 2).is_err());
+    }
+    #[test]
+    fn sensitive_items_masked_and_not_executable() {
+        // A sensitive non-clipboard item from some provider:
+        // title AND subtitle masked, execute refused without
+        // the sensitive permission even though execute is on.
+        struct SensitiveProvider;
+        impl crate::model::Provider for SensitiveProvider {
+            fn id(&self) -> &'static str {
+                "vault"
+            }
+            fn label(&self) -> &'static str {
+                "Vault"
+            }
+            fn category(&self) -> Category {
+                Category::Clipboard
+            }
+            fn status(&self) -> SourceStatus {
+                SourceStatus::Live
+            }
+            fn note(&self) -> String {
+                "vault".into()
+            }
+            fn items(&self, _q: &str) -> Vec<crate::model::SearchItem> {
+                vec![crate::model::SearchItem {
+                    id: "vault:1".into(),
+                    title: "hunter2-secret-value".into(),
+                    subtitle: "the secret is hunter2".into(),
+                    category: Category::Clipboard,
+                    keywords: vec!["vault".into()],
+                    provider: "Vault".into(),
+                    status: SourceStatus::Live,
+                    action: crate::model::ItemAction::CopyText("hunter2-secret-value".into()),
+                    preview: crate::model::Preview {
+                        heading: "x".into(),
+                        body: Vec::new(),
+                        meta: Vec::new(),
+                    },
+                    sensitive: true,
+                    rank_hint: None,
+                }]
+            }
+        }
+        let perms = AgentPermissions {
+            can_execute: true,
+            can_read_clipboard: true,
+            can_read_sensitive: false,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(Engine::new(vec![Box::new(SensitiveProvider)]), perms);
+        let results = api.query("vault", 5, NOW).unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].title.contains("hunter2"));
+        assert!(!results[0].subtitle.contains("hunter2"));
+        let err = api.execute("vault:1", true, NOW).unwrap_err();
+        assert!(err.contains("sensitive"), "{err}");
+        // With the permission, both read and execute work.
+        api.permissions.can_read_sensitive = true;
+        let exec = api.execute("vault:1", true, NOW).unwrap();
+        assert_eq!(exec.copy_text.as_deref(), Some("hunter2-secret-value"));
+        // Audit details cannot forge lines via control chars.
+        let _ = api.execute("vault:1\nforged", true, NOW);
+        assert!(api.audit().iter().all(|e| !e.detail.contains('\n')));
     }
 }

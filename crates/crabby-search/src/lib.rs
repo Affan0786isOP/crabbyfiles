@@ -42,8 +42,10 @@ pub use installed_apps::{
     scan_installed_apps, InstalledApp, InstalledAppsProvider, InstalledAppsReport,
 };
 pub use model::{
-    fuzzy_score, human_size, parse_query, relative_time, score_item, Category, Engine, History,
-    ItemAction, ParsedQuery, Preview, Provider, ScoredItem, SearchItem, SourceStatus,
+    fuzzy_score, human_size, parse_query, relative_time, score_item, tokenize_query, Category,
+    Engine, History, ItemAction, ParsedQuery, Preview, Provider, QueryToken, ScoredItem,
+    SearchItem, SourceStatus, MAX_CANDIDATES, MAX_HISTORY_ENTRIES, MAX_ITEM_ID_CHARS,
+    MAX_ITEM_TITLE_CHARS, MAX_QUERY_TOKENS, MAX_SEARCH_QUERY_CHARS,
 };
 pub use overlay::{
     empty_state_message, hotkey_conflict, EscapeResult, HotkeyChord, OverlayState, ProviderHealth,

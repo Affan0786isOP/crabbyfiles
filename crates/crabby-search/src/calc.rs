@@ -1,22 +1,47 @@
 //! Small arithmetic evaluator for the calculator provider:
 //! `+ - * / % ^`, parentheses, unary minus, postfix `%`
-//! (percent), constants `pi`/`e`, and `sqrt/abs/round/floor/
-//! ceil/ln/log10/sin/cos/tan`. No variables, no units — the
-//! full Crabby Calculator owns those; this is the overlay's
-//! quick-answer path. Pure Rust, zero dependencies.
+//! (percent) and `!` (factorial), implicit multiplication
+//! (`2(3+4)`, `2pi`, `3 sqrt(4)`), scientific notation
+//! (`1.5e3`), constants `pi`/`e`/`tau`, and
+//! `sqrt/abs/round/floor/ceil/ln/log2/log10/exp/sin/cos/tan/
+//! asin/acos/atan`. No variables, no units — the full Crabby
+//! Calculator owns those; this is the overlay's quick-answer
+//! path. Pure Rust, zero dependencies.
+//!
+//! Hostile-input bounds: expressions over
+//! [`MAX_EXPR_CHARS`] chars and nesting deeper than
+//! [`MAX_DEPTH`] (parentheses, functions, unary chains,
+//! power chains) are rejected instead of recursing until
+//! the stack overflows — the query box must never crash the
+//! overlay. Precedence follows mathematics: `-2^2 = -4`,
+//! `2^-2 = 0.25`, `^` is right-associative.
+
+pub const MAX_EXPR_CHARS: usize = 512;
+pub const MAX_DEPTH: usize = 64;
+
+const FUNCTIONS: &[&str] = &[
+    "sqrt", "abs", "round", "floor", "ceil", "ln", "log2", "log10", "exp", "sin", "cos", "tan",
+    "asin", "acos", "atan",
+];
 
 /// Evaluate `expr`; `None` if it is not a well-formed
 /// arithmetic expression (so plain search text never becomes a
 /// bogus calculator result).
 pub fn evaluate(expr: &str) -> Option<f64> {
+    if expr.chars().count() > MAX_EXPR_CHARS {
+        return None;
+    }
     let s = expr.trim().trim_start_matches('=').trim();
     if s.is_empty() || !s.chars().any(|c| c.is_ascii_digit()) {
         return None;
     }
-    // Only arithmetic characters / known names may appear.
+    if s.chars().any(|c| c.is_control() && c != '\t') {
+        return None;
+    }
     let mut p = Parser {
         chars: s.chars().collect(),
         pos: 0,
+        depth: 0,
     };
     let v = p.expr()?;
     p.ws();
@@ -30,21 +55,41 @@ pub fn evaluate(expr: &str) -> Option<f64> {
 /// a calculator result (contains an operator or a function, so
 /// a bare number stays a search).
 pub fn looks_like_math(query: &str) -> bool {
+    if query.chars().count() > MAX_EXPR_CHARS {
+        return false;
+    }
     let q = query.trim();
     if q.starts_with('=') {
         return evaluate(q).is_some();
     }
-    let has_op = q.chars().any(|c| "+-*/^%()".contains(c));
-    let has_fn = [
-        "sqrt", "abs", "round", "floor", "ceil", "ln", "log10", "sin", "cos", "tan",
-    ]
-    .iter()
-    .any(|f| q.to_ascii_lowercase().contains(f));
+    let has_op = q.chars().any(|c| "+-*/^%()!".contains(c));
+    let has_fn = FUNCTIONS.iter().any(|f| contains_ascii_ci(q, f));
     (has_op || has_fn) && evaluate(q).is_some()
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 /// Format a result the way the overlay shows/copies it.
 pub fn format_result(v: f64) -> String {
+    if !v.is_finite() {
+        return if v.is_nan() {
+            "not a number".into()
+        } else if v > 0.0 {
+            "infinity".into()
+        } else {
+            "-infinity".into()
+        };
+    }
+    if v == 0.0 {
+        return "0".into(); // never "-0"
+    }
     if v == v.trunc() && v.abs() < 1e15 {
         return format!("{}", v as i64);
     }
@@ -61,6 +106,7 @@ pub fn format_result(v: f64) -> String {
 struct Parser {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -81,6 +127,16 @@ impl Parser {
             false
         }
     }
+    /// Depth guard for every recursive descent step.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
     fn expr(&mut self) -> Option<f64> {
         let mut v = self.term()?;
         loop {
@@ -94,12 +150,12 @@ impl Parser {
         }
     }
     fn term(&mut self) -> Option<f64> {
-        let mut v = self.factor()?;
+        let mut v = self.unary()?;
         loop {
-            if self.eat('*') || self.eat('x') && self.prev_is_value() {
-                v *= self.factor()?;
+            if self.eat('*') || self.eat_multiply_x() {
+                v *= self.unary()?;
             } else if self.eat('/') {
-                let d = self.factor()?;
+                let d = self.unary()?;
                 if d == 0.0 {
                     return None;
                 }
@@ -112,7 +168,7 @@ impl Parser {
                 self.pos += 1;
                 let spaced = self.chars.get(self.pos).is_some_and(|c| c.is_whitespace());
                 if spaced {
-                    let d = self.factor()?;
+                    let d = self.unary()?;
                     if d == 0.0 {
                         return None;
                     }
@@ -121,94 +177,123 @@ impl Parser {
                     self.pos = save;
                     return Some(v);
                 }
+            } else if self.starts_implicit_factor() {
+                // `2(3+4)`, `2pi`, `(2)(3)`, `3 sqrt(4)`.
+                v *= self.unary()?;
             } else {
                 return Some(v);
             }
         }
     }
-    fn prev_is_value(&self) -> bool {
-        // `2x3` multiplies; a leading `x` never reaches here
-        // because factor() would have failed first.
-        self.pos >= 2
+    /// `2x3` / `2 x 3` multiply; an `x` not followed by a
+    /// value start is not consumed (so `2x` stays invalid
+    /// rather than silently becoming `2`).
+    fn eat_multiply_x(&mut self) -> bool {
+        if !matches!(self.peek(), Some('x' | 'X')) {
+            return false;
+        }
+        let after = self.chars.get(self.pos + 1).copied();
+        let value_start = match after {
+            Some(c) if c.is_ascii_digit() || c == '.' || c == '(' => true,
+            Some(c) if c.is_whitespace() => self.chars[self.pos + 1..]
+                .iter()
+                .find(|c| !c.is_whitespace())
+                .is_some_and(|c| c.is_ascii_digit() || *c == '.' || *c == '('),
+            _ => false,
+        };
+        if value_start {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
     }
-    fn factor(&mut self) -> Option<f64> {
-        let base = self.unary()?;
+    fn starts_implicit_factor(&mut self) -> bool {
+        match self.peek() {
+            Some('(') => true,
+            Some(c) if c.is_ascii_alphabetic() => {
+                // Only known constants/functions multiply
+                // implicitly; unknown names stay invalid.
+                let rest: String = self.chars[self.pos..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                matches!(rest.as_str(), "pi" | "e" | "tau") || FUNCTIONS.contains(&rest.as_str())
+            }
+            _ => false,
+        }
+    }
+    /// Unary sign binds looser than power: `-2^2 = -(2^2)`.
+    fn unary(&mut self) -> Option<f64> {
+        if self.eat('-') {
+            let v = self.nested(|p| p.unary())?;
+            Some(-v)
+        } else if self.eat('+') {
+            self.nested(|p| p.unary())
+        } else {
+            self.power()
+        }
+    }
+    fn power(&mut self) -> Option<f64> {
+        let base = self.atom()?;
         if self.eat('^') {
-            let exp = self.factor()?; // right-associative
+            // Right-associative; exponent may itself be signed
+            // (`2^-2`) and a power chain (`2^3^2`).
+            let exp = self.nested(|p| p.unary())?;
             Some(base.powf(exp))
         } else {
             Some(base)
-        }
-    }
-    fn unary(&mut self) -> Option<f64> {
-        if self.eat('-') {
-            Some(-self.unary()?)
-        } else if self.eat('+') {
-            self.unary()
-        } else {
-            self.atom()
         }
     }
     fn atom(&mut self) -> Option<f64> {
         let mut v = match self.peek()? {
             '(' => {
                 self.pos += 1;
-                let v = self.expr()?;
+                let v = self.nested(|p| p.expr())?;
                 if !self.eat(')') {
                     return None;
                 }
                 v
             }
-            c if c.is_ascii_digit() || c == '.' => {
-                let start = self.pos;
-                let mut seen_dot = false;
-                while self.pos < self.chars.len() {
-                    let c = self.chars[self.pos];
-                    if c.is_ascii_digit() || c == '_' || c == ',' {
-                        self.pos += 1;
-                    } else if c == '.' && !seen_dot {
-                        seen_dot = true;
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let text: String = self.chars[start..self.pos]
-                    .iter()
-                    .filter(|c| **c != '_' && **c != ',')
-                    .collect();
-                text.parse::<f64>().ok()?
-            }
+            c if c.is_ascii_digit() || c == '.' => self.number()?,
             c if c.is_ascii_alphabetic() => {
                 let start = self.pos;
-                while self.pos < self.chars.len() && (self.chars[self.pos].is_ascii_alphanumeric())
-                {
+                while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_alphanumeric() {
                     self.pos += 1;
                 }
-                let name: String = self.chars[start..self.pos].iter().collect();
-                match name.to_ascii_lowercase().as_str() {
+                let name: String = self.chars[start..self.pos]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                match name.as_str() {
                     "pi" => std::f64::consts::PI,
                     "e" => std::f64::consts::E,
-                    "sqrt" | "abs" | "round" | "floor" | "ceil" | "ln" | "log10" | "sin"
-                    | "cos" | "tan" => {
+                    "tau" => std::f64::consts::TAU,
+                    _ if FUNCTIONS.contains(&name.as_str()) => {
                         if !self.eat('(') {
                             return None;
                         }
-                        let arg = self.expr()?;
+                        let arg = self.nested(|p| p.expr())?;
                         if !self.eat(')') {
                             return None;
                         }
-                        match name.to_ascii_lowercase().as_str() {
+                        match name.as_str() {
                             "sqrt" => arg.sqrt(),
                             "abs" => arg.abs(),
                             "round" => arg.round(),
                             "floor" => arg.floor(),
                             "ceil" => arg.ceil(),
                             "ln" => arg.ln(),
+                            "log2" => arg.log2(),
                             "log10" => arg.log10(),
+                            "exp" => arg.exp(),
                             "sin" => arg.sin(),
                             "cos" => arg.cos(),
-                            _ => arg.tan(),
+                            "tan" => arg.tan(),
+                            "asin" => arg.asin(),
+                            "acos" => arg.acos(),
+                            _ => arg.atan(),
                         }
                     }
                     _ => return None,
@@ -216,22 +301,119 @@ impl Parser {
             }
             _ => return None,
         };
-        // Postfix percent: `50%` = 0.5 (not followed by a value).
-        if self.peek() == Some('%') {
-            let save = self.pos;
-            self.pos += 1;
-            let next_is_value = matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '(');
-            let spaced_mod = self.chars.get(save + 1).is_some_and(|c| c.is_whitespace());
-            if next_is_value && spaced_mod {
-                self.pos = save; // leave for term() modulo
-            } else if !spaced_mod || !next_is_value {
-                v /= 100.0;
-            } else {
-                self.pos = save;
+        // Postfix percent / factorial, chainable (`50%%`,
+        // `3!%`). Percent is skipped when it is really the
+        // spaced modulo operator (`10 % 3`), which term()
+        // owns.
+        loop {
+            match self.peek() {
+                Some('%') => {
+                    let save = self.pos;
+                    self.pos += 1;
+                    let next_is_value =
+                        matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '(');
+                    let spaced_mod = self.chars.get(save + 1).is_some_and(|c| c.is_whitespace());
+                    if next_is_value && spaced_mod {
+                        self.pos = save; // leave for term() modulo
+                        break;
+                    }
+                    v /= 100.0;
+                }
+                Some('!') => {
+                    self.pos += 1;
+                    v = factorial(v)?;
+                }
+                _ => break,
             }
         }
         Some(v)
     }
+    fn number(&mut self) -> Option<f64> {
+        let start = self.pos;
+        let mut seen_dot = false;
+        let mut seen_digit = false;
+        while self.pos < self.chars.len() {
+            let c = self.chars[self.pos];
+            if c.is_ascii_digit() {
+                seen_digit = true;
+                self.pos += 1;
+            } else if c == '_' || c == ',' {
+                self.pos += 1;
+            } else if c == '.' && !seen_dot {
+                seen_dot = true;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if !seen_digit {
+            return None;
+        }
+        let raw: String = self.chars[start..self.pos].iter().collect();
+        if !valid_grouping(&raw) {
+            return None;
+        }
+        let mut text: String = raw.chars().filter(|c| *c != '_' && *c != ',').collect();
+        // Scientific notation, only when `e` really starts an
+        // exponent; otherwise it is the constant in an
+        // implicit multiplication (`2e` = 2 * e).
+        if matches!(self.chars.get(self.pos), Some('e' | 'E')) {
+            let mut look = self.pos + 1;
+            if matches!(self.chars.get(look), Some('+' | '-')) {
+                look += 1;
+            }
+            if self.chars.get(look).is_some_and(|c| c.is_ascii_digit()) {
+                text.push('e');
+                self.pos += 1;
+                if matches!(self.chars.get(self.pos), Some('+' | '-')) {
+                    text.push(self.chars[self.pos]);
+                    self.pos += 1;
+                }
+                while self.chars.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
+                    text.push(self.chars[self.pos]);
+                    self.pos += 1;
+                }
+            }
+        }
+        text.parse::<f64>().ok()
+    }
+}
+
+/// Thousands separators must actually group by thousands:
+/// `1,000` and `1_000_000` are numbers, `1,2` is not
+/// silently `12`.
+fn valid_grouping(raw: &str) -> bool {
+    let int_part = raw.split('.').next().unwrap_or(raw);
+    if !int_part.contains([',', '_']) {
+        return !raw.ends_with(['_', ',']);
+    }
+    let sep = if int_part.contains(',') { ',' } else { '_' };
+    if int_part.contains(if sep == ',' { '_' } else { ',' }) {
+        return false; // mixed separators
+    }
+    let mut groups = int_part.split(sep);
+    let first = groups.next().unwrap_or("");
+    if first.is_empty() || first.len() > 3 || !first.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    groups.all(|g| g.len() == 3 && g.chars().all(|c| c.is_ascii_digit()))
+        && !raw
+            .split('.')
+            .nth(1)
+            .is_some_and(|frac| frac.contains([',', '_']))
+}
+
+fn factorial(v: f64) -> Option<f64> {
+    if v < 0.0 || v != v.trunc() || v > 170.0 {
+        return None;
+    }
+    let mut out = 1.0f64;
+    let mut n = 2.0;
+    while n <= v {
+        out *= n;
+        n += 1.0;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -253,15 +435,68 @@ mod tests {
     }
 
     #[test]
+    fn precedence_and_implicit_multiplication() {
+        assert_eq!(evaluate("-2^2"), Some(-4.0));
+        assert_eq!(evaluate("(-2)^2"), Some(4.0));
+        assert_eq!(evaluate("2^-2"), Some(0.25));
+        assert_eq!(evaluate("2^3^2"), Some(512.0));
+        assert_eq!(evaluate("2(3+4)"), Some(14.0));
+        assert_eq!(evaluate("(2)(3)"), Some(6.0));
+        assert_eq!(evaluate("3 sqrt(4)"), Some(6.0));
+        assert_eq!(evaluate("2x3"), Some(6.0));
+        assert_eq!(evaluate("2 x 3"), Some(6.0));
+        assert!((evaluate("2pi").unwrap() - std::f64::consts::TAU).abs() < 1e-12);
+        assert_eq!(evaluate("5!"), Some(120.0));
+        assert_eq!(evaluate("0!"), Some(1.0));
+        assert_eq!(evaluate("50%%"), Some(0.005));
+        assert_eq!(evaluate("log2(8)"), Some(3.0));
+    }
+
+    #[test]
+    fn scientific_notation_and_grouping() {
+        assert_eq!(evaluate("1e3+1"), Some(1001.0));
+        assert_eq!(evaluate("1.5e-3*1000"), Some(1.5));
+        assert_eq!(evaluate("1_000_000+1"), Some(1_000_001.0));
+        assert_eq!(evaluate("1,2"), None);
+        assert_eq!(evaluate("1,00"), None);
+        assert_eq!(evaluate("1__000"), None);
+        assert_eq!(evaluate("1,000.5+0.5"), Some(1001.0));
+        // `2e` is 2 * e, not a broken exponent.
+        assert!((evaluate("2e").unwrap() - 2.0 * std::f64::consts::E).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hostile_input_is_bounded_not_a_crash() {
+        let deep = format!("{}1{}", "(".repeat(400), ")".repeat(400));
+        assert_eq!(evaluate(&deep), None);
+        let unary = format!("{}1", "-".repeat(400));
+        assert_eq!(evaluate(&unary), None);
+        let power = vec!["2"; 200].join("^");
+        assert_eq!(evaluate(&power), None);
+        let nested_fn = format!("{}1{}", "sqrt(".repeat(200), ")".repeat(200));
+        assert_eq!(evaluate(&nested_fn), None);
+        assert_eq!(evaluate(&"1+".repeat(1_000)), None);
+        // Reasonable nesting still works.
+        assert_eq!(evaluate("((((1+2))))*3"), Some(9.0));
+        assert_eq!(evaluate("--5"), Some(5.0));
+        assert_eq!(evaluate("171!"), None);
+        assert_eq!(evaluate("2.5!"), None);
+        assert_eq!(evaluate("(-1)!"), None);
+    }
+
+    #[test]
     fn rejects_non_math() {
         assert_eq!(evaluate("terminal"), None);
         assert_eq!(evaluate("2+"), None);
         assert_eq!(evaluate("1/0"), None);
         assert_eq!(evaluate(""), None);
+        assert_eq!(evaluate("2x"), None);
+        assert_eq!(evaluate("2 unknown"), None);
         assert!(!looks_like_math("2026"));
         assert!(!looks_like_math("crabby files"));
         assert!(looks_like_math("12*9"));
         assert!(looks_like_math("=12"));
+        assert!(!looks_like_math(&"1+".repeat(1_000)));
     }
 
     #[test]
@@ -269,5 +504,8 @@ mod tests {
         assert_eq!(format_result(5888.0), "5888");
         assert_eq!(format_result(0.5), "0.5");
         assert_eq!(format_result(1.0 / 3.0), "0.3333333333");
+        assert_eq!(format_result(-0.0), "0");
+        assert_eq!(format_result(f64::NAN), "not a number");
+        assert_eq!(format_result(f64::INFINITY), "infinity");
     }
 }

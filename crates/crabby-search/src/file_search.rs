@@ -252,7 +252,16 @@ impl IndexedFilesProvider {
         limit: usize,
         now_unix: i64,
     ) -> (Vec<FileSearchHit>, usize) {
-        let (hits, total) = self.index.search_ranked_limit(query, limit, now_unix);
+        // Bounded like every other query path: an agent or a
+        // pasted megabyte must not turn into unbounded index
+        // work. Limit clamps to 1..=1000.
+        let bounded: String = query
+            .chars()
+            .take(crate::model::MAX_SEARCH_QUERY_CHARS)
+            .collect();
+        let (hits, total) =
+            self.index
+                .search_ranked_limit(&bounded, limit.clamp(1, 1_000), now_unix);
         (
             hits.into_iter()
                 .map(|h| FileSearchHit {
@@ -302,9 +311,17 @@ impl IndexedFilesProvider {
         } else {
             "unknown".into()
         };
+        // Credential-named files are marked sensitive (agent
+        // reads mask them, execute is refused without the
+        // sensitive permission) and their content snippet is
+        // never put in the preview: a content search must not
+        // become a way to read a key file line by line.
+        let sensitive = crabby_agent_types::is_sensitive_file_name(&name);
         let mut body = vec![path.display().to_string()];
         if let Some(snippet) = snippet {
-            body.push(snippet.to_string());
+            if !sensitive {
+                body.push(snippet.to_string());
+            }
         }
         body.push(
             "Opening from the overlay needs Crabby Shell / CrabbyFiles integration; \
@@ -339,7 +356,7 @@ impl IndexedFilesProvider {
                     ("Modified".into(), modified),
                 ],
             },
-            sensitive: false,
+            sensitive,
             rank_hint: Some(rank_hint),
         }
     }
@@ -396,7 +413,11 @@ impl Provider for IndexedFilesProvider {
     }
     fn items(&self, query: &str) -> Vec<SearchItem> {
         let now = crate::now_unix();
-        let query = query.trim();
+        let bounded: String = query
+            .chars()
+            .take(crate::model::MAX_SEARCH_QUERY_CHARS)
+            .collect();
+        let query = bounded.trim();
         if query.is_empty() {
             // Most recently modified first, bounded: the empty
             // overlay is recents/suggestions, not a file dump.
@@ -454,6 +475,7 @@ impl Provider for IndexedFilesProvider {
                     let name = e.name();
                     query
                         .split_whitespace()
+                        .take(8)
                         .map(|t| fuzzy_score(t, &name).map(|(s, _)| s))
                         .collect::<Option<Vec<_>>>()
                         .map(|scores| (scores.iter().sum::<i32>() / 2 - 100, e))
@@ -565,6 +587,13 @@ impl SavedSearchStore {
         if query.chars().count() > 500 {
             return Err(SavedSearchError::QueryTooLong);
         }
+        // Control characters would corrupt the line format
+        // (a newline in a name forges extra saved searches).
+        if name.chars().any(|c| c.is_control() && c != '\t')
+            || query.chars().any(|c| c.is_control() && c != '\t')
+        {
+            return Err(SavedSearchError::EmptyName);
+        }
         if let Some(pos) = self
             .searches
             .iter()
@@ -620,7 +649,10 @@ impl SavedSearchStore {
     }
     pub fn deserialize(text: &str) -> SavedSearchStore {
         let mut store = SavedSearchStore::default();
-        for line in text.lines() {
+        // Bounded scan: a hostile store file cannot stall
+        // startup, and entries are held to the same length
+        // limits upsert enforces.
+        for line in text.lines().take(MAX_SAVED_SEARCHES * 4) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -635,7 +667,13 @@ impl SavedSearchStore {
             };
             let name = unescape(parts[0]);
             let query = unescape(parts[1]);
-            if name.trim().is_empty() || query.trim().is_empty() {
+            if name.trim().is_empty()
+                || query.trim().is_empty()
+                || name.chars().count() > 80
+                || query.chars().count() > 500
+                || name.chars().any(|c| c.is_control() && c != '\t')
+                || query.chars().any(|c| c.is_control() && c != '\t')
+            {
                 continue;
             }
             if store.get(&name).is_some() {
@@ -658,15 +696,39 @@ impl SavedSearchStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let tmp = path.with_extension("tmp");
+        // Unique temp sibling: `with_extension("tmp")` made
+        // `a.crabby` and `a.json` share one temp file and
+        // race. Same directory, so the rename stays atomic.
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "saved-searches".into());
+        let tmp = path.with_file_name(format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::write(&tmp, self.serialize())?;
-        std::fs::rename(&tmp, path)
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
     /// Missing file = empty store (first run), other IO errors
     /// are surfaced.
     pub fn load_or_empty(path: &Path) -> std::io::Result<SavedSearchStore> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Ok(Self::deserialize(&text)),
+        use std::io::Read;
+        // Bounded read (1 MiB is far past 200 max-length
+        // entries): a hostile or runaway file is truncated,
+        // and the partial last line fails validation.
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                let mut text = String::new();
+                file.take(1024 * 1024).read_to_string(&mut text)?;
+                Ok(Self::deserialize(&text))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
@@ -859,6 +921,57 @@ mod tests {
         let mut back = back;
         assert!(back.remove("fox notes\twith tab"));
         assert!(!back.remove("missing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn sensitive_files_marked_and_snippet_withheld() {
+        let dir = fixture("sensitive");
+        std::fs::write(dir.join("credentials.json"), b"{\"token\": \"foxsecret\"}").unwrap();
+        let cancel = AtomicBool::new(false);
+        let provider = IndexedFilesProvider::build(vec![dir.clone()], &|_| {}, &cancel).unwrap();
+        let items = provider.items("credentials");
+        let cred = items
+            .iter()
+            .find(|i| i.title == "credentials.json")
+            .expect("credential file is findable by name");
+        assert!(cred.sensitive, "credential-named file must be sensitive");
+        assert!(
+            cred.preview.body.iter().all(|b| !b.contains("foxsecret")),
+            "snippet must not leak credential content"
+        );
+        // Bounded search_files: absurd limit/query still answer.
+        let (hits, _total) =
+            provider.search_files(&"report ".repeat(500), usize::MAX, crate::now_unix());
+        assert!(hits.len() <= 1_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_search_hostile_store() {
+        let mut store = SavedSearchStore::default();
+        assert!(store.upsert("bad\nname", "ext:pdf", 0).is_err());
+        assert!(store.upsert("ok", "ext:pdf\nforged", 0).is_err());
+        // Over-long / forged lines in a store file are skipped,
+        // valid ones survive.
+        let long_name = "x".repeat(200);
+        let text = format!(
+            "# crabby-search saved searches v1\nGood\text:pdf\t1\t2\t3\n{long_name}\text:pdf\t1\t2\t3\nBad\t{}\t1\t2\t3\n",
+            "q".repeat(600)
+        );
+        let back = SavedSearchStore::deserialize(&text);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back.list()[0].name, "Good");
+        // Save leaves no temp file behind.
+        let dir = temp_dir("saved-atomic");
+        let path = dir.join("saved.crabby");
+        store.upsert("Recent PDFs", "ext:pdf", 1).unwrap();
+        store.save(&path).unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
