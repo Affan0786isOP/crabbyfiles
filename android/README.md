@@ -11,3 +11,11 @@ the JNI bridge itself is unit-tested on desktop.
 
 See [`docs/ANDROID.md`](../docs/ANDROID.md) for status, protocol
 summary, build steps once an SDK is available, and the TODO list.
+
+Source-level lockstep with the desktop core is checked statically
+(no SDK needed): `python3 android/check-android.py` pins the
+Kotlin protocol constants, Noise name/prologue, TXT keys, JNI
+surface, manifest permissions/deep link, and Gradle namespace
+against `crates/core/src/nearby.rs` and `crates/crabby-nearby-jni`.
+It does not prove the app compiles or interoperates — that still
+needs a Gradle build and a device.
