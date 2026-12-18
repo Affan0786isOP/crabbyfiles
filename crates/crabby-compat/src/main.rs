@@ -11,7 +11,10 @@ use crabby_compat::exec::{
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::classify_failure;
 use crabby_compat::lifecycle::observed_state;
-use crabby_compat::prefix::inspect_prefix;
+use crabby_compat::prefix::{
+    inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix, PrefixArch, PrefixKind,
+    PrefixPlan,
+};
 use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
 use crabby_compat::vm::{build_vm_plan, detect_qemu, HostCaps, SeamlessVmSpec};
@@ -25,7 +28,7 @@ use std::time::Duration;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>
+        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
   crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
@@ -93,6 +96,36 @@ fn outcome_exit_code(outcome: &crabby_compat::exec::ExecOutcome) -> ExitCode {
             None => ExitCode::from(1),
         },
         ExecOutcome::TimedOut { .. } => ExitCode::from(124),
+    }
+}
+
+/// Print a prefix create/delete plan. Plans are dry-run only:
+/// nothing here creates, initializes, or deletes a directory.
+fn print_prefix_plan(result: Result<PrefixPlan, Vec<String>>) -> ExitCode {
+    match result {
+        Ok(plan) => {
+            println!("path: {}", plan.path.display());
+            for step in &plan.steps {
+                println!("step: {step}");
+            }
+            if let Some(argv) = &plan.argv {
+                println!("argv (not executed): {}", argv.join(" "));
+            }
+            for (k, v) in &plan.env {
+                println!("env: {k}={v}");
+            }
+            for w in &plan.warnings {
+                println!("warning: {w}");
+            }
+            println!("dry run: nothing was created, initialized, or deleted");
+            ExitCode::SUCCESS
+        }
+        Err(errors) => {
+            for e in &errors {
+                eprintln!("refused: {e}");
+            }
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -545,8 +578,53 @@ fn main() -> ExitCode {
             }
         }
         Some("prefix") => {
-            if args.get(1).map(String::as_str) != Some("inspect") {
-                return usage();
+            match args.get(1).map(String::as_str) {
+                Some("plan-create") => {
+                    let (Some(base), Some(name)) = (args.get(2), args.get(3)) else {
+                        return usage();
+                    };
+                    let mut kind = PrefixKind::Wine;
+                    let mut arch = PrefixArch::Win64;
+                    for flag in &args[4..] {
+                        match flag.as_str() {
+                            "--proton" => kind = PrefixKind::ProtonCompatData,
+                            "--win32" => arch = PrefixArch::Win32,
+                            _ => return usage(),
+                        }
+                    }
+                    return print_prefix_plan(plan_create_prefix(
+                        &PathBuf::from(base),
+                        name,
+                        kind,
+                        arch,
+                        None,
+                    ));
+                }
+                Some("plan-delete") => {
+                    let Some(dir) = args.get(2) else {
+                        return usage();
+                    };
+                    if args.len() > 3 {
+                        return usage();
+                    }
+                    let path = PathBuf::from(dir);
+                    // Kind/arch come from inspection when known;
+                    // the plan's refusals do not depend on them.
+                    let got = inspect_prefix(&path);
+                    let entry = ManagedPrefix {
+                        id: "cli".into(),
+                        name: "cli".into(),
+                        path,
+                        kind: got.kind.unwrap_or(PrefixKind::Wine),
+                        arch: got.arch.unwrap_or(PrefixArch::Win64),
+                        runtime_id: None,
+                        created_unix: 0,
+                        last_used_unix: None,
+                    };
+                    return print_prefix_plan(plan_delete_prefix(&entry));
+                }
+                Some("inspect") => {}
+                _ => return usage(),
             }
             let Some(dir) = args.get(2) else {
                 return usage();

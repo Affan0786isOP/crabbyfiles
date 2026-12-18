@@ -2,7 +2,9 @@
 
 Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> | open <program> |
-prefix inspect <dir> | assoc decide <file> | image inspect <disk> |
+prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
+[--win32] | prefix plan-delete <dir> | assoc decide <file> |
+image inspect <disk> |
 profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 tools | run <program> [--execute] | vm-run [name] [--execute]`.
