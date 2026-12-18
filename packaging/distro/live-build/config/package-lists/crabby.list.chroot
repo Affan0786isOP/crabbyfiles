@@ -52,3 +52,50 @@ pipewire-pulse
 pipewire-alsa
 wireplumber
 alsa-utils
+# Privilege + install execution: the helper polkit policy is
+# staged in the image and helper_client pins /usr/bin/pkexec,
+# but neither the daemon nor pkexec shipped -- the auth_admin
+# prompt could never appear. cryptsetup is the LUKS tool the
+# installer/persistence plans name; efibootmgr is the argv
+# configgen generates; the bootloader packages match the three
+# choices the installer offers (GRUB UEFI/BIOS, systemd-boot);
+# dosfstools formats the ESP, e2fsprogs/btrfs-progs the two
+# RootFs choices. Presence only: real execution stays refused
+# until gates 3/5, function on hardware is unverified.
+polkitd
+pkexec
+cryptsetup
+efibootmgr
+grub-efi-amd64
+grub-pc
+systemd-boot-efi
+dosfstools
+e2fsprogs
+btrfs-progs
+# Update rollback: crabby-update apply requires a configured
+# snapshot tool (snapper or timeshift) or an explicit
+# --i-understand-no-snapshot override; shipping neither made
+# the override the only path. Configuration (snapper config /
+# timeshift.json) is installer/first-boot work still owed --
+# presence only, no snapshot has been taken or restored.
+snapper
+timeshift
+# Settings/quick-settings userspace the suite invokes by name:
+# pactl (quicksettings audio), udisksctl (disk manager mount
+# plans), upower (battery detail), rfkill (wifi/bluetooth
+# toggles), brightnessctl (brightness). nmcli/bluetoothctl/
+# wpctl/xrandr already ship via network-manager/bluez/
+# wireplumber/x11-xserver-utils above.
+pulseaudio-utils
+udisks2
+upower
+rfkill
+brightnessctl
+# Locale/keyboard/timezone application: first-boot and Settings
+# apply language, keymap and timezone choices through
+# localectl/timedatectl, which need locale data, keymap
+# configuration and tzdata behind them.
+locales
+keyboard-configuration
+console-setup
+tzdata
