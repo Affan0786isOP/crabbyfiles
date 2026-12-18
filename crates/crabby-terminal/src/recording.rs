@@ -121,47 +121,38 @@ fn sanitize_header(text: &str) -> String {
 }
 
 /// Remove OSC 52 sequences (clipboard set/query) from output
-/// being recorded. Handles both ST (`ESC \`) and BEL
+/// being recorded. Handles both ST (`ESC \\`) and BEL
 /// terminators; an unterminated OSC 52 at end of chunk is
 /// dropped from its start. Other OSC sequences pass through.
+///
+/// Implemented on the `crate::vt` scanner rather than a byte
+/// pattern, so variants a pattern misses — `OSC 52` with no
+/// `;Pc;Pd` body, an OSC 52 aborted by a following sequence —
+/// are still recognised as clipboard access and dropped. Scan
+/// limits are raised to the chunk size: recording caps are
+/// enforced by [`Recorder`], and scrubbing must never silently
+/// drop a tail just for being long.
 pub fn scrub_osc52(output: &str) -> String {
     let bytes = output.as_bytes();
+    let report = crate::vt::scan_with_limits(
+        bytes,
+        crate::vt::ScanLimits {
+            max_input_bytes: bytes.len(),
+            max_string_bytes: bytes.len(),
+            max_csi_param_bytes: bytes.len(),
+            max_sequences: bytes.len().saturating_add(1),
+        },
+    );
     let mut out = String::with_capacity(output.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b
-            && bytes.get(i + 1) == Some(&b']')
-            && bytes.get(i + 2) == Some(&b'5')
-            && bytes.get(i + 3) == Some(&b'2')
-            && bytes.get(i + 4) == Some(&b';')
-        {
-            // Skip to terminator: BEL, or ESC \.
-            let mut j = i + 5;
-            let mut terminated = false;
-            while j < bytes.len() {
-                if bytes[j] == 0x07 {
-                    j += 1;
-                    terminated = true;
-                    break;
-                }
-                if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
-                    j += 2;
-                    terminated = true;
-                    break;
-                }
-                j += 1;
-            }
-            if !terminated {
-                break; // drop the unterminated tail
-            }
-            i = j;
+    for sequence in &report.sequences {
+        if sequence.kind == crate::vt::SequenceKind::Clipboard {
             continue;
         }
-        // Copy one char (input is &str, so boundaries are safe
-        // if we advance by char length).
-        let ch_len = output[i..].chars().next().map_or(1, |c| c.len_utf8());
-        out.push_str(&output[i..i + ch_len]);
-        i += ch_len;
+        // Sequence boundaries are byte offsets into a &str the
+        // scanner only splits at ASCII introducers/terminators or
+        // UTF-8 boundaries, so lossy conversion is exact here; it
+        // also keeps this total if that ever changes.
+        out.push_str(&String::from_utf8_lossy(sequence.bytes(bytes)));
     }
     out
 }
@@ -667,6 +658,13 @@ mod tests {
             "\u{1b}]8;;https://example.com\u{1b}\\link"
         );
         assert_eq!(scrub_osc52("héllo 🦀"), "héllo 🦀");
+        // Variants a byte-pattern scrubber missed: no ;Pc;Pd body,
+        // and an OSC 52 aborted by a following sequence.
+        assert_eq!(scrub_osc52("a\u{1b}]52\u{07}b"), "ab");
+        assert_eq!(
+            scrub_osc52("a\u{1b}]52;c;partial\u{1b}[31mred"),
+            "a\u{1b}[31mred"
+        );
         let mut rec = recorder(InputPolicy::Omit);
         assert!(!rec.record_output(10_000, "\u{1b}]52;c;aGk=\u{07}"));
         assert!(rec.events().is_empty());
