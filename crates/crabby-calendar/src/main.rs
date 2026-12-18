@@ -740,7 +740,10 @@ struct CalDavForm {
     server_url: String,
     username: String,
     password: String,
-    /// 0 = server, 1 = username, 2 = password.
+    /// Leap-19 HTTP auth mode (Auto/Basic/Digest/Bearer).
+    auth_mode: DavAuthMode,
+    /// 0 = server, 1 = username, 3 = password/token
+    /// (2 = auth mode and 4 = local calendar are cyclers).
     field: usize,
     local_calendar_idx: usize,
 }
@@ -1157,22 +1160,24 @@ impl App {
     }
 
     fn open_caldav(&mut self) {
-        let (server_url, username, local_calendar_idx) = match &self.meta.caldav {
+        let (server_url, username, auth_mode, local_calendar_idx) = match &self.meta.caldav {
             Some(c) => (
                 c.server_url.clone(),
                 c.username.clone(),
+                DavAuthMode::parse(&c.auth_mode),
                 self.store
                     .calendars
                     .iter()
                     .position(|cal| cal.id == c.local_calendar_id)
                     .unwrap_or(0),
             ),
-            None => (String::new(), String::new(), 0),
+            None => (String::new(), String::new(), DavAuthMode::Auto, 0),
         };
         self.dialog = Some(Dialog::CalDav(CalDavForm {
             server_url,
             username,
             password: self.caldav_password.clone(),
+            auth_mode,
             field: 0,
             local_calendar_idx,
         }));
@@ -1231,6 +1236,7 @@ impl App {
             } else {
                 String::new()
             },
+            auth_mode: form.auth_mode.as_str().to_string(),
         });
         if !same_account {
             self.caldav_session = SyncSession::new();
@@ -1781,7 +1787,7 @@ impl App {
             }
             "caldav:password" => {
                 if let Some(Dialog::CalDav(form)) = &mut self.dialog {
-                    form.field = 2;
+                    form.field = 3;
                 }
                 true
             }
@@ -2112,7 +2118,7 @@ impl App {
             "caldav:password" => {
                 if let Some(Dialog::CalDav(form)) = &mut self.dialog {
                     form.password = text.chars().filter(|c| !c.is_control()).collect();
-                    form.field = 2;
+                    form.field = 3;
                     self.editing = true;
                 }
             }
@@ -2638,6 +2644,12 @@ impl App {
             }
             // ---- CalDAV ----
             "caldav:server" | "caldav:username" | "caldav:password" => self.sync_edit_focus(id),
+            "caldav:auth-mode" => {
+                if let Some(Dialog::CalDav(form)) = &mut self.dialog {
+                    form.auth_mode = form.auth_mode.next();
+                }
+                self.editing = false;
+            }
             "caldav:local-calendar" => {
                 let n = self.store.calendars.len().max(1);
                 if let Some(Dialog::CalDav(form)) = &mut self.dialog {
@@ -2789,7 +2801,7 @@ fn search_results_rect(l: &Layout, count: usize) -> Rect {
 fn dialog_rect(w: f32, h: f32, app: &App) -> Rect {
     let (dw, dh) = match app.dialog {
         Some(Dialog::New(_)) => (560.0, 740.0),
-        Some(Dialog::CalDav(_)) => (560.0, 540.0),
+        Some(Dialog::CalDav(_)) => (560.0, 584.0),
         Some(Dialog::Calendar(_)) => (480.0, 440.0),
         _ => (520.0, 500.0),
     };
@@ -2880,17 +2892,19 @@ fn detail_button_rects(
     out
 }
 
-/// CalDAV dialog geometry: fields (server, username,
-/// password, local calendar) + buttons (cancel, save, sync)
-/// + conflict buttons (keep mine, keep server, keep both).
-fn caldav_rects(r: Rect) -> ([Rect; 4], [Rect; 3], [Rect; 3]) {
+/// CalDAV dialog geometry: fields (server, username, auth
+/// mode, password/token, local calendar) + buttons (cancel,
+/// save, sync) + conflict buttons (keep mine, keep server,
+/// keep both).
+fn caldav_rects(r: Rect) -> ([Rect; 5], [Rect; 3], [Rect; 3]) {
     let x = r.x() + 28.0;
     let w = r.width() - 56.0;
     let fields = [
-        Rect::new(x, r.y() + 96.0, w, 40.0),
-        Rect::new(x, r.y() + 160.0, w, 40.0),
-        Rect::new(x, r.y() + 224.0, w, 40.0),
-        Rect::new(x, r.y() + 288.0, w, 40.0),
+        Rect::new(x, r.y() + 92.0, w, 40.0),
+        Rect::new(x, r.y() + 148.0, w, 40.0),
+        Rect::new(x, r.y() + 204.0, w, 40.0),
+        Rect::new(x, r.y() + 260.0, w, 40.0),
+        Rect::new(x, r.y() + 316.0, w, 40.0),
     ];
     let y = r.bottom() - 58.0;
     let buttons = [
@@ -2898,7 +2912,7 @@ fn caldav_rects(r: Rect) -> ([Rect; 4], [Rect; 3], [Rect; 3]) {
         Rect::new(r.right() - 28.0 - 150.0 - 12.0 - 104.0, y, 104.0, 38.0),
         Rect::new(r.right() - 28.0 - 150.0, y, 150.0, 38.0),
     ];
-    let cy = r.y() + 404.0;
+    let cy = r.y() + 428.0;
     let bw = (w - 20.0) / 3.0;
     let conflicts = [
         Rect::new(x, cy, bw, 36.0),
@@ -5832,7 +5846,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             text.draw(
                 p,
-                app.locale.caldav_https_hint,
+                if form.auth_mode.secret_is_token() {
+                    "HTTPS only. OAuth token is held for this session, never stored."
+                } else {
+                    app.locale.caldav_https_hint
+                },
                 r.x() + 28.0,
                 r.y() + 66.0,
                 12.5,
@@ -5845,6 +5863,16 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 .get(form.local_calendar_idx % app.store.calendars.len().max(1))
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| app.locale.none_paren.into());
+            let secret_label = if form.auth_mode.secret_is_token() {
+                "OAuth access token"
+            } else {
+                app.locale.password_label
+            };
+            let secret_hint = if form.auth_mode.secret_is_token() {
+                "session only, never stored"
+            } else {
+                app.locale.app_password_hint
+            };
             let rows: Vec<(&str, String, &str)> = vec![
                 (
                     app.locale.server_label,
@@ -5856,10 +5884,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     form.username.clone(),
                     "you@example.com",
                 ),
+                ("Authentication", form.auth_mode.label().to_string(), ""),
                 (
-                    app.locale.password_label,
+                    secret_label,
                     "\u{2022}".repeat(form.password.chars().count()),
-                    app.locale.app_password_hint,
+                    secret_hint,
                 ),
                 (app.locale.local_calendar_label, cal_name, ""),
             ];
@@ -5891,7 +5920,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         t.text,
                     );
                 }
-                if i == 3 {
+                if i == 2 || i == 4 {
                     chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
                 }
             }
@@ -5909,7 +5938,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 p,
                 &text.fit(&state_line, 12.5, r.width() - 56.0),
                 r.x() + 28.0,
-                r.y() + 356.0,
+                r.y() + 376.0,
                 12.5,
                 t.text_muted,
             );
@@ -5923,7 +5952,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         r.width() - 56.0,
                     ),
                     r.x() + 28.0,
-                    r.y() + 384.0,
+                    r.y() + 404.0,
                     12.5,
                     t.danger,
                 );
@@ -5939,7 +5968,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     p,
                     app.locale.discovery_hint,
                     r.x() + 28.0,
-                    r.y() + 384.0,
+                    r.y() + 404.0,
                     12.0,
                     t.text_muted,
                 );
@@ -5947,7 +5976,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     p,
                     app.locale.conflicts_hint,
                     r.x() + 28.0,
-                    r.y() + 404.0,
+                    r.y() + 424.0,
                     12.0,
                     t.text_muted,
                 );
@@ -5979,9 +6008,19 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     "caldav:username",
                     field_meta(format!("{}: {}", app.locale.username_label, form.username)),
                 );
-                // Never put the password itself in the tree.
                 app.hits.push_semantic(
                     fields[2],
+                    "caldav:auth-mode",
+                    HitMeta::button(app.locale.fill(
+                        app.locale.activate_to_change_template,
+                        &[&format!("Authentication: {}", form.auth_mode.label())],
+                    ))
+                    .group(app.locale.caldav_fields)
+                    .disabled(blocked),
+                );
+                // Never put the password itself in the tree.
+                app.hits.push_semantic(
+                    fields[3],
                     "caldav:password",
                     field_meta(app.locale.fill(
                         app.locale.password_entered_template,
@@ -5989,13 +6028,13 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     )),
                 );
                 app.hits.push_semantic(
-                    fields[3],
+                    fields[4],
                     "caldav:local-calendar",
                     HitMeta::button(app.locale.fill(
                         app.locale.activate_to_change_template,
                         &[&format!(
                             "{}: {}",
-                            app.locale.local_calendar_label, rows[3].1
+                            app.locale.local_calendar_label, rows[4].1
                         )],
                     ))
                     .group(app.locale.caldav_fields)
@@ -6220,12 +6259,14 @@ so screenshots never show your events). With --ics alone it
 imports that calendar in memory; with --ics and --store (or
 the default store via --store) the import merges into the
 store, de-duplicated by UID, and persists. CalDAV sync is
-configured in the window (Sync card); the password is held
-for the session only, or read from CRABBY_CALDAV_PASSWORD.
+configured in the window (Sync card; auth Auto/Basic/Digest/
+Bearer); the password/token is held for the session only, or
+read from CRABBY_CALDAV_PASSWORD.
 Multiple calendars export as out-<calendar-id>.ics files.
 Env: CRABBY_CAL_THEME, CRABBY_CAL_RENDER, CRABBY_CAL_VIEW,
 CRABBY_LOCALE (UI language, --locale overrides it).
 CRABBY_CAL_RENDER_STATE=a11y-focus renders keyboard focus;
+caldav-auth renders the CalDAV auth-mode dialog;
 detail-invite renders an event with attendees (Invite via
 Crabby Mail) for screenshots. Scheduling replies and
 invitations are handed to Crabby Mail (Scheduling replies
@@ -6919,6 +6960,19 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
                 "Invite attendees via Crabby Mail (screenshot demo, nothing is sent).".into();
         }
     }
+    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("caldav-auth") {
+        // CalDAV dialog with the Leap-19 auth-mode row.
+        // Demo values only; nothing is contacted.
+        app.dialog = Some(Dialog::CalDav(CalDavForm {
+            server_url: "https://dav.example.com/".into(),
+            username: "ada@example.com".into(),
+            password: "demo-password".into(),
+            auth_mode: DavAuthMode::Digest,
+            field: 0,
+            local_calendar_idx: 0,
+        }));
+        app.status = "CalDAV authentication modes (screenshot demo, nothing is contacted).".into();
+    }
     if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("a11y-focus") {
         app.status = "Focus: New event (Tab moves)".into();
         // Warm draw registers the controls; Tab through to
@@ -7180,7 +7234,14 @@ fn main() {
                         form.field = (form.field + 1) % 9;
                     }
                     Some(Dialog::CalDav(form)) => {
-                        form.field = (form.field + 1) % 3;
+                        // Text fields only: server -> username
+                        // -> password/token (auth mode and
+                        // local calendar are click/AT cyclers).
+                        form.field = match form.field {
+                            0 => 1,
+                            1 => 3,
+                            _ => 0,
+                        };
                     }
                     _ => dirty = false,
                 },

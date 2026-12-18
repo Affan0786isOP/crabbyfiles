@@ -6836,7 +6836,7 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
         note_y += 19.0;
     }
-    let limits = "Password/app-password or OAuth (XOAUTH2) auth over TLS. Credentials go to \
+    let limits = "Password/app-password (PLAIN/CRAM-MD5) or OAuth (OAUTHBEARER/XOAUTH2) auth over TLS. Credentials go to \
                   the OS keychain only when remembered above, never to the mailbox file. \
                   IDLE push, incremental sync, Sent APPEND and draft upload are wired.";
     for line in text.wrap(limits, 12.0, card.width() - 56.0).iter().take(2) {

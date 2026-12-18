@@ -1668,6 +1668,17 @@ app, the testing still owed before the app can be called done.
       next connection; fixture/socket evidence. Live guest
       reconnect across snapshot revert still owed (item
       above)
+- [x] Managed guest channel bridge (`vm guest
+      <registry> <name> plan|status|serve`, 2026-12-18,
+      glint): resolves the saved spec's guest-agent socket
+      and clipboard policy (`--no-clipboard` honoured, raw
+      serve cannot), status probes without connecting
+      (absent/present/regular-file/symlink, victims
+      intact), serve dry-run default and executed serve
+      against the real `guest-agent client` over the saved
+      socket; strict rc2 args, no-socket spec refused with
+      remedy. Fixture/socket evidence; live guest item
+      above still owed
 
 ## Chief Leap-14 bundles + integration catalog wiring (2026-12-18, catalog 674 bundle -> 691 union)
 - [ ] Explorer Leap-14 transfer planner: transfer dialog

@@ -67,8 +67,9 @@ pub use lint::{
     LintSeverity, MAX_LINT_BLOCKS, MAX_LINT_CHARS, MAX_LINT_FINDINGS, MAX_LINT_POLICY_TEXT_BYTES,
 };
 pub use pivot::{
-    build_pivot, pivot_from_sheet, PivotAgg, PivotCell, PivotError, PivotRow, PivotSort, PivotSpec,
-    PivotTable, BLANK_LABEL, MAX_PIVOT_COLS, MAX_PIVOT_GROUPS, MAX_PIVOT_ROWS, OTHER_LABEL,
+    build_pivot, pivot_from_sheet, CalculatedField, DateGroup, PivotAgg, PivotCell, PivotError,
+    PivotRow, PivotSort, PivotSpec, PivotTable, BLANK_LABEL, MAX_CALC_FORMULA_CHARS,
+    MAX_CALC_NODES, MAX_PIVOT_COLS, MAX_PIVOT_GROUPS, MAX_PIVOT_ROWS, OTHER_LABEL,
 };
 pub use sheet::{
     unix_to_excel_serial, valid_defined_name, AutoFilter, CellAddr, CellFormat, CellValue, CfKind,

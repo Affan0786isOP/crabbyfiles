@@ -354,9 +354,20 @@ external dependencies, no telemetry):
   non-numeric values counted and reported rather than
   coerced, text + CSV renderings, and `pivot_from_sheet`
   over a live rectangle (formulas contribute evaluated
-  values). Still owed: in-window pivot builder GUI,
-  XLSX/ODS pivotTable parts, calculated fields, date
-  grouping.
+  values). Leap-23 adds date grouping (row/column field
+  of ISO date/datetime text or Excel serials grouped by
+  year/quarter/month/ISO week/day, grouped-label filters,
+  non-dates kept under their own label and counted,
+  blanks stay `(blank)`) and calculated value fields
+  (arithmetic over `[Field]` bucket sums with comparisons
+  and ABS/SQRT/MIN/MAX/ROUND/lazy IF, Excel semantics;
+  undefined buckets blank and counted, unknown/ambiguous
+  fields refuse). Still owed: in-window pivot builder GUI
+  and XLSX/ODS pivotTable parts; calculated fields are a
+  single value field (no extra calculated columns beside a
+  plain aggregate, no calculated items), and date grouping
+  has no start/end range or multi-level auto-expansion
+  (group two fields explicitly for year+month).
 - **BOS refill depth (2026-12-18)**: Sheets gained the math/
   trig/text/info family (SIN..ATANH, EXP/LN/LOG/LOG10,
   DEGREES/RADIANS, EVEN/ODD/MROUND/QUOTIENT/CEILING.MATH/
@@ -420,7 +431,7 @@ external dependencies, no telemetry):
   all conditional formatting; icon glyphs are bucket
   shapes, not Excel's artwork; agent/bus verbs still owed.
 
-- **Leap-22 data validation**: whole/decimal/date/time/
+- **Leap-23 data validation**: whole/decimal/date/time/
   text-length comparison rules (formula operands relative
   to the rule top-left), fixed and range-sourced list
   rules, and custom-formula rules, with allow-blank,
