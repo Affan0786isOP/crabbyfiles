@@ -65,7 +65,7 @@ pub use gaming::{
 };
 pub use guest_agent::{
     decode_frame, decode_stream, encode_message, AgentMessage, AgentSession, ClipboardFormat,
-    SessionState,
+    SessionState, MAX_STREAM_MESSAGES,
 };
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
