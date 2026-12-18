@@ -2952,6 +2952,7 @@ struct Args {
     install_probe_root: Option<String>,
     install_probe_token: Option<String>,
     sandbox_digest: Option<String>,
+    journal_status: Option<String>,
     demo: bool,
     probed: bool,
     help: bool,
@@ -2990,6 +2991,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
         install_probe_root: None,
         install_probe_token: None,
         sandbox_digest: None,
+        journal_status: None,
         demo: false,
         probed: false,
         help: false,
@@ -3014,6 +3016,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
             "--probe-hardware" => Some("--probe-hardware"),
             "--sandbox-image" => Some("--sandbox-image"),
             "--sandbox-digest" => Some("--sandbox-digest"),
+            "--journal-status" => Some("--journal-status"),
             "--write-install-probe-token" => Some("--write-install-probe-token"),
             "--demo" => Some("--demo"),
             "--probed" => Some("--probed"),
@@ -3053,6 +3056,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
             "--probe-hardware" => a.probe_hardware = true,
             "--sandbox-image" => a.sandbox_image = Some(value(&mut it, "--sandbox-image")?),
             "--sandbox-digest" => a.sandbox_digest = Some(value(&mut it, "--sandbox-digest")?),
+            "--journal-status" => a.journal_status = Some(value(&mut it, "--journal-status")?),
             "--write-install-probe-token" => {
                 a.install_probe_root = Some(value(&mut it, "--write-install-probe-token")?);
                 a.install_probe_token = Some(value(&mut it, "--write-install-probe-token")?);
@@ -3101,6 +3105,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
         ("--probe-requirements", a.probe_requirements),
         ("--probe-hardware", a.probe_hardware),
         ("--sandbox-image", a.sandbox_image.is_some()),
+        ("--journal-status", a.journal_status.is_some()),
         (
             "--write-install-probe-token",
             a.install_probe_root.is_some(),
@@ -3186,6 +3191,7 @@ mod cli_tests {
         .is_ok());
         assert!(parse(&["--first-boot", "--fb-step", "appearance"]).is_ok());
         assert!(parse(&["--demo"]).is_ok());
+        assert!(parse(&["--journal-status", "journal.txt"]).is_ok());
     }
 
     #[test]
@@ -3213,6 +3219,10 @@ mod cli_tests {
             vec!["--bogus"],
             vec!["--sandbox-image", ""],
             vec!["--render", "-x.png"],
+            vec!["--journal-status", "a", "--journal-status", "b"],
+            vec!["--journal-status"],
+            vec!["--journal-status", "--probe-disks"],
+            vec!["--journal-status", ""],
         ] {
             assert!(parse(&v).is_err(), "{v:?}");
         }
@@ -3267,6 +3277,9 @@ mod cli_tests {
             vec!["--demo", "--probed"],
             vec!["--first-boot", "--step", "welcome"],
             vec!["--help", "--probe-disks"],
+            vec!["--journal-status", "j", "--probe-disks"],
+            vec!["--journal-status", "j", "--theme", "dark"],
+            vec!["--journal-status", "j", "--json"],
         ] {
             assert!(parse(&v).is_err(), "{v:?}");
         }
@@ -3294,6 +3307,10 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --probe-disks [--json]  (read-only disk probe + target verdicts)
        crabby-installer --probe-requirements  (real RAM/firmware/network/power checks)
        crabby-installer --probe-hardware  (PCI storage/network/display driver inventory)
+       crabby-installer --journal-status PATH
+                        (read-only interrupted-install recovery
+                        journal: recorded plan/target/job phases
+                        plus recovery verdict; writes nothing)
        crabby-installer --sandbox-image IMG --sandbox-digest HEX
                         (apply sealed demo plan layout to a pre-sized regular
                         file only; inert metadata, devices/symlinks refused)
@@ -3937,6 +3954,68 @@ fn run_a11y_tree_cli(args: &[String]) -> i32 {
     0
 }
 
+/// Read-only interrupted-install recovery journal status
+/// (`install_journal` module): load the journal at `path`,
+/// print what it records, and classify recovery from those
+/// recorded facts alone. Nothing is written, probed or
+/// resumed; a load error leaves the file untouched.
+/// Exit codes: 0 journal read (whatever the verdict),
+/// 1 load failure. Usage errors never reach here — the
+/// strict parser refuses them with rc2 in `main`.
+fn run_journal_status_cli(path: &str) -> i32 {
+    use crabby_installer::install_journal::{
+        classify, verdict_summary, InstallJournal, RecoveryFacts,
+    };
+    let journal = match InstallJournal::load(std::path::Path::new(path)) {
+        Ok(journal) => journal,
+        Err(e) => {
+            eprintln!("crabby-installer: cannot read install journal {path}: {e}");
+            return 1;
+        }
+    };
+    println!("manifest digest: {}", journal.manifest_digest);
+    println!("disk device: {}", journal.disk_device);
+    if journal.disk_serial.is_empty() {
+        println!("disk serial: unprobed");
+    } else {
+        println!("disk serial: {}", journal.disk_serial);
+    }
+    println!("mode: {}", journal.mode);
+    println!("journal phase: {:?}", journal.phase);
+    for (i, job) in journal.jobs.iter().enumerate() {
+        println!(
+            "job {i} {} destructive={} phase={:?}",
+            job.module, job.destructive, job.phase
+        );
+    }
+    if let Some(code) = &journal.failure_code {
+        println!("failure_code: {code}");
+    }
+    // This mode does not re-probe the target, so it must not
+    // present an unprobed identity as a mismatch: when the
+    // journal sealed a serial, classify against that recorded
+    // value (labelled as trusted, not re-probed) so the
+    // verdict reflects recorded progress. A real recovery
+    // flow re-probes and passes the probed serial instead;
+    // a mismatch there refuses (see docs/DISTRO_HELPER.md).
+    let disk_serial = if journal.disk_serial.is_empty() {
+        None
+    } else {
+        println!("identity: not re-probed (journal values trusted for classification)");
+        Some(journal.disk_serial.clone())
+    };
+    let verdict = classify(
+        &journal,
+        &RecoveryFacts {
+            manifest_digest: None,
+            disk_serial,
+            target_present: true,
+        },
+    );
+    println!("verdict: {}", verdict_summary(&verdict));
+    0
+}
+
 fn main() {
     let raw = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
@@ -3971,6 +4050,9 @@ fn main() {
     if args.help {
         print!("{HELP}");
         return;
+    }
+    if let Some(path) = &args.journal_status {
+        std::process::exit(run_journal_status_cli(path));
     }
     if args.dry_run_plan {
         let mut state = InstallerState::demo();
