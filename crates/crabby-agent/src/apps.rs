@@ -5335,8 +5335,8 @@ mod catalog_pin_tests {
             "paint.wand_probe",
             // Paint Leap-6 pro-tools reads (663 + 4 = 667)
             // + Text Editor Leap-5/6 body reads (667 + 7
-            // = 674 bundle; + list_redacted + 13 main verbs
-            // since bundle base = 688 union pin below),
+            // = 674 bundle; + list_redacted + 16 main verbs
+            // since bundle base = 691 union pin below),
             // facade verbs wired with real dispatch/schema.
             "paint.seam_score",
             "paint.measure",
@@ -5364,5 +5364,5 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 688; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 13 verbs landed on main since bundle base (6 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 688 union)
+    const CATALOG_PIN: usize = 691; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
 }

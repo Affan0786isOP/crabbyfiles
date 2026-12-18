@@ -148,8 +148,8 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 
 Workspace: **51 crates** (50 workspace + quarantined tls-rustls),
 **2,112 screenshots** in `screenshots/`, agent registry at
-**688 typed actions** (674 Leap-14/Paint/Text Editor
-bundle + `notifications.list_redacted` + 13 verbs landed
+**691 typed actions** (674 Leap-14/Paint/Text Editor
+bundle + `notifications.list_redacted` + 16 verbs landed
 on `main` since the bundle base, re-measured 2026-12-18,
 `packaging/check-release-facts.py` green; latest published
 release is still v0.1.3, v0.2.0 in development). Earlier

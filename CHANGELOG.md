@@ -95,8 +95,8 @@ version (currently 0.2.0, pre-release; packaging prep on
   (which had gained 6 facade verbs since the bundle base
   and a browser `service_workers` clear-data field the
   agent initializer had not caught up with, fixed here):
-  catalog pin **688** dispatchable verbs (674 bundle +
-  list_redacted + 13 main verbs since the bundle base,
+  catalog pin **691** dispatchable verbs (674 bundle +
+  list_redacted + 16 main verbs since the bundle base,
   incl. wiring the 7 facade verbs main had added without
   adapter rows: browser service-worker list/unregister,
   calendar presence day-brief/focus-audit/OOO-conflicts/

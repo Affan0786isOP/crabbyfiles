@@ -1526,7 +1526,7 @@ app, the testing still owed before the app can be called done.
       remaining seam (X11 + Wayland enumerators landed, see
       below)
 
-## Chief Leap-14 bundles + integration catalog wiring (2026-12-18, catalog 674 bundle -> 688 union)
+## Chief Leap-14 bundles + integration catalog wiring (2026-12-18, catalog 674 bundle -> 691 union)
 - [ ] Explorer Leap-14 transfer planner: transfer dialog
       Light/Dark/Glass screenshots (conflict rows,
       worker lanes, ETAs, verification plan, blocked/
@@ -1582,7 +1582,7 @@ app, the testing still owed before the app can be called done.
       wiring proof on a real canvas (probe preview matches
       the confirmed fill region exactly, stats match the
       histogram surface)
-- [ ] Integration catalog wiring (688 union): agent-host GUI/MCP
+- [ ] Integration catalog wiring (691 union): agent-host GUI/MCP
       discovery of the 18 Leap-14/Paint verbs plus the
       4 Paint pro-tools and 7 Text Editor body reads with real
       grants (readonly excludes sensitive outbox/series-
