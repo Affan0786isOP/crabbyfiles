@@ -161,6 +161,10 @@ guest-agent check <capture.bin>`.
   foreign/missing/shallow targets are refused, and symlinks
   inside the tree are unlinked, never followed. Evidence is
   fixture trees only; no real user prefix has been deleted.
+- Disk-image creation is planning only (`image create`, dry-run:
+  qcow2/raw, size bounds, no-overwrite/mislabelled-extension
+  refusals; nothing is created). No ISO download, Windows
+  licensing, or guest-agent communication. Snapshot reconciliation against a
 - No disk-image creation, ISO download, or Windows licensing.
   The guest-agent *protocol* exists (`guest_agent.rs`:
   length-prefixed capped framing, versioned hello/capability
