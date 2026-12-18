@@ -94,9 +94,9 @@ def check(cond, msg):
         FAILURES.append(msg)
 
 
-def run(cmd, env=None, cwd=ROOT):
+def run(cmd, env=None, cwd=ROOT, timeout=None):
     return subprocess.run(cmd, cwd=cwd, env=env, text=True,
-                          capture_output=True)
+                          capture_output=True, timeout=timeout)
 
 
 def catalog():
@@ -501,6 +501,29 @@ def test_checker(rows, tmp):
     drift_src = (ROOT / "packaging/distro/check-doc-drift.py").read_text()
     check("O_NONBLOCK" in drift_src and "S_ISREG" in drift_src,
           "check-doc-drift reads stay non-blocking regular-file")
+    # Shell-level grep/awk/cp reads in validate-distro are covered
+    # by the checked-tree preflight: a fifo package list must
+    # refuse fail-closed, never hang the validator.
+    check("checked-tree preflight" in validate_src
+          and "refusing non-regular checked-tree file" in validate_src,
+          "validate-distro checked-tree preflight present")
+    preflight_fixture = tmp / "preflight-fixture"
+    shutil.copytree(ROOT / "packaging/distro",
+                    preflight_fixture / "packaging/distro")
+    shutil.copy(ROOT / "packaging/suite-apps.tsv",
+                preflight_fixture / "packaging/suite-apps.tsv")
+    fifo_pkglist = (preflight_fixture / "packaging/distro/live-build"
+                    / "config/package-lists/crabby.list.chroot")
+    fifo_pkglist.unlink()
+    os.mkfifo(fifo_pkglist)
+    proc = subprocess.run(["sh", "packaging/distro/validate-distro.sh"],
+                          cwd=preflight_fixture, text=True,
+                          capture_output=True, timeout=30)
+    check(proc.returncode == 1
+          and "refusing non-regular checked-tree file" in proc.stderr,
+          "validate-distro refuses fifo package list without hanging"
+          + ("" if proc.returncode == 1 else
+             f"\n{proc.stdout}\n{proc.stderr}"))
 
     # Negative fixture: only what the checker reads.
     fixture = tmp / "fixture"
@@ -810,6 +833,66 @@ def test_linux(rows, tmp):
           {"files", "widgets"},
           "linux: selective uninstall prunes the manifest")
 
+    # Bounded input reads: a fifo catalog must not hang the
+    # installer (even --help, which must not touch the tree),
+    # and a fifo/oversized manifest must refuse before anything
+    # is installed or removed.
+    cat_fix = tmp / "catalog-fixture"
+    (cat_fix / "packaging/linux").mkdir(parents=True)
+    shutil.copy(ROOT / "packaging/linux/install.sh",
+                cat_fix / "packaging/linux/install.sh")
+    os.mkfifo(cat_fix / "packaging/suite-apps.tsv")
+    cat_install = ["bash",
+                   str(cat_fix / "packaging/linux/install.sh")]
+    try:
+        proc = run(cat_install + ["--help"], env=env2, timeout=10)
+        check(proc.returncode == 0,
+              "linux: --help works with a fifo catalog")
+        proc = run(cat_install + ["--list-apps"], env=env2,
+                   timeout=10)
+        check(proc.returncode != 0 and "catalog" in proc.stderr,
+              "linux: fifo catalog refused without hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "linux: fifo catalog refused without hanging")
+    (cat_fix / "packaging/suite-apps.tsv").unlink()
+    (cat_fix / "packaging/suite-apps.tsv").write_bytes(
+        b"x" * (262144 + 1))
+    proc = run(cat_install + ["--list-apps"], env=env2, timeout=10)
+    check(proc.returncode != 0 and "catalog" in proc.stderr,
+          "linux: oversized catalog refused whole")
+
+    for label, plant in (("fifo", None), ("oversized", b"x" * 65537)):
+        man_prefix = tmp / f"manifest-{label}-prefix"
+        man_dir = man_prefix / "share/crabbyfiles"
+        man_dir.mkdir(parents=True)
+        if plant is None:
+            os.mkfifo(man_dir / "installed-apps.txt")
+        else:
+            (man_dir / "installed-apps.txt").write_bytes(plant)
+        try:
+            proc = run(install + [f"--bin-dir={bins}",
+                                  str(bins / "crabbyfiles")],
+                       env=dict(os.environ,
+                                CRABBY_PREFIX=str(man_prefix)),
+                       timeout=10)
+            check(proc.returncode != 0
+                  and not (man_prefix / "bin/crabbyfiles").exists(),
+                  f"linux: {label} manifest refused, "
+                  "nothing installed")
+        except subprocess.TimeoutExpired:
+            check(False, f"linux: {label} manifest refused, "
+                         "nothing installed")
+    # Selective uninstall with an oversized manifest refuses
+    # before removing the selection (terminal+widgets remain
+    # installed in the spaced prefix above).
+    space_manifest.write_bytes(b"x" * 65537)
+    proc = run(install + ["--uninstall", "--apps=widgets"],
+               env=space_env, timeout=10)
+    check(proc.returncode != 0
+          and (space_prefix / "bin/crabby-widgets").exists(),
+          "linux: oversized manifest refuses selective "
+          "uninstall before removal")
+
 
 def test_macos(rows, tmp):
     bins = tmp / "mac-bin"
@@ -879,6 +962,80 @@ def test_macos(rows, tmp):
     check((victim / "CrabbyFiles.app/keep.txt").read_text() == "keep\n",
           "macos: symlinked --out victim bundle intact")
 
+    # Bounded reads: a fifo catalog/Cargo.toml/icon in the tree
+    # must refuse, never hang the packager; an oversize catalog
+    # refuses whole; --help never touches the tree.
+    fix = tmp / "mac-bound-fixture"
+    (fix / "packaging/macos").mkdir(parents=True)
+    for name in ("make-app.sh", "Info.plist", "Info-suite.plist.in"):
+        shutil.copy(ROOT / "packaging/macos" / name,
+                    fix / "packaging/macos" / name)
+    shutil.copy(ROOT / "packaging/suite-apps.tsv",
+                fix / "packaging/suite-apps.tsv")
+    (fix / "crates/app").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/app/Cargo.toml",
+                fix / "crates/app/Cargo.toml")
+    shutil.copy(ROOT / "LICENSE", fix / "LICENSE")
+    shutil.copytree(ROOT / "assets/icons", fix / "assets/icons")
+    (fix / "brand/logo").mkdir(parents=True)
+    shutil.copy(ROOT / "brand/logo/crabbyfiles-icon-1024.png",
+                fix / "brand/logo/crabbyfiles-icon-1024.png")
+    stub = fix / "crabbyfiles"
+    stub.write_text("#!/bin/sh\nexit 0\n")
+    stub.chmod(0o755)
+    script = str(fix / "packaging/macos/make-app.sh")
+
+    def run_bound(args):
+        try:
+            return subprocess.run(["sh", script, *args], text=True,
+                                  capture_output=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            return None
+
+    catalog_path = fix / "packaging/suite-apps.tsv"
+    catalog_bytes = catalog_path.read_bytes()
+    catalog_path.unlink()
+    os.mkfifo(catalog_path)
+    proc = run_bound([str(stub), f"--out={tmp}/mac-bound-out"])
+    check(proc is not None and proc.returncode == 1
+          and "not a regular file" in proc.stderr,
+          "macos: fifo catalog refused, no hang")
+    catalog_path.unlink()
+    catalog_path.write_bytes(catalog_bytes + b"#" * 262144)
+    proc = run_bound([str(stub), f"--out={tmp}/mac-bound-out"])
+    check(proc is not None and proc.returncode == 1
+          and "exceeds 262144 bytes" in proc.stderr,
+          "macos: oversize catalog refused whole")
+    catalog_path.write_bytes(catalog_bytes)
+    cargo_path = fix / "crates/app/Cargo.toml"
+    cargo_bytes = cargo_path.read_bytes()
+    cargo_path.unlink()
+    os.mkfifo(cargo_path)
+    proc = run_bound(["--help"])
+    check(proc is not None and proc.returncode == 0,
+          "macos: --help works with fifo Cargo.toml")
+    proc = run_bound([str(stub), f"--out={tmp}/mac-bound-out"])
+    check(proc is not None and proc.returncode == 1
+          and "not a regular file" in proc.stderr,
+          "macos: fifo Cargo.toml refused, no hang")
+    cargo_path.unlink()
+    cargo_path.write_bytes(cargo_bytes)
+    icon_path = fix / "assets/icons/crabbyfiles-512.png"
+    icon_bytes = icon_path.read_bytes()
+    icon_path.unlink()
+    os.mkfifo(icon_path)
+    proc = run_bound([str(stub), f"--out={tmp}/mac-bound-out"])
+    check(proc is not None and proc.returncode != 0
+          and "not a regular file" in proc.stderr,
+          "macos: fifo icon refused, no hang")
+    icon_path.unlink()
+    icon_path.write_bytes(icon_bytes)
+    proc = run_bound([str(stub), f"--out={tmp}/mac-bound-out"])
+    check(proc is not None and proc.returncode == 0
+          and (tmp / "mac-bound-out/CrabbyFiles.app/Contents/Resources"
+               / "crabbyfiles.icns").is_file(),
+          "macos: plain fixture tree builds with icns")
+
 
 
 def test_portable_zips(rows, tmp):
@@ -891,6 +1048,9 @@ def test_portable_zips(rows, tmp):
     shutil.copytree(ROOT / "packaging/windows", fix / "packaging/windows",
                     ignore=shutil.ignore_patterns("msix", "store-listing",
                                                   "winget"))
+    (fix / "packaging/linux").mkdir(parents=True)
+    shutil.copy(ROOT / "packaging/linux/package-zip.sh",
+                fix / "packaging/linux/package-zip.sh")
     shutil.copy(ROOT / "packaging/suite-apps.tsv",
                 fix / "packaging/suite-apps.tsv")
     (fix / "crates/app").mkdir(parents=True)
@@ -979,6 +1139,95 @@ def test_portable_zips(rows, tmp):
     check(not (zip_victim / "crabbyfiles-macos-arm64.zip").exists(),
           "macos zip: no zip written through symlinked dist")
     (fix / "dist").unlink()
+
+    # A fifo staged doc must refuse in preflight, before the
+    # stage dir is rm -rf'd (cp of a fifo would hang forever).
+    if hasattr(os, "mkfifo"):
+        stage_keep = fix / "dist/crabbyfiles-macos-arm64"
+        stage_keep.mkdir(parents=True)
+        (stage_keep / "keep.txt").write_text("keep\n")
+        doc = fix / "packaging/macos/INSTALL-MACOS.md"
+        doc.unlink()
+        os.mkfifo(doc)
+        try:
+            proc = subprocess.run(
+                ["sh", mac, str(bins / "crabbyfiles"), "arm64"],
+                capture_output=True, text=True, timeout=30)
+            check(proc.returncode == 1
+                  and "not a regular file" in proc.stderr,
+                  f"macos zip: fifo INSTALL-MACOS.md refused "
+                  f"({proc.stderr})")
+        except subprocess.TimeoutExpired:
+            check(False, "macos zip: fifo INSTALL-MACOS.md hung")
+        check((stage_keep / "keep.txt").read_text() == "keep\n",
+              "macos zip: fifo doc refusal left stage intact")
+        doc.unlink()
+        shutil.copy(ROOT / "packaging/macos/INSTALL-MACOS.md", doc)
+        shutil.rmtree(fix / "dist")
+
+    # Linux zip: core binary + LICENSE + README (the
+    # crabbyfiles-linux-x86_64.zip release asset), exec bit
+    # inside the zip, printed SHA line matches, stage cleaned.
+    linux = str(fix / "packaging/linux/package-zip.sh")
+    proc = run(["sh", linux, str(bins / "crabbyfiles"), "x86_64"])
+    zpath = fix / "dist/crabbyfiles-linux-x86_64.zip"
+    check(proc.returncode == 0 and zpath.is_file(),
+          f"linux zip: core zip written ({proc.stderr})")
+    if zpath.is_file():
+        entries = zip_entries(zpath)
+        exe = entries.get("crabbyfiles")
+        check(exe is not None
+              and (exe.external_attr >> 16) & 0o111,
+              "linux zip: binary staged executable")
+        check(set(entries) == {"crabbyfiles", "LICENSE", "README.md"},
+              "linux zip: exactly binary + LICENSE + README staged")
+        check(sha_line_ok(proc, zpath),
+              "linux zip: printed SHA-256 line matches the zip")
+        check(not (fix / "dist/crabbyfiles-linux-x86_64").exists(),
+              "linux zip: stage dir removed after zipping")
+    for args, label, rc in ((["--bogus"], "unknown option", 2),
+                        (["--help", "x"], "--help with other args", 2),
+                        ([str(bins / "crabbyfiles"), "ppc64"],
+                         "unsupported arch", 1),
+                        ([str(bins / "no-such-binary"), "x86_64"],
+                         "missing binary", 1)):
+        proc = run(["sh", linux, *args])
+        check(proc.returncode == rc,
+              f"linux zip: {label} refused rc{rc}")
+    # Symlinked dist/ and fifo staged doc refuse before the
+    # stage rm -rf, victims intact (macOS twins above).
+    zip_victim = tmp / "linux-zip-victim"
+    (zip_victim / "crabbyfiles-linux-x86_64").mkdir(parents=True)
+    (zip_victim / "crabbyfiles-linux-x86_64/keep.txt").write_text("keep\n")
+    shutil.rmtree(fix / "dist", ignore_errors=True)
+    (fix / "dist").symlink_to(zip_victim, target_is_directory=True)
+    proc = run(["sh", linux, str(bins / "crabbyfiles"), "x86_64"])
+    check(proc.returncode == 2
+          and (zip_victim / "crabbyfiles-linux-x86_64/keep.txt")
+          .read_text() == "keep\n",
+          "linux zip: symlinked dist refused rc2, victim intact")
+    (fix / "dist").unlink()
+    if hasattr(os, "mkfifo"):
+        stage_keep = fix / "dist/crabbyfiles-linux-x86_64"
+        stage_keep.mkdir(parents=True)
+        (stage_keep / "keep.txt").write_text("keep\n")
+        readme = fix / "README.md"
+        readme.unlink()
+        os.mkfifo(readme)
+        try:
+            proc = subprocess.run(
+                ["sh", linux, str(bins / "crabbyfiles"), "x86_64"],
+                capture_output=True, text=True, timeout=30)
+            check(proc.returncode == 1
+                  and "not a regular file" in proc.stderr,
+                  f"linux zip: fifo README.md refused ({proc.stderr})")
+        except subprocess.TimeoutExpired:
+            check(False, "linux zip: fifo README.md hung")
+        check((stage_keep / "keep.txt").read_text() == "keep\n",
+              "linux zip: fifo doc refusal left stage intact")
+        readme.unlink()
+        shutil.copy(ROOT / "README.md", readme)
+        shutil.rmtree(fix / "dist")
 
     # Windows zip (cross script, SKIP_BUILD): exe + DLL side by
     # side under the versioned stage dir, docs staged, version
@@ -1072,6 +1321,46 @@ def test_portable_zips(rows, tmp):
     check(proc.returncode == 2,
           "windows zip: non-directory dist refused rc2")
     (fix / "dist").unlink()
+
+    # Bounded input reads: a fifo/oversized Cargo.toml must
+    # refuse without hanging (version parse), and a fifo staged
+    # doc must refuse before the stage dir is rm -rf'd.
+    cargo = fix / "crates/app/Cargo.toml"
+    cargo_text = cargo.read_text()
+    cargo.unlink()
+    os.mkfifo(cargo)
+    try:
+        proc = run(["bash", win], env=env, timeout=10)
+        check(proc.returncode != 0 and "Cargo.toml" in proc.stderr,
+              "windows zip: fifo Cargo.toml refused without "
+              "hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "windows zip: fifo Cargo.toml refused "
+                     "without hanging")
+    cargo.unlink()
+    cargo.write_text(cargo_text + "#" + "x" * 65536 + "\n")
+    proc = run(["bash", win], env=env, timeout=10)
+    check(proc.returncode != 0 and "Cargo.toml" in proc.stderr,
+          "windows zip: oversized Cargo.toml refused whole")
+    cargo.write_text(cargo_text)
+    (fix / "dist" / stage).mkdir(parents=True)
+    (fix / "dist" / stage / "keep.txt").write_text("keep\n")
+    readme = fix / "README.md"
+    readme_text = readme.read_text()
+    readme.unlink()
+    os.mkfifo(readme)
+    try:
+        proc = run(["bash", win], env=env, timeout=10)
+        check(proc.returncode != 0
+              and (fix / "dist" / stage / "keep.txt")
+              .read_text() == "keep\n",
+              "windows zip: fifo README refused, stage intact")
+    except subprocess.TimeoutExpired:
+        check(False, "windows zip: fifo README refused, "
+                     "stage intact")
+    readme.unlink()
+    readme.write_text(readme_text)
+    shutil.rmtree(fix / "dist")
 
     # The .ps1 twin cannot run here; pin it to the same staged
     # set, version source, and SHA line as the .sh.

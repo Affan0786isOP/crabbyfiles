@@ -56,20 +56,57 @@ for comp in "" usr usr/local usr/local/bin usr/share \
             etc etc/skel etc/skel/.config etc/skel/.config/openbox; do
   check_no_symlink "$INC${comp:+/$comp}"
 done
+# Bounded regular-file read: a fifo catalog would hang the
+# staging forever and a huge one would load whole (twice, once
+# per loop below). Oversize refuses whole, never a truncated
+# prefix that could silently drop catalog rows. Same shape as
+# the other packaging scripts' catalog loads.
+bounded_read() { # path cap -> stdout; rc1 unusable/oversize
+  [ -f "$1" ] || return 1
+  _size=$(wc -c < "$1" 2>/dev/null | tr -d ' \t')
+  case "$_size" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$_size" -le "$2" ] || return 1
+  head -c "$2" "$1" 2>/dev/null
+}
+CATALOG_TEXT=$(bounded_read "$MANIFEST" 262144) || {
+  echo "FAIL: cannot read catalog '$MANIFEST' (missing, not a regular file, or over 262144 bytes)" >&2
+  exit 1
+}
+# The shared icon and the skel mimeapps.list are install-copied
+# after the suite loop: a fifo/missing source there would hang
+# or fail with a partial suite already staged. Preflight both
+# as regular files before staging anything. (A symlinked
+# mimeapps source is refused below as before; symlink-to-regular
+# shared icon is still followed, as before.)
+[ -f "$ROOT/assets/icons/crabbyfiles-256.png" ] || {
+  echo "FAIL: shared icon is not a regular file: $ROOT/assets/icons/crabbyfiles-256.png" >&2
+  exit 1
+}
+check_no_symlink "$INC/etc/skel/.config/mimeapps.list"
+[ -f "$INC/etc/skel/.config/mimeapps.list" ] || {
+  echo "FAIL: skel mimeapps.list is not a regular file: $INC/etc/skel/.config/mimeapps.list" >&2
+  exit 1
+}
 # Preflight every catalog binary before staging anything, so a
 # missing or linked binary never leaves a partial suite behind.
 # A symlinked release binary would be copied by content: whatever
 # it points at would ship in the ISO under the catalog name.
 MISSING=""
+ROWS=0
 while IFS="$(printf '\037')" read -r id bin _rest; do
   case "$id" in ''|'#'*|id) continue ;; esac
+  ROWS=$((ROWS + 1))
   if [ -L "$BIN_DIR/$bin" ] || [ ! -f "$BIN_DIR/$bin" ] \
      || [ ! -x "$BIN_DIR/$bin" ]; then
     MISSING="$MISSING $bin"
   fi
 done <<EOF
-$(tr '\t' '\037' < "$MANIFEST")
+$(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')
 EOF
+if [ "$ROWS" -eq 0 ]; then
+  echo "FAIL: catalog '$MANIFEST' has no app rows" >&2
+  exit 1
+fi
 if [ -n "$MISSING" ]; then
   echo "missing suite binaries in $BIN_DIR:$MISSING" >&2
   exit 1
@@ -138,7 +175,7 @@ while IFS="$(printf '\037')" read -r id bin name group cats comment \
   } > "$INC/usr/share/applications/$bin.desktop"
   chmod 644 "$INC/usr/share/applications/$bin.desktop"
 done <<EOF
-$(tr '\t' '\037' < "$MANIFEST")
+$(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')
 EOF
 
 check_no_symlink "$INC/usr/share/icons/hicolor/256x256/apps/crabbyfiles.png"

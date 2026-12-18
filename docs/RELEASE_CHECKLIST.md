@@ -71,6 +71,10 @@ unsigned/pre-release until the publish steps are done for real.
 
 ## Linux
 - [ ] `cargo build --release` on a clean checkout.
+- [ ] `packaging/linux/package-zip.sh` from the release commit's
+      binary; zip is `crabbyfiles-linux-x86_64.zip` containing the
+      core binary + LICENSE/README (suite via
+      `packaging/linux/install.sh --suite` from a checkout).
 - [ ] `packaging/linux/install.sh` installs to `~/.local`; app launches from
       the desktop entry; icon shows at all sizes; `--uninstall` removes cleanly.
 - [ ] Smoke test: navigate, search, copy/paste, trash, rename, tabs, dual
@@ -127,9 +131,14 @@ unsigned/pre-release until the publish steps are done for real.
 - [ ] CI green on the release commit (fmt, tests, dependency
       allowlist + `cargo audit`, native
       Linux/Windows/macOS artifacts).
-- [ ] GitHub Release: tag, per-OS artifacts (Windows zip = exe +
-      crabby_shell.dll + LICENSE; macOS zip = .app +
-      INSTALL-MACOS.md + LICENSE), honest known-limits +
+- [ ] GitHub Release: tag, per-OS artifacts matching the draft
+      notes asset set (`crabbyfiles-<version>-windows-x64.zip` =
+      exe + crabby_shell.dll + LICENSE/README/docs;
+      `crabbyfiles-linux-x86_64.zip` = core binary +
+      LICENSE/README; `crabbyfiles-macos-arm64.zip` = .app +
+      INSTALL-MACOS.md + LICENSE;
+      `crabbyfiles-<version>-setup.exe` only if the
+      full-installer run succeeded), honest known-limits +
       unsigned-build note in release notes.
 - [ ] `SHA256SUMS.txt` has one line per published asset, generated
       from the exact uploaded files with

@@ -11,6 +11,7 @@ zero-dependency; don't revive that claim in package descriptions.
 | Arch Linux (AUR) | `packaging/aur/PKGBUILD` + `.SRCINFO` | Ready to submit; not yet on the AUR (see below) |
 | Nix / NixOS | `flake.nix` + `packaging/nix/package.nix` | Working via flake; not yet in nixpkgs (see below) |
 | Linux (per-user) | `packaging/linux/install.sh` | Working; `--suite`/`--apps` selection |
+| Linux (portable zip) | `packaging/linux/package-zip.sh` | Core binary + LICENSE + README; prints the SHA256SUMS line |
 | Windows | `packaging/windows/crabbyfiles.iss` (Inno Setup) | Suite components (Full/Compact/Custom), unsigned |
 | Windows (winget) | `packaging/windows/winget/` | Draft for 0.2.0 in `draft-0.2.0/` (placeholders, do not submit); needs a published setup.exe asset + hash (see there) |
 | macOS | `packaging/macos/make-app.sh` | Working, unsigned/unnotarized; `--suite` builds one `.app` per app |

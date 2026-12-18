@@ -120,6 +120,17 @@ guard_out_dir "$DIST"
 DIST=$GUARDED_OUT
 STAGE="$DIST/$NAME"
 
+# Staged docs must be regular files before anything is built
+# or removed: cp of a fifo INSTALL-MACOS.md/LICENSE would hang
+# the packager forever, after the stage dir was already
+# rm -rf'd and the bundles staged (same preflight as the
+# windows package-zip.sh). Symlink-to-regular is followed,
+# as before.
+for doc in "$ROOT/packaging/macos/INSTALL-MACOS.md" "$ROOT/LICENSE"; do
+    [ -f "$doc" ] || {
+        echo "error: missing or not a regular file: $doc" >&2; exit 1; }
+done
+
 command -v zip >/dev/null 2>&1 || { echo "zip not found in PATH" >&2; exit 1; }
 
 rm -rf "$STAGE"

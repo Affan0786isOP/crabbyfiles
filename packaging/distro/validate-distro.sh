@@ -50,6 +50,56 @@ MANIFEST="$ROOT/packaging/suite-apps.tsv"
 FAIL=0
 err() { echo "FAIL: $*" >&2; FAIL=1; }
 
+# --- checked-tree preflight ---
+# The embedded-Python reads below are bounded regular-file reads,
+# but the shell-level grep/awk/sed/sh -n/cp reads of checked-tree
+# files are not: a fifo anywhere in the distro tree (package
+# list, mimeapps, hooks, autostart, fixtures, includes.chroot)
+# or a fifo catalog hangs the validator forever, and a huge file
+# loads whole into grep/awk. Refuse non-regular or oversize
+# entries fail-closed before any shell read. A symlink is only
+# accepted when it resolves to a regular file within the cap
+# (the systemd .wants link); symlinked directories are refused
+# so cp -r / grep -R cannot be redirected out of the tree.
+python3 - "$DISTRO" "$MANIFEST" <<'PY' || { echo "FAIL: checked-tree preflight" >&2; exit 1; }
+import os, stat, sys
+CAP = 1048576
+MAX_ENTRIES = 4096
+problems = []
+count = 0
+def check_file(path):
+    global count
+    count += 1
+    if count > MAX_ENTRIES:
+        problems.append(f"checked tree implausibly large: >{MAX_ENTRIES} entries")
+        return
+    try:
+        st = os.stat(path)  # follows the one legitimate symlink
+    except OSError as exc:
+        problems.append(f"unreadable checked-tree entry {path}: {exc.strerror}")
+        return
+    if not stat.S_ISREG(st.st_mode):
+        problems.append(f"refusing non-regular checked-tree file: {path}")
+    elif st.st_size > CAP:
+        problems.append(f"checked-tree file exceeds {CAP} bytes: {path}")
+check_file(sys.argv[2])
+for dirpath, dirnames, filenames in os.walk(sys.argv[1]):
+    for name in dirnames:
+        count += 1
+        path = os.path.join(dirpath, name)
+        if os.path.islink(path):
+            problems.append(f"refusing symlinked checked-tree directory: {path}")
+    dirnames[:] = [d for d in dirnames
+                   if not os.path.islink(os.path.join(dirpath, d))]
+    for name in filenames:
+        check_file(os.path.join(dirpath, name))
+    if count > MAX_ENTRIES:
+        break
+for problem in problems:
+    print(f"FAIL: {problem}", file=sys.stderr)
+sys.exit(1 if problems else 0)
+PY
+
 # --- catalog vs every workspace binary target (exact set) ---
 python3 - "$ROOT" "$MANIFEST" <<'PY' || FAIL=1
 import os, pathlib, re, stat, sys
@@ -447,6 +497,60 @@ rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
 [ "$rc" = 2 ] || err "stage-suite.sh wrote through symlinked desktop rc=$rc"
 [ "$(cat "$STAGE_TMP/victim.desktop")" = victim ] \
   || err "stage-suite.sh truncated symlinked desktop target"
+# Bounded catalog + staged-source reads: a fifo catalog hangs
+# stage-suite.sh/build-iso.sh forever, an oversized one loads
+# whole, and a fifo shared icon / skel mimeapps.list hangs the
+# install copy after partial staging. All must refuse rc1 under
+# timeout with nothing staged/created. Fixture roots copy the
+# real scripts so ROOT resolves inside the fixture.
+mkdir -p "$STAGE_TMP/fixroot/packaging/distro" \
+         "$STAGE_TMP/fixroot/assets/icons" \
+         "$STAGE_TMP/fix-inc/etc/skel/.config"
+cp "$DISTRO/stage-suite.sh" "$DISTRO/build-iso.sh" \
+   "$STAGE_TMP/fixroot/packaging/distro/"
+cp "$CFG/includes.chroot/etc/skel/.config/mimeapps.list" \
+   "$STAGE_TMP/fix-inc/etc/skel/.config/mimeapps.list"
+printf 'png' > "$STAGE_TMP/fixroot/assets/icons/crabbyfiles-256.png"
+mkfifo "$STAGE_TMP/fixroot/packaging/suite-apps.tsv"
+rc=0; timeout 10 sh "$STAGE_TMP/fixroot/packaging/distro/stage-suite.sh" \
+  "$STAGE_TMP/release" "$STAGE_TMP/fix-inc" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "stage-suite.sh fifo catalog rc=$rc, want 1 (no hang)"
+[ ! -e "$STAGE_TMP/fix-inc/usr" ] \
+  || err "stage-suite.sh staged with a fifo catalog"
+rc=0; timeout 10 sh "$STAGE_TMP/fixroot/packaging/distro/build-iso.sh" \
+  "$STAGE_TMP/fix-work" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "build-iso.sh fifo catalog rc=$rc, want 1 (no hang)"
+[ ! -e "$STAGE_TMP/fix-work" ] \
+  || err "build-iso.sh created workdir with a fifo catalog"
+rm "$STAGE_TMP/fixroot/packaging/suite-apps.tsv"
+python3 -c 'import sys; sys.stdout.write("x" * 262145)' \
+  > "$STAGE_TMP/fixroot/packaging/suite-apps.tsv"
+rc=0; timeout 10 sh "$STAGE_TMP/fixroot/packaging/distro/stage-suite.sh" \
+  "$STAGE_TMP/release" "$STAGE_TMP/fix-inc" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "stage-suite.sh oversized catalog rc=$rc, want 1"
+rc=0; timeout 10 sh "$STAGE_TMP/fixroot/packaging/distro/build-iso.sh" \
+  "$STAGE_TMP/fix-work" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "build-iso.sh oversized catalog rc=$rc, want 1"
+[ ! -e "$STAGE_TMP/fix-work" ] \
+  || err "build-iso.sh created workdir with an oversized catalog"
+cp "$MANIFEST" "$STAGE_TMP/fixroot/packaging/suite-apps.tsv"
+rm "$STAGE_TMP/fix-inc/etc/skel/.config/mimeapps.list"
+mkfifo "$STAGE_TMP/fix-inc/etc/skel/.config/mimeapps.list"
+rc=0; timeout 10 sh "$STAGE_TMP/fixroot/packaging/distro/stage-suite.sh" \
+  "$STAGE_TMP/release" "$STAGE_TMP/fix-inc" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "stage-suite.sh fifo mimeapps rc=$rc, want 1 (no hang)"
+[ ! -e "$STAGE_TMP/fix-inc/usr" ] \
+  || err "stage-suite.sh staged a partial suite before fifo mimeapps refusal"
+rm "$STAGE_TMP/fix-inc/etc/skel/.config/mimeapps.list"
+cp "$CFG/includes.chroot/etc/skel/.config/mimeapps.list" \
+   "$STAGE_TMP/fix-inc/etc/skel/.config/mimeapps.list"
+rm "$STAGE_TMP/fixroot/assets/icons/crabbyfiles-256.png"
+mkfifo "$STAGE_TMP/fixroot/assets/icons/crabbyfiles-256.png"
+rc=0; timeout 10 sh "$STAGE_TMP/fixroot/packaging/distro/stage-suite.sh" \
+  "$STAGE_TMP/release" "$STAGE_TMP/fix-inc" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "stage-suite.sh fifo shared icon rc=$rc, want 1 (no hang)"
+[ ! -e "$STAGE_TMP/fix-inc/usr" ] \
+  || err "stage-suite.sh staged a partial suite before fifo icon refusal"
 rc=0; sh "$DISTRO/qemu-boot-test.sh" a b c 2>/dev/null || rc=$?
 [ "$rc" = 2 ] || err "qemu-boot-test.sh extra arg rc=$rc, want 2"
 rc=0; QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$?
