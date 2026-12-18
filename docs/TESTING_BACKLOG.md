@@ -1580,6 +1580,17 @@ app, the testing still owed before the app can be called done.
       snapshot revert; native clipboard replacing the
       remaining seam (X11 + Wayland enumerators landed, see
       below)
+- [x] Host multi-session serve (`guest-agent serve
+      --max-sessions N [--accept-timeout-secs N]`,
+      2026-12-18, glint): default stays one session;
+      sequential fresh sessions on one listener, a session
+      error does not stop later sessions, accept wait
+      bounded per connection (default the io timeout),
+      `--send-file` re-offered until the guest confirms
+      storage so an interrupted transfer can resume on the
+      next connection; fixture/socket evidence. Live guest
+      reconnect across snapshot revert still owed (item
+      above)
 
 ## Chief Leap-14 bundles + integration catalog wiring (2026-12-18, catalog 674 bundle -> 691 union)
 - [ ] Explorer Leap-14 transfer planner: transfer dialog
