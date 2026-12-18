@@ -346,6 +346,33 @@ rc=0; QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$
 [ "$rc" = 2 ] || err "qemu-boot-test.sh bad timeout rc=$rc, want 2"
 rc=0; QEMU_MEMORY_MB=99999999999999999999 sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$?
 [ "$rc" = 2 ] || err "qemu-boot-test.sh huge memory rc=$rc, want 2"
+# Serial-log destination guard: qemu -serial file: truncates the
+# log, and a comma would parse as chardev options. A symlinked
+# log/parent, comma/control char, system path, non-regular log, or
+# missing log directory refuses rc2 before ISO/tool checks.
+echo victim > "$STAGE_TMP/log-victim"
+ln -s "$STAGE_TMP/log-victim" "$STAGE_TMP/serial-link.log"
+rc=0; sh "$DISTRO/qemu-boot-test.sh" a "$STAGE_TMP/serial-link.log" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "qemu-boot-test.sh symlinked log rc=$rc, want 2"
+[ "$(cat "$STAGE_TMP/log-victim")" = victim ] \
+  || err "qemu-boot-test.sh wrote through symlinked log"
+mkdir -p "$STAGE_TMP/log-realdir"
+ln -s "$STAGE_TMP/log-realdir" "$STAGE_TMP/log-linkdir"
+for bad_log in "$STAGE_TMP/log-linkdir/serial.log" \
+               "$STAGE_TMP/a,b.log" /etc/crabby-serial.log \
+               "$STAGE_TMP/log-realdir" \
+               "$STAGE_TMP/no-such-dir/serial.log"; do
+  rc=0; sh "$DISTRO/qemu-boot-test.sh" a "$bad_log" 2>/dev/null || rc=$?
+  [ "$rc" = 2 ] || err "qemu-boot-test.sh accepted unsafe log '$bad_log' rc=$rc"
+done
+rc=0; sh "$DISTRO/qemu-boot-test.sh" a \
+  "$(printf '%s/a\tb.log' "$STAGE_TMP")" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "qemu-boot-test.sh control-char log rc=$rc, want 2"
+# An existing regular log passes the guard (overwritten by qemu,
+# intended): the run then fails on the dummy ISO, rc1.
+echo old > "$STAGE_TMP/serial.log"
+rc=0; sh "$DISTRO/qemu-boot-test.sh" a "$STAGE_TMP/serial.log" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "qemu-boot-test.sh regular log rc=$rc, want 1 (ISO check)"
 
 # --- first-boot hook: once per home, opt-out honored ---
 mkdir -p "$STAGE_TMP/home" "$STAGE_TMP/stubbin"
