@@ -51,8 +51,9 @@
 //! subset, no transforms, flex/grid/float/positioning are
 //! subsets (see `engine` docs), synchronous fetch. Service
 //! workers register/run/intercept in secure contexts with
-//! Cache Storage (`service_worker`, SERVICE_WORKER.md); no
-//! push/sync/preload/postMessage yet.
+//! Cache Storage, live clients, postMessage, background sync
+//! and navigation preload (`service_worker`,
+//! SERVICE_WORKER.md); no push/periodic-sync (absent APIs).
 //! [`restore`] adds multi-window session snapshots, crash
 //! detection and selective restore planning above the
 //! single-window session model. [`memory_saver`] adds the
@@ -121,8 +122,8 @@ pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
     AuditEntry as AgentAuditEntry, BrowserHealth, DiscardExceptionView, DiscardPlanView,
     ExportPlanView, ImportPlanView, MemorySaverStatusView, PermissionPlanView, RestoreSummaryView,
-    SiteDataCleanupView, SiteDataUsageView, SiteDataWriteView, SitePermissionView, SnapshotView,
-    TabGroupView, TabView, MAX_AUDIT_ENTRIES,
+    ServiceWorkerView, SiteDataCleanupView, SiteDataUsageView, SiteDataWriteView,
+    SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
 };
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
@@ -239,7 +240,8 @@ pub use restore::{
     RESTORE_FILE,
 };
 pub use service_worker::{
-    clear_service_workers, clear_service_workers_for_origin, open_service_workers, sw_counts,
+    clear_service_workers, clear_service_workers_for_origin, open_service_workers, sw_client_close,
+    sw_client_navigate, sw_client_open, sw_counts, sw_live_counts, ClientRecord,
 };
 pub use session::{
     host_key, sanitize_group_name, GroupColor, LoadState, NavEntry, Session, SiteZoom, StripItem,

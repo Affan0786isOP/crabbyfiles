@@ -13,6 +13,8 @@
 
 use std::path::Path;
 
+use crate::access::{self, ContrastAudit};
+use crate::analyze::{self, PaperSize, PrintFit, PrintPlan};
 use crate::canvas::{encode_bmp, Canvas, Histogram, History};
 use crate::imaging::{self, FillMetric, ImageStats, WandReport};
 use crate::png::encode_png_rgba;
@@ -353,6 +355,74 @@ impl AgentApi {
         Ok(pro_tools::path_stats(points, epsilon))
     }
 
+    /// 64-bit perceptual hash of the canvas (read-only).
+    /// A hash is a fingerprint of image content, so it is
+    /// read-gated like `pick`.
+    pub fn perceptual_hash(&self) -> Result<u64, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        analyze::perceptual_hash(&self.canvas)
+            .ok_or_else(|| "canvas dimensions do not match its pixel buffer".into())
+    }
+
+    /// WCAG contrast audit of a caller-supplied palette
+    /// (read-only; gated like the other reads for a uniform
+    /// verb surface). Palette is capped inside `access`.
+    pub fn contrast_audit(&self, palette: &[u32]) -> Result<ContrastAudit, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        if palette.len() < 2 {
+            return Err("contrast audit needs at least two colours".into());
+        }
+        Ok(access::audit_palette_contrast(palette))
+    }
+
+    /// Print plan for the canvas on named paper
+    /// ("a5"/"a4"/"a3"/"letter"/"legal"/"tabloid"),
+    /// fit mode "fit"/"fill"/"stretch" (read-only).
+    pub fn print_plan(
+        &self,
+        paper: &str,
+        landscape: bool,
+        margin_mm: f32,
+        fit: &str,
+    ) -> Result<PrintPlan, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if paper.len() > 16 || fit.len() > 16 {
+            return Err("paper/fit name is too long".into());
+        }
+        let paper = match paper.trim().to_ascii_lowercase().as_str() {
+            "a5" => PaperSize::A5,
+            "a4" => PaperSize::A4,
+            "a3" => PaperSize::A3,
+            "letter" => PaperSize::Letter,
+            "legal" => PaperSize::Legal,
+            "tabloid" => PaperSize::Tabloid,
+            _ => return Err(format!("unknown paper size {:?}", sanitize(paper, 16))),
+        };
+        let fit = match fit.trim().to_ascii_lowercase().as_str() {
+            "fit" => PrintFit::Fit,
+            "fill" => PrintFit::Fill,
+            "stretch" => PrintFit::Stretch,
+            _ => return Err(format!("unknown print fit {:?}", sanitize(fit, 16))),
+        };
+        analyze::plan_print(
+            self.canvas.width,
+            self.canvas.height,
+            paper,
+            landscape,
+            margin_mm,
+            fit,
+        )
+        .ok_or_else(|| "canvas size cannot be print-planned".into())
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -438,6 +508,27 @@ impl AgentApi {
             ActionInfo {
                 name: "path_stats",
                 description: "Length/bounds/simplified count of a caller path (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "perceptual_hash",
+                description: "64-bit perceptual hash of the canvas (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "contrast_audit",
+                description: "WCAG contrast audit of a palette (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "print_plan",
+                description: "Print layout/DPI plan for the canvas (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason,
@@ -1833,5 +1924,35 @@ mod tests {
         assert!(denied.trim(None, 0, 0, true, 2).is_err());
         assert!(denied.add_border(1, 1, 1, 1, 0, true, 3).is_err());
         assert_eq!((denied.canvas.width, denied.canvas.height), (10, 10));
+    }
+
+    #[test]
+    fn leap7_read_verbs_are_gated() {
+        let api = AgentApi::new(
+            Canvas::new(64, 64, 0xff33_6699),
+            AgentPermissions::default(),
+        );
+        assert!(api.perceptual_hash().is_ok());
+        let audit = api.contrast_audit(&[0xff00_0000, 0xffff_ffff]).unwrap();
+        assert_eq!(audit.total_pairs, 1);
+        assert!(api.contrast_audit(&[0]).is_err());
+        let plan = api.print_plan("a4", false, 10.0, "fit").unwrap();
+        assert_eq!(plan.paper.label(), "A4");
+        assert!(api.print_plan("b2", false, 10.0, "fit").is_err());
+        assert!(api.print_plan("a4", false, 10.0, "zoom").is_err());
+        for name in ["perceptual_hash", "contrast_audit", "print_plan"] {
+            assert!(api.actions().iter().any(|a| a.name == name && a.allowed));
+        }
+        let denied = AgentApi::new(
+            Canvas::new(8, 8, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.perceptual_hash().is_err());
+        assert!(denied.contrast_audit(&[0, 0xffff_ffff]).is_err());
+        assert!(denied.print_plan("a4", false, 10.0, "fit").is_err());
     }
 }
