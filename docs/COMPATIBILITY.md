@@ -222,7 +222,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   and installs into a caller-supplied config directory
   (`assoc status|install|uninstall --config-dir DIR`, dry-run
   unless `--execute`; the exec target must exist and be
-  executable, writes are atomic, symlinked targets are refused,
+  executable, writes are atomic, symlinked targets and a
+  symlinked `applications/` directory are refused,
   and uninstall removes only Crabby's entry/defaults — a foreign
   desktop file with our name is refused, unrelated defaults and
   other handlers are preserved).

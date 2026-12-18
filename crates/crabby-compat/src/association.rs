@@ -574,6 +574,32 @@ fn refuse_symlink_or_nonfile(path: &Path, what: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The `applications` component under the config dir must be a
+/// plain directory when it exists. The config dir itself may
+/// legitimately be a symlink (dotfiles setups), but a linked
+/// `applications` would redirect the desktop-entry write — and
+/// uninstall's removal — into the link target.
+fn refuse_symlink_or_nondir(path: &Path, what: &str) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to use {what} through a symlink: {}",
+                    path.display()
+                ),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{what} exists and is not a directory: {}", path.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Atomic write (temp + rename, 0644 on Unix): a crash mid-write
 /// must not leave a truncated desktop entry or mimeapps.list.
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
@@ -636,11 +662,12 @@ pub fn install_association(config_dir: &Path, exec_path: &Path) -> std::io::Resu
         }
     }
     let apps_dir = config_dir.join("applications");
-    std::fs::create_dir_all(&apps_dir)?;
     let desktop_path = apps_dir.join(DESKTOP_ID);
     let mimeapps_path = config_dir.join("mimeapps.list");
+    refuse_symlink_or_nondir(&apps_dir, "applications directory")?;
     refuse_symlink_or_nonfile(&desktop_path, "desktop entry")?;
     refuse_symlink_or_nonfile(&mimeapps_path, "mimeapps.list")?;
+    std::fs::create_dir_all(&apps_dir)?;
     write_atomic(&desktop_path, &render_desktop_entry(exec_path))?;
     let existing = std::fs::read_to_string(&mimeapps_path).unwrap_or_default();
     write_atomic(&mimeapps_path, &patch_mimeapps(&existing, DESKTOP_ID))?;
@@ -654,6 +681,7 @@ pub fn install_association(config_dir: &Path, exec_path: &Path) -> std::io::Resu
 /// are fine — uninstalling twice is a no-op, not an error.
 pub fn uninstall_association(config_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut changed = Vec::new();
+    refuse_symlink_or_nondir(&config_dir.join("applications"), "applications directory")?;
     let desktop_path = config_dir.join("applications").join(DESKTOP_ID);
     if std::fs::symlink_metadata(&desktop_path).is_ok() {
         let status = association_status(config_dir);
@@ -863,6 +891,39 @@ mod tests {
         std::fs::write(apps.join(DESKTOP_ID), "[Desktop Entry]\nName=Other\n").unwrap();
         assert!(uninstall_association(&config).is_err());
         assert!(apps.join(DESKTOP_ID).exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_applications_dir_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = fixture_dir("assoc-appslink");
+        let config = home.join("config");
+        let victim = home.join("victim");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        // A matching entry already in the link target: uninstall
+        // must not remove it through the link either.
+        std::fs::write(
+            victim.join(DESKTOP_ID),
+            render_desktop_entry(&home.join("crabby-compat")),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&victim, config.join("applications")).unwrap();
+        let exec = home.join("crabby-compat");
+        std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(install_association(&config, &exec).is_err());
+        assert!(!config.join("mimeapps.list").exists());
+        assert!(uninstall_association(&config).is_err());
+        assert!(victim.join(DESKTOP_ID).exists());
+
+        // A non-directory applications component refuses too.
+        std::fs::remove_file(config.join("applications")).unwrap();
+        std::fs::write(config.join("applications"), "x").unwrap();
+        assert!(install_association(&config, &exec).is_err());
         let _ = std::fs::remove_dir_all(&home);
     }
 }
