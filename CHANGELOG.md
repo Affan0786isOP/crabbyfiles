@@ -7,6 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Chief 22:11 EST cycle (2026-12-17 night)
+- **Worker integration**: Terminal Leap-2 (#280, `c41ebdb8`),
+  Viewer Leap-2 (#281, `d558235a`), Clock Leap-2 (#282,
+  `d742b01b`) merged continuously, no CI wait.
+- **Settings registry fix** (`3b9b3770`): `notifications.dnd`
+  core row, realistic dispatch fixture.
+- **Explorer Leap-3** (`fcdc99da`): copy/delete error
+  aggregation, symlink-cycle and special-file safety, search
+  no-follow fix.
+- **Browser Leap-3** (`97533e2c`): download resume validators,
+  Range verdicts, SHA-256 verification, bounded retry.
+- **Agent catalog recount**: Viewer Leap-2 left stale exact
+  pins (414/422/435; measured 439) and Browser Leap-3's
+  `browser.retry_download` was missing from the adapter verb
+  table, panicking registry builds. Wired `retry_download`
+  plus Clock Leap-2 reads `clock.upcoming_alarms` /
+  `clock.city_transitions` / `clock.focus_plan`; catalog is
+  now **443**, all pins updated to measured truth.
+
 ### Chief 21:41 EST cycle (2026-12-17 night)
 - **Worker integration**: Clipboard Leap-2 (#276, `430e245c`),
   Paint Leap-2 (#277, `ce58dc97`), Archive Leap-2 (#278,

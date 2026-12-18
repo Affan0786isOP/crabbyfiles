@@ -233,7 +233,9 @@ fn every_facade_action_registered_exactly_once() {
     // Catalog verbs (grown with the whole-app rounds) + 3
     // extras (incl. archive.probe). Set equality above is
     // the real check; this pins the total.
-    assert_eq!(actual.len(), 152);
+    // +1 browser.retry_download (Browser Leap-3, chief
+    // recount 2026-12-17): 152 -> 153.
+    assert_eq!(actual.len(), 153);
 }
 
 #[test]
@@ -764,6 +766,51 @@ fn send_invitation_prepares_ics_in_band_never_sends() {
         &mut registry,
         "calendar.send_invitation",
         obj(vec![("id", Json::s("ghost"))]),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "failed");
+}
+
+#[test]
+fn browser_retry_download_dispatches_with_plan() {
+    // Browser Leap-3 facade verb wired into the catalog
+    // (chief recount 2026-12-17): a failed download retries
+    // through the bus and reports the resume plan.
+    let mut downloads = crabby_browser::Downloads::new();
+    let id = downloads.start("https://example.com/a.bin", Some(10), NOW as u64);
+    assert!(downloads.fail(id, "net"));
+    let mut registry = Registry::new();
+    registry.register(Box::new(BrowserApp::new(
+        crabby_browser::Session::new(),
+        crabby_browser::History::new(),
+        crabby_browser::Bookmarks::new(),
+        downloads,
+        crabby_browser::PrivacySettings::default(),
+        false,
+    )));
+    registry.grant("browser.retry_download");
+    registry.set_trust_client_confirmation(true);
+    let (desc, allowed, _) = registry
+        .descriptors()
+        .into_iter()
+        .find(|(d, _, _)| d.id == "browser.retry_download")
+        .unwrap();
+    assert!(desc.available && desc.mutates && desc.requires_confirmation);
+    assert!(allowed);
+    let result = call(
+        &mut registry,
+        "browser.retry_download",
+        obj(vec![("id", Json::Num(id as f64))]),
+    )
+    .unwrap();
+    assert_eq!(result.get("id").and_then(Json::as_u64), Some(id));
+    let plan = result.get("plan").and_then(Json::as_str).unwrap();
+    assert!(plan.contains("restart from byte 0"), "{plan}");
+    // Unknown id is a typed refusal, not a fake queue.
+    let err = call(
+        &mut registry,
+        "browser.retry_download",
+        obj(vec![("id", Json::Num(9999.0))]),
     )
     .unwrap_err();
     assert_eq!(err.code(), "failed");

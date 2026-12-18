@@ -294,7 +294,7 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 422-action catalog stays host-side (registry.descriptors;
+    // 443-action catalog stays host-side (registry.descriptors;
     // +4 Viewer Leap-2 verbs health/search_images/read_metadata/
     // analyze_image (read_color_profile was already counted,
     // now bus-reachable), +4 PDF Leap-2 verbs properties/list_links/follow_link/
@@ -311,11 +311,15 @@ fn suite_actions_and_registry_listing() {
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
     // +11 Office Leap-1 verbs, +7 Calculator Leap-1 verbs,
-    // +4 Backup Leap-1 verbs health/compare/gc_plan/retention_plan), and
+    // +4 Backup Leap-1 verbs health/compare/gc_plan/retention_plan;
+    // recount 2026-12-17 chief 22:11 EST: stale 414/422/435 pins
+    // measured 439, +1 browser.retry_download and +3 Clock Leap-2
+    // reads upcoming_alarms/city_transitions/focus_plan wired
+    // here = 443), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 422);
-    assert!(list.len() < 422);
+    assert_eq!(reg.descriptors().len(), 443);
+    assert!(list.len() < 443);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -339,7 +343,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (414): auth/login/lock control verbs
+    // Host-side catalog (443): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {
@@ -717,5 +721,79 @@ fn files_health_reports_counts_without_root_paths() {
         !text.contains(&base.to_string_lossy().into_owned()),
         "health leaked a root path: {text}"
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn clock_leap2_reads_are_bus_reachable() {
+    // Clock Leap-2 reads wired into the catalog (chief
+    // recount 2026-12-17): plain readonly, no confirmation.
+    let base = temp_workspace("clock-leap2");
+    let mut reg = registry(&base, &["readonly"]);
+    for id in [
+        "clock.upcoming_alarms",
+        "clock.city_transitions",
+        "clock.focus_plan",
+    ] {
+        let (desc, allowed, _) = reg
+            .descriptors()
+            .into_iter()
+            .find(|(d, _, _)| d.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert!(desc.available && !desc.mutates && !desc.sensitive, "{id}");
+        assert!(!desc.requires_confirmation, "{id}");
+        assert!(allowed, "{id}");
+    }
+    let upcoming = reg
+        .call(
+            "test",
+            "clock.upcoming_alarms",
+            &args(vec![("count", Json::Num(4.0))]),
+            CallOptions::default(),
+            1_700_000_200,
+        )
+        .unwrap();
+    assert!(upcoming.get("occurrences").and_then(Json::as_arr).is_some());
+    let transitions = reg
+        .call(
+            "test",
+            "clock.city_transitions",
+            &args(vec![
+                ("name", Json::s("New York")),
+                ("count", Json::Num(2.0)),
+            ]),
+            CallOptions::default(),
+            1_700_000_200,
+        )
+        .unwrap();
+    assert_eq!(
+        transitions.get("name").and_then(Json::as_str),
+        Some("New York")
+    );
+    assert!(transitions
+        .get("transitions")
+        .and_then(Json::as_arr)
+        .is_some_and(|t| !t.is_empty()));
+    // Unknown city is a typed refusal, not an empty fake list.
+    let err = reg
+        .call(
+            "test",
+            "clock.city_transitions",
+            &args(vec![("name", Json::s("Atlantis"))]),
+            CallOptions::default(),
+            1_700_000_200,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_input");
+    let plan = reg
+        .call(
+            "test",
+            "clock.focus_plan",
+            &args(vec![("count", Json::Num(3.0))]),
+            CallOptions::default(),
+            1_700_000_200,
+        )
+        .unwrap();
+    assert!(plan.get("plan").and_then(Json::as_arr).is_some());
     let _ = std::fs::remove_dir_all(&base);
 }
