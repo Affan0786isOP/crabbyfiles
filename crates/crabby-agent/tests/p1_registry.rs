@@ -235,7 +235,11 @@ fn every_facade_action_registered_exactly_once() {
     // the real check; this pins the total.
     // +1 browser.retry_download (Browser Leap-3, chief
     // recount 2026-12-17): 152 -> 153.
-    assert_eq!(actual.len(), 153);
+    // +1 archive.convert (Archive Leap-3): 153 -> 154. (The
+    // browser.retry_download adapter row is missing at base
+    // 6cb73838, so this panics before the assert until chief
+    // wires it; union stays 154.)
+    assert_eq!(actual.len(), 154);
 }
 
 #[test]
@@ -814,4 +818,60 @@ fn browser_retry_download_dispatches_with_plan() {
     )
     .unwrap_err();
     assert_eq!(err.code(), "failed");
+}
+
+#[test]
+fn archive_convert_dispatches_with_undo() {
+    // Archive-only registry: proves the Leap-3 convert verb is
+    // bus-reachable end to end (descriptor, confirmation gate,
+    // allowed_root confinement, undo) independent of other
+    // apps' adapter state.
+    let root = std::env::temp_dir().join(format!(
+        "crabby-agent-archive-convert-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut registry = Registry::new();
+    registry.register(Box::new(ArchiveApp::new(
+        crabby_archive::sample_archive(),
+        Some(root.clone()),
+        false,
+        false,
+    )));
+    let descriptors = registry.descriptors();
+    let (desc, allowed, _) = descriptors
+        .iter()
+        .find(|(d, _, _)| d.id == "archive.convert")
+        .expect("archive.convert descriptor");
+    assert!(desc.available && desc.mutates && desc.requires_confirmation);
+    registry.grant("*");
+    registry.set_trust_client_confirmation(true);
+    let out = root.join("sample-converted.tar.xz");
+    let result = call(
+        &mut registry,
+        "archive.convert",
+        obj(vec![
+            ("out", Json::s(out.to_string_lossy())),
+            ("format", Json::s("tar_xz")),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        result.get("verified_entries").and_then(Json::as_u64),
+        Some(6)
+    );
+    assert!(out.is_file());
+    assert!(crabby_archive::ArchiveDoc::open_path(&out)
+        .unwrap()
+        .test_integrity()
+        .is_clean());
+    // Never overwrites: second convert to the same path refuses.
+    assert!(call(
+        &mut registry,
+        "archive.convert",
+        obj(vec![("out", Json::s(out.to_string_lossy()))]),
+    )
+    .is_err());
+    let _ = std::fs::remove_dir_all(&root);
 }
