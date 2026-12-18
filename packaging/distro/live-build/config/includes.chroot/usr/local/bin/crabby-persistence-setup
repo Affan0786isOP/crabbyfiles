@@ -10,8 +10,14 @@
 # until the QEMU two-boot and real-USB gates pass. There is no
 # flag that enables it.
 set -u
+usage() {
+  echo "usage: crabby-persistence-setup [--plan | --check [persistence.conf]]" >&2
+  echo "destructive setup is refused in this prototype; there is no --yes" >&2
+  exit 2
+}
 case "${1:-}" in
   --check)
+    [ "$#" -le 2 ] || usage
     if command -v crabby-installer >/dev/null 2>&1; then
       if [ -n "${2:-}" ]; then
         exec crabby-installer --check-persistence "$2"
@@ -22,6 +28,7 @@ case "${1:-}" in
     exit 1
     ;;
   --plan|"")
+    [ "$#" -le 1 ] || usage
     if command -v crabby-installer >/dev/null 2>&1; then
       crabby-installer --persistence-plan
     else
@@ -30,9 +37,5 @@ case "${1:-}" in
     echo "setup: REFUSED in this prototype (dry-run only; see PERSISTENCE.md gates)"
     exit 0
     ;;
-  *)
-    echo "usage: crabby-persistence-setup [--plan | --check [persistence.conf]]" >&2
-    echo "destructive setup is refused in this prototype; there is no --yes" >&2
-    exit 2
-    ;;
+  *) usage ;;
 esac

@@ -565,7 +565,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         C::Privacy,
         Some("privacy_security"),
         Mixed,
-        "location microphone camera activity history nearby agent",
+        "location microphone camera files permissions grant revoke default policy recent access usage temporary prompt activity history nearby agent",
     ),
     page(
         "privacy.search",
