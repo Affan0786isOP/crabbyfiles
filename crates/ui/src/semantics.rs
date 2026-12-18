@@ -381,7 +381,10 @@ impl SemanticNode {
 pub fn accessible_name(root: &SemanticNode, node: &SemanticNode) -> String {
     if !node.labelled_by.is_empty() {
         let mut parts = Vec::new();
-        for id in &node.labelled_by {
+        // A repeated (or self) reference must not repeat the
+        // label text in the computed name.
+        let mut seen = std::collections::HashSet::new();
+        for id in node.labelled_by.iter().filter(|id| seen.insert(*id)) {
             if let Some(target) = root.find_by_action_id(id) {
                 let text = target.text_alternative();
                 if !text.is_empty() {
@@ -410,7 +413,8 @@ pub fn accessible_name(root: &SemanticNode, node: &SemanticNode) -> String {
 pub fn accessible_description(root: &SemanticNode, node: &SemanticNode) -> String {
     if !node.described_by.is_empty() {
         let mut parts = Vec::new();
-        for id in &node.described_by {
+        let mut seen = std::collections::HashSet::new();
+        for id in node.described_by.iter().filter(|id| seen.insert(*id)) {
             if let Some(target) = root.find_by_action_id(id) {
                 let text = target.text_alternative();
                 if !text.is_empty() {
@@ -567,6 +571,13 @@ pub fn audit_tree(root: &SemanticNode) -> Vec<SemanticIssue> {
         };
 
         if let Some(id) = &node.action_id {
+            if id.trim().is_empty() {
+                push(
+                    Severity::Error,
+                    "empty-action-id",
+                    "action_id is empty; AT commands cannot target this node distinctly".into(),
+                );
+            }
             if ctx.ids.get(id.as_str()).copied().unwrap_or(0) > 1
                 && !ctx.seen_ids.insert(id.clone())
             {
@@ -649,8 +660,22 @@ pub fn audit_tree(root: &SemanticNode) -> Vec<SemanticIssue> {
             ("labelled-by", &node.labelled_by),
             ("described-by", &node.described_by),
         ] {
+            let mut seen_refs = std::collections::HashSet::new();
             for r in refs {
-                if !ctx.ids.contains_key(r.as_str()) {
+                if !seen_refs.insert(r.as_str()) {
+                    push(
+                        Severity::Warning,
+                        "duplicate-relation",
+                        format!("{kind} references {r:?} more than once"),
+                    );
+                }
+                if node.action_id.as_deref() == Some(r.as_str()) {
+                    push(
+                        Severity::Error,
+                        "self-relation",
+                        format!("{kind} references the node itself"),
+                    );
+                } else if !ctx.ids.contains_key(r.as_str()) {
                     push(
                         Severity::Error,
                         "dangling-relation",
@@ -661,6 +686,16 @@ pub fn audit_tree(root: &SemanticNode) -> Vec<SemanticIssue> {
         }
         // Headings: non-empty, levels do not skip.
         if let Some(level) = node.heading_level {
+            // heading_level is a pub field; the builder clamps to
+            // 1..=6 but direct assignment can exceed it (and 255
+            // used to overflow `prev + 1` below).
+            if !(1..=6).contains(&level) {
+                push(
+                    Severity::Error,
+                    "heading-level-out-of-range",
+                    format!("heading level {level} is outside 1..=6"),
+                );
+            }
             if name.trim().is_empty() {
                 push(
                     Severity::Error,
@@ -669,7 +704,7 @@ pub fn audit_tree(root: &SemanticNode) -> Vec<SemanticIssue> {
                 );
             }
             if let Some(prev) = ctx.last_heading {
-                if level > prev + 1 {
+                if level > prev.saturating_add(1) {
                     push(
                         Severity::Warning,
                         "heading-level-skip",
@@ -681,7 +716,18 @@ pub fn audit_tree(root: &SemanticNode) -> Vec<SemanticIssue> {
         }
         // Range sanity.
         if let Some(range) = node.range {
-            if range.max < range.min {
+            if !range.is_sane() {
+                // NaN comparisons are all false, so a NaN range
+                // previously sailed through every check below.
+                push(
+                    Severity::Error,
+                    "range-not-sane",
+                    format!(
+                        "range value/min/max/step must be finite and ordered, got {}/{}/{}/{}",
+                        range.value, range.min, range.max, range.step
+                    ),
+                );
+            } else if range.max < range.min {
                 push(
                     Severity::Error,
                     "range-inverted",
@@ -706,12 +752,41 @@ pub fn audit_tree(root: &SemanticNode) -> Vec<SemanticIssue> {
             );
         }
         // Set position sanity.
-        if let (Some(pos), Some(size)) = (node.pos_in_set, node.set_size) {
-            if pos == 0 || pos > size {
+        match (node.pos_in_set, node.set_size) {
+            (Some(pos), Some(size)) => {
+                if pos == 0 || pos > size {
+                    push(
+                        Severity::Error,
+                        "set-position-invalid",
+                        format!("pos_in_set {pos} is outside 1..={size}"),
+                    );
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                push(
+                    Severity::Warning,
+                    "set-position-incomplete",
+                    "pos_in_set and set_size must be set together for 'n of m' announcements"
+                        .into(),
+                );
+            }
+            (None, None) => {}
+        }
+        if let Some((start, end)) = node.text_selection {
+            if start > end {
                 push(
                     Severity::Error,
-                    "set-position-invalid",
-                    format!("pos_in_set {pos} is outside 1..={size}"),
+                    "text-selection-inverted",
+                    format!("text selection start {start} is after end {end}"),
+                );
+            }
+        }
+        if let Some(level) = node.level {
+            if level == 0 {
+                push(
+                    Severity::Warning,
+                    "tree-level-zero",
+                    "tree level is 1-based; 0 announces a bogus depth".into(),
                 );
             }
         }
@@ -810,24 +885,44 @@ impl AnnouncementQueue {
     }
 
     pub fn announce(&mut self, text: impl Into<String>, politeness: LiveRegion, at_ms: u64) {
-        let text = text.into();
+        // Normalise once: " Fresh " and "Fresh" are the same
+        // announcement, and unbounded text must not be queued
+        // verbatim for a screen reader to read for minutes.
+        const MAX_ANNOUNCEMENT_CHARS: usize = 500;
+        let raw = text.into();
+        let mut text: String = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(MAX_ANNOUNCEMENT_CHARS)
+            .collect();
         if text.trim().is_empty() || politeness == LiveRegion::None {
             return;
         }
+        text = text.trim_end().to_string();
         match politeness {
             LiveRegion::Assertive => {
                 // Assertive pre-empts: pending polite chatter is
-                // stale the moment an error needs speaking.
+                // stale the moment an error needs speaking. The
+                // same assertive message already pending (or just
+                // spoken) coalesces instead of flooding.
                 self.pending
                     .retain(|a| a.politeness == LiveRegion::Assertive);
+                if self.pending.iter().any(|a| a.text == text) {
+                    return;
+                }
             }
             LiveRegion::Polite => {
+                // Coalesce against *any* pending polite copy, not
+                // just the last: A/B/A/B alternation (two status
+                // sources fighting) previously queued every copy.
                 if self
                     .pending
-                    .last()
-                    .is_some_and(|a| a.text == text && a.politeness == LiveRegion::Polite)
+                    .iter()
+                    .any(|a| a.text == text && a.politeness == LiveRegion::Polite)
                 {
-                    return; // coalesce duplicates
+                    return;
                 }
             }
             LiveRegion::None => unreachable!(),
@@ -871,6 +966,16 @@ impl AnnouncementQueue {
 
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Pending counts by politeness, for debug UI.
+    pub fn diagnose(&self) -> (usize, usize) {
+        let assertive = self
+            .pending
+            .iter()
+            .filter(|a| a.politeness == LiveRegion::Assertive)
+            .count();
+        (self.pending.len() - assertive, assertive)
     }
 
     pub fn clear(&mut self) {
@@ -1046,5 +1151,95 @@ mod tests {
         }
         assert_eq!(q.pending_len(), 3);
         assert_eq!(q.next(10).unwrap().text, "m3");
+    }
+
+    #[test]
+    fn audit_catches_non_finite_range_and_bogus_heading() {
+        let mut deep = SemanticNode::new(Role::Label, "Deep", rect(0.0, 0.0));
+        deep.heading_level = Some(255);
+        let tree = SemanticNode::new(Role::Window, "W", Rect::new(0.0, 0.0, 800.0, 600.0))
+            .children(vec![
+                SemanticNode::new(Role::ScrollBar, "Volume", rect(0.0, 0.0))
+                    .range(RangeValue::new(f64::NAN, 0.0, 100.0)),
+                deep,
+                // A heading after level 255 must not overflow.
+                SemanticNode::new(Role::Label, "Next", rect(0.0, 40.0)).heading(2),
+                SemanticNode::new(Role::Button, "Self", rect(0.0, 80.0))
+                    .action_id("self")
+                    .labelled_by(&["self", "self"]),
+                SemanticNode::new(Role::Button, "Empty", rect(0.0, 120.0)).action_id(" "),
+            ]);
+        let codes: Vec<&str> = audit_tree(&tree).iter().map(|i| i.code).collect();
+        for want in [
+            "range-not-sane",
+            "heading-level-out-of-range",
+            "self-relation",
+            "duplicate-relation",
+            "empty-action-id",
+        ] {
+            assert!(codes.contains(&want), "missing {want} in {codes:?}");
+        }
+    }
+
+    #[test]
+    fn audit_catches_partial_set_position_and_inverted_selection() {
+        let mut item = SemanticNode::new(Role::ListItem, "a", rect(0.0, 0.0));
+        item.pos_in_set = Some(1);
+        let mut field = SemanticNode::new(Role::TextField, "Name", rect(0.0, 40.0));
+        field.text_selection = Some((9, 2));
+        field.level = Some(0);
+        let tree = SemanticNode::new(Role::Window, "W", Rect::ZERO).children(vec![
+            SemanticNode::new(Role::List, "L", rect(0.0, 0.0)).child(item),
+            field,
+        ]);
+        let codes: Vec<&str> = audit_tree(&tree).iter().map(|i| i.code).collect();
+        for want in [
+            "set-position-incomplete",
+            "text-selection-inverted",
+            "tree-level-zero",
+        ] {
+            assert!(codes.contains(&want), "missing {want} in {codes:?}");
+        }
+    }
+
+    #[test]
+    fn announcements_do_not_flood_on_alternation_or_whitespace() {
+        let mut q = AnnouncementQueue::new();
+        // A/B/A/B alternation coalesces to one copy each.
+        for i in 0..10 {
+            q.announce(if i % 2 == 0 { "A" } else { "B" }, LiveRegion::Polite, i);
+        }
+        assert_eq!(q.pending_len(), 2);
+        assert_eq!(q.diagnose(), (2, 0));
+        // Whitespace variants are the same announcement, and the
+        // spoken text is normalised.
+        let mut q = AnnouncementQueue::new();
+        q.announce("  3   items\nselected ", LiveRegion::Polite, 0);
+        q.announce("3 items selected", LiveRegion::Polite, 10);
+        assert_eq!(q.pending_len(), 1);
+        assert_eq!(q.next(20).unwrap().text, "3 items selected");
+        // Assertive repeats coalesce while pending.
+        let mut q = AnnouncementQueue::new();
+        for i in 0..5 {
+            q.announce("Disk full", LiveRegion::Assertive, i);
+        }
+        assert_eq!(q.pending_len(), 1);
+        assert_eq!(q.diagnose(), (0, 1));
+        // Oversized text is bounded.
+        q.announce("x".repeat(5000), LiveRegion::Polite, 100);
+        let _ = q.next(100);
+        assert!(q.next(100).unwrap().text.chars().count() <= 500);
+    }
+
+    #[test]
+    fn repeated_labelled_by_does_not_repeat_the_name() {
+        let tree = SemanticNode::new(Role::Window, "W", Rect::ZERO).children(vec![
+            SemanticNode::new(Role::Label, "Volume", rect(0.0, 0.0)).action_id("lbl"),
+            SemanticNode::new(Role::ScrollBar, "", rect(0.0, 40.0))
+                .action_id("vol")
+                .labelled_by(&["lbl", "lbl"]),
+        ]);
+        let slider = tree.find_by_action_id("vol").unwrap();
+        assert_eq!(accessible_name(&tree, slider), "Volume");
     }
 }

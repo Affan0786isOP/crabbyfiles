@@ -95,7 +95,9 @@ pub fn key_code(key: Key) -> u32 {
         Key::PageUp => 13,
         Key::PageDown => 14,
         Key::F(n) => 0x100 + n as u32,
-        Key::Unknown(code) => 0x1_0000 + code,
+        // Saturating: a hostile/buggy backend code near u32::MAX
+        // must not overflow-panic the input path.
+        Key::Unknown(code) => 0x1_0000u32.saturating_add(code),
     }
 }
 
@@ -164,10 +166,21 @@ pub struct InputAids {
     /// Modifier currently held alone (sticky-tap candidate).
     /// Cleared when any other key goes down (it became a chord).
     modifier_candidate: Option<Modifier>,
+    /// Modifiers physically held right now (distinct). Tracking
+    /// the set — not just the candidate — is what makes modifier
+    /// auto-repeat harmless: a repeat of the held modifier is not
+    /// a second modifier starting a chord.
+    held_modifiers: Vec<Modifier>,
     /// Slow-keys pending press awaiting the accept delay.
     pending: Option<(Key, Modifiers)>,
     /// Non-modifier keys currently physically down (repeat guard).
     down: Vec<Key>,
+    /// Keys whose press was suppressed (bounce window, or a
+    /// second key while a slow key is pending). Their auto-repeat
+    /// must stay suppressed until release; previously the repeat
+    /// path delivered them, so simply holding a bounce-suppressed
+    /// key defeated bounce keys entirely.
+    suppressed: Vec<Key>,
 }
 
 impl InputAids {
@@ -196,6 +209,21 @@ impl InputAids {
     pub fn clear_sticky(&mut self) {
         self.sticky.clear();
         self.modifier_candidate = None;
+    }
+
+    /// Bounded health report for debug UI / tests: how much
+    /// in-flight state the pipeline is holding. `down` is capped
+    /// (see `key_down`), so a backend that never sends key-ups
+    /// cannot grow this without limit.
+    pub fn diagnose(&self) -> InputAidsDiagnosis {
+        InputAidsDiagnosis {
+            sticky_active: self.sticky.active(),
+            modifier_candidate: self.modifier_candidate,
+            held_modifiers: self.held_modifiers.len(),
+            pending_slow_key: self.pending.map(|(k, _)| k),
+            keys_down: self.down.len(),
+            keys_suppressed: self.suppressed.len(),
+        }
     }
 
     /// React to a settings change: disabling sticky keys drops
@@ -250,28 +278,65 @@ impl InputAids {
         settings: &AccessibilitySettings,
     ) -> KeyDownOutcome {
         if let Some(m) = modifier_for_key(key) {
-            // A second modifier while one is held is a chord in
-            // the making, not two taps.
-            if self.modifier_candidate.is_some() {
+            if self.held_modifiers.contains(&m) {
+                // Auto-repeat of the held modifier (or the other
+                // physical key for the same modifier): not a new
+                // chord. Previously this cleared the candidate, so
+                // holding Shift past the OS repeat delay and then
+                // releasing it never latched.
+                return KeyDownOutcome::ModifierDown(m);
+            }
+            // A second, different modifier while one is held is a
+            // chord in the making, not two taps.
+            if !self.held_modifiers.is_empty() {
                 self.modifier_candidate = None;
             } else if settings.sticky_keys {
                 self.modifier_candidate = Some(m);
             }
+            self.held_modifiers.push(m);
             return KeyDownOutcome::ModifierDown(m);
         }
         // Any real key while a modifier is held makes it a chord.
         self.modifier_candidate = None;
         if self.down.contains(&key) {
             // Auto-repeat. A repeat of the pending slow key must
-            // not restart the accept timer; repeats of an accepted
-            // key are ordinary repeats and pass through (bounce
-            // keys only filters after a release).
+            // not restart the accept timer; a repeat of a
+            // suppressed press stays suppressed until release;
+            // repeats of an accepted key are ordinary repeats and
+            // pass through (bounce keys only filters after a
+            // release).
             if self.pending.is_some_and(|(k, _)| k == key) {
                 return KeyDownOutcome::Pending;
             }
+            if self.suppressed.contains(&key) {
+                return KeyDownOutcome::Suppressed;
+            }
             return KeyDownOutcome::Deliver(self.deliver(key, modifiers, settings.sticky_keys));
         }
+        // Bound the down-set: a backend that drops key-ups (focus
+        // loss mid-chord) must not grow it forever. Evict the
+        // oldest non-pending key; its eventual release is a no-op.
+        const MAX_KEYS_DOWN: usize = 64;
+        if self.down.len() >= MAX_KEYS_DOWN {
+            if let Some(pos) = self
+                .down
+                .iter()
+                .position(|k| !self.pending.is_some_and(|(pk, _)| pk == *k))
+            {
+                let evicted = self.down.remove(pos);
+                self.suppressed.retain(|k| *k != evicted);
+            }
+        }
         self.down.push(key);
+        if self.pending.is_some() {
+            // A slow key is already pending and the filter model
+            // tracks exactly one press: feeding this newcomer to
+            // it would overwrite the pending key's start time and
+            // the pending key would never mature. Suppress the
+            // newcomer without touching the filter.
+            self.suppressed.push(key);
+            return KeyDownOutcome::Suppressed;
+        }
         let accepted = settings
             .key_filter
             .key_down(&mut self.filter_state, key_code(key), now_ms);
@@ -287,6 +352,9 @@ impl InputAids {
             // Bounce-suppressed (or a second key while one is
             // pending: the filter model tracks one key, so the
             // newcomer is suppressed rather than queued).
+            if !self.suppressed.contains(&key) {
+                self.suppressed.push(key);
+            }
             KeyDownOutcome::Suppressed
         }
     }
@@ -305,9 +373,10 @@ impl InputAids {
     /// `Clone`-observable... it is `Copy`, so probe a copy.
     fn bounce_suppressed(&self, _key: Key, now_ms: u64, settings: &AccessibilitySettings) -> bool {
         let mut probe = self.filter_state;
-        !settings
-            .key_filter
-            .poll(&mut probe, now_ms + settings.key_filter.accept_delay_ms)
+        !settings.key_filter.poll(
+            &mut probe,
+            now_ms.saturating_add(settings.key_filter.accept_delay_ms),
+        )
     }
 
     pub fn key_up(
@@ -317,6 +386,7 @@ impl InputAids {
         settings: &AccessibilitySettings,
     ) -> KeyUpOutcome {
         if let Some(m) = modifier_for_key(key) {
+            self.held_modifiers.retain(|h| *h != m);
             if self.modifier_candidate == Some(m) {
                 self.modifier_candidate = None;
                 if settings.sticky_keys {
@@ -327,6 +397,7 @@ impl InputAids {
             return KeyUpOutcome::None;
         }
         self.down.retain(|k| *k != key);
+        self.suppressed.retain(|k| *k != key);
         settings
             .key_filter
             .key_up(&mut self.filter_state, key_code(key), now_ms);
@@ -385,6 +456,16 @@ impl InputAids {
             .key_filter
             .key_up(&mut self.filter_state, code, now_ms);
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputAidsDiagnosis {
+    pub sticky_active: Vec<Modifier>,
+    pub modifier_candidate: Option<Modifier>,
+    pub held_modifiers: usize,
+    pub pending_slow_key: Option<Key>,
+    pub keys_down: usize,
+    pub keys_suppressed: usize,
 }
 
 #[cfg(test)]
@@ -599,5 +680,113 @@ mod tests {
         assert!(aids.sticky_any() && aids.has_pending());
         aids.settings_changed(&settings(false, false, false));
         assert!(!aids.sticky_any() && !aids.has_pending());
+    }
+
+    #[test]
+    fn modifier_auto_repeat_still_latches_on_release() {
+        // Holding Shift past the OS repeat delay used to clear
+        // the tap candidate, so the release never latched.
+        let s = settings(true, false, false);
+        let mut aids = InputAids::new();
+        aids.key_down(SHIFT_VK, Modifiers::NONE, 0, &s);
+        aids.key_down(SHIFT_VK, Modifiers::NONE, 500, &s); // repeat
+        aids.key_down(Key::Unknown(0xA1), Modifiers::NONE, 600, &s); // RShift too
+        assert_eq!(
+            aids.key_up(SHIFT_VK, 700, &s),
+            KeyUpOutcome::StickyTap(Modifier::Shift, StickyState::Latched)
+        );
+    }
+
+    #[test]
+    fn two_different_modifiers_are_a_chord_not_taps() {
+        let s = settings(true, false, false);
+        let mut aids = InputAids::new();
+        aids.key_down(CTRL_VK, Modifiers::NONE, 0, &s);
+        aids.key_down(SHIFT_VK, Modifiers::NONE, 50, &s);
+        assert_eq!(aids.key_up(SHIFT_VK, 100, &s), KeyUpOutcome::None);
+        assert_eq!(aids.key_up(CTRL_VK, 150, &s), KeyUpOutcome::None);
+        assert!(!aids.sticky_any());
+        assert_eq!(aids.diagnose().held_modifiers, 0);
+    }
+
+    #[test]
+    fn bounce_suppressed_key_held_down_stays_suppressed() {
+        // Regression: the repeat path delivered a suppressed
+        // press, so holding it defeated bounce keys.
+        let s = settings(false, false, true);
+        let mut aids = InputAids::new();
+        assert!(matches!(
+            aids.key_down(Key::Char('a'), Modifiers::NONE, 0, &s),
+            KeyDownOutcome::Deliver(_)
+        ));
+        aids.key_up(Key::Char('a'), 100, &s);
+        assert_eq!(
+            aids.key_down(Key::Char('a'), Modifiers::NONE, 200, &s),
+            KeyDownOutcome::Suppressed
+        );
+        // Held past the bounce window: repeats still suppressed
+        // until the key is actually released and re-pressed.
+        assert_eq!(
+            aids.key_down(Key::Char('a'), Modifiers::NONE, 900, &s),
+            KeyDownOutcome::Suppressed
+        );
+        aids.key_up(Key::Char('a'), 950, &s);
+        assert!(matches!(
+            aids.key_down(Key::Char('a'), Modifiers::NONE, 1000, &s),
+            KeyDownOutcome::Deliver(_)
+        ));
+    }
+
+    #[test]
+    fn second_key_while_slow_pending_cannot_sneak_in_on_repeat() {
+        let s = settings(false, true, false);
+        let mut aids = InputAids::new();
+        assert_eq!(
+            aids.key_down(Key::Char('a'), Modifiers::NONE, 0, &s),
+            KeyDownOutcome::Pending
+        );
+        assert_eq!(
+            aids.key_down(Key::Char('b'), Modifiers::NONE, 100, &s),
+            KeyDownOutcome::Suppressed
+        );
+        assert_eq!(
+            aids.key_down(Key::Char('b'), Modifiers::NONE, 200, &s),
+            KeyDownOutcome::Suppressed
+        );
+        let d = aids.poll(500, &s).expect("a matures");
+        assert_eq!(d.key, Key::Char('a'));
+        // b is still held and suppressed; release + re-press works.
+        assert_eq!(
+            aids.key_down(Key::Char('b'), Modifiers::NONE, 600, &s),
+            KeyDownOutcome::Suppressed
+        );
+        aids.key_up(Key::Char('b'), 650, &s);
+        aids.key_up(Key::Char('a'), 660, &s);
+        assert_eq!(
+            aids.key_down(Key::Char('b'), Modifiers::NONE, 700, &s),
+            KeyDownOutcome::Pending
+        );
+    }
+
+    #[test]
+    fn hostile_key_codes_and_clocks_do_not_overflow() {
+        assert_eq!(key_code(Key::Unknown(u32::MAX)), u32::MAX);
+        let s = settings(false, true, true);
+        let mut aids = InputAids::new();
+        // Poll-probe arithmetic at the end of the clock.
+        let _ = aids.key_down(Key::Char('a'), Modifiers::NONE, u64::MAX - 10, &s);
+        let _ = aids.poll(u64::MAX, &s);
+        // Down-set is bounded even if key-ups never arrive.
+        let plain = settings(false, false, false);
+        let mut aids = InputAids::new();
+        for code in 0..500u32 {
+            aids.key_down(
+                Key::Unknown(0x9000 + code),
+                Modifiers::NONE,
+                code as u64,
+                &plain,
+            );
+        }
+        assert!(aids.diagnose().keys_down <= 64);
     }
 }

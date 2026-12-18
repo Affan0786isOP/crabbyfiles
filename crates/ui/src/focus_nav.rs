@@ -161,7 +161,7 @@ impl FocusEntry {
         self
     }
     pub fn access_key(mut self, key: char) -> Self {
-        self.access_key = Some(key.to_ascii_lowercase());
+        self.access_key = Some(normalize_access_key(key));
         self
     }
     pub fn action_id(mut self, action_id: impl Into<String>) -> Self {
@@ -275,15 +275,26 @@ impl FocusRegistry {
     }
 
     pub fn unregister(&mut self, id: WidgetId) -> Option<FocusChange> {
+        // Capture the focused entry's registration position before
+        // removal so repair can advance to its successor.
+        let hint = self.focused_position_hint();
         self.entries.retain(|e| e.id != id);
         self.group_active.retain(|_, &mut active| active != id);
-        self.repair_focus()
+        self.repair_focus_from(hint)
     }
 
     /// Drop every entry in `scope` (a dialog closed for good).
     pub fn retain_scope(&mut self, scope: ScopeId) -> Option<FocusChange> {
+        let hint = self.focused_position_hint();
         self.entries.retain(|e| e.scope != scope);
-        self.repair_focus()
+        self.group_active
+            .retain(|_, active| self.entries.iter().any(|e| e.id == *active));
+        self.repair_focus_from(hint)
+    }
+
+    fn focused_position_hint(&self) -> Option<usize> {
+        self.focused
+            .and_then(|f| self.entries.iter().position(|e| e.id == f))
     }
 
     pub fn clear(&mut self) {
@@ -300,6 +311,60 @@ impl FocusRegistry {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+
+    /// All registered entries in registration order (including
+    /// non-Tab-stop roving members and arrow-only entries, which
+    /// `tab_order` omits). Surfaces syncing a layout need this to
+    /// find stale entries of every kind.
+    pub fn entries(&self) -> &[FocusEntry] {
+        &self.entries
+    }
+
+    /// Bounded health report: duplicate ids/action ids (AT focus
+    /// would be ambiguous), entries with non-finite bounds
+    /// (spatial navigation can never pick them), a modal scope
+    /// with no reachable stop (keyboard trap with no exit), and
+    /// a focused entry that is no longer reachable.
+    pub fn diagnose(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut action_ids = std::collections::HashSet::new();
+        for e in &self.entries {
+            if !ids.insert(e.id) {
+                out.push("duplicate-widget-id");
+            }
+            if let Some(a) = &e.action_id {
+                if a.trim().is_empty() {
+                    out.push("empty-action-id");
+                } else if !action_ids.insert(a.as_str()) {
+                    out.push("duplicate-action-id");
+                }
+            }
+            let b = e.bounds;
+            if !(b.x().is_finite()
+                && b.y().is_finite()
+                && b.width().is_finite()
+                && b.height().is_finite())
+            {
+                out.push("bounds-not-finite");
+            }
+            if out.len() >= 64 {
+                return out;
+            }
+        }
+        if self.scopes.last().is_some_and(|f| f.modal) && self.tab_order().is_empty() {
+            out.push("modal-scope-has-no-tab-stop");
+        }
+        if let Some(f) = self.focused {
+            if !self
+                .entry(f)
+                .is_some_and(|e| e.is_reachable() && self.in_active_scope(e))
+            {
+                out.push("focused-entry-unreachable");
+            }
+        }
+        out
+    }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -312,7 +377,9 @@ impl FocusRegistry {
     pub fn from_a11y_tree(root: &A11yNode) -> Self {
         let mut reg = Self::new();
         fn walk(node: &A11yNode, reg: &mut FocusRegistry) {
-            if node.is_focusable() {
+            // WidgetId is u32; truncating a larger node id would
+            // silently alias two controls onto one focus entry.
+            if node.is_focusable() && node.id <= u32::MAX as u64 {
                 let mut entry = FocusEntry::new(WidgetId(node.id as u32), node.bounds)
                     .selected(node.state.selected);
                 if let Some(action_id) = &node.action_id {
@@ -331,7 +398,7 @@ impl FocusRegistry {
         fn walk_groups(node: &A11yNode, reg: &mut FocusRegistry) {
             let group_role = matches!(node.role, Role::List | Role::Tree | Role::TabList);
             for child in &node.children {
-                if group_role && child.is_focusable() {
+                if group_role && child.is_focusable() && node.id <= u32::MAX as u64 {
                     if let Some(e) = reg.entries.iter_mut().find(|e| e.id.0 == child.id as u32) {
                         e.group = Some(GroupId(node.id as u32));
                     }
@@ -389,8 +456,22 @@ impl FocusRegistry {
         let frame = self.scopes.pop()?;
         let target = frame
             .restore
-            .filter(|id| self.entry(*id).is_some_and(|e| e.is_reachable()))
-            .or_else(|| self.tab_order().into_iter().next());
+            .filter(|id| {
+                self.entry(*id).is_some_and(|e| {
+                    e.is_reachable()
+                        // The restore entry may have been
+                        // re-registered into the closing scope
+                        // while it was open; focus must not be
+                        // restored into a closed dialog.
+                        && e.scope != frame.scope
+                        && self.in_active_scope(e)
+                })
+            })
+            .or_else(|| {
+                self.tab_order()
+                    .into_iter()
+                    .find(|id| self.entry(*id).is_some_and(|e| e.scope != frame.scope))
+            });
         self.set_focus(
             target,
             FocusReason::ScopeRestore,
@@ -455,10 +536,14 @@ impl FocusRegistry {
 
     /// Focus by stable semantic id (the AT `Focus` command path).
     pub fn focus_by_action_id(&mut self, action_id: &str) -> Option<FocusChange> {
+        // Duplicate action ids are a bug (see diagnose), but AT
+        // focus should still land on a reachable copy rather than
+        // failing because the first copy is disabled/hidden.
         let id = self
             .entries
             .iter()
-            .find(|e| e.action_id.as_deref() == Some(action_id))
+            .filter(|e| e.action_id.as_deref() == Some(action_id))
+            .find(|e| e.is_reachable() && self.in_active_scope(e))
             .map(|e| e.id)?;
         self.focus(id, FocusModality::Programmatic)
     }
@@ -479,6 +564,13 @@ impl FocusRegistry {
     /// If the focused entry vanished / was disabled / hidden,
     /// advance to the next Tab stop after its old position.
     fn repair_focus(&mut self) -> Option<FocusChange> {
+        // Entry still registered (disabled/hidden in place): the
+        // successor is strictly after it.
+        let hint = self.focused_position_hint().map(|p| p + 1);
+        self.repair_focus_from(hint)
+    }
+
+    fn repair_focus_from(&mut self, hint: Option<usize>) -> Option<FocusChange> {
         let focused = self.focused?;
         let still_ok = self
             .entry(focused)
@@ -486,8 +578,24 @@ impl FocusRegistry {
         if still_ok {
             return None;
         }
+        // Advance to the first Tab stop at/after the vanished
+        // entry's old position (wrapping), not always to the
+        // first stop: disabling the focused row in a long list
+        // used to throw keyboard users back to the top.
         let order = self.tab_order();
-        let target = order.into_iter().next();
+        let target = match hint {
+            Some(pos) => order
+                .iter()
+                .copied()
+                .find(|id| {
+                    self.entries
+                        .iter()
+                        .position(|e| e.id == *id)
+                        .is_some_and(|p| p >= pos)
+                })
+                .or_else(|| order.first().copied()),
+            None => order.first().copied(),
+        };
         self.set_focus(
             target,
             FocusReason::FocusedVanished,
@@ -501,16 +609,20 @@ impl FocusRegistry {
     /// scope, disabled/hidden, and roving groups (one stop each).
     pub fn tab_order(&self) -> Vec<WidgetId> {
         let mut stops: Vec<(i32, usize, WidgetId)> = Vec::new();
-        let mut seen_groups: Vec<GroupId> = Vec::new();
+        // Groups are keyed by (scope, group): the same GroupId
+        // reused in a dialog and the page underneath is two
+        // groups, and a modal scope must never produce a Tab stop
+        // outside itself via a shared group.
+        let mut seen_groups: Vec<(ScopeId, GroupId)> = Vec::new();
         for (idx, e) in self.entries.iter().enumerate() {
             if !e.is_reachable() || e.tab_index < 0 || !self.in_active_scope(e) {
                 continue;
             }
             if let Some(group) = e.group {
-                if seen_groups.contains(&group) {
+                if seen_groups.contains(&(e.scope, group)) {
                     continue;
                 }
-                seen_groups.push(group);
+                seen_groups.push((e.scope, group));
                 // The group's stop is its active member when that
                 // member is still reachable, else the selected
                 // member (active tab / checked radio), else its
@@ -520,13 +632,23 @@ impl FocusRegistry {
                     .get(&group)
                     .copied()
                     .filter(|id| {
-                        self.entry(*id)
-                            .is_some_and(|a| a.is_reachable() && a.group == Some(group))
+                        self.entry(*id).is_some_and(|a| {
+                            a.is_reachable()
+                                && a.group == Some(group)
+                                && a.scope == e.scope
+                                && self.in_active_scope(a)
+                        })
                     })
                     .or_else(|| {
                         self.entries
                             .iter()
-                            .find(|a| a.group == Some(group) && a.selected && a.is_reachable())
+                            .find(|a| {
+                                a.group == Some(group)
+                                    && a.scope == e.scope
+                                    && a.selected
+                                    && a.is_reachable()
+                                    && self.in_active_scope(a)
+                            })
                             .map(|a| a.id)
                     })
                     .unwrap_or(e.id);
@@ -626,10 +748,11 @@ impl FocusRegistry {
         }
         let pos = members.iter().position(|&id| id == focused).unwrap_or(0) as isize;
         let n = members.len() as isize;
+        // Saturating: a hostile page_jump must not overflow.
         let next_pos = if wrap {
-            (pos + delta).rem_euclid(n)
+            pos.saturating_add(delta).rem_euclid(n)
         } else {
-            (pos + delta).clamp(0, n - 1)
+            pos.saturating_add(delta).clamp(0, n - 1)
         };
         let next = members[next_pos as usize];
         Some(
@@ -653,6 +776,17 @@ impl FocusRegistry {
         let mut best: Option<(f32, WidgetId)> = None;
         for e in &self.entries {
             if e.id == current.id || !e.is_reachable() || !self.in_active_scope(e) {
+                continue;
+            }
+            // NaN/inf bounds produce NaN/inf scores that can win
+            // or poison comparisons; such entries are unreachable
+            // spatially (diagnose() flags them).
+            let b0 = e.bounds;
+            if !(b0.x().is_finite()
+                && b0.y().is_finite()
+                && b0.width().is_finite()
+                && b0.height().is_finite())
+            {
                 continue;
             }
             let b = e.bounds;
@@ -717,7 +851,7 @@ impl FocusRegistry {
     /// caller; the registry only moves focus and reports whether
     /// the match was unique via [`FocusRegistry::access_key_matches`].
     pub fn access_key_matches(&self, key: char) -> Vec<WidgetId> {
-        let key = key.to_ascii_lowercase();
+        let key = normalize_access_key(key);
         self.entries
             .iter()
             .filter(|e| e.access_key == Some(key) && e.is_reachable() && self.in_active_scope(e))
@@ -823,8 +957,11 @@ impl FocusRegistry {
                 }
             }
             NavKey::PageUp | NavKey::PageDown => {
-                let delta =
-                    self.page_jump.max(1) as isize * if key == NavKey::PageDown { 1 } else { -1 };
+                // Clamp before casting: page_jump is a pub usize,
+                // and `usize::MAX as isize` is -1 (PageDown would
+                // page *up*, or overflow outright).
+                let jump = self.page_jump.clamp(1, 10_000) as isize;
+                let delta = jump * if key == NavKey::PageDown { 1 } else { -1 };
                 if let Some(outcome) = self.move_in_group(delta, false) {
                     return outcome;
                 }
@@ -837,7 +974,7 @@ impl FocusRegistry {
                     .focused
                     .and_then(|id| order.iter().position(|&x| x == id))
                     .unwrap_or(0) as isize;
-                let next = (pos + delta).clamp(0, order.len() as isize - 1);
+                let next = pos.saturating_add(delta).clamp(0, order.len() as isize - 1);
                 match self.set_focus(
                     Some(order[next as usize]),
                     FocusReason::PageJump,
@@ -849,6 +986,13 @@ impl FocusRegistry {
             }
         }
     }
+}
+
+/// Case-fold an access key. ASCII-only folding made mnemonics
+/// like Alt+É unreachable from Alt+é (and vice versa) in
+/// non-English locales.
+fn normalize_access_key(key: char) -> char {
+    key.to_lowercase().next().unwrap_or(key)
 }
 
 fn span_overlap(a0: f32, a1: f32, b0: f32, b1: f32) -> f32 {
@@ -1122,5 +1266,97 @@ mod tests {
         reg.handle_key(NavKey::Tab, false);
         reg.handle_key(NavKey::Tab, false);
         assert_eq!(reg.focused(), Some(WidgetId(12)));
+    }
+
+    #[test]
+    fn vanished_focus_advances_to_successor_not_top() {
+        let mut reg = registry(&[1, 2, 3, 4]);
+        reg.focus(WidgetId(2), FocusModality::Keyboard);
+        let change = reg.unregister(WidgetId(2)).unwrap();
+        assert_eq!(change.to, Some(WidgetId(3)));
+        // Disabling the focused entry also advances.
+        let change = reg.register(entry(3, 200.0, 0.0).enabled(false)).unwrap();
+        assert_eq!(change.to, Some(WidgetId(4)));
+        // Vanishing at the end wraps to the first survivor.
+        let change = reg.unregister(WidgetId(4)).unwrap();
+        assert_eq!(change.to, Some(WidgetId(1)));
+    }
+
+    #[test]
+    fn modal_tab_order_never_escapes_via_shared_group_id() {
+        let mut reg = FocusRegistry::new();
+        let group = GroupId(9);
+        // Page group member is selected; dialog reuses the id.
+        reg.register(entry(1, 0.0, 0.0).group(group).selected(true));
+        reg.register(entry(2, 0.0, 40.0).group(group));
+        let dialog = ScopeId(7);
+        reg.register(entry(10, 0.0, 100.0).scope(dialog).group(group));
+        reg.register(entry(11, 0.0, 140.0).scope(dialog).group(group));
+        reg.push_scope(dialog, true, None);
+        assert_eq!(reg.tab_order(), vec![WidgetId(10)]);
+        reg.handle_key(NavKey::Tab, false);
+        assert_eq!(reg.focused(), Some(WidgetId(10)));
+        // With no modal scope active both groups are Tab stops
+        // (surfaces unregister a closed dialog's entries).
+        reg.pop_scope();
+        assert_eq!(reg.tab_order(), vec![WidgetId(1), WidgetId(10)]);
+    }
+
+    #[test]
+    fn pop_scope_never_restores_into_closed_dialog() {
+        let mut reg = FocusRegistry::new();
+        reg.register(entry(1, 0.0, 0.0));
+        reg.register(entry(2, 100.0, 0.0));
+        let dialog = ScopeId(7);
+        reg.register(entry(10, 0.0, 100.0).scope(dialog));
+        reg.focus(WidgetId(1), FocusModality::Keyboard);
+        reg.push_scope(dialog, true, None);
+        // Restore target gets re-registered into the dialog scope
+        // while it is open (relayout bug); pop must not land there.
+        reg.register(entry(1, 0.0, 0.0).scope(dialog));
+        let change = reg.pop_scope().unwrap();
+        assert_eq!(change.to, Some(WidgetId(2)));
+    }
+
+    #[test]
+    fn access_keys_fold_unicode_and_page_jump_is_clamped() {
+        let mut reg = FocusRegistry::new();
+        reg.register(entry(1, 0.0, 0.0).access_key('\u{c9}')); // É
+        reg.register(entry(2, 100.0, 0.0));
+        assert_eq!(reg.access_key_matches('\u{e9}'), vec![WidgetId(1)]);
+        reg.page_jump = usize::MAX;
+        reg.focus(WidgetId(1), FocusModality::Keyboard);
+        reg.handle_key(NavKey::PageDown, false);
+        assert_eq!(reg.focused(), Some(WidgetId(2)), "PageDown pages down");
+    }
+
+    #[test]
+    fn focus_by_action_id_skips_disabled_duplicate() {
+        let mut reg = FocusRegistry::new();
+        reg.register(entry(1, 0.0, 0.0).action_id("dup").enabled(false));
+        reg.register(entry(2, 100.0, 0.0).action_id("dup"));
+        assert!(reg.focus_by_action_id("dup").is_some());
+        assert_eq!(reg.focused(), Some(WidgetId(2)));
+        assert!(reg.diagnose().contains(&"duplicate-action-id"));
+    }
+
+    #[test]
+    fn diagnose_flags_modal_without_stop_and_bad_bounds() {
+        let mut reg = FocusRegistry::new();
+        reg.register(entry(1, 0.0, 0.0));
+        reg.register(FocusEntry::new(
+            WidgetId(2),
+            Rect::new(f32::NAN, 0.0, 10.0, 10.0),
+        ));
+        let dialog = ScopeId(3);
+        reg.register(entry(10, 0.0, 0.0).scope(dialog).enabled(false));
+        reg.push_scope(dialog, true, None);
+        let codes = reg.diagnose();
+        assert!(codes.contains(&"bounds-not-finite"), "{codes:?}");
+        assert!(codes.contains(&"modal-scope-has-no-tab-stop"), "{codes:?}");
+        // Spatial nav ignores the NaN-bounds entry.
+        reg.pop_scope();
+        reg.focus(WidgetId(1), FocusModality::Keyboard);
+        assert_eq!(reg.spatial_neighbour(NavDirection::Right), None);
     }
 }
