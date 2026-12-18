@@ -232,14 +232,18 @@ impl WidgetConfig {
     }
 
     /// Trim and cap free-text fields so a store file or an agent
-    /// call cannot grow the board without bound.
+    /// call cannot grow the board without bound. Control and
+    /// bidi-override characters are stripped (the note keeps
+    /// newlines/tabs): a hostile store or agent patch must not
+    /// smuggle terminal escapes or direction-spoofing text onto
+    /// a card, into the audit log, or back into the store.
     pub fn sanitised(mut self) -> Self {
-        self.title = cap(self.title.trim(), 48);
-        self.location = cap(self.location.trim(), 64);
-        self.note = cap(self.note.trim(), 280);
-        self.todos.truncate(24);
+        self.title = cap(&clean_line(self.title.trim()), MAX_TITLE_CHARS);
+        self.location = cap(&clean_line(self.location.trim()), MAX_LOCATION_CHARS);
+        self.note = cap(&clean_note(self.note.trim()), MAX_NOTE_CHARS);
+        self.todos.truncate(MAX_TODOS);
         for t in &mut self.todos {
-            t.text = cap(t.text.trim(), 96);
+            t.text = cap(&clean_line(t.text.trim()), MAX_TODO_CHARS);
         }
         self.todos.retain(|t| !t.text.is_empty());
         self
@@ -248,6 +252,37 @@ impl WidgetConfig {
 
 fn cap(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+/// Field caps, shared by persistence and the agent API.
+pub const MAX_TITLE_CHARS: usize = 48;
+pub const MAX_LOCATION_CHARS: usize = 64;
+pub const MAX_NOTE_CHARS: usize = 280;
+pub const MAX_TODO_CHARS: usize = 96;
+pub const MAX_TODOS: usize = 24;
+
+/// Characters that must never reach a card or a log line:
+/// C0/C1 controls, DEL, zero-width and bidi controls.
+fn is_forbidden_text_char(c: char) -> bool {
+    matches!(c,
+        '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
+fn clean_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if is_forbidden_text_char(c) { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clean_note(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !is_forbidden_text_char(*c))
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -298,8 +333,16 @@ pub struct Board {
 
 /// Board grid width in columns.
 pub const BOARD_COLUMNS: usize = 4;
+/// Widest grid layout will ever allocate occupancy for. A
+/// hostile or buggy caller asking for `usize::MAX` columns
+/// gets clamped here instead of an allocation failure.
+pub const MAX_BOARD_COLUMNS: usize = 64;
 /// Hard cap so the board (and its store file) stays bounded.
 pub const MAX_WIDGETS: usize = 24;
+/// Largest widget id. Ids round-trip through JSON numbers in
+/// the store file, so they stay inside the exactly-representable
+/// integer range (2^53 - 1) instead of silently rounding.
+pub const MAX_WIDGET_ID: u64 = (1 << 53) - 1;
 
 impl Default for Board {
     fn default() -> Self {
@@ -344,12 +387,29 @@ impl Board {
     /// Append a widget of `kind` at its default size. Multiple
     /// widgets of one kind are allowed (two clocks, two note
     /// boards); ids stay unique.
+    /// Allocate a fresh id, skipping any id already on the
+    /// board (a hand-edited store can leave `next_id` pointing
+    /// at a live widget) and failing cleanly at exhaustion
+    /// instead of wrapping into reuse.
+    fn alloc_id(&mut self) -> Result<u64, String> {
+        let mut id = self.next_id.max(1);
+        loop {
+            if id > MAX_WIDGET_ID {
+                return Err("widget id space exhausted".into());
+            }
+            if self.get(id).is_none() {
+                self.next_id = id + 1;
+                return Ok(id);
+            }
+            id += 1;
+        }
+    }
+
     pub fn add(&mut self, kind: WidgetKind) -> Result<u64, String> {
         if self.widgets.len() >= MAX_WIDGETS {
             return Err(format!("board is full ({MAX_WIDGETS} widgets)"));
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.alloc_id()?;
         self.widgets.push(WidgetInstance::new(id, kind));
         Ok(id)
     }
@@ -367,7 +427,10 @@ impl Board {
         let from = self
             .index_of(id)
             .ok_or_else(|| format!("no widget with id {id}"))?;
-        let to = (from as i64 + delta).clamp(0, self.widgets.len() as i64 - 1) as usize;
+        // Saturating: delta may be i64::MIN/MAX from an agent.
+        let to = (from as i64)
+            .saturating_add(delta)
+            .clamp(0, self.widgets.len() as i64 - 1) as usize;
         let w = self.widgets.remove(from);
         self.widgets.insert(to, w);
         Ok(to)
@@ -415,13 +478,95 @@ impl Board {
             .index_of(id)
             .ok_or_else(|| format!("no widget with id {id}"))?;
         let mut copy = self.widgets[pos].clone();
-        copy.id = self.next_id;
-        self.next_id += 1;
+        copy.id = self.alloc_id()?;
         let base = copy.display_title().to_string();
-        copy.config.title = cap(&format!("{base} copy"), 48);
+        copy.config.title = cap(&format!("{base} copy"), MAX_TITLE_CHARS);
         let new_id = copy.id;
         self.widgets.insert(pos + 1, copy);
         Ok(new_id)
+    }
+
+    /// Structural invariants every mutation path relies on:
+    /// bounded count, unique non-zero ids, `next_id` ahead of
+    /// every live id (or saturated at exhaustion). Persistence
+    /// checks this before writing so a save can never produce
+    /// a store the loader would reject.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.widgets.len() > MAX_WIDGETS {
+            return Err(format!(
+                "board has {} widgets, over the {MAX_WIDGETS} cap",
+                self.widgets.len()
+            ));
+        }
+        let mut seen: Vec<u64> = Vec::new();
+        for w in &self.widgets {
+            if w.id == 0 || w.id > MAX_WIDGET_ID {
+                return Err(format!("widget id {} is out of range", w.id));
+            }
+            if seen.contains(&w.id) {
+                return Err(format!("duplicate widget id {}", w.id));
+            }
+            seen.push(w.id);
+            if self.next_id <= w.id {
+                return Err(format!(
+                    "next_id {} is not ahead of widget id {}",
+                    self.next_id, w.id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Append a to-do to a notes widget (sanitised, capped).
+    /// Returns the new list length.
+    pub fn add_todo(&mut self, id: u64, text: &str) -> Result<usize, String> {
+        let w = self
+            .get_mut(id)
+            .ok_or_else(|| format!("no widget with id {id}"))?;
+        if w.config.todos.len() >= MAX_TODOS {
+            return Err(format!("to-do list is full ({MAX_TODOS} items)"));
+        }
+        let text = cap(&clean_line(text.trim()), MAX_TODO_CHARS);
+        if text.is_empty() {
+            return Err("to-do text is empty".into());
+        }
+        w.config.todos.push(TodoItem { text, done: false });
+        Ok(w.config.todos.len())
+    }
+
+    /// Flip one to-do's done flag; returns the new flag.
+    pub fn toggle_todo(&mut self, id: u64, index: usize) -> Result<bool, String> {
+        let w = self
+            .get_mut(id)
+            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let item = w
+            .config
+            .todos
+            .get_mut(index)
+            .ok_or_else(|| format!("widget {id} has no to-do {index}"))?;
+        item.done = !item.done;
+        Ok(item.done)
+    }
+
+    /// Remove one to-do; returns the removed item.
+    pub fn remove_todo(&mut self, id: u64, index: usize) -> Result<TodoItem, String> {
+        let w = self
+            .get_mut(id)
+            .ok_or_else(|| format!("no widget with id {id}"))?;
+        if index >= w.config.todos.len() {
+            return Err(format!("widget {id} has no to-do {index}"));
+        }
+        Ok(w.config.todos.remove(index))
+    }
+
+    /// Drop completed to-dos; returns how many were removed.
+    pub fn clear_done_todos(&mut self, id: u64) -> Result<usize, String> {
+        let w = self
+            .get_mut(id)
+            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let before = w.config.todos.len();
+        w.config.todos.retain(|t| !t.done);
+        Ok(before - w.config.todos.len())
     }
 
     /// How many widgets of `kind` are on the board.
@@ -433,7 +578,7 @@ impl Board {
     /// Placements never overlap and never exceed the column
     /// count (a Wide widget on a narrower grid is clamped).
     pub fn layout(&self, columns: usize) -> Vec<Placement> {
-        let columns = columns.max(1);
+        let columns = columns.clamp(1, MAX_BOARD_COLUMNS);
         // Occupancy rows, grown on demand.
         let mut occupied: Vec<Vec<bool>> = Vec::new();
         let mut out = Vec::with_capacity(self.widgets.len());
@@ -624,6 +769,34 @@ impl RefreshState {
         }
     }
 
+    /// Seconds until the next refresh is due (0 = due now),
+    /// `None` for provider-less widgets. Saturating, so clock
+    /// skew and extreme timestamps cannot overflow.
+    pub fn next_due_in(&self, now_unix: i64) -> Option<i64> {
+        let interval = self.interval_secs? as i64;
+        match self.last_refresh_unix {
+            None => Some(0),
+            Some(last) => Some(
+                last.saturating_add(interval)
+                    .saturating_sub(now_unix)
+                    .max(0),
+            ),
+        }
+    }
+
+    /// True when data is older than two intervals (a missed
+    /// refresh), as opposed to merely due. Provider-less and
+    /// never-read widgets are not "stale": they have their own
+    /// honest labels.
+    pub fn is_stale(&self, now_unix: i64) -> bool {
+        match (self.interval_secs, self.last_refresh_unix) {
+            (Some(interval), Some(last)) => {
+                now_unix.saturating_sub(last) > (interval as i64).saturating_mul(2)
+            }
+            _ => false,
+        }
+    }
+
     /// Honest freshness label for the card footer.
     pub fn staleness_label(&self, now_unix: i64) -> String {
         match (self.interval_secs, self.last_refresh_unix) {
@@ -635,8 +808,12 @@ impl RefreshState {
                     "Live".to_string()
                 } else if age < 60 {
                     format!("Updated {age}s ago")
-                } else {
+                } else if age < 3600 {
                     format!("Updated {}m ago", age / 60)
+                } else if age < 86_400 {
+                    format!("Updated {}h ago", age / 3600)
+                } else {
+                    format!("Updated {}d ago", age / 86_400)
                 }
             }
         }
@@ -692,5 +869,121 @@ mod refresh_duplicate_tests {
         assert_eq!(system.staleness_label(100 + 180), "Updated 3m ago");
         // Clock skew backwards never shows a negative age.
         assert_eq!(system.staleness_label(50), "Live");
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn move_by_extreme_delta_saturates() {
+        let mut board = Board::starter();
+        let id = board.widgets[2].id;
+        assert_eq!(board.move_by(id, i64::MAX).unwrap(), 7);
+        assert_eq!(board.move_by(id, i64::MIN).unwrap(), 0);
+    }
+
+    #[test]
+    fn id_allocation_skips_live_ids_and_never_wraps() {
+        let mut board = Board::new();
+        board.add(WidgetKind::Clock).unwrap();
+        board.next_id = 1; // hand-edited store pointing at a live id
+        let id = board.add(WidgetKind::Notes).unwrap();
+        assert_eq!(id, 2);
+        board.validate().unwrap();
+        // Exhaustion is an error, not a wrap into reuse.
+        let mut board = Board::new();
+        board
+            .widgets
+            .push(WidgetInstance::new(u64::MAX, WidgetKind::Clock));
+        board.next_id = u64::MAX;
+        assert!(board.add(WidgetKind::Notes).is_err());
+        assert!(board.duplicate(u64::MAX).is_err());
+        assert_eq!(board.widgets.len(), 1);
+    }
+
+    #[test]
+    fn layout_clamps_hostile_column_counts() {
+        let board = Board::starter();
+        let layout = board.layout(usize::MAX);
+        assert!(layout
+            .iter()
+            .all(|p| p.col + p.col_span <= MAX_BOARD_COLUMNS));
+        assert_eq!(board.layout(0), board.layout(1));
+    }
+
+    #[test]
+    fn sanitised_strips_control_and_bidi_characters() {
+        let cfg = WidgetConfig {
+            title: "Hi\u{1b}[31m\u{202e}there\u{200b}".into(),
+            note: "line one\nline\u{7} two".into(),
+            todos: vec![TodoItem {
+                text: "a\u{0}b".into(),
+                done: false,
+            }],
+            ..WidgetConfig::default()
+        }
+        .sanitised();
+        assert!(!cfg.title.contains('\u{1b}') && !cfg.title.contains('\u{202e}'));
+        assert!(cfg.note.contains('\n') && !cfg.note.contains('\u{7}'));
+        assert_eq!(cfg.todos[0].text, "a b");
+    }
+
+    #[test]
+    fn todo_ops_are_bounded_and_checked() {
+        let mut board = Board::new();
+        let id = board.add(WidgetKind::Notes).unwrap();
+        assert_eq!(board.add_todo(id, "  ship it  ").unwrap(), 1);
+        assert!(board.add_todo(id, "   ").is_err());
+        assert!(board.add_todo(999, "x").is_err());
+        assert!(board.toggle_todo(id, 0).unwrap());
+        assert!(!board.toggle_todo(id, 0).unwrap());
+        assert!(board.toggle_todo(id, 5).is_err());
+        board.toggle_todo(id, 0).unwrap();
+        board.add_todo(id, "keep").unwrap();
+        assert_eq!(board.clear_done_todos(id).unwrap(), 1);
+        assert_eq!(board.remove_todo(id, 0).unwrap().text, "keep");
+        assert!(board.remove_todo(id, 0).is_err());
+        for i in 0..MAX_TODOS {
+            board.add_todo(id, &format!("t{i}")).unwrap();
+        }
+        assert!(board.add_todo(id, "overflow").is_err());
+    }
+
+    #[test]
+    fn validate_catches_structural_damage() {
+        let mut board = Board::starter();
+        board.validate().unwrap();
+        board.widgets[1].id = board.widgets[0].id;
+        assert!(board.validate().unwrap_err().contains("duplicate"));
+        let mut board = Board::starter();
+        board.next_id = 1;
+        assert!(board.validate().is_err());
+        let mut board = Board::new();
+        board
+            .widgets
+            .push(WidgetInstance::new(0, WidgetKind::Clock));
+        assert!(board.validate().is_err());
+    }
+
+    #[test]
+    fn refresh_state_hours_days_stale_and_next_due() {
+        let mut state = RefreshState::for_kind(WidgetKind::Battery); // 5s
+        assert_eq!(state.next_due_in(100), Some(0));
+        assert!(!state.is_stale(100));
+        state.mark_refreshed(0);
+        assert_eq!(state.next_due_in(3), Some(2));
+        assert_eq!(state.next_due_in(99), Some(0));
+        assert!(!state.is_stale(10));
+        assert!(state.is_stale(11));
+        assert_eq!(state.staleness_label(7200), "Updated 2h ago");
+        assert_eq!(state.staleness_label(86_400 * 3), "Updated 3d ago");
+        let weather = RefreshState::for_kind(WidgetKind::Weather);
+        assert_eq!(weather.next_due_in(0), None);
+        assert!(!weather.is_stale(i64::MAX));
+        // Extreme timestamps saturate instead of overflowing.
+        state.mark_refreshed(i64::MAX - 1);
+        assert_eq!(state.next_due_in(i64::MIN), Some(i64::MAX));
     }
 }

@@ -30,7 +30,7 @@
 //! place — and the board restarts from the starter layout
 //! with the recovery named in the status line.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::model::{Board, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize};
@@ -199,7 +199,14 @@ impl Json {
     }
     fn as_u64(&self) -> Option<u64> {
         match self {
-            Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => {
+            // Only exactly-representable integers: a hostile
+            // 9007199254740993 must not silently round to a
+            // different id than the file claims.
+            Json::Num(n)
+                if *n >= 0.0
+                    && n.fract() == 0.0
+                    && *n <= (crate::model::MAX_WIDGET_ID + 1) as f64 =>
+            {
                 Some(*n as u64)
             }
             _ => None,
@@ -361,24 +368,54 @@ impl<'a> Parser<'a> {
     }
 
     fn number(&mut self) -> Result<Json, String> {
+        // Strict JSON number grammar: -?(0|[1-9][0-9]*)
+        // (.[0-9]+)?([eE][+-]?[0-9]+)? — the old scanner
+        // accepted "01", "1.", "1e" and friends, which other
+        // JSON readers reject, so a file could parse here and
+        // nowhere else (or vice versa).
         self.skip_ws();
         let start = self.pos;
+        let digit = |p: &Parser, at: usize| p.bytes.get(at).is_some_and(|b| b.is_ascii_digit());
         if self.bytes.get(self.pos) == Some(&b'-') {
             self.pos += 1;
         }
-        while self.pos < self.bytes.len()
-            && matches!(
-                self.bytes[self.pos],
-                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
-            )
-        {
+        match self.bytes.get(self.pos) {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while digit(self, self.pos) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.error("bad number")),
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
             self.pos += 1;
+            if !digit(self, self.pos) {
+                return Err(self.error("bad number: fraction needs digits"));
+            }
+            while digit(self, self.pos) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !digit(self, self.pos) {
+                return Err(self.error("bad number: exponent needs digits"));
+            }
+            while digit(self, self.pos) {
+                self.pos += 1;
+            }
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.error("bad number"))?;
-        text.parse::<f64>()
-            .map(Json::Num)
-            .map_err(|_| self.error("bad number"))
+        let value: f64 = text.parse().map_err(|_| self.error("bad number"))?;
+        if !value.is_finite() {
+            return Err(self.error("number out of range"));
+        }
+        Ok(Json::Num(value))
     }
 
     fn value(&mut self, depth: usize) -> Result<Json, String> {
@@ -397,6 +434,12 @@ impl<'a> Parser<'a> {
                     let key = self.string()?;
                     self.expect(b':')?;
                     let value = self.value(depth + 1)?;
+                    // Duplicate keys are ambiguous (readers
+                    // disagree on first-vs-last wins); a board
+                    // file must not mean two boards at once.
+                    if pairs.iter().any(|(k, _)| *k == key) {
+                        return Err(self.error(&format!("duplicate key {key:?}")));
+                    }
                     pairs.push((key, value));
                     match self.peek()? {
                         b',' => self.pos += 1,
@@ -452,42 +495,84 @@ fn parse_json(text: &str) -> Result<Json, String> {
 
 // ---------- board mapping ----------
 
-fn config_from_json(json: Option<&Json>, kind: WidgetKind) -> WidgetConfig {
+fn config_from_json(json: Option<&Json>, kind: WidgetKind) -> Result<WidgetConfig, String> {
     let mut cfg = WidgetConfig::for_kind(kind);
-    let Some(json) = json else { return cfg };
-    if let Some(v) = json.get("title").and_then(Json::as_str) {
-        cfg.title = v.to_string();
+    let Some(json) = json else { return Ok(cfg) };
+    if !matches!(json, Json::Obj(_)) {
+        return Err("widget config is not an object".into());
     }
-    if let Some(v) = json.get("hour12").and_then(Json::as_bool) {
-        cfg.hour12 = v;
+    // Known fields with the wrong type are corruption, not a
+    // cue to silently substitute defaults: the loaded board
+    // would differ from the file with no signal. Unknown
+    // fields stay ignored for forward compatibility.
+    let text_field = |cfg_value: &mut String, key: &str| -> Result<(), String> {
+        match json.get(key) {
+            None => Ok(()),
+            Some(v) => match v.as_str() {
+                Some(text) => {
+                    *cfg_value = text.to_string();
+                    Ok(())
+                }
+                None => Err(format!("config field {key:?} is not a string")),
+            },
+        }
+    };
+    let bool_field = |cfg_value: &mut bool, key: &str| -> Result<(), String> {
+        match json.get(key) {
+            None => Ok(()),
+            Some(v) => match v.as_bool() {
+                Some(b) => {
+                    *cfg_value = b;
+                    Ok(())
+                }
+                None => Err(format!("config field {key:?} is not a boolean")),
+            },
+        }
+    };
+    text_field(&mut cfg.title, "title")?;
+    bool_field(&mut cfg.hour12, "hour12")?;
+    bool_field(&mut cfg.show_seconds, "show_seconds")?;
+    text_field(&mut cfg.location, "location")?;
+    bool_field(&mut cfg.units_celsius, "units_celsius")?;
+    text_field(&mut cfg.note, "note")?;
+    match json.get("todos") {
+        None => {}
+        Some(v) => {
+            let todos = v.as_arr().ok_or("config field \"todos\" is not an array")?;
+            // Bounded collection before sanitising caps it, so a
+            // hostile file cannot make us build an unbounded vec
+            // (the store byte cap already bounds this, belt and
+            // braces for direct deserialize_board callers).
+            let mut parsed = Vec::new();
+            for t in todos.iter().take(crate::model::MAX_TODOS * 4) {
+                let text = t
+                    .get("text")
+                    .and_then(Json::as_str)
+                    .ok_or("to-do entry has no string text")?
+                    .to_string();
+                let done = match t.get("done") {
+                    None => false,
+                    Some(d) => d.as_bool().ok_or("to-do \"done\" is not a boolean")?,
+                };
+                parsed.push(TodoItem { text, done });
+            }
+            cfg.todos = parsed;
+        }
     }
-    if let Some(v) = json.get("show_seconds").and_then(Json::as_bool) {
-        cfg.show_seconds = v;
-    }
-    if let Some(v) = json.get("location").and_then(Json::as_str) {
-        cfg.location = v.to_string();
-    }
-    if let Some(v) = json.get("units_celsius").and_then(Json::as_bool) {
-        cfg.units_celsius = v;
-    }
-    if let Some(v) = json.get("note").and_then(Json::as_str) {
-        cfg.note = v.to_string();
-    }
-    if let Some(todos) = json.get("todos").and_then(Json::as_arr) {
-        cfg.todos = todos
-            .iter()
-            .filter_map(|t| {
-                let text = t.get("text")?.as_str()?.to_string();
-                let done = t.get("done").and_then(Json::as_bool).unwrap_or(false);
-                Some(TodoItem { text, done })
-            })
-            .collect();
-    }
-    cfg.sanitised()
+    Ok(cfg.sanitised())
 }
 
 pub fn deserialize_board(text: &str) -> Result<Board, String> {
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!(
+            "board text is {} bytes, over the {MAX_STORE_BYTES}-byte cap",
+            text.len()
+        ));
+    }
     let root = parse_json(text)?;
+    if !matches!(root, Json::Obj(_)) {
+        return Err("board file root is not an object".into());
+    }
     match root.get("format").and_then(Json::as_str) {
         Some(tag) if tag == FORMAT_TAG => {}
         _ => return Err("not a crabby-widgets board file (bad format tag)".into()),
@@ -537,17 +622,27 @@ pub fn deserialize_board(text: &str) -> Result<Board, String> {
             id,
             kind,
             size,
-            config: config_from_json(w.get("config"), kind),
+            config: config_from_json(w.get("config"), kind)
+                .map_err(|e| format!("widget {i}: {e}"))?,
         });
     }
     // next_id from the file, but never at or below an existing
-    // id (a hand-edited file must not cause id reuse).
-    let next_id = root
-        .get("next_id")
-        .and_then(Json::as_u64)
-        .unwrap_or(max_id + 1)
-        .max(max_id + 1);
-    Ok(Board { widgets, next_id })
+    // id (a hand-edited file must not cause id reuse), and
+    // never past the exactly-representable id ceiling.
+    let floor = max_id + 1; // max_id <= MAX_WIDGET_ID, checked per widget
+    let next_id = match root.get("next_id") {
+        None => floor,
+        Some(v) => {
+            let claimed = v
+                .as_u64()
+                .filter(|n| *n <= crate::model::MAX_WIDGET_ID + 1)
+                .ok_or("board file next_id is out of range")?;
+            claimed.max(floor)
+        }
+    };
+    let board = Board { widgets, next_id };
+    board.validate()?;
+    Ok(board)
 }
 
 fn refuse_symlink(path: &Path, what: &str) -> Result<(), String> {
@@ -565,6 +660,11 @@ fn refuse_symlink(path: &Path, what: &str) -> Result<(), String> {
 }
 
 pub fn save_board(board: &Board, path: &Path) -> Result<(), String> {
+    // Never write a store our own loader would reject.
+    board.validate()?;
+    if path.file_name().is_none() {
+        return Err(format!("{} has no file name", path.display()));
+    }
     // A symlinked store would be silently replaced by the
     // rename (breaking the link) or, if followed, written
     // through to an unexpected target. Refuse either way.
@@ -638,8 +738,20 @@ pub fn load_board(path: &Path) -> Result<Board, String> {
             meta.len()
         ));
     }
-    let text = std::fs::read_to_string(path)
+    // Read through a capped reader, not just the metadata
+    // check above: the file could grow between stat and read.
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut text = String::new();
+    file.take(MAX_STORE_BYTES + 1)
+        .read_to_string(&mut text)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!(
+            "{} is over the {MAX_STORE_BYTES}-byte board cap",
+            path.display()
+        ));
+    }
     deserialize_board(&text)
 }
 
@@ -951,5 +1063,65 @@ mod tests {
             )
         );
         assert_eq!(default_store_path_from(None, None, None, "linux"), None);
+    }
+    #[test]
+    fn hostile_files_are_rejected_not_reinterpreted() {
+        let wrap = |inner: &str| {
+            format!("{{\"format\":\"crabby-widgets-board\",\"version\":1,\"widgets\":[{inner}]}}")
+        };
+        // Duplicate keys (first-vs-last ambiguity).
+        assert!(deserialize_board(
+            r#"{"format":"crabby-widgets-board","format":"x","version":1,"widgets":[]}"#
+        )
+        .is_err());
+        // Non-strict JSON numbers other readers reject.
+        for bad in ["01", "1.", "1e", "1e+", "-", "1e999"] {
+            let text =
+                format!("{{\"format\":\"crabby-widgets-board\",\"version\":{bad},\"widgets\":[]}}");
+            assert!(deserialize_board(&text).is_err(), "number {bad} accepted");
+        }
+        // Id beyond exact-integer range must not round.
+        assert!(deserialize_board(&wrap(r#"{"id":9007199254740993,"kind":"clock"}"#)).is_err());
+        assert!(deserialize_board(&wrap(r#"{"id":1.5,"kind":"clock"}"#)).is_err());
+        assert!(deserialize_board(&wrap(r#"{"id":0,"kind":"clock"}"#)).is_err());
+        // Known config fields with wrong types are corruption.
+        assert!(
+            deserialize_board(&wrap(r#"{"id":1,"kind":"notes","config":{"title":42}}"#)).is_err()
+        );
+        assert!(deserialize_board(&wrap(
+            r#"{"id":1,"kind":"notes","config":{"todos":"nope"}}"#
+        ))
+        .is_err());
+        assert!(deserialize_board(&wrap(
+            r#"{"id":1,"kind":"notes","config":{"todos":[{"done":true}]}}"#
+        ))
+        .is_err());
+        assert!(deserialize_board(&wrap(r#"{"id":1,"kind":"notes","config":[]}"#)).is_err());
+        // Root / next_id shape.
+        assert!(deserialize_board("[]").is_err());
+        assert!(deserialize_board(
+            r#"{"format":"crabby-widgets-board","version":1,"next_id":"9","widgets":[]}"#
+        )
+        .is_err());
+        // Oversized text rejected before parsing.
+        assert!(deserialize_board(&" ".repeat((MAX_STORE_BYTES + 1) as usize)).is_err());
+        // Control characters in stored text are cleaned on load.
+        let board = deserialize_board(&wrap(
+            "{\"id\":1,\"kind\":\"notes\",\"config\":{\"title\":\"a\\u001bb\"}}",
+        ))
+        .unwrap();
+        assert!(!board.widgets[0].config.title.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn save_refuses_a_board_the_loader_would_reject() {
+        let dir = temp_dir("validate-save");
+        let path = dir.join("board.json");
+        let mut board = Board::starter();
+        board.widgets[1].id = board.widgets[0].id; // duplicate id
+        assert!(save_board(&board, &path).is_err());
+        assert!(!path.exists(), "nothing written for an invalid board");
+        assert!(save_board(&Board::starter(), Path::new("..")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
