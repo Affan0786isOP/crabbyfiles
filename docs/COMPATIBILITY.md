@@ -401,11 +401,15 @@ refuse to launch, and `assoc decide` stays decision-only.
   empty titles, and clipboard seam bytes are announced only
   as validated text or validated PNG — binary/invalid
   payloads are skipped and counted, and a file list is never
-  inferred from seam bytes. Protocol gap: there is no
-  unfocus/focus-clear message, so clearing focus while a
-  window stays open announces nothing and the host keeps the
-  last focused window until another window is focused or
-  the focused window closes.
+  inferred from seam bytes. Focus clearing is a first-class
+  message (`WindowFocusCleared`, kind 11): the daemon diff
+  announces it when focus clears while the window stays open
+  (closing the focused window clears host-side focus by
+  itself), the host session validator tracks the focused
+  window and holds the message to the WINDOWS cap
+  (idempotent when nothing is focused), the client outbound
+  check mirrors it, and `guest-agent client --focus-clear`
+  scripts it.
   Honest capability model: heartbeat is always real; windows
   and clipboard caps are offered only with their operator
   seams configured (`--windows-feed` file an external
