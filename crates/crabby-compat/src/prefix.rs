@@ -15,7 +15,7 @@
 //! action that needs explicit user confirmation at execution time.
 
 use crate::detection::{read_bounded_text, RuntimeInstall};
-use crate::textfmt::{esc, refuse_symlinked_store_parent, unesc};
+use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,7 +542,7 @@ pub const MAX_REGISTRY_BYTES: u64 = 1024 * 1024;
 /// whether the file existed.
 pub fn load_registry_file(path: &Path) -> std::io::Result<(PrefixRegistry, usize, bool)> {
     use std::io::Read;
-    let file = match std::fs::File::open(path) {
+    let file = match open_store_file(path, "prefix registry") {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok((PrefixRegistry::new(), 0, false));

@@ -25,7 +25,7 @@
 //! gate the *plans* in [`crate::prefix`] and [`crate::launch`].
 
 use crate::prefix::{inspect_prefix, PrefixHealth, PrefixInspection, PrefixRegistry};
-use crate::textfmt::{esc, refuse_symlinked_store_parent, unesc};
+use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc};
 
 /// Where a managed prefix is in its life, as recorded by Crabby.
 /// Distinct from [`PrefixHealth`], which is what one inspection of
@@ -428,7 +428,7 @@ pub const MAX_LEDGER_BYTES: u64 = 1024 * 1024;
 /// oversized or non-UTF-8 is an error, never a partial parse.
 pub fn load_ledger_file(path: &std::path::Path) -> std::io::Result<(LifecycleLedger, usize, bool)> {
     use std::io::Read;
-    let file = match std::fs::File::open(path) {
+    let file = match open_store_file(path, "lifecycle ledger") {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok((LifecycleLedger::new(), 0, false));
