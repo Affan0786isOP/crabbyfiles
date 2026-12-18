@@ -493,6 +493,61 @@ else
 fi
 rm -rf "$INSTALL_TMP"
 echo "install harness: plan fixtures ok, dry-run disk ok, missing ISO refused; LUKS dry-run plan ok"
+# --- guest install probe (fixture installed root, no poweroff) ---
+# Fail-closed: only a non-live boot whose root UUID matches
+# fstab, with the harness token marker and suite binaries,
+# reports CRABBY_INSTALL_OK. Live params, overlay root, UUID
+# mismatch, and wrong token must all fail.
+IP_TMP=$(mktemp -d)
+mkdir -p "$IP_TMP/root/etc" "$IP_TMP/root/var/lib/crabby" \
+  "$IP_TMP/root/usr/local/bin"
+printf 'ID=crabby\n' > "$IP_TMP/root/etc/os-release"
+printf 'UUID=1111-2222 / ext4 defaults 0 1\n' > "$IP_TMP/root/etc/fstab"
+printf 'tok-9\n' > "$IP_TMP/root/var/lib/crabby/install-probe-token"
+for b in crabbyfiles crabby-shell; do
+  printf '#!/bin/sh\n' > "$IP_TMP/root/usr/local/bin/$b"
+  chmod +x "$IP_TMP/root/usr/local/bin/$b"
+done
+printf '/dev/vda2 / ext4 rw 0 0\n' > "$IP_TMP/mounts"
+iprobe() { # cmdline [mounts] -> stdout marker
+  printf '%s\n' "$1" > "$IP_TMP/cmdline"
+  CRABBY_SMOKE_CMDLINE_FILE="$IP_TMP/cmdline" \
+  CRABBY_INSTALL_ROOT="$IP_TMP/root" \
+  CRABBY_SMOKE_MOUNTS_FILE="${2:-$IP_TMP/mounts}" \
+  CRABBY_SMOKE_SERIAL="$IP_TMP/serial" \
+  CRABBY_SMOKE_NO_POWEROFF=1 \
+    sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null
+}
+IBASE="root=UUID=1111-2222 ro crabby.smoke=1 crabby.installprobe=verify crabby.installtoken=tok-9"
+[ "$(iprobe "$IBASE")" = "CRABBY_INSTALL_OK" ] \
+  || err "install probe on good fixture did not report INSTALL_OK"
+case "$(iprobe "boot=live $IBASE")" in
+  CRABBY_INSTALL_FAIL:*live-boot-param*) ;;
+  *) err "install probe accepted a live boot" ;;
+esac
+case "$(iprobe "$IBASE persistence")" in
+  CRABBY_INSTALL_FAIL:*persistence-param*) ;;
+  *) err "install probe accepted the persistence param" ;;
+esac
+printf 'overlay / overlay rw 0 0\n' > "$IP_TMP/mounts-overlay"
+case "$(iprobe "$IBASE" "$IP_TMP/mounts-overlay")" in
+  CRABBY_INSTALL_FAIL:*root-fs:overlay*) ;;
+  *) err "install probe accepted an overlay root" ;;
+esac
+case "$(iprobe "root=UUID=9999-0000 ro crabby.smoke=1 crabby.installprobe=verify crabby.installtoken=tok-9")" in
+  CRABBY_INSTALL_FAIL:*fstab-root-uuid-mismatch*) ;;
+  *) err "install probe accepted a fstab/root UUID mismatch" ;;
+esac
+case "$(iprobe "root=UUID=1111-2222 ro crabby.smoke=1 crabby.installprobe=verify crabby.installtoken=wrong")" in
+  CRABBY_INSTALL_FAIL:*install-token-marker-mismatch*) ;;
+  *) err "install probe accepted a wrong install token" ;;
+esac
+case "$(iprobe "ro crabby.smoke=1 crabby.installprobe=verify crabby.installtoken=tok-9")" in
+  CRABBY_INSTALL_FAIL:*bad-or-missing-root-uuid*) ;;
+  *) err "install probe accepted a boot without root=UUID" ;;
+esac
+rm -rf "$IP_TMP"
+echo "install probe: good fixture ok, live/persistence/overlay/uuid/token refusals fail closed"
 
 # --- prose drift (current-state docs vs tree) ---
 python3 "$DISTRO/check-doc-drift.py" || FAIL=1

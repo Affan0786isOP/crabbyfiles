@@ -19,9 +19,22 @@
 # not), and absent requires that it is NOT present, so a labelled
 # partition sitting next to a plain boot must stay unmounted.
 #
+# Install probe (QEMU install harness guest half): when the
+# command line carries crabby.installprobe=verify and
+# crabby.installtoken=<token>, this verifies the guest booted
+# the INSTALLED system, not the live ISO, and emits
+# CRABBY_INSTALL_OK or CRABBY_INSTALL_FAIL + reasons. Fail
+# closed: a live/persistence boot, an overlay/tmpfs/squashfs or
+# loop root, a root=UUID that does not match fstab, a missing
+# install token marker, or missing suite binaries all fail.
+# The token marker is /var/lib/crabby/install-probe-token,
+# written by the installer/harness with the harness token.
+#
 # Test seams (validator fixtures only; the systemd unit sets
 # none of them): CRABBY_SMOKE_CMDLINE_FILE overrides
 # /proc/cmdline, CRABBY_PERSIST_HOME overrides /home/crabby,
+# CRABBY_INSTALL_ROOT overrides / (installed-root prefix),
+# CRABBY_SMOKE_MOUNTS_FILE overrides /proc/mounts,
 # CRABBY_SMOKE_SERIAL overrides /dev/ttyS0, and
 # CRABBY_SMOKE_NO_POWEROFF=1 suppresses the poweroff.
 set -u
@@ -45,6 +58,66 @@ case "$CMDLINE" in
   *" crabby.smoke=1 "*) ;;
   *) echo "crabby-boot-smoke: crabby.smoke=1 not on cmdline; no-op"; exit 0 ;;
 esac
+
+# --- install probe mode ---
+INSTALL_MODE=""
+INSTALL_TOKEN=""
+ROOT_UUID=""
+for tok in $CMDLINE; do
+  case "$tok" in
+    crabby.installprobe=*) INSTALL_MODE="${tok#crabby.installprobe=}" ;;
+    crabby.installtoken=*) INSTALL_TOKEN="${tok#crabby.installtoken=}" ;;
+    root=UUID=*) ROOT_UUID="${tok#root=UUID=}" ;;
+  esac
+done
+
+if [ -n "$INSTALL_MODE" ]; then
+  IROOT="${CRABBY_INSTALL_ROOT:-}"
+  MOUNTS_FILE="${CRABBY_SMOKE_MOUNTS_FILE:-/proc/mounts}"
+  IFAIL=""
+  [ "$INSTALL_MODE" = "verify" ] || IFAIL="$IFAIL bad-mode:$INSTALL_MODE;"
+  case "$INSTALL_TOKEN" in
+    ''|*[!A-Za-z0-9-]*) IFAIL="$IFAIL bad-token;" ;;
+  esac
+  case "$ROOT_UUID" in
+    ''|*[!A-Za-z0-9-]*) IFAIL="$IFAIL bad-or-missing-root-uuid;" ;;
+  esac
+  # An installed boot is never a live boot.
+  case "$CMDLINE" in
+    *" boot=live "*) IFAIL="$IFAIL live-boot-param;" ;;
+  esac
+  case "$CMDLINE" in
+    *" persistence "*) IFAIL="$IFAIL persistence-param;" ;;
+  esac
+  # Root mount must be a real installed filesystem.
+  ROOT_SRC=$(awk '$2 == "/" {print $1; exit}' "$MOUNTS_FILE" 2>/dev/null)
+  ROOT_FS=$(awk '$2 == "/" {print $3; exit}' "$MOUNTS_FILE" 2>/dev/null)
+  case "$ROOT_FS" in
+    ''|overlay|tmpfs|squashfs|ramfs) IFAIL="$IFAIL root-fs:$ROOT_FS;" ;;
+  esac
+  case "$ROOT_SRC" in
+    ''|/dev/loop*|overlay|tmpfs|none) IFAIL="$IFAIL root-src:$ROOT_SRC;" ;;
+  esac
+  grep -qx "ID=crabby" "$IROOT/etc/os-release" 2>/dev/null \
+    || IFAIL="$IFAIL os-release;"
+  if [ -n "$ROOT_UUID" ]; then
+    awk -v u="UUID=$ROOT_UUID" \
+      '$1 == u && $2 == "/" {found=1} END {exit !found}' \
+      "$IROOT/etc/fstab" 2>/dev/null \
+      || IFAIL="$IFAIL fstab-root-uuid-mismatch;"
+  fi
+  GOT_TOKEN=$(cat "$IROOT/var/lib/crabby/install-probe-token" 2>/dev/null)
+  [ "$GOT_TOKEN" = "$INSTALL_TOKEN" ] \
+    || IFAIL="$IFAIL install-token-marker-mismatch;"
+  for bin in crabbyfiles crabby-shell; do
+    [ -x "$IROOT/usr/local/bin/$bin" ] \
+      || IFAIL="$IFAIL missing-binary:$bin;"
+  done
+  if [ -z "$IFAIL" ]; then
+    emit_and_poweroff "CRABBY_INSTALL_OK"
+  fi
+  emit_and_poweroff "CRABBY_INSTALL_FAIL:$IFAIL"
+fi
 
 # --- persistence probe mode ---
 PROBE_MODE=""
