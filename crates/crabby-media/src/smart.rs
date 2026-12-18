@@ -281,6 +281,11 @@ pub enum SmartSort {
     Rating,
 }
 
+/// Persistence caps for smart playlists.
+pub const MAX_SMART_RULES: usize = 256;
+pub const MAX_SMART_LIMIT: usize = 100_000;
+pub const MAX_SMART_TEXT_BYTES: usize = 256 * 1024;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SmartPlaylist {
     pub name: String,
@@ -379,11 +384,19 @@ impl SmartPlaylist {
         out
     }
 
-    /// Compact persistence form (one rule per line).
+    /// Compact persistence form (one rule per line). Name
+    /// and rule text are single-lined/capped so a crafted
+    /// name cannot inject extra records into the file.
     pub fn to_text(&self) -> String {
+        let one_line = |t: &str| -> String {
+            t.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(500)
+                .collect()
+        };
         let mut out = format!(
             "crabby-smart 1\nname {}\nmode {}\nsort {:?} {}\n",
-            self.name,
+            one_line(&self.name),
             match self.mode {
                 MatchMode::All => "all",
                 MatchMode::Any => "any",
@@ -394,10 +407,10 @@ impl SmartPlaylist {
         if let Some(limit) = self.limit {
             out.push_str(&format!("limit {limit}\n"));
         }
-        for rule in &self.rules {
+        for rule in self.rules.iter().take(MAX_SMART_RULES) {
             out.push_str(&format!("rule {:?} {:?} ", rule.field, rule.op));
             match &rule.value {
-                RuleValue::Text(t) => out.push_str(&format!("text {t}\n")),
+                RuleValue::Text(t) => out.push_str(&format!("text {}\n", one_line(t))),
                 RuleValue::Number(n) => out.push_str(&format!("num {n}\n")),
                 RuleValue::Range(lo, hi) => out.push_str(&format!("range {lo} {hi}\n")),
             }
@@ -406,15 +419,20 @@ impl SmartPlaylist {
     }
 
     pub fn from_text(text: &str) -> Option<SmartPlaylist> {
+        // Bounded input: a planted smart-playlist file cannot
+        // carry unbounded rules/name text into evaluation.
+        if text.len() > MAX_SMART_TEXT_BYTES || text.contains('\0') {
+            return None;
+        }
         let mut lines = text.lines();
-        if !lines.next()?.trim().starts_with("crabby-smart ") {
+        if lines.next()?.trim() != "crabby-smart 1" {
             return None;
         }
         let mut playlist = SmartPlaylist::new("Smart Playlist");
         for line in lines {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("name ") {
-                playlist.name = rest.to_string();
+                playlist.name = rest.chars().take(500).collect();
             } else if let Some(rest) = line.strip_prefix("mode ") {
                 playlist.mode = if rest == "any" {
                     MatchMode::Any
@@ -422,7 +440,7 @@ impl SmartPlaylist {
                     MatchMode::All
                 };
             } else if let Some(rest) = line.strip_prefix("limit ") {
-                playlist.limit = rest.parse().ok();
+                playlist.limit = rest.parse::<usize>().ok().map(|n| n.min(MAX_SMART_LIMIT));
             } else if let Some(rest) = line.strip_prefix("sort ") {
                 let mut parts = rest.split_whitespace();
                 playlist.sort = match parts.next() {
@@ -438,8 +456,10 @@ impl SmartPlaylist {
                 };
                 playlist.descending = parts.next() == Some("desc");
             } else if let Some(rest) = line.strip_prefix("rule ") {
-                if let Some(rule) = parse_rule(rest) {
-                    playlist.rules.push(rule);
+                if playlist.rules.len() < MAX_SMART_RULES {
+                    if let Some(rule) = parse_rule(rest) {
+                        playlist.rules.push(rule);
+                    }
                 }
             }
             // Unknown lines ignored (forward compatibility).
@@ -478,12 +498,13 @@ fn parse_rule(rest: &str) -> Option<Rule> {
     };
     let kind = parts.next()?;
     let value = parts.next().unwrap_or("");
+    let finite = |v: &str| v.parse::<f64>().ok().filter(|n| n.is_finite());
     let value = match kind {
-        "text" => RuleValue::Text(value.to_string()),
-        "num" => RuleValue::Number(value.parse().ok()?),
+        "text" => RuleValue::Text(value.chars().take(500).collect()),
+        "num" => RuleValue::Number(finite(value)?),
         "range" => {
             let mut nums = value.split_whitespace();
-            RuleValue::Range(nums.next()?.parse().ok()?, nums.next()?.parse().ok()?)
+            RuleValue::Range(finite(nums.next()?)?, finite(nums.next()?)?)
         }
         _ => return None,
     };
@@ -664,6 +685,20 @@ mod tests {
         let back = SmartPlaylist::from_text(&playlist.to_text()).unwrap();
         assert_eq!(back, playlist);
         assert!(SmartPlaylist::from_text("nope").is_none());
+        // Hostile persistence: NaN rules dropped, rule/limit
+        // caps enforced, name cannot inject records.
+        let mut text = String::from("crabby-smart 1\nname x\nlimit 999999999\n");
+        text.push_str("rule Year Is num NaN\n");
+        for _ in 0..(MAX_SMART_RULES + 10) {
+            text.push_str("rule Genre Contains text jazz\n");
+        }
+        let back = SmartPlaylist::from_text(&text).unwrap();
+        assert_eq!(back.rules.len(), MAX_SMART_RULES);
+        assert_eq!(back.limit, Some(MAX_SMART_LIMIT));
+        let evil = SmartPlaylist::new("a\nrule Year Is num 1");
+        let back = SmartPlaylist::from_text(&evil.to_text()).unwrap();
+        assert!(back.rules.is_empty());
+        assert!(SmartPlaylist::from_text(&"x".repeat(MAX_SMART_TEXT_BYTES + 1)).is_none());
     }
 
     #[test]

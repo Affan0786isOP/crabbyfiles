@@ -247,6 +247,11 @@ struct App {
     /// the original file is never clobbered by a fresh
     /// empty session (it stays for manual recovery).
     state_load_failed: bool,
+    /// Bookmarks + unknown (future-build) state lines loaded
+    /// at startup, carried through every save so the GUI
+    /// never silently drops state it does not display.
+    preserved_bookmarks: Vec<(PathBuf, f64, String)>,
+    preserved_unknown_lines: Vec<String>,
     state_dirty_since: Option<Instant>,
     last_click: Option<(u64, Instant)>,
     /// Open video decoder for the current track, cached by id.
@@ -316,6 +321,8 @@ impl App {
             search_focus: false,
             state_path: if demo { None } else { state_path },
             state_load_failed: false,
+            preserved_bookmarks: Vec::new(),
+            preserved_unknown_lines: Vec::new(),
             state_dirty_since: None,
             last_click: None,
             video_dec: RefCell::new(None),
@@ -376,6 +383,8 @@ impl App {
                 if path.exists() {
                     match persist::load(&path) {
                         Ok(state) => {
+                            app.preserved_bookmarks = state.bookmarks.clone();
+                            app.preserved_unknown_lines = state.unknown_lines.clone();
                             let report = persist::apply(
                                 &state,
                                 &app.library,
@@ -432,8 +441,14 @@ impl App {
     fn save_state_now(&mut self) {
         self.state_dirty_since = None;
         if let Some(path) = &self.state_path {
-            let state =
-                persist::capture(&self.library, &self.playlists, &self.recent, &self.player);
+            let state = persist::capture_with_bookmarks(
+                &self.library,
+                &self.playlists,
+                &self.recent,
+                &self.player,
+                &self.preserved_bookmarks,
+                &self.preserved_unknown_lines,
+            );
             match persist::save_after_load(&state, path, self.state_load_failed) {
                 Ok(persist::SaveOutcome::Saved) => {}
                 Ok(persist::SaveOutcome::SkippedLoadFailed) => {

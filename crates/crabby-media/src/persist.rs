@@ -13,7 +13,16 @@
 //! destination symlink is never followed and a crash leaves
 //! the previous file intact. Loading is capped (4 MiB, entry
 //! caps below) so a planted/corrupt state file cannot exhaust
-//! memory or stall restore. Capture/serialize apply the same
+//! memory or stall restore. Parsing is strict for lines this
+//! build knows: a malformed known line (bad number, missing
+//! or extra field, duplicate scalar, invalid escape, empty
+//! path) fails the whole load instead of half-applying as a
+//! near-empty session that the next save would cement over
+//! the original. Lines this build does not know (a newer
+//! build's additions, incl. unknown `setting` keys) are
+//! preserved verbatim in [`MediaState::unknown_lines`] and
+//! written back on save, so downgrading never silently
+//! deletes a newer build's state. Capture/serialize apply the same
 //! entry caps plus the 4 MiB byte cap (first entries win, in
 //! queue/recent/playlist order), so a huge library can never
 //! write a state file that the next load would refuse. If the
@@ -41,6 +50,8 @@ pub const MAX_PLAYLIST_TRACKS_TOTAL: usize = 100_000;
 pub const MAX_QUEUE_ENTRIES: usize = 10_000;
 pub const MAX_RECENT_ENTRIES: usize = 10_000;
 pub const MAX_BOOKMARKS: usize = 10_000;
+/// Cap on preserved unknown (future-build) lines.
+pub const MAX_UNKNOWN_LINES: usize = 1024;
 /// Volume used when a saved/player value is not finite.
 pub const DEFAULT_VOLUME: f32 = 0.8;
 
@@ -64,6 +75,9 @@ pub struct MediaState {
     pub settings: MediaSettings,
     /// (track path, position secs, label) bookmarks.
     pub bookmarks: Vec<(PathBuf, f64, String)>,
+    /// Raw lines this build does not understand, preserved
+    /// verbatim across load/save (forward compatibility).
+    pub unknown_lines: Vec<String>,
 }
 
 impl Default for MediaState {
@@ -80,6 +94,7 @@ impl Default for MediaState {
             position_secs: 0.0,
             settings: MediaSettings::default(),
             bookmarks: Vec::new(),
+            unknown_lines: Vec::new(),
         }
     }
 }
@@ -130,18 +145,27 @@ pub fn capture(
         position_secs: player.position_secs,
         settings: player.settings.clone(),
         bookmarks: Vec::new(),
+        unknown_lines: Vec::new(),
     }
 }
 
-/// Capture plus caller-held bookmarks (path-keyed, capped).
+/// Capture plus caller-held bookmarks (path-keyed, capped)
+/// and the unknown lines preserved from the loaded state,
+/// so a GUI save never drops either.
 pub fn capture_with_bookmarks(
     library: &Library,
     playlists: &[Playlist],
     recent: &RecentlyPlayed,
     player: &Player,
     bookmarks: &[(PathBuf, f64, String)],
+    unknown_lines: &[String],
 ) -> MediaState {
     let mut state = capture(library, playlists, recent, player);
+    state.unknown_lines = unknown_lines
+        .iter()
+        .take(MAX_UNKNOWN_LINES)
+        .cloned()
+        .collect();
     state.bookmarks = bookmarks
         .iter()
         .filter(|(_, pos, _)| pos.is_finite() && *pos >= 0.0)
@@ -244,7 +268,10 @@ fn esc(s: &str) -> String {
         .replace('\r', "\\r")
 }
 
-fn unesc(s: &str) -> String {
+/// Inverse of [`esc`]. `None` on an invalid/dangling escape:
+/// the writer only ever emits `\\t`/`\\n`/`\\r`/`\\\\`, so
+/// anything else is corruption, not a name to guess at.
+fn unesc(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(ch) = chars.next() {
@@ -253,14 +280,14 @@ fn unesc(s: &str) -> String {
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+                Some('\\') => out.push('\\'),
+                _ => return None,
             }
         } else {
             out.push(ch);
         }
     }
-    out
+    Some(out)
 }
 
 fn path_str(path: &Path) -> String {
@@ -342,6 +369,28 @@ pub fn serialize(state: &MediaState) -> String {
             break;
         }
     }
+    for line in state.unknown_lines.iter().take(MAX_UNKNOWN_LINES) {
+        // Never let a preserved line masquerade as a known
+        // record or break line framing on the way back out.
+        let key = line.split('\t').next().unwrap_or("");
+        // A preserved `setting` line is only legitimate for
+        // a setting key this build does not know.
+        let future_setting = key == "setting"
+            && line
+                .split('\t')
+                .nth(1)
+                .map(|k| !MediaSettings::is_known_key(k))
+                .unwrap_or(false);
+        if line.is_empty()
+            || line.contains(['\n', '\r', '\0'])
+            || (KNOWN_KEYS.contains(&key) && !future_setting)
+        {
+            continue;
+        }
+        if !push(&mut out, format!("{line}\n")) {
+            break;
+        }
+    }
     let mut playlist_tracks_total = 0usize;
     'playlists: for (name, paths) in state.playlists.iter().take(MAX_PLAYLISTS) {
         if !push(&mut out, format!("playlist\t{}\n", esc(name))) {
@@ -361,13 +410,26 @@ pub fn serialize(state: &MediaState) -> String {
     out
 }
 
-/// Parse a state file. Unknown lines are ignored (forward
-/// compatible); a wrong header is an error so a foreign file is
-/// never half-applied.
+/// Record keys this build writes; anything else in a state
+/// file is a future build's line and is preserved verbatim.
+const KNOWN_KEYS: &[&str] = &[
+    "volume", "muted", "shuffle", "repeat", "position", "current", "queue", "recent", "playlist",
+    "track", "setting", "bookmark",
+];
+
+/// Parse a state file strictly (see module docs): unknown
+/// lines are preserved, malformed known lines fail the load
+/// so the caller disables saving and the original file is
+/// never clobbered by a half-applied empty session. Entry
+/// caps still drop excess entries (first wins) rather than
+/// failing, matching the serialize-side caps.
 pub fn deserialize(text: &str) -> Result<MediaState, String> {
+    if text.contains('\0') {
+        return Err("corrupt state file: NUL byte".into());
+    }
     let mut lines = text.lines();
     match lines.next() {
-        Some(h) if h.trim() == STATE_HEADER => {}
+        Some(h) if h == STATE_HEADER => {}
         _ => return Err("not a crabby-media state file".into()),
     }
     let mut state = MediaState::default();
@@ -376,94 +438,153 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
     // tracks under a dropped (over-cap) playlist are dropped
     // too, never appended to the previous accepted playlist.
     let mut current_playlist_accepted = false;
-    for line in lines {
+    let mut seen_playlist = false;
+    let mut seen_scalars: Vec<&str> = Vec::new();
+    for (idx, line) in lines.enumerate() {
+        let lineno = idx + 2;
+        let corrupt = |what: &str| format!("corrupt state file: line {lineno}: {what}");
+        if line.is_empty() {
+            return Err(corrupt("blank line"));
+        }
         let mut parts = line.split('\t');
-        let Some(key) = parts.next() else { continue };
+        let key = parts.next().unwrap_or("");
+        // Exact field count for known records: names/paths are
+        // escaped, so a stray tab is corruption, not data.
+        let fields: Vec<&str> = parts.collect();
+        let exact = |n: usize| -> Result<&Vec<&str>, String> {
+            if fields.len() == n {
+                Ok(&fields)
+            } else {
+                Err(corrupt("wrong field count"))
+            }
+        };
+        let path_field = |raw: &str| -> Result<PathBuf, String> {
+            let p = unesc(raw).ok_or_else(|| corrupt("invalid escape"))?;
+            if p.is_empty() {
+                return Err(corrupt("empty path"));
+            }
+            Ok(PathBuf::from(p))
+        };
         match key {
-            "volume" => {
-                // NaN/inf keep the default: clamp(NaN) is NaN
-                // and would poison the player.
-                if let Some(v) = parts
-                    .next()
-                    .and_then(|v| v.parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-                {
-                    state.volume = v.clamp(0.0, 1.0);
+            "volume" | "muted" | "shuffle" | "repeat" | "position" | "current" => {
+                if seen_scalars.contains(&key) {
+                    return Err(corrupt("duplicate scalar"));
                 }
-            }
-            "muted" => state.muted = parts.next() == Some("1"),
-            "shuffle" => state.shuffle = parts.next() == Some("1"),
-            "repeat" => {
-                state.repeat = match parts.next() {
-                    Some("all") => RepeatMode::All,
-                    Some("one") => RepeatMode::One,
-                    _ => RepeatMode::Off,
-                }
-            }
-            "position" => {
-                if let Some(v) = parts
-                    .next()
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .filter(|v| v.is_finite())
-                {
-                    state.position_secs = v.max(0.0);
-                }
-            }
-            "current" => {
-                if let Some(p) = parts.next() {
-                    state.current = Some(PathBuf::from(unesc(p)));
+                seen_scalars.push(match key {
+                    "volume" => "volume",
+                    "muted" => "muted",
+                    "shuffle" => "shuffle",
+                    "repeat" => "repeat",
+                    "position" => "position",
+                    _ => "current",
+                });
+                let f = exact(1)?;
+                match key {
+                    "volume" => {
+                        let v: f32 = f[0].parse().map_err(|_| corrupt("bad volume"))?;
+                        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                            return Err(corrupt("volume out of range"));
+                        }
+                        state.volume = v;
+                    }
+                    "muted" | "shuffle" => {
+                        let v = match f[0] {
+                            "0" => false,
+                            "1" => true,
+                            _ => return Err(corrupt("bad boolean")),
+                        };
+                        if key == "muted" {
+                            state.muted = v;
+                        } else {
+                            state.shuffle = v;
+                        }
+                    }
+                    "repeat" => {
+                        state.repeat = match f[0] {
+                            "off" => RepeatMode::Off,
+                            "all" => RepeatMode::All,
+                            "one" => RepeatMode::One,
+                            _ => return Err(corrupt("bad repeat mode")),
+                        }
+                    }
+                    "position" => {
+                        let v: f64 = f[0].parse().map_err(|_| corrupt("bad position"))?;
+                        if !v.is_finite() || v < 0.0 {
+                            return Err(corrupt("position out of range"));
+                        }
+                        state.position_secs = v;
+                    }
+                    _ => state.current = Some(path_field(f[0])?),
                 }
             }
             "queue" => {
+                let f = exact(1)?;
+                let p = path_field(f[0])?;
                 if state.queue.len() < MAX_QUEUE_ENTRIES {
-                    if let Some(p) = parts.next() {
-                        state.queue.push(PathBuf::from(unesc(p)));
-                    }
+                    state.queue.push(p);
                 }
             }
             "recent" => {
+                let f = exact(3)?;
+                let ts: u64 = f[0].parse().map_err(|_| corrupt("bad recent timestamp"))?;
+                let count: u32 = f[1].parse().map_err(|_| corrupt("bad recent count"))?;
+                let p = path_field(f[2])?;
                 if state.recent.len() < MAX_RECENT_ENTRIES {
-                    let ts = parts.next().and_then(|v| v.parse::<u64>().ok());
-                    let count = parts.next().and_then(|v| v.parse::<u32>().ok());
-                    if let (Some(ts), Some(count), Some(p)) = (ts, count, parts.next()) {
-                        state.recent.push((PathBuf::from(unesc(p)), ts, count));
-                    }
+                    state.recent.push((p, ts, count));
                 }
             }
             "playlist" => {
+                let f = exact(1)?;
+                let name = unesc(f[0]).ok_or_else(|| corrupt("invalid escape"))?;
+                seen_playlist = true;
                 current_playlist_accepted = state.playlists.len() < MAX_PLAYLISTS;
                 if current_playlist_accepted {
-                    let name = parts.next().map(unesc).unwrap_or_default();
                     state.playlists.push((name, Vec::new()));
                 }
             }
             "track" => {
+                let f = exact(1)?;
+                let p = path_field(f[0])?;
+                if !seen_playlist {
+                    return Err(corrupt("track before any playlist"));
+                }
                 if current_playlist_accepted && playlist_tracks_total < MAX_PLAYLIST_TRACKS_TOTAL {
-                    if let (Some((_, paths)), Some(p)) = (state.playlists.last_mut(), parts.next())
-                    {
-                        paths.push(PathBuf::from(unesc(p)));
+                    if let Some((_, paths)) = state.playlists.last_mut() {
+                        paths.push(p);
                         playlist_tracks_total += 1;
                     }
                 }
             }
             "setting" => {
-                if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
-                    let _ = state.settings.apply_pair(k, &unesc(v));
+                let f = exact(2)?;
+                if MediaSettings::is_known_key(f[0]) {
+                    let v = unesc(f[1]).ok_or_else(|| corrupt("invalid escape"))?;
+                    state
+                        .settings
+                        .apply_pair(f[0], &v)
+                        .map_err(|_| corrupt("invalid setting value"))?;
+                } else if state.unknown_lines.len() < MAX_UNKNOWN_LINES {
+                    // A newer build's setting: preserve verbatim.
+                    state.unknown_lines.push(line.to_string());
                 }
             }
             "bookmark" => {
+                let f = exact(3)?;
+                let pos: f64 = f[0].parse().map_err(|_| corrupt("bad bookmark position"))?;
+                if !pos.is_finite() || pos < 0.0 {
+                    return Err(corrupt("bookmark position out of range"));
+                }
+                let label = unesc(f[1]).ok_or_else(|| corrupt("invalid escape"))?;
+                let p = path_field(f[2])?;
                 if state.bookmarks.len() < MAX_BOOKMARKS {
-                    let pos = parts
-                        .next()
-                        .and_then(|v| v.parse::<f64>().ok())
-                        .filter(|v| v.is_finite() && *v >= 0.0);
-                    let label = parts.next().map(unesc);
-                    if let (Some(pos), Some(label), Some(p)) = (pos, label, parts.next()) {
-                        state.bookmarks.push((PathBuf::from(unesc(p)), pos, label));
-                    }
+                    state.bookmarks.push((p, pos, label));
                 }
             }
-            _ => {}
+            _ => {
+                if state.unknown_lines.len() < MAX_UNKNOWN_LINES {
+                    state.unknown_lines.push(line.to_string());
+                }
+            }
         }
     }
     state.settings = state.settings.clone().validated();
@@ -638,14 +759,22 @@ mod tests {
                 s
             },
             bookmarks: vec![(PathBuf::from("/m/c.mp3"), 12.5, "chorus\ttab".into())],
+            unknown_lines: Vec::new(),
         };
         let back = deserialize(&serialize(&state)).unwrap();
         assert_eq!(back, state);
         assert!(deserialize("hello\nvolume\t0.5\n").is_err());
-        // Unknown future lines are ignored, not fatal.
+        // Unknown future lines are preserved verbatim, not
+        // fatal and not dropped.
         let mut text = serialize(&state);
         text.push_str("future-thing\txyz\n");
-        assert_eq!(deserialize(&text).unwrap(), state);
+        text.push_str("setting\tfuture_key\t1\n");
+        let back = deserialize(&text).unwrap();
+        assert_eq!(
+            back.unknown_lines,
+            vec!["future-thing\txyz", "setting\tfuture_key\t1"]
+        );
+        assert_eq!(deserialize(&serialize(&back)).unwrap(), back);
     }
 
     #[test]
@@ -685,18 +814,39 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_volume_and_position_default() {
-        for bad in ["NaN", "inf", "-inf"] {
-            let text = format!("{STATE_HEADER}\nvolume\t{bad}\nposition\t{bad}\n");
-            let state = deserialize(&text).unwrap();
-            assert_eq!(state.volume, DEFAULT_VOLUME, "volume {bad}");
-            assert_eq!(state.position_secs, 0.0, "position {bad}");
+    fn corrupt_known_lines_fail_load_instead_of_half_applying() {
+        // Leap-5 strictness: a structurally invalid file must
+        // fail load (caller disables saving, original kept),
+        // never load as a near-empty session.
+        for bad in [
+            "volume\tNaN",
+            "volume\tinf",
+            "volume\t2.5",
+            "volume\tloud",
+            "volume",
+            "volume\t0.5\textra",
+            "muted\tyes",
+            "repeat\tsometimes",
+            "position\t-3",
+            "position\tNaN",
+            "queue\t",
+            "queue\t/m/bad\\q.mp3",
+            "recent\tx\t1\t/m/a.mp3",
+            "track\t/m/a.mp3",
+            "setting\tplayback_speed\tfast",
+            "bookmark\t-1\tlabel\t/m/a.mp3",
+            "",
+        ] {
+            let text = format!("{STATE_HEADER}\n{bad}\n");
+            assert!(deserialize(&text).is_err(), "accepted {bad:?}");
         }
-        let text = format!("{STATE_HEADER}\nvolume\t2.5\nposition\t-3\n");
-        let state = deserialize(&text).unwrap();
-        assert_eq!(state.volume, 1.0);
-        assert_eq!(state.position_secs, 0.0);
-        // Serializing a poisoned in-memory state is safe too.
+        // Duplicate scalar.
+        let text = format!("{STATE_HEADER}\nvolume\t0.5\nvolume\t0.6\n");
+        assert!(deserialize(&text).is_err());
+        // Header must be exact; NUL anywhere is corruption.
+        assert!(deserialize(&format!("{STATE_HEADER} \n")).is_err());
+        assert!(deserialize(&format!("{STATE_HEADER}\nvolume\t0.5\0\n")).is_err());
+        // Serializing a poisoned in-memory state stays safe.
         let poisoned = MediaState {
             volume: f32::NAN,
             position_secs: f64::INFINITY,

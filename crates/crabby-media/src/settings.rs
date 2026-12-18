@@ -252,6 +252,36 @@ impl MediaSettings {
         }
     }
 
+    /// Whether `key` is a setting this build knows. Lets
+    /// persistence distinguish a future build's setting line
+    /// (preserve verbatim) from a corrupt value for a known
+    /// key (refuse the file).
+    pub fn is_known_key(key: &str) -> bool {
+        matches!(
+            key,
+            "playback_speed"
+                | "crossfade_secs"
+                | "gapless"
+                | "normalize"
+                | "normalize_preamp_db"
+                | "eq_preset"
+                | "eq_enabled"
+                | "eq_gains_db"
+                | "sleep_timer_mins"
+                | "subtitle_lang"
+                | "subtitles_forced_only"
+                | "subtitles_prefer_hi"
+                | "subtitle_scale_pct"
+                | "resume_on_launch"
+                | "autoplay_on_launch"
+                | "output_sink"
+                | "seek_step_secs"
+                | "scan_hidden"
+                | "scan_follow_symlinks"
+                | "keep_awake_video"
+        )
+    }
+
     /// Apply one `key=value` pair (agent verbs + persistence
     /// share this). Unknown keys and unparsable values are
     /// errors, never silently ignored, so an agent cannot

@@ -14,6 +14,14 @@
 //! - There is no file-deletion verb at all: `remove_from_library`
 //!   only drops the in-memory catalog entry; the media file on
 //!   disk is never touched by this facade.
+//! - Every control attempt is audited, success or refusal
+//!   (including validation failures); the audit log is capped
+//!   ([`MAX_AUDIT_ENTRIES`], oldest dropped and counted via
+//!   [`AgentApi::audit_dropped`]) and details are sanitized
+//!   (control chars stripped, length capped) so a crafted
+//!   playlist name/setting value cannot inject log lines.
+//! - Read verbs report truncation: `search_page`/`queue_page`
+//!   return the total match count alongside the clamped page.
 //!
 //! Library facade only, not a network service / MCP endpoint;
 //! see README. A future MCP transport must authenticate the
@@ -24,6 +32,13 @@ use std::path::PathBuf;
 use crate::library::{Library, Query, ScanOptions, ScanReport};
 use crate::player::Player;
 use crate::playlist::{Playlist, RecentlyPlayed};
+
+/// Audit log cap; oldest entries drop past this.
+pub const MAX_AUDIT_ENTRIES: usize = 4096;
+/// Per-call page cap for search/queue reads.
+pub const MAX_PAGE: usize = 500;
+/// Search text cap (chars); longer queries are truncated.
+pub const MAX_QUERY_CHARS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -94,6 +109,7 @@ pub struct AgentApi {
     pub bookmarks: Vec<(u64, f64, String)>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    audit_dropped: usize,
 }
 
 impl AgentApi {
@@ -106,10 +122,23 @@ impl AgentApi {
             bookmarks: Vec::new(),
             permissions,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        // Sanitize caller-influenced detail (playlist names,
+        // setting values, scan roots): no control chars, no
+        // unbounded length in the audit trail.
+        let detail: String = detail
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(200)
+            .collect();
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+            self.audit_dropped += 1;
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -117,6 +146,11 @@ impl AgentApi {
             ok,
             undo_note: undo.to_string(),
         });
+    }
+
+    /// Audit entries dropped past [`MAX_AUDIT_ENTRIES`].
+    pub fn audit_dropped(&self) -> usize {
+        self.audit_dropped
     }
 
     fn view(t: &crate::track::Track) -> TrackView {
@@ -133,16 +167,26 @@ impl AgentApi {
     /// Search the catalog. `limit` is clamped to 1..=500 so a
     /// caller cannot pull the whole library in one call.
     pub fn search(&self, text: &str, limit: usize) -> Result<Vec<TrackView>, String> {
+        Ok(self.search_page(text, limit)?.0)
+    }
+
+    /// Like [`Self::search`], plus the total match count so
+    /// truncation by the page cap is reported, not silent.
+    /// Returns `(page, total_matches)`.
+    pub fn search_page(&self, text: &str, limit: usize) -> Result<(Vec<TrackView>, usize), String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the library".into());
         }
-        Ok(self
-            .library
-            .search(&Query::text(text))
-            .into_iter()
-            .take(limit.clamp(1, 500))
-            .map(Self::view)
-            .collect())
+        let text: String = text.chars().take(MAX_QUERY_CHARS).collect();
+        let hits = self.library.search(&Query::text(text));
+        let total = hits.len();
+        Ok((
+            hits.into_iter()
+                .take(limit.clamp(1, MAX_PAGE))
+                .map(Self::view)
+                .collect(),
+            total,
+        ))
     }
 
     pub fn player_info(&self) -> Result<PlayerInfo, String> {
@@ -349,8 +393,17 @@ impl AgentApi {
             );
             return Err(format!("no track with id {id}"));
         }
-        let ids: Vec<u64> = self.library.tracks().iter().map(|t| t.id).collect();
-        let start = ids.iter().position(|t| *t == id).unwrap_or(0);
+        let all: Vec<u64> = self.library.tracks().iter().map(|t| t.id).collect();
+        let pos = all.iter().position(|t| *t == id).unwrap_or(0);
+        // Window the queue at the persistence cap so playing
+        // from a huge library cannot build an unbounded queue
+        // (the chosen track is always inside the window).
+        let cap = crate::persist::MAX_QUEUE_ENTRIES;
+        let begin = pos
+            .saturating_sub(cap / 2)
+            .min(all.len().saturating_sub(cap.min(all.len())));
+        let ids: Vec<u64> = all[begin..(begin + cap).min(all.len())].to_vec();
+        let start = pos - begin;
         self.player.play_queue(
             &self.library,
             ids,
@@ -378,16 +431,25 @@ impl AgentApi {
     /// Up-next queue as path-free views, in play order.
     /// `limit` is clamped to 1..=500 like `search`.
     pub fn queue(&self, limit: usize) -> Result<Vec<TrackView>, String> {
+        Ok(self.queue_page(limit)?.0)
+    }
+
+    /// Like [`Self::queue`], plus the total up-next count so
+    /// truncation by the page cap is reported, not silent.
+    pub fn queue_page(&self, limit: usize) -> Result<(Vec<TrackView>, usize), String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the queue".into());
         }
-        Ok(self
-            .player
-            .up_next(limit.clamp(1, 500))
-            .into_iter()
-            .filter_map(|id| self.library.get(id))
-            .map(Self::view)
-            .collect())
+        let total = self.player.up_next_len();
+        Ok((
+            self.player
+                .up_next(limit.clamp(1, MAX_PAGE))
+                .into_iter()
+                .filter_map(|id| self.library.get(id))
+                .map(Self::view)
+                .collect(),
+            total,
+        ))
     }
 
     pub fn next(&mut self, now: i64) -> Result<(), String> {
@@ -434,6 +496,16 @@ impl AgentApi {
                 "no state changed",
             );
             return Err(format!("no track with id {id}"));
+        }
+        if self.player.queue.len() >= crate::persist::MAX_QUEUE_ENTRIES {
+            self.log(
+                now,
+                "enqueue",
+                "queue cap reached".into(),
+                false,
+                "no state changed",
+            );
+            return Err("queue cap reached".into());
         }
         self.player.enqueue(id, play_next);
         self.log(
@@ -579,6 +651,9 @@ impl AgentApi {
         self.gate_control("set_setting", now)?;
         let mut next = self.player.settings.clone();
         next.apply_pair(key, value).map_err(|e| {
+            // apply_pair echoes key=value; cap it so a huge
+            // caller string is not reflected unbounded.
+            let e: String = e.chars().take(200).collect();
             self.log(now, "set_setting", e.clone(), false, "no state changed");
             e
         })?;
@@ -620,20 +695,49 @@ impl AgentApi {
     ) -> Result<Vec<(u64, f64, String)>, String> {
         self.gate_control("bookmark", now)?;
         if self.library.get(id).is_none() {
+            self.log(
+                now,
+                "bookmark",
+                format!("no track {id}"),
+                false,
+                "no state changed",
+            );
             return Err(format!("no track with id {id}"));
         }
         if !position_secs.is_finite() || position_secs < 0.0 {
+            self.log(
+                now,
+                "bookmark",
+                "bad position".into(),
+                false,
+                "no state changed",
+            );
             return Err("bookmark position must be finite and >= 0".into());
         }
         if self.bookmarks.len() >= crate::persist::MAX_BOOKMARKS {
+            self.log(
+                now,
+                "bookmark",
+                "bookmark cap reached".into(),
+                false,
+                "no state changed",
+            );
             return Err("bookmark cap reached".into());
         }
+        let truncated = label.chars().count() > 200;
         let label: String = label.chars().take(200).collect();
         self.bookmarks.push((id, position_secs, label));
         self.log(
             now,
             "bookmark",
-            format!("track {id} at {position_secs:.1}s"),
+            format!(
+                "track {id} at {position_secs:.1}s{}",
+                if truncated {
+                    " (label truncated to 200 chars)"
+                } else {
+                    ""
+                }
+            ),
             true,
             "bookmarks are additive",
         );
@@ -704,6 +808,38 @@ mod tests {
             .unwrap()
             .undo_note
             .contains("not touched"));
+    }
+
+    #[test]
+    fn audit_capped_sanitized_and_failures_logged() {
+        let (lib, _) = demo_library();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            can_scan: false,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(lib, perms);
+        // Bookmark validation failures are audited too.
+        assert!(api.add_bookmark(999_999, 1.0, "x", 1).is_err());
+        let id = api.search("", 1).unwrap()[0].id;
+        assert!(api.add_bookmark(id, f64::NAN, "x", 2).is_err());
+        assert_eq!(api.audit().len(), 2);
+        assert!(api.audit().iter().all(|e| !e.ok));
+        // Control chars in caller strings cannot inject
+        // audit lines; detail is length-capped.
+        let evil = format!("x\nforged\t{}", "y".repeat(500));
+        assert!(api.clear_playlist(&evil, true, 3).is_err());
+        let detail = &api.audit().last().unwrap().detail;
+        assert!(!detail.contains('\n') && detail.chars().count() <= 200);
+        // Truncation is reported by the page verbs.
+        let (page, total) = api.search_page("", 1).unwrap();
+        assert_eq!(page.len(), 1);
+        assert!(total > 1);
+        api.play(id, 4).unwrap();
+        let (page, total) = api.queue_page(1).unwrap();
+        assert_eq!(page.len(), 1);
+        assert!(total >= page.len());
     }
 
     #[test]

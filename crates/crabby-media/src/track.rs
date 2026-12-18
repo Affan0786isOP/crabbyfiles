@@ -306,6 +306,24 @@ impl Track {
 
 const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
 
+/// Image format from magic bytes (JPEG/PNG/GIF/WebP/BMP),
+/// or `None` for anything else.
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else {
+        None
+    }
+}
+
 fn cover_from(mime: &str, bytes: &[u8]) -> Option<CoverArt> {
     if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
         return None;
@@ -319,6 +337,12 @@ fn cover_from(mime: &str, bytes: &[u8]) -> Option<CoverArt> {
         m if m.starts_with("image/") => m.to_string(),
         _ => return None,
     };
+    // The declared mime/extension is attacker-controlled
+    // (embedded tag, planted folder file): only accept bytes
+    // whose magic matches a real image format, and report
+    // the sniffed type, never the claimed one.
+    let sniffed = sniff_image_mime(bytes)?;
+    let mime = sniffed.to_string();
     Some(CoverArt {
         mime,
         bytes: bytes.to_vec(),
@@ -464,22 +488,26 @@ fn folder_cover(path: &Path) -> Option<CoverArt> {
             ("gif", "image/gif"),
             ("bmp", "image/bmp"),
         ] {
-            let candidate = dir.join(format!("{stem}.{ext}"));
-            // Capped at MAX_COVER_BYTES (+1 probe inside the
-            // helper): an oversized folder image is skipped,
-            // never read whole into memory.
-            if let Ok(bytes) = crate::bounded::read_file_capped(&candidate, MAX_COVER_BYTES as u64)
-            {
-                if let Some(art) = cover_from(mime, &bytes) {
-                    return Some(art);
+            for candidate in [
+                dir.join(format!("{stem}.{ext}")),
+                // Case variants common on Windows rips.
+                dir.join(format!("{}.{ext}", stem.to_ascii_uppercase())),
+            ] {
+                // A planted cover symlink must not pull an
+                // arbitrary file in as "art"; real folder
+                // covers are regular files. Capped read: an
+                // oversized folder image is skipped, never
+                // read whole into memory.
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(m) if m.file_type().is_file() => {}
+                    _ => continue,
                 }
-            }
-            // Case variants common on Windows rips.
-            let candidate = dir.join(format!("{}.{ext}", stem.to_ascii_uppercase()));
-            if let Ok(bytes) = crate::bounded::read_file_capped(&candidate, MAX_COVER_BYTES as u64)
-            {
-                if let Some(art) = cover_from(mime, &bytes) {
-                    return Some(art);
+                if let Ok(bytes) =
+                    crate::bounded::read_file_capped(&candidate, MAX_COVER_BYTES as u64)
+                {
+                    if let Some(art) = cover_from(mime, &bytes) {
+                        return Some(art);
+                    }
                 }
             }
         }
@@ -789,6 +817,29 @@ mod tests {
         std::fs::write(&cover, b"\xff\xd8\xff\xe0jpeg").unwrap();
         let art = folder_cover(&dir.join("song.mp3")).unwrap();
         assert_eq!(art.mime, "image/jpeg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cover_magic_must_match_real_image() {
+        // Claimed image/png with non-image bytes: rejected.
+        assert!(cover_from("image/png", b"not an image").is_none());
+        // Mismatched claim: sniffed type wins.
+        let art = cover_from("image/png", b"\xff\xd8\xff\xe0jpeg").unwrap();
+        assert_eq!(art.mime, "image/jpeg");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_folder_cover_is_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-track-cover-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.jpg");
+        std::fs::write(&victim, b"\xff\xd8\xff\xe0jpeg").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("cover.jpg")).unwrap();
+        assert!(folder_cover(&dir.join("song.mp3")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
