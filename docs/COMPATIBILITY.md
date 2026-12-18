@@ -173,7 +173,13 @@ gaming import <settings.txt> [--program <exe>]`.
   (Linux) installed inside the guest.
 - virtiofs shared folders are planned (daemon argv + device),
   not executed: nothing spawns virtiofsd or QEMU here, and a
-  real Linux-guest mount is unproven. No GPU passthrough/VFIO.
+  real Linux-guest mount is unproven. GPU passthrough is
+  planning only (`vfio.rs`, CLI `vfio groups|plan`): IOMMU
+  groups are probed from sysfs, whole-group and boot-VGA rules
+  are enforced, and the plan carries `vfio-pci` QEMU fragments
+  plus prepare/restore steps — but nothing unbinds a host
+  driver or writes sysfs, and no real passthrough run is
+  verified.
   Looking Glass is planning only (`looking_glass.rs`, CLI
   `looking-glass plan`): IVSHMEM shared-memory sizing from
   resolution (1920x1080 -> 32 MiB, 2560x1440 -> 64,
