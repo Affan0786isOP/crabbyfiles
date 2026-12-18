@@ -105,6 +105,40 @@ the ISO ship it; the live session adds a visible
 (`crabby-installer-live.desktop`). The catalog currently holds
 40 binaries in total.
 
+Keyboard operation (installer wizard and first-boot GUI):
+every control registers semantic metadata (accessible label,
+role, group, disabled state) with its click region, and the
+pure focus model (`focus.rs`) syncs its Tab order from that
+registry each frame, so keyboard, mouse and announcements
+cannot drift. Tab/Shift+Tab cycle the step's enabled controls
+(wrapping), arrow keys move and select within radio groups
+(language, time zone, keyboard layout, partition mode, target
+disk, filesystem, theme, accent, update channel), Home/End go
+to group edges, Enter/Space activate the focused control
+through the exact click handler, and Escape goes back. In a
+text field Space types and Enter moves to the next control, so
+a secret field never submits; typing goes only to the focused
+field. Refused disks, Execute while the LUKS passphrase entry
+is not ready, a disabled footer action and the locked
+telemetry toggle are disabled controls: Tab skips them,
+clicking one explains itself in the status line, and direct
+activation refuses. Step changes land focus deterministically
+on the first content control (sealing a plan focuses the
+typed-device confirmation; confirming focuses the passphrase
+field or Validate). The keyboard focus ring is a double teal
+outline distinct from the orange selected border in
+Light/Dark/Glass, shown for keyboard modality only. The
+status line announces step changes and the focused control by
+label and state only — secret values and lengths are never
+announced, rendered or logged. Honest limit: this is keyboard
+operability plus semantic metadata and a plain-text status
+announcement, not a screen-reader bridge; no AT-SPI/UIA tree
+is published yet and real assistive-technology proof stays
+owed in `docs/TESTING_BACKLOG.md`. The state-derived
+accessibility model (`a11y.rs`, `--a11y-tree [step|all]
+[--probed]`) carries the per-step roles/labels/live-region
+text a future bridge would publish.
+
 ## Generated config bundle and deep validation (overnight6)
 
 `crates/crabby-installer/src/configgen.rs` turns wizard choices
@@ -260,12 +294,15 @@ Light/Dark/Glass for partitions and Light for every step:
 
 ## Tests
 
-- `cargo test -p crabby-installer` — 148 tests (plus 5 end-to-end in tests/dry_run_e2e.rs, 3 in tests/helper_peer_secret_e2e.rs, 3 in tests/helper_client_e2e.rs and 2 in tests/wizard_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts (audio/Bluetooth categories, vendor-aware Wi-Fi 0280, modalias parsing, driver→firmware-package hints, read-only SecureBoot efivar + TPM presence), probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback), per-partition size/mounted-fs/by-label/by-uuid identity + fs magic fixtures (ext4/ext2-3/vfat/ntfs/LUKS/swap/iso9660, truncation-safe), sandbox executor (image-only deterministic layout metadata; device/symlink/virtual-path/system-dir/mounted/too-small/digest-mismatch refusals, refusal writes nothing), install-probe token marker writer (installed-root identity, symlink/traversal and bad-token refusals), privileged helper core (strict sealed-manifest parser incl. resealed-hostile refusals, job allowlist/order/flags, geometry/file containment, typed/digest binding, re-probe identity + refusal mapping, request envelope strictness, audit-log symlink refusal, SO_PEERCRED peer policy, secret-fd shape/presence rules), GUI helper client (preflight before polkit prompt, pkexec argv plan without secret material, strict event-stream parse/verdict, relative helper path refusal), helper sandbox execution backend (real GPT bytes/CRC verification, target-tree config generation, locked account, image/target/LUKS refusals write nothing), wizard-to-helper run bridge (seal/confirm-binding/dispatch state machine, event-to-progress mapping, honest cancel/refusal rendering, secret-presence preflight), rendered Install step consuming the bridge (pure InstallStepView per phase, typed-device confirmation field, validate/execute/cancel actions, refusal + log rows; installer-install Light/Dark/Glass shots), LUKS passphrase entry on the Install step (masked passphrase + confirm, empty/too-short/mismatch blocks execute without burning the one-shot run, secret consumed by the transport and cleared, never rendered/logged/stored; demo install shots show the encrypting plan), wizard accessibility model (`a11y.rs`: per-step roles/labels/focus order/live-region announcements for demo and probed states, refused disks disabled with reasons, requirements never colour-only, secret fields masked-count only, `--a11y-tree [step|all] [--probed]` dump; model-level evidence, rendered screen-reader pass still owed)
+- `cargo test -p crabby-installer` — 164 tests (plus 5 end-to-end in tests/dry_run_e2e.rs, 3 in tests/helper_peer_secret_e2e.rs, 3 in tests/helper_client_e2e.rs and 2 in tests/wizard_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts (audio/Bluetooth categories, vendor-aware Wi-Fi 0280, modalias parsing, driver→firmware-package hints, read-only SecureBoot efivar + TPM presence), probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback), per-partition size/mounted-fs/by-label/by-uuid identity + fs magic fixtures (ext4/ext2-3/vfat/ntfs/LUKS/swap/iso9660, truncation-safe), sandbox executor (image-only deterministic layout metadata; device/symlink/virtual-path/system-dir/mounted/too-small/digest-mismatch refusals, refusal writes nothing), install-probe token marker writer (installed-root identity, symlink/traversal and bad-token refusals), privileged helper core (strict sealed-manifest parser incl. resealed-hostile refusals, job allowlist/order/flags, geometry/file containment, typed/digest binding, re-probe identity + refusal mapping, request envelope strictness, audit-log symlink refusal, SO_PEERCRED peer policy, secret-fd shape/presence rules), GUI helper client (preflight before polkit prompt, pkexec argv plan without secret material, strict event-stream parse/verdict, relative helper path refusal), helper sandbox execution backend (real GPT bytes/CRC verification, target-tree config generation, locked account, image/target/LUKS refusals write nothing), wizard-to-helper run bridge (seal/confirm-binding/dispatch state machine, event-to-progress mapping, honest cancel/refusal rendering, secret-presence preflight), rendered Install step consuming the bridge (pure InstallStepView per phase, typed-device confirmation field, validate/execute/cancel actions, refusal + log rows; installer-install Light/Dark/Glass shots), LUKS passphrase entry on the Install step (masked passphrase + confirm, empty/too-short/mismatch blocks execute without burning the one-shot run, secret consumed by the transport and cleared, never rendered/logged/stored; demo install shots show the encrypting plan), wizard accessibility model (`a11y.rs`: per-step roles/labels/focus order/live-region announcements for demo and probed states, refused disks disabled with reasons, requirements never colour-only, secret fields masked-count only, `--a11y-tree [step|all] [--probed]` dump; model-level evidence, rendered screen-reader pass still owed)
   and install lock, boot-medium/small-disk refusal, layout sums,
   alongside/manual rules, user/password rules, erase
   acknowledgement, Calamares-shaped plan + password non-leak,
   persistence defaults/conf checker/typed confirmation/refusals,
-  first-boot once-per-home/opt-out/settings generation.
+  first-boot once-per-home/opt-out/settings generation,
+  keyboard focus model + rendered-step Tab order/disabled
+  skipping/click parity/secret non-echo for installer and
+  first-boot.
 - `packaging/distro/validate-distro.sh` — catalog exact-set
   (40 binaries), installer NoDisplay + live entry, first-boot
   preference/fallback/once/opt-out, GRUB/isolinux persistent
