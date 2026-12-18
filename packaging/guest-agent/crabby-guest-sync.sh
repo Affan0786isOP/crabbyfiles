@@ -1,0 +1,349 @@
+#!/bin/sh
+# crabby-guest-sync — guest-side seam sync loop for
+# crabby-guest-agent (Leap 8 compat).
+#
+# The agent binary itself never spawns a display tool: it
+# serves operator-maintained seam files. This script is that
+# operator, packaged: it pipes real enumerator output
+# (wmctrl/swaymsg/hyprctl) into `crabby-guest-agent feed`,
+# pipes real clipboard-reader output (xclip/xsel/wl-paste)
+# into `crabby-guest-agent clipboard --from`, and applies
+# host-originated seam changes with the matching clipboard
+# writer. All parsing, caps, and atomic 0600 seam writes stay
+# in the Rust producers; this script only moves bytes between
+# fixed argv commands (no eval, no shell-quoted plans are
+# executed — the apply plan is validated, then the writer is
+# invoked directly with fixed arguments).
+#
+# Echo safety: a private copy of the last applied seam is
+# kept in the state dir. A seam that differs from it was
+# written by the host and is applied; clipboard intake that
+# merely reproduces the last applied bytes is not written
+# back to the seam, so host -> guest -> host cannot loop.
+#
+# Dry run is the default for a single cycle report; --once
+# performs one sync cycle, --loop repeats. Clipboard
+# contents are never printed (byte counts only).
+set -u
+umask 077
+
+usage() {
+    cat <<'EOF'
+usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
+                            [--feed wmctrl|sway|hyprland|none]
+                            [--clipboard xclip|xsel|wl|none]
+                            [--interval-ms N] [--agent-bin PATH]
+                            [--execute]
+
+  --once           one sync cycle (default)
+  --loop           repeat until SIGTERM/SIGINT
+  --state-dir DIR  seam state (default $XDG_RUNTIME_DIR/crabby-guest,
+                   else /tmp/crabby-guest-$USER); created 0700,
+                   symlinked state dirs are refused
+  --feed SRC       enumerator (default: auto-detect sway/hyprland/
+                   wmctrl from the session environment)
+  --clipboard TOOL clipboard tool (default: wl on Wayland,
+                   else xclip, else xsel)
+  --interval-ms N  loop interval, 100..60000 (default 1000)
+  --agent-bin PATH crabby-guest-agent binary (default: PATH lookup)
+  --execute        actually sync; without it, print the plan only
+
+Tool binary overrides (absolute paths, for non-standard guests
+and tests): CRABBY_GUEST_WMCTRL_BIN, CRABBY_GUEST_SWAYMSG_BIN,
+CRABBY_GUEST_HYPRCTL_BIN, CRABBY_GUEST_XCLIP_BIN,
+CRABBY_GUEST_XSEL_BIN, CRABBY_GUEST_WL_PASTE_BIN,
+CRABBY_GUEST_WL_COPY_BIN.
+EOF
+}
+
+die() { echo "crabby-guest-sync: $*" >&2; exit 1; }
+usage_die() { echo "crabby-guest-sync: $*" >&2; exit 2; }
+log() { echo "crabby-guest-sync: $*" >&2; }
+
+mode=once
+state_dir=
+feed_src=
+clip_tool=
+interval_ms=1000
+agent_bin=${CRABBY_GUEST_AGENT_BIN:-}
+execute=0
+seen=
+while [ $# -gt 0 ]; do
+    arg=$1; shift
+    case " $seen " in *" $arg "*) usage_die "$arg given twice" ;; esac
+    case $arg in
+        --once|--loop|--execute|--help|-h)
+            seen="$seen $arg"
+            case $arg in
+                --once) mode=once ;;
+                --loop) mode=loop ;;
+                --execute) execute=1 ;;
+                --help|-h) usage; exit 0 ;;
+            esac
+            ;;
+        --state-dir|--feed|--clipboard|--interval-ms|--agent-bin)
+            seen="$seen $arg"
+            [ $# -ge 1 ] || usage_die "$arg needs a value"
+            val=$1; shift
+            case $arg in
+                --state-dir) state_dir=$val ;;
+                --feed) feed_src=$val ;;
+                --clipboard) clip_tool=$val ;;
+                --interval-ms) interval_ms=$val ;;
+                --agent-bin) agent_bin=$val ;;
+            esac
+            ;;
+        *) usage_die "unknown argument $arg" ;;
+    esac
+done
+case " $seen " in *" --once "*)
+    case " $seen " in *" --loop "*) usage_die "--once and --loop are mutually exclusive" ;; esac ;;
+esac
+case $interval_ms in
+    ''|*[!0-9]*) usage_die "--interval-ms needs an integer 100..60000" ;;
+esac
+[ "$interval_ms" -ge 100 ] && [ "$interval_ms" -le 60000 ] \
+    || usage_die "--interval-ms needs an integer 100..60000"
+case $feed_src in ''|wmctrl|sway|hyprland|none) ;; *)
+    usage_die "--feed needs wmctrl, sway, hyprland, or none" ;; esac
+case $clip_tool in ''|xclip|xsel|wl|none) ;; *)
+    usage_die "--clipboard needs xclip, xsel, wl, or none" ;; esac
+
+# Auto-detect from the session environment. Detection only
+# picks which fixed command runs; nothing from the
+# environment is ever executed as a command string.
+if [ -z "$feed_src" ]; then
+    if [ -n "${SWAYSOCK:-}" ]; then feed_src=sway
+    elif [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then feed_src=hyprland
+    elif [ -n "${DISPLAY:-}" ]; then feed_src=wmctrl
+    else feed_src=none; fi
+fi
+if [ -z "$clip_tool" ]; then
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then clip_tool=wl
+    elif command -v xclip >/dev/null 2>&1; then clip_tool=xclip
+    elif command -v xsel >/dev/null 2>&1; then clip_tool=xsel
+    else clip_tool=none; fi
+fi
+if [ -z "$state_dir" ]; then
+    if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        state_dir=$XDG_RUNTIME_DIR/crabby-guest
+    else
+        state_dir=/tmp/crabby-guest-${USER:-guest}
+    fi
+fi
+case $state_dir in /*) ;; *) usage_die "--state-dir must be an absolute path" ;; esac
+if [ -z "$agent_bin" ]; then
+    agent_bin=$(command -v crabby-guest-agent 2>/dev/null || true)
+fi
+
+feed_file=$state_dir/windows.feed
+seam_file=$state_dir/clipboard.seam
+applied_file=$state_dir/clipboard.applied
+refused_file=$state_dir/clipboard.refused
+intake_file=$state_dir/clipboard.intake
+
+if [ "$execute" -eq 0 ]; then
+    echo "dry run: state dir $state_dir"
+    echo "feed: $feed_src -> $feed_file"
+    echo "clipboard: $clip_tool <-> $seam_file"
+    echo "agent binary: ${agent_bin:-not found on PATH}"
+    echo "mode: $mode (interval ${interval_ms}ms)"
+    echo "re-run with --execute to sync"
+    exit 0
+fi
+
+[ -n "$agent_bin" ] || die "crabby-guest-agent not found (pass --agent-bin)"
+case $agent_bin in /*) ;; *) die "--agent-bin must be an absolute path" ;; esac
+[ -f "$agent_bin" ] && [ -x "$agent_bin" ] \
+    || die "agent binary $agent_bin is not an executable file"
+[ ! -L "$agent_bin" ] || die "agent binary $agent_bin is a symlink; refusing"
+
+# State dir: private, never through a symlink. Every existing
+# component check is the leaf plus its parent chain being
+# plain directories where they exist.
+if [ -L "$state_dir" ]; then
+    die "state dir $state_dir is a symlink; refusing"
+fi
+if [ ! -d "$state_dir" ]; then
+    mkdir -p "$state_dir" 2>/dev/null || die "cannot create state dir $state_dir"
+    [ ! -L "$state_dir" ] || die "state dir $state_dir became a symlink; refusing"
+fi
+chmod 700 "$state_dir" 2>/dev/null || die "cannot chmod 700 $state_dir"
+# Refuse symlinked parent components too: the seam dir must
+# not be reachable through a planted link.
+rest=${state_dir#/}; acc=
+while [ -n "$rest" ]; do
+    case $rest in */*) comp=${rest%%/*}; rest=${rest#*/} ;; *) comp=$rest; rest= ;; esac
+    acc=$acc/$comp
+    if [ -L "$acc" ]; then die "state dir component $acc is a symlink; refusing"; fi
+done
+for f in "$feed_file" "$seam_file" "$applied_file" "$refused_file" "$intake_file" \
+         "$state_dir/.feed.raw" "$state_dir/.feed.err" "$state_dir/.apply.err" \
+         "$state_dir/.clip.raw" "$state_dir/.clip.err"; do
+    if [ -L "$f" ]; then die "$f is a symlink; refusing"; fi
+    if [ -e "$f" ] && [ ! -f "$f" ]; then die "$f is not a regular file; refusing"; fi
+done
+
+tool_bin() {
+    # $1 = override value, $2 = default name. Overrides must
+    # be absolute executable regular files (never symlinks);
+    # defaults resolve through PATH at exec time.
+    if [ -n "$1" ]; then
+        case $1 in /*) ;; *) die "tool override $1 must be an absolute path" ;; esac
+        [ -f "$1" ] && [ -x "$1" ] && [ ! -L "$1" ] \
+            || die "tool override $1 is not an executable regular file"
+        printf '%s' "$1"
+    else
+        printf '%s' "$2"
+    fi
+}
+wmctrl_bin=$(tool_bin "${CRABBY_GUEST_WMCTRL_BIN:-}" wmctrl)
+swaymsg_bin=$(tool_bin "${CRABBY_GUEST_SWAYMSG_BIN:-}" swaymsg)
+hyprctl_bin=$(tool_bin "${CRABBY_GUEST_HYPRCTL_BIN:-}" hyprctl)
+xclip_bin=$(tool_bin "${CRABBY_GUEST_XCLIP_BIN:-}" xclip)
+xsel_bin=$(tool_bin "${CRABBY_GUEST_XSEL_BIN:-}" xsel)
+wl_paste_bin=$(tool_bin "${CRABBY_GUEST_WL_PASTE_BIN:-}" wl-paste)
+wl_copy_bin=$(tool_bin "${CRABBY_GUEST_WL_COPY_BIN:-}" wl-copy)
+
+sync_feed() {
+    [ "$feed_src" = none ] && return 0
+    case $feed_src in
+        wmctrl)   "$wmctrl_bin" -l ;;
+        sway)     "$swaymsg_bin" -t get_tree ;;
+        hyprland) "$hyprctl_bin" clients -j ;;
+    esac >"$state_dir/.feed.raw" 2>/dev/null
+    if [ $? -ne 0 ]; then
+        log "enumerator failed, keeping last feed"
+        rm -f "$state_dir/.feed.raw"
+        return 1
+    fi
+    "$agent_bin" feed --from "$feed_src" --input "$state_dir/.feed.raw" \
+        --out "$feed_file" --execute >/dev/null 2>"$state_dir/.feed.err"
+    rc=$?
+    rm -f "$state_dir/.feed.raw"
+    if [ $rc -ne 0 ]; then
+        # Keep the last good feed; the daemon keeps announcing
+        # it. Report the producer's first error line only.
+        log "feed sync failed (rc=$rc), keeping last feed: $(head -c 200 "$state_dir/.feed.err" 2>/dev/null)"
+        rm -f "$state_dir/.feed.err"
+        return 1
+    fi
+    rm -f "$state_dir/.feed.err"
+    return 0
+}
+
+seam_is_png() {
+    # PNG magic, first 8 bytes. Anything else is treated as
+    # text; the Rust apply-plan validation has already
+    # refused binary/control payloads before we get here.
+    magic=$(head -c 8 "$seam_file" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+    [ "$magic" = 89504e470d0a1a0a ]
+}
+
+apply_seam() {
+    # Validate through the Rust bridge first (caps, format,
+    # xsel+PNG refusal); its printed plan is never executed.
+    if ! "$agent_bin" clipboard --apply "$clip_tool" --seam "$seam_file" \
+            >/dev/null 2>"$state_dir/.apply.err"; then
+        log "clipboard apply refused, seam kept: $(head -c 200 "$state_dir/.apply.err" 2>/dev/null)"
+        rm -f "$state_dir/.apply.err"
+        cp "$seam_file" "$refused_file" && chmod 600 "$refused_file"
+        return 1
+    fi
+    rm -f "$state_dir/.apply.err"
+    case $clip_tool in
+        xclip)
+            if seam_is_png; then
+                "$xclip_bin" -selection clipboard -t image/png -i <"$seam_file"
+            else
+                "$xclip_bin" -selection clipboard -i <"$seam_file"
+            fi
+            ;;
+        xsel)
+            "$xsel_bin" --clipboard --input <"$seam_file"
+            ;;
+        wl)
+            if seam_is_png; then
+                "$wl_copy_bin" --type image/png <"$seam_file"
+            else
+                "$wl_copy_bin" <"$seam_file"
+            fi
+            ;;
+    esac
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        log "clipboard writer failed (rc=$rc); will retry next cycle"
+        return 1
+    fi
+    cp "$seam_file" "$applied_file" && chmod 600 "$applied_file"
+    rm -f "$refused_file"
+    return 0
+}
+
+sync_clipboard() {
+    [ "$clip_tool" = none ] && return 0
+    rc=0
+    # Host -> guest first: a seam differing from the last
+    # applied copy (and not already refused) is host-written.
+    if [ -f "$seam_file" ]; then
+        if [ ! -f "$applied_file" ] || ! cmp -s "$seam_file" "$applied_file"; then
+            if [ ! -f "$refused_file" ] || ! cmp -s "$seam_file" "$refused_file"; then
+                apply_seam || rc=1
+            fi
+        fi
+    fi
+    # Guest -> host: intake current clipboard to a private
+    # temp seam via the Rust bridge (validation + caps), then
+    # publish only on real change that is not our own echo.
+    case $clip_tool in
+        xclip) "$xclip_bin" -selection clipboard -o ;;
+        xsel)  "$xsel_bin" --clipboard --output ;;
+        wl)    "$wl_paste_bin" --no-newline ;;
+    esac >"$state_dir/.clip.raw" 2>/dev/null
+    if [ ! -s "$state_dir/.clip.raw" ]; then
+        rm -f "$state_dir/.clip.raw"
+        return $rc
+    fi
+    if "$agent_bin" clipboard --from "$clip_tool" \
+            --input "$state_dir/.clip.raw" --out "$intake_file" --execute \
+            >/dev/null 2>"$state_dir/.clip.err"; then
+        if [ -f "$applied_file" ] && cmp -s "$intake_file" "$applied_file"; then
+            : # echo of what we just applied; do not write back
+        elif [ -f "$seam_file" ] && cmp -s "$intake_file" "$seam_file"; then
+            : # unchanged
+        else
+            "$agent_bin" clipboard --from "$clip_tool" \
+                --input "$intake_file" --out "$seam_file" --execute \
+                >/dev/null 2>&1 || rc=1
+            # Our own intake is now the known seam content.
+            cp "$seam_file" "$applied_file" 2>/dev/null \
+                && chmod 600 "$applied_file"
+            rm -f "$refused_file"
+        fi
+    else
+        log "clipboard intake refused, seam kept: $(head -c 200 "$state_dir/.clip.err" 2>/dev/null)"
+        rc=1
+    fi
+    rm -f "$state_dir/.clip.raw" "$state_dir/.clip.err"
+    return $rc
+}
+
+cycle() {
+    rc=0
+    sync_feed || rc=1
+    sync_clipboard || rc=1
+    return $rc
+}
+
+if [ "$mode" = once ]; then
+    cycle
+    exit $?
+fi
+
+trap 'exit 0' TERM INT
+interval_s=$(printf '%d.%03d' $((interval_ms / 1000)) $((interval_ms % 1000)))
+while :; do
+    cycle || true
+    sleep "$interval_s" &
+    wait $! 2>/dev/null || exit 0
+done

@@ -31,10 +31,20 @@ use std::collections::HashMap;
 pub mod bundle;
 pub mod lifecycle;
 pub mod unitfiles;
+pub mod units;
 pub use bundle::{
     export_csv, health, labels, load_prefs, parse_locale, save_prefs, Health, Labels, Locale, Prefs,
 };
-pub use unitfiles::{discover_offline, enumerate_unit_files, parse_unit_file, UnitFile};
+pub use unitfiles::{
+    discover_offline, enumerate_unit_files, enumerate_unit_files_in_kinds, parse_unit_file,
+    UnitFile,
+};
+pub use units::{
+    analyse_graph, format_epoch_utc, format_timespan_us, instantiate_template, journal_tail_plan,
+    next_elapse_utc, parse_journal_json, parse_on_calendar, parse_timespan_us, parse_unit_name,
+    unescape_instance, user_unit_dirs, user_unit_dirs_from_env, validate_instance, CalendarSpec,
+    GraphReport, InstantiatedUnit, JournalEntry, JournalTailPlan, UnitKind, UnitName, UnitScope,
+};
 mod winmac;
 pub use winmac::{
     launchd_state, parse_launchctl_print, parse_sc_qc, sc_state_from_code, sc_state_name,
@@ -160,7 +170,9 @@ pub struct Service {
 impl Service {
     fn new(id: &str, backend: Backend) -> Self {
         Self {
-            name: id.strip_suffix(".service").unwrap_or(id).to_string(),
+            name: crate::units::parse_unit_name(id)
+                .map(|n| n.stem)
+                .unwrap_or_else(|_| id.to_string()),
             id: id.to_string(),
             description: String::new(),
             state: ServiceState::Unknown,

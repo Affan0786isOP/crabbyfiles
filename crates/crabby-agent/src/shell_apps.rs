@@ -2648,7 +2648,13 @@ impl SemanticApp for SettingsApp {
                     for row in crabby_shell::settings::rows(cat, &self.api.settings, &snapshot) {
                         all.push((cat, row));
                     }
-                    for row in crabby_shell::settings_registry::category_rows(cat) {
+                    // Same probed snapshot as the core rows above:
+                    // dispatched ext rows overlay their live core
+                    // value only when the snapshot sees the
+                    // hardware (resolution/printers/default apps).
+                    for row in
+                        crabby_shell::settings_registry::category_rows_with_snapshot(cat, &snapshot)
+                    {
                         all.push((cat, row));
                     }
                 }

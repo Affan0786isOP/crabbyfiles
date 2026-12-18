@@ -400,6 +400,7 @@ const CHROME: &[(&str, &str, &str, &str)] = &[
     ("Heading", "Título", "Überschrift", "Titre"),
     ("Find", "Buscar", "Suchen", "Rechercher"),
     ("Replace", "Reemplazar", "Ersetzen", "Remplacer"),
+    ("Lint", "Revisar", "Prüfen", "Vérifier"),
     ("Copy", "Copiar", "Kopieren", "Copier"),
     ("Paste", "Pegar", "Einfügen", "Coller"),
     (

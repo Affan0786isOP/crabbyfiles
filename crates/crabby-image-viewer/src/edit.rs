@@ -16,6 +16,17 @@
 
 use render::Image;
 
+/// Clamp with a fallback for NaN (infinities clamp to the
+/// nearer bound, as usual). `f32::clamp` alone propagates NaN
+/// into pixel math and panics if a bound itself becomes NaN.
+pub(crate) fn clamp_finite(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if v.is_nan() {
+        fallback
+    } else {
+        v.clamp(min, max)
+    }
+}
+
 use crate::filters::Filter;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -40,11 +51,16 @@ impl CropRect {
     /// Clamp into the unit square with a minimum size so a crop can
     /// never be empty or escape the source.
     pub fn clamped(self) -> CropRect {
-        let w = self.w.clamp(0.02, 1.0);
-        let h = self.h.clamp(0.02, 1.0);
+        // NaN-safe: `f32::clamp` panics when a *bound* is NaN,
+        // and a sidecar crop of `0 0 NaN 1` used to reach
+        // `x.clamp(0.0, 1.0 - NaN)` and panic the viewer on
+        // open. Non-finite sizes fall back to full-frame,
+        // non-finite origins to 0.
+        let w = clamp_finite(self.w, 0.02, 1.0, 1.0);
+        let h = clamp_finite(self.h, 0.02, 1.0, 1.0);
         CropRect {
-            x: self.x.clamp(0.0, 1.0 - w),
-            y: self.y.clamp(0.0, 1.0 - h),
+            x: clamp_finite(self.x, 0.0, 1.0 - w, 0.0),
+            y: clamp_finite(self.y, 0.0, 1.0 - h, 0.0),
             w,
             h,
         }
@@ -195,17 +211,17 @@ impl Default for Adjustments {
 impl Adjustments {
     pub fn clamped(self) -> Adjustments {
         Adjustments {
-            exposure_ev: self.exposure_ev.clamp(-3.0, 3.0),
-            brightness: self.brightness.clamp(-1.0, 1.0),
-            contrast: self.contrast.clamp(-1.0, 1.0),
-            highlights: self.highlights.clamp(-1.0, 1.0),
-            shadows: self.shadows.clamp(-1.0, 1.0),
-            saturation: self.saturation.clamp(-1.0, 1.0),
-            temperature: self.temperature.clamp(-1.0, 1.0),
-            tint: self.tint.clamp(-1.0, 1.0),
-            vignette: self.vignette.clamp(0.0, 1.0),
-            blacks: self.blacks.clamp(-1.0, 1.0),
-            whites: self.whites.clamp(-1.0, 1.0),
+            exposure_ev: clamp_finite(self.exposure_ev, -3.0, 3.0, 0.0),
+            brightness: clamp_finite(self.brightness, -1.0, 1.0, 0.0),
+            contrast: clamp_finite(self.contrast, -1.0, 1.0, 0.0),
+            highlights: clamp_finite(self.highlights, -1.0, 1.0, 0.0),
+            shadows: clamp_finite(self.shadows, -1.0, 1.0, 0.0),
+            saturation: clamp_finite(self.saturation, -1.0, 1.0, 0.0),
+            temperature: clamp_finite(self.temperature, -1.0, 1.0, 0.0),
+            tint: clamp_finite(self.tint, -1.0, 1.0, 0.0),
+            vignette: clamp_finite(self.vignette, 0.0, 1.0, 0.0),
+            blacks: clamp_finite(self.blacks, -1.0, 1.0, 0.0),
+            whites: clamp_finite(self.whites, -1.0, 1.0, 0.0),
         }
     }
 
@@ -280,7 +296,7 @@ impl EditStack {
         EditStack {
             crop: self.crop.clamped(),
             quarter_turns: self.quarter_turns % 4,
-            straighten_deg: self.straighten_deg.clamp(-15.0, 15.0),
+            straighten_deg: clamp_finite(self.straighten_deg, -15.0, 15.0, 0.0),
             adj: self.adj.clamped(),
             ..self
         }
@@ -352,44 +368,92 @@ impl EditStack {
         )
     }
 
+    /// Strict structural parse (Leap-5): the header must be
+    /// exactly `crabby-edit 1`, every non-empty line a known
+    /// key with exact arity and finite, in-domain values, no
+    /// duplicates. Anything else — a future version, an unknown
+    /// key, `crop 0 0 NaN 1`, `turns 999` — is `None`, never a
+    /// partial stack: callers treat a present-but-unparsable
+    /// sidecar as preserved-and-blocked rather than applying
+    /// half of it and overwriting the rest on the next autosave.
+    /// The `filter <label>` line the GUI appends is accepted
+    /// here (its label is validated by the filter owner).
     pub fn from_sidecar(text: &str) -> Option<EditStack> {
         let mut lines = text.lines();
-        let header = lines.next()?.trim();
-        if !header.starts_with("crabby-edit ") {
+        if lines.next()?.trim() != "crabby-edit 1" {
             return None;
         }
         let mut stack = EditStack::default();
+        let mut seen: Vec<&str> = Vec::new();
         for line in lines {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
             let mut parts = line.split_whitespace();
-            let Some(key) = parts.next() else { continue };
-            let nums: Vec<f32> = parts.filter_map(|p| p.parse().ok()).collect();
-            match (key, nums.len()) {
-                ("crop", 4) => {
+            let key = parts.next()?;
+            if seen.contains(&key) {
+                return None;
+            }
+            seen.push(key);
+            let rest: Vec<&str> = parts.collect();
+            let nums = |want: usize| -> Option<Vec<f32>> {
+                if rest.len() != want {
+                    return None;
+                }
+                rest.iter()
+                    .map(|p| p.parse::<f32>().ok().filter(|v| v.is_finite()))
+                    .collect()
+            };
+            match key {
+                "crop" => {
+                    let n = nums(4)?;
                     stack.crop = CropRect {
-                        x: nums[0],
-                        y: nums[1],
-                        w: nums[2],
-                        h: nums[3],
+                        x: n[0],
+                        y: n[1],
+                        w: n[2],
+                        h: n[3],
+                    };
+                }
+                "turns" => {
+                    if rest.len() != 1 {
+                        return None;
+                    }
+                    stack.quarter_turns = match rest[0] {
+                        "0" => 0,
+                        "1" => 1,
+                        "2" => 2,
+                        "3" => 3,
+                        _ => return None,
+                    };
+                }
+                "flip" => {
+                    if rest.len() != 2 || !rest.iter().all(|v| matches!(*v, "0" | "1")) {
+                        return None;
+                    }
+                    stack.flip_h = rest[0] == "1";
+                    stack.flip_v = rest[1] == "1";
+                }
+                "filter" => {
+                    // Label may contain spaces ("Gaussian Blur");
+                    // presence is all this layer checks.
+                    if rest.is_empty() {
+                        return None;
                     }
                 }
-                ("turns", 1) => stack.quarter_turns = nums[0] as u8,
-                ("flip", 2) => {
-                    stack.flip_h = nums[0] != 0.0;
-                    stack.flip_v = nums[1] != 0.0;
-                }
-                ("straighten", 1) => stack.straighten_deg = nums[0],
-                ("exposure", 1) => stack.adj.exposure_ev = nums[0],
-                ("brightness", 1) => stack.adj.brightness = nums[0],
-                ("contrast", 1) => stack.adj.contrast = nums[0],
-                ("highlights", 1) => stack.adj.highlights = nums[0],
-                ("shadows", 1) => stack.adj.shadows = nums[0],
-                ("saturation", 1) => stack.adj.saturation = nums[0],
-                ("temperature", 1) => stack.adj.temperature = nums[0],
-                ("tint", 1) => stack.adj.tint = nums[0],
-                ("vignette", 1) => stack.adj.vignette = nums[0],
-                ("blacks", 1) => stack.adj.blacks = nums[0],
-                ("whites", 1) => stack.adj.whites = nums[0],
-                _ => {} // forward-compatible: ignore unknown keys
+                "straighten" => stack.straighten_deg = nums(1)?[0],
+                "exposure" => stack.adj.exposure_ev = nums(1)?[0],
+                "brightness" => stack.adj.brightness = nums(1)?[0],
+                "contrast" => stack.adj.contrast = nums(1)?[0],
+                "highlights" => stack.adj.highlights = nums(1)?[0],
+                "shadows" => stack.adj.shadows = nums(1)?[0],
+                "saturation" => stack.adj.saturation = nums(1)?[0],
+                "temperature" => stack.adj.temperature = nums(1)?[0],
+                "tint" => stack.adj.tint = nums(1)?[0],
+                "vignette" => stack.adj.vignette = nums(1)?[0],
+                "blacks" => stack.adj.blacks = nums(1)?[0],
+                "whites" => stack.adj.whites = nums(1)?[0],
+                _ => return None,
             }
         }
         Some(stack.clamped())
@@ -877,6 +941,12 @@ impl ExportFormat {
     /// Encode with a JPEG quality (1..=100, clamped; ignored by
     /// PNG/PPM/BMP). JPEG alpha is flattened onto white.
     pub fn encode_with_quality(self, img: &Image, jpeg_quality: u8) -> Vec<u8> {
+        if img.width == 0
+            || img.height == 0
+            || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+        {
+            return Vec::new();
+        }
         match self {
             ExportFormat::Png => {
                 crabby_suite_ui::png::encode_png_rgba(&img.pixels, img.width, img.height)
@@ -890,6 +960,12 @@ impl ExportFormat {
 }
 
 pub fn encode_ppm(img: &Image) -> Vec<u8> {
+    if img.width == 0
+        || img.height == 0
+        || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    {
+        return Vec::new();
+    }
     let mut out = format!("P6\n{} {}\n255\n", img.width, img.height).into_bytes();
     out.reserve(img.pixels.len() * 3);
     for px in &img.pixels {
@@ -905,6 +981,16 @@ pub fn encode_ppm(img: &Image) -> Vec<u8> {
 /// 24-bit uncompressed BMP (bottom-up rows, 4-byte row padding).
 pub fn encode_bmp(img: &Image) -> Vec<u8> {
     let (w, h) = (img.width, img.height);
+    // BMP size fields are u32: refuse dims whose data cannot
+    // fit, and mismatched pixel buffers, instead of wrapping
+    // the header arithmetic or panicking in pixel().
+    if w == 0
+        || h == 0
+        || img.pixels.len() as u64 != w as u64 * h as u64
+        || (w as u64 * 3 + 3) / 4 * 4 * h as u64 > u32::MAX as u64 - 54
+    {
+        return Vec::new();
+    }
     let row_bytes = ((w * 3 + 3) / 4) * 4;
     let data_len = row_bytes * h;
     let file_len = 54 + data_len;
@@ -1142,10 +1228,52 @@ mod tests {
         assert!(back.flip_h && !back.flip_v);
         assert!((back.adj.exposure_ev - 0.75).abs() < 0.001);
         assert!((back.crop.w - 0.5).abs() < 0.001);
-        // Unknown future keys ignored; bad header rejected.
+        // Strict (Leap-5): unknown/future content is rejected
+        // whole, never partially applied then overwritten.
         let future = format!("{text}future-key 1 2 3\n");
-        assert!(EditStack::from_sidecar(&future).is_some());
+        assert!(EditStack::from_sidecar(&future).is_none());
+        assert!(EditStack::from_sidecar("crabby-edit 2\nbrightness 0.1\n").is_none());
         assert!(EditStack::from_sidecar("not an edit file").is_none());
+        // Hostile values that used to panic or silently warp:
+        // NaN crop reached f32::clamp with a NaN bound.
+        for bad in [
+            "crabby-edit 1\ncrop 0 0 NaN 1\n",
+            "crabby-edit 1\ncrop 0 0 inf 1\n",
+            "crabby-edit 1\nturns 999\n",
+            "crabby-edit 1\nturns -1\n",
+            "crabby-edit 1\nturns 1.5\n",
+            "crabby-edit 1\nflip 2 0\n",
+            "crabby-edit 1\nbrightness NaN\n",
+            "crabby-edit 1\nbrightness 0.1 0.2\n",
+            "crabby-edit 1\nbrightness 0.1\nbrightness 0.2\n",
+            "crabby-edit 1\nfilter\n",
+        ] {
+            assert!(EditStack::from_sidecar(bad).is_none(), "{bad:?}");
+        }
+        // The GUI's filter line still parses.
+        assert!(
+            EditStack::from_sidecar("crabby-edit 1\nbrightness 0.1\nfilter Gaussian Blur\n")
+                .is_some()
+        );
+        // Direct construction with NaN clamps to neutral, no panic.
+        let nan_stack = EditStack {
+            crop: CropRect {
+                x: f32::NAN,
+                y: 0.0,
+                w: f32::NAN,
+                h: 1.0,
+            },
+            straighten_deg: f32::NAN,
+            adj: Adjustments {
+                brightness: f32::NAN,
+                ..Adjustments::default()
+            },
+            ..EditStack::default()
+        }
+        .clamped();
+        assert_eq!(nan_stack.crop, CropRect::FULL);
+        assert_eq!(nan_stack.straighten_deg, 0.0);
+        assert_eq!(nan_stack.adj.brightness, 0.0);
     }
 
     #[test]

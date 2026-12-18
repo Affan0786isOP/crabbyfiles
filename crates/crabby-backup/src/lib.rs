@@ -200,9 +200,11 @@ pub use diffplan::{
     RestoreDryRun, SnapshotDiffDetail, MAX_LARGEST_CHANGES,
 };
 pub use drill::{
-    assess_drill_outcome, plan_drill, DrillDue, DrillFinding, DrillOutcome, DrillOutcomeAssessment,
-    DrillOutcomeVerdict, DrillPlan, DrillPoint, DrillPolicy, DrillStep, DrillStepKind,
-    DrillVerdict, MAX_DRILL_POINTS, MAX_DRILL_POLICY_TEXT_BYTES,
+    append_drill_record, apply_drill_history, assess_drill_outcome, drill_points_for_job,
+    load_drill_history, plan_drill, DrillDue, DrillFinding, DrillOutcome, DrillOutcomeAssessment,
+    DrillOutcomeVerdict, DrillPlan, DrillPoint, DrillPolicy, DrillRecord, DrillStep, DrillStepKind,
+    DrillVerdict, DRILL_HISTORY_NAME, MAX_DRILL_HISTORY_ENTRIES, MAX_DRILL_HISTORY_READ_BYTES,
+    MAX_DRILL_POINTS, MAX_DRILL_POLICY_TEXT_BYTES,
 };
 pub mod excludes;
 pub use excludes::{ExcludePattern, ExcludeSet};
@@ -5363,6 +5365,26 @@ pub struct Args {
     /// `--policy <keep-newer|overwrite|skip|keep-both|fail>`
     /// for `--restore-plan` (default keep-newer).
     pub restore_policy: Option<String>,
+    /// `--drill-plan <id>`: print the job's restore-drill plan
+    /// (cadence from recorded drill history, selected point,
+    /// checklist, budgets) and exit; plan only, exit 1 when
+    /// a drill is due/blocked.
+    pub drill_plan: Option<String>,
+    /// `--drill-record <job-id>:<snapshot-id>`: assess and
+    /// record a finished drill's measurements (the
+    /// `--drill-*` measurement flags; unmeasured stays
+    /// inconclusive, never a pass) into the job's
+    /// drill-history.log.
+    pub drill_record: Option<String>,
+    /// `--drill-policy <file>`: drill policy text file.
+    pub drill_policy: Option<String>,
+    pub drill_restored_files: Option<u64>,
+    pub drill_restored_bytes: Option<u64>,
+    pub drill_mismatches: Option<u64>,
+    pub drill_sample_checked: Option<u64>,
+    pub drill_sample_failed: Option<u64>,
+    pub drill_duration_secs: Option<u64>,
+    pub drill_finished: Option<u64>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5577,6 +5599,46 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 }
                 a.restore_policy = Some(v);
             }
+            "--drill-plan" => {
+                a.drill_plan =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--drill-plan needs a job id".into())
+                    })?);
+            }
+            "--drill-record" => {
+                a.drill_record = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--drill-record needs <job-id>:<snapshot-id>".into())
+                })?);
+            }
+            "--drill-policy" => {
+                a.drill_policy = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--drill-policy needs a policy file path".into())
+                })?);
+            }
+            "--drill-restored-files"
+            | "--drill-restored-bytes"
+            | "--drill-mismatches"
+            | "--drill-sample-checked"
+            | "--drill-sample-failed"
+            | "--drill-duration-secs"
+            | "--drill-finished" => {
+                let flag = arg.clone();
+                let v = it.next().ok_or_else(|| {
+                    BackupError::Invalid(format!("{flag} needs a non-negative integer"))
+                })?;
+                let n: u64 = v.parse().map_err(|_| {
+                    BackupError::Invalid(format!("{flag} needs a non-negative integer, got {v:?}"))
+                })?;
+                match flag.as_str() {
+                    "--drill-restored-files" => a.drill_restored_files = Some(n),
+                    "--drill-restored-bytes" => a.drill_restored_bytes = Some(n),
+                    "--drill-mismatches" => a.drill_mismatches = Some(n),
+                    "--drill-sample-checked" => a.drill_sample_checked = Some(n),
+                    "--drill-sample-failed" => a.drill_sample_failed = Some(n),
+                    "--drill-duration-secs" => a.drill_duration_secs = Some(n),
+                    _ => a.drill_finished = Some(n),
+                }
+            }
             "--destination" => {
                 a.destination =
                     Some(it.next().ok_or_else(|| {
@@ -5635,6 +5697,28 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 return invalid(format!("unknown argument {other:?} (try --help)"));
             }
         }
+    }
+    // Drill flags are one command, not decorations: plan and
+    // record together is ambiguous, measurement flags without
+    // --drill-record would be silently ignored, and a policy
+    // file without either drill command does nothing. Refuse
+    // instead of guessing which the caller meant.
+    if a.drill_plan.is_some() && a.drill_record.is_some() {
+        return invalid("--drill-plan and --drill-record cannot be combined");
+    }
+    if a.drill_record.is_none()
+        && (a.drill_restored_files.is_some()
+            || a.drill_restored_bytes.is_some()
+            || a.drill_mismatches.is_some()
+            || a.drill_sample_checked.is_some()
+            || a.drill_sample_failed.is_some()
+            || a.drill_duration_secs.is_some()
+            || a.drill_finished.is_some())
+    {
+        return invalid("drill measurement flags need --drill-record");
+    }
+    if a.drill_plan.is_none() && a.drill_record.is_none() && a.drill_policy.is_some() {
+        return invalid("--drill-policy needs --drill-plan or --drill-record");
     }
     Ok(a)
 }
@@ -5725,6 +5809,27 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    file history, point-in-time state with a
                    restore-to-time plan vs the latest snapshot, and
                    a quota forecast. Read-only; restores nothing
+  --drill-plan <id> [--drill-policy <file>]
+                   Print the job's restore-drill plan: cadence
+                   from recorded drill history, the rotation-
+                   selected snapshot, rehearsal checklist and
+                   scratch/duration budgets. Plan only (restores
+                   nothing); exit 1 when a drill is due or
+                   blocked, 0 when not due
+  --drill-record <job-id>:<snapshot-id>
+                   [--drill-restored-files <n>]
+                   [--drill-restored-bytes <n>]
+                   [--drill-mismatches <n>]
+                   [--drill-sample-checked <n>]
+                   [--drill-sample-failed <n>]
+                   [--drill-duration-secs <n>]
+                   [--drill-finished <epoch>]
+                   [--drill-policy <file>]
+                   Assess a finished restore drill fail-closed
+                   (expected files/bytes come from the snapshot
+                   manifest; anything unmeasured is inconclusive,
+                   never a pass) and record it in the job's
+                   drill-history.log. Exit 0 only on a pass
   --import-bundle <path> --destination <dir>
                    Import a verified bundle under
                    <dir>/<job-id>/ (plan printed first; an
@@ -7101,6 +7206,26 @@ mod tests {
         assert!(a.version);
         assert!(parse_args(["--locale", "ja-JP"].into_iter().map(String::from)).is_err());
         assert!(parse_args(["--locale"].into_iter().map(String::from)).is_err());
+        // Drill command shape: plan xor record, measurements
+        // and policy only with their command.
+        let a = parse_args(
+            ["--drill-record", "docs:snap-1", "--drill-mismatches", "0"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.drill_mismatches, Some(0));
+        for bad in [
+            vec!["--drill-plan", "docs", "--drill-record", "docs:snap-1"],
+            vec!["--drill-mismatches", "0"],
+            vec!["--drill-plan", "docs", "--drill-finished", "1"],
+            vec!["--drill-policy", "policy.txt"],
+        ] {
+            assert!(
+                parse_args(bad.into_iter().map(String::from)).is_err(),
+                "drill flag shape must refuse"
+            );
+        }
         assert!(HELP.contains("--locale") && HELP.contains("--version"));
         let png = encode_png_argb(&[0xffff_0000, 0xff00_ff00], 2, 1);
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);

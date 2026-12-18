@@ -5125,7 +5125,13 @@ impl AgentApi {
     /// core value and stored rows show their override.
     fn ext_descriptor(&self, id: &str) -> Option<SettingDescriptor> {
         let cat = crate::settings_registry::category_for_ext_id(id)?;
-        let row = crate::settings_registry::category_rows(cat)
+        // The facade's real snapshot, not the bare default:
+        // dispatched conditionally-writable rows (resolution /
+        // printers / default apps) only exist as core rows when
+        // the snapshot sees the hardware, and without it they
+        // would report the extension model default through the
+        // agent API even on a machine that has the hardware.
+        let row = crate::settings_registry::category_rows_with_snapshot(cat, &self.snapshot)
             .into_iter()
             .find(|r| r.id == id)?;
         Some(self.descriptor(cat, &row))
@@ -5133,7 +5139,7 @@ impl AgentApi {
 
     fn ext_row(&self, id: &str) -> Option<Row> {
         let cat = crate::settings_registry::category_for_ext_id(id)?;
-        crate::settings_registry::category_rows(cat)
+        crate::settings_registry::category_rows_with_snapshot(cat, &self.snapshot)
             .into_iter()
             .find(|r| r.id == id)
     }
@@ -6370,6 +6376,17 @@ mod tests {
             .set("ext.accessibility.vision.reduce_motion", want, true)
             .unwrap_err();
         assert!(err.contains("system writes disabled"), "{err}");
+        // Dispatched ext rows read through the facade snapshot:
+        // the descriptor carries the core-backend overlay copy,
+        // proving ext_descriptor no longer reads bare-snapshot
+        // model defaults.
+        let d = api.get("ext.devices.bluetooth.enabled").unwrap();
+        assert_eq!(d.kind, "toggle");
+        assert!(
+            d.description.contains("core backend"),
+            "{}",
+            d.description
+        );
         // Unknown ext ids stay explicit errors; list stays core.
         assert!(api.get("ext.gaming.no_such_row").is_err());
         assert!(api

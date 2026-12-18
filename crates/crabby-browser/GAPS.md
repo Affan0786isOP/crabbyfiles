@@ -29,15 +29,19 @@ what is real today; this file is the owed list.
   and no "ask every time" one-shot grants.
 
 ## Localization / accessibility
-- Chrome i18n is partial: 118 keys en/es/fr/de/ar (print,
+- Chrome i18n is partial: 170 keys en/es/fr/de/ar (print,
   start, manager empty states/search hints, settings
   descriptions, reading-list page/menu, site-permissions
-  page/menu wired); engine/error
-  text, page content and
-  long dynamic status strings remain English (fallback,
-  labeled in the settings language row).
-- Mirrored RTL chrome layout owed: Arabic sets RTL tab order
-  only; chrome does not mirror.
+  page/menu, Leap-15 editor/filter and Leap-16 drag/save
+  labels wired); engine/error text, page content and long
+  dynamic status strings remain English (fallback, labeled
+  in the settings language row).
+- Mirrored RTL chrome landed in Leap-16 for the tab strip,
+  toolbar, bookmarks bar, menu, omnibox and status bar
+  (Arabic also sets RTL Tab order). Still owed: internal-
+  page bodies (history/bookmarks/reading/settings rows),
+  find bar, dialogs and the editor do not mirror yet, and
+  Arabic text shaping/bidi in the text engine is unproven.
 - Screen-reader bridge owed: semantic labels/roles exist
   (SuiteA11y), but no Orca/UIA/VoiceOver proof yet.
 
@@ -70,18 +74,32 @@ what is real today; this file is the owed list.
 - Tab groups render in the strip (Leap-8: chips, color bars,
   collapse/expand, menu group/group-by-site; `--page
   tabgroups` seed for screenshot QA, Light/Dark/Glass trio
-  owed). No rename/recolor editor UI yet (agent verbs +
-  auto name/color only), no drag-to-group, and group chips
-  do not shrink tabs to fit a narrow window.
+  owed). Rename/recolor editor UI landed in Leap-15 (chip
+  edit zone + menu Edit tab group, modal name/color editor
+  over `src/editor.rs`; `--page group-edit` seed, trio
+  owed). Drag-to-group and narrow-window chip/tab shrinking
+  landed in Leap-16 (`src/strip.rs` planner + drag machine,
+  ghost/ring/insertion bar, Ctrl+Shift+arrow keyboard move;
+  `--page tabdrag` and `--page tabgroups-narrow --width 760`
+  seeds, gallery trio owed). Still owed: dragging a whole
+  group by its chip, tab tear-off into a new window, and
+  multi-select drag.
 - Suggestions dropdown renders in the GUI address bar
   (Leap-7: merged bookmark/reading/history rows, badges,
   search fallback, keyboard cycle, Esc dismissal, ghost-text
   host completion; `--page omnibox` seed for screenshot QA,
-  Light/Dark/Glass trio owed). Reading-list tags/notes have an editor
-  backend + agent verb and notes render on the page, but
-  no shell editor UI yet (save-for-later stores
-  title/URL only); import/export likewise have no shell
-  file-picker wiring yet.
+  Light/Dark/Glass trio owed). Reading-list shell wiring
+  landed in Leap-15: per-item title/tags/note editor (same
+  modal; `--page reading-edit` seed, trio owed), sort cycle
+  + unread-only + tag filter chips over
+  `search_filtered_sorted`, and Netscape HTML import (file
+  picker, capped read, merge) / export (atomic save to
+  Downloads). Save-for-later metadata landed in Leap-16:
+  site/length/article tags and an excerpt note derived from
+  the loaded page's reader paragraphs (site tag only when
+  unloaded; user-edited tags/notes survive re-saves;
+  `--page reading-meta` seed, trio owed). Still owed:
+  favicon/thumbnail capture and offline page snapshots.
 - Download resume is a verified model, not yet a streaming
   fetch: validators (ETag/Last-Modified), Range/If-Range
   resume planning, 206-vs-200 verdicts, bounded retry and

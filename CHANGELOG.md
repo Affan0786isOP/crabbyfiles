@@ -92,6 +92,17 @@ version (currently 0.2.0, pre-release; packaging prep on
   adapter dispatch yet and is not advertised, so the
   674 pin counts only dispatchable verbs.
 
+### Installer Install step wired to helper bridge (2026-12-18)
+- **Rendered Install step consumes WizardRun**: Summary seals
+  the plan, Install step renders the pure per-phase view
+  (typed-device confirmation, validate/execute via the pkexec
+  helper client, refusal explanations, log tail, cancel only
+  before dispatch) instead of simulating progress. LUKS
+  execute stays blocked until the passphrase field lands;
+  prototype helper gate refusals render honestly. Installer
+  136 tests; install-step Light/Dark/Glass shots indexed
+  (gallery 1997).
+
 ### Leap-13 planners + agent catalog wiring (2026-12-18)
 - **Explorer organize-by-rules planner**: dry-run move plan
   from caller-supplied rules (extension/name/size/date

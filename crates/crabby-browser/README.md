@@ -35,7 +35,23 @@ Real today:
   actions to group/remove the current tab and to group tabs
   by site, new tabs join the active tab's group, pinned tabs
   are never grouped, and groups persist in the session format
-  (v3; v1/v2 profiles still restore).
+  (v3; v1/v2 profiles still restore). Leap-15 adds the
+  rename/recolor editor: chip edit zone (dots) or menu Edit
+  tab group opens a modal name + palette-color editor
+  (`src/editor.rs` state machine, Tab/Enter/Esc, opaque in
+  every theme; `--page group-edit` seed). Leap-16 adds
+  drag-to-group (`src/strip.rs`): drag a tab onto a group
+  chip or the middle of a grouped tab to join it, onto a tab
+  edge to reorder (leaving the group's range ungroups),
+  onto the new-tab button to move to the end ungrouped;
+  Esc cancels, pinned tabs never drag, Ctrl+Shift+Left/Right
+  is the keyboard equivalent, and a ghost + chip ring /
+  insertion bar show the drop target. The same planner
+  shrinks chips (full/compact/count-only) and tabs
+  (full/compact/icon-only) in stages so narrow windows keep
+  every control on-window (caption drops first;
+  `--page tabdrag` / `--page tabgroups-narrow --width 760`
+  seeds).
 - Site permissions (Leap-9, `src/permissions.rs`,
   `crabby://permissions`, menu + Settings link): per-origin
   camera/microphone/location/notifications/clipboard/autoplay
@@ -257,15 +273,20 @@ Real today:
   site storage.
 - **Accessibility**: the hit registry syncs into `SuiteA11y`
   each frame with localized names/roles for chrome actions and
-  page form controls; Tab/Shift+Tab focus with a visible ring,
+  page form controls (tab labels carry their group; chip
+  labels carry member count, collapsed state and the drag
+  hint); Tab/Shift+Tab focus with a visible ring,
   Enter/Space activation, high-contrast palette honoured. No
   real screen-reader verification yet.
 - **Localization** (`src/i18n.rs`, `foundation::i18n`): main
   chrome catalogs for en/es/fr/de/ar with English fallback for
   deeper strings (labeled partial), pluralized tab counts,
-  Arabic RTL feeding a11y Tab order (mirrored chrome layout
-  not done), settings language picker persisted in the
-  profile, `--lang` / `CRABBY_LANG` / `LANG` detection.
+  Arabic RTL feeding a11y Tab order and (Leap-16) mirroring
+  the tab strip, toolbar, bookmarks bar, menu, omnibox and
+  status bar (`--page rtl` seed; internal-page bodies and
+  page content are not mirrored), settings language picker
+  persisted in the profile, `--lang` / `CRABBY_LANG` /
+  `LANG` detection.
 - Internal pages: start, history, bookmarks, downloads,
   settings, about; menu, find bar, clear-data dialog, reader.
 
@@ -321,7 +342,9 @@ cargo run -p crabby-browser -- --once
 # --page web/engine/reader render the bundled fixture offline,
 # labeled as a demo -- real navigation fetches the typed URL):
 cargo run -p crabby-browser -- --render out.png --theme glass --page engine
-# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n
+# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta
+# (--width/--height set the render size, e.g. --width 760 for
+# narrow-strip QA; default 1280x800)
 # (--page posfloat renders the floats/positioning/webfont fixture)
 # (--page layout renders the flex/grid/images/widgets fixture;
 #  CRABBY_BROWSER_SCROLL=520 renders it scrolled)
@@ -332,7 +355,8 @@ cargo run -p crabby-browser -- --render out.png --theme glass --page engine
 ```
 
 Keys: Ctrl+T/W/L/F/D/H/J/P, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T
-restore closed, Alt+Left/Right, Ctrl +/-/0 zoom (per-site
+restore closed, Ctrl+Shift+Left/Right move tab, Alt+Left/Right,
+Ctrl +/-/0 zoom (per-site
 memory; click the menu percentage to reset), F5 reload,
 Tab/Shift+Tab keyboard focus (Enter/Space activates),
 wheel / PageUp / PageDown / Home / End scroll the page.
@@ -379,6 +403,12 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   plans, expiry sweeps, bounded audit.
 - `src/omnibox.rs` -- suggestions dropdown state machine
   (highlight cycle, dismissal, acceptance, inline completion).
+- `src/editor.rs` -- Leap-15 modal chrome editor state
+  machine (reading item title/tags/note, tab-group
+  name/color) behind the shell dialog.
+- `src/strip.rs` -- Leap-16 tab-strip planner (narrow-window
+  chip/tab shrink stages), drag-to-group state machine +
+  drop application, keyboard tab move, RTL mirror geometry.
 - `src/print.rs` -- print settings, pagination, PDF writer.
 - PNG encoding for `--render` comes from `crabby-suite-ui`.
 - `src/main.rs` -- GUI shell on the engine crates.
@@ -420,8 +450,9 @@ transport layer.
   page titles, find bar, settings rows, theme labels,
   accessibility labels and common status strings. Deeper text
   (dialog bodies, engine/error/status detail, page content)
-  falls back to English. Arabic sets RTL tab order; full
-  mirrored chrome layout is not done (see GAPS.md).
+  falls back to English. Arabic sets RTL tab order and,
+  since Leap-16, mirrored chrome bars (see GAPS.md for the
+  remaining internal-page scope).
 - **Agent verbs** (16, via `crates/crabby-agent`
   `apps_p1.rs` over `src/agent.rs`): `browser.list_tabs`,
   `browser.list_bookmarks`, `browser.list_downloads`,
@@ -480,12 +511,15 @@ transport layer.
   history-search queries, audit ring capped at 1,000 with a
   dropped count, tab/input caps, bookmarks store the resolved
   URL never raw input.
-- **i18n**: 115 chrome keys en/es/fr/de/ar (was 104), wiring
+- **i18n**: 170 chrome keys en/es/fr/de/ar, wiring
   print dialog, start page, history/bookmarks/downloads empty
   states and search hints, settings descriptions, common
-  status strings, and the reading-list page/menu. Deeper
-  engine/error text still falls back to English (labeled);
-  mirrored RTL chrome still owed.
+  status strings, the reading-list page/menu, site
+  permissions, the Leap-15 editor/filter labels, and the
+  Leap-16 drag/save-metadata labels. Deeper engine/error
+  text still falls back to English (labeled). Leap-16
+  mirrors the chrome bars for RTL (strip/toolbar/bookmarks/
+  menu/omnibox/status); internal-page bodies stay LTR.
 
 - **Reading list (Browser Leap-4 model, Leap-5 wiring)**:
   `reading_list` model — save-for-later with normalized-URL
@@ -519,8 +553,24 @@ transport layer.
   history only). Suggestions now include reading-list
   items, merged with bookmark/history rows for the same
   URL. Catalog wiring for the Leap-6 verbs is owed in
-  `crabby-agent`, as is a shell tags/notes editor UI over
-  the backend.
+  `crabby-agent`. Leap-15 wires the shell over the backend:
+  per-item Edit opens the modal title/tags/note editor
+  (empty title refused in-dialog, tags comma-separated and
+  normalized by the backend; `--page reading-edit` seed),
+  the page gains a sort cycle (Recent/Unread first/Title/
+  Site/Oldest), unread-only toggle and tag filter chips
+  composing with search in `search_filtered_sorted`, and
+  Import (own file picker, `.html/.htm`, 8 MiB cap, merge
+  semantics) / Export (atomic Netscape HTML save to
+  Downloads, collision-free name) header buttons. Leap-16
+  save-for-later metadata: saving derives a site tag
+  (registrable label), a length tag (`quick-read` /
+  `long-read`) and `article` from the loaded page's reader
+  paragraphs, stores the first substantial paragraph as an
+  excerpt note, and reports the reading time in the status
+  line; an unloaded page saves with the site tag only, and
+  auto metadata never overwrites user-edited tags/notes on
+  re-save (`--page reading-meta` seed).
   Leap-8 adds tab-group verbs: `list_tab_groups` (read) and
   `create_tab_group` / `rename_tab_group` /
   `set_tab_group_color` / `toggle_tab_group_collapsed` /

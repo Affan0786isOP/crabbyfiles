@@ -47,6 +47,18 @@
 //! stays with the existing restore path behind its own
 //! grants; this module only decides, scripts and judges.
 //!
+//! Leap-15 persistence + wiring: assessed outcomes are
+//! recorded per job in `drill-history.log` inside the job
+//! folder ([`append_drill_record`] / [`load_drill_history`],
+//! symlink-refusing append like `history.log`, bounded tail
+//! read, malformed lines skipped never fatal), and
+//! [`drill_points_for_job`] folds that history into the
+//! points the planner sees, so the agent verb and the
+//! `--drill-plan` / `--drill-record` CLI report real cadence
+//! instead of honestly-never-drilled. The log is unsigned
+//! local evidence (same trust as `history.log`): it proves
+//! what this machine recorded, not who ran the drill.
+//!
 //! Hostile-input posture matches the sibling planners: point
 //! count and id length are capped, duplicate ids merge
 //! keep-worst (a duplicate claiming verified-good or a
@@ -998,6 +1010,295 @@ pub fn assess_drill_outcome(
     })
 }
 
+// ------------------------------------------------- drill history (Leap-15)
+
+/// Per-job drill outcome log, inside the job folder next to
+/// `history.log`.
+pub const DRILL_HISTORY_NAME: &str = "drill-history.log";
+/// Largest tail of the drill log [`load_drill_history`] reads.
+pub const MAX_DRILL_HISTORY_READ_BYTES: u64 = 1_048_576;
+/// Most records [`load_drill_history`] returns (newest kept).
+pub const MAX_DRILL_HISTORY_ENTRIES: usize = 10_000;
+
+/// One assessed drill outcome, as persisted. Measurements
+/// stay `Option`: an unmeasured drill is recorded as
+/// inconclusive evidence, never upgraded to a pass on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrillRecord {
+    pub point_id: String,
+    pub finished_unix: u64,
+    pub verdict: DrillOutcomeVerdict,
+    pub expected_files: u64,
+    pub restored_files: Option<u64>,
+    pub expected_bytes: u64,
+    pub restored_bytes: Option<u64>,
+    pub checksum_mismatches: Option<u64>,
+    pub sample_checked: u64,
+    pub sample_failed: u64,
+    pub duration_secs: Option<u64>,
+}
+
+impl DrillRecord {
+    pub fn from_outcome(outcome: &DrillOutcome, assessment: &DrillOutcomeAssessment) -> Self {
+        Self {
+            point_id: outcome.point_id.clone(),
+            finished_unix: outcome.finished_unix,
+            verdict: assessment.verdict,
+            expected_files: outcome.expected_files,
+            restored_files: outcome.restored_files,
+            expected_bytes: outcome.expected_bytes,
+            restored_bytes: outcome.restored_bytes,
+            checksum_mismatches: outcome.checksum_mismatches,
+            sample_checked: outcome.sample_checked,
+            sample_failed: outcome.sample_failed,
+            duration_secs: outcome.duration_secs,
+        }
+    }
+
+    fn verdict_code(&self) -> &'static str {
+        match self.verdict {
+            DrillOutcomeVerdict::Passed => "passed",
+            DrillOutcomeVerdict::Failed => "failed",
+            DrillOutcomeVerdict::Inconclusive => "inconclusive",
+        }
+    }
+
+    fn to_line(&self) -> String {
+        fn opt(v: Option<u64>) -> String {
+            v.map(|n| n.to_string()).unwrap_or_else(|| "-".into())
+        }
+        // point_id passed valid_id (no tab/control), so the
+        // tab-separated line is unambiguous.
+        format!(
+            "drill1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            self.finished_unix,
+            self.point_id,
+            self.verdict_code(),
+            self.expected_files,
+            opt(self.restored_files),
+            self.expected_bytes,
+            opt(self.restored_bytes),
+            opt(self.checksum_mismatches),
+            self.sample_checked,
+            self.sample_failed,
+            opt(self.duration_secs),
+        )
+    }
+
+    fn from_line(line: &str) -> Option<Self> {
+        fn opt(s: &str) -> Option<Option<u64>> {
+            if s == "-" {
+                Some(None)
+            } else {
+                s.parse().ok().map(Some)
+            }
+        }
+        let p: Vec<&str> = line.split('\t').collect();
+        if p.len() != 12 || p[0] != "drill1" || !valid_id(p[2]) {
+            return None;
+        }
+        let verdict = match p[3] {
+            "passed" => DrillOutcomeVerdict::Passed,
+            "failed" => DrillOutcomeVerdict::Failed,
+            "inconclusive" => DrillOutcomeVerdict::Inconclusive,
+            _ => return None,
+        };
+        let record = Self {
+            finished_unix: p[1].parse().ok()?,
+            point_id: p[2].to_string(),
+            verdict,
+            expected_files: p[4].parse().ok()?,
+            restored_files: opt(p[5])?,
+            expected_bytes: p[6].parse().ok()?,
+            restored_bytes: opt(p[7])?,
+            checksum_mismatches: opt(p[8])?,
+            sample_checked: p[9].parse().ok()?,
+            sample_failed: p[10].parse().ok()?,
+            duration_secs: opt(p[11])?,
+        };
+        // A line claiming a pass its own measurements refute
+        // (or an impossible sample) is corrupt, not evidence:
+        // drop it rather than let it reset the cadence clock.
+        if record.sample_failed > record.sample_checked {
+            return None;
+        }
+        if record.verdict == DrillOutcomeVerdict::Passed
+            && (record.checksum_mismatches != Some(0)
+                || record
+                    .restored_files
+                    .is_none_or(|n| n < record.expected_files)
+                || record
+                    .restored_bytes
+                    .is_none_or(|n| n < record.expected_bytes)
+                || record.sample_failed > 0
+                || (record.expected_files == 0 && record.expected_bytes == 0))
+        {
+            return None;
+        }
+        Some(record)
+    }
+}
+
+/// Append one assessed outcome to `<job_dir>/drill-history.log`.
+/// Same posture as `history.log`: a planted symlink at the job
+/// dir or the log is refused, the file is created 0600 on
+/// Unix, and the line is fsynced before success is reported.
+pub fn append_drill_record(job_dir: &std::path::Path, record: &DrillRecord) -> Result<(), String> {
+    use std::io::Write as _;
+    if !valid_id(&record.point_id) {
+        return Err("drill record has an invalid point id".into());
+    }
+    std::fs::create_dir_all(job_dir).map_err(|e| e.to_string())?;
+    if std::fs::symlink_metadata(job_dir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return Err(format!(
+            "refusing to append drill history: {} is not a real directory",
+            job_dir.display()
+        ));
+    }
+    let path = job_dir.join(DRILL_HISTORY_NAME);
+    if let Ok(md) = std::fs::symlink_metadata(&path) {
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err(format!(
+                "refusing to append drill history: {} is not a regular file",
+                path.display()
+            ));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        // O_NOFOLLOW closes the check-then-open race: a symlink
+        // swapped in after the metadata check above is refused
+        // by the kernel instead of followed. The flag value is
+        // OS-specific (Linux 0o400000, macOS/BSD 0x0100); other
+        // Unixes keep the metadata check only.
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(0o400000);
+        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
+        opts.custom_flags(0x0100);
+    }
+    let mut f = opts.open(&path).map_err(|e| e.to_string())?;
+    f.write_all(record.to_line().as_bytes())
+        .map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Oldest first, newest [`MAX_DRILL_HISTORY_ENTRIES`] kept.
+/// Missing log = no drills recorded. Malformed lines are
+/// skipped, never fatal: a corrupt log must not brick the
+/// planner, and a skipped line can only make cadence look
+/// *less* proven, never more.
+pub fn load_drill_history(job_dir: &std::path::Path) -> Vec<DrillRecord> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    // Same posture as the append side: a symlinked job folder
+    // is not this job's evidence, however regular the log
+    // inside it looks.
+    if std::fs::symlink_metadata(job_dir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
+    let path = job_dir.join(DRILL_HISTORY_NAME);
+    if std::fs::symlink_metadata(&path)
+        .map(|m| m.file_type().is_symlink() || !m.is_file())
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(MAX_DRILL_HISTORY_READ_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_DRILL_HISTORY_READ_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let text = if start > 0 {
+        match text.find('\n') {
+            Some(i) => &text[i + 1..],
+            None => "",
+        }
+    } else {
+        &text
+    };
+    let mut records: Vec<DrillRecord> = text.lines().filter_map(DrillRecord::from_line).collect();
+    if records.len() > MAX_DRILL_HISTORY_ENTRIES {
+        records.drain(..records.len() - MAX_DRILL_HISTORY_ENTRIES);
+    }
+    records
+}
+
+/// Fold recorded outcomes into planner points: each point's
+/// most recent *decisive* record (pass or failure) sets its
+/// last-drill time and verdict; an inconclusive record only
+/// shows when no decisive record exists for the point, as an
+/// attempt that is neither proof nor failure. A later
+/// inconclusive attempt must not erase an earlier pass's
+/// cadence proof (or a failure's retry trigger) — the point
+/// model carries one slot, and proof/retry outrank an
+/// unmeasured attempt. Records for points that no longer
+/// exist are dropped here, because rotation must never
+/// select a deleted snapshot; cadence from a deleted point's
+/// pass is honestly lost with the point.
+pub fn apply_drill_history(points: &mut [DrillPoint], records: &[DrillRecord]) {
+    for point in points.iter_mut() {
+        let mine = || records.iter().filter(|r| r.point_id == point.id);
+        let latest = mine()
+            .filter(|r| r.verdict != DrillOutcomeVerdict::Inconclusive)
+            .max_by_key(|r| r.finished_unix)
+            .or_else(|| mine().max_by_key(|r| r.finished_unix));
+        if let Some(record) = latest {
+            point.last_drill_unix = Some(record.finished_unix);
+            point.last_drill_ok = match record.verdict {
+                DrillOutcomeVerdict::Passed => Some(true),
+                DrillOutcomeVerdict::Failed => Some(false),
+                DrillOutcomeVerdict::Inconclusive => None,
+            };
+        }
+    }
+}
+
+/// Planner points for a real job: its snapshots on disk plus
+/// the recorded drill history in its job folder. Location
+/// stays unknown and verification stays `None` — this crate
+/// persists neither registry, and unknown is never upgraded
+/// to offsite/verified by assumption.
+pub fn drill_points_for_job(job: &crate::BackupJob) -> Vec<DrillPoint> {
+    let mut points: Vec<DrillPoint> = crate::list_snapshots(job)
+        .iter()
+        .map(|s| DrillPoint {
+            id: s.id.clone(),
+            created_unix: s.manifest.created_unix,
+            logical_bytes: s.manifest.total_bytes(),
+            file_count: s.manifest.files.len() as u64,
+            verified: None,
+            location: LocationClass::Unknown,
+            last_drill_unix: None,
+            last_drill_ok: None,
+        })
+        .collect();
+    let records = load_drill_history(&job.job_dir());
+    apply_drill_history(&mut points, &records);
+    points
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1275,5 +1576,141 @@ mod tests {
             .findings
             .iter()
             .any(|f| matches!(f, DrillFinding::InvalidPointExcluded { .. })));
+    }
+
+    fn record(point: &str, finished: u64, verdict: DrillOutcomeVerdict) -> DrillRecord {
+        DrillRecord {
+            point_id: point.into(),
+            finished_unix: finished,
+            verdict,
+            expected_files: 10,
+            restored_files: Some(10),
+            expected_bytes: 1000,
+            restored_bytes: Some(1000),
+            checksum_mismatches: Some(0),
+            sample_checked: 5,
+            sample_failed: 0,
+            duration_secs: Some(42),
+        }
+    }
+
+    #[test]
+    fn drill_record_codec_round_trips_and_refuses_fake_pass() {
+        let r = record("snap-1", NOW - DAY, DrillOutcomeVerdict::Passed);
+        assert_eq!(DrillRecord::from_line(r.to_line().trim_end()), Some(r));
+        // A pass line whose measurements refute it is dropped.
+        let mut fake = record("snap-1", NOW, DrillOutcomeVerdict::Passed);
+        fake.checksum_mismatches = Some(2);
+        assert_eq!(DrillRecord::from_line(fake.to_line().trim_end()), None);
+        fake.checksum_mismatches = None;
+        assert_eq!(DrillRecord::from_line(fake.to_line().trim_end()), None);
+        // Unknown verdict / wrong field count / bad id refused.
+        assert_eq!(
+            DrillRecord::from_line("drill1\t1\tsnap\tmaybe\t1\t1\t1\t1\t0\t0\t0\t-"),
+            None
+        );
+        assert_eq!(DrillRecord::from_line("drill1\t1\tsnap"), None);
+        assert_eq!(DrillRecord::from_line("garbage"), None);
+    }
+
+    #[test]
+    fn drill_history_persists_and_drives_cadence() {
+        let dir = std::env::temp_dir().join(format!("crabby-drill-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(load_drill_history(&dir).is_empty());
+        append_drill_record(
+            &dir,
+            &record("snap-1", NOW - 2 * DAY, DrillOutcomeVerdict::Failed),
+        )
+        .unwrap();
+        append_drill_record(
+            &dir,
+            &record("snap-1", NOW - DAY, DrillOutcomeVerdict::Passed),
+        )
+        .unwrap();
+        // Corrupt lines are skipped, never fatal.
+        std::fs::write(
+            dir.join(DRILL_HISTORY_NAME),
+            format!(
+                "{}not a record\n{}",
+                record("snap-1", NOW - 2 * DAY, DrillOutcomeVerdict::Failed).to_line(),
+                record("snap-1", NOW - DAY, DrillOutcomeVerdict::Passed).to_line()
+            ),
+        )
+        .unwrap();
+        let records = load_drill_history(&dir);
+        assert_eq!(records.len(), 2);
+        let mut points = vec![point("snap-1", 3)];
+        apply_drill_history(&mut points, &records);
+        assert_eq!(points[0].last_drill_unix, Some(NOW - DAY));
+        assert_eq!(points[0].last_drill_ok, Some(true));
+        let plan = plan_drill(&points, &DrillPolicy::default(), NOW).unwrap();
+        assert_eq!(plan.verdict, DrillVerdict::NotDue);
+        assert_eq!(plan.last_successful_drill_unix, Some(NOW - DAY));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inconclusive_record_is_attempt_not_proof() {
+        let mut points = vec![point("snap-1", 3)];
+        apply_drill_history(
+            &mut points,
+            &[record(
+                "snap-1",
+                NOW - DAY,
+                DrillOutcomeVerdict::Inconclusive,
+            )],
+        );
+        assert_eq!(points[0].last_drill_ok, None);
+        let plan = plan_drill(&points, &DrillPolicy::default(), NOW).unwrap();
+        assert_eq!(plan.due, DrillDue::NeverDrilled);
+    }
+
+    #[test]
+    fn inconclusive_after_decisive_keeps_proof_and_retry() {
+        // A later unmeasured attempt must not erase cadence
+        // proof from an earlier pass on the same point.
+        let mut points = vec![point("snap-1", 3)];
+        apply_drill_history(
+            &mut points,
+            &[
+                record("snap-1", NOW - 2 * DAY, DrillOutcomeVerdict::Passed),
+                record("snap-1", NOW - DAY, DrillOutcomeVerdict::Inconclusive),
+            ],
+        );
+        assert_eq!(points[0].last_drill_unix, Some(NOW - 2 * DAY));
+        assert_eq!(points[0].last_drill_ok, Some(true));
+        let plan = plan_drill(&points, &DrillPolicy::default(), NOW).unwrap();
+        assert_eq!(plan.verdict, DrillVerdict::NotDue);
+        // Nor may it clear a failure's retry trigger.
+        let mut points = vec![point("snap-1", 3)];
+        apply_drill_history(
+            &mut points,
+            &[
+                record("snap-1", NOW - 2 * DAY, DrillOutcomeVerdict::Failed),
+                record("snap-1", NOW - DAY, DrillOutcomeVerdict::Inconclusive),
+            ],
+        );
+        assert_eq!(points[0].last_drill_ok, Some(false));
+        let plan = plan_drill(&points, &DrillPolicy::default(), NOW).unwrap();
+        assert!(matches!(plan.due, DrillDue::RetryAfterFailure { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drill_history_refuses_symlinked_log() {
+        let dir = std::env::temp_dir().join(format!("crabby-drill-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "x").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(DRILL_HISTORY_NAME)).unwrap();
+        assert!(
+            append_drill_record(&dir, &record("snap-1", NOW, DrillOutcomeVerdict::Passed)).is_err()
+        );
+        assert!(load_drill_history(&dir).is_empty());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "x");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

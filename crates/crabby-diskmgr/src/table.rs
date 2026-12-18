@@ -44,6 +44,10 @@ fn crc32(data: &[u8]) -> u32 {
     }
     !crc
 }
+/// Format a 16-byte GPT GUID (mixed-endian) as text.
+pub fn guid_string(b: &[u8]) -> String {
+    guid_str(b)
+}
 fn guid_str(b: &[u8]) -> String {
     if b.len() < 16 {
         return String::new();

@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Pin the guest-agent packaging surface.
+
+The sync script, systemd user units, and README must agree:
+seam paths, private runtime dir, fixed tool argv (no eval,
+no executed apply-plan strings), dry-run default, and the
+honest-limits prose. Static check only -- a live guest run
+stays owed in docs/TESTING_BACKLOG.md.
+"""
+import os
+import pathlib
+import stat
+import sys
+
+MAX_BYTES = 1 << 20
+
+
+def read_bounded(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        data = os.read(fd, MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise ValueError(f"{path} exceeds {MAX_BYTES} bytes")
+        return data.decode("utf-8")
+    finally:
+        os.close(fd)
+
+
+def problems(root):
+    base = root / "packaging/guest-agent"
+    out = []
+    script_path = base / "crabby-guest-sync.sh"
+    try:
+        script = read_bounded(script_path)
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        return [f"crabby-guest-sync.sh unreadable: {e}"]
+    if not os.access(script_path, os.X_OK):
+        out.append("crabby-guest-sync.sh is not executable")
+    for needle in [
+        "set -u", "umask 077", "windows.feed", "clipboard.seam",
+        "clipboard.applied", "--once", "--loop", "--execute",
+        "wmctrl", "swaymsg", "hyprctl", "xclip", "xsel",
+        "wl-paste", "wl-copy", "chmod 700", "is a symlink; refusing",
+    ]:
+        if needle not in script:
+            out.append(f"sync script missing {needle!r}")
+    for banned in ["eval ", "sh -c", "bash -c"]:
+        if banned in script:
+            out.append(f"sync script must not contain {banned!r}")
+    units = {
+        "crabby-guest-agent.service": [
+            "--windows-feed %t/crabby-guest/windows.feed",
+            "--clipboard-file %t/crabby-guest/clipboard.seam",
+            "--reconnect-secs 5", "--execute",
+            "RuntimeDirectoryMode=0700",
+            "WantedBy=graphical-session.target",
+        ],
+        "crabby-guest-sync.service": [
+            "crabby-guest-sync.sh --loop",
+            "--state-dir %t/crabby-guest",
+            "--agent-bin /usr/local/bin/crabby-guest-agent",
+            "--execute", "RuntimeDirectoryMode=0700",
+            "WantedBy=graphical-session.target",
+        ],
+    }
+    for name, needles in units.items():
+        try:
+            text = read_bounded(base / "systemd" / name)
+        except (OSError, ValueError, UnicodeDecodeError) as e:
+            out.append(f"{name} unreadable: {e}")
+            continue
+        for needle in needles:
+            if needle not in text:
+                out.append(f"{name} missing {needle!r}")
+        if "User=root" in text or "WantedBy=multi-user.target" in text:
+            out.append(f"{name} must stay a graphical user unit")
+    try:
+        readme = read_bounded(base / "README.md")
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        out.append(f"README.md unreadable: {e}")
+        readme = ""
+    for needle in ["systemctl --user", "never run these as root",
+                   "no live QEMU", "crabby-guest-sync.sh --once"]:
+        if needle not in readme:
+            out.append(f"README.md missing {needle!r}")
+    return out
+
+
+def main(argv):
+    root = pathlib.Path(__file__).resolve().parents[2]
+    args = argv[1:]
+    if args:
+        if len(args) == 2 and args[0] == "--root":
+            root = pathlib.Path(args[1])
+        else:
+            print("usage: check-guest-agent.py [--root DIR]",
+                  file=sys.stderr)
+            return 2
+    found = problems(root)
+    for problem in found:
+        print(f"guest-agent: {problem}", file=sys.stderr)
+    if found:
+        return 1
+    print("guest-agent packaging OK: sync script, user units, README")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

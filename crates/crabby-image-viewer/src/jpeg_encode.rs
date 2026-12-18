@@ -72,7 +72,15 @@ pub fn encode_jpeg(img: &Image, quality: u8) -> Vec<u8> {
 /// alpha-flattening and empty/oversize behaviour.
 pub fn encode_jpeg_with_options(img: &Image, opts: JpegOptions) -> Vec<u8> {
     let (w, h) = (img.width, img.height);
-    if w == 0 || h == 0 || w > 0xffff || h > 0xffff {
+    if w == 0
+        || h == 0
+        || w > 0xffff
+        || h > 0xffff
+        || img.pixels.len() as u64 != w as u64 * h as u64
+    {
+        // Empty/oversize/mismatched (pub fields) encode to an
+        // empty Vec rather than panicking in gather_block or
+        // writing a corrupt file.
         return Vec::new();
     }
     let quality = opts.quality.clamp(1, 100);

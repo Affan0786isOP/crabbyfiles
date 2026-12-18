@@ -411,14 +411,28 @@ refuse to launch, and `assoc decide` stays decision-only.
   (idempotent when nothing is focused), the client outbound
   check mirrors it, and `guest-agent client --focus-clear`
   scripts it.
-  Honest capability model: heartbeat is always real; windows
-  and clipboard caps are offered only with their operator
-  seams configured (`--windows-feed` file an external
+  Honest capability model: heartbeat is always real; windows,
+  clipboard, and drag-drop caps are offered only with their
+  operator seams configured (`--windows-feed` file an external
   enumerator maintains, `--clipboard-file` a guest clipboard
-  bridge syncs) because this pure-std build has no display
-  protocol — the agent never invents windows or clipboard
-  contents, drag-and-drop is not offered, and inbound
-  drag-drop offers are recorded, never materialized. The feed
+  bridge syncs, `--drag-drop-dir` directory holding
+  `outbox`/`inbox` name lists) because this pure-std build has
+  no display protocol — the agent never invents windows,
+  clipboard contents, or drag offers. Drag-and-drop is names
+  only end to end: the daemon announces a validated outbox
+  list as a guest->host offer (empty outbox = no current
+  offer; the protocol has no retract), records inbound
+  host->guest offers atomically (0600) to the inbox for an
+  operator bridge, and never materializes files; a torn or
+  hostile outbox list (path names, duplicates, over the
+  64-file cap) is skipped and counted, keeping the last good
+  state. The seam has an in-tree bridge (`drag_drop.rs`, CLI
+  `crabby-guest-agent drag-drop --dir DIR --offer NAME...
+  [--execute]`, `--clear`, `--show-inbox`): producer names are
+  validated against exactly what the daemon will announce and
+  written atomically at 0600 with symlinked parent/target
+  refusal; the consumer prints recorded inbox names and
+  creates nothing. The feed
   file itself now has an in-tree producer
   (`window_feed.rs`, CLI `crabby-guest-agent feed --from
   wmctrl|sway|hyprland [--input FILE] [--out FILE]
@@ -455,7 +469,18 @@ refuse to launch, and `assoc decide` stays decision-only.
   agent never spawns a clipboard tool in either direction.
   Evidence is fixture intake bytes and apply-plan strings;
   no real `xclip`/`xsel`/`wl-clipboard` run has been
-  verified. What
+  verified. The seam operator is now packaged
+  (`packaging/guest-agent/`): `crabby-guest-sync.sh` pipes
+  real enumerator/clipboard-reader output into the two
+  producers and applies host-originated seam changes with
+  the matching writer (fixed argv only; the printed apply
+  plan is validated, never executed as a shell string; a
+  private last-applied copy prevents echo loops; state dir
+  0700, seams 0600, symlinked state refused), with systemd
+  user units for the agent and the sync loop
+  (`graphical-session.target`, never root). Evidence is
+  fake-tool fixture cycles in `test-packaging.py`; a live
+  guest run stays owed. What
   remains owed: a native display-protocol enumerator/clipboard
   inside the guest (replacing the seams) and live verification
   — no live guest channel has been verified; evidence is the

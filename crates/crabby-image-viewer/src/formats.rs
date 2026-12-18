@@ -62,6 +62,14 @@ pub fn decode_qoi(data: &[u8]) -> Result<Image, String> {
         return Err("QOI: missing end marker".into());
     }
     let body = &data[14..data.len() - 8];
+    // Preflight: the densest op (RUN) yields 62 pixels per
+    // body byte, so a header claiming more pixels than the
+    // body could ever produce is refused before allocating
+    // the output (a 22-byte file once forced a 400 MB
+    // with_capacity at the 100 Mpx cap).
+    if n > body.len().saturating_mul(62) {
+        return Err("QOI: pixel count exceeds what the op stream can produce".into());
+    }
     let mut px = [0u8, 0, 0, 255];
     let mut index = [[0u8; 4]; 64];
     let mut out = Vec::with_capacity(n);
@@ -118,6 +126,14 @@ pub fn decode_qoi(data: &[u8]) -> Result<Image, String> {
 /// Encode QOI (RGBA when any pixel is translucent, else RGB),
 /// sRGB colorspace byte. Lossless: decode(encode(img)) == img.
 pub fn encode_qoi(img: &Image) -> Vec<u8> {
+    // A dims/pixels mismatch (pub fields, debug_assert only in
+    // Image::new) would write a header the body cannot honour.
+    if img.width == 0
+        || img.height == 0
+        || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    {
+        return Vec::new();
+    }
     let has_alpha = img.pixels.iter().any(|p| (p >> 24) != 0xFF);
     let mut out = Vec::with_capacity(img.pixels.len() / 2 + 22);
     out.extend_from_slice(b"qoif");
@@ -303,6 +319,18 @@ pub fn decode_tga(data: &[u8]) -> Result<Image, String> {
         pos += hd.cmap_len as usize * entry;
     }
     let bytes = (hd.depth as usize).div_ceil(8);
+    // Preflight against input size before allocating output:
+    // uncompressed needs n*bytes; RLE's densest packet is
+    // 128 pixels per (1 + bytes) input bytes.
+    let remaining = data.len().saturating_sub(pos);
+    let plausible = if matches!(hd.img_type, 9 | 10 | 11) {
+        n <= remaining.saturating_mul(128) / (1 + bytes)
+    } else {
+        n.saturating_mul(bytes) <= remaining
+    };
+    if !plausible {
+        return Err("TGA: pixel count exceeds the data present".into());
+    }
     let read_px = |data: &[u8], pos: usize| -> Result<u32, String> {
         let raw = data
             .get(pos..pos + bytes)
@@ -389,7 +417,7 @@ pub fn decode_ico(data: &[u8]) -> Result<Image, String> {
     }
     // Pick the largest entry (0 byte = 256), preferring more
     // bits per pixel on ties.
-    let mut best: Option<(u32, u16, usize, usize)> = None; // area, bpp, offset, len
+    let mut best: Option<(u32, u16, usize, usize, u32, u32)> = None; // area, bpp, offset, len, w, h
     for i in 0..count {
         let e = 6 + i * 16;
         let entry = data.get(e..e + 16).ok_or("ICO: truncated directory")?;
@@ -401,20 +429,30 @@ pub fn decode_ico(data: &[u8]) -> Result<Image, String> {
         if offset.checked_add(len).is_none_or(|end| end > data.len()) || len == 0 {
             continue;
         }
-        let cand = (w * h, bpp, offset, len);
+        let cand = (w * h, bpp, offset, len, w, h);
         if best.is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
             best = Some(cand);
         }
     }
-    let (_, _, offset, len) = best.ok_or("ICO: no readable entry")?;
+    let (_, _, offset, len, entry_w, entry_h) = best.ok_or("ICO: no readable entry")?;
     let entry = &data[offset..offset + len];
     if entry.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
-        return render::decode_image(entry).map_err(|e| format!("ICO PNG entry: {e}"));
+        let img = render::decode_image(entry).map_err(|e| format!("ICO PNG entry: {e}"))?;
+        // The directory entry is the size contract; a PNG
+        // claiming different dimensions is a corrupt icon,
+        // not a bigger picture than the entry advertised.
+        if img.width != entry_w || img.height != entry_h {
+            return Err(format!(
+                "ICO: PNG entry is {}x{}, directory says {entry_w}x{entry_h}",
+                img.width, img.height
+            ));
+        }
+        return Ok(img);
     }
-    decode_ico_dib(entry)
+    decode_ico_dib(entry, entry_w, entry_h)
 }
 
-fn decode_ico_dib(d: &[u8]) -> Result<Image, String> {
+fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String> {
     if d.len() < 40 {
         return Err("ICO: truncated DIB header".into());
     }
@@ -436,11 +474,21 @@ fn decode_ico_dib(d: &[u8]) -> Result<Image, String> {
         return Err("ICO: bad DIB dimensions".into());
     }
     let (w, h) = (width as u32, (height2 / 2) as u32);
+    if w != entry_w || h != entry_h {
+        return Err(format!(
+            "ICO: DIB is {w}x{h}, directory says {entry_w}x{entry_h}"
+        ));
+    }
     let n = check_dims(w, h, "ICO")?;
     if !matches!(bpp, 1 | 4 | 8 | 24 | 32) {
         return Err(format!("ICO: unsupported bit depth {bpp}"));
     }
     let colors_used = u32::from_le_bytes(d[32..36].try_into().unwrap());
+    if bpp <= 8 && colors_used > (1u32 << bpp) {
+        return Err(format!(
+            "ICO: colors_used {colors_used} exceeds {bpp}bpp palette"
+        ));
+    }
     let palette_len = if bpp <= 8 {
         if colors_used == 0 {
             1usize << bpp
@@ -551,13 +599,26 @@ pub fn decode_pam(data: &[u8]) -> Result<Image, String> {
         .map_err(|_| "PAM: header is not text".to_string())?;
     let (mut w, mut h, mut depth, mut maxval) = (0u32, 0u32, 0u32, 0u32);
     let mut tupl = String::new();
+    let mut seen: Vec<&str> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line == "ENDHDR" {
             break;
         }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         let mut parts = line.split_whitespace();
-        match (parts.next(), parts.next()) {
+        let (key, value) = (parts.next(), parts.next());
+        if let Some(key) = key {
+            if matches!(key, "WIDTH" | "HEIGHT" | "DEPTH" | "MAXVAL" | "TUPLTYPE") {
+                if seen.contains(&key) {
+                    return Err(format!("PAM: duplicate {key}"));
+                }
+                seen.push(key);
+            }
+        }
+        match (key, value) {
             (Some("WIDTH"), Some(v)) => w = v.parse().map_err(|_| "PAM: bad WIDTH")?,
             (Some("HEIGHT"), Some(v)) => h = v.parse().map_err(|_| "PAM: bad HEIGHT")?,
             (Some("DEPTH"), Some(v)) => depth = v.parse().map_err(|_| "PAM: bad DEPTH")?,
@@ -579,13 +640,30 @@ pub fn decode_pam(data: &[u8]) -> Result<Image, String> {
     if !(1..=4).contains(&depth) || maxval == 0 || maxval > 65535 {
         return Err(format!("PAM: unsupported DEPTH {depth} / MAXVAL {maxval}"));
     }
-    let _ = tupl; // channel order follows DEPTH convention
+    // TUPLTYPE, when present, must agree with DEPTH: a
+    // DEPTH 3 / TUPLTYPE GRAYSCALE file decoded as RGB is a
+    // silent mis-decode, not a tolerant read.
+    if !tupl.is_empty() {
+        let want = match tupl.as_str() {
+            "BLACKANDWHITE" | "GRAYSCALE" => 1,
+            "BLACKANDWHITE_ALPHA" | "GRAYSCALE_ALPHA" => 2,
+            "RGB" => 3,
+            "RGB_ALPHA" => 4,
+            _ => return Err(format!("PAM: unknown TUPLTYPE {tupl}")),
+        };
+        if want != depth {
+            return Err(format!("PAM: TUPLTYPE {tupl} disagrees with DEPTH {depth}"));
+        }
+    }
     let n = check_dims(w, h, "PAM")?;
     let bytes_per = if maxval > 255 { 2 } else { 1 };
     let need = n * depth as usize * bytes_per;
     let body = data.get(body_at..).ok_or("PAM: truncated body")?;
     if body.len() < need {
         return Err("PAM: truncated body".into());
+    }
+    if body.len() > need {
+        return Err("PAM: trailing bytes after body".into());
     }
     let sample = |i: usize| -> u8 {
         let v = if bytes_per == 2 {
@@ -677,6 +755,9 @@ pub fn decode_pfm(data: &[u8]) -> Result<Image, String> {
     if body.len() < n * channels * 4 {
         return Err("PFM: truncated body".into());
     }
+    if body.len() > n * channels * 4 {
+        return Err("PFM: trailing bytes after body".into());
+    }
     let little = scale < 0.0;
     let gain = scale.abs();
     let sample = |i: usize| -> u8 {
@@ -726,6 +807,9 @@ pub fn decode_farbfeld(data: &[u8]) -> Result<Image, String> {
     let body = &data[16..];
     if body.len() < n * 8 {
         return Err("farbfeld: truncated body".into());
+    }
+    if body.len() > n * 8 {
+        return Err("farbfeld: trailing bytes after body".into());
     }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -928,5 +1012,37 @@ mod tests {
             argb(0x40, 0xff, 0x80, 0x00)
         );
         assert!(decode_farbfeld(&ff[..20]).is_err());
+    }
+
+    #[test]
+    fn hostile_headers_preflight_and_structural_checks() {
+        // QOI header claiming 100 Mpx over a 1-byte body must
+        // refuse before allocating the output.
+        let mut qoi = b"qoif".to_vec();
+        qoi.extend(10_000u32.to_be_bytes());
+        qoi.extend(10_000u32.to_be_bytes());
+        qoi.extend([3, 0, 0xC0]);
+        qoi.extend([0, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(decode_qoi(&qoi).unwrap_err().contains("op stream"));
+        // TGA claiming 2x2 with one pixel of data.
+        assert!(decode_tga(&tga(2, 24, 0x20, &[0, 0, 0])).is_err());
+        // PAM TUPLTYPE/DEPTH disagreement, duplicate key, and
+        // trailing bytes are named errors, not mis-decodes.
+        let mut pam =
+            b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nTUPLTYPE GRAYSCALE\nENDHDR\n".to_vec();
+        pam.extend([1, 2, 3]);
+        assert!(decode_pam(&pam).unwrap_err().contains("TUPLTYPE"));
+        let mut pam2 = b"P7\nWIDTH 1\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nENDHDR\n".to_vec();
+        pam2.extend([7]);
+        assert!(decode_pam(&pam2).unwrap_err().contains("duplicate"));
+        let mut pam3 = b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nENDHDR\n".to_vec();
+        pam3.extend([7, 8]);
+        assert!(decode_pam(&pam3).unwrap_err().contains("trailing"));
+        // farbfeld/PFM trailing bytes likewise.
+        let mut ff = b"farbfeld".to_vec();
+        ff.extend(1u32.to_be_bytes());
+        ff.extend(1u32.to_be_bytes());
+        ff.extend([0xff; 9]);
+        assert!(decode_farbfeld(&ff).is_err());
     }
 }

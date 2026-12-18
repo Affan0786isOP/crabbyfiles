@@ -273,6 +273,14 @@ external dependencies, no telemetry):
   activate/focus/set-text/select commands routed through the
   same activation paths. No real screen reader has verified
   this yet.
+- **Document lint** (`src/lint.rs`, Leap-14; CLI+GUI Leap-15):
+  Writer/Sheets/Slides accessibility + draft-quality findings
+  with score, via agent `lint.plan`, headless
+  `crabby-office --lint <file>` (OOXML/ODF import, own
+  formats, .md/.txt/.csv; `--lint-policy`, `--lint-limit`;
+  exit 1 on error findings) and the in-window Review > Lint
+  panel (Ctrl+L; current surface, modal findings list,
+  read-only).
 - **Agent facade** (`src/agent.rs`): typed actions over the
   three models (summaries, find, cell read/write, append
   paragraph/slide, replace-all, notes), deny-by-default
@@ -288,7 +296,7 @@ external dependencies, no telemetry):
   English/Spanish/German/French with English fallback
   (`CRABBY_OFFICE_LOCALE`, else `LC_ALL`, else `LANG`); wired strings are
   the app subtitles, demo/new status, presenter status,
-  ribbon tabs/groups/buttons/badges (69 chrome labels,
+  ribbon tabs/groups/buttons/badges (70 chrome labels,
   incl. a11y semantic labels) and the Open/Find/Replace/
   unsaved-changes prompt and result statuses (Leap-1).
   Long action-result statuses (save/export/sort/merge

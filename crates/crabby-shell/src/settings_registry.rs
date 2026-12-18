@@ -409,11 +409,18 @@ pub fn category_rows(cat: Category) -> Vec<Row> {
 /// snapshot; headless callers without one keep the honest
 /// bare-snapshot degradation via `category_rows`.
 pub fn category_rows_with_snapshot(cat: Category, snap: &settings::Snapshot) -> Vec<Row> {
-    let cfg = settings::load_config_file();
+    category_rows_with(cat, &settings::load_config_file(), snap)
+}
+
+/// `category_rows_with_snapshot` with the persisted config
+/// injected instead of loaded from disk, so callers that already
+/// hold a config (and tests) get the same dispatched-row overlay
+/// without touching the settings file.
+pub fn category_rows_with(cat: Category, cfg: &Config, snap: &settings::Snapshot) -> Vec<Row> {
     let mut out = Vec::new();
     for page in pages_for_category(cat) {
         out.push(header(page));
-        out.extend(module_rows_with_snapshot(page, &cfg, snap));
+        out.extend(module_rows_with_snapshot(page, cfg, snap));
     }
     out
 }
@@ -1924,6 +1931,32 @@ mod tests {
         assert!(
             matches!(row.kind, RowKind::Choice { selected: 1, .. }),
             "core value from real snapshot must overlay: {:?}",
+            row.kind
+        );
+        assert!(row.desc.contains("core backend"), "{}", row.desc);
+    }
+
+    #[test]
+    fn category_rows_with_injected_config_overlays_dispatched_rows() {
+        // Public composition path (agent facade / search verb):
+        // cfg injected, snapshot plumbed, dispatched ext row
+        // shows the core value, not the stored override or the
+        // model default.
+        let mut cfg = Config::new();
+        cfg.set("bluetooth.enabled", ConfigValue::Bool(false));
+        cfg.set(
+            "ext.devices.bluetooth.enabled",
+            ConfigValue::String("on".into()),
+        );
+        let page = page_for_module("devices").unwrap();
+        let rows = category_rows_with(page.category, &cfg, &settings::Snapshot::default());
+        let row = rows
+            .iter()
+            .find(|r| r.id == "ext.devices.bluetooth.enabled")
+            .expect("devices page renders the dispatched bluetooth row");
+        assert!(
+            matches!(row.kind, RowKind::Toggle { on: false, .. }),
+            "core value (off) wins through category_rows_with: {:?}",
             row.kind
         );
         assert!(row.desc.contains("core backend"), "{}", row.desc);

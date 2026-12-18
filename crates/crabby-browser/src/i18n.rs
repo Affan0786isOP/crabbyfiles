@@ -6,8 +6,10 @@
 //! fall back to English through the catalog chain -- labeled
 //! partial coverage, not a claim of full localization. Arabic
 //! is RTL: the locale direction feeds `SuiteA11y::set_rtl`
-//! (Tab order) and the settings row says so; full mirrored
-//! chrome layout is not done yet.
+//! (Tab order) and, since Leap-16, the shell mirrors the
+//! tab strip, toolbar, bookmarks bar, menu, omnibox and
+//! status bar (see `strip`); internal-page bodies and page
+//! content are not mirrored.
 
 use foundation::i18n::{Locale, MessageCatalog, PluralCategory};
 
@@ -603,6 +605,31 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("perm_reset_all", ["Reset all sites", "Restablecer todos los sitios", "Réinitialiser tous les sites", "Alle Websites zurücksetzen", "إعادة تعيين كل المواقع"]),
     ("perm_saved", ["Site permission saved", "Permiso de sitio guardado", "Autorisation enregistrée", "Website-Berechtigung gespeichert", "تم حفظ إذن الموقع"]),
     ("perm_reset_done", ["Site decisions reset to defaults", "Decisiones de sitios restablecidas", "Décisions des sites réinitialisées", "Website-Entscheidungen zurückgesetzt", "أعيد تعيين قرارات المواقع"]),
+    // Leap-15 chrome editors (reading item + tab group).
+    ("edit", ["Edit", "Editar", "Modifier", "Bearbeiten", "تحرير"]),
+    ("edit_reading_item", ["Edit reading item", "Editar elemento de lectura", "Modifier l'élément de lecture", "Leselisteneintrag bearbeiten", "تحرير عنصر القراءة"]),
+    ("edit_tab_group", ["Edit tab group", "Editar grupo de pestañas", "Modifier le groupe d'onglets", "Tabgruppe bearbeiten", "تحرير مجموعة علامات التبويب"]),
+    ("field_title", ["Title", "Título", "Titre", "Titel", "العنوان"]),
+    ("field_tags", ["Tags (comma separated)", "Etiquetas (separadas por comas)", "Étiquettes (séparées par des virgules)", "Tags (kommagetrennt)", "الوسوم (مفصولة بفواصل)"]),
+    ("field_note", ["Note", "Nota", "Note", "Notiz", "ملاحظة"]),
+    ("field_group_name", ["Group name", "Nombre del grupo", "Nom du groupe", "Gruppenname", "اسم المجموعة"]),
+    ("group_color", ["Group color", "Color del grupo", "Couleur du groupe", "Gruppenfarbe", "لون المجموعة"]),
+    ("save", ["Save", "Guardar", "Enregistrer", "Speichern", "حفظ"]),
+    ("editor_hint", ["Tab moves between fields, Enter saves, Esc cancels", "Tab cambia de campo, Intro guarda, Esc cancela", "Tab change de champ, Entrée enregistre, Échap annule", "Tab wechselt das Feld, Eingabe speichert, Esc bricht ab", "Tab للتنقل بين الحقول، Enter للحفظ، Esc للإلغاء"]),
+    ("sort", ["Sort", "Ordenar", "Trier", "Sortieren", "فرز"]),
+    ("unread_only", ["Unread only", "Solo no leídos", "Non lus uniquement", "Nur ungelesene", "غير المقروء فقط"]),
+    ("all_tags", ["All tags", "Todas las etiquetas", "Toutes les étiquettes", "Alle Tags", "كل الوسوم"]),
+    ("import", ["Import", "Importar", "Importer", "Importieren", "استيراد"]),
+    ("export", ["Export", "Exportar", "Exporter", "Exportieren", "تصدير"]),
+    // Leap-16 drag-to-group / narrow strip / save metadata.
+    ("tab_moved", ["Tab moved", "Pestaña movida", "Onglet déplacé", "Tab verschoben", "تم نقل علامة التبويب"]),
+    ("tab_grouped", ["Tab added to group", "Pestaña añadida al grupo", "Onglet ajouté au groupe", "Tab zur Gruppe hinzugefügt", "أُضيفت علامة التبويب إلى المجموعة"]),
+    ("drag_tab_hint", ["Drag a tab onto a group chip to group it", "Arrastra una pestaña a un grupo para agruparla", "Glissez un onglet sur un groupe pour le grouper", "Tab auf eine Gruppe ziehen, um ihn zu gruppieren", "اسحب علامة تبويب إلى مجموعة لتجميعها"]),
+    ("drop_to_group", ["Drop to add to this group", "Suelta para añadir a este grupo", "Déposez pour ajouter à ce groupe", "Loslassen, um zur Gruppe hinzuzufügen", "أفلت للإضافة إلى هذه المجموعة"]),
+    ("min_read", ["min read", "min de lectura", "min de lecture", "Min. Lesezeit", "دقيقة قراءة"]),
+    ("saved_with_tags", ["Saved to reading list with tags", "Guardado en la lista de lectura con etiquetas", "Enregistré dans la liste de lecture avec étiquettes", "Mit Tags in der Leseliste gespeichert", "تم الحفظ في قائمة القراءة مع الوسوم"]),
+    ("move_tab_left", ["Move tab left", "Mover pestaña a la izquierda", "Déplacer l'onglet à gauche", "Tab nach links verschieben", "نقل علامة التبويب لليسار"]),
+    ("move_tab_right", ["Move tab right", "Mover pestaña a la derecha", "Déplacer l'onglet à droite", "Tab nach rechts verschieben", "نقل علامة التبويب لليمين"]),
 ];
 
 fn catalog() -> MessageCatalog {
@@ -800,6 +827,70 @@ mod tests {
         );
         assert_eq!(tr(&Locale::parse("pt"), "perm_ask"), "Ask");
         for key in ["perm_defaults", "perm_sites", "permissions_note"] {
+            for loc in ["es", "fr", "de", "ar"] {
+                assert_ne!(
+                    tr(&Locale::parse(loc), key),
+                    tr(&Locale::english(), key),
+                    "{key} {loc}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leap15_editor_keys_translate() {
+        assert_eq!(
+            tr(&Locale::parse("es"), "edit_tab_group"),
+            "Editar grupo de pestañas"
+        );
+        assert_eq!(tr(&Locale::parse("de"), "save"), "Speichern");
+        assert_eq!(
+            tr(&Locale::english(), "field_tags"),
+            "Tags (comma separated)"
+        );
+        assert_ne!(
+            tr(&Locale::parse("ar"), "edit_reading_item"),
+            "Edit reading item"
+        );
+        assert_eq!(tr(&Locale::parse("pt"), "import"), "Import");
+        for key in [
+            "edit_reading_item",
+            "field_group_name",
+            "editor_hint",
+            "unread_only",
+        ] {
+            for loc in ["es", "fr", "de", "ar"] {
+                assert_ne!(
+                    tr(&Locale::parse(loc), key),
+                    tr(&Locale::english(), key),
+                    "{key} {loc}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leap16_drag_keys_translate() {
+        assert_eq!(
+            tr(&Locale::parse("es"), "tab_grouped"),
+            "Pestaña añadida al grupo"
+        );
+        assert_eq!(
+            tr(&Locale::parse("de"), "move_tab_left"),
+            "Tab nach links verschieben"
+        );
+        assert_eq!(tr(&Locale::english(), "min_read"), "min read");
+        assert_ne!(
+            tr(&Locale::parse("ar"), "drag_tab_hint"),
+            "Drag a tab onto a group chip to group it"
+        );
+        assert_eq!(tr(&Locale::parse("pt"), "tab_moved"), "Tab moved");
+        for key in [
+            "tab_moved",
+            "drop_to_group",
+            "saved_with_tags",
+            "move_tab_right",
+        ] {
             for loc in ["es", "fr", "de", "ar"] {
                 assert_ne!(
                     tr(&Locale::parse(loc), key),

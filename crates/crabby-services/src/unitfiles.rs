@@ -34,9 +34,80 @@ pub struct UnitFile {
     pub masked: bool,
     pub has_install: bool,
     pub enabled_link: bool,
+    /// [Socket] ListenStream/ListenDatagram/ListenSequentialPacket
+    /// values, prefixed with their directive (`stream:/run/x.sock`).
+    pub socket_listen: Vec<String>,
+    pub socket_accept: Option<bool>,
+    /// Unit a socket/timer/path triggers (`Service=`/`Unit=`), or
+    /// the same-stem `.service` systemd would use by default.
+    pub triggered_unit: String,
+    pub timer_on_calendar: Vec<String>,
+    /// Monotonic timer directives: (directive, timespan text).
+    pub timer_monotonic: Vec<(String, String)>,
+    pub timer_persistent: bool,
+    /// [Path] triggers: (directive, path).
+    pub path_triggers: Vec<(String, String)>,
+    pub also: Vec<String>,
 }
 
 impl UnitFile {
+    pub fn kind(&self) -> crate::units::UnitKind {
+        crate::units::parse_unit_name(&self.id)
+            .map(|n| n.kind)
+            .unwrap_or(crate::units::UnitKind::Unknown)
+    }
+    /// Human summary of what activates this unit, for socket/timer/
+    /// path units; empty for plain services.
+    pub fn activation_summary(&self) -> String {
+        use crate::units::UnitKind;
+        match self.kind() {
+            UnitKind::Socket => format!(
+                "listens on {} -> {}",
+                if self.socket_listen.is_empty() {
+                    "nothing configured".to_string()
+                } else {
+                    self.socket_listen.join(", ")
+                },
+                self.triggered_unit
+            ),
+            UnitKind::Timer => {
+                let mut when: Vec<String> = self
+                    .timer_on_calendar
+                    .iter()
+                    .map(|c| format!("OnCalendar={c}"))
+                    .collect();
+                when.extend(self.timer_monotonic.iter().map(|(k, v)| format!("{k}={v}")));
+                format!(
+                    "{} -> {}{}",
+                    if when.is_empty() {
+                        "no schedule configured".to_string()
+                    } else {
+                        when.join(", ")
+                    },
+                    self.triggered_unit,
+                    if self.timer_persistent {
+                        " (persistent)"
+                    } else {
+                        ""
+                    }
+                )
+            }
+            UnitKind::Path => format!(
+                "watches {} -> {}",
+                if self.path_triggers.is_empty() {
+                    "nothing configured".to_string()
+                } else {
+                    self.path_triggers
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+                self.triggered_unit
+            ),
+            _ => String::new(),
+        }
+    }
     pub fn startup(&self) -> Startup {
         if self.masked {
             Startup::Masked
@@ -179,6 +250,7 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             ("Unit", "Before") => Some(&mut u.before),
             ("Unit", "Conflicts") => Some(&mut u.conflicts),
             ("Install", "WantedBy") => Some(&mut u.wanted_by),
+            ("Install", "Also") => Some(&mut u.also),
             _ => None,
         };
         if let Some(slot) = list_slot {
@@ -198,7 +270,80 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             ("Service", "User") => u.user = sanitize_text(value, 64),
             ("Service", "Type") => u.service_type = sanitize_text(value, 64),
             ("Service", "Restart") => u.restart = sanitize_text(value, 64),
+            ("Socket", "ListenStream")
+            | ("Socket", "ListenDatagram")
+            | ("Socket", "ListenSequentialPacket") => {
+                if value.is_empty() {
+                    u.socket_listen.clear();
+                } else if u.socket_listen.len() < 64 {
+                    let kind = key.trim_start_matches("Listen").to_ascii_lowercase();
+                    u.socket_listen
+                        .push(format!("{kind}:{}", sanitize_text(value, 256)));
+                }
+            }
+            ("Socket", "Accept") => {
+                u.socket_accept = match value.to_ascii_lowercase().as_str() {
+                    "yes" | "true" | "1" => Some(true),
+                    "no" | "false" | "0" => Some(false),
+                    _ => None,
+                }
+            }
+            ("Socket", "Service") | ("Timer", "Unit") | ("Path", "Unit") => {
+                if crate::validate_service_id(value).is_ok() {
+                    u.triggered_unit = value.to_string();
+                }
+            }
+            ("Timer", "OnCalendar") => {
+                if value.is_empty() {
+                    u.timer_on_calendar.clear();
+                } else if u.timer_on_calendar.len() < 64 {
+                    u.timer_on_calendar.push(sanitize_text(value, 256));
+                }
+            }
+            ("Timer", "OnActiveSec")
+            | ("Timer", "OnBootSec")
+            | ("Timer", "OnStartupSec")
+            | ("Timer", "OnUnitActiveSec")
+            | ("Timer", "OnUnitInactiveSec") => {
+                if value.is_empty() {
+                    u.timer_monotonic.retain(|(k, _)| k != key);
+                } else if u.timer_monotonic.len() < 64 {
+                    u.timer_monotonic
+                        .push((key.to_string(), sanitize_text(value, 128)));
+                }
+            }
+            ("Timer", "Persistent") => {
+                u.timer_persistent =
+                    matches!(value.to_ascii_lowercase().as_str(), "yes" | "true" | "1")
+            }
+            ("Path", "PathExists")
+            | ("Path", "PathExistsGlob")
+            | ("Path", "PathChanged")
+            | ("Path", "PathModified")
+            | ("Path", "DirectoryNotEmpty") => {
+                if value.is_empty() {
+                    u.path_triggers.retain(|(k, _)| k != key);
+                } else if u.path_triggers.len() < 64 {
+                    u.path_triggers
+                        .push((key.to_string(), sanitize_text(value, 512)));
+                }
+            }
             _ => {}
+        }
+    }
+    if u.triggered_unit.is_empty() {
+        if let Ok(name) = crate::units::parse_unit_name(id) {
+            if matches!(
+                name.kind,
+                crate::units::UnitKind::Socket
+                    | crate::units::UnitKind::Timer
+                    | crate::units::UnitKind::Path
+            ) {
+                // systemd default: same stem, .service suffix. For a
+                // template socket foo@.socket the service is the
+                // per-connection instance foo@<n>.service.
+                u.triggered_unit = format!("{}.service", name.stem);
+            }
         }
     }
     u
@@ -218,6 +363,14 @@ pub const UNIT_DIRS: [&str; 5] = [
 /// recognised. Template units (`foo@.service`) are skipped: they are
 /// not runnable instances.
 pub fn enumerate_unit_files_in(dirs: &[PathBuf]) -> Vec<UnitFile> {
+    enumerate_unit_files_in_kinds(dirs, false)
+}
+
+/// Like [`enumerate_unit_files_in`], covering `.service`, `.socket`,
+/// `.timer` and `.path` files and template *instances*
+/// (`foo@bar.service`). Bare templates (`foo@.service`) are included
+/// only when `include_templates` is set; they are not runnable.
+pub fn enumerate_unit_files_in_kinds(dirs: &[PathBuf], include_templates: bool) -> Vec<UnitFile> {
     let mut enabled: HashSet<String> = HashSet::new();
     for dir in dirs {
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -244,8 +397,11 @@ pub fn enumerate_unit_files_in(dirs: &[PathBuf]) -> Vec<UnitFile> {
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".service")
-                || name.contains('@')
+            let parsed_kind = crate::units::parse_unit_name(&name).ok();
+            if !parsed_kind
+                .as_ref()
+                .is_some_and(|n| n.kind.is_parsed_file_kind())
+                || (parsed_kind.as_ref().is_some_and(|n| n.is_template) && !include_templates)
                 || seen.contains_key(&name)
                 || seen.len() >= MAX_UNITS
                 || crate::validate_service_id(&name).is_err()
@@ -519,6 +675,80 @@ mod tests {
         assert!(!u.exec_start.contains("hunter2") && !u.exec_start.contains("abc123"));
         assert!(u.exec_start.contains("--port 8080"));
         assert!(!format!("{u:?}").contains("leak"));
+    }
+
+    #[test]
+    fn socket_timer_path_units_parse() {
+        let sock = parse_unit_file(
+            "app.socket",
+            "/x",
+            "[Unit]\nDescription=App socket\n[Socket]\nListenStream=/run/app.sock\nListenDatagram=127.0.0.1:5353\nAccept=yes\n[Install]\nWantedBy=sockets.target\n",
+        );
+        assert_eq!(
+            sock.socket_listen,
+            vec!["stream:/run/app.sock", "datagram:127.0.0.1:5353"]
+        );
+        assert_eq!(sock.socket_accept, Some(true));
+        assert_eq!(sock.triggered_unit, "app.service", "same-stem default");
+        assert!(sock.activation_summary().contains("app.service"));
+
+        let timer = parse_unit_file(
+            "backup.timer",
+            "/x",
+            "[Timer]\nOnCalendar=daily\nOnBootSec=15min\nPersistent=true\nUnit=backup-full.service\n[Install]\nWantedBy=timers.target\nAlso=backup.service\n",
+        );
+        assert_eq!(timer.timer_on_calendar, vec!["daily"]);
+        assert_eq!(
+            timer.timer_monotonic,
+            vec![("OnBootSec".to_string(), "15min".to_string())]
+        );
+        assert!(timer.timer_persistent);
+        assert_eq!(timer.triggered_unit, "backup-full.service");
+        assert_eq!(timer.also, vec!["backup.service"]);
+
+        let path = parse_unit_file(
+            "inbox.path",
+            "/x",
+            "[Path]\nPathChanged=/srv/inbox\nDirectoryNotEmpty=/srv/queue\n",
+        );
+        assert_eq!(path.path_triggers.len(), 2);
+        assert_eq!(path.triggered_unit, "inbox.service");
+
+        // Hostile triggered-unit values are refused, default kept.
+        let evil = parse_unit_file("x.timer", "/x", "[Timer]\nUnit=../../etc/passwd\n");
+        assert_eq!(evil.triggered_unit, "x.service");
+    }
+
+    #[test]
+    fn enumerate_kinds_instances_and_templates() {
+        let base = std::env::temp_dir().join(format!("crabby-svc-kinds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for (name, body) in [
+            ("a.service", "[Service]\nExecStart=/bin/true\n"),
+            ("a.socket", "[Socket]\nListenStream=/run/a.sock\n"),
+            ("a.timer", "[Timer]\nOnCalendar=daily\n"),
+            (
+                "worker@queue1.service",
+                "[Service]\nExecStart=/bin/worker\n",
+            ),
+            ("worker@.service", "[Service]\nExecStart=/bin/worker %i\n"),
+            ("notes.txt", "ignore me"),
+        ] {
+            std::fs::write(base.join(name), body).unwrap();
+        }
+        let units = enumerate_unit_files_in(&[base.clone()]);
+        let ids: Vec<&str> = units.iter().map(|u| u.id.as_str()).collect();
+        assert!(ids.contains(&"a.socket") && ids.contains(&"a.timer"));
+        assert!(
+            ids.contains(&"worker@queue1.service"),
+            "instances listed: {ids:?}"
+        );
+        assert!(!ids.contains(&"worker@.service"), "bare template hidden");
+        assert!(!ids.contains(&"notes.txt"));
+        let with_tpl = enumerate_unit_files_in_kinds(&[base.clone()], true);
+        assert!(with_tpl.iter().any(|u| u.id == "worker@.service"));
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

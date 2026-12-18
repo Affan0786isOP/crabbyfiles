@@ -30,6 +30,7 @@ pub mod association;
 pub mod clipboard_bridge;
 pub mod daemon;
 pub mod detection;
+pub mod drag_drop;
 pub mod exec;
 pub mod gaming;
 pub mod guest_agent;
