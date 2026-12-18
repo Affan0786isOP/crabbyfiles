@@ -46,6 +46,7 @@ use crate::sieve::{
     evaluate_sieve, parse_sieve, rules_to_sieve, validate_sieve, GeneratedSieve, SieveContext,
     SieveTest,
 };
+use crate::threading::{plan_threads_from_messages, ThreadPlan, ThreadingConfig};
 use crate::{
     Address, Attachment, ComposeDraft, FolderKind, MailStore, Message, OutboxEntry, SearchQuery,
 };
@@ -1153,6 +1154,44 @@ impl AgentApi {
         Ok(queue.pending().into_iter().cloned().collect())
     }
 
+    /// Conversation threading plan (Leap-12): reply trees from
+    /// References/In-Reply-To with missing-parent placeholders,
+    /// cycle protection, subject fallback, and unread/flag
+    /// rollups, over one folder or the whole store. Read-only
+    /// and audited; headers/metadata only, never bodies.
+    pub fn plan_conversation_threads(
+        &mut self,
+        folder_id: Option<&str>,
+        config: &ThreadingConfig,
+        now: i64,
+    ) -> Result<ThreadPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "plan_conversation_threads",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let messages: Vec<&Message> = self
+            .store
+            .messages
+            .iter()
+            .filter(|m| folder_id.is_none_or(|f| m.folder_id == f))
+            .collect();
+        let plan = plan_threads_from_messages(&messages, config);
+        self.log(
+            now,
+            "plan_conversation_threads",
+            plan.summary(),
+            true,
+            "read-only plan",
+        );
+        Ok(plan)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1391,6 +1430,13 @@ impl AgentApi {
             info(
                 "plan_deferral",
                 "Plan a snooze/send-later due instant (DST gap/overlap, quiet hours, workdays) with adjustments; nothing queued",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_conversation_threads",
+                "Plan conversation reply trees (References/In-Reply-To, missing-parent placeholders, cycle protection, subject fallback, unread/flag rollups); headers only, nothing moved",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -2725,5 +2771,25 @@ mod tests {
                 "{name} advertised"
             );
         }
+    }
+
+    #[test]
+    fn leap12_threading_verb_is_read_gated() {
+        let (mut api, _account, inbox) = demo_api(AgentPermissions::default());
+        let plan = api
+            .plan_conversation_threads(Some(&inbox), &ThreadingConfig::default(), 1_700_000_100)
+            .unwrap();
+        assert!(!plan.threads.is_empty());
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "plan_conversation_threads" && a.allowed));
+        let (mut denied, _a, _i) = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied
+            .plan_conversation_threads(None, &ThreadingConfig::default(), 1_700_000_100)
+            .is_err());
     }
 }

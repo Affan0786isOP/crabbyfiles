@@ -41,6 +41,10 @@
 //! Library facade only, not a network service or
 //! MCP endpoint; see README.
 
+use crate::availability::{
+    availability_events_from_store_assuming_utc, plan_availability, AvailabilityConfig,
+    AvailabilityPlan,
+};
 use crate::conflict_planner::{
     audit_conflicts, day_loads, planner_events_from_store, suggest_resolutions, ConflictAudit,
     ConflictPlannerConfig, DayLoad, ResolutionSuggestion,
@@ -1323,6 +1327,57 @@ impl AgentApi {
         }
     }
 
+    /// Free/busy availability plan (Leap-12) over the store's
+    /// occurrences in the config horizon (stored times read as
+    /// UTC, the scheduling convention): working windows in the
+    /// config zone, buffer-expanded merged busy blocks, and
+    /// ranked slots. Read-only and audited; times only, no
+    /// titles, so no details grant is needed. Declined state
+    /// is not stored per occurrence (see `availability`).
+    pub fn plan_availability(
+        &mut self,
+        config: &AvailabilityConfig,
+        now: i64,
+    ) -> Result<AvailabilityPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "plan_availability",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let events = availability_events_from_store_assuming_utc(
+            &self.store,
+            config.horizon_start,
+            config.horizon_end,
+        );
+        match plan_availability(&events, config) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "plan_availability",
+                    plan.summary(),
+                    true,
+                    "read-only plan",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "plan_availability",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1442,6 +1497,13 @@ impl AgentApi {
             info(
                 "suggest_conflict_resolutions",
                 "Ranked move/shrink/decline plans for one conflicted occurrence; planning only, applying is update_event",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_availability",
+                "Plan ranked free/busy availability slots (working windows, buffers, all-day/tentative treatment) over the store; times only, nothing booked",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -2212,7 +2274,7 @@ mod tests {
         assert!(find("health").allowed && !find("health").requires_confirmation);
         assert!(find("upcoming_reminders").allowed);
         assert!(!find("create_calendar").allowed && find("create_calendar").requires_confirmation);
-        assert_eq!(actions.len(), 25); // +Leap-9 scheduling, +Leap-11 conflict planner
+        assert_eq!(actions.len(), 26); // +Leap-9 scheduling, +Leap-11 conflict planner, +Leap-12 availability
     }
 
     #[test]
@@ -2797,5 +2859,30 @@ mod tests {
                 "{name} missing from actions"
             );
         }
+    }
+
+    #[test]
+    fn leap12_availability_verb_is_read_gated() {
+        use crate::datetime::TimeZone;
+        let mut api = demo_api(AgentPermissions::default());
+        let config = AvailabilityConfig::new(
+            at(2026, 12, 21, 0, 0),
+            at(2026, 12, 26, 0, 0),
+            TimeZone::utc(),
+        );
+        let plan = api.plan_availability(&config, 1_797_595_200).unwrap();
+        assert_eq!(plan.report.working_windows, 5);
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "plan_availability" && a.allowed));
+        let mut denied = AgentApi::new(
+            CalendarStore::default(),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.plan_availability(&config, 1_797_595_200).is_err());
     }
 }

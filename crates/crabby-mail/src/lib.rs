@@ -129,6 +129,7 @@ pub use filter_rules::{
     MAX_FILTER_RULES, MAX_FORWARD_RECIPIENTS, MAX_PATTERN_CHARS, MAX_RULE_SET_JSON_BYTES,
 };
 pub mod search_index;
+pub mod threading;
 pub use conversation::{
     apply_conversation_plan, classify_focus, plan_conversation_action, sender_volume,
     split_focused, summarize_conversations, thread_key, ConversationAction, ConversationPlan,
@@ -137,6 +138,14 @@ pub use conversation::{
 pub use search_index::{
     parse_query, preview_rules, tokenize, Clause, ClauseKind, Filter, IndexField, ParsedQuery,
     RulePreview, SearchHit, SearchIndex,
+};
+pub use threading::{
+    canonical_address, canonical_message_id, normalize_thread_subject, plan_threads,
+    plan_threads_from_messages, sanitize_participant, subject_has_reply_prefix, LinkKind,
+    PlannedThread, ThreadInput, ThreadNode, ThreadParticipant, ThreadPlan, ThreadingConfig,
+    ThreadingReport, MAX_MESSAGE_ID_BYTES, MAX_PARTICIPANT_NAME_CHARS, MAX_REFERENCES_PER_MESSAGE,
+    MAX_THREAD_DEPTH, MAX_THREAD_MESSAGES, MAX_THREAD_PARTICIPANTS, MAX_THREAD_SIZE,
+    MAX_THREAD_SUBJECT_CHARS,
 };
 
 pub use i18n::{folder_label, tr, Locale};

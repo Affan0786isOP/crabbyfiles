@@ -20,6 +20,15 @@
 //! [`sync_session`].
 
 pub mod agent;
+pub mod availability;
+pub use availability::{
+    availability_events_from_store_assuming_utc, merge_time_spans, plan_availability,
+    AvailabilityConfig, AvailabilityError, AvailabilityEvent, AvailabilityPlan, AvailabilityReport,
+    AvailabilitySlot, AvailabilityStatus, DailyWindow, SlotRank, TimeSpan,
+    MAX_AVAILABILITY_BUFFER_MINUTES, MAX_AVAILABILITY_CANDIDATES,
+    MAX_AVAILABILITY_DURATION_MINUTES, MAX_AVAILABILITY_EVENTS, MAX_AVAILABILITY_HORIZON_DAYS,
+    MAX_AVAILABILITY_SLOTS, MAX_DAILY_WINDOWS,
+};
 pub mod caldav;
 pub mod caldav_sync;
 pub mod conflict_planner;
