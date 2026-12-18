@@ -211,6 +211,36 @@ The facade is wired into the suite agent bus (`crabby-agent`
 notes section, including history and organize verbs); it is not
 a network service or MCP endpoint.
 
+## Hardening (Leap-4 shared/security)
+
+- Every file read is bounded and race-safe: capped reads open
+  `O_NONBLOCK` (a swapped-in FIFO cannot block) and, where
+  symlinks are refused (import markdown, attachment
+  sources/destinations, sync manifest/blobs/state),
+  `O_NOFOLLOW`, with an fstat re-check on the opened handle.
+  The user-chosen `--store` path still follows symlinks.
+  Saves are atomic unique-temp `create_new` 0600 + fsync +
+  rename, and a save that would produce a store the loader
+  rejects (oversized title/body/tag from any mutation path)
+  is refused with the existing file untouched.
+- Aggregate budgets, not just per-file caps: import, export
+  and folder-sync attachment copies (10k files / 1 GiB), sync
+  pull blob bytes (128 MiB, refused before anything applies).
+  Over-budget attachments are reported missing, never silently
+  dropped or overwritten. Sync saves the store before
+  advancing sync state.
+- Hostile markdown/search complexity: inline delimiter lookup
+  is position-indexed, inline nesting is depth-capped (32),
+  table width is capped (64 columns, wider degrades to
+  paragraph text), wiki-link parsing is indexed, and search
+  queries are bounded (8 KiB / 128 clauses / 32-token
+  phrases; input past the bounds is ignored).
+- Agent facade: control-verb inputs are capped at the store
+  format's field caps (refused + audited, so an agent cannot
+  create an unloadable store), audit retention is capped
+  (1,000 entries, details truncated), and full-text search
+  audits query length only, never query text.
+
 ## Not yet (honest stubs)
 
 - Reminders do not fire while the app is closed (no daemon /

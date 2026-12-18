@@ -47,6 +47,20 @@ pub const MAX_RESULTS: usize = 200;
 /// body characters, so one call cannot dump the whole library.
 pub const MAX_EXPORT_NOTES: usize = 200;
 pub const MAX_EXPORT_CHARS: usize = 512 * 1024;
+/// Input caps for control verbs, mirroring the store format's
+/// field caps (`persist`): an agent must not be able to create
+/// a note/notebook/tag/label the store would refuse to reload,
+/// or grow memory/store without bound one verb at a time.
+pub const MAX_TITLE_BYTES: usize = 4_096;
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_TAG_BYTES: usize = 4_096;
+pub const MAX_TAGS_PER_NOTE: usize = 256;
+pub const MAX_NAME_BYTES: usize = 4_096;
+/// Audit retention: oldest entries drop past this many, and
+/// each detail is truncated, so a verb loop cannot grow the
+/// audit trail (or echo unbounded titles/queries) forever.
+pub const MAX_AUDIT_ENTRIES: usize = 1_000;
+const MAX_AUDIT_DETAIL_CHARS: usize = 512;
 
 /// Shared suite types (crabby-agent-types), re-exported under the
 /// historical names. The body grant is the shared
@@ -122,8 +136,44 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        let detail = if detail.chars().count() > MAX_AUDIT_DETAIL_CHARS {
+            let mut cut: String = detail.chars().take(MAX_AUDIT_DETAIL_CHARS).collect();
+            cut.push_str("...[truncated]");
+            cut
+        } else {
+            detail
+        };
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            let excess = self.audit.len() + 1 - MAX_AUDIT_ENTRIES;
+            self.audit.drain(..excess);
+        }
         self.audit
             .push(AuditEntry::new(now, action, detail, ok, undo));
+    }
+
+    /// Refuse (audited) a control-verb input past its cap.
+    fn check_input(
+        &mut self,
+        action: &str,
+        now: i64,
+        what: &str,
+        value: &str,
+        max: usize,
+    ) -> Result<(), String> {
+        if value.len() > max {
+            self.log(
+                now,
+                action,
+                format!(
+                    "refused: {what} is {} bytes, over the {max}-byte cap",
+                    value.len()
+                ),
+                false,
+                "no state changed",
+            );
+            return Err(format!("{what} exceeds {max} bytes"));
+        }
+        Ok(())
     }
 
     fn read_gate(&self) -> Result<(), String> {
@@ -205,7 +255,11 @@ impl AgentApi {
             self.log(
                 now,
                 "search_notes",
-                format!("full-text search {query:?}: {} notes returned", hits.len()),
+                format!(
+                    "full-text search ({} bytes): {} notes returned",
+                    query.len(),
+                    hits.len()
+                ),
                 true,
                 "read-only",
             );
@@ -700,6 +754,8 @@ impl AgentApi {
         now: i64,
     ) -> Result<Id, String> {
         self.gate("create_note", confirmed, now)?;
+        self.check_input("create_note", now, "title", title, MAX_TITLE_BYTES)?;
+        self.check_input("create_note", now, "body", body, MAX_BODY_BYTES)?;
         if let Some(nb) = notebook_id {
             if self.store.notebook(nb).is_none() {
                 self.log(
@@ -732,6 +788,12 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("update_note", confirmed, now)?;
+        if let Some(t) = title {
+            self.check_input("update_note", now, "title", t, MAX_TITLE_BYTES)?;
+        }
+        if let Some(b) = body {
+            self.check_input("update_note", now, "body", b, MAX_BODY_BYTES)?;
+        }
         let Some(before) = self.store.note(id).cloned() else {
             self.log(
                 now,
@@ -790,6 +852,21 @@ impl AgentApi {
 
     pub fn add_tag(&mut self, id: Id, tag: &str, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("add_tag", confirmed, now)?;
+        self.check_input("add_tag", now, "tag", tag, MAX_TAG_BYTES)?;
+        if self
+            .store
+            .note(id)
+            .is_some_and(|n| n.tags.len() >= MAX_TAGS_PER_NOTE)
+        {
+            self.log(
+                now,
+                "add_tag",
+                format!("refused: note {id} already has {MAX_TAGS_PER_NOTE} tags"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("note already has {MAX_TAGS_PER_NOTE} tags"));
+        }
         let title = self.title_of(id);
         if self.store.add_tag(id, tag, now) {
             self.log(
@@ -820,6 +897,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("remove_tag", confirmed, now)?;
+        self.check_input("remove_tag", now, "tag", tag, MAX_TAG_BYTES)?;
         let title = self.title_of(id);
         if self.store.remove_tag(id, tag, now) {
             self.log(
@@ -952,6 +1030,13 @@ impl AgentApi {
 
     pub fn create_notebook(&mut self, name: &str, confirmed: bool, now: i64) -> Result<Id, String> {
         self.gate("create_notebook", confirmed, now)?;
+        self.check_input(
+            "create_notebook",
+            now,
+            "notebook name",
+            name,
+            MAX_NAME_BYTES,
+        )?;
         if name.trim().is_empty() {
             self.log(
                 now,
@@ -981,6 +1066,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("rename_notebook", confirmed, now)?;
+        self.check_input(
+            "rename_notebook",
+            now,
+            "notebook name",
+            name,
+            MAX_NAME_BYTES,
+        )?;
         let before = self
             .store
             .notebook(id)
@@ -1159,6 +1251,9 @@ impl AgentApi {
         now: i64,
     ) -> Result<Option<Id>, String> {
         self.gate("snapshot_revision", confirmed, now)?;
+        if let Some(l) = label {
+            self.check_input("snapshot_revision", now, "label", l, MAX_NAME_BYTES)?;
+        }
         let Some(note) = self.store.note(note_id).cloned() else {
             self.log(
                 now,
@@ -1405,6 +1500,8 @@ impl AgentApi {
         now: i64,
     ) -> Result<TagChangeReport, String> {
         self.gate("rename_tag", confirmed, now)?;
+        self.check_input("rename_tag", now, "tag", old, MAX_TAG_BYTES)?;
+        self.check_input("rename_tag", now, "tag", new, MAX_TAG_BYTES)?;
         let report = self.store.rename_tag(old, new, now);
         let ok = report.notes_changed > 0;
         self.log(
@@ -1435,6 +1532,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<TagChangeReport, String> {
         self.gate("delete_tag", confirmed, now)?;
+        self.check_input("delete_tag", now, "tag", tag, MAX_TAG_BYTES)?;
         let report = self.store.delete_tag(tag, now);
         let ok = report.notes_changed > 0;
         self.log(
@@ -1573,6 +1671,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<Id, String> {
         self.gate("create_from_template", confirmed, now)?;
+        self.check_input(
+            "create_from_template",
+            now,
+            "date label",
+            date_label,
+            MAX_TITLE_BYTES,
+        )?;
         let Some(template) = NoteTemplate::parse(template) else {
             self.log(
                 now,
@@ -1796,6 +1901,62 @@ mod tests {
 
     fn demo_api(perms: AgentPermissions) -> AgentApi {
         AgentApi::new(demo_store(1_700_000_000), perms)
+    }
+
+    #[test]
+    fn oversized_agent_inputs_are_refused_and_audited() {
+        let mut api = AgentApi::new(
+            demo_store(1_700_000_000),
+            AgentPermissions {
+                can_read: true,
+                can_read_sensitive: true,
+                can_control: true,
+                require_confirmation: false,
+            },
+        );
+        let now = 1_700_000_100;
+        let big_title = "t".repeat(MAX_TITLE_BYTES + 1);
+        assert!(api.create_note(&big_title, "b", None, true, now).is_err());
+        let big_body = "b".repeat(MAX_BODY_BYTES + 1);
+        assert!(api.create_note("ok", &big_body, None, true, now).is_err());
+        assert!(api.create_notebook(&big_title, true, now).is_err());
+        let id = api.create_note("ok", "b", None, true, now).unwrap();
+        assert!(api
+            .update_note(id, Some(&big_title), None, true, now)
+            .is_err());
+        assert!(api.add_tag(id, &big_title, true, now).is_err());
+        assert!(api
+            .snapshot_revision(id, Some(&big_title), true, now)
+            .is_err());
+        // Refusals are audited; the note is untouched and the
+        // store still round-trips through the persist caps.
+        assert!(api.audit().iter().any(|e| !e.ok));
+        assert_eq!(api.store.note(id).unwrap().title, "ok");
+        let text = crate::persist::serialize_store(&api.store);
+        assert!(crate::persist::deserialize_store(&text).is_ok());
+    }
+
+    #[test]
+    fn audit_trail_is_bounded() {
+        let mut api = AgentApi::new(
+            demo_store(1_700_000_000),
+            AgentPermissions {
+                can_read: true,
+                can_read_sensitive: true,
+                can_control: true,
+                require_confirmation: false,
+            },
+        );
+        for i in 0..(MAX_AUDIT_ENTRIES + 25) {
+            let _ = api.search_notes(&format!("zebra{i}"), 1_700_000_100);
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| e.detail.chars().count() <= MAX_AUDIT_DETAIL_CHARS + 16));
+        // Search audit carries length, never the query text.
+        assert!(api.audit().iter().all(|e| !e.detail.contains("zebra")));
     }
 
     #[test]

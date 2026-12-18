@@ -324,14 +324,43 @@ impl ParsedQuery {
     }
 }
 
+/// Hostile-query bounds: each term scans the posting lists, so
+/// an unbounded query (agent-supplied, or pasted) is a CPU
+/// multiplier. Only the first [`MAX_QUERY_BYTES`] bytes and
+/// [`MAX_QUERY_CLAUSES`] clauses are honoured; phrase length is
+/// capped so phrase matching stays linear-ish in token count.
+pub const MAX_QUERY_BYTES: usize = 8 * 1024;
+pub const MAX_QUERY_CLAUSES: usize = 128;
+const MAX_PHRASE_TOKENS: usize = 32;
+
+fn clause_count(p: &ParsedQuery) -> usize {
+    p.terms.len()
+        + p.phrases.len()
+        + p.tag_filters.len()
+        + p.excluded_terms.len()
+        + p.excluded_phrases.len()
+        + p.excluded_tags.len()
+        + p.field_filters.len()
+        + p.excluded_field_filters.len()
+}
+
 /// Parse `query` into terms / phrases / tag filters / exclusions.
 /// A one-token phrase degrades to a plain term; empty phrases and
-/// a lone `-` are ignored.
+/// a lone `-` are ignored. Input past the bounds above is ignored.
 pub fn parse_query(query: &str) -> ParsedQuery {
+    let query = if query.len() > MAX_QUERY_BYTES {
+        let mut end = MAX_QUERY_BYTES;
+        while !query.is_char_boundary(end) {
+            end -= 1;
+        }
+        &query[..end]
+    } else {
+        query
+    };
     let mut parsed = ParsedQuery::default();
     let chars: Vec<char> = query.chars().collect();
     let mut i = 0;
-    while i < chars.len() {
+    while i < chars.len() && clause_count(&parsed) < MAX_QUERY_CLAUSES {
         while i < chars.len() && chars[i].is_whitespace() {
             i += 1;
         }
@@ -353,7 +382,8 @@ pub fn parse_query(query: &str) -> ParsedQuery {
             if i < chars.len() {
                 i += 1; // closing quote
             }
-            let tokens = tokenize(&phrase);
+            let mut tokens = tokenize(&phrase);
+            tokens.truncate(MAX_PHRASE_TOKENS);
             match tokens.len() {
                 0 => {}
                 1 if excluded => parsed.excluded_terms.push(tokens[0].clone()),
@@ -393,10 +423,17 @@ pub fn parse_query(query: &str) -> ParsedQuery {
                 } else {
                     parsed.field_filters.push(filter);
                 }
-            } else if excluded {
-                parsed.excluded_terms.extend(tokenize(&raw));
             } else {
-                parsed.terms.extend(tokenize(&raw));
+                // One raw token can tokenise into many terms
+                // (`a-a-a-...`); cap the expansion too.
+                let room = MAX_QUERY_CLAUSES.saturating_sub(clause_count(&parsed));
+                let mut tokens = tokenize(&raw);
+                tokens.truncate(room);
+                if excluded {
+                    parsed.excluded_terms.extend(tokens);
+                } else {
+                    parsed.terms.extend(tokens);
+                }
             }
         }
     }
@@ -727,6 +764,22 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn hostile_query_is_bounded() {
+        let q = "term ".repeat(10_000);
+        let parsed = parse_query(&q);
+        assert!(parsed.terms.len() <= MAX_QUERY_CLAUSES);
+        let q = "a-".repeat(4_000);
+        assert!(parse_query(&q).terms.len() <= MAX_QUERY_CLAUSES);
+        let phrase = format!("\"{}\"", "word ".repeat(500));
+        let parsed = parse_query(&phrase);
+        assert_eq!(parsed.phrases.len(), 1);
+        assert!(parsed.phrases[0].len() <= MAX_PHRASE_TOKENS);
+        // Multibyte input straddling the byte cap must not panic.
+        let q = "\u{1f980}".repeat(4_000);
+        let _ = parse_query(&q);
+    }
+
     fn title_beats_body_and_prefix_matches() {
         let (s, a, b, _) = seeded();
         let index = SearchIndex::build(&s);
