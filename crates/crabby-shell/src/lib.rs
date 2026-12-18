@@ -52,6 +52,7 @@ pub use suite::{
     resolve_launch_program, suite_app_by_exec, suite_app_by_id, suite_listing, AppSource,
     LauncherApp, LauncherFilter, SuiteApp, SuiteCategory, SuiteIcon, SUITE_APPS,
 };
+pub mod workspace_layouts;
 pub mod workspaces;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

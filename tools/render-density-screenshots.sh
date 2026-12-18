@@ -4,6 +4,10 @@
 # into screenshots/density/<theme>/<preset>-<scene>.png.
 # Headless shell renderer; requires python3 + Pillow (PPM->PNG).
 set -eu
+if [ $# -ne 0 ]; then
+  echo "usage: render-density-screenshots.sh (no arguments)" >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build -q -p crabby-shell

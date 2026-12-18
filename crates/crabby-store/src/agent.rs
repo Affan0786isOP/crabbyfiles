@@ -38,7 +38,7 @@
 
 use std::path::Path;
 
-use crate::channels::Channel;
+use crate::channels::{Channel, UpdatePolicy, VersionHistory};
 use crate::deps::{
     merge_relations, relations_from_manifest, resolve_install, signed_install_blockers,
     AppRelations, ResolutionPlan,
@@ -46,6 +46,10 @@ use crate::deps::{
 use crate::schedule::{
     probe_real_host_conditions, AutoUpdatePolicy, DeviceConditions, HostProbe, PendingUpdate,
     QueuePlan,
+};
+use crate::update_plan::{
+    build_update_plan, channel_switch_report, plan_rollback_detailed, ChannelSwitchReport,
+    DetailedRollbackPlan, MigrationFlags, RetentionPolicy, RollbackRequest, UpdatePlan,
 };
 use crate::{
     apply_update_offers, assess_manifest_freshness, build_install_plan, builtin_catalog,
@@ -721,6 +725,209 @@ impl AgentApi {
         Ok(plan)
     }
 
+    /// Unified update plan (Leap-10): channel/pin/skip/hold/
+    /// rollout policy, downgrade guard, and the signed
+    /// depends/conflicts gate composed over the last verified
+    /// manifest, with a confirmation fingerprint. Plan only:
+    /// downloads and installs nothing. With no verified
+    /// manifest the plan carries that blocker instead of
+    /// simulating. A policy with no device id inherits the
+    /// host-configured one so partial waves bucket identically
+    /// to `update_offers`. Read-only; audited.
+    pub fn update_plan(
+        &mut self,
+        policy: &UpdatePolicy,
+        caller_relations: &[AppRelations],
+        now: i64,
+    ) -> Result<UpdatePlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "update_plan",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        if caller_relations.len() > crate::deps::MAX_RELATIONS {
+            self.log(
+                now,
+                "update_plan",
+                format!("refused: {} relation rows over cap", caller_relations.len()),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "too many relation rows (max {})",
+                crate::deps::MAX_RELATIONS
+            ));
+        }
+        let installed: Vec<(String, crate::Version)> = self
+            .store
+            .installed()
+            .into_iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
+        let mut policy = policy.clone();
+        if policy.device_id.is_empty() {
+            policy.device_id = self.device_id.clone();
+        }
+        let plan = build_update_plan(
+            &installed,
+            self.verified_manifest.as_ref(),
+            self.verified_manifest.is_some(),
+            &policy,
+            caller_relations,
+            now,
+        );
+        self.log(
+            now,
+            "update_plan",
+            format!("channel {}: {}", plan.channel, plan.summary()),
+            plan.can_proceed(),
+            "plan only; nothing downloaded or installed",
+        );
+        Ok(plan)
+    }
+
+    /// Channel-switch impact report (Leap-10): what moving
+    /// this device from its expected channel to `to_channel`
+    /// means per installed app. Target latest versions come
+    /// only from the verified manifest, and only when it is
+    /// actually for the target channel; otherwise the target
+    /// is honestly unknown. Never plans a downgrade.
+    /// Read-only; audited.
+    pub fn channel_switch_impact(
+        &mut self,
+        to_channel: &str,
+        now: i64,
+    ) -> Result<ChannelSwitchReport, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "channel_switch_impact",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        if to_channel.is_empty()
+            || to_channel.chars().count() > 64
+            || !to_channel
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!("malformed channel name {to_channel:?}"));
+        }
+        let from = Channel::parse(&self.expected_channel);
+        let to = Channel::parse(to_channel);
+        let installed: Vec<(String, crate::Version)> = self
+            .store
+            .installed()
+            .into_iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
+        // Only a verified manifest for the target channel can
+        // name its latest versions; any other manifest means
+        // the target is unknown, not mismatched.
+        let target_manifest = self
+            .verified_manifest
+            .as_ref()
+            .filter(|m| Channel::parse(&m.channel) == to);
+        let report = channel_switch_report(&from, &to, &installed, target_manifest);
+        self.log(
+            now,
+            "channel_switch_impact",
+            report.summary(),
+            report.blockers.is_empty(),
+            "report only; channel unchanged",
+        );
+        Ok(report)
+    }
+
+    /// Detailed rollback preview (Leap-10): signed-manifest,
+    /// consent, revocation, retention, and data-migration
+    /// gates plus a confirmation fingerprint, for rolling
+    /// `app_id` back to `target`. Preview only: downloads and
+    /// installs nothing, and the fingerprint binds the exact
+    /// plan a later confirmed execution must match. History is
+    /// host state this facade does not hold, so retention is
+    /// planned over an empty history and `target_retained`
+    /// honestly reports re-download from the signed manifest.
+    /// Read-only; audited.
+    pub fn rollback_preview(
+        &mut self,
+        app_id: &str,
+        target: &str,
+        migration: MigrationFlags,
+        user_confirmed: bool,
+        data_risk_acknowledged: bool,
+        now: i64,
+    ) -> Result<DetailedRollbackPlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "rollback_preview",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let installed = self
+            .store
+            .installed()
+            .into_iter()
+            .find(|(id, _)| id.as_str() == app_id)
+            .map(|(_, v)| v.clone())
+            .ok_or_else(|| format!("{app_id} is not installed; nothing to roll back"))?;
+        let target = crate::Version::parse(target)
+            .ok_or_else(|| format!("malformed target version {target:?}"))?;
+        let manifest = self.verified_manifest.as_ref().ok_or_else(|| {
+            "no verified manifest loaded; rollback targets are never fetched from unsigned sources".to_string()
+        })?;
+        let history = VersionHistory::default();
+        let request = RollbackRequest {
+            app_id,
+            installed: &installed,
+            target: &target,
+            history: &history,
+            retention: RetentionPolicy::default(),
+            migration,
+            user_confirmed,
+            data_risk_acknowledged,
+            now_unix: now,
+        };
+        let channel = Channel::parse(&self.expected_channel);
+        match plan_rollback_detailed(&request, manifest, true, &channel) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "rollback_preview",
+                    format!(
+                        "{} v{} -> v{} fingerprint {}",
+                        app_id, plan.base.from, plan.base.to, plan.confirmation_fingerprint
+                    ),
+                    true,
+                    "preview only; nothing downloaded or installed",
+                );
+                Ok(plan)
+            }
+            Err(refusal) => {
+                self.log(
+                    now,
+                    "rollback_preview",
+                    format!("refused: {}", refusal.label()),
+                    false,
+                    "no state changed",
+                );
+                Err(refusal.label())
+            }
+        }
+    }
+
     /// Probe real host device conditions (Leap-7): Linux sysfs
     /// power-supply/net facts for the scheduling planner, with
     /// unknowable fields named unknown instead of guessed.
@@ -854,6 +1061,27 @@ impl AgentApi {
             mk(
                 "resolve_plan",
                 "Dependency/conflict resolution over signed manifest relations plus caller additions (plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "update_plan",
+                "Unified update plan: channel/rollout policy, downgrade guard, depends/conflicts gate, confirmation fingerprint (plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "channel_switch_impact",
+                "Per-app impact of switching update channel (never downgrades; report only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "rollback_preview",
+                "Detailed rollback plan with retention/migration gates and confirmation fingerprint (preview only)",
                 self.permissions.can_read,
                 false,
                 read_reason,
@@ -2112,6 +2340,112 @@ mod tests {
         assert_eq!(ids, vec!["com.crabbyfiles.store", "com.crabbyfiles.files"]);
         api.install("com.crabbyfiles.files", ARTIFACT, true, now + 5)
             .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap10_update_plan_switch_and_rollback_verbs() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-leap10-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let mut api = AgentApi::new(
+            Some(pubkey),
+            "stable",
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        api.store
+            .set_installed("com.crabbyfiles.files", Version::parse("0.1.3").unwrap());
+        let policy = UpdatePolicy::default();
+        // No verified manifest: blocker, no simulated plan;
+        // rollback refuses unsigned targets.
+        let plan = api.update_plan(&policy, &[], 100).unwrap();
+        assert!(!plan.can_proceed() && plan.steps.is_empty());
+        assert!(plan.blockers[0].contains("no verified manifest"));
+        let err = api
+            .rollback_preview(
+                "com.crabbyfiles.files",
+                "0.1.2",
+                MigrationFlags::default(),
+                true,
+                true,
+                100,
+            )
+            .unwrap_err();
+        assert!(err.contains("unsigned"), "{err}");
+
+        let good = manifest_file(&dir, "2026-12-16T00:00:00Z", "stable");
+        api.load_manifest(&good, true, 1_797_379_200 + 300).unwrap();
+        let plan = api.update_plan(&policy, &[], 1_797_379_200 + 301).unwrap();
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].to_version, Version::parse("0.1.4").unwrap());
+        assert!(crate::verify_update_confirmation(
+            &plan,
+            &plan.confirmation_fingerprint
+        ));
+
+        // Stable -> beta: more frequent offers, no downgrade,
+        // target latest unknown (verified manifest is stable).
+        let report = api
+            .channel_switch_impact("beta", 1_797_379_200 + 302)
+            .unwrap();
+        assert_eq!(report.more_frequent, 1);
+        assert!(report.blockers.is_empty());
+        assert!(api.channel_switch_impact("../beta", 0).is_err());
+
+        // Rollback preview onto the signed 0.1.4 from 0.1.5.
+        api.store
+            .set_installed("com.crabbyfiles.files", Version::parse("0.1.5").unwrap());
+        let err = api
+            .rollback_preview(
+                "com.crabbyfiles.files",
+                "0.1.4",
+                MigrationFlags::default(),
+                false,
+                true,
+                1_797_379_200 + 303,
+            )
+            .unwrap_err();
+        assert!(err.contains("confirmation"), "{err}");
+        let preview = api
+            .rollback_preview(
+                "com.crabbyfiles.files",
+                "0.1.4",
+                MigrationFlags::default(),
+                true,
+                true,
+                1_797_379_200 + 304,
+            )
+            .unwrap();
+        assert!(!preview.target_retained);
+        assert!(crate::verify_rollback_confirmation(
+            &preview,
+            &preview.confirmation_fingerprint
+        ));
+        // Preview changed no state.
+        assert_eq!(
+            api.installed().unwrap(),
+            vec![("com.crabbyfiles.files".to_string(), "0.1.5".to_string())]
+        );
+        for name in ["update_plan", "channel_switch_impact", "rollback_preview"] {
+            assert!(
+                api.actions()
+                    .iter()
+                    .any(|a| a.name == name && a.allowed && !a.requires_confirmation),
+                "{name}"
+            );
+            assert!(
+                api.audit().iter().any(|e| e.action == name),
+                "{name} audited"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,12 +36,23 @@
 //! with import always confirmation-gated and export audited
 //! as a bulk read. There is no way to read cookie/cache/storage
 //! contents (counts only; values are never exposed).
+//! Session snapshots (Leap-10): listing is counts/metadata
+//! only (snapshot URLs are history); capturing the current
+//! session is an ordinary control action; restoring or
+//! discarding a snapshot always requires explicit
+//! confirmation. Agent restore merges tabs into the live
+//! session, dedupes against already-open tabs, and never
+//! restores private, `file:`/`data:`/script, or form state.
 //! Library facade only, not a network service or MCP endpoint;
 //! see README.
 
 use crate::library::{Bookmark, Bookmarks, Download, Downloads, History, HistoryEntry};
 use crate::permissions::{Decision, PermissionKind, SitePermissions};
 use crate::reading_list::{ReadingItem, ReadingList};
+use crate::restore::{
+    capture_snapshot, DedupeMode, RestoreSelection, RetentionPolicy, SnapshotStore,
+    SnapshotTrigger, WindowCapture,
+};
 use crate::session::{GroupColor, LoadState, NavEntry, Session};
 use crate::tools::{
     apply_clear, suggestions_with_reading, ClearReport, ClearSelection, DataStores,
@@ -98,6 +109,8 @@ pub struct BrowserHealth {
     pub bookmarks: usize,
     pub reading_items: usize,
     pub reading_unread: usize,
+    pub session_snapshots: usize,
+    pub snapshot_tabs: usize,
     pub permission_sites: usize,
     pub permission_entries: usize,
     pub downloads_total: usize,
@@ -197,6 +210,35 @@ pub struct TabGroupView {
     pub member_indices: Vec<usize>,
 }
 
+/// What an agent sees of one session snapshot (Leap-10):
+/// counts and metadata only. Snapshot URLs/titles are
+/// browsing history and are never listed here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotView {
+    pub id: u64,
+    pub created_unix: i64,
+    pub trigger: &'static str,
+    pub clean_shutdown: bool,
+    pub windows: usize,
+    pub tabs: usize,
+    pub tab_groups: usize,
+}
+
+/// Outcome of an agent session restore: counts only, with
+/// every skipped tab accounted for by reason.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoreSummaryView {
+    pub snapshot_id: u64,
+    pub windows: usize,
+    pub tabs_opened: usize,
+    pub groups_created: usize,
+    pub skipped_duplicate: usize,
+    pub skipped_already_open: usize,
+    pub skipped_unsafe_url: usize,
+    pub skipped_private: usize,
+    pub skipped_other: usize,
+}
+
 pub struct AgentApi {
     pub session: Session,
     pub history: History,
@@ -207,6 +249,10 @@ pub struct AgentApi {
     /// Site-permission decisions (Leap-9). Hosts assign the
     /// profile's store here; `new` starts at defaults.
     pub site_permissions: SitePermissions,
+    /// Session snapshots (Leap-10). Hosts assign the profile's
+    /// store here; `new` starts empty so existing hosts keep
+    /// working.
+    pub restore_store: SnapshotStore,
     pub downloads: Downloads,
     pub privacy: PrivacySettings,
     pub stores: DataStores,
@@ -230,6 +276,7 @@ impl AgentApi {
             bookmarks,
             reading_list: ReadingList::new(),
             site_permissions: SitePermissions::new(),
+            restore_store: SnapshotStore::new(),
             downloads,
             privacy,
             stores: DataStores::default(),
@@ -283,6 +330,13 @@ impl AgentApi {
             bookmarks: self.bookmarks.len(),
             reading_items: self.reading_list.len(),
             reading_unread: self.reading_list.unread_count(),
+            session_snapshots: self.restore_store.snapshots().len(),
+            snapshot_tabs: self
+                .restore_store
+                .snapshots()
+                .iter()
+                .map(|s| s.tab_count())
+                .sum(),
             permission_sites: self.site_permissions.origin_count(),
             permission_entries: self.site_permissions.len(),
             downloads_total: self.downloads.len(),
@@ -864,6 +918,34 @@ impl AgentApi {
             info(
                 "reset_site_permission",
                 "Forget one site permission decision (refused when the fallback would allow)",
+                p.can_control,
+                true,
+                destructive_reason.clone(),
+            ),
+            info(
+                "list_session_snapshots",
+                "List session snapshots (counts/metadata only, never URLs)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "snapshot_session",
+                "Capture the current tabs/groups/scroll as a session snapshot",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "restore_session_snapshot",
+                "Merge a session snapshot's tabs into the live session (deduped; private/file/form state never restored)",
+                p.can_control,
+                true,
+                destructive_reason.clone(),
+            ),
+            info(
+                "discard_session_snapshot",
+                "Forget one stored session snapshot by id",
                 p.can_control,
                 true,
                 destructive_reason.clone(),
@@ -1488,6 +1570,228 @@ impl AgentApi {
                 );
                 Err("no closed tabs to restore".into())
             }
+        }
+    }
+
+    /// Session snapshots, counts/metadata only (Leap-10):
+    /// snapshot URLs are history and need more than the read
+    /// grant, so they are never listed here.
+    pub fn list_session_snapshots(&self) -> Result<Vec<SnapshotView>, String> {
+        self.read_gate()?;
+        Ok(self
+            .restore_store
+            .snapshots()
+            .iter()
+            .map(|s| SnapshotView {
+                id: s.id,
+                created_unix: s.created_unix,
+                trigger: s.trigger.name(),
+                clean_shutdown: s.clean_shutdown,
+                windows: s.windows.len(),
+                tabs: s.tab_count(),
+                tab_groups: s.group_count(),
+            })
+            .collect())
+    }
+
+    /// Capture the live session as a manual snapshot. The
+    /// facade session has no private tabs and no form state,
+    /// so capture is exactly tabs/groups/pinned/zoom/scroll/
+    /// stacks. Audited with counts only.
+    pub fn snapshot_session(&mut self, confirmed: bool, now: i64) -> Result<SnapshotView, String> {
+        self.gate("snapshot_session", confirmed, now)?;
+        let id = self.restore_store.alloc_snapshot_id();
+        let snapshot = capture_snapshot(
+            id,
+            now,
+            SnapshotTrigger::Manual,
+            &[WindowCapture::new(1, &self.session)],
+        );
+        let view = SnapshotView {
+            id: snapshot.id,
+            created_unix: snapshot.created_unix,
+            trigger: snapshot.trigger.name(),
+            clean_shutdown: snapshot.clean_shutdown,
+            windows: snapshot.windows.len(),
+            tabs: snapshot.tab_count(),
+            tab_groups: snapshot.group_count(),
+        };
+        self.restore_store
+            .add_snapshot(snapshot, now, RetentionPolicy::default());
+        self.log(
+            now,
+            "snapshot_session",
+            format!("snapshot {id}: {} tab(s)", view.tabs),
+            true,
+            "discard_session_snapshot to undo",
+        );
+        Ok(view)
+    }
+
+    /// Merge a snapshot's tabs into the live session (the
+    /// facade owns one window; snapshot windows merge in
+    /// order, groups recreated). Always confirmation-gated:
+    /// it bulk-opens history-derived tabs. Private, `file:`/
+    /// `data:`/script and form state are never restored by an
+    /// agent, duplicates and already-open URLs are skipped,
+    /// and the audit entry carries counts only.
+    pub fn restore_session_snapshot(
+        &mut self,
+        snapshot_id: Option<u64>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<RestoreSummaryView, String> {
+        self.gate_destructive("restore_session_snapshot", confirmed, now)?;
+        let selection = RestoreSelection {
+            snapshot_id,
+            dedupe: DedupeMode::AcrossWindows,
+            already_open_urls: self
+                .session
+                .tabs()
+                .iter()
+                .map(|t| t.current.url.clone())
+                .collect(),
+            include_form_state: false,
+            include_recently_closed: false,
+            allow_file_urls: false,
+            ..Default::default()
+        };
+        let plan = match self.restore_store.plan(&selection) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                self.log(
+                    now,
+                    "restore_session_snapshot",
+                    format!("refused: {reason}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(reason);
+            }
+        };
+        use crate::restore::SkipReason;
+        let mut summary = RestoreSummaryView {
+            snapshot_id: plan.snapshot_id,
+            windows: plan.windows.len(),
+            tabs_opened: 0,
+            groups_created: 0,
+            skipped_duplicate: plan.skipped_count(SkipReason::Duplicate),
+            skipped_already_open: plan.skipped_count(SkipReason::AlreadyOpen),
+            skipped_unsafe_url: plan.skipped_count(SkipReason::UnsafeUrl),
+            skipped_private: plan.skipped_count(SkipReason::PrivateTab)
+                + plan.skipped_count(SkipReason::PrivateWindow),
+            skipped_other: plan.skipped.len(),
+        };
+        summary.skipped_other -= summary.skipped_duplicate
+            + summary.skipped_already_open
+            + summary.skipped_unsafe_url
+            + summary.skipped_private;
+        // Open tabs, tracking live ids so pin/group fixups
+        // survive the strip reordering those operations do.
+        let mut opened: Vec<(u64, Option<(u64, u64)>, bool)> = Vec::new();
+        for window in &plan.windows {
+            for tab in &window.tabs {
+                if self.session.tabs().len() >= crate::session::MAX_TABS {
+                    summary.skipped_other += 1;
+                    continue;
+                }
+                let index = self
+                    .session
+                    .open_tab(NavEntry::new(tab.url.clone(), tab.title.clone()), false);
+                let live_id = self.session.tabs()[index].id;
+                self.session.activate(index);
+                let active = self.session.active_mut();
+                active.zoom = tab.zoom;
+                active.scroll = tab.scroll_y;
+                active.back = tab.back.clone();
+                active.forward = tab.forward.clone();
+                active.group_id = None;
+                opened.push((
+                    live_id,
+                    tab.group_id.map(|gid| (window.source_window_id, gid)),
+                    tab.pinned,
+                ));
+                summary.tabs_opened += 1;
+            }
+        }
+        // Pin after opening (pinning reorders the strip).
+        for (live_id, _, pinned) in &opened {
+            if *pinned {
+                if let Some(index) = self.session.tabs().iter().position(|t| t.id == *live_id) {
+                    if !self.session.tabs()[index].pinned {
+                        self.session.toggle_pin(index);
+                    }
+                }
+            }
+        }
+        // Recreate each source group over its opened members.
+        for window in &plan.windows {
+            for group in &window.groups {
+                let indices: Vec<usize> = opened
+                    .iter()
+                    .filter(|(_, source, pinned)| {
+                        !pinned && *source == Some((window.source_window_id, group.id))
+                    })
+                    .filter_map(|(live_id, _, _)| {
+                        self.session.tabs().iter().position(|t| t.id == *live_id)
+                    })
+                    .collect();
+                if indices.len() > 1 || (indices.len() == 1 && !group.name.is_empty()) {
+                    if let Some(new_id) =
+                        self.session
+                            .create_group(&indices, &group.name, group.color)
+                    {
+                        if group.collapsed {
+                            self.session.set_group_collapsed(new_id, true);
+                        }
+                        summary.groups_created += 1;
+                    }
+                }
+            }
+        }
+        self.log(
+            now,
+            "restore_session_snapshot",
+            format!(
+                "snapshot {}: {} tab(s) opened, {} group(s), {} skipped",
+                summary.snapshot_id,
+                summary.tabs_opened,
+                summary.groups_created,
+                plan.skipped.len()
+            ),
+            true,
+            "close the opened tabs to undo",
+        );
+        Ok(summary)
+    }
+
+    /// Forget one stored snapshot. Erasure: confirmation is
+    /// always required, like history erasure.
+    pub fn discard_session_snapshot(
+        &mut self,
+        snapshot_id: u64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate_destructive("discard_session_snapshot", confirmed, now)?;
+        if self.restore_store.discard(snapshot_id) {
+            self.log(
+                now,
+                "discard_session_snapshot",
+                format!("snapshot {snapshot_id} discarded"),
+                true,
+                "cannot be undone",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "discard_session_snapshot",
+                format!("no snapshot {snapshot_id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no session snapshot {snapshot_id}"))
         }
     }
 
@@ -3001,5 +3305,79 @@ mod tests {
         assert!(find("set_site_permission").allowed);
         assert!(find("reset_site_permission").requires_confirmation);
         assert!(!find("set_default_permission").allowed);
+    }
+
+    #[test]
+    fn leap10_session_snapshot_verbs_are_gated_and_counts_only() {
+        let now = 1_700_000_200;
+        // Read-only default grant: listing works (empty),
+        // capture/restore/discard are refused and audited.
+        let mut api = demo_api(AgentPermissions::default());
+        assert!(api.list_session_snapshots().unwrap().is_empty());
+        assert!(api.snapshot_session(true, now).is_err());
+        assert!(api.restore_session_snapshot(None, true, now).is_err());
+        assert!(api.discard_session_snapshot(1, true, now).is_err());
+
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_history: false,
+            can_control: true,
+            require_confirmation: false,
+        });
+        api.open_tab("https://a.example/", true, now).unwrap();
+        api.open_tab("https://b.example/", false, now).unwrap();
+        let view = api.snapshot_session(false, now).unwrap();
+        assert_eq!(view.tabs, 3);
+        assert_eq!(view.trigger, "manual");
+        let listed = api.list_session_snapshots().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, view.id);
+        assert_eq!(api.health().unwrap().session_snapshots, 1);
+
+        // Restore always needs confirmation, even with ordinary
+        // confirmation disabled; then it dedupes against the
+        // already-open tabs instead of reopening them.
+        assert!(api.restore_session_snapshot(None, false, now).is_err());
+        let summary = api.restore_session_snapshot(None, true, now).unwrap();
+        assert_eq!(summary.tabs_opened, 0);
+        assert_eq!(summary.skipped_already_open, 3);
+
+        // Close one tab, restore brings exactly that one back.
+        let index = api
+            .list_tabs()
+            .unwrap()
+            .iter()
+            .position(|t| t.url == "https://b.example/")
+            .unwrap();
+        api.close_tab(index, false, now).unwrap();
+        let summary = api
+            .restore_session_snapshot(Some(view.id), true, now)
+            .unwrap();
+        assert_eq!(summary.tabs_opened, 1);
+        assert!(api
+            .list_tabs()
+            .unwrap()
+            .iter()
+            .any(|t| t.url == "https://b.example/"));
+
+        // Audit carries counts, never snapshot URLs.
+        assert!(api
+            .audit()
+            .iter()
+            .filter(|e| e.action.contains("session_snapshot") || e.action == "snapshot_session")
+            .all(|e| !e.detail.contains("example")));
+
+        // Discard is erasure: always confirmation-gated.
+        assert!(api.discard_session_snapshot(view.id, false, now).is_err());
+        api.discard_session_snapshot(view.id, true, now).unwrap();
+        assert!(api.list_session_snapshots().unwrap().is_empty());
+        assert!(api.restore_session_snapshot(None, true, now).is_err());
+
+        let actions = api.actions();
+        let find = |name: &str| actions.iter().find(|x| x.name == name).unwrap();
+        assert!(find("list_session_snapshots").allowed);
+        assert!(find("snapshot_session").allowed);
+        assert!(find("restore_session_snapshot").requires_confirmation);
+        assert!(find("discard_session_snapshot").requires_confirmation);
     }
 }

@@ -2,7 +2,8 @@
 
 Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> |
-open <program> [--execute] [--prefix DIR] [--timeout-secs N] |
+open <program> [--execute] [--prefix DIR] [--profile-store FILE]
+[--timeout-secs N] |
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 [--win32] | prefix create <base> <name> [--proton] [--win32]
 [--execute] | prefix plan-delete <dir> |
@@ -15,7 +16,7 @@ vm-plan [name] [--guest windows|linux] | vm-plan --registry <registry.txt> <name
 [--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 image registry list|add|remove|orphans <registry.txt> |
-tools | run <program> [--execute] |
+tools | run <program> [--execute] [--profile-store FILE] |
 vm-run [name] [--execute] [--guest windows|linux]
 [--share-virtiofs tag=/abs/path[:ro]]... |
 vm-run --registry <registry.txt> <name> [--execute] |
@@ -193,7 +194,14 @@ refuse to launch, and `assoc decide` stays decision-only.
   file-name > extension profiles, with provenance lines explaining
   the resolution. Settings that cannot be expressed in a launch
   request (Windows version lives in the prefix registry) come back
-  as explicit notes, never silently dropped. Generic templates
+  as explicit notes, never silently dropped. `run`/`open
+  --profile-store FILE` resolve the program against a store file
+  (1 MiB capped read; a missing/non-UTF-8 store refuses the
+  launch rather than silently launching without the requested
+  settings, corrupt lines are counted) and apply the result to
+  the launch request, printing the winning profile, provenance,
+  and unexpressible-setting notes; on non-Wine/Proton `run`
+  routes the flag warns instead of applying. Generic templates
   (DX11 game, legacy app, MSI installer) are labeled unverified
   starting points, not per-title claims. The store persists to a
   local text file through the same guarded load/save as the
@@ -324,9 +332,18 @@ refuse to launch, and `assoc decide` stays decision-only.
   is planned (`virtio_serial.rs`, CLI
   `guest-agent channel-plan`): chardev Unix-socket +
   virtio-serial-pci + virtserialport
-  (`org.crabbyfiles.guest-agent.0`) fragments with socket-path
+  (`org.crabbyfiles.guest-agent.0`) fragments (`server=off`:
+  QEMU connects as client to the socket `guest-agent serve`
+  binds — start the listener first) with socket-path
   validation and per-OS guest steps — dry-run only, no QEMU
-  spawned. What remains owed: the guest-side agent
+  spawned. The channel is also wired into the VM spec/plan:
+  an optional `guest_agent_socket` (`vm-plan`/`vm-run
+  --guest-agent-socket PATH`, `vm registry add
+  --guest-agent-socket PATH`, persisted as a named
+  `guest-agent-socket` registry line) plans the chardev + virtserialport on the same single
+  virtio-serial bus as the vdagent port, with the same
+  absolute/argv-safe/sun_path validation; unset (the default)
+  plans no guest-agent surface at all. What remains owed: the guest-side agent
   binary enumerating real guest windows/clipboard and wiring
   this session loop to a real virtio-serial/vdagent chardev;
   no live guest channel has been verified, and client
@@ -343,11 +360,14 @@ refuse to launch, and `assoc decide` stays decision-only.
   only (`spice.rs`, CLI `spice plan`): loopback-TCP (ticket
   required) or unix-socket server fragment, QXL/virtio-gpu
   display, and the vdagent virtserialport channel are validated
-  and emitted as data — nothing spawns QEMU or opens a socket,
-  and no real SPICE session is verified. The VM plan can now
-  carry the unix-socket variant (see the seamless-VM bullet),
-  but that is still plan-level: no client has connected to a
-  Crabby-launched VM. Non-loopback binds are
+  and emitted as data (`spice plan --ticket-file FILE` reads
+  the ticket from a capped regular file so it never rides in
+  argv; `--ticket PW` still works but warns) — nothing spawns
+  QEMU or opens a socket, and no real SPICE session is
+  verified. The VM plan can now carry the unix-socket variant
+  (see the seamless-VM bullet), but that is still plan-level:
+  no client has connected to a Crabby-launched VM.
+  Non-loopback binds are
   refused by construction.
 - virtiofs shared folders have a guarded daemon supervisor
   (`daemon.rs`): `vm-plan`/`vm-run --guest linux
@@ -444,7 +464,18 @@ refuse to launch, and `assoc decide` stays decision-only.
   Evidence is fixture Unix-socket servers only — no live QMP
   session against real QEMU has been verified;
   `system_powerdown` is an ACPI request the guest may ignore,
-  and `quit` is a hard stop.
+  and `quit` is a hard stop. A VM spec can now carry the
+  monitor endpoint (`--qmp-socket /abs/path.sock` on
+  `vm-plan`/`vm-run`/`vm registry add`, persisted as a named
+  `qmp-socket` registry line): the plan then emits `-chardev
+  socket,id=qmp,path=...,server=on,wait=off` plus `-mon
+  chardev=qmp,mode=control`, validated absolute/argv-safe/
+  within the 107-byte Unix socket path limit, non-UTF-8 paths
+  refused, with a warning when the parent directory is
+  group/world accessible. No socket is
+  planned by default; QEMU creates the file at start (parent
+  directory must exist) and its filesystem permissions are
+  the only access control, since QMP has no authentication.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is
@@ -458,8 +489,17 @@ refuse to launch, and `assoc decide` stays decision-only.
   notes: a native runtime, a version pin (runtime choice here is
   Proton-only/Wine-only), and the prefix path (compat settings
   reference a managed prefix id; registering the path is the
-  caller's step, via `prefix registry add`). The shell UI does
-  not call this yet.
+  caller's step, via `prefix registry add`). The converted store
+  can be merged into a profile store file (`gaming import
+  <settings.txt> --store FILE [--execute]`, dry-run merge plan by
+  default): imported profiles win by id, unrelated existing
+  profiles are kept, an import with no default profile does not
+  wipe the existing global layer (so an import that deliberately
+  resets the global layer to all-defaults cannot clear it — the
+  guard keys on a non-default imported global), a corrupt existing store
+  refuses the write rather than silently dropping lines, and the
+  write is atomic owner-only with symlinked targets refused. The
+  shell UI does not call this yet.
 
 ## Screenshots
 

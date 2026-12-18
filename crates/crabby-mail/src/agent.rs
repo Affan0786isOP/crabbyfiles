@@ -21,12 +21,19 @@
 //! queued, never sent, and `send_message` always refuses. There is
 //! deliberately no permanent-delete verb (trash only, like the
 //! file agent API), no move into Sent/Outbox (that would fake
-//! a sent state), no rules mutation (rules can auto-trash
-//! mail), and no account/sync verbs (no credentials in this facade).
+//! a sent state), no stored-rules mutation (rules can auto-trash
+//! mail; Leap-10 filter verbs validate/dry-run a supplied rule
+//! set or the stored rules, and applying one to a message is
+//! control-gated with forward actions as plans only, never
+//! sent or queued), and no account/sync verbs (no credentials
+//! in this facade).
 //! Library facade only, not a network service or MCP endpoint;
 //! see README.
 
 use crate::authentication::SenderAuthentication;
+use crate::filter_rules::{
+    ApplyOptions, ApplyReport, FilterEvaluation, FilterRuleSet, RuleDiagnostic,
+};
 use crate::interop::{
     message_invite, message_to_eml, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport,
     Rsvp, UnsubscribeAction,
@@ -611,6 +618,164 @@ impl AgentApi {
         Ok(generated)
     }
 
+    /// Resolve a caller-supplied filter rule set (JSON, see
+    /// [`crate::filter_rules`]) or, when `None`, the stored
+    /// legacy rules converted to the Leap-10 engine.
+    fn resolve_filter_rules(&self, rules_json: Option<&str>) -> Result<FilterRuleSet, String> {
+        match rules_json {
+            Some(text) => FilterRuleSet::import_json(text),
+            None => Ok(FilterRuleSet::from_legacy(&self.store.rules)),
+        }
+    }
+
+    /// Validate a filter rule set (Leap-10): structural
+    /// errors, contradictions, potential conflicts, and
+    /// store-aware folder checks. Read-only; nothing is
+    /// stored or applied, and a supplied set is never saved
+    /// into the store (no stored-rules mutation verb exists).
+    pub fn filter_rules_validate(
+        &mut self,
+        rules_json: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<RuleDiagnostic>, String> {
+        self.read_gate()?;
+        let set = self.resolve_filter_rules(rules_json)?;
+        let diagnostics = set.validate_against_store(&self.store);
+        self.log(
+            now,
+            "filter_rules_validate",
+            format!(
+                "{} rules, {} diagnostic(s); nothing stored or applied",
+                set.rules.len(),
+                diagnostics.len()
+            ),
+            true,
+            "read-only validation",
+        );
+        Ok(diagnostics)
+    }
+
+    /// Dry-run a filter rule set against one stored message
+    /// (Leap-10), the default way to use rules through this
+    /// facade: per-condition explanations and planned
+    /// actions, nothing mutated. A set with a body condition
+    /// also needs `can_read_body` (audited), like Sieve body
+    /// tests, because evaluating it reads the body.
+    pub fn filter_rules_dry_run(
+        &mut self,
+        rules_json: Option<&str>,
+        message_id: &str,
+        now: i64,
+    ) -> Result<FilterEvaluation, String> {
+        self.read_gate()?;
+        let set = self.resolve_filter_rules(rules_json)?;
+        if set.uses_body() && !self.permissions.can_read_body {
+            self.log(
+                now,
+                "filter_rules_dry_run",
+                "refused: body condition needs body grant".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: filter body condition needs can_read_body".into());
+        }
+        let Some(msg) = self.store.message(message_id).cloned() else {
+            self.log(
+                now,
+                "filter_rules_dry_run",
+                format!("no message {message_id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no message with id {message_id}"));
+        };
+        let evaluation = set.evaluate(&msg, &self.store.folders);
+        self.log(
+            now,
+            "filter_rules_dry_run",
+            format!(
+                "dry-run against {:?}: {} rule(s) matched, {} planned action(s); nothing applied",
+                msg.subject_display(),
+                evaluation.matched_rule_ids.len(),
+                evaluation.planned_actions.len()
+            ),
+            true,
+            "read-only dry-run; nothing filed, sent, or deleted",
+        );
+        Ok(evaluation)
+    }
+
+    /// Apply a filter rule set to one stored message
+    /// (Leap-10). Control-gated like other mutations
+    /// (confirmation per permissions); a body condition also
+    /// needs `can_read_body`. Forward actions stay plans:
+    /// this facade never queues or sends forwarded mail, and
+    /// delete actions go to Trash only.
+    pub fn filter_rules_apply(
+        &mut self,
+        rules_json: Option<&str>,
+        message_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<ApplyReport, String> {
+        self.gate("filter_rules_apply", confirmed, now)?;
+        let set = self.resolve_filter_rules(rules_json)?;
+        if set.uses_body() && !self.permissions.can_read_body {
+            self.log(
+                now,
+                "filter_rules_apply",
+                "refused: body condition needs body grant".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: filter body condition needs can_read_body".into());
+        }
+        let subject = self.subject_of(message_id);
+        match set.apply(&mut self.store, message_id, ApplyOptions::default()) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "filter_rules_apply",
+                    format!(
+                        "applied to {subject:?}: {} executed, {} failed, {} forward plan(s) not sent",
+                        report.executed.len(),
+                        report.failed.len(),
+                        report.forward_plans.len()
+                    ),
+                    true,
+                    "move back / unflag / remove tags to undo; forward plans sent nothing",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "filter_rules_apply",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Export the stored rules as Leap-10 filter-rules JSON
+    /// (read-only; importing into the store is deliberately
+    /// not an agent verb).
+    pub fn filter_rules_export(&mut self, now: i64) -> Result<String, String> {
+        self.read_gate()?;
+        let json = FilterRuleSet::from_legacy(&self.store.rules).export_json();
+        self.log(
+            now,
+            "filter_rules_export",
+            format!("{} stored rule(s) exported as JSON", self.store.rules.len()),
+            true,
+            "read-only export",
+        );
+        Ok(json)
+    }
+
     /// Plan a vacation reply for one stored message (Leap-6).
     /// Read-only: applies RFC 5230/3834 suppression (incoming
     /// `Auto-Submitted`, list mail, automated/own sender,
@@ -994,7 +1159,7 @@ impl AgentApi {
                 "Create an RSVP reply draft for an invite (not sent)",
                 p.can_control,
                 p.require_confirmation,
-                control_reason,
+                control_reason.clone(),
             ),
             info(
                 "sieve_preview",
@@ -1006,6 +1171,34 @@ impl AgentApi {
             info(
                 "generate_sieve_from_rules",
                 "Generate Sieve from local rules with unmappable list (never uploaded)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "filter_rules_validate",
+                "Validate a filter rule set (supplied JSON or stored rules) with conflict detection; nothing stored or applied",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "filter_rules_dry_run",
+                "Dry-run filter rules against a message with per-condition explanations (body conditions need body grant, audited); nothing applied",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "filter_rules_apply",
+                "Apply filter rules to one message (forward actions are plans only, never sent; delete goes to Trash)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "filter_rules_export",
+                "Export stored rules as filter-rules JSON (import into the store is not an agent verb)",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -2157,5 +2350,96 @@ mod tests {
             .actions()
             .iter()
             .any(|a| a.name == "run_vacation_trigger" && a.allowed && a.requires_confirmation));
+    }
+
+    #[test]
+    fn filter_rules_verbs_dry_run_default_and_control_gated_apply() {
+        let now = 1_700_000_100;
+        // Read-only default grant: validate + dry-run + export
+        // work; apply refuses; body conditions refuse.
+        let (mut api, _account, inbox) = demo_api(AgentPermissions::default());
+        let id = api.list_messages(&inbox).unwrap()[0].id.clone();
+        let subject_word = api
+            .store
+            .message(&id)
+            .unwrap()
+            .subject
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        let json = format!(
+            r#"{{"format":"crabby-mail-filter-rules","version":1,"rules":[{{"id":"r1","name":"Tag it","enabled":true,"priority":1,"mode":"all","stop_processing":false,"conditions":[{{"kind":"subject","pattern":{{"match":"contains","text":{subject_word:?},"case_insensitive":true}}}}],"actions":[{{"kind":"tag","label":"AgentTagged"}},{{"kind":"forward_plan","to":["team@example.org"]}}]}}]}}"#
+        );
+        assert!(api
+            .filter_rules_validate(Some(&json), now)
+            .unwrap()
+            .is_empty());
+        let eval = api.filter_rules_dry_run(Some(&json), &id, now).unwrap();
+        assert_eq!(eval.matched_rule_ids, vec!["r1".to_string()]);
+        assert_eq!(eval.forward_plans.len(), 1);
+        // Dry-run mutated nothing.
+        assert!(!api
+            .store
+            .message(&id)
+            .unwrap()
+            .labels
+            .contains(&"AgentTagged".to_string()));
+        assert!(api.filter_rules_apply(Some(&json), &id, true, now).is_err());
+        assert!(api
+            .filter_rules_export(now)
+            .unwrap()
+            .contains("crabby-mail-filter-rules"));
+        // Body condition needs the body grant even to dry-run.
+        let body_json = json.replace("\"kind\":\"subject\"", "\"kind\":\"body\"");
+        assert!(api
+            .filter_rules_dry_run(Some(&body_json), &id, now)
+            .is_err());
+        // Stored-rules dry-run (None) works under read grant.
+        assert!(api.filter_rules_dry_run(None, &id, now).is_ok());
+        // Control grant + confirmation applies; forward stays a plan.
+        let (mut api2, _a2, inbox2) = demo_api(AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        });
+        let id2 = api2.list_messages(&inbox2).unwrap()[0].id.clone();
+        assert!(
+            api2.filter_rules_apply(Some(&json), &id2, false, now)
+                .is_err(),
+            "confirmation required"
+        );
+        let drafts_before = api2.store.drafts.len();
+        let report = api2
+            .filter_rules_apply(Some(&json), &id2, true, now)
+            .unwrap();
+        assert_eq!(report.forward_plans.len(), 1);
+        assert_eq!(
+            api2.store.drafts.len(),
+            drafts_before,
+            "forward plan queued/created nothing"
+        );
+        assert!(api2
+            .store
+            .message(&id2)
+            .unwrap()
+            .labels
+            .contains(&"AgentTagged".to_string()));
+        for name in [
+            "filter_rules_validate",
+            "filter_rules_dry_run",
+            "filter_rules_apply",
+            "filter_rules_export",
+        ] {
+            assert!(
+                api2.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+        let apply_info = api2
+            .actions()
+            .into_iter()
+            .find(|a| a.name == "filter_rules_apply")
+            .unwrap();
+        assert!(apply_info.allowed && apply_info.requires_confirmation);
     }
 }
