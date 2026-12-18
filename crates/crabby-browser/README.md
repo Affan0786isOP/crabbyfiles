@@ -28,7 +28,14 @@ Real today:
   search-engine fallback row, Down/Up cycling through the
   typed text, Esc dismissal, click/Enter acceptance and
   ghost-text host completion. Local stores only -- no
-  autocomplete request ever leaves the device. Absolute local
+  autocomplete request ever leaves the device.
+- Tab groups (Leap-8): named/colored (Chrome palette)/
+  collapsible groups in the strip (chip + color bar, click
+  chip to collapse/expand; active tab stays visible), menu
+  actions to group/remove the current tab and to group tabs
+  by site, new tabs join the active tab's group, pinned tabs
+  are never grouped, and groups persist in the session format
+  (v3; v1/v2 profiles still restore). Absolute local
   paths become `file://`; user-typed `data:text/html` /
   `data:text/plain` are allowed, page links to `data:` are not.
 - History (dedupe, visit counts, token-AND search, prune,
@@ -483,6 +490,15 @@ transport layer.
   URL. Catalog wiring for the Leap-6 verbs is owed in
   `crabby-agent`, as is a shell tags/notes editor UI over
   the backend.
+  Leap-8 adds tab-group verbs: `list_tab_groups` (read) and
+  `create_tab_group` / `rename_tab_group` /
+  `set_tab_group_color` / `toggle_tab_group_collapsed` /
+  `add_tab_to_group` / `remove_tab_from_group` /
+  `ungroup_tabs` / `group_tabs_by_site` (control) plus
+  `close_tab_group` (destructive gate); `TabView` carries
+  group id/name and health counts groups. Audit details carry
+  ids/counts/colors, never group names. Catalog wiring owed
+  in `crabby-agent`.
   Leap-7 adds the agent `suggestions` read verb: bookmarks +
   reading list behind the read grant, history rows and visit
   counts only with the history grant, always audited without

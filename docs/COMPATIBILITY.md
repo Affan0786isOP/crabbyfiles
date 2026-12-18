@@ -135,7 +135,19 @@ refuse to launch, and `assoc decide` stays decision-only.
   observed state after external drift is an explicit step, never
   silent). Create/delete/drive-mapping
   are plans with hard refusals (shallow paths, foreign
-  directories, remapping `c:`); Proton compatdata honestly has no
+  directories, remapping `c:`), and drive mappings also have a
+  guarded executor (`prefix drive list|add|remove <prefix-dir>
+  [letter] [abs-target] [--execute]`, dry-run unless
+  `--execute`): the plan re-validates against live state at
+  execution, the target must be an absolute existing directory
+  (a relative symlink target would resolve against
+  `dosdevices/`), an existing entry of any kind on the letter
+  is refused and never replaced, a symlinked `dosdevices` is
+  refused, and removal unlinks only a real mapping symlink —
+  never `c:`, never a regular file squatting on the letter,
+  never the target directory. Proton compatdata mappings land
+  in `pfx/dosdevices`. Evidence is fixture prefixes only; no
+  real Wine prefix drive has been remapped on this VM. Proton compatdata honestly has no
   init command — it initializes on first launch. Creation also
   has a guarded executor (`prefix create <base> <name>
   [--execute]`, dry-run by default): the base must already exist
