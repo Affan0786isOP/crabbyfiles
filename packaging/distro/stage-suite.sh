@@ -19,6 +19,22 @@ fi
 BIN_DIR="$1"
 INC="$2"
 [ -d "$BIN_DIR" ] || { echo "FAIL: release bin dir not found: $BIN_DIR" >&2; exit 1; }
+# The includes dir receives usr/local/bin, usr/share, etc/skel
+# trees. An empty value would resolve those to the live system's
+# /usr and /etc; a system dir (or child) would stage straight
+# into the host. Refuse before any mkdir. Dot components are
+# refused rather than canonicalized so the staged tree is always
+# exactly where the caller spelled it.
+case "$INC" in
+  ''|-*|.|..|*/.|*/..|./*|../*|*/./*|*/../*|*//*)
+    echo "FAIL: unsafe includes.chroot dir: '$INC'" >&2; exit 2 ;;
+esac
+INC_TRIM=${INC%/}
+case "$INC_TRIM" in
+  ''|/|/usr|/usr/*|/etc|/etc/*|/bin|/bin/*|/sbin|/sbin/*|\
+  /lib|/lib/*|/lib64|/lib64/*|/var|/var/*|/opt|/opt/*|/home|/root|/root/*|/boot|/boot/*)
+    echo "FAIL: refusing to stage into system dir: '$INC'" >&2; exit 2 ;;
+esac
 
 mkdir -p "$INC/usr/local/bin" "$INC/usr/share/applications" \
          "$INC/usr/share/icons/hicolor/256x256/apps" \
