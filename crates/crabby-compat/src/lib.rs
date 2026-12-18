@@ -98,10 +98,12 @@ pub use looking_glass::{
 };
 pub use media::{inspect_iso, IsoEntry, IsoInspection};
 pub use prefix::{
-    execute_create_prefix, execute_delete_prefix, inspect_prefix, load_registry_file,
-    plan_create_prefix, plan_delete_prefix, register_prefix_path, save_registry_file,
-    ManagedPrefix, PrefixArch, PrefixCreateReport, PrefixDeleteReport, PrefixHealth,
-    PrefixInspection, PrefixKind, PrefixPlan, PrefixRegistry,
+    execute_add_drive_mapping, execute_create_prefix, execute_delete_prefix,
+    execute_remove_drive_mapping, inspect_prefix, load_registry_file, plan_add_drive_mapping,
+    plan_create_prefix, plan_delete_prefix, plan_remove_drive_mapping, register_prefix_path,
+    save_registry_file, DriveMapping, DriveMappingReport, ManagedPrefix, PrefixArch,
+    PrefixCreateReport, PrefixDeleteReport, PrefixHealth, PrefixInspection, PrefixKind, PrefixPlan,
+    PrefixRegistry,
 };
 pub use probe::{
     apply_probed_version, parse_version_output, plan_version_probe, read_proton_version_file,

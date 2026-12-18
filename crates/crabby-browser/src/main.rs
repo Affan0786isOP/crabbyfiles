@@ -19,7 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -526,6 +526,7 @@ enum Action {
     ReadingRemove(u64),
     ClearReadReading,
     SuggestionRow(usize),
+    GroupChip(u64),
     DownloadPauseResume(u64),
     DownloadCancel(u64),
     ClearFinishedDownloads,
@@ -2355,9 +2356,28 @@ impl App {
                 self.restore_scroll();
                 self.sync_address();
             }
+            Action::GroupChip(id) => {
+                if let Some(collapsed) = self.session.toggle_group_collapsed(id) {
+                    let label = self
+                        .session
+                        .group(id)
+                        .map(|g| g.label())
+                        .unwrap_or_default();
+                    self.status = format!(
+                        "{}: {label} ({})",
+                        self.tr("tab_group"),
+                        if collapsed { "collapsed" } else { "expanded" }
+                    );
+                }
+            }
             Action::NewTab => {
                 self.stash_scroll();
-                self.session.open_start_tab();
+                // A new tab from a grouped tab joins its group.
+                let group_id = self.session.active().group_id;
+                let idx = self.session.open_start_tab();
+                if let Some(gid) = group_id {
+                    self.session.add_tab_to_group(idx, gid);
+                }
                 self.page_scroll = 0.0;
                 self.page_scroll_x = 0.0;
                 self.address_focused = true;
@@ -2456,6 +2476,30 @@ impl App {
                     "reader" => self.reader_open = true,
                     "autofill" => self.autofill_open = true,
                     "print" => self.print_open = true,
+                    "group-this-tab" => {
+                        let idx = self.session.active_index();
+                        if self.session.tabs()[idx].pinned {
+                            self.status = self.tr("pinned_not_grouped");
+                        } else if self.session.tabs()[idx].group_id.is_some() {
+                            self.session.remove_tab_from_group(idx);
+                            self.status = self.tr("group_removed");
+                        } else {
+                            let name =
+                                host_key(&self.session.tabs()[idx].current.url).unwrap_or_default();
+                            let color = self.session.next_group_color();
+                            if self.session.create_group(&[idx], &name, color).is_some() {
+                                self.status = self.tr("group_created");
+                            }
+                        }
+                    }
+                    "group-by-site" => {
+                        let n = self.session.group_tabs_by_site();
+                        self.status = if n > 0 {
+                            format!("{} ({n})", self.tr("groups_by_site_done"))
+                        } else {
+                            self.tr("no_groups_by_site")
+                        };
+                    }
                     "close-others" => {
                         self.stash_scroll();
                         let keep = self.session.active_index();
@@ -2859,6 +2903,14 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
             (title, Role::Tab)
         }
         Action::CloseTab(_) => (app.tr("close_tab"), Role::Button),
+        Action::GroupChip(id) => {
+            let label = app
+                .session
+                .group(*id)
+                .map(|g| format!("{}: {}", app.tr("tab_group"), g.label()))
+                .unwrap_or_else(|| app.tr("tab_group"));
+            (label, Role::ToggleButton)
+        }
         Action::NewTab => (app.tr("new_tab"), Role::Button),
         Action::Back => (app.tr("back"), Role::Button),
         Action::Forward => (app.tr("forward"), Role::Button),
@@ -3336,68 +3388,164 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     // Crab mark at the left of the tab strip.
     draw_crab(p, 26.0, tab_bar_h() / 2.0 + 2.0, 11.0, CRAB);
     let count = app.session.tabs().len();
-    let avail = (w - 300.0).max(240.0);
-    let tab_w = (avail / count.max(1) as f32).clamp(118.0, 228.0);
+    // Strip cells (Leap-8): group chips plus visible tabs;
+    // collapsed groups hide their members except the active tab.
+    let items = app.session.strip_items();
+    let visible_tabs = items
+        .iter()
+        .filter(|i| matches!(i, StripItem::Tab(_)))
+        .count();
+    // Chips take strip width too; tabs shrink to share what is
+    // left instead of pushing the new-tab button off-window.
+    let chip_w: f32 = items
+        .iter()
+        .filter_map(|i| match i {
+            StripItem::Group(id) => app.session.group(*id),
+            StripItem::Tab(_) => None,
+        })
+        .map(|g| (g.label().chars().count() as f32 * 7.0 + 46.0).min(180.0))
+        .sum();
+    let avail = (w - 300.0 - chip_w).max(240.0);
+    let tab_w = (avail / visible_tabs.max(1) as f32).clamp(96.0, 228.0);
     let mut x = 52.0;
     let active = app.session.active_index();
-    // Clone tab summaries so hits can be registered mutably.
-    let tabs: Vec<(String, bool, bool)> = app
-        .session
-        .tabs()
+    // Clone summaries so hits can be registered mutably.
+    enum Cell {
+        Chip {
+            id: u64,
+            label: String,
+            color: Color,
+            collapsed: bool,
+            members: usize,
+        },
+        Tab {
+            index: usize,
+            title: String,
+            pinned: bool,
+            internal: bool,
+            group_color: Option<Color>,
+        },
+    }
+    let cells: Vec<Cell> = items
         .iter()
-        .map(|tab| {
-            (
-                tab.title().to_string(),
-                tab.pinned,
-                tab.current.url.starts_with("crabby://"),
-            )
+        .filter_map(|item| match item {
+            StripItem::Group(id) => app.session.group(*id).map(|g| {
+                let (r, gr, b) = g.color.rgb();
+                Cell::Chip {
+                    id: *id,
+                    label: g.label(),
+                    color: Color::rgb(r, gr, b),
+                    collapsed: g.collapsed,
+                    members: app.session.group_members(*id).len(),
+                }
+            }),
+            StripItem::Tab(i) => app.session.tabs().get(*i).map(|tab| Cell::Tab {
+                index: *i,
+                title: tab.title().to_string(),
+                pinned: tab.pinned,
+                internal: tab.current.url.starts_with("crabby://"),
+                group_color: tab.group_id.and_then(|id| app.session.group(id)).map(|g| {
+                    let (r, gr, b) = g.color.rgb();
+                    Color::rgb(r, gr, b)
+                }),
+            }),
         })
         .collect();
-    for (i, (title, pinned, internal)) in tabs.iter().enumerate() {
-        let tw = if *pinned { 46.0 } else { tab_w };
-        let rect = Rect::new(x, 7.0, tw, tab_bar_h() - 7.0);
-        let is_active = i == active;
-        let fill = if is_active {
-            content_bg(app)
-        } else if rect.contains(app.hover) {
-            t.surface_hover
-        } else {
-            t.control
-        };
-        p.rounded_rect(rect, 9.0, fill);
-        if is_active {
-            p.fill_rect(
-                Rect::new(rect.x() + 12.0, rect.y(), rect.width() - 24.0, 3.0),
-                CRAB,
-            );
-        }
-        let cy = rect.center().y + 2.0;
-        if *internal {
-            draw_crab(p, rect.x() + 17.0, cy + 1.0, 7.5, CRAB);
-        } else {
-            icon_globe(p, Point::new(rect.x() + 17.0, cy), 7.5, t.text_muted);
-        }
-        if *pinned {
-            icon_pin(p, Point::new(rect.right() - 13.0, cy), t.text_faint);
-        } else {
-            let label = text.fit(title, 13.0, tw - 62.0);
-            text.draw(
-                p,
-                &label,
-                rect.x() + 30.0,
-                cy + 4.5,
-                13.0,
-                if is_active { t.text } else { t.text_muted },
-            );
-            let close = Rect::new(rect.right() - 28.0, cy - 10.0, 20.0, 20.0);
-            if close.contains(app.hover) {
-                p.rounded_rect(close, 5.0, t.surface_hover);
+    for cell in &cells {
+        match cell {
+            Cell::Chip {
+                id,
+                label,
+                color,
+                collapsed,
+                members,
+            } => {
+                let shown = if *collapsed {
+                    format!("{label} ({members})")
+                } else {
+                    label.clone()
+                };
+                let label_w = text.width(&shown, 12.5).min(140.0);
+                let chip_w = label_w + 34.0;
+                let rect = Rect::new(x, 10.0, chip_w, tab_bar_h() - 13.0);
+                p.rounded_rect(rect, 9.0, *color);
+                let fitted = text.fit(&shown, 12.5, chip_w - 26.0);
+                text.draw(
+                    p,
+                    &fitted,
+                    rect.x() + 12.0,
+                    rect.center().y + 4.5,
+                    12.5,
+                    Color::rgb(0xff, 0xff, 0xff),
+                );
+                hit(app, rect, Action::GroupChip(*id));
+                x += chip_w + 6.0;
             }
-            icon_x(p, close.center(), 4.5, t.text_muted);
-            hit(app, close, Action::CloseTab(i));
+            Cell::Tab {
+                index: i,
+                title,
+                pinned,
+                internal,
+                group_color,
+            } => {
+                let tw = if *pinned { 46.0 } else { tab_w };
+                let rect = Rect::new(x, 7.0, tw, tab_bar_h() - 7.0);
+                let is_active = *i == active;
+                let fill = if is_active {
+                    content_bg(app)
+                } else if rect.contains(app.hover) {
+                    t.surface_hover
+                } else {
+                    t.control
+                };
+                p.rounded_rect(rect, 9.0, fill);
+                if is_active {
+                    p.fill_rect(
+                        Rect::new(rect.x() + 12.0, rect.y(), rect.width() - 24.0, 3.0),
+                        CRAB,
+                    );
+                }
+                // Group color bar along the tab's bottom edge.
+                if let Some(color) = group_color {
+                    p.fill_rect(
+                        Rect::new(
+                            rect.x() + 10.0,
+                            rect.bottom() - 4.0,
+                            rect.width() - 20.0,
+                            3.0,
+                        ),
+                        *color,
+                    );
+                }
+                let cy = rect.center().y + 2.0;
+                if *internal {
+                    draw_crab(p, rect.x() + 17.0, cy + 1.0, 7.5, CRAB);
+                } else {
+                    icon_globe(p, Point::new(rect.x() + 17.0, cy), 7.5, t.text_muted);
+                }
+                if *pinned {
+                    icon_pin(p, Point::new(rect.right() - 13.0, cy), t.text_faint);
+                } else {
+                    let label = text.fit(title, 13.0, tw - 62.0);
+                    text.draw(
+                        p,
+                        &label,
+                        rect.x() + 30.0,
+                        cy + 4.5,
+                        13.0,
+                        if is_active { t.text } else { t.text_muted },
+                    );
+                    let close = Rect::new(rect.right() - 28.0, cy - 10.0, 20.0, 20.0);
+                    if close.contains(app.hover) {
+                        p.rounded_rect(close, 5.0, t.surface_hover);
+                    }
+                    icon_x(p, close.center(), 4.5, t.text_muted);
+                    hit(app, close, Action::CloseTab(*i));
+                }
+                hit(app, rect, Action::Tab(*i));
+                x += tw + 6.0;
+            }
         }
-        hit(app, rect, Action::Tab(i));
-        x += tw + 6.0;
     }
     let new_rect = Rect::new(x + 2.0, 9.0, 34.0, 30.0);
     if new_rect.contains(app.hover) {
@@ -3408,7 +3556,7 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     // Window caption hint (familiar Windows layout; the OS draws
     // the real caption buttons above this strip in a framed window).
     let label = format!(
-        "Crabby Browser  ·  {}",
+        "Crabby Browser  \u{b7}  {}",
         crabby_browser::i18n::tabs_label(&app.locale, count)
     );
     text.draw_right(
@@ -5857,7 +6005,7 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
     // (action key, i18n label key, shortcut)
-    let items: [(&str, &str, &str); 13] = [
+    let items: [(&str, &str, &str); 15] = [
         ("history", "history", "Ctrl+H"),
         ("bookmarks", "bookmarks", "Ctrl+D"),
         ("reading-list", "reading_list", "Ctrl+Shift+L"),
@@ -5868,6 +6016,8 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         ("autofill", "autofill_profile", ""),
         ("print", "print_pdf", "Ctrl+P"),
         ("restore", "restore_tab", "Ctrl+Shift+T"),
+        ("group-this-tab", "group_this_tab", ""),
+        ("group-by-site", "group_by_site", ""),
         ("close-others", "close_others", ""),
         ("clear", "clear_data", ""),
         ("settings", "settings", ""),
@@ -7008,7 +7158,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -7275,6 +7425,31 @@ fn apply_page(app: &mut App, page: &str) {
             app.refresh_omnibox();
             app.omnibox.move_next();
             app.status = app.tr("suggestions");
+        }
+        "tabgroups" => {
+            // Leap-8 screenshot seed: fresh session (profile
+            // tabs would scramble indices), one expanded group,
+            // one collapsed group, active tab ungrouped.
+            app.session = Session::new();
+            for (url, title) in [
+                ("https://rust.example/book", "The Rust Book"),
+                ("https://rust.example/std", "std - Rust"),
+                ("https://news.example/today", "Today"),
+                ("https://news.example/world", "World"),
+                ("https://docs.example/guide", "Guide"),
+            ] {
+                let last = app.session.tabs().len() - 1;
+                app.session.activate(last);
+                app.session.open_tab(NavEntry::new(url, title), false);
+            }
+            app.session
+                .create_group(&[1, 2], "Rust", GroupColor::Purple);
+            if let Some(gid) = app.session.create_group(&[3, 4], "News", GroupColor::Blue) {
+                app.session.set_group_collapsed(gid, true);
+            }
+            app.session.activate(5);
+            app.sync_address();
+            app.status = app.tr("tab_group");
         }
         "historysearch" => {
             app.navigate_input(InternalPage::History.url());
