@@ -349,3 +349,29 @@ Honest limits: the host must call the trigger on arrival
 Light/Dark/Glass screenshots owed), replies still send via
 the normal Outbox/SMTP path, no real ManageSieve server
 proof, Shift_JIS/GB18030/EUC charset tables remain owed.
+
+## Leap-8: sender authentication trust surface (2026-12-18)
+
+`src/authentication.rs`: SPF/DKIM/DMARC verdicts as the
+receiving server recorded them, evaluated at MIME import and
+persisted on the message. Only the topmost
+`Authentication-Results` header (RFC 8601) is trusted, with
+its authserv-id preserved; `Received-SPF` (RFC 7208) fills in
+only when no `spf=` result exists; `DKIM-Signature` domains
+are recorded as presence only (Crabby Mail does not verify
+signatures itself and never claims a pass from one). DMARC
+relaxed alignment against the `From:` domain uses an
+organizational-domain approximation (last two labels, three
+for a small built-in two-level-suffix list; no full
+public-suffix list bundled). One verdict per message:
+verified / caution / failed / unknown, with stable reason
+codes, a display-name spoof check (name embedding a different
+address/domain), and an informational Reply-To difference.
+The reading pane banners failed/caution mail with localized
+text (en/es/fr/de) plus the recorded SPF/DKIM/DMARC detail
+line; verified/unknown mail stays quiet. Agent verb
+`sender_authentication` added in-crate (can_read metadata;
+bus catalog wiring owed outside this crate). Honest limits:
+no DNS lookups, no DKIM crypto verification, no ARC chain
+validation (recorded as an other-method only), PGP still
+absent, Light/Dark/Glass banner screenshots owed.

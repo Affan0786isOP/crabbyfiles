@@ -76,6 +76,13 @@ pub use wiring::{
 };
 
 pub mod agent;
+pub mod authentication;
+pub use authentication::{
+    display_name_mismatch, domains_aligned, evaluate_sender_authentication, organizational_domain,
+    parse_authentication_results, parse_dkim_signature_domain, parse_received_spf, AuthReason,
+    AuthResult, AuthVerdict, MethodOutcome, SenderAuthentication, MAX_AUTH_HEADER_BYTES,
+    MAX_AUTH_METHODS, MAX_DKIM_SIGNATURES,
+};
 pub mod i18n;
 pub mod triage;
 pub use triage::{
@@ -1096,6 +1103,12 @@ pub struct Message {
     /// RFC 3834 `Auto-Submitted` on the incoming message
     /// (Leap-6); `None` when the header was absent/unusable.
     pub auto_submitted: Option<AutoSubmitted>,
+    /// Sender authentication verdict recorded at import time
+    /// (Leap-8, see [`authentication`]): SPF/DKIM/DMARC as the
+    /// receiving server recorded them. `None` when the message
+    /// carried no auth headers (local/demo/older-store mail),
+    /// which is not a failure and never banners.
+    pub authentication: Option<SenderAuthentication>,
 }
 
 impl Message {
@@ -2937,6 +2950,7 @@ pub struct ParsedMessage {
     pub list_unsubscribe_post: bool,
     pub list_id: Option<String>,
     pub auto_submitted: Option<AutoSubmitted>,
+    pub authentication: Option<SenderAuthentication>,
 }
 
 fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
@@ -3202,8 +3216,26 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         "",
         &mut budget,
     );
+    let from = decoded("from").and_then(|v| Address::parse(&v));
+    let reply_to = decoded("reply-to").and_then(|v| Address::parse(&v));
+    let header_values = |name: &str| -> Vec<String> {
+        headers
+            .iter()
+            .filter(|h| h.name == name)
+            .map(|h| h.value.clone())
+            .collect()
+    };
+    let authentication = from.as_ref().and_then(|from| {
+        evaluate_sender_authentication(
+            from,
+            reply_to.as_ref(),
+            &header_values("authentication-results"),
+            get_header(&headers, "received-spf"),
+            &header_values("dkim-signature"),
+        )
+    });
     ParsedMessage {
-        from: decoded("from").and_then(|v| Address::parse(&v)),
+        from,
         to: decoded("to")
             .map(|v| parse_address_list(&v))
             .unwrap_or_default(),
@@ -3227,6 +3259,7 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
             .is_some_and(|v| v.to_ascii_lowercase().contains("one-click")),
         list_id: get_header(&headers, "list-id").map(|v| v.trim().chars().take(1024).collect()),
         auto_submitted: get_header(&headers, "auto-submitted").and_then(AutoSubmitted::parse),
+        authentication,
         headers,
     }
 }
@@ -3264,6 +3297,7 @@ impl ParsedMessage {
             list_unsubscribe_post: self.list_unsubscribe_post,
             list_id: self.list_id,
             auto_submitted: self.auto_submitted,
+            authentication: self.authentication,
         }
     }
 }
@@ -3522,6 +3556,7 @@ impl ComposeDraft {
             list_unsubscribe_post: false,
             list_id: None,
             auto_submitted: None,
+            authentication: None,
         }
     }
 
@@ -3899,6 +3934,7 @@ fn demo_msg(
         list_unsubscribe_post: false,
         list_id: None,
         auto_submitted: None,
+        authentication: None,
     }
 }
 
@@ -4867,6 +4903,13 @@ impl MailStore {
                                         .map(|a| Json::Str(a.as_str().to_string()))
                                         .unwrap_or(Json::Null),
                                 ),
+                                (
+                                    "authentication".into(),
+                                    m.authentication
+                                        .as_ref()
+                                        .map(|a| Json::Str(a.to_store_string()))
+                                        .unwrap_or(Json::Null),
+                                ),
                             ])
                         })
                         .collect(),
@@ -5236,6 +5279,11 @@ impl MailStore {
                     .get("auto_submitted")
                     .and_then(Json::as_str)
                     .and_then(AutoSubmitted::parse),
+                // Absent in older stores.
+                authentication: m
+                    .get("authentication")
+                    .and_then(Json::as_str)
+                    .and_then(SenderAuthentication::from_store_string),
             });
         }
         for d in j.get("drafts").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -7186,6 +7234,49 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].email, "maya@example.com");
     }
+    #[test]
+    fn leap8_sender_authentication_parse_mime_and_store_round_trip() {
+        let raw = "From: Example Bank <alerts@bank.example.com>\r\n\
+                   Reply-To: help@bank.example.com\r\n\
+                   Subject: Statement\r\n\
+                   Authentication-Results: mx.crabby.example;\
+                   spf=pass smtp.mailfrom=bounce@bank.example.com;\
+                   dkim=pass header.d=bank.example.com;\
+                   dmarc=pass header.from=bank.example.com\r\n\
+                   Authentication-Results: mx.evil.example; dmarc=fail\r\n\
+                   DKIM-Signature: v=1; d=bank.example.com; s=sel1; b=zz\r\n\r\nbody\r\n";
+        let parsed = parse_mime_message(raw);
+        let auth = parsed.authentication.clone().expect("auth recorded");
+        assert_eq!(auth.verdict, AuthVerdict::Verified);
+        assert_eq!(auth.authserv_id.as_deref(), Some("mx.crabby.example"));
+        assert_eq!(auth.dkim_signature_domains, vec!["bank.example.com"]);
+        let msg = parsed.into_message("a", "inbox", 0);
+        assert_eq!(msg.authentication.as_ref(), Some(&auth));
+
+        // Store round-trip keeps the verdict; mail without auth
+        // headers stays None (never a fake failure).
+        let mut store = MailStore::new();
+        let acc = store.add_account("Me", "me@example.com");
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let mut stored = msg.clone();
+        stored.id = "m-auth".into();
+        stored.account_id = acc.clone();
+        stored.folder_id = inbox.clone();
+        store.messages.push(stored);
+        let plain = parse_mime_message("From: alice@example.com\r\nSubject: Hi\r\n\r\nbody\r\n");
+        assert_eq!(plain.authentication, None);
+        let mut plain_msg = plain.into_message(&acc, &inbox, 0);
+        plain_msg.id = "m-plain".into();
+        store.messages.push(plain_msg);
+        let back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert_eq!(back.messages[0].authentication.as_ref(), Some(&auth));
+        assert_eq!(back.messages[1].authentication, None);
+    }
+
     #[test]
     fn leap6_auto_submitted_parse_mime_and_store_round_trip() {
         assert_eq!(AutoSubmitted::parse("no"), Some(AutoSubmitted::No));
