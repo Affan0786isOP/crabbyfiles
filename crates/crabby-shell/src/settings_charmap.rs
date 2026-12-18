@@ -365,11 +365,16 @@ impl CharmapSettings {
     pub fn to_text(&self) -> String {
         let favs: Vec<String> = self.favorites.iter().map(|c| codepoint_label(*c)).collect();
         let recents: Vec<String> = self.recents.iter().map(|c| codepoint_label(*c)).collect();
+        // Copy buffer persists as codepoints (like favorites)
+        // so the backend clipboard seam can consume it; raw
+        // text could contain '=' or newlines a user picked.
+        let copy: Vec<String> = self.copy_buffer.chars().map(codepoint_label).collect();
         format!(
-            "charmap.block={}\ncharmap.favorites={}\ncharmap.recents={}",
+            "charmap.block={}\ncharmap.favorites={}\ncharmap.recents={}\ncharmap.copy={}",
             self.block,
             favs.join(","),
-            recents.join(",")
+            recents.join(","),
+            copy.join(",")
         )
     }
 
@@ -398,6 +403,13 @@ impl CharmapSettings {
                         .split(',')
                         .filter_map(parse_codepoint)
                         .take(MAX_RECENTS)
+                        .collect();
+                }
+                "charmap.copy" => {
+                    s.copy_buffer = value
+                        .split(',')
+                        .filter_map(parse_codepoint)
+                        .take(MAX_COPY_LEN)
                         .collect();
                 }
                 _ => {}
@@ -454,6 +466,7 @@ mod tests {
         assert_eq!(parsed.block, "Arrows");
         assert_eq!(parsed.favorites, vec!['→']);
         assert_eq!(parsed.recents, vec!['←']);
+        assert_eq!(parsed.copy_buffer, "←");
         assert!(CharmapSettings::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
     }
 }
