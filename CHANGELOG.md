@@ -22,7 +22,10 @@ version (currently 0.2.0, pre-release; packaging prep on
   Hyprland ids still counted unapplied). Fixture
   fake-compositor/fake-agent evidence; live guest proof
   owed.
+<<<<<<< HEAD
 
+=======
+>>>>>>> pr633
 ### Session-services packaged unit + activity producer (2026-12-18)
 - **Packaged systemd user unit**
   (`packaging/linux/systemd/crabby-session-services.service`)
