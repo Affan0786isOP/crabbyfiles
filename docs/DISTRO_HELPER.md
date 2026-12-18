@@ -42,10 +42,18 @@ request is read and recorded in the audit log; a LUKS
 passphrase arrives only on an inherited `--secret-fd`, is
 held in a redacted in-memory wrapper, and execution refuses
 without it (`secret-missing`) or with one the plan does not
-need (`secret-unexpected`). Gates 3 (QEMU install test) and
-5 (real hardware) remain unmet; the real execution backend,
-GUI invocation via polkit and security review are owed
-before any destructive job can run.
+need (`secret-unexpected`). The GUI-side invocation client
+exists (`helper_client.rs`, `crabby-installer
+--invoke-helper validate|execute`): it preflights the sealed
+manifest locally so a plan that cannot pass never triggers a
+polkit prompt, launches the helper under `pkexec` with a
+one-shot socket in a private 0700 directory, sends the
+request envelope, passes any LUKS secret only on the
+inherited pipe fd, and parses the event stream strictly
+into a verdict. Gates 3 (QEMU install test) and 5 (real
+hardware) remain unmet; the real execution backend and
+security review are owed before any destructive job can
+run.
 
 ## Why a helper at all
 

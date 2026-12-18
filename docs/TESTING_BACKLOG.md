@@ -979,9 +979,13 @@ app, the testing still owed before the app can be called done.
       against a file-backed image + target root only (real GPT
       bytes with CRCs, config generation, locked account,
       LUKS honestly refused); installer 116 tests
-- [ ] Helper real execution backend + GUI polkit invocation +
-      security review; `execute_real` stays refused until
-      gates 3/5 pass
+- [x] Helper GUI polkit invocation client (2026-12-18,
+      glint): preflight before prompt, pkexec argv plan,
+      private socket dir, secret pipe fd, strict event
+      parse; installer 122 tests + 3 client e2e vs real
+      helper binary, offline (no real polkit daemon run)
+- [ ] Helper real execution backend + security review;
+      `execute_real` stays refused until gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
       dual-boot alongside shrink vs real Windows partition,
       Secure Boot story, driver/firmware verdicts on real
