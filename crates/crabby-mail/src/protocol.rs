@@ -3551,6 +3551,14 @@ pub struct OutgoingMessage {
     /// Metadata-only attachments (no bytes) are refused at
     /// build time rather than silently dropped.
     pub attachments: Vec<Attachment>,
+    /// Leap-16 PGP/MIME: prebuilt RFC 3156 body; when set,
+    /// `body` is emitted verbatim under this Content-Type and
+    /// `attachments` must be empty (they are inside the
+    /// protected inner part).
+    pub pgp_mime_content_type: Option<String>,
+    /// Leap-16 Autocrypt header value for our own key,
+    /// emitted folded. `None` when no own key / opted out.
+    pub autocrypt_header: Option<String>,
 }
 
 fn encode_header_text(value: &str) -> String {
@@ -3724,6 +3732,8 @@ impl OutgoingMessage {
             message_id: None,
             date_unix: now_unix,
             attachments: draft.attachments.clone(),
+            pgp_mime_content_type: draft.pgp_mime_content_type.clone(),
+            autocrypt_header: None,
         }
     }
 
@@ -3842,6 +3852,8 @@ impl OutgoingMessage {
             "in-reply-to",
             "references",
             "mime-version",
+            "autocrypt",
+            "autocrypt-gossip",
         ];
         for (name, value) in &self.extra_headers {
             let lower = name.to_ascii_lowercase();
@@ -3860,9 +3872,61 @@ impl OutgoingMessage {
             out.push_str(&fold_header(&format!("{name}: {}", value.trim())));
             out.push_str("\r\n");
         }
+        // Leap-16 Autocrypt: our own key header, folded
+        // inside keydata (unfolding + whitespace-tolerant
+        // base64 parsing restores it; see parse_autocrypt_header).
+        if let Some(value) = &self.autocrypt_header {
+            check_no_injection("autocrypt header", value)?;
+            if value.len() > 16_384 || !value.starts_with("addr=") {
+                return invalid("autocrypt header value is not usable");
+            }
+            out.push_str("Autocrypt: ");
+            let mut col = 11usize;
+            for word in value.split(' ') {
+                // Long keydata token: hard-fold at 72 cols.
+                let mut rest = word;
+                loop {
+                    let room = 78usize.saturating_sub(col);
+                    if rest.len() <= room {
+                        out.push_str(rest);
+                        col += rest.len();
+                        break;
+                    }
+                    let take = room.max(1);
+                    out.push_str(&rest[..take]);
+                    out.push_str("\r\n ");
+                    col = 1;
+                    rest = &rest[take..];
+                }
+                out.push(' ');
+                col += 1;
+                if col > 72 {
+                    out.push_str("\r\n ");
+                    col = 1;
+                }
+            }
+            out.push_str("\r\n");
+        }
         out.push_str("MIME-Version: 1.0\r\n");
         let body = self.body.replace("\r\n", "\n").replace('\r', "\n");
-        if self.attachments.is_empty() {
+        if let Some(content_type) = &self.pgp_mime_content_type {
+            // Leap-16 PGP/MIME: body is the prebuilt RFC 3156
+            // multipart. Attachments outside it would leak
+            // around the envelope, so they are refused.
+            if !self.attachments.is_empty() {
+                return invalid("PGP/MIME message carries attachments outside the protected part");
+            }
+            let lower = content_type.to_ascii_lowercase();
+            if !(lower.starts_with("multipart/signed") || lower.starts_with("multipart/encrypted"))
+                || content_type.chars().any(|c| c.is_control())
+                || content_type.len() > 512
+            {
+                return invalid("PGP/MIME content type is not a signed/encrypted multipart");
+            }
+            out.push_str(&fold_header(&format!("Content-Type: {content_type}")));
+            out.push_str("\r\n\r\n");
+            out.push_str(&body.replace('\n', "\r\n"));
+        } else if self.attachments.is_empty() {
             out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
             out.push_str("Content-Transfer-Encoding: 8bit\r\n");
             out.push_str("\r\n");
@@ -7643,6 +7707,8 @@ mod tests {
             message_id: Some("out-1@crabby.local".into()),
             date_unix: 1_765_000_000,
             attachments: Vec::new(),
+            pgp_mime_content_type: None,
+            autocrypt_header: None,
         }
     }
 
@@ -9862,6 +9928,49 @@ mod tests {
         )];
         assert!(msg.build_raw().is_err());
     }
+    #[test]
+    fn outgoing_pgp_mime_and_autocrypt_header_build_raw() {
+        // Leap-16: prebuilt PGP/MIME body emitted verbatim
+        // under its Content-Type; attachments outside the
+        // envelope are refused; Autocrypt header folds within
+        // line limits and parses back.
+        let own = crate::generate_key("Me", "maya@example.com", 1_700_000_000, 0).unwrap();
+        let mut msg = outgoing();
+        let (ctype, body) =
+            crate::build_compose_pgp_mime("protected hello", &[], Some(&own), None, 1_700_000_000)
+                .unwrap();
+        msg.body = body;
+        msg.pgp_mime_content_type = Some(ctype);
+        msg.autocrypt_header =
+            Some(crate::build_autocrypt_header(&own, "maya@example.com", false).unwrap());
+        let raw = msg.build_raw().unwrap();
+        assert!(raw.contains("multipart/signed"), "{raw}");
+        assert!(raw.contains("Autocrypt: addr=maya@example.com"), "{raw}");
+        for line in raw.lines() {
+            assert!(line.len() <= 998, "line too long: {}", line.len());
+        }
+        // The emitted message verifies and the Autocrypt
+        // header field is captured on receipt parse.
+        let parsed = crate::parse_mime_message(&raw);
+        assert!(parsed.autocrypt.is_some());
+        let mut ring = crate::Keyring::new();
+        ring.import(crate::export_public_key(&own).as_bytes())
+            .unwrap();
+        let verdict = crate::verify_signed_mime(&raw, &ring, 1_700_000_100).unwrap();
+        assert_eq!(
+            verdict.kind,
+            crate::SigVerdictKind::Valid,
+            "{}",
+            verdict.detail
+        );
+        // Attachment outside the envelope: refused.
+        msg.attachments = vec![Attachment::with_data("x.txt", "text/plain", b"x".to_vec())];
+        assert!(msg.build_raw().is_err());
+        // Spoofed extra Autocrypt header: refused.
+        let mut msg2 = outgoing();
+        msg2.extra_headers = vec![("Autocrypt".into(), "addr=evil@example.com".into())];
+        assert!(msg2.build_raw().is_err());
+    }
     // ---------------- SMTP PIPELINING/CHUNKING/SIZE mock ----------------
 
     /// SMTP responder advertising PIPELINING, CHUNKING,
@@ -10483,6 +10592,8 @@ mod tests {
             message_id: None,
             date_unix: 1_700_000_000,
             attachments: vec![],
+            pgp_mime_content_type: None,
+            autocrypt_header: None,
         };
         let raw = msg.build_raw().unwrap();
         // Raw UTF-8 display names (quoted where specials
@@ -10778,6 +10889,8 @@ mod tests {
             list_id: None,
             auto_submitted: None,
             authentication: None,
+            autocrypt: None,
+            autocrypt_gossip: Vec::new(),
         })
     }
 
@@ -11900,6 +12013,8 @@ mod tests {
                 "application/pdf",
                 b"%PDF".to_vec(),
             )],
+            pgp_mime_content_type: None,
+            autocrypt_header: None,
         };
         let raw = msg.build_raw().unwrap();
         for line in raw.lines() {
@@ -11977,7 +12092,10 @@ mod tests {
     #[test]
     fn leap15_quota_commands_over_mock_server() {
         let (port, transcript, server) = mock_server(|r, w, t| {
-            send(w, "* OK [CAPABILITY IMAP4rev1 QUOTA=RES-STORAGE QUOTA=RES-MESSAGE] ready\r\n");
+            send(
+                w,
+                "* OK [CAPABILITY IMAP4rev1 QUOTA=RES-STORAGE QUOTA=RES-MESSAGE] ready\r\n",
+            );
             loop {
                 let line = recv(r, t);
                 if line.is_empty() {
@@ -11986,13 +12104,19 @@ mod tests {
                 let tag = tag_of(&line).to_string();
                 let upper = line.to_ascii_uppercase();
                 if upper.contains(" CAPABILITY") {
-                    send(w, "* CAPABILITY IMAP4rev1 QUOTA=RES-STORAGE QUOTA=RES-MESSAGE\r\n");
+                    send(
+                        w,
+                        "* CAPABILITY IMAP4rev1 QUOTA=RES-STORAGE QUOTA=RES-MESSAGE\r\n",
+                    );
                     send(w, &format!("{tag} OK done\r\n"));
                 } else if upper.contains(" LOGIN") {
                     send(w, &format!("{tag} OK logged in\r\n"));
                 } else if upper.contains(" GETQUOTAROOT") {
                     send(w, "* QUOTAROOT INBOX \"#user/alice\"\r\n");
-                    send(w, "* QUOTA \"#user/alice\" (STORAGE 950 1000 MESSAGE 9 10)\r\n");
+                    send(
+                        w,
+                        "* QUOTA \"#user/alice\" (STORAGE 950 1000 MESSAGE 9 10)\r\n",
+                    );
                     send(w, &format!("{tag} OK done\r\n"));
                 } else if upper.contains(" GETQUOTA") {
                     send(w, "* QUOTA \"#user/alice\" (STORAGE 950 1000)\r\n");
