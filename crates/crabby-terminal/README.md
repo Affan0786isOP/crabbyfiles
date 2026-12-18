@@ -46,6 +46,20 @@ usage), never silently ignored. `--help` prints usage;
   collapsed, 128-char cap) for the tab label, accessible
   names, pane headers and the OS window title, which follows
   the focused pane.
+- **Tab lifecycle** (Leap-2): Ctrl+Shift+U reopens the most
+  recently closed tab at its old index (16 remembered; fresh
+  shell in the saved directory with its custom name — process
+  and scrollback are not restored and the notice says so),
+  Ctrl+Shift+D duplicates the focused pane as a new tab after
+  the active one (same profile/directory, fresh shell, custom
+  name not inherited), and Ctrl+Shift+R or double-clicking a
+  tab renames it: a custom name OSC titles no longer override,
+  empty clears it, and it persists in the session file
+  (`custom-title` records older builds safely skip). A
+  background tab that produces output (or rings a standalone
+  BEL — OSC terminators and graphics payloads do not count)
+  after its startup grace window shows an activity/bell badge
+  on its tab and in its accessible name until visited.
 - Shift+PageUp/Down and mouse wheel scroll scrollback (2,000 lines)
 - Ctrl+Shift+F find in scrollback + live screen: smart-case by
   default (lowercase query = case-insensitive), Aa toggle /
@@ -54,7 +68,17 @@ usage), never silently ignored. `--help` prints usage;
   word characters), all matches highlighted, current match in
   Crabby orange, Enter/Shift+Enter/F3 step with wrap, `n of m`
   count, Esc closes; matches refresh as output streams without
-  yanking the view. No regex find.
+  yanking the view. **Regex find** (`src/regex.rs`, `.*` toggle
+  / Alt+R): a hand-rolled Thompson-NFA (Pike VM) engine — no
+  backtracking, so `(a+)+$` cannot hang the find bar — with
+  classes/POSIX classes, alternation, groups, greedy/lazy and
+  counted repeats, anchors, `\b`, and `(?i)` flags. The case
+  and whole-word toggles still apply (smart case keys off
+  uppercase literals); empty matches are skipped; a pattern
+  that cannot compile (backreferences, look-around and
+  possessive quantifiers are honestly refused) shows its error
+  in the find card instead of "No results". Pattern/repeat/
+  compiled-size caps bound hostile input.
 - Ctrl+Shift+L cycles Light/Dark/Glass chrome (the pane stays a
   dark terminal surface in every theme, like Windows Terminal).
   The choice is persisted in the session file and restored on
@@ -66,7 +90,7 @@ usage), never silently ignored. `--help` prints usage;
   tabular output; short lines extract as empty rows so the
   rectangle's line count and alignment survive, and the status
   bar reports the block's lines × columns on release and on
-  copy. Double-click selects a word/path/flag (POSIX and
+  copy. Triple-click selects the whole line. Double-click selects a word/path/flag (POSIX and
   Windows paths, `user@host:path`, `--flag=value`, `$HOME/bin`;
   trailing sentence `.`/`:` trimmed), Ctrl+Shift+C copies to
   the OS clipboard, Ctrl+Shift+V pastes. Copy extraction is
@@ -116,7 +140,15 @@ usage), never silently ignored. `--help` prints usage;
   lines, last exit code in the status bar, Ctrl+Up/Down jumps
   between prompts, and the reported cwd follows the shell for
   session restore. Shells without integration simply show none
-  of this.
+  of this. Ctrl+Shift+O copies the last finished command's
+  output (or the running command's so far) using the OSC 133
+  output range, and says so honestly when there are no marks;
+  Ctrl+Shift+E exports the focused pane's transcript
+  (scrollback + screen, trailing blanks trimmed, 4 MiB cap
+  keeping the most recent lines) to a fresh owner-only
+  `crabby-terminal-transcript-<unix-seconds>.txt` in the tab's
+  directory — never overwriting an existing file. Scrollback
+  can contain secrets; the export is plain text by design.
 - **Profile import** (`src/profile_import.rs`):
   `crabby-terminal --import-profiles <file>` reads Windows
   Terminal `settings.json` (JSONC), `alacritty.toml` or

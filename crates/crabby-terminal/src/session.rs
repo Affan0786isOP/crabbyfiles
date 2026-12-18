@@ -3,6 +3,12 @@
 //! loaded, so pre-1809 Windows reports honestly), stub elsewhere.
 //! Adapted from the CrabbyFiles embedded terminal's PTY layer,
 //! generalised from a fixed shell to program + args.
+//!
+//! Leap-2 session depth: custom (renamed) tab titles that OSC
+//! titles no longer override, background activity/bell
+//! tracking for the tab strip, respawn snapshots for
+//! reopen-closed/duplicate-tab, and transcript /
+//! last-command-output extraction for copy and export.
 
 use crate::core::TermGrid;
 use crate::profiles::{ProfileKind, ResolvedProfile};
@@ -39,6 +45,95 @@ pub const MAX_PASTE_BYTES: usize = 1024 * 1024;
 /// `MAX_PAYLOAD_BYTES` dispatch cap — a payload scanned here
 /// but refused there is a silent drop (asserted in tests).
 const MAX_OSC_PAYLOAD: usize = 16 * 1024;
+/// Output in a tab's first moments (the shell's startup
+/// prompt after restore/duplicate) does not count as
+/// background activity; only output after this age raises the
+/// tab-strip activity/bell indicator.
+pub const ACTIVITY_GRACE_MS: u64 = 1500;
+/// Transcript export/copy cap. Scrollback itself is bounded
+/// (2,000 lines), so this only bites at extreme grid widths;
+/// the most recent lines are kept and truncation is reported.
+pub const MAX_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Everything needed to respawn a tab like this one: profile,
+/// working directory and titles. Honest scope: the running
+/// process, its state and the scrollback do not come back —
+/// reopen/duplicate start a fresh shell in the same place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabSnapshot {
+    pub kind: ProfileKind,
+    pub cwd: PathBuf,
+    /// Display title at snapshot time (for status notices).
+    pub title: String,
+    /// User-renamed title, restored as a custom title so the
+    /// new shell's OSC titles do not override it either.
+    pub custom_title: Option<String>,
+}
+
+/// Extracted plain text (transcript or one command's output),
+/// with the bounds that were applied stated, not hidden.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedText {
+    pub text: String,
+    pub lines: usize,
+    /// True when older lines were dropped to fit
+    /// [`MAX_TRANSCRIPT_BYTES`].
+    pub truncated: bool,
+}
+
+/// Join `lines[start..=end]` (clamped), trimming trailing
+/// blank lines, keeping the most recent lines within the byte
+/// cap. Control characters other than tab are stripped: grid
+/// cells should not hold any, but an export file must never
+/// carry escape bytes from hostile output.
+fn extract_lines(lines: &[String], start: usize, end: usize) -> ExtractedText {
+    if lines.is_empty() || start >= lines.len() {
+        return ExtractedText {
+            text: String::new(),
+            lines: 0,
+            truncated: false,
+        };
+    }
+    let end = end.min(lines.len() - 1);
+    let mut slice: Vec<String> = lines[start..=end]
+        .iter()
+        .map(|line| {
+            line.chars()
+                .filter(|&c| c == '\t' || !c.is_control())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    while slice.last().is_some_and(|l| l.is_empty()) {
+        slice.pop();
+    }
+    let mut truncated = false;
+    let mut bytes: usize = slice.iter().map(|l| l.len() + 1).sum();
+    while bytes > MAX_TRANSCRIPT_BYTES && slice.len() > 1 {
+        bytes -= slice[0].len() + 1;
+        slice.remove(0);
+        truncated = true;
+    }
+    // A single line wider than the cap (hostile grid width)
+    // keeps its tail on a char boundary.
+    if bytes > MAX_TRANSCRIPT_BYTES {
+        if let Some(line) = slice.first_mut() {
+            let excess = line.len() + 1 - MAX_TRANSCRIPT_BYTES;
+            let mut cut = excess.min(line.len());
+            while cut < line.len() && !line.is_char_boundary(cut) {
+                cut += 1;
+            }
+            *line = line[cut..].to_string();
+            truncated = true;
+        }
+    }
+    ExtractedText {
+        lines: slice.len(),
+        text: slice.join("\n"),
+        truncated,
+    }
+}
 
 fn clamp_geometry(cols: usize, rows: usize) -> (usize, usize) {
     (cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS))
@@ -128,6 +223,16 @@ pub struct TabSession {
     /// the drain runs dry or EOF arrives).
     child_exited: bool,
     started: Instant,
+    /// User-renamed title (Leap-2). While set, OSC titles from
+    /// the program do not change the tab label.
+    custom_title: Option<String>,
+    /// Output arrived while this tab was not being looked at
+    /// (the window clears it for the active/visible pane).
+    unseen_output: bool,
+    /// A standalone BEL arrived unseen (OSC terminators and
+    /// string payloads do not count; see `BellScanner`).
+    unseen_bell: bool,
+    bell_scanner: BellScanner,
 }
 
 impl TabSession {
@@ -204,6 +309,10 @@ impl TabSession {
             write_queue: VecDeque::new(),
             child_exited: false,
             started: Instant::now(),
+            custom_title: None,
+            unseen_output: false,
+            unseen_bell: false,
+            bell_scanner: BellScanner::default(),
         }
     }
 
@@ -303,6 +412,9 @@ impl TabSession {
         self.grid.image_count()
     }
     pub fn title(&self) -> String {
+        if let Some(custom) = &self.custom_title {
+            return custom.clone();
+        }
         // OSC titles are untrusted program output: strip control
         // characters (they would otherwise reach tab labels,
         // a11y names and logs verbatim) and cap the length.
@@ -319,6 +431,155 @@ impl TabSession {
         } else {
             cleaned.to_string()
         }
+    }
+
+    /// The user-renamed title, if any.
+    pub fn custom_title(&self) -> Option<&str> {
+        self.custom_title.as_deref()
+    }
+
+    /// Rename the tab, or clear the rename with `None`/blank
+    /// (OSC titles take over again). The name goes through the
+    /// same sanitizer as OSC titles — a rename is typed text,
+    /// but it reaches the same labels/a11y names and the
+    /// session file. Returns the stored title, if any.
+    pub fn set_custom_title(&mut self, title: Option<&str>) -> Option<&str> {
+        self.custom_title = title.and_then(|raw| {
+            if raw.trim().is_empty() {
+                return None;
+            }
+            let cleaned = crate::tabs::sanitize_tab_title(raw, "");
+            // sanitize falls back to "Terminal" when nothing
+            // printable survives; that means no usable name,
+            // i.e. clear — unless the user literally typed it.
+            if cleaned == "Terminal" && raw.trim() != "Terminal" {
+                None
+            } else {
+                Some(cleaned)
+            }
+        });
+        self.custom_title.as_deref()
+    }
+
+    /// Respawn snapshot for reopen-closed / duplicate-tab.
+    pub fn snapshot(&self) -> TabSnapshot {
+        TabSnapshot {
+            kind: self.kind,
+            cwd: self.cwd.clone(),
+            title: self.title(),
+            custom_title: self.custom_title.clone(),
+        }
+    }
+
+    /// Whether unseen output is waiting in this tab.
+    pub fn has_unseen_output(&self) -> bool {
+        self.unseen_output
+    }
+    /// Whether an unseen bell rang in this tab.
+    pub fn has_unseen_bell(&self) -> bool {
+        self.unseen_bell
+    }
+    /// The user is looking at this tab now; clear activity.
+    pub fn mark_seen(&mut self) {
+        self.unseen_output = false;
+        self.unseen_bell = false;
+    }
+
+    /// The whole scrollback + live screen as plain text,
+    /// trailing blank lines trimmed, most-recent lines kept
+    /// within [`MAX_TRANSCRIPT_BYTES`].
+    pub fn transcript(&self) -> ExtractedText {
+        let lines = self.search_lines();
+        if lines.is_empty() {
+            return ExtractedText {
+                text: String::new(),
+                lines: 0,
+                truncated: false,
+            };
+        }
+        extract_lines(&lines, 0, lines.len() - 1)
+    }
+
+    /// The most recent finished command's output (shell
+    /// integration OSC 133 output range), or the running
+    /// command's output so far. `None` when the shell reports
+    /// no marks or the command produced no output lines yet —
+    /// the caller says so instead of copying nothing silently.
+    /// The returned exit code is the finished command's, when
+    /// the shell reported one.
+    pub fn last_command_output(&self) -> Option<(ExtractedText, Option<i32>, bool)> {
+        let lines = self.search_lines();
+        if let Some(block) = self.shell.last_finished() {
+            if let Some((start, end)) = block.output_range() {
+                let text = extract_lines(&lines, start, end);
+                if !text.text.is_empty() {
+                    return Some((text, block.exit_code, false));
+                }
+            }
+        }
+        if let Some(block) = self.shell.running_block() {
+            if let Some(start) = block.output_line {
+                if !lines.is_empty() {
+                    let text = extract_lines(&lines, start, lines.len() - 1);
+                    if !text.text.is_empty() {
+                        return Some((text, None, true));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Write the transcript to a fresh file in `dir`
+    /// (`crabby-terminal-transcript-<unix-seconds>.txt`, `-1`,
+    /// `-2`, … when taken; never overwrites), owner-only on
+    /// Unix because scrollback can hold secrets. Returns the
+    /// path and whether older lines were truncated away.
+    pub fn export_transcript(&self, dir: &Path) -> Result<(PathBuf, bool), String> {
+        if !dir.is_dir() {
+            return Err(format!("{} is not a directory", dir.display()));
+        }
+        let transcript = self.transcript();
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut body = String::new();
+        if transcript.truncated {
+            body.push_str("[older scrollback lines truncated to fit the export cap]\n");
+        }
+        body.push_str(&transcript.text);
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        for attempt in 0..100u32 {
+            let name = if attempt == 0 {
+                format!("crabby-terminal-transcript-{secs}.txt")
+            } else {
+                format!("crabby-terminal-transcript-{secs}-{attempt}.txt")
+            };
+            let path = dir.join(name);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    file.write_all(body.as_bytes())
+                        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                    return Ok((path, transcript.truncated));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!("cannot create {}: {e}", path.display()));
+                }
+            }
+        }
+        Err("could not find a free transcript file name".to_string())
     }
 
     /// Drain PTY output; sync grid+PTY size. True when changed.
@@ -364,6 +625,9 @@ impl TabSession {
         // a live shell and dirtying every poll).
         if (eof || (self.child_exited && !drained)) && !self.exited {
             self.exited = true;
+            if self.started.elapsed().as_millis() as u64 >= ACTIVITY_GRACE_MS {
+                self.unseen_output = true;
+            }
             self.status = format!("{} exited", self.kind.label());
             dirty = true;
         }
@@ -412,6 +676,17 @@ impl TabSession {
     /// chunk, shell marks and a scrolled-up viewport are
     /// re-anchored by however many lines scrollback dropped.
     pub fn feed_output(&mut self, bytes: &[u8]) {
+        // Background activity/bell for the tab strip. The
+        // scanner runs on the raw chunk (its state carries
+        // across chunks); startup output inside the grace
+        // window does not raise the indicator.
+        let bell = self.bell_scanner.scan(bytes);
+        if !bytes.is_empty() && self.started.elapsed().as_millis() as u64 >= ACTIVITY_GRACE_MS {
+            self.unseen_output = true;
+            if bell {
+                self.unseen_bell = true;
+            }
+        }
         let mut buf = std::mem::take(&mut self.osc_carry);
         buf.extend_from_slice(bytes);
         let base_line = self.grid.scrollback_len() + self.grid.cursor_y;
@@ -610,6 +885,100 @@ impl TabSession {
         self.scroll_offset = (self.scroll_offset as isize)
             .saturating_add(lines)
             .clamp(0, max) as usize;
+    }
+}
+
+/// Standalone-BEL scanner for the background-tab bell
+/// indicator. A BEL that terminates an OSC string, or sits
+/// inside a DCS/APC/PM/SOS string payload (sixel/kitty data),
+/// is not a bell; a BEL in ground text or inside a CSI
+/// sequence (C0 controls execute there) is. State carries
+/// across PTY read chunks, so a sequence split at any byte
+/// still classifies correctly.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BellState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    /// OSC string: BEL terminates, ESC may start ST.
+    Osc,
+    /// DCS/APC/PM/SOS string: only ST (ESC \\) terminates.
+    Str,
+    EscInOsc,
+    EscInStr,
+    /// ESC ( / ) / * / + / # …: one more byte to consume.
+    Charset,
+}
+
+#[derive(Default)]
+struct BellScanner {
+    state: BellState,
+}
+
+impl BellScanner {
+    /// True when `bytes` contains at least one standalone BEL.
+    fn scan(&mut self, bytes: &[u8]) -> bool {
+        let mut bell = false;
+        for &b in bytes {
+            self.state = match self.state {
+                BellState::Ground => match b {
+                    0x07 => {
+                        bell = true;
+                        BellState::Ground
+                    }
+                    0x1b => BellState::Esc,
+                    _ => BellState::Ground,
+                },
+                BellState::Esc => Self::after_esc(b),
+                BellState::Csi => match b {
+                    0x07 => {
+                        bell = true;
+                        BellState::Csi
+                    }
+                    0x1b => BellState::Esc,
+                    0x40..=0x7e => BellState::Ground,
+                    _ => BellState::Csi,
+                },
+                BellState::Osc => match b {
+                    0x07 => BellState::Ground,
+                    0x1b => BellState::EscInOsc,
+                    _ => BellState::Osc,
+                },
+                BellState::Str => match b {
+                    0x1b => BellState::EscInStr,
+                    _ => BellState::Str,
+                },
+                BellState::EscInOsc | BellState::EscInStr => {
+                    if b == b'\\' {
+                        BellState::Ground
+                    } else {
+                        // Aborted string; the ESC opens a new
+                        // escape with this byte.
+                        Self::after_esc(b)
+                    }
+                }
+                BellState::Charset => {
+                    if b == 0x1b {
+                        BellState::Esc
+                    } else {
+                        BellState::Ground
+                    }
+                }
+            };
+        }
+        bell
+    }
+
+    fn after_esc(b: u8) -> BellState {
+        match b {
+            b'[' => BellState::Csi,
+            b']' => BellState::Osc,
+            b'P' | b'X' | b'^' | b'_' => BellState::Str,
+            b'(' | b')' | b'*' | b'+' | b'#' => BellState::Charset,
+            0x1b => BellState::Esc,
+            _ => BellState::Ground,
+        }
     }
 }
 
@@ -1957,6 +2326,168 @@ mod tests {
     #[test]
     fn osc_scanner_and_dispatch_caps_agree() {
         assert_eq!(MAX_OSC_PAYLOAD, crate::shell_integration::MAX_PAYLOAD_BYTES);
+    }
+
+    fn aged_tab(cols: usize, rows: usize) -> TabSession {
+        let mut tab = cleared_tab(cols, rows);
+        // Past the activity grace window, like a tab that has
+        // been sitting in the background.
+        tab.started = Instant::now() - Duration::from_millis(ACTIVITY_GRACE_MS + 1000);
+        tab.mark_seen();
+        tab
+    }
+
+    #[test]
+    fn custom_title_overrides_osc_and_clears() {
+        let mut tab = cleared_tab(40, 6);
+        tab.feed_output(b"\x1b]2;vim file.rs\x07");
+        assert_eq!(tab.title(), "vim file.rs");
+        assert_eq!(
+            tab.set_custom_title(Some("  build\u{202e} watch ")),
+            Some("build watch")
+        );
+        assert_eq!(tab.title(), "build watch");
+        // OSC titles no longer move the label while renamed.
+        tab.feed_output(b"\x1b]2;something else\x07");
+        assert_eq!(tab.title(), "build watch");
+        assert_eq!(tab.snapshot().custom_title.as_deref(), Some("build watch"));
+        // Blank / control-only clears back to OSC.
+        assert_eq!(tab.set_custom_title(Some("   ")), None);
+        assert_eq!(tab.title(), "something else");
+        assert_eq!(tab.set_custom_title(Some("\u{1}\u{202e}")), None);
+        // Literally typing "Terminal" is a real name.
+        assert_eq!(tab.set_custom_title(Some("Terminal")), Some("Terminal"));
+        assert_eq!(tab.set_custom_title(None), None);
+    }
+
+    #[test]
+    fn snapshot_carries_profile_cwd_and_titles() {
+        let mut tab = TabSession::spawn(ProfileKind::Bash, None, Path::new("/"), 80, 24);
+        tab.set_custom_title(Some("logs"));
+        let snap = tab.snapshot();
+        assert_eq!(snap.kind, ProfileKind::Bash);
+        assert_eq!(snap.cwd, Path::new("/"));
+        assert_eq!(snap.title, "logs");
+        assert_eq!(snap.custom_title.as_deref(), Some("logs"));
+    }
+
+    #[test]
+    fn bell_scanner_ignores_string_terminators_and_payloads() {
+        let mut scanner = BellScanner::default();
+        assert!(scanner.scan(b"ding\x07"));
+        // OSC terminated by BEL: not a bell.
+        assert!(!scanner.scan(b"\x1b]2;title\x07"));
+        // OSC terminated by ST, then a real bell.
+        assert!(scanner.scan(b"\x1b]2;title\x1b\\\x07"));
+        // BEL inside a DCS (sixel) payload is data.
+        assert!(!scanner.scan(b"\x1bPq\x07\x07\x1b\\"));
+        // BEL inside APC (kitty) payload likewise.
+        assert!(!scanner.scan(b"\x1b_Gi=1;\x07\x1b\\"));
+        // Split across chunks at every boundary.
+        let mut scanner = BellScanner::default();
+        assert!(!scanner.scan(b"\x1b"));
+        assert!(!scanner.scan(b"]2;ti"));
+        assert!(!scanner.scan(b"tle\x07"));
+        assert!(scanner.scan(b"\x07"));
+        // Aborted OSC: ESC [ starts CSI, BEL inside CSI rings.
+        let mut scanner = BellScanner::default();
+        assert!(scanner.scan(b"\x1b]2;title\x1b[31\x07m"));
+        // Charset designation consumes its byte.
+        let mut scanner = BellScanner::default();
+        assert!(!scanner.scan(b"\x1b(B"));
+        assert!(scanner.scan(b"\x07"));
+    }
+
+    #[test]
+    fn unseen_activity_and_bell_lifecycle() {
+        // Startup output inside the grace window: no indicator.
+        let mut fresh = cleared_tab(40, 6);
+        fresh.feed_output(b"prompt$ \x07");
+        assert!(!fresh.has_unseen_output());
+        assert!(!fresh.has_unseen_bell());
+        // Aged tab: output and bell register, mark_seen clears.
+        let mut tab = aged_tab(40, 6);
+        tab.feed_output(b"build finished\r\n");
+        assert!(tab.has_unseen_output());
+        assert!(!tab.has_unseen_bell());
+        tab.mark_seen();
+        assert!(!tab.has_unseen_output());
+        tab.feed_output(b"\x1b]2;title\x07");
+        assert!(tab.has_unseen_output());
+        assert!(!tab.has_unseen_bell(), "OSC terminator is not a bell");
+        tab.mark_seen();
+        tab.feed_output(b"\x07");
+        assert!(tab.has_unseen_bell());
+        tab.mark_seen();
+        assert!(!tab.has_unseen_output() && !tab.has_unseen_bell());
+    }
+
+    #[test]
+    fn transcript_trims_blanks_and_reports() {
+        let mut tab = cleared_tab(40, 6);
+        tab.feed_output(b"first\r\nsecond  \r\n\r\n");
+        let t = tab.transcript();
+        assert!(t.text.starts_with("first\nsecond"), "{:?}", t.text);
+        assert!(!t.text.ends_with('\n'));
+        assert!(!t.truncated);
+        assert_eq!(t.lines, t.text.lines().count());
+    }
+
+    #[test]
+    fn last_command_output_from_shell_marks() {
+        let mut tab = cleared_tab(60, 10);
+        // No marks: honest None.
+        tab.feed_output(b"plain output\r\n");
+        assert!(tab.last_command_output().is_none());
+        // A full OSC 133 cycle: prompt, command, output, done.
+        tab.feed_output(b"\x1b]133;A\x07$ \x1b]133;B\x07make\r\n\x1b]133;C\x07");
+        tab.feed_output(b"compiling\r\ndone ok\r\n\x1b]133;D;0\x07");
+        let (text, exit, running) = tab.last_command_output().expect("command output");
+        assert!(text.text.contains("compiling"), "{:?}", text.text);
+        assert!(text.text.contains("done ok"), "{:?}", text.text);
+        assert_eq!(exit, Some(0));
+        assert!(!running);
+    }
+
+    #[test]
+    fn export_transcript_never_overwrites_and_is_owner_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-terminal-export-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tab = cleared_tab(40, 6);
+        tab.feed_output(b"export me\r\n");
+        let (path, truncated) = tab.export_transcript(&dir).unwrap();
+        assert!(!truncated);
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("export me"), "{body:?}");
+        assert!(body.ends_with('\n'));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Second export in the same second picks a new name.
+        let (path2, _) = tab.export_transcript(&dir).unwrap();
+        assert_ne!(path, path2);
+        assert!(path.exists() && path2.exists());
+        // Non-directory refused.
+        assert!(tab.export_transcript(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_lines_caps_and_strips_controls() {
+        let lines: Vec<String> = (0..10).map(|i| format!("line {i} \u{1b}[31m")).collect();
+        let out = extract_lines(&lines, 2, 4);
+        assert_eq!(out.text, "line 2 [31m\nline 3 [31m\nline 4 [31m");
+        assert_eq!(out.lines, 3);
+        // Out-of-range clamps; empty stays empty.
+        assert_eq!(extract_lines(&lines, 99, 100).text, "");
+        assert_eq!(extract_lines(&[], 0, 0).lines, 0);
     }
 
     /// Real PTY round-trip on Unix CI: bash echoes a marker.

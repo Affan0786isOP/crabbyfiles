@@ -11,7 +11,13 @@
 //! theme <light|dark|glass>
 //! tab <profile> <cwd> <title>
 //! split <right|down> <ratio-milli> <primary|secondary> <profile> <cwd>
+//! custom-title <tab-index> <title>   (Leap-2, optional)
+//! split-custom-title <title>         (Leap-2, optional)
 //! ```
+//! Custom (renamed) titles ride in their own records so older
+//! builds, which skip unknown lines, still restore every tab
+//! (with the display title from the `tab` line) instead of
+//! dropping a tab whose record grew a field.
 //! Honest scope: this restores layout and respawns shells in the
 //! saved directories — it does not resurrect running processes or
 //! scrollback (no terminal can, across a restart). Unknown lines
@@ -109,6 +115,10 @@ pub struct TabState {
     /// Last OSC title; restored as the tab label until the shell
     /// sets a new one. Empty = profile label.
     pub title: String,
+    /// True when `title` is a user-renamed (custom) title: it
+    /// restores as a custom title that OSC titles do not
+    /// override, instead of a mere initial label.
+    pub custom_title: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,6 +175,12 @@ impl SessionState {
                 escape(&sanitize_title(&tab.title)),
             ));
         }
+        for (index, tab) in tabs.iter().enumerate() {
+            let title = sanitize_title(&tab.title);
+            if tab.custom_title && !title.is_empty() {
+                out.push_str(&format!("custom-title\t{index}\t{}\n", escape(&title)));
+            }
+        }
         if let Some(split) = &self.split {
             // A non-finite ratio (corrupt in-memory layout) must
             // not serialize as 0 and restore at the minimum.
@@ -202,6 +218,9 @@ impl SessionState {
                 out.push_str(&escape(&title));
             }
             out.push('\n');
+            if split.secondary.custom_title && !title.is_empty() {
+                out.push_str(&format!("split-custom-title\t{}\n", escape(&title)));
+            }
         }
         out
     }
@@ -360,6 +379,13 @@ impl SessionState {
         };
         let (mut seen_active, mut seen_font, mut seen_theme, mut seen_split) =
             (false, false, false, false);
+        // Leap-2 custom-title records, applied after the whole
+        // file is read (record order in a hand-edited file must
+        // not matter). First record per index wins, like the
+        // other singleton records; counts are capped with the
+        // tab cap so a hostile file cannot grow this unbounded.
+        let mut custom_titles: Vec<(usize, String)> = Vec::new();
+        let mut split_custom_title: Option<String> = None;
         for line in lines {
             if let Some(rest) = line.strip_prefix("active ") {
                 if !seen_active {
@@ -415,7 +441,22 @@ impl SessionState {
                             profile: kind,
                             cwd: parse_cwd(cwd),
                             title: sanitize_title(&unescape(title)),
+                            custom_title: false,
                         });
+                    }
+                }
+                ["custom-title", index, title] => {
+                    if custom_titles.len() < MAX_TABS {
+                        if let Ok(index) = index.parse::<usize>() {
+                            if !custom_titles.iter().any(|(i, _)| *i == index) {
+                                custom_titles.push((index, sanitize_title(&unescape(title))));
+                            }
+                        }
+                    }
+                }
+                ["split-custom-title", title] => {
+                    if split_custom_title.is_none() {
+                        split_custom_title = Some(sanitize_title(&unescape(title)));
                     }
                 }
                 ["split", orient, ratio, focus, profile, cwd]
@@ -452,6 +493,7 @@ impl SessionState {
                                 profile: kind,
                                 cwd: parse_cwd(cwd),
                                 title: sanitize_title(&unescape(title)),
+                                custom_title: false,
                             },
                         });
                         seen_split = true;
@@ -462,6 +504,20 @@ impl SessionState {
         }
         if state.tabs.is_empty() {
             return Err("session file has no tabs".to_string());
+        }
+        for (index, title) in custom_titles {
+            if let Some(tab) = state.tabs.get_mut(index) {
+                if !title.trim().is_empty() {
+                    tab.title = title;
+                    tab.custom_title = true;
+                }
+            }
+        }
+        if let (Some(split), Some(title)) = (&mut state.split, split_custom_title) {
+            if !title.trim().is_empty() {
+                split.secondary.title = title;
+                split.secondary.custom_title = true;
+            }
         }
         state.active = state.active.min(state.tabs.len() - 1);
         Ok(state)
@@ -715,11 +771,13 @@ mod tests {
                     profile: ProfileKind::PowerShell,
                     cwd: PathBuf::from(r"C:\Users\roshan\dev"),
                     title: "pwsh — dev".to_string(),
+                    custom_title: false,
                 },
                 TabState {
                     profile: ProfileKind::Bash,
                     cwd: PathBuf::from("/home/roshan/my dir"),
                     title: String::new(),
+                    custom_title: false,
                 },
             ],
             active: 1,
@@ -731,6 +789,7 @@ mod tests {
                     profile: ProfileKind::Bash,
                     cwd: PathBuf::from("/tmp"),
                     title: String::new(),
+                    custom_title: false,
                 },
             }),
         }
@@ -853,6 +912,7 @@ mod tests {
                 profile: ProfileKind::Bash,
                 cwd: PathBuf::from("/tmp"),
                 title: String::new(),
+                custom_title: false,
             })
             .collect();
         state.active = usize::MAX;
@@ -991,5 +1051,69 @@ mod tests {
         // first two remap on this machine; /tmp exists.
         assert!(n >= 2);
         assert!(state.tabs.iter().all(|t| t.cwd.is_dir()));
+    }
+    #[test]
+    fn custom_titles_round_trip_and_legacy_files_have_none() {
+        let mut state = SessionState::new(
+            vec![
+                TabState {
+                    profile: ProfileKind::Bash,
+                    cwd: PathBuf::from("/tmp"),
+                    title: "build watch".to_string(),
+                    custom_title: true,
+                },
+                TabState {
+                    profile: ProfileKind::Bash,
+                    cwd: PathBuf::from("/tmp"),
+                    title: "vim".to_string(),
+                    custom_title: false,
+                },
+            ],
+            0,
+        );
+        state.split = Some(SplitState {
+            layout: SplitLayout::new(SplitOrientation::SideBySide),
+            secondary: TabState {
+                profile: ProfileKind::Bash,
+                cwd: PathBuf::from("/tmp"),
+                title: "logs".to_string(),
+                custom_title: true,
+            },
+        });
+        let text = state.serialize();
+        // Own records, so older builds skip them and still
+        // restore every tab from the plain tab lines.
+        assert!(text.contains("custom-title\t0\tbuild watch\n"), "{text}");
+        assert!(text.contains("split-custom-title\tlogs\n"), "{text}");
+        assert!(!text.contains("custom-title\t1\t"), "{text}");
+        let back = SessionState::parse(&text).unwrap();
+        assert_eq!(back.tabs[0].title, "build watch");
+        assert!(back.tabs[0].custom_title);
+        assert_eq!(back.tabs[1].title, "vim");
+        assert!(!back.tabs[1].custom_title);
+        let split = back.split.expect("split restored");
+        assert_eq!(split.secondary.title, "logs");
+        assert!(split.secondary.custom_title);
+        // Legacy file: no custom records, nothing custom.
+        let legacy =
+            SessionState::parse("crabby-terminal-session 1\nactive 0\ntab\tbash\t/tmp\tvim\n")
+                .unwrap();
+        assert!(!legacy.tabs[0].custom_title);
+        // Hostile/odd records: out-of-range index ignored,
+        // first record per index wins, blank title ignored,
+        // control characters sanitized.
+        let odd = SessionState::parse(
+            "crabby-terminal-session 1\nactive 0\ntab\tbash\t/tmp\tvim\n\
+             custom-title\t9\tghost\ncustom-title\t0\tfirst\ncustom-title\t0\tsecond\n",
+        )
+        .unwrap();
+        assert_eq!(odd.tabs[0].title, "first");
+        assert!(odd.tabs[0].custom_title);
+        let blank = SessionState::parse(
+            "crabby-terminal-session 1\nactive 0\ntab\tbash\t/tmp\tvim\ncustom-title\t0\t  \n",
+        )
+        .unwrap();
+        assert_eq!(blank.tabs[0].title, "vim");
+        assert!(!blank.tabs[0].custom_title);
     }
 }

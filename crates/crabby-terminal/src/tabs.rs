@@ -335,6 +335,66 @@ impl<T> TabSet<T> {
     }
 }
 
+/// How many closed tabs reopening remembers. Each entry is
+/// just a respawn snapshot (profile/cwd/title — the process
+/// and scrollback are gone and are not claimed back), so the
+/// cap is about not resurrecting ancient accidents, not memory.
+pub const MAX_CLOSED_TABS: usize = 16;
+
+/// One closed tab awaiting possible reopen: the caller's
+/// respawn snapshot plus the index it occupied, so reopening
+/// puts it back where it was (clamped to the current strip).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedTab<S> {
+    pub snapshot: S,
+    pub index: usize,
+}
+
+/// Bounded stack of recently closed tabs, most recent on top
+/// (browser-style reopen). Pushing past [`MAX_CLOSED_TABS`]
+/// forgets the oldest entry.
+pub struct ClosedTabs<S> {
+    stack: Vec<ClosedTab<S>>,
+}
+
+impl<S> Default for ClosedTabs<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S> ClosedTabs<S> {
+    pub fn new() -> Self {
+        Self { stack: Vec::new() }
+    }
+    pub fn len(&self) -> usize {
+        self.stack.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+    /// Remember a closed tab. The oldest entry is forgotten
+    /// when the stack is already at the cap.
+    pub fn push(&mut self, snapshot: S, index: usize) {
+        if self.stack.len() >= MAX_CLOSED_TABS {
+            self.stack.remove(0);
+        }
+        self.stack.push(ClosedTab { snapshot, index });
+    }
+    /// Take the most recently closed tab, if any.
+    pub fn pop(&mut self) -> Option<ClosedTab<S>> {
+        self.stack.pop()
+    }
+    /// The most recently closed tab without taking it (for a
+    /// status hint naming what reopen would restore).
+    pub fn peek(&self) -> Option<&ClosedTab<S>> {
+        self.stack.last()
+    }
+    pub fn clear(&mut self) {
+        self.stack.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,6 +636,29 @@ mod tests {
         assert!(t.is_empty());
         assert_eq!(t.close_active(), None);
         assert_eq!(t.drain_all(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn closed_tabs_reopen_most_recent_first_and_cap() {
+        let mut closed: ClosedTabs<&str> = ClosedTabs::new();
+        assert!(closed.is_empty());
+        assert_eq!(closed.pop(), None);
+        closed.push("a", 0);
+        closed.push("b", 2);
+        assert_eq!(closed.len(), 2);
+        assert_eq!(closed.peek().map(|c| (c.snapshot, c.index)), Some(("b", 2)));
+        assert_eq!(closed.pop().map(|c| c.snapshot), Some("b"));
+        assert_eq!(closed.pop().map(|c| (c.snapshot, c.index)), Some(("a", 0)));
+        assert!(closed.is_empty());
+        // Past the cap the oldest are forgotten, newest kept.
+        for i in 0..MAX_CLOSED_TABS + 4 {
+            closed.push("x", i);
+        }
+        assert_eq!(closed.len(), MAX_CLOSED_TABS);
+        assert_eq!(closed.peek().map(|c| c.index), Some(MAX_CLOSED_TABS + 3));
+        assert_eq!(closed.pop().map(|c| c.index), Some(MAX_CLOSED_TABS + 3));
+        closed.clear();
+        assert!(closed.is_empty());
     }
 
     #[test]
