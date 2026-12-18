@@ -343,6 +343,24 @@ pub enum AgentRequest {
         include_hidden: bool,
         rule: crate::dup_plan::KeepRule,
     },
+    /// Plan duplicate detection under a folder (Leap-12,
+    /// read-only): metadata-only size+name pre-grouping with a
+    /// hash-tier escalation schedule, keeper policy, reclaimable
+    /// vs potential accounting, and delete-safety gates
+    /// (`crate::dup_detect`). No file content is read and nothing
+    /// is removed; groups are pending until a host runs the
+    /// scheduled hashes (or `DuplicatesFind`). Credential-named,
+    /// denied-subtree, and (unless asked) hidden entries are
+    /// excluded before planning and counted, never named;
+    /// symlinks escaping the grant are excluded entirely, visible
+    /// symlinks are reported as excluded candidates, never
+    /// followed or grouped. `limit` caps returned groups.
+    DuplicatesDetectPlan {
+        path: PathBuf,
+        include_hidden: bool,
+        keeper: crate::dup_detect::KeeperPolicy,
+        limit: Option<usize>,
+    },
     /// Storage analytics for a folder (Leap-10, read-only):
     /// per-folder rollup, category/extension breakdown, largest
     /// and stale files, from one bounded metadata-only walk
@@ -387,6 +405,7 @@ impl AgentRequest {
             AgentRequest::ChecksumCreate { .. } => "checksum_create",
             AgentRequest::ChecksumVerify { .. } => "checksum_verify",
             AgentRequest::DuplicatesFind { .. } => "duplicates_find",
+            AgentRequest::DuplicatesDetectPlan { .. } => "duplicates_detect_plan",
             AgentRequest::StorageAnalyze { .. } => "storage_analyze",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
@@ -406,6 +425,7 @@ impl AgentRequest {
                 | AgentRequest::Usage { .. }
                 | AgentRequest::ChecksumVerify { .. }
                 | AgentRequest::DuplicatesFind { .. }
+                | AgentRequest::DuplicatesDetectPlan { .. }
                 | AgentRequest::StorageAnalyze { .. }
                 | AgentRequest::BatchRenamePlan { .. }
         )
@@ -422,6 +442,7 @@ impl AgentRequest {
             | AgentRequest::ChecksumCreate { path, .. }
             | AgentRequest::ChecksumVerify { path }
             | AgentRequest::DuplicatesFind { path, .. }
+            | AgentRequest::DuplicatesDetectPlan { path, .. }
             | AgentRequest::StorageAnalyze { path, .. }
             | AgentRequest::Trash { path } => vec![path.clone()],
             AgentRequest::Search { root, .. } => vec![root.clone()],
@@ -612,6 +633,22 @@ pub enum AgentResponse {
         /// bind a confirmation prompt to this exact preview.
         plan_fingerprint: String,
     },
+    /// Outcome of `DuplicatesDetectPlan` (read-only, metadata
+    /// only). The plan's groups are pending hash confirmation
+    /// unless a host supplied hashes, which this verb never
+    /// does: reclaim is potential, escalation steps say what to
+    /// hash next, and no delete list is releasable from it.
+    DuplicatesDetectPlanned {
+        root: PathBuf,
+        plan: crate::dup_detect::DuplicateDetectPlan,
+        /// Entries examined by the bounded walk.
+        files_scanned: usize,
+        /// Entries excluded by policy (sensitive/denied/hidden/
+        /// escaping links), counted only, never named.
+        excluded_copies: usize,
+        /// Walk or plan hit a bound: results may be incomplete.
+        truncated: bool,
+    },
     /// Outcome of `StorageAnalyze` (read-only). Breakdown rows
     /// are `(label, files, unique_bytes)`; category labels are
     /// fixed vocabulary and extension labels come only from
@@ -776,6 +813,12 @@ enum Validated {
         include_hidden: bool,
         rule: crate::dup_plan::KeepRule,
     },
+    DuplicatesDetectPlan {
+        root: PathBuf,
+        include_hidden: bool,
+        keeper: crate::dup_detect::KeeperPolicy,
+        limit: usize,
+    },
     StorageAnalyze {
         root: PathBuf,
         include_hidden: bool,
@@ -862,6 +905,14 @@ impl Validated {
                     "Find duplicates under {} (keep {}, read-only plan preview)",
                     root.display(),
                     rule.label()
+                ),
+                vec![root.clone()],
+            ),
+            Validated::DuplicatesDetectPlan { root, keeper, .. } => (
+                format!(
+                    "Plan duplicate detection under {} (keeper {}, metadata only, read-only)",
+                    root.display(),
+                    keeper.label()
                 ),
                 vec![root.clone()],
             ),
@@ -1343,6 +1394,12 @@ impl Agent {
                         "Find duplicates under {} ({} groups, {reclaimable_bytes} bytes reclaimable)",
                         root.display(),
                         groups.len()
+                    ),
+                    AgentResponse::DuplicatesDetectPlanned { root, plan, .. } => format!(
+                        "Plan duplicate detection under {} ({} groups, {} bytes potential, read-only)",
+                        root.display(),
+                        plan.summary.groups,
+                        plan.summary.potential_reclaimable_bytes
                     ),
                     AgentResponse::StorageAnalyzed {
                         root,
@@ -2063,6 +2120,31 @@ impl Agent {
                     rule: *rule,
                 })
             }
+            AgentRequest::DuplicatesDetectPlan {
+                path,
+                include_hidden,
+                keeper,
+                limit,
+            } => {
+                let root = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&root)?;
+                if !root.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a directory: {}", root.display()),
+                    });
+                }
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::DuplicatesDetectPlan {
+                    root,
+                    include_hidden: *include_hidden,
+                    keeper: *keeper,
+                    limit: self.cap(*limit),
+                })
+            }
             AgentRequest::StorageAnalyze {
                 path,
                 include_hidden,
@@ -2322,6 +2404,12 @@ impl Agent {
                 include_hidden,
                 rule,
             } => Ok(self.run_duplicates_find(root, include_hidden, rule)),
+            Validated::DuplicatesDetectPlan {
+                root,
+                include_hidden,
+                keeper,
+                limit,
+            } => Ok(self.run_duplicates_detect_plan(root, include_hidden, keeper, limit)),
             Validated::StorageAnalyze {
                 root,
                 include_hidden,
@@ -2654,6 +2742,134 @@ impl Agent {
             reclaimable_bytes,
             truncated,
             plan_fingerprint,
+        }
+    }
+
+    /// Bounded metadata-only walk feeding the Leap-12 detection
+    /// planner. Policy filtering happens during the walk, before
+    /// planning: denied subtrees are not descended,
+    /// credential-named / Windows-unsafe / (unless asked) hidden
+    /// entries are excluded and counted only, and a symlink is
+    /// judged by its target (escaping, denied, or
+    /// credential-named targets exclude the link entirely, so
+    /// even its existence stays undisclosed). Visible symlinks
+    /// reach the planner as symlink candidates so the plan can
+    /// report them excluded; they are never followed or grouped.
+    /// No file content is read.
+    fn run_duplicates_detect_plan(
+        &self,
+        root: PathBuf,
+        include_hidden: bool,
+        keeper: crate::dup_detect::KeeperPolicy,
+        limit: usize,
+    ) -> AgentResponse {
+        let mut candidates: Vec<crate::dup_detect::DetectCandidate> = Vec::new();
+        let mut excluded_copies = 0usize;
+        let mut visited = 0usize;
+        let mut truncated = false;
+        let mut stack: Vec<PathBuf> = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let read = match fs::read_dir(&dir) {
+                Ok(read) => read,
+                Err(_) => {
+                    excluded_copies += 1;
+                    continue;
+                }
+            };
+            let mut entries: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
+            entries.sort();
+            // Push subdirectories in reverse so traversal order is
+            // deterministic; candidates are sorted by the planner
+            // regardless.
+            let mut subdirs: Vec<PathBuf> = Vec::new();
+            for path in entries {
+                if visited >= self.policy.max_search_visited {
+                    truncated = true;
+                    break;
+                }
+                visited += 1;
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let hidden = name.starts_with('.') && name.len() > 1;
+                if (hidden && !include_hidden)
+                    || !self
+                        .access_for(&path)
+                        .is_some_and(|a| a.allows(Access::ReadOnly))
+                    || (!self.policy.allow_sensitive_read
+                        && crabby_agent_types::is_sensitive_file_name(&name))
+                    || crabby_agent_types::windows_unsafe_name_reason(&name).is_some()
+                {
+                    excluded_copies += 1;
+                    continue;
+                }
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(_) => {
+                        excluded_copies += 1;
+                        continue;
+                    }
+                };
+                if meta.file_type().is_symlink() {
+                    let visible = fs::canonicalize(&path).is_ok_and(|target| {
+                        self.access_for(&target)
+                            .is_some_and(|a| a.allows(Access::ReadOnly))
+                            && self.check_not_sensitive(&target).is_ok()
+                    });
+                    if !visible {
+                        excluded_copies += 1;
+                        continue;
+                    }
+                    let mut candidate = crate::dup_detect::DetectCandidate::new(path, meta.len());
+                    candidate.kind = crate::dup_detect::CandidateKind::Symlink;
+                    candidates.push(candidate);
+                } else if meta.is_dir() {
+                    subdirs.push(path);
+                } else if meta.is_file() {
+                    let mut candidate = crate::dup_detect::DetectCandidate::new(path, meta.len());
+                    candidate.modified_unix = meta.modified().ok().and_then(|when| {
+                        when.duration_since(std::time::UNIX_EPOCH)
+                            .ok()
+                            .and_then(|d| i64::try_from(d.as_secs()).ok())
+                    });
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        candidate.hardlink_id = Some((meta.dev(), meta.ino()));
+                        candidate.link_count = Some(meta.nlink());
+                    }
+                    candidates.push(candidate);
+                } else {
+                    let mut candidate = crate::dup_detect::DetectCandidate::new(path, meta.len());
+                    candidate.kind = crate::dup_detect::CandidateKind::Other;
+                    candidates.push(candidate);
+                }
+            }
+            subdirs.reverse();
+            stack.extend(subdirs);
+            if truncated {
+                break;
+            }
+        }
+        let plan = crate::dup_detect::plan_duplicate_detection(
+            &candidates,
+            &crate::dup_detect::DetectOptions {
+                keeper,
+                preferred_roots: vec![root.clone()],
+                max_candidates: self.policy.max_search_visited,
+                max_groups: limit,
+                max_members_per_group: self.policy.max_entries,
+                ..crate::dup_detect::DetectOptions::default()
+            },
+        );
+        let truncated = truncated || plan.summary.input_truncated || plan.summary.output_truncated;
+        AgentResponse::DuplicatesDetectPlanned {
+            root,
+            plan,
+            files_scanned: visited,
+            excluded_copies,
+            truncated,
         }
     }
 
@@ -4604,6 +4820,96 @@ mod tests {
                 path: f.root.join("a.txt"),
                 include_hidden: false,
                 rule: crate::dup_plan::KeepRule::Newest,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn duplicates_detect_plan_is_read_only_metadata_only() {
+        let f = fixture("agent-dup-detect");
+        fs::write(f.root.join("report.txt"), vec![1u8; 300]).unwrap();
+        fs::create_dir(f.root.join("sub")).unwrap();
+        fs::write(f.root.join("sub/report (1).txt"), vec![2u8; 300]).unwrap();
+        fs::write(f.root.join("unique.bin"), vec![3u8; 999]).unwrap();
+        // Credential-named same-size copy: excluded, never named,
+        // and cannot keep a group alive.
+        fs::write(f.root.join(".env"), vec![4u8; 300]).unwrap();
+        #[cfg(unix)]
+        {
+            // Escaping link excluded entirely; visible link is
+            // reported excluded by the planner, never grouped.
+            std::os::unix::fs::symlink(f.outside.join("x"), f.root.join("escape-link")).unwrap();
+            std::os::unix::fs::symlink(f.root.join("report.txt"), f.root.join("ok-link")).unwrap();
+        }
+        let mut agent =
+            Agent::new("test-agent", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        let request = AgentRequest::DuplicatesDetectPlan {
+            path: f.root.clone(),
+            include_hidden: true,
+            keeper: crate::dup_detect::KeeperPolicy::ShortestPath,
+            limit: None,
+        };
+        assert!(!request.is_mutation());
+        assert_eq!(request.kind(), "duplicates_detect_plan");
+        let plan = agent.plan(&request).unwrap();
+        assert!(!plan.mutates && !plan.requires_confirmation);
+        match agent.execute(request).unwrap() {
+            AgentResponse::DuplicatesDetectPlanned {
+                plan,
+                excluded_copies,
+                truncated,
+                ..
+            } => {
+                assert_eq!(plan.groups.len(), 1);
+                let group = &plan.groups[0];
+                assert_eq!(group.stage, crate::dup_detect::GroupStage::NeedsHash);
+                assert!(group.name_match);
+                assert_eq!(
+                    group.keeper.as_deref(),
+                    Some(f.root.join("report.txt").as_path())
+                );
+                assert_eq!(
+                    plan.summary.reclaimable_bytes, 0,
+                    "unhashed: nothing confirmed"
+                );
+                assert_eq!(plan.summary.potential_reclaimable_bytes, 300);
+                assert_eq!(plan.summary.delete_candidates, 0);
+                assert_eq!(group.escalation.len(), 2);
+                assert!(excluded_copies >= 1, ".env excluded, unnamed");
+                assert!(!truncated);
+                let rendered = format!("{plan:?}");
+                assert!(!rendered.contains(".env"), "{rendered}");
+                assert!(!rendered.contains("escape-link"), "{rendered}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Read-only: nothing removed, audit names the verb only.
+        assert!(f.root.join("sub/report (1).txt").exists());
+        assert!(agent.audit_jsonl().contains("duplicates_detect_plan"));
+        // Outside the grant denied; a file is not a folder; zero
+        // limit rejected.
+        assert!(agent
+            .execute(AgentRequest::DuplicatesDetectPlan {
+                path: f.outside.clone(),
+                include_hidden: false,
+                keeper: crate::dup_detect::KeeperPolicy::Newest,
+                limit: None,
+            })
+            .is_err());
+        assert!(agent
+            .execute(AgentRequest::DuplicatesDetectPlan {
+                path: f.root.join("report.txt"),
+                include_hidden: false,
+                keeper: crate::dup_detect::KeeperPolicy::Newest,
+                limit: None,
+            })
+            .is_err());
+        assert!(agent
+            .execute(AgentRequest::DuplicatesDetectPlan {
+                path: f.root.clone(),
+                include_hidden: false,
+                keeper: crate::dup_detect::KeeperPolicy::Newest,
+                limit: Some(0),
             })
             .is_err());
     }

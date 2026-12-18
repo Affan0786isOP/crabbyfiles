@@ -31,6 +31,9 @@
 //!   snapshot diff; hardlink/symlink-honest, bounded scans)
 //! - [`dup_plan`]: duplicate cleanup plans (keep rules, confirmation-
 //!   fingerprint + re-validated trash-only execution)
+//! - [`dup_detect`]: duplicate-detection grouping planner (size+name
+//!   pre-grouping, hash-tier escalation, keeper policies, reclaimable
+//!   accounting, delete-safety gates; pure metadata, no file reads)
 //! - [`search`]: in-memory instant name index with query operators
 //! - [`index`]: persistent search index (own binary format,
 //!   incremental mtime-pruned updates, folder sizes)
@@ -79,6 +82,7 @@ pub mod archive;
 pub mod bzip2;
 pub mod checksum;
 pub mod containers;
+pub mod dup_detect;
 pub mod dup_plan;
 pub mod duplicates;
 pub mod entry;
@@ -132,6 +136,15 @@ pub use archive::{
     ZipWriter,
 };
 pub use bzip2::{decode_bzip2, is_bzip2};
+pub use dup_detect::{
+    format_detect_plan_text, has_hostile_chars, is_system_path, normalize_name,
+    plan_duplicate_detection, sanitize_display_name, CandidateKind, DetectCandidate, DetectGroup,
+    DetectMember, DetectOptions, DetectSummary, Disposition, DuplicateDetectPlan, ExcludeReason,
+    ExcludedCandidate, GateError, GroupStage, HashStep, HashTier, KeeperPolicy, NameGrouping,
+    SafetyGate, MAX_DETECT_CANDIDATES, MAX_DETECT_EXCLUDED_LISTED, MAX_DETECT_GROUPS,
+    MAX_DETECT_MEMBERS_PER_GROUP, MAX_DETECT_NAME_BYTES, MAX_DETECT_PATH_BYTES, MAX_DETECT_ROOTS,
+    PARTIAL_HASH_COVER_BYTES, PARTIAL_HASH_EDGE_BYTES,
+};
 pub use dup_plan::{
     build_plan, execute_plan, format_plan_text, reclaimable_report, set_modified_unix,
     validate_plan, DuplicatePlan, ExecutionReport, KeepRule, PlanGroup, PlanOptions, PlanProblem,
