@@ -71,3 +71,5 @@ with the Crabby UI engine.
   loading yet.
 
 PARTICIPANT: `crates/crabby-calendar/src/participant.rs` parses/writes RFC 9073 PARTICIPANT components (unknown types/properties preserved) and plans a de-duplicated roster against ATTENDEE lines. Library/planner only; GUI roster and CalDAV server proof owed.
+
+VALARM extensions: `crates/crabby-calendar/src/alarm_ext.rs` parses/writes RFC 9074 ACKNOWLEDGED, PROXIMITY and RELATED-TO (snooze) alarms and plans delivery (acknowledged never re-fires, proximity never fires on time alone, snooze cycles invalid). Library/planner only; no location source, OS notification, GUI surface, or CalDAV server proof yet.

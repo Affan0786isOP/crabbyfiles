@@ -119,6 +119,13 @@ pub use sieve::{
     VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
+pub mod arc;
+pub use arc::{
+    arc_summary, parse_arc_header_block, parse_arc_headers, plan_arc_seal, plan_arc_trust,
+    validate_arc_chain, ArcAuthResults, ArcChain, ArcError, ArcIssue, ArcMessageSignature,
+    ArcResult, ArcSeal, ArcSealPlan, ArcSet, ArcTrust, ArcValidation, ArcVerdict, ChainValidation,
+    MAX_ARC_HEADERS, MAX_ARC_HEADER_BYTES, MAX_ARC_INSTANCES, MAX_ARC_METHODS,
+};
 pub mod dsn;
 pub use dsn::{
     parse_delivery_status, parse_disposition_notification, plan_dsn_follow_up, DeliveryStatus,

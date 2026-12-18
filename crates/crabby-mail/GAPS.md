@@ -72,6 +72,11 @@ Known gaps / not proven:
   `src/dsn.rs` (delayed is never final, permanent failures are
   never auto-resent, unmatched recipients flagged); no GUI
   bounce/receipt surface or real-server DSN corpus proof yet.
+- ARC (2026-12-18): RFC 8617 chain structural validation and
+  advisory trust/sealing planners in `src/arc.rs`; no
+  cryptographic signature verification, DNS key lookup, GUI
+  banner, or real-server corpus proof yet, so ARC never
+  overrides DMARC here.
 - Not yet released as a standalone download; .eml/mbox
   associations proposed only, nothing registered with any OS.
 

@@ -28,6 +28,13 @@
 //! are run end to end.
 
 pub mod agent;
+pub mod alarm_ext;
+pub use alarm_ext::{
+    acknowledge_alarm, build_snooze_alarm, parse_extended_alarms, plan_alarm_delivery,
+    write_extended_alarm, AlarmDecision, AlarmDeliveryPlan, AlarmExtError, AlarmExtResult,
+    AlarmPlanEntry, AlarmRelation, ExtendedAlarm, LocationState, Proximity, MAX_ALARM_EXT_BYTES,
+    MAX_ALARM_FIELD_BYTES, MAX_EXTENDED_ALARMS, MAX_SNOOZE_DEPTH,
+};
 pub mod availability;
 pub use availability::{
     availability_events_from_store_assuming_utc, merge_time_spans, plan_availability,
