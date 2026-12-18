@@ -34,7 +34,7 @@
 //! CLI: `crabby-shell [--view=<view>] [--list-suite]`
 //! Env hooks for screenshots/tests:
 //!   CRABBY_SHELL_VIEW=launcher|tasks|control|settings|utilities|suite|
-//!                     notifications|clipboard|calculator|calendar|desktop
+//!                     notifications|clipboard|calculator|calendar|desktop|approvals
 //!   CRABBY_DESKTOP_DIR=/path  (desktop entries dir; default ~/Desktop)
 //!   CRABBY_SHELL_MENU=desktop|entry|taskbar|clock  (QA context menu)
 //!   CRABBY_SHELL_SELECT=file  CRABBY_SHELL_WIDGETS=0  CRABBY_SHELL_HOVER=x,y
@@ -73,6 +73,10 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
+use crabby_shell::core::{
+    approvals_path, ApprovalDecision, ApprovalInbox, ApprovalRequest, ApprovalRisk,
+    Panel, PanelState, ShellLocale,
+};
 use crabby_shell::desktop::{self, DesktopEntry, EntryKind, MenuItem, SortMode, SysSnapshot};
 use crabby_shell::layer_taskbar::{
     crop_taskbar_strip, requested as layer_taskbar_requested, TaskbarAction, TaskbarLayer,
@@ -187,6 +191,7 @@ enum View {
     Calculator,
     Quick,
     Calendar,
+    Approvals,
 }
 
 /// What is selected on the desktop surface (suite icon or a real
@@ -262,6 +267,13 @@ struct Shell {
     widgets_on: bool,
     sys: SysSnapshot,
     sys_prev_cpu: Option<(u64, u64)>,
+    /// Agent approval inbox (core::ApprovalInbox): parked agent
+    /// actions awaiting a human decision; persisted, expiry is denial.
+    approvals: ApprovalInbox,
+    /// Panel/flyout state machine (core::PanelState) mirroring the
+    /// open surface for exclusivity/modal/a11y decisions.
+    panels: PanelState,
+    locale: ShellLocale,
     cal_year: i64,
     cal_month: u32,
     cal_day: u32,
@@ -288,6 +300,7 @@ const SHELL_TOOLS: &[(&str, &str)] = &[
     ("Calculator", "@calculator"),
     ("Widgets", "crabby-widgets"),
     ("Screenshot", "@screenshot"),
+    ("Agent approvals", "@approvals"),
     ("All Apps", "@launcher"),
 ];
 
@@ -390,6 +403,9 @@ impl Shell {
             widgets_on: std::env::var("CRABBY_SHELL_WIDGETS").as_deref() != Ok("0"),
             sys: SysSnapshot::default(),
             sys_prev_cpu: None,
+            approvals: ApprovalInbox::load_from(&approvals_path(&data_dir())),
+            panels: PanelState::new(),
+            locale: ShellLocale::from_env(),
             cal_year: 2026,
             cal_month: 1,
             cal_day: 1,
@@ -650,6 +666,9 @@ impl Shell {
     fn persist_notifications(&self) {
         let _ = self.notifications.save_to(&notifications_path());
     }
+    fn persist_approvals(&self) {
+        let _ = self.approvals.save_to(&approvals_path(&data_dir()));
+    }
     fn persist_clipboard(&self) {
         let _ = self.clipboard.save_to(&clipboard_history_path());
     }
@@ -707,6 +726,14 @@ impl Shell {
             "@calculator" => self.view = View::Calculator,
             "@quick" => self.view = View::Quick,
             "@calendar" => self.view = View::Calendar,
+            "@approvals" => {
+                let expired = self.approvals.expire_due(unix_now());
+                if !expired.is_empty() {
+                    self.persist_approvals();
+                }
+                self.panels.open(Panel::ApprovalInbox);
+                self.view = View::Approvals;
+            }
             "@screenshot" => {
                 self.pending_screenshot = Some(CaptureMode::FullScreen);
                 self.view = View::Desktop;
@@ -2905,10 +2932,31 @@ fn panel_title(view: View) -> &'static str {
         View::Calculator => "Calculator",
         View::Quick => "Quick Settings",
         View::Calendar => "Calendar",
+        View::Approvals => "Agent approvals",
         View::Desktop => "",
     }
 }
 
+/// Agent-approval cards: one row per pending request (risk
+/// order), Approve/Deny buttons at the right of each card.
+/// Shared by draw + click so they can never disagree.
+fn approval_card_rects(body: Rect, count: usize) -> Vec<Rect> {
+    let mut out = Vec::new();
+    let mut y = body.y() + 52.0;
+    for _ in 0..count {
+        if y + 92.0 > body.bottom() - 64.0 {
+            break;
+        }
+        out.push(Rect::new(body.x(), y, body.width(), 92.0));
+        y += 104.0;
+    }
+    out
+}
+fn approval_btn_rects(card: Rect) -> (Rect, Rect) {
+    let deny = Rect::new(card.right() - 108.0, card.bottom() - 48.0, 92.0, 36.0);
+    let approve = Rect::new(card.right() - 212.0, card.bottom() - 48.0, 92.0, 36.0);
+    (approve, deny)
+}
 fn clear_btn_rect(body: Rect) -> Rect {
     Rect::new(body.right() - 120.0, body.y(), 120.0, 36.0)
 }
@@ -3622,6 +3670,7 @@ fn panel_subtitle(view: View) -> &'static str {
         View::Calculator => "Standard calculator",
         View::Quick => "Quick settings",
         View::Calendar => "Month, today and notifications",
+        View::Approvals => "Agent actions waiting for your decision",
         View::Launcher => "Start",
         View::Desktop => "",
     }
@@ -4830,6 +4879,134 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 11.5,
                 pal.faint,
             );
+        }
+        View::Approvals => {
+            let locale = shell.locale;
+            text.draw(
+                p,
+                &shell.approvals.summary_line(),
+                body.x(),
+                body.y() + 24.0,
+                15.0,
+                pal.muted,
+            );
+            let pending: Vec<ApprovalRequest> =
+                shell.approvals.pending_sorted().into_iter().cloned().collect();
+            if pending.is_empty() {
+                text.draw(
+                    p,
+                    locale.t("no_approvals"),
+                    body.x(),
+                    body.y() + 80.0,
+                    15.0,
+                    pal.faint,
+                );
+                text.draw(
+                    p,
+                    "When an agent asks to do something consequential, the exact action appears here for your decision. Nothing runs without approval, and expired requests are denied.",
+                    body.x(),
+                    body.y() + 108.0,
+                    13.0,
+                    pal.faint,
+                );
+            }
+            let now = unix_now();
+            for (req, card) in pending
+                .iter()
+                .zip(approval_card_rects(body, pending.len()))
+            {
+                p.rounded_rect(card, 14.0, pal.card);
+                p.border(card, 14.0, 1.0, pal.border);
+                if matches!(req.risk, ApprovalRisk::High | ApprovalRisk::Critical) {
+                    p.rounded_rect(
+                        Rect::new(card.x(), card.y() + 12.0, 5.0, card.height() - 24.0),
+                        2.5,
+                        shell.theme.danger,
+                    );
+                }
+                let risk = format!("{} risk", req.risk.label());
+                let chip_w = text.width(&risk, 11.5) + 18.0;
+                let chip = Rect::new(card.x() + 16.0, card.y() + 12.0, chip_w, 20.0);
+                p.rounded_rect(chip, 10.0, pal.card_hover);
+                text.draw(
+                    p,
+                    &risk,
+                    chip.center().x - text.width(&risk, 11.5) / 2.0,
+                    chip.center().y + 4.0,
+                    11.5,
+                    pal.muted,
+                );
+                let head = format!("{} \u{b7} {}", req.actor, req.action);
+                text.draw(
+                    p,
+                    &text.fit(&head, 15.0, card.width() - chip_w - 60.0),
+                    chip.right() + 12.0,
+                    card.y() + 27.0,
+                    15.0,
+                    pal.text,
+                );
+                text.draw(
+                    p,
+                    &text.fit(&req.summary, 13.5, card.width() - 240.0),
+                    card.x() + 16.0,
+                    card.y() + 58.0,
+                    13.5,
+                    pal.faint,
+                );
+                let mins = ((req.expires_at - now).max(0) + 59) / 60;
+                let expiry = format!("expires in {mins} min");
+                text.draw(
+                    p,
+                    &expiry,
+                    card.x() + 16.0,
+                    card.bottom() - 14.0,
+                    12.0,
+                    pal.faint,
+                );
+                let (approve, deny) = approval_btn_rects(card);
+                for (btn, label, primary) in [
+                    (approve, locale.t("approve"), true),
+                    (deny, locale.t("deny"), false),
+                ] {
+                    p.rounded_rect(
+                        btn,
+                        9.0,
+                        if primary {
+                            accent(shell)
+                        } else if btn.contains(shell.hover) {
+                            pal.card_hover
+                        } else {
+                            pal.card
+                        },
+                    );
+                    if !primary {
+                        p.border(btn, 9.0, 1.0, pal.border);
+                    }
+                    text.draw(
+                        p,
+                        label,
+                        btn.center().x - text.width(label, 13.5) / 2.0,
+                        btn.center().y + 5.0,
+                        13.5,
+                        if primary { Color::WHITE } else { pal.text },
+                    );
+                }
+            }
+            if let Some(last) = shell.approvals.audit().last() {
+                text.draw(
+                    p,
+                    &format!(
+                        "Last decision: {} {} ({})",
+                        last.decision.label(),
+                        last.action,
+                        last.actor
+                    ),
+                    body.x(),
+                    body.bottom() - 12.0,
+                    12.0,
+                    pal.faint,
+                );
+            }
         }
         View::Desktop => {}
     }
@@ -6465,6 +6642,42 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 shell.cal_day = day;
             }
         }
+        View::Approvals => {
+            let pending: Vec<ApprovalRequest> =
+                shell.approvals.pending_sorted().into_iter().cloned().collect();
+            for (req, card) in pending
+                .iter()
+                .zip(approval_card_rects(body, pending.len()))
+            {
+                let (approve, deny) = approval_btn_rects(card);
+                let decision = if approve.contains(pt) {
+                    Some(true)
+                } else if deny.contains(pt) {
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(approve) = decision {
+                    match shell.approvals.decide(&req.id, approve, unix_now()) {
+                        Ok(ApprovalDecision::Approved) => {
+                            shell.status =
+                                format!("Approved {} for {}", req.action, req.actor);
+                        }
+                        Ok(ApprovalDecision::Denied) => {
+                            shell.status =
+                                format!("Denied {} for {}", req.action, req.actor);
+                        }
+                        Ok(ApprovalDecision::Expired) => {
+                            shell.status =
+                                "That request had expired; it was denied".into();
+                        }
+                        Err(e) => shell.status = e,
+                    }
+                    shell.persist_approvals();
+                    return;
+                }
+            }
+        }
         View::Desktop => {}
     }
 }
@@ -6908,6 +7121,7 @@ fn view_from_name(name: &str) -> Option<View> {
         "calculator" => View::Calculator,
         "quick" => View::Quick,
         "calendar" => View::Calendar,
+        "approvals" => View::Approvals,
         "desktop" => View::Desktop,
         _ => return None,
     })
@@ -6995,6 +7209,38 @@ fn main() {
                 NotificationAction::new("dismiss", "Dismiss").unwrap(),
             ],
         );
+        // QA seed: labelled demo approval requests (render only).
+        if std::env::var("CRABBY_SHELL_VIEW").as_deref() == Ok("approvals") {
+            for (id, actor, action, summary, risk) in [
+                (
+                    "demo-1",
+                    "Demo agent",
+                    "files.delete",
+                    "Delete 3 files in Downloads (demo request, nothing will run)",
+                    ApprovalRisk::High,
+                ),
+                (
+                    "demo-2",
+                    "Demo agent",
+                    "mail.send",
+                    "Send the drafted reply to the team thread (demo request)",
+                    ApprovalRisk::Normal,
+                ),
+            ] {
+                let _ = shell.approvals.enqueue(
+                    ApprovalRequest {
+                        id: id.into(),
+                        actor: actor.into(),
+                        action: action.into(),
+                        summary: summary.into(),
+                        risk,
+                        requested_at: now,
+                        expires_at: now + 900,
+                    },
+                    now,
+                );
+            }
+        }
         shell.clipboard.push("https://crabbyfiles.com");
         shell.clipboard.push("cargo test -p crabby-shell");
         shell.clipboard.push("Meeting notes: ship the shell basics");
