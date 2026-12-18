@@ -48,6 +48,25 @@ DEFAULT_PLAN="$DISTRO/fixtures/install/plan.conf"
 TIMEOUT="${QEMU_TIMEOUT_SECS:-420}"
 MEMORY="${QEMU_MEMORY_MB:-2048}"
 
+# Env knobs reach `timeout`, qemu -m and truncate/dd verbatim;
+# reject anything that is not a plain bounded integer (no
+# sign/space/suffix, length-capped so the shell test builtin
+# cannot overflow) before any tool or image work starts.
+check_int_env() { # name value min max
+  case "$2" in ''|*[!0-9]*)
+    echo "FAIL: $1 must be a positive integer: $2" >&2; exit 2 ;;
+  esac
+  if [ "${#2}" -gt 6 ] || [ "$2" -lt "$3" ] || [ "$2" -gt "$4" ]; then
+    echo "FAIL: $1 out of range $3..$4: $2" >&2; exit 2
+  fi
+}
+check_int_env QEMU_TIMEOUT_SECS "$TIMEOUT" 10 7200
+check_int_env QEMU_MEMORY_MB "$MEMORY" 256 65536
+case "${KEEP_WORK:-}" in ''|0|1) ;;
+  *) echo "FAIL: KEEP_WORK must be unset, 0 or 1: $KEEP_WORK" >&2; exit 2 ;;
+esac
+usage_die() { echo "FAIL: usage: $*" >&2; exit 2; }
+
 die() { echo "FAIL: $*" >&2; exit 1; }
 
 plan_value() { # plan key
@@ -103,9 +122,10 @@ boot_cmdline() { # token root-uuid
 
 case "${1:-}" in
   --check-plan)
-    [ -n "${2:-}" ] || die "usage: qemu-install-test.sh --check-plan <plan>"
+    [ "$#" = 2 ] || usage_die "qemu-install-test.sh --check-plan <plan>"
     check_plan "$2"; echo "install plan OK: $2"; exit 0 ;;
   --dry-run)
+    [ "$#" -le 3 ] || usage_die "qemu-install-test.sh --dry-run [work-dir] [plan]"
     WORK="${2:-$(mktemp -d)}"; PLAN="${3:-$DEFAULT_PLAN}"
     mkdir -p "$WORK"
     check_plan "$PLAN"
@@ -118,6 +138,7 @@ case "${1:-}" in
     echo "qemu-install-test: DRY-RUN OK (plan + virtual disk plumbing only; execute_real + green ISO run still owed)"
     exit 0 ;;
   --fixture-verify)
+    [ "$#" -le 3 ] || usage_die "qemu-install-test.sh --fixture-verify [work-dir] [plan]"
     WORK="${2:-$(mktemp -d)}"; PLAN="${3:-$DEFAULT_PLAN}"
     mkdir -p "$WORK"
     check_plan "$PLAN"
@@ -151,7 +172,10 @@ case "${1:-}" in
     exit 0 ;;
 esac
 
-ISO="${1:?usage: qemu-install-test.sh <iso> [log-dir] [plan]}"
+[ "$#" -ge 1 ] && [ "$#" -le 3 ] \
+  || usage_die "qemu-install-test.sh <iso> [log-dir] [plan]"
+case "$1" in --*) usage_die "qemu-install-test.sh <iso> [log-dir] [plan]" ;; esac
+ISO="$1"
 LOG_DIR="${2:-}"; PLAN="${3:-$DEFAULT_PLAN}"
 [ -f "$ISO" ] || die "ISO not found: $ISO"
 command -v qemu-system-x86_64 >/dev/null \

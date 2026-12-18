@@ -935,6 +935,22 @@ CRABBY_RECOVERY_BIN="$REC_TMP/crabby-recovery" CRABBY_CMDLINE_FILE="$REC_TMP/cmd
 rm -rf "$REC_TMP"
 echo "recovery status: normal/recovery/inconsistent/unknown verdicts, plan + refusals, delegation"
 
+# --- qemu install/persistence harness strict args/env ---
+set +e
+sh "$DISTRO/qemu-install-test.sh" --check-plan "$DISTRO/fixtures/install/plan.conf" extra >/dev/null 2>&1
+[ "$?" = "2" ] || err "qemu-install-test.sh accepted extra --check-plan args"
+QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-install-test.sh" --dry-run >/dev/null 2>&1
+[ "$?" = "2" ] || err "qemu-install-test.sh accepted QEMU_TIMEOUT_SECS=abc"
+KEEP_WORK=yes sh "$DISTRO/qemu-install-test.sh" --dry-run >/dev/null 2>&1
+[ "$?" = "2" ] || err "qemu-install-test.sh accepted KEEP_WORK=yes"
+sh "$DISTRO/qemu-persistence-test.sh" --dry-run x extra >/dev/null 2>&1
+[ "$?" = "2" ] || err "qemu-persistence-test.sh accepted extra --dry-run args"
+PERSIST_IMAGE_MB=999999999 sh "$DISTRO/qemu-persistence-test.sh" --dry-run >/dev/null 2>&1
+[ "$?" = "2" ] || err "qemu-persistence-test.sh accepted huge PERSIST_IMAGE_MB"
+sh "$DISTRO/qemu-persistence-test.sh" --luks --luks x.iso >/dev/null 2>&1
+[ "$?" = "2" ] || err "qemu-persistence-test.sh accepted repeated --luks"
+set -e
+echo "qemu harness strict: extra args/bad env/repeated --luks refused rc2"
 # --- build-iso.sh strict args/env/workdir ---
 set +e
 sh "$DISTRO/build-iso.sh" a b >/dev/null 2>&1
