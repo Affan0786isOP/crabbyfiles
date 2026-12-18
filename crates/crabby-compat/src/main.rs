@@ -1149,16 +1149,17 @@ fn vm_registry_cli(args: &[String]) -> ExitCode {
                                     _ => return usage(),
                                 }
                             }
-                            "--firmware-code" | "--firmware-vars" | "--tpm-socket" => {
+                            "--tpm-socket" => spec.tpm_socket = Some(PathBuf::from(v)),
+                            "--firmware-code" | "--firmware-vars" => {
                                 let fw = spec.firmware.get_or_insert_with(|| FirmwareSpec {
                                     code_path: PathBuf::new(),
                                     vars_path: PathBuf::new(),
                                     secure_boot: false,
                                 });
-                                match flag {
-                                    "--firmware-code" => fw.code_path = PathBuf::from(v),
-                                    "--firmware-vars" => fw.vars_path = PathBuf::from(v),
-                                    _ => spec.tpm_socket = Some(PathBuf::from(v)),
+                                if flag == "--firmware-code" {
+                                    fw.code_path = PathBuf::from(v);
+                                } else {
+                                    fw.vars_path = PathBuf::from(v);
                                 }
                             }
                             "--vcpus" => match v.parse() {

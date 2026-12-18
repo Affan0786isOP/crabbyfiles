@@ -219,7 +219,16 @@ pub fn detect_virtiofsd(path_dirs: &[PathBuf]) -> Option<PathBuf> {
 pub fn detect_swtpm(path_dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in path_dirs {
         let cand = dir.join("swtpm");
-        if cand.is_file() {
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&cand)
+                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        };
+        #[cfg(not(unix))]
+        let executable = cand.is_file();
+        if executable {
             return Some(cand);
         }
     }
@@ -439,7 +448,18 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
         if let Some(e) = firmware_path_problem("firmware vars", &fw.vars_path) {
             v.errors.push(e);
         }
-        if fw.code_path == fw.vars_path {
+        // String equality plus canonical equality when both exist, so a
+        // symlinked/hardlinked vars image pointing at the code image (or
+        // the shared template) is refused too.
+        let same_file = fw.code_path == fw.vars_path
+            || match (
+                std::fs::canonicalize(&fw.code_path),
+                std::fs::canonicalize(&fw.vars_path),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+        if same_file {
             v.errors.push(
                 "firmware code and vars must be different files; the vars image is writable per-VM state"
                     .into(),
@@ -488,11 +508,15 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
             );
         }
     }
-    if spec.guest == GuestOs::Windows && spec.firmware.is_none() && spec.tpm_socket.is_none() {
-        v.warnings.push(
-            "no UEFI firmware or TPM planned: Windows 11 setup requires UEFI, Secure Boot, and TPM 2.0 (Windows 10 does not)"
-                .into(),
-        );
+    if spec.guest == GuestOs::Windows && (spec.firmware.is_none() || spec.tpm_socket.is_none()) {
+        let missing = match (spec.firmware.is_none(), spec.tpm_socket.is_none()) {
+            (true, true) => "no UEFI firmware or TPM",
+            (true, false) => "no UEFI firmware",
+            _ => "no TPM",
+        };
+        v.warnings.push(format!(
+            "{missing} planned: Windows 11 setup requires UEFI, Secure Boot, and TPM 2.0 (Windows 10 does not)"
+        ));
     }
     if spec.want_kvm && !host.kvm_available {
         v.warnings.push(
