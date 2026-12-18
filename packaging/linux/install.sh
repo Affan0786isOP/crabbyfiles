@@ -154,10 +154,58 @@ rewrite_exec() { # desktop-file bare-name installed-path
     sed -i "s|^Exec=$2\$|Exec=$esc|; s|^Exec=$2 |Exec=$esc |" "$1"
 }
 
+usage() { sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+
+# --help must not touch the tree: the catalog load below used
+# to run first, so a fifo suite-apps.tsv hung even --help
+# forever. --help is only meaningful alone; mixed with other
+# arguments it would silently ignore them.
+if [[ "$#" -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+    usage; exit 0
+fi
+if [[ "$#" -gt 1 ]]; then
+    for arg in "$@"; do
+        case "$arg" in
+            --help|-h)
+                echo "error: --help takes no other arguments" >&2; exit 1 ;;
+        esac
+    done
+fi
+
+# Bounded, regular-file-only read: a fifo catalog/manifest
+# would hang the installer forever and a huge one would load
+# whole. Oversize refuses outright instead of parsing a
+# truncated prefix (a catalog row or manifest id past the cap
+# must not silently disappear). Symlink-to-regular is followed,
+# as before; the manifest symlink itself is refused by the
+# prefix-component guard above.
+bounded_read() { # path cap -> stdout; rc1 unusable/oversize
+    [[ -f "$1" ]] || return 1
+    local size
+    size="$(wc -c < "$1" 2>/dev/null | tr -d ' \t')"
+    case "$size" in ''|*[!0-9]*) return 1 ;; esac
+    [[ "$size" -le "$2" ]] || return 1
+    head -c "$2" "$1" 2>/dev/null
+}
+# An existing manifest this run will read (install union,
+# selective-uninstall prune) must be bounded-readable before
+# anything is installed or removed.
+check_manifest() {
+    [[ -e "$MANIFEST" || -L "$MANIFEST" ]] || return 0
+    bounded_read "$MANIFEST" 65536 >/dev/null || {
+        echo "error: refusing manifest '$MANIFEST' (not a regular file or over 65536 bytes)" >&2
+        exit 1
+    }
+}
+
 # Catalog rows, parallel arrays indexed alike.
 IDS=() BINARIES=() DISPLAYS=() APP_GROUPS=() CATEGORIES=() COMMENTS=()
 NODISPLAY=() GENERICS=() MIMETYPES=() KEYWORDS=() EXECARGS=()
 PACKAGES=() TERMINALS=()
+CATALOG_TEXT="$(bounded_read "$CATALOG" 262144)" || {
+    echo "error: cannot read catalog '$CATALOG' (missing, not a regular file, or over 262144 bytes)" >&2
+    exit 1
+}
 # Tab is IFS whitespace and would collapse the catalog's empty
 # MimeType/ExecArgs fields; translate to \037 (unit separator)
 # so empty fields survive the read.
@@ -169,7 +217,9 @@ while IFS=$'\037' read -r id binary display group categories comment \
     NODISPLAY+=("$nodisplay") GENERICS+=("$generic")
     MIMETYPES+=("$mimetype") KEYWORDS+=("$keywords") EXECARGS+=("$execargs")
     PACKAGES+=("$package") TERMINALS+=("$terminal")
-done < <(tr '\t' '\037' < "$CATALOG")
+done < <(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')
+[[ "${#IDS[@]}" -gt 0 ]] || {
+    echo "error: catalog '$CATALOG' has no app rows" >&2; exit 1; }
 
 icon_asset_for() { # binary -> suite SVG basename (no ext), or empty
     # Per-app icons live in assets/icons/suite/; a few asset names
@@ -194,8 +244,6 @@ index_of() { # id -> index, or fail
     return 1
 }
 
-usage() { sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
-
 CONTEXT_MENUS=0 UNINSTALL=0 LIST=0 SELECTION="" SELECTED=() POSITIONAL="" SOURCE_DIR=""
 add_group() { # group name -> append its ids to SELECTED
     local i
@@ -204,16 +252,6 @@ add_group() { # group name -> append its ids to SELECTED
     done
     return 0
 }
-# --help is only meaningful alone; mixed with other arguments
-# it would silently ignore them.
-if [[ "$#" -gt 1 ]]; then
-    for arg in "$@"; do
-        case "$arg" in
-            --help|-h)
-                echo "error: --help takes no other arguments" >&2; exit 1 ;;
-        esac
-    done
-fi
 # Repeated flags/selections are refused rather than silently
 # last-won or unioned: a duplicated flag usually means the
 # caller spelled a different install than they intended.
@@ -309,6 +347,13 @@ if [[ "$UNINSTALL" == 1 ]]; then
     if [[ -z "$SELECTION" ]]; then
         SELECTED=("${IDS[@]}") # everything known, core included
     fi
+    # A selective uninstall reads the manifest to prune it;
+    # refuse an unusable one before removing anything. (When
+    # core is removed the manifest is deleted unread.)
+    case " ${SELECTED[*]} " in
+        *" files "*) ;;
+        *) check_manifest ;;
+    esac
     removed_core=0
     for id in "${SELECTED[@]}"; do
         i="$(index_of "$id")"
@@ -320,8 +365,10 @@ if [[ "$UNINSTALL" == 1 ]]; then
     done
     if [[ "$removed_core" == 0 && -f "$MANIFEST" ]]; then
         # Keep the manifest truthful after a selective uninstall.
-        remaining="$(grep -vxF -f <(printf '%s\n' "${SELECTED[@]}") \
-            "$MANIFEST" || true)"
+        manifest_text="$(bounded_read "$MANIFEST" 65536)" || {
+            echo "error: cannot read manifest '$MANIFEST'" >&2; exit 1; }
+        remaining="$(printf '%s\n' "$manifest_text" \
+            | grep -vxF -f <(printf '%s\n' "${SELECTED[@]}") || true)"
         if [[ -n "$remaining" ]]; then
             printf '%s\n' "$remaining" > "$MANIFEST"
         else
@@ -378,7 +425,8 @@ fi
 # before anything is installed. (Uninstall needs no such
 # guard: rm removes the link itself, never its target.)
 DESTS=("$BIN_DIR/crabbyfiles" "$APP_DIR/crabbyfiles.desktop"
-       "$ICON_BASE/scalable/apps/crabbyfiles.svg")
+       "$ICON_BASE/scalable/apps/crabbyfiles.svg"
+       "$MANIFEST" "$MANIFEST.tmp")
 for size in $SIZES; do
     [[ -f "$REPO_ROOT/assets/icons/crabbyfiles-${size}.png" ]] &&
         DESTS+=("$ICON_BASE/${size}x${size}/apps/crabbyfiles.png")
@@ -401,6 +449,9 @@ for dest in "${DESTS[@]}"; do
         exit 1
     fi
 done
+# The manifest union below reads any previous manifest;
+# refuse an oversized one before installing anything.
+check_manifest
 
 # Generate PNG icons if they are missing (stdlib-only script).
 if [[ ! -f "$REPO_ROOT/assets/icons/crabbyfiles-256.png" ]]; then
@@ -474,7 +525,7 @@ mkdir -p "$(dirname "$MANIFEST")"
 # Union with any previous install's manifest: a second selective
 # install must not erase the record of the first.
 { echo files; printf '%s\n' "${SELECTED[@]:-}"
-  [[ -f "$MANIFEST" ]] && cat "$MANIFEST"; true
+  [[ -f "$MANIFEST" ]] && bounded_read "$MANIFEST" 65536; true
 } | grep -v '^$' | sort -u > "$MANIFEST.tmp"
 mv "$MANIFEST.tmp" "$MANIFEST"
 
