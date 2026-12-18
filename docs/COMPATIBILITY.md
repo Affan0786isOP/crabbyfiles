@@ -436,8 +436,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   file (0660, kvm group), and the host `client.ini`. The
   shared file itself can be created guarded (`looking-glass
   prepare [--execute]`, dry-run by default): exact planned
-  size, mode 0660, parent must exist, and an existing path or
-  symlink is refused rather than replaced or truncated. The
+  size, mode 0660, parent must exist with no symlinked
+  component (canonical `/dev/shm` -> `/run/shm` exempt), and
+  an existing path or symlink is refused rather than replaced
+  or truncated. The
   config files can be written guarded (`looking-glass
   write-config --client-dir DIR --tmpfiles-dir DIR --user NAME
   [--execute]`, dry-run by default): explicit absolute dirs

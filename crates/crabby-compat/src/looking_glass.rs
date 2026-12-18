@@ -249,7 +249,14 @@ pub fn prepare_shm_file(req: &LookingGlassRequest) -> Result<PreparedShm, Vec<St
     let shown = path.display().to_string();
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     match parent {
-        Some(parent) if parent.is_dir() => {}
+        // `is_dir()` alone follows links: a symlinked parent
+        // component would land the shm file in the link target.
+        // The shared guard refuses that (canonical /dev/shm ->
+        // /run/shm exempt); a missing parent keeps the hint.
+        Some(parent) if parent.is_dir() => {
+            crate::detection::refuse_symlinked_dir_components(parent, "shm parent directory")
+                .map_err(|e| vec![e])?;
+        }
         _ => {
             return Err(vec![format!(
                 "shm parent directory of {shown} does not exist; create it (or use /dev/shm) first"
@@ -968,6 +975,18 @@ mod tests {
             };
             assert!(prepare_shm_file(&linked).unwrap_err()[0].contains("already exists"));
             assert!(!dir.join("gone").exists());
+            // A symlinked parent component is refused: the shm
+            // file must not land in the link target.
+            let victim = dir.join("victim");
+            std::fs::create_dir_all(&victim).unwrap();
+            std::os::unix::fs::symlink(&victim, dir.join("linkdir")).unwrap();
+            let via_link = LookingGlassRequest {
+                shm_path: dir.join("linkdir").join("lg4"),
+                ..Default::default()
+            };
+            let errors = prepare_shm_file(&via_link).unwrap_err();
+            assert!(errors[0].contains("symlinked component"), "{errors:?}");
+            assert!(!victim.join("lg4").exists());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
