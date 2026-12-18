@@ -1,0 +1,40 @@
+# Crabby Mail — honest gaps
+
+What exists (all in `crates/crabby-mail`, pure Rust, audited
+deps only, no C/frameworks/webview, no telemetry): local-first
+three-pane GUI (Light/Dark/Glass, opaque reading/compose),
+IMAP/SMTP over TLS with incremental multi-folder sync, IDLE
+resync, offline Outbox with undo-send, sent APPEND and draft
+upload, OAuth XOAUTH2 when a client id is configured,
+threading/search/rules/smart folders/snooze, calendar-invite
+RSVP drafts, list-unsubscribe, .eml/mbox import/export,
+en/es/fr/de chrome (`--locale` strict), and 21 `mail.*` agent
+verbs on the suite bus (sensitive metadata/body reads,
+confirmation-gated mutations, queue behind its own opt-in;
+send/permanent-delete/sync catalog entries unavailable).
+Detail: `README.md`, `docs/CRABBY_MAIL.md`.
+
+Known gaps / not proven:
+
+- Real-account IMAP/SMTP interop still owed (IDLE, APPEND,
+  expunge, CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
+  PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN) — see
+  `docs/TESTING_BACKLOG.md` Mail section.
+- OAuth sign-in against a real provider owed; no embedded
+  client id (`docs/CRABBY_MAIL_OAUTH.md`).
+- TLS 1.3-only foundation client: TLS 1.2-only servers fail
+  the handshake; no revocation checking.
+- HTML mail renders as safe extracted text, never HTML; no
+  remote content, links not actionable. Charsets beyond
+  UTF-8/ASCII, ISO-8859-1/-15, Windows-1252, UTF-16 fall back
+  to lossy UTF-8. Date labels are UTC.
+- Attachments over 10 MiB are metadata-only locally with
+  on-click part re-fetch (64 MiB cap); no file-picker dialog
+  (attach by typed path).
+- Sync-engine status/error detail stays English; only chrome
+  is localized. Native-speaker review of es/fr/de at real
+  window sizes owed.
+- Screen-reader pass (Orca/Narrator/VoiceOver) over the a11y
+  registry owed; real Windows/macOS runs owed.
+- Not yet released as a standalone download; .eml/mbox
+  associations proposed only, nothing registered with any OS.

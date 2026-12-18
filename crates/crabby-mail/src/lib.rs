@@ -4243,21 +4243,102 @@ impl MailStore {
         MailStore::from_json(&parse_json(text)?)
     }
 
-    /// Atomic save: write a sibling temp file, then rename over
-    /// the target so a crash mid-write cannot truncate the store.
+    /// Atomic save: write a unique sibling temp file
+    /// (`create_new`, 0600 on Unix — the store holds message
+    /// bodies), fsync, then rename over the target so a crash
+    /// mid-write cannot truncate the store and a planted temp
+    /// symlink is never followed.
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, self.serialize())?;
-        std::fs::rename(&tmp, path)
+        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        let result = file
+            .write_all(self.serialize().as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        match result {
+            Ok(()) => std::fs::rename(&tmp, path),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
 
     pub fn load_from_path(path: &Path) -> Result<MailStore, String> {
         let text =
             std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         MailStore::deserialize(&text)
+    }
+}
+
+/// Startup load that can never destroy an existing mailbox:
+/// missing file seeds and saves; a parsed store is used as-is
+/// (an account-less store seeds in memory only, file
+/// untouched); an unreadable/corrupt file is first copied
+/// byte-identical to a `.corrupt` sibling (never overwriting
+/// an earlier backup) and only then replaced by the seed —
+/// if the backup fails, the seed runs in memory and the
+/// original file is left exactly as found. Returns the store
+/// plus an honest status note when anything unusual happened.
+pub fn load_or_seed(path: &Path, seed: impl FnOnce() -> MailStore) -> (MailStore, Option<String>) {
+    if !path.exists() {
+        let store = seed();
+        let note = store
+            .save_to_path(path)
+            .err()
+            .map(|e| format!("Could not save new mailbox {}: {e}", path.display()));
+        return (store, note);
+    }
+    match MailStore::load_from_path(path) {
+        Ok(store) if !store.accounts.is_empty() => (store, None),
+        Ok(_) => (
+            seed(),
+            Some(
+                "Saved mailbox has no accounts; showing demo data without overwriting it."
+                    .into(),
+            ),
+        ),
+        Err(e) => {
+            let mut backup = path.with_extension("json.corrupt");
+            let mut n = 1;
+            while backup.exists() {
+                n += 1;
+                backup = path.with_extension(format!("json.corrupt-{n}"));
+            }
+            match std::fs::copy(path, &backup) {
+                Ok(_) => {
+                    let store = seed();
+                    let note = match store.save_to_path(path) {
+                        Ok(()) => format!(
+                            "Saved mailbox was unreadable ({e}); preserved as {} and started fresh.",
+                            backup.display()
+                        ),
+                        Err(save_e) => format!(
+                            "Saved mailbox was unreadable ({e}); preserved as {}, but saving the fresh mailbox failed: {save_e}",
+                            backup.display()
+                        ),
+                    };
+                    (store, Some(note))
+                }
+                Err(copy_e) => (
+                    seed(),
+                    Some(format!(
+                        "Saved mailbox was unreadable ({e}) and could not be backed up ({copy_e}); showing demo data, original file untouched."
+                    )),
+                ),
+            }
+        }
     }
 }
 
@@ -5195,9 +5276,59 @@ mod tests {
         let back = MailStore::load_from_path(&path).unwrap();
         assert_eq!(back.messages.len(), store.messages.len());
         assert!(
-            !path.with_extension("json.tmp").exists(),
+            !path
+                .with_extension(format!("json.tmp-{}", std::process::id()))
+                .exists(),
             "tmp renamed away"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "mailbox is owner-only");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_or_seed_never_clobbers_existing_mailbox() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("crabby-mail-seed-{}-{unique}", std::process::id()));
+        let path = store_path_in(&dir);
+        // Missing: seeds and saves, no note.
+        let (store, note) = load_or_seed(&path, || demo_mailbox(NOW));
+        assert!(note.is_none() && !store.accounts.is_empty() && path.exists());
+        // Corrupt: byte-identical backup, fresh seed saved, note.
+        std::fs::write(&path, b"{corrupt").unwrap();
+        let (store, note) = load_or_seed(&path, || demo_mailbox(NOW));
+        assert!(!store.accounts.is_empty());
+        assert!(note.unwrap().contains("preserved as"));
+        assert_eq!(
+            std::fs::read(path.with_extension("json.corrupt")).unwrap(),
+            b"{corrupt"
+        );
+        assert!(MailStore::load_from_path(&path).is_ok());
+        // Second corruption does not overwrite the first backup.
+        std::fs::write(&path, b"{corrupt2").unwrap();
+        let _ = load_or_seed(&path, || demo_mailbox(NOW));
+        assert_eq!(
+            std::fs::read(path.with_extension("json.corrupt")).unwrap(),
+            b"{corrupt"
+        );
+        assert_eq!(
+            std::fs::read(path.with_extension("json.corrupt-2")).unwrap(),
+            b"{corrupt2"
+        );
+        // Account-less parsed store: file untouched.
+        MailStore::new().save_to_path(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let (store, note) = load_or_seed(&path, || demo_mailbox(NOW));
+        assert!(!store.accounts.is_empty() && note.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

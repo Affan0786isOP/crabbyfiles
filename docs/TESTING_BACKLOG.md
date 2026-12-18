@@ -138,6 +138,15 @@ app, the testing still owed before the app can be called done.
       screen-reader pass (Orca/Narrator/VoiceOver) over the
       a11y registry; es/fr/de chrome reviewed by a native
       speaker at real window sizes (label truncation)
+- [ ] Leap-1 owed: fr Light/Dark/Glass trio visually
+      inspected at the end gate (gallery index exact);
+      corrupt-mailbox preservation exercised on real
+      Windows/macOS (0600/rename semantics, backup naming);
+      strict --locale exit code checked from packaged
+      binaries; mail.* bus gating re-verified in a live host
+      with real grants (mail_registry pins it in-process);
+      manifest long_description/associations confirmed by
+      owner before any store submission or OS registration
 
 ### Calendar (chief)
 

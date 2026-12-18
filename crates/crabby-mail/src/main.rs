@@ -5779,19 +5779,17 @@ fn main() {
     }
 
     // Real run: load the persisted local store, seeding the demo
-    // mailbox on first launch.
+    // mailbox on first launch. A corrupt/unreadable mailbox is
+    // preserved byte-identical before any fresh seed is saved
+    // (load_or_seed); the note surfaces in the status line.
     let store_path = store_path_in(&app_data_dir());
-    let store = match MailStore::load_from_path(&store_path) {
-        Ok(s) if !s.accounts.is_empty() => s,
-        _ => {
-            let s = demo_mailbox(now_unix());
-            let _ = s.save_to_path(&store_path);
-            s
-        }
-    };
+    let (store, load_note) = load_or_seed(&store_path, || demo_mailbox(now_unix()));
     let mut app = App::new(theme_from(choice), store, true);
     if let Some(locale) = args.locale {
         app.locale = locale;
+    }
+    if let Some(note) = load_note {
+        app.status = note;
     }
     app.refresh_session();
     if args.view == ViewChoice::Compose {
