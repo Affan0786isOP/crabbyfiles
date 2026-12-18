@@ -29,6 +29,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::diffplan::{
+    diff_snapshots_detailed, dry_run_restore, RestoreDryRun, SnapshotDiffDetail,
+};
 use crate::integrity::verify_chain;
 use crate::planning::{assess_job, last_success_from_history, plan_gfs_retention, GfsPolicy};
 use crate::{
@@ -428,6 +431,93 @@ impl AgentApi {
                     now,
                     "compare",
                     format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Manifest diff with moved-file / kind-change detail
+    /// (Leap-9). Read-only; audited. Path lists inside the
+    /// detail are bounded to [`MAX_AGENT_LIST`] rows each with
+    /// exact totals in the summary counts.
+    pub fn diff_snapshots(
+        &mut self,
+        job_id: &str,
+        from_snapshot_id: &str,
+        to_snapshot_id: &str,
+        now: i64,
+    ) -> Result<SnapshotDiffDetail, String> {
+        self.read_gate("diff_snapshots", now)?;
+        let from = self.snapshot_dir(job_id, from_snapshot_id)?;
+        let to = self.snapshot_dir(job_id, to_snapshot_id)?;
+        match diff_snapshots_detailed(&from, &to) {
+            Ok(mut detail) => {
+                let summary = detail.summary();
+                detail.moved.truncate(MAX_AGENT_LIST);
+                detail.kind_changes.truncate(MAX_AGENT_LIST);
+                detail.added_only.truncate(MAX_AGENT_LIST);
+                detail.deleted_only.truncate(MAX_AGENT_LIST);
+                detail.diff.added.truncate(MAX_AGENT_LIST);
+                detail.diff.changed.truncate(MAX_AGENT_LIST);
+                detail.diff.deleted.truncate(MAX_AGENT_LIST);
+                self.log(
+                    now,
+                    "diff_snapshots",
+                    format!("{job_id}: {summary}"),
+                    true,
+                    "no state changed",
+                );
+                Ok(detail)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "diff_snapshots",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Restore dry-run report (Leap-9): counts, bytes, peak
+    /// extra space and keep-newer decisions for a snapshot
+    /// against a target, writing nothing and storing no plan.
+    /// Executing still goes through `plan_restore` +
+    /// confirmed `execute_restore`. Read-only; audited.
+    pub fn restore_dry_run(
+        &mut self,
+        job_id: &str,
+        snapshot_id: &str,
+        target_root: &Path,
+        policy: ConflictPolicy,
+        now: i64,
+    ) -> Result<RestoreDryRun, String> {
+        self.read_gate("restore_dry_run", now)?;
+        let dir = self.snapshot_dir(job_id, snapshot_id)?;
+        match dry_run_restore(&dir, target_root, policy) {
+            Ok((_plan, mut dry)) => {
+                dry.kept_newer.truncate(MAX_AGENT_LIST);
+                dry.blocked.truncate(MAX_AGENT_LIST);
+                self.log(
+                    now,
+                    "restore_dry_run",
+                    format!("{job_id}/{snapshot_id}: {}", dry.summary()),
+                    true,
+                    "dry run; nothing written, no plan stored",
+                );
+                Ok(dry)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "restore_dry_run",
+                    format!("{job_id}/{snapshot_id}: {e}"),
                     false,
                     "no state changed",
                 );
@@ -1119,6 +1209,20 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             mk(
+                "diff_snapshots",
+                "Manifest diff with moved-file and kind-change detail (bounded)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "restore_dry_run",
+                "Restore dry-run report incl. keep-newer decisions; writes nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
                 "gc_plan",
                 "Chunk GC plan only; deletes nothing",
                 self.permissions.can_read,
@@ -1373,7 +1477,9 @@ impl AgentApi {
     }
 
     /// Execute the plan stored by `plan_restore`, exactly once.
-    /// An Overwrite-policy plan needs `can_overwrite`.
+    /// An Overwrite-policy plan needs `can_overwrite`, and so
+    /// does any plan containing overwrite/replace actions
+    /// (a KeepNewer plan that would replace older files).
     pub fn execute_restore(&mut self, confirmed: bool, now: i64) -> Result<RestoreReport, String> {
         self.gate("execute_restore", confirmed, now)?;
         let Some(plan) = self.pending_restore.take() else {
@@ -1386,10 +1492,19 @@ impl AgentApi {
             );
             return Err("no pending restore plan; call plan_restore first".into());
         };
-        if plan.policy == ConflictPolicy::Overwrite && !self.permissions.can_overwrite {
+        let overwrites = plan.policy == ConflictPolicy::Overwrite
+            || plan
+                .actions
+                .iter()
+                .any(|a| a.kind == crate::RestoreActionKind::Overwrite)
+            || plan
+                .links
+                .iter()
+                .any(|l| l.kind == crate::RestoreLinkActionKind::Replace);
+        if overwrites && !self.permissions.can_overwrite {
             // Keep the plan so the host can grant + retry, or re-plan.
             let detail = format!(
-                "refused: Overwrite policy needs can_overwrite ({} -> {})",
+                "refused: plan overwrites existing files and needs can_overwrite ({} -> {})",
                 plan.snapshot_id,
                 plan.target_root.display()
             );
@@ -1834,6 +1949,74 @@ mod tests {
             .actions()
             .iter()
             .any(|a| a.name == "health" && a.allowed));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leap9_diff_and_restore_dry_run_are_read_only() {
+        let (root, job) = setup("leap9-diff");
+        let id = job.id.clone();
+        let mut api = AgentApi::new(
+            vec![job],
+            AgentPermissions {
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        let first = api.run_backup(&id, true, 1_700_000_000).unwrap();
+        // Rename the only source file: second snapshot must
+        // diff as a move, not add + delete.
+        std::fs::rename(root.join("src/a.txt"), root.join("src/b.txt")).unwrap();
+        let second = api.run_backup(&id, true, 1_700_086_400).unwrap();
+        let detail = api
+            .diff_snapshots(&id, &first.snapshot_id, &second.snapshot_id, 1)
+            .unwrap();
+        assert_eq!(detail.moved.len(), 1, "{}", detail.summary());
+        assert!(detail.added_only.is_empty());
+        assert!(detail.deleted_only.is_empty());
+        // Dry run against an empty target: one copy, no writes,
+        // no plan stored for execute.
+        let target = root.join("restore-target");
+        let dry = api
+            .restore_dry_run(
+                &id,
+                &second.snapshot_id,
+                &target,
+                ConflictPolicy::KeepNewer,
+                2,
+            )
+            .unwrap();
+        assert_eq!(dry.copy, 1);
+        assert!(!target.exists());
+        assert!(api.pending_restore_summary().is_none());
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "diff_snapshots" && a.allowed));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "restore_dry_run" && a.allowed));
+        // Read gate covers both verbs.
+        let mut blind = AgentApi::new(
+            api.jobs.clone(),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind
+            .diff_snapshots(&id, &first.snapshot_id, &second.snapshot_id, 3)
+            .is_err());
+        assert!(blind
+            .restore_dry_run(
+                &id,
+                &second.snapshot_id,
+                &target,
+                ConflictPolicy::SkipExisting,
+                4
+            )
+            .is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
