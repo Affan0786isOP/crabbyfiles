@@ -561,6 +561,45 @@ impl InstallRequest {
     }
 }
 
+/// True when `p` exists (lstat) but is a symlink or not a
+/// directory. Destination components we write under must be
+/// plain directories: following a planted link would redirect
+/// staging/journal/payload writes outside the install root.
+fn symlink_or_nondir(p: &Path) -> bool {
+    match fs::symlink_metadata(p) {
+        Ok(m) => m.file_type().is_symlink() || !m.is_dir(),
+        Err(_) => false,
+    }
+}
+
+/// True when `p` exists (lstat) but is a symlink or not a
+/// regular file. A symlinked destination file must never be
+/// written through (copy fallback / shortcut write).
+fn symlink_or_nonfile(p: &Path) -> bool {
+    match fs::symlink_metadata(p) {
+        Ok(m) => m.file_type().is_symlink() || !m.is_file(),
+        Err(_) => false,
+    }
+}
+
+/// First existing parent component of `dest/rel` (below `dest`
+/// itself, which the user chose and may legitimately be a link)
+/// that is a symlink or non-directory, if any.
+fn bad_dest_parent(dest: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut cur = dest.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(c) = comps.next() {
+        if comps.peek().is_none() {
+            break; // last component is the file itself
+        }
+        cur.push(c.as_os_str());
+        if symlink_or_nondir(&cur) {
+            return Some(cur);
+        }
+    }
+    None
+}
+
 pub fn preflight(manifest: &AppManifest, req: &InstallRequest, files: &[PayloadFile]) -> Preflight {
     let mut pf = Preflight::default();
     if !req.source_dir.is_dir() {
@@ -592,6 +631,62 @@ pub fn preflight(manifest: &AppManifest, req: &InstallRequest, files: &[PayloadF
             "install directory {} is an existing file",
             req.dest_dir.display()
         ));
+    }
+    // Destination-side symlink guards: the meta/staging/backup
+    // dirs, payload parents and existing payload targets, and
+    // Linux shortcut destinations must be plain dirs/files.
+    // Following a planted link would write (or, on cleanup,
+    // delete) outside the install root.
+    let meta = req.dest_dir.join(META_DIR);
+    for dir in [&meta, &meta.join("staging"), &meta.join("backup")] {
+        if symlink_or_nondir(dir) {
+            pf.err(format!(
+                "install bookkeeping directory {} is a symlink or not a directory; refusing",
+                dir.display()
+            ));
+        }
+    }
+    for f in files {
+        if !safe_rel_path(&f.dest_rel) {
+            continue; // reported in the payload loop below
+        }
+        if let Some(bad) = bad_dest_parent(&req.dest_dir, &f.dest_rel) {
+            pf.err(format!(
+                "destination directory {} is a symlink or not a directory; refusing",
+                bad.display()
+            ));
+        }
+        let target = req.dest_dir.join(&f.dest_rel);
+        if symlink_or_nonfile(&target) {
+            pf.err(format!(
+                "destination file {} is a symlink or not a regular file; refusing",
+                target.display()
+            ));
+        }
+    }
+    if req.target == TargetOs::Linux {
+        if let Some(dir) = &req.shortcuts_dir {
+            if symlink_or_nondir(dir) {
+                pf.err(format!(
+                    "shortcuts directory {} is a symlink or not a directory; refusing",
+                    dir.display()
+                ));
+            }
+            let install_type = req.options.install_type.unwrap_or(InstallType::Full);
+            if let Ok(selected) =
+                manifest.resolve_components(install_type, req.options.components.as_deref())
+            {
+                for s in manifest.selected_shortcuts(&selected, &req.options.tasks) {
+                    let file = dir.join(format!("{}.desktop", s.name.replace(' ', "-")));
+                    if symlink_or_nonfile(&file) {
+                        pf.err(format!(
+                            "shortcut file {} is a symlink or not a regular file; refusing",
+                            file.display()
+                        ));
+                    }
+                }
+            }
+        }
     }
     let mut seen = BTreeSet::new();
     for f in files {
@@ -1046,6 +1141,11 @@ fn execute_inner(
     // Deselect sweep, journaled with backups like everything else.
     for rel in sweep {
         let target = dest.join(rel);
+        // Never sweep through a symlinked parent or a symlinked
+        // file: that would delete outside the install root.
+        if bad_dest_parent(dest, rel).is_some() || symlink_or_nonfile(&target) {
+            continue;
+        }
         if target.is_file() {
             let b = next_backup(backups);
             fs::copy(&target, &b)
@@ -1277,6 +1377,14 @@ fn render_uninstall_manifest(
 }
 
 pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String> {
+    // A symlinked meta dir would let uninstall read (and later
+    // remove_dir_all) a tree outside the install root.
+    if symlink_or_nondir(&dest.join(META_DIR)) {
+        return Err(format!(
+            "install bookkeeping directory {} is a symlink or not a directory; refusing",
+            dest.join(META_DIR).display()
+        ));
+    }
     let path = dest.join(META_DIR).join(MANIFEST_FILE);
     let text = fs::read_to_string(&path)
         .map_err(|e| format!("no uninstall manifest at {}: {e}", path.display()))?;
@@ -1346,6 +1454,16 @@ pub fn uninstall(dest: &Path, force: bool, dry_run: bool) -> Result<UninstallRep
             continue;
         }
         let target = dest.join(&f.rel);
+        if bad_dest_parent(dest, &f.rel).is_some() || symlink_or_nonfile(&target) {
+            // Removing through a symlinked parent (or of a
+            // symlinked target whose hash was read through the
+            // link) could delete a file outside the install root.
+            report.kept.push((
+                f.rel.clone(),
+                "symlinked destination component; left in place".into(),
+            ));
+            continue;
+        }
         if !target.exists() {
             report.missing.push(f.rel.clone());
             continue;
@@ -1387,7 +1505,10 @@ pub fn uninstall(dest: &Path, force: bool, dry_run: bool) -> Result<UninstallRep
         let mut sorted: Vec<PathBuf> = dirs.into_iter().collect();
         sorted.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         for d in sorted {
-            let _ = fs::remove_dir(dest.join(d));
+            let dir = dest.join(&d);
+            if !symlink_or_nondir(&dir) {
+                let _ = fs::remove_dir(dir);
+            }
         }
         let _ = fs::remove_dir_all(dest.join(META_DIR));
         report.root_removed = fs::remove_dir(dest).is_ok();
@@ -1744,6 +1865,56 @@ mod tests {
             .actions
             .iter()
             .all(|a| a.gate == Gate::PlannedNotApplied));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_destination_components_are_refused() {
+        use std::os::unix::fs::symlink;
+        let base = temp_dir("symlink-dest");
+        let (src, dst, victim) = (base.join("payload"), base.join("app"), base.join("victim"));
+        make_payload(&src);
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep.txt"), "keep").unwrap();
+
+        // Symlinked meta dir: staging/journal/manifest must not
+        // be written (or cleaned) through the link.
+        fs::create_dir_all(&dst).unwrap();
+        symlink(&victim, dst.join(META_DIR)).unwrap();
+        assert!(install(&test_manifest(), &request(&src, &dst, &["/VERYSILENT"])).is_err());
+        assert_eq!(fs::read_to_string(victim.join("keep.txt")).unwrap(), "keep");
+        assert!(!victim.join("staging").exists());
+        fs::remove_file(dst.join(META_DIR)).unwrap();
+
+        // Symlinked payload parent under dest (docs/ -> victim):
+        // the guide must not land in the victim tree.
+        symlink(&victim, dst.join("docs")).unwrap();
+        assert!(install(&test_manifest(), &request(&src, &dst, &["/VERYSILENT"])).is_err());
+        assert!(!victim.join("guide.md").exists());
+        fs::remove_file(dst.join("docs")).unwrap();
+
+        // Symlinked shortcut file: fs::write must not follow it.
+        let shortcuts = base.join("shortcuts");
+        fs::create_dir_all(&shortcuts).unwrap();
+        symlink(
+            victim.join("keep.txt"),
+            shortcuts.join("Crabby-Terminal.desktop"),
+        )
+        .unwrap();
+        let mut req = request(&src, &dst, &["/VERYSILENT"]);
+        req.shortcuts_dir = Some(shortcuts);
+        assert!(install(&test_manifest(), &req).is_err());
+        assert_eq!(fs::read_to_string(victim.join("keep.txt")).unwrap(), "keep");
+
+        // Clean install, then uninstall must refuse a symlinked
+        // meta dir instead of removing through it.
+        install(&test_manifest(), &request(&src, &dst, &["/VERYSILENT"])).unwrap();
+        let meta = dst.join(META_DIR);
+        fs::rename(&meta, base.join("meta-real")).unwrap();
+        symlink(&victim, &meta).unwrap();
+        assert!(uninstall(&dst, true, false).is_err());
+        assert_eq!(fs::read_to_string(victim.join("keep.txt")).unwrap(), "keep");
         let _ = fs::remove_dir_all(&base);
     }
 }
