@@ -269,6 +269,8 @@ mod tests {
             deltas: vec![],
             security_floor: None,
             revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
         }
     }
 

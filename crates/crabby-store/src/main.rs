@@ -1974,6 +1974,8 @@ impl App {
                 deltas: Vec::new(),
                 security_floor: None,
                 revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
@@ -2033,6 +2035,8 @@ impl App {
                 deltas: Vec::new(),
                 security_floor: None,
                 revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
@@ -2081,6 +2085,8 @@ impl App {
                 deltas: Vec::new(),
                 security_floor: None,
                 revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
             }
         };
         let manifest = Manifest {
@@ -2141,6 +2147,8 @@ impl App {
                 deltas: Vec::new(),
                 security_floor: None,
                 revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
             }
         };
         let manifest = Manifest {
@@ -2203,6 +2211,8 @@ impl App {
                 deltas: Vec::new(),
                 security_floor: floor.map(v),
                 revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
             }
         };
         let manifest = Manifest {
@@ -4182,11 +4192,12 @@ Usage:
                [--manifest-file <signed manifest> --pubkey <64 hex>]
                [--installed <app-id>=<version> ...]
                [--free-disk-bytes <n>]
-               (Leap-6: dependency/conflict resolution plan,
-               dependencies first; offered versions only from
-               the signature-verified manifest, relations are
-               caller-declared because the signed manifest
-               carries no dependency lines yet; plan only,
+               (dependency/conflict resolution plan,
+               dependencies first; offered versions and
+               signed depends/conflicts lines only from the
+               signature-verified manifest (Leap-8),
+               --depends/--conflicts may add or tighten but
+               never weaken signed relations; plan only,
                exits nonzero when blocked)
   crabby-store --check-remote <https-url> --pubkey <64 hex> [--installed <app-id>=<version> ...]
   crabby-store --check-manifest <path> --pubkey <64 hex>
@@ -4249,6 +4260,8 @@ fn demo_manifest() -> Manifest {
             deltas: Vec::new(),
             security_floor: None,
             revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
         }],
     }
 }
@@ -4651,10 +4664,12 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
         }
         if has("--resolve-install") {
-            // Leap-6 wiring of the Leap-2 deps planner: caller-
-            // declared relations + offered entries solely from a
-            // signature-verified manifest (none given = offered
-            // unknown, said out loud) + real installed set.
+            // Leap-6 wiring of the Leap-2 deps planner, Leap-8
+            // signed lines: relations signed in the verified
+            // manifest always apply, caller --depends/--conflicts
+            // may only add or tighten; offered entries solely
+            // from that manifest (none given = offered unknown,
+            // said out loud) + real installed set.
             let mut requested: Vec<String> = Vec::new();
             let mut i = 0;
             while i < args.len() {
@@ -4671,7 +4686,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
             if requested.is_empty() {
                 return Err("--resolve-install needs at least one --request <app-id>".into());
             }
-            let relations = parse_relation_specs(args)?;
+            let caller_relations = parse_relation_specs(args)?;
             let manifest = match arg_value(args, "--manifest-file") {
                 Some(path) => Some(
                     load_signed_manifest_file(std::path::Path::new(path), &cli_pubkey(args)?)
@@ -4684,6 +4699,22 @@ fn run_cli(args: &[String]) -> Option<i32> {
                     "no signed manifest given: offered versions are unknown, only already-satisfied installed apps can resolve"
                 );
             }
+            let signed_relations = manifest
+                .as_ref()
+                .map(relations_from_manifest)
+                .unwrap_or_default();
+            if !signed_relations.is_empty() {
+                let dep_count: usize = signed_relations.iter().map(|r| r.depends_on.len()).sum();
+                let conflict_count: usize = signed_relations
+                    .iter()
+                    .map(|r| r.conflicts_with.len())
+                    .sum();
+                println!(
+                    "signed relations from verified manifest: {dep_count} depends, {conflict_count} conflicts across {} app(s)",
+                    signed_relations.len()
+                );
+            }
+            let relations = merge_relations(&signed_relations, &caller_relations);
             let offered: Vec<ManifestEntry> = manifest
                 .as_ref()
                 .map(|m| m.entries.clone())
@@ -6038,6 +6069,8 @@ mod gui_wiring_tests {
                 deltas: Vec::new(),
                 security_floor: None,
                 revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
             }],
         });
         app
@@ -6347,6 +6380,8 @@ mod gui_wiring_tests {
             deltas: Vec::new(),
             security_floor: None,
             revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
         };
         for (version, bytes) in [("0.1.3", &b"old"[..]), ("0.1.4", &b"new!"[..])] {
             let e = mk(version, bytes);

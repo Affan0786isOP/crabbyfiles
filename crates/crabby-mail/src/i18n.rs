@@ -671,6 +671,49 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "{count} non lus",
         "{count} ungelesen",
     ),
+    // Leap-8 sender authentication (SPF/DKIM/DMARC verdicts).
+    (
+        "auth_verified",
+        "Sender verified",
+        "Remitente verificado",
+        "Expéditeur vérifié",
+        "Absender verifiziert",
+    ),
+    (
+        "auth_caution",
+        "Sender not fully verified",
+        "Remitente no verificado por completo",
+        "Expéditeur pas entièrement vérifié",
+        "Absender nicht vollständig verifiziert",
+    ),
+    (
+        "auth_failed",
+        "Sender verification failed",
+        "La verificación del remitente falló",
+        "Échec de la vérification de l'expéditeur",
+        "Absenderprüfung fehlgeschlagen",
+    ),
+    (
+        "auth_unknown",
+        "Sender verification unknown",
+        "Verificación del remitente desconocida",
+        "Vérification de l'expéditeur inconnue",
+        "Absenderprüfung unbekannt",
+    ),
+    (
+        "auth_banner_failed",
+        "This message failed sender verification - it may not really be from the address shown. Do not follow links or open attachments unless you expected it.",
+        "Este mensaje no superó la verificación del remitente: puede que no sea de la dirección mostrada. No sigas enlaces ni abras adjuntos salvo que lo esperaras.",
+        "Ce message a échoué à la vérification de l'expéditeur : il peut ne pas venir de l'adresse affichée. Ne suivez pas les liens et n'ouvrez pas les pièces jointes sauf si vous l'attendiez.",
+        "Diese Nachricht hat die Absenderprüfung nicht bestanden - sie stammt möglicherweise nicht von der angezeigten Adresse. Folgen Sie keinen Links und öffnen Sie keine Anhänge, wenn Sie sie nicht erwartet haben.",
+    ),
+    (
+        "auth_banner_caution",
+        "The sender of this message could not be fully verified - check the address carefully before following links or opening attachments.",
+        "El remitente de este mensaje no pudo verificarse por completo: comprueba la dirección con cuidado antes de seguir enlaces o abrir adjuntos.",
+        "L'expéditeur de ce message n'a pas pu être entièrement vérifié : vérifiez l'adresse avec soin avant de suivre des liens ou d'ouvrir des pièces jointes.",
+        "Der Absender dieser Nachricht konnte nicht vollständig verifiziert werden - prüfen Sie die Adresse sorgfältig, bevor Sie Links folgen oder Anhänge öffnen.",
+    ),
 ];
 
 /// Translate a catalog key. Unknown keys return the key itself
@@ -756,6 +799,12 @@ mod tests {
             "follow_up",
             "block_sender",
             "duplicates",
+            "auth_verified",
+            "auth_caution",
+            "auth_failed",
+            "auth_unknown",
+            "auth_banner_failed",
+            "auth_banner_caution",
         ] {
             for locale in [Locale::En, Locale::Es, Locale::Fr, Locale::De] {
                 assert_ne!(tr(locale, key), key, "{key} untranslated");
