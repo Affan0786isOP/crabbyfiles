@@ -7,7 +7,10 @@ Guards the counts that silently stale between releases:
 - Draft release notes suite-catalog row claim vs
   packaging/suite-apps.tsv data rows.
 - README exact screenshot count vs PNGs on disk under
-  screenshots/ and the gallery header in screenshots/README.md.
+  screenshots/ and the gallery header in screenshots/README.md,
+  plus gallery index completeness: <img src> refs == disk
+  exactly (no unindexed, dangling, or duplicate shots) and
+  every gallery TOC count == that directory's PNG count.
 - README "**N crates**" vs crate directories under crates/.
 - Pre-release version claims (README, CHANGELOG header,
   RELEASE_CHECKLIST snapshot heading) vs crates/app version,
@@ -105,6 +108,48 @@ def screenshot_count(root):
     return sum(1 for _ in (root / "screenshots").rglob("*.png"))
 
 
+def gallery_index_problems(root, gallery):
+    """Gallery index completeness: every PNG on disk is indexed
+    exactly once (<img src> refs == disk, no duplicates, no
+    dangling refs) and each TOC entry's shot count equals the
+    PNG count in that directory. A screenshot landing unindexed
+    (or a TOC count left stale by a trio add) fails here instead
+    of only drifting the header total."""
+    problems = []
+    base = root / "screenshots"
+    disk = {}
+    for p in base.rglob("*.png"):
+        rel = p.relative_to(base).as_posix()
+        disk[rel] = disk.get(rel, 0) + 1
+    refs = re.findall(r'<img src="([^"]+\.png)"', gallery)
+    seen = {}
+    for ref in refs:
+        seen[ref] = seen.get(ref, 0) + 1
+    for ref in sorted(disk):
+        if ref not in seen:
+            problems.append(f"gallery does not index screenshots/{ref}")
+    for ref in sorted(seen):
+        if ref not in disk:
+            problems.append(f"gallery indexes missing screenshots/{ref}")
+        elif seen[ref] > 1:
+            problems.append(
+                f"gallery indexes screenshots/{ref} {seen[ref]} times")
+    per_dir = {}
+    for rel in disk:
+        parent = rel.rpartition("/")[0] or "."
+        per_dir[parent] = per_dir.get(parent, 0) + 1
+    toc = {}
+    for name, n in re.findall(
+            r"^- \[([^\]]+)\]\(#[^)]+\) — (\d+) shots\.", gallery, re.M):
+        toc[name] = int(n)
+    for name in sorted(set(toc) | set(per_dir)):
+        if toc.get(name) != per_dir.get(name):
+            problems.append(
+                f"gallery TOC claims {toc.get(name)} shots for "
+                f"screenshots/{name}, disk has {per_dir.get(name)}")
+    return problems
+
+
 def crate_count(root):
     return sum(1 for p in (root / "crates").iterdir() if p.is_dir())
 
@@ -136,6 +181,7 @@ def check(root):
         problems.append("gallery header makes no screenshot-count claim")
     elif int(m.group(1)) != shots:
         problems.append(f"gallery header claims {m.group(1)} screenshots, disk has {shots}")
+    problems.extend(gallery_index_problems(root, gallery))
     crates = crate_count(root)
     claims = [int(n) for n in re.findall(r"\*\*(\d+) crates\*\*", readme)]
     if not claims:
@@ -752,6 +798,26 @@ def self_test():
         # missing reporting route, missing no-telemetry claim,
         # missing referenced doc
         assert len(problems) == 8, problems
+        # Gallery index pin: refs == disk + TOC counts pass;
+        # an unindexed shot, a dangling ref, a duplicate ref,
+        # and a stale TOC count each fail.
+        shots_dir = root / "screenshots/apps/demo"
+        shots_dir.mkdir(parents=True)
+        (shots_dir / "demo-light.png").write_bytes(b"")
+        (shots_dir / "demo-dark.png").write_bytes(b"")
+        gallery = (
+            "- [apps/demo](#appsdemo) — 2 shots. Demo\n"
+            '<img src="apps/demo/demo-light.png">\n'
+            '<img src="apps/demo/demo-dark.png">\n'
+        )
+        assert gallery_index_problems(root, gallery) == []
+        (shots_dir / "demo-glass.png").write_bytes(b"")
+        problems = gallery_index_problems(
+            root, gallery + '<img src="apps/demo/demo-light.png">\n'
+            '<img src="apps/demo/demo-gone.png">\n')
+        # unindexed glass, duplicate light, dangling gone,
+        # TOC 2 vs disk 3
+        assert len(problems) == 4, problems
     return True
 
 
