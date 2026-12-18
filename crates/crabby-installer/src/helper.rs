@@ -747,14 +747,12 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
     }
 }
 
-/// Full helper validation: envelope binding (typed device +
-/// approved digest) and target re-probe identity/refusals.
-/// `probed` is the helper's own probe result, never GUI data.
-pub fn validate_request(
-    req: &HelperRequest,
-    manifest: &ParsedManifest,
-    probed: &[ProbedDisk],
-) -> Vec<Refusal> {
+/// Envelope binding only: typed confirmation, approved
+/// digest, boot-medium and size-floor manifest facts. The
+/// sandbox executor uses this (its image is not the probed
+/// disk); real execution additionally requires the probe
+/// identity check in `validate_request`.
+pub fn validate_binding(req: &HelperRequest, manifest: &ParsedManifest) -> Vec<Refusal> {
     let mut refusals = Vec::new();
     if req.typed_device != manifest.disk_device {
         refusals.push(refusal(
@@ -786,6 +784,18 @@ pub fn validate_request(
             ),
         ));
     }
+    refusals
+}
+
+/// Full helper validation: envelope binding (typed device +
+/// approved digest) and target re-probe identity/refusals.
+/// `probed` is the helper's own probe result, never GUI data.
+pub fn validate_request(
+    req: &HelperRequest,
+    manifest: &ParsedManifest,
+    probed: &[ProbedDisk],
+) -> Vec<Refusal> {
+    let mut refusals = validate_binding(req, manifest);
     match probed
         .iter()
         .find(|d| d.disk.device == manifest.disk_device)

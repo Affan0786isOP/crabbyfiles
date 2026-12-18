@@ -29,6 +29,7 @@ pub mod configgen;
 pub mod firstboot;
 pub mod hardware;
 pub mod helper;
+pub mod helper_exec;
 pub mod installprobe;
 pub mod manifest;
 pub mod model;

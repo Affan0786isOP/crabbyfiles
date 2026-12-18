@@ -975,7 +975,11 @@ app, the testing still owed before the app can be called done.
       secret only on inherited fd (redacted, bounded,
       secret-missing/secret-unexpected refusals); installer
       114 tests + 3 helper e2e, offline
-- [ ] Helper execution backend + GUI polkit invocation +
+- [x] Helper sandbox execution backend: validated jobs run
+      against a file-backed image + target root only (real GPT
+      bytes with CRCs, config generation, locked account,
+      LUKS honestly refused); installer 116 tests
+- [ ] Helper real execution backend + GUI polkit invocation +
       security review; `execute_real` stays refused until
       gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
