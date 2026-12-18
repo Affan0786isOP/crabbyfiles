@@ -30,6 +30,11 @@ Guards the counts that silently stale between releases:
   use the current owner, blob/tree main targets exist, and
   actions/workflows/<name> badge/link targets are real
   workflow files.
+- LICENSE stays the full MIT text (grant, as-is, liability
+  clauses) matching every crate's license field and the
+  README/CONTRIBUTING license + copyright claims, and
+  SECURITY.md keeps its private reporting route, scope, and
+  no-telemetry claim.
 
 Read-only. Exit 1 with one line per drift.
 """
@@ -110,6 +115,7 @@ def check(root):
     problems.extend(doc_path_problems(root))
     problems.extend(github_template_problems(root))
     problems.extend(github_url_problems(root))
+    problems.extend(license_security_problems(root))
     return problems
 
 
@@ -392,6 +398,73 @@ def github_url_problems(root):
     return problems
 
 
+# LICENSE and SECURITY.md are the two files GitHub surfaces
+# before any code: a truncated license, a crate quietly
+# relicensed away from the README badge, a copyright holder
+# that disagrees between LICENSE and README, or a SECURITY.md
+# that loses its private reporting route / no-telemetry claim
+# would all ship silently. Pin them to each other.
+def license_security_problems(root):
+    problems = []
+    license_path = root / "LICENSE"
+    if not license_path.exists():
+        return ["LICENSE is missing"]
+    text = license_path.read_text()
+    flat = " ".join(text.split())  # clauses wrap across lines
+    if not text.startswith("MIT License"):
+        problems.append("LICENSE does not start with 'MIT License'")
+    for clause in (
+        "Permission is hereby granted, free of charge",
+        'THE SOFTWARE IS PROVIDED "AS IS"',
+        "IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE",
+    ):
+        if clause not in flat:
+            problems.append(f"LICENSE is missing clause: {clause[:40]}...")
+    m = re.search(r"^Copyright \(c\) \d{4} (.+)$", text, re.M)
+    holder = m.group(1).strip() if m else None
+    if holder is None:
+        problems.append("LICENSE has no Copyright (c) holder line")
+    readme = (root / "README.md").read_text() \
+        if (root / "README.md").exists() else ""
+    if "License: MIT" not in readme:
+        problems.append("README license badge does not claim MIT")
+    if "MIT — see [LICENSE](LICENSE)" not in readme:
+        problems.append("README license section does not point at LICENSE")
+    if holder is not None and not re.search(
+            rf"Copyright © \d{{4}} {re.escape(holder)}\b", readme):
+        problems.append(
+            f"README copyright holder disagrees with LICENSE ({holder})"
+        )
+    contributing = (root / "CONTRIBUTING.md").read_text() \
+        if (root / "CONTRIBUTING.md").exists() else ""
+    if "MIT-licensed (see `LICENSE`)" not in contributing:
+        problems.append("CONTRIBUTING does not claim MIT via LICENSE")
+    for manifest in sorted((root / "crates").glob("*/Cargo.toml")):
+        m = re.search(r'^license = "([^"]+)"',
+                      manifest.read_text(), re.M)
+        if m is None or m.group(1) != "MIT":
+            problems.append(
+                f"{manifest.relative_to(root)} license is "
+                f"{m.group(1) if m else 'missing'}, LICENSE is MIT"
+            )
+    security_path = root / "SECURITY.md"
+    if not security_path.exists():
+        problems.append("SECURITY.md is missing")
+        return problems
+    security = security_path.read_text()
+    for needle, what in (
+        ("private vulnerability reporting", "private reporting route"),
+        ("**Scope:**", "scope section"),
+        ("No telemetry is collected", "no-telemetry claim"),
+    ):
+        if needle not in security:
+            problems.append(f"SECURITY.md lost its {what}")
+    for token in re.findall(r"`(docs/[A-Za-z0-9_./-]+\.md)`", security):
+        if not (root / token).exists():
+            problems.append(f"SECURITY.md references missing {token}")
+    return problems
+
+
 def self_test():
     # Wrong-count detection on synthetic text via check() pieces.
     assert re.findall(r"\*\*(\d+) typed actions\*\*", "**1 typed actions**") == ["1"]
@@ -519,6 +592,51 @@ def self_test():
         # version+date out of order (0.1.0 before 0.1.3),
         # missing [0.2.0]
         assert len(problems) == 6, problems
+        # License/security pin: full MIT + matching claims pass;
+        # truncated license, relicensed crate, holder mismatch,
+        # and a SECURITY.md without its reporting route fail.
+        (root / "LICENSE").write_text(
+            "MIT License\n\nCopyright (c) 2026 A Holder\n\n"
+            "Permission is hereby granted, free of charge, to any\n"
+            'person. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT\n'
+            "WARRANTY. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT\n"
+            "HOLDERS BE LIABLE.\n"
+        )
+        (root / "README.md").write_text(
+            "![License: MIT](x)\nMIT — see [LICENSE](LICENSE). "
+            "Copyright © 2026 A Holder.\n"
+        )
+        (root / "CONTRIBUTING.md").write_text(
+            "CrabbyFiles is MIT-licensed (see `LICENSE`).\n"
+        )
+        (root / "crates/app/Cargo.toml").write_text(
+            'version = "0.2.0"\nlicense = "MIT"\n'
+        )
+        (root / "docs/DEPENDENCY_AUDIT.md").write_text("")
+        (root / "SECURITY.md").write_text(
+            "Use private vulnerability reporting. **Scope:** parsers. "
+            "See `docs/DEPENDENCY_AUDIT.md`. "
+            "No telemetry is collected.\n"
+        )
+        assert license_security_problems(root) == []
+        (root / "LICENSE").write_text(
+            "MIT License\n\nCopyright (c) 2026 A Holder\n"
+        )
+        (root / "README.md").write_text(
+            "![License: MIT](x)\nMIT — see [LICENSE](LICENSE). "
+            "Copyright © 2026 Someone Else.\n"
+        )
+        (root / "crates/app/Cargo.toml").write_text(
+            'version = "0.2.0"\nlicense = "Apache-2.0"\n'
+        )
+        (root / "SECURITY.md").write_text(
+            "**Scope:** parsers. See `docs/GONE.md`.\n"
+        )
+        problems = license_security_problems(root)
+        # 3 missing clauses, holder mismatch, relicensed crate,
+        # missing reporting route, missing no-telemetry claim,
+        # missing referenced doc
+        assert len(problems) == 8, problems
     return True
 
 

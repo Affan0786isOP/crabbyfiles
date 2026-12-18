@@ -9,3 +9,13 @@ docs/screenshot-*.png
 /result
 /result-*
 __pycache__/
+
+# Secrets / signing material: never commit. Tracked test-fixture
+# keys under tests/fixtures/ are the only exception, pinned by
+# packaging/test-packaging.py.
+.env
+.env.*
+*.p12
+*.pfx
+*.keystore
+*.jks
