@@ -599,6 +599,34 @@ pub fn parse_snapper_date(s: &str) -> Option<i64> {
     )
 }
 
+/// Cap for snapshot metadata text (`info.json` / `info.xml`): a
+/// planted multi-GB or fifo file in a snapshot store must not be
+/// loaded whole (or block detection) before field extraction.
+const MAX_SNAPSHOT_INFO_BYTES: u64 = 1_048_576;
+
+fn read_snapshot_info(path: &Path) -> String {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    if !meta.is_file() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let Ok(file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    if file
+        .take(MAX_SNAPSHOT_INFO_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > MAX_SNAPSHOT_INFO_BYTES
+    {
+        return String::new();
+    }
+    String::from_utf8(buf).unwrap_or_default()
+}
+
 fn list_subdirs(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(path)? {
@@ -636,7 +664,7 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
                     let Some(created) = parse_timeshift_dir_name(&name) else {
                         continue;
                     };
-                    let info = std::fs::read_to_string(dir.join("info.json")).unwrap_or_default();
+                    let info = read_snapshot_info(&dir.join("info.json"));
                     let comment = json_string_field(&info, "comments").unwrap_or_default();
                     let tags_raw = json_string_field(&info, "tags").unwrap_or_default();
                     let tags: Vec<String> =
@@ -727,7 +755,7 @@ fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
                     if num.parse::<u64>().is_err() {
                         continue;
                     }
-                    let info = std::fs::read_to_string(dir.join("info.xml")).unwrap_or_default();
+                    let info = read_snapshot_info(&dir.join("info.xml"));
                     let date_label = xml_field(&info, "date").unwrap_or_default();
                     let desc = xml_field(&info, "description").unwrap_or_default();
                     let typ = xml_field(&info, "type").unwrap_or_default();
@@ -2612,6 +2640,25 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_info_read_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("crabby-snapinfo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("info.json");
+        std::fs::write(&small, "{\"comments\":\"x\"}").unwrap();
+        assert!(super::read_snapshot_info(&small).contains("comments"));
+        let big = dir.join("big.json");
+        std::fs::write(
+            &big,
+            vec![b'x'; (super::MAX_SNAPSHOT_INFO_BYTES + 1) as usize],
+        )
+        .unwrap();
+        assert_eq!(super::read_snapshot_info(&big), "");
+        assert_eq!(super::read_snapshot_info(&dir), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn perms(list: &[Permission]) -> BTreeSet<Permission> {
