@@ -89,6 +89,13 @@ pub struct SeamlessVmSpec {
     /// Request KVM acceleration; validation downgrades honestly
     /// when `/dev/kvm` is absent instead of failing the plan.
     pub want_kvm: bool,
+    /// Optional QMP monitor Unix socket. When set, the plan adds
+    /// a `socket` chardev (`server=on,wait=off`) plus
+    /// `-mon mode=control`, which is what `qmp exec` /
+    /// `set-password` connect to. `None` plans no monitor at
+    /// all — no socket is created by planning either way; QEMU
+    /// creates it at start and removes it at exit.
+    pub qmp_socket: Option<PathBuf>,
 }
 
 impl SeamlessVmSpec {
@@ -106,6 +113,7 @@ impl SeamlessVmSpec {
             drag_and_drop: true,
             network: NetworkMode::Nat,
             want_kvm: true,
+            qmp_socket: None,
         }
     }
 }
@@ -251,6 +259,34 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
     if spec.disk_path.to_string_lossy().contains([',', '\n', '\r']) {
         v.errors
             .push("disk image path must not contain commas or newlines (argv safety)".into());
+    }
+    if let Some(socket) = &spec.qmp_socket {
+        let shown = socket.display().to_string();
+        if !socket.is_absolute() {
+            v.errors
+                .push(format!("QMP socket path {shown:?} must be absolute"));
+        }
+        if shown.contains([',', '\n', '\r']) || shown.chars().any(|c| c.is_control()) {
+            v.errors.push(
+                "QMP socket path must not contain commas, newlines, or control \
+                 characters (argv safety)"
+                    .into(),
+            );
+        }
+        // sun_path is 108 bytes including the NUL on Linux; a
+        // longer path fails at QEMU start with an opaque error,
+        // so refuse it at plan time instead.
+        if shown.len() > 107 {
+            v.errors.push(format!(
+                "QMP socket path is {} bytes; Unix socket paths are limited \
+                 to 107 bytes",
+                shown.len()
+            ));
+        }
+        if socket.file_name().is_none() {
+            v.errors
+                .push(format!("QMP socket path {shown:?} must name a socket file"));
+        }
     }
     let mut tags: Vec<&str> = Vec::new();
     for folder in &spec.shared_folders {
@@ -438,6 +474,22 @@ pub fn build_vm_plan(
             );
         }
     }
+    if let Some(socket) = &spec.qmp_socket {
+        // QMP monitor over a Unix socket: this is the endpoint
+        // `qmp exec` / `set-password` connect to. server=on,
+        // wait=off so QEMU starts without a client attached;
+        // the socket file is created by QEMU at start (its
+        // parent directory must exist) and removed at exit.
+        // Filesystem permissions on the socket are the access
+        // control — QMP has no authentication of its own.
+        argv.push("-chardev".into());
+        argv.push(format!(
+            "socket,id=qmp,path={},server=on,wait=off",
+            socket.display()
+        ));
+        argv.push("-mon".into());
+        argv.push("chardev=qmp,mode=control".into());
+    }
     match spec.network {
         NetworkMode::Nat => {
             argv.push("-netdev".into());
@@ -570,6 +622,14 @@ pub fn build_vm_plan(
     });
     if spec.shared_folders.is_empty() {
         steps.push("No shared folders: guest has no host filesystem access by default".into());
+    }
+    if let Some(socket) = &spec.qmp_socket {
+        steps.push(format!(
+            "QMP monitor socket at {} (created by QEMU at start, parent \
+             directory must exist); qmp exec/set-password connect there — \
+             socket file permissions are the only access control",
+            socket.display()
+        ));
     }
     if spec.guest == GuestOs::Windows {
         steps.push(
@@ -943,6 +1003,44 @@ mod tests {
             plan.warnings
         );
         assert!(plan.steps.iter().any(|s| s.contains("must not sync it")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qmp_socket_plans_monitor_chardev_and_validates() {
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        // No socket by default: no monitor surface planned.
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        assert!(!plan.argv.join(" ").contains("mode=control"));
+
+        spec.qmp_socket = Some(PathBuf::from("/run/user/1000/crabby-win-qmp.sock"));
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(
+            joined.contains(
+                "socket,id=qmp,path=/run/user/1000/crabby-win-qmp.sock,server=on,wait=off"
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains("-mon chardev=qmp,mode=control"), "{joined}");
+        assert!(plan.steps.iter().any(|s| s.contains("QMP monitor socket")));
+
+        for bad in ["relative/qmp.sock", "/run/qmp,sock", "/run/qmp\nsock", "/"] {
+            spec.qmp_socket = Some(PathBuf::from(bad));
+            let v = validate_vm_spec(&spec, &host());
+            assert!(
+                v.errors.iter().any(|e| e.contains("QMP socket")),
+                "{bad:?}: {:?}",
+                v.errors
+            );
+        }
+        spec.qmp_socket = Some(PathBuf::from(format!("/{}.sock", "a".repeat(110))));
+        let v = validate_vm_spec(&spec, &host());
+        assert!(
+            v.errors.iter().any(|e| e.contains("107 bytes")),
+            "{:?}",
+            v.errors
+        );
     }
 
     #[test]

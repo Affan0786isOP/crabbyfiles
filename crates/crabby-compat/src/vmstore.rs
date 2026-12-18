@@ -138,7 +138,7 @@ impl VmRegistry {
         let mut out = String::from("# crabby-compat VM registry v1\n");
         for vm in &self.vms {
             out.push_str(&format!(
-                "vm\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}\t{}\n",
+                "vm\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}\t{}\t{}\n",
                 esc(&vm.name),
                 guest_word(vm.guest),
                 vm.vcpus,
@@ -150,6 +150,12 @@ impl VmRegistry {
                 flag(vm.drag_and_drop),
                 flag(vm.want_kvm),
                 esc(&vm.disk_path.to_string_lossy()),
+                // QMP socket path; empty field = no monitor.
+                // Older 9-field lines parse with None.
+                vm.qmp_socket
+                    .as_ref()
+                    .map(|p| esc(&p.to_string_lossy()))
+                    .unwrap_or_default(),
             ));
             for folder in &vm.shared_folders {
                 out.push_str(&format!(
@@ -208,7 +214,9 @@ impl VmRegistry {
 }
 
 fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
-    if fields.len() != 9 {
+    // 9 fields = pre-QMP-socket registry; 10th field is the
+    // optional QMP socket path (empty = none).
+    if fields.len() != 9 && fields.len() != 10 {
         return None;
     }
     let guest = match fields[2] {
@@ -240,6 +248,10 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         network,
         want_kvm: flag_at(3)?,
         disk_path: PathBuf::from(unesc(fields[8])),
+        qmp_socket: match fields.get(9) {
+            Some(raw) if !raw.is_empty() => Some(PathBuf::from(unesc(raw))),
+            _ => None,
+        },
     })
 }
 
@@ -400,6 +412,35 @@ mod tests {
         assert!(registry.remove("windows-apps").is_ok());
         assert!(registry.remove("windows-apps").is_err());
         assert_eq!(registry.vms.len(), 1);
+    }
+
+    #[test]
+    fn qmp_socket_round_trips_and_legacy_lines_parse() {
+        let mut registry = VmRegistry::new();
+        let mut with_qmp = spec("monitored");
+        with_qmp.qmp_socket = Some(PathBuf::from("/run/user/1000/qmp.sock"));
+        registry.add(with_qmp).unwrap();
+        registry.add(spec("plain")).unwrap();
+        let (loaded, skipped) = VmRegistry::parse(&registry.to_text());
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            loaded.get("monitored").unwrap().qmp_socket,
+            Some(PathBuf::from("/run/user/1000/qmp.sock"))
+        );
+        assert_eq!(loaded.get("plain").unwrap().qmp_socket, None);
+
+        // Pre-QMP 9-field line still loads, with no monitor.
+        let legacy = "vm\told\twindows\t4\t8192\t64\tnat\t1111\t/vm/old.qcow2\n";
+        let (loaded, skipped) = VmRegistry::parse(legacy);
+        assert_eq!(skipped, 0);
+        assert_eq!(loaded.get("old").unwrap().qmp_socket, None);
+
+        // A hand-edited relative QMP path is structurally
+        // invalid and skipped on load, like other bad specs.
+        let hostile = "vm\tbad\twindows\t4\t8192\t64\tnat\t1111\t/vm/b.qcow2\trelative.sock\n";
+        let (loaded, skipped) = VmRegistry::parse(hostile);
+        assert!(loaded.vms.is_empty());
+        assert_eq!(skipped, 1);
     }
 
     #[test]
