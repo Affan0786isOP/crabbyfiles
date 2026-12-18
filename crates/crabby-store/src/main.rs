@@ -4170,6 +4170,18 @@ Usage:
                (Leap-5: when accepted updates should run under
                the scheduling policy + stated device conditions;
                plan only, downloads and installs nothing)
+  crabby-store --resolve-install --request <app-id> ...
+               [--depends <app>:<dependency>[@<min-version>] ...]
+               [--conflicts <app>:<other-app> ...]
+               [--manifest-file <signed manifest> --pubkey <64 hex>]
+               [--installed <app-id>=<version> ...]
+               [--free-disk-bytes <n>]
+               (Leap-6: dependency/conflict resolution plan,
+               dependencies first; offered versions only from
+               the signature-verified manifest, relations are
+               caller-declared because the signed manifest
+               carries no dependency lines yet; plan only,
+               exits nonzero when blocked)
   crabby-store --check-remote <https-url> --pubkey <64 hex> [--installed <app-id>=<version> ...]
   crabby-store --check-manifest <path> --pubkey <64 hex>
   crabby-store --download <app-id> (--manifest-url <https-url> | --manifest-file <path>)
@@ -4496,6 +4508,106 @@ fn format_queue_plan(policy: &AutoUpdatePolicy, plan: &QueuePlan) -> Vec<String>
     lines
 }
 
+/// `--depends app:dep[@min]` / `--conflicts app:other` specs
+/// for `--resolve-install`, merged into one relations row per
+/// app (the planner refuses duplicate rows). Ids cannot carry
+/// `:` or `@`, so the split is unambiguous; every field is
+/// validated and over-large input is refused by the planner's
+/// own caps at the call site.
+fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
+    fn id_ok(id: &str) -> bool {
+        !id.is_empty() && id.chars().count() <= 128 && !id.chars().any(char::is_control)
+    }
+    let mut rows: Vec<AppRelations> = Vec::new();
+    let row_for = |rows: &mut Vec<AppRelations>, app: &str| -> usize {
+        match rows.iter().position(|r| r.app_id == app) {
+            Some(i) => i,
+            None => {
+                rows.push(AppRelations {
+                    app_id: app.to_string(),
+                    depends_on: Vec::new(),
+                    conflicts_with: Vec::new(),
+                });
+                rows.len() - 1
+            }
+        }
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--depends" => {
+                let spec = args
+                    .get(i + 1)
+                    .ok_or("--depends needs <app>:<dependency>[@<min>]")?;
+                let (app, rest) = spec
+                    .split_once(':')
+                    .ok_or_else(|| format!("bad --depends {spec:?} (want app:dependency[@min])"))?;
+                let (dep, min) = match rest.split_once('@') {
+                    Some((d, m)) => (
+                        d,
+                        Some(
+                            Version::parse(m)
+                                .ok_or_else(|| format!("bad min version in --depends {spec:?}"))?,
+                        ),
+                    ),
+                    None => (rest, None),
+                };
+                if !id_ok(app) || !id_ok(dep) {
+                    return Err(format!("bad app id in --depends {spec:?}"));
+                }
+                let idx = row_for(&mut rows, app);
+                rows[idx].depends_on.push(Dependency {
+                    app_id: dep.to_string(),
+                    min_version: min,
+                });
+                i += 1;
+            }
+            "--conflicts" => {
+                let spec = args
+                    .get(i + 1)
+                    .ok_or("--conflicts needs <app>:<other-app>")?;
+                let (app, other) = spec
+                    .split_once(':')
+                    .ok_or_else(|| format!("bad --conflicts {spec:?} (want app:other-app)"))?;
+                if !id_ok(app) || !id_ok(other) || other.contains([':', '@']) {
+                    return Err(format!("bad app id in --conflicts {spec:?}"));
+                }
+                let idx = row_for(&mut rows, app);
+                rows[idx].conflicts_with.push(other.to_string());
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(rows)
+}
+
+/// Human lines for a `--resolve-install` plan.
+fn format_resolution_plan(plan: &ResolutionPlan, free_disk_bytes: Option<u64>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for app in &plan.ordered {
+        lines.push(format!(
+            "resolve: {} {} v{} ({} download byte(s); {})",
+            app.app_id,
+            app.action.label(),
+            app.version,
+            app.download_bytes,
+            app.reason
+        ));
+    }
+    for blocker in &plan.blockers {
+        lines.push(format!("blocked: {blocker}"));
+    }
+    lines.push(format!(
+        "resolution plan: {}; space: {}",
+        plan.summary(),
+        plan.space_verdict(free_disk_bytes).detail()
+    ));
+    lines.push("plan only: nothing was downloaded, installed or removed".to_string());
+    lines
+}
+
 /// Handle the non-GUI commands. Returns Some(exit code) when the
 /// invocation was a CLI command, None to continue into the GUI.
 fn run_cli(args: &[String]) -> Option<i32> {
@@ -4531,6 +4643,64 @@ fn run_cli(args: &[String]) -> Option<i32> {
             if args.iter().filter(|a| *a == flag).count() > 1 {
                 return Err(format!("{flag} given more than once"));
             }
+        }
+        if has("--resolve-install") {
+            // Leap-6 wiring of the Leap-2 deps planner: caller-
+            // declared relations + offered entries solely from a
+            // signature-verified manifest (none given = offered
+            // unknown, said out loud) + real installed set.
+            let mut requested: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                if args[i] == "--request" {
+                    let id = args.get(i + 1).ok_or("--request needs an app id")?;
+                    if id.is_empty() || id.chars().count() > 128 {
+                        return Err(format!("bad --request app id {id:?}"));
+                    }
+                    requested.push(id.clone());
+                    i += 1;
+                }
+                i += 1;
+            }
+            if requested.is_empty() {
+                return Err("--resolve-install needs at least one --request <app-id>".into());
+            }
+            let relations = parse_relation_specs(args)?;
+            let manifest = match arg_value(args, "--manifest-file") {
+                Some(path) => Some(
+                    load_signed_manifest_file(std::path::Path::new(path), &cli_pubkey(args)?)
+                        .map_err(|e| e.to_string())?,
+                ),
+                None => None,
+            };
+            if manifest.is_none() {
+                println!(
+                    "no signed manifest given: offered versions are unknown, only already-satisfied installed apps can resolve"
+                );
+            }
+            let offered: Vec<ManifestEntry> = manifest
+                .as_ref()
+                .map(|m| m.entries.clone())
+                .unwrap_or_default();
+            let installed = installed_set(args)?;
+            let free_disk = match arg_value(args, "--free-disk-bytes") {
+                Some(v) => Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("--free-disk-bytes needs a byte count, got {v:?}"))?,
+                ),
+                None => None,
+            };
+            let plan = resolve_install(&requested, &relations, &offered, &installed);
+            for line in format_resolution_plan(&plan, free_disk) {
+                println!("{line}");
+            }
+            if !plan.can_proceed() {
+                return Err(format!("resolution blocked: {}", plan.summary()));
+            }
+            if plan.space_verdict(free_disk).blocks() {
+                return Err("resolution blocked: not enough free disk space".into());
+            }
+            return Ok(());
         }
         if has("--plan-updates") {
             // Leap-5 wiring of the Leap-4 scheduling planner:
@@ -5131,6 +5301,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--audit-library",
         "--history",
         "--plan-updates",
+        "--resolve-install",
     ]
     .iter()
     .any(|f| has(f));
@@ -6549,5 +6720,57 @@ mod gui_wiring_tests {
         assert_eq!(app.scroll_rows, 0);
         app.set_query("x".repeat(500));
         assert_eq!(app.query.chars().count(), 128);
+    }
+
+    #[test]
+    fn leap6_resolve_install_specs_and_format() {
+        let args: Vec<String> = [
+            "--resolve-install",
+            "--request",
+            "app",
+            "--depends",
+            "app:lib@2.0.0",
+            "--depends",
+            "app:util",
+            "--depends",
+            "lib:core",
+            "--conflicts",
+            "app:legacy",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let rows = parse_relation_specs(&args).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].app_id, "app");
+        assert_eq!(rows[0].depends_on.len(), 2);
+        assert_eq!(
+            rows[0].depends_on[0].min_version.as_ref().unwrap().raw,
+            "2.0.0"
+        );
+        assert_eq!(rows[0].conflicts_with, vec!["legacy".to_string()]);
+        assert_eq!(rows[1].depends_on[0].app_id, "core");
+        // Malformed specs refuse, never guess.
+        for bad in [
+            vec!["--depends", "app"],
+            vec!["--depends", "app:lib@banana"],
+            vec!["--depends", ":lib"],
+            vec!["--conflicts", "app:"],
+            vec!["--conflicts", "app:a:b"],
+            vec!["--depends"],
+        ] {
+            let args: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(parse_relation_specs(&args).is_err(), "{bad:?}");
+        }
+        let plan = resolve_install(
+            &["app".to_string()],
+            &rows,
+            &[],
+            &[("lib".to_string(), Version::parse("2.1.0").unwrap())],
+        );
+        let lines = format_resolution_plan(&plan, Some(0));
+        assert!(lines.iter().any(|l| l.starts_with("blocked:")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("plan only")), "{lines:?}");
+        assert!(HELP.contains("--resolve-install"));
     }
 }
