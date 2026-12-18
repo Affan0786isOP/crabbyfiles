@@ -43,8 +43,10 @@ unsigned/pre-release until the publish steps are done for real.
 - [ ] Bump version in every `crates/*/Cargo.toml` (and both
       lockfiles, incl. `crates/tls-rustls/Cargo.lock`),
       `packaging/windows/crabbyfiles.iss` (`AppVersion`),
-      `packaging/macos/Info.plist` (`CFBundleShortVersionString`/
-      `CFBundleVersion`), `packaging/aur/PKGBUILD` + `.SRCINFO`
+      `packaging/macos/make-app.sh` fallback (core/suite
+      `Info.plist` versions are `__VERSION__` tokens substituted
+      from Cargo; `check-macos.py` pins them),
+      `packaging/aur/PKGBUILD` + `.SRCINFO`
       (`pkgver`, reset `pkgrel=1`) and
       `packaging/nix/package.nix` — they must all match
       (`python3 packaging/check-suite-catalog.py` checks the

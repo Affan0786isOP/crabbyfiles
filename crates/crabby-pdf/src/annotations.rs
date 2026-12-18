@@ -579,6 +579,14 @@ impl AnnotationStore {
         before - self.items.len()
     }
 
+    /// Adopt existing items (page-organizer remap): the id
+    /// counter continues past the largest adopted id, so later
+    /// additions cannot collide with remapped annotations.
+    pub fn from_items(items: Vec<Annotation>) -> AnnotationStore {
+        let next_id = items.iter().map(|a| a.id).max().unwrap_or(0);
+        AnnotationStore { items, next_id }
+    }
+
     pub fn to_json(&self, document_name: &str) -> Json {
         Json::obj(vec![
             ("app", Json::Str("crabby-pdf".into())),

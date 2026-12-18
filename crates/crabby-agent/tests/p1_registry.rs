@@ -250,8 +250,8 @@ fn every_facade_action_registered_exactly_once() {
     // from the Media Leap-3 union); +2 mail sieve_preview/
     // generate_sieve_from_rules and +1 calendar
     // search_journal wired (same missing-table wiring)
-    // = 166.
-    assert_eq!(actual.len(), 166);
+    // = 166; +2 PDF Leap-3 list_pages/organize_pages = 168.
+    assert_eq!(actual.len(), 168);
 }
 
 #[test]

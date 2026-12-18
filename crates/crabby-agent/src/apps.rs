@@ -3071,5 +3071,5 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 465;
+    const CATALOG_PIN: usize = 467;
 }

@@ -13,6 +13,19 @@ where:
 - packaging/aur/check-aur.py passes, and fails on a desynced
   .SRCINFO fixture (static PKGBUILD check only -- makepkg/namcap
   still owed on real Arch, issue #7);
+- packaging/nix/check-nix.py passes, and fails on a version-
+  desynced package.nix fixture (static check only -- nix build
+  still owed on a real Nix host);
+- packaging/macos/check-macos.py passes, and fails when the
+  core Info.plist version is hardcoded instead of the
+  __VERSION__ token (static check only -- Gatekeeper/real-Mac
+  smoke still owed);
+- android/check-android.py passes, and fails on a fixture whose
+  Protocol.kt frame kind drifts from crates/core/src/nearby.rs
+  (static lockstep only -- Gradle/device build still owed);
+- every repo path referenced by a workflow file (run scripts,
+  path filters) exists / glob-matches, so a rename cannot
+  silently break a CI trigger or step;
 - Linux install.sh --suite=all into a temp CRABBY_PREFIX:
   every catalog binary + .desktop, shell surfaces and the
   headless agent tools NoDisplay,
@@ -42,8 +55,10 @@ real-hardware Windows smoke remain manual (installer-notes.md).
 
 Stdlib only. Exit 1 on the first failed assertion batch.
 """
+import glob as globmod
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -108,6 +123,73 @@ def test_checker(rows, tmp):
     proc = aur_on_fixture()
     check(proc.returncode == 1 and "desync" in proc.stdout,
           "AUR check fails on desynced .SRCINFO (drift guard)")
+    proc = run([sys.executable, "packaging/windows/winget/check-winget.py"])
+    check(proc.returncode == 0,
+          f"winget static check passes ({proc.stdout.strip()})")
+    winget = tmp / "winget-fixture"
+    shutil.copytree(ROOT / "packaging/windows/winget",
+                    winget / "packaging/windows/winget")
+    (winget / "crates/app").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/app/Cargo.toml",
+                winget / "crates/app/Cargo.toml")
+    def winget_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "packaging/windows/winget/check-winget.py"),
+                    "--root", str(winget)])
+    check(winget_on_fixture().returncode == 0,
+          "winget check passes on unmutated fixture")
+    draft = next((winget / "packaging/windows/winget").glob(
+        "draft-*/*.installer.yaml"))
+    draft.write_text(draft.read_text().replace(
+        "REPLACE_WITH_SHA256_OF_PUBLISHED_SETUP_EXE", "abc123"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "placeholder" in proc.stdout,
+          "winget check fails on fake draft hash (drift guard)")
+    proc = run([sys.executable, "packaging/nix/check-nix.py"])
+    check(proc.returncode == 0,
+          f"Nix static check passes ({proc.stdout.strip()})")
+    nix = tmp / "nix-fixture"
+    shutil.copytree(ROOT / "packaging/nix", nix / "packaging/nix")
+    (nix / "packaging/linux").mkdir(parents=True)
+    shutil.copy(ROOT / "packaging/linux/crabbyfiles.desktop",
+                nix / "packaging/linux/crabbyfiles.desktop")
+    (nix / "crates/app").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/app/Cargo.toml", nix / "crates/app/Cargo.toml")
+    for name in ("LICENSE", "Cargo.lock", "flake.nix"):
+        shutil.copy(ROOT / name, nix / name)
+    shutil.copytree(ROOT / "assets", nix / "assets",
+                    ignore=shutil.ignore_patterns("suite", "*.ico"))
+    def nix_on_fixture():
+        return run([sys.executable, str(ROOT / "packaging/nix/check-nix.py"),
+                    "--root", str(nix)])
+    check(nix_on_fixture().returncode == 0,
+          "Nix check passes on unmutated fixture")
+    pkg_nix = nix / "packaging/nix/package.nix"
+    pkg_nix.write_text(pkg_nix.read_text().replace(
+        'version = "0.2.0";', 'version = "0.1.0";'))
+    proc = nix_on_fixture()
+    check(proc.returncode == 1 and "desync" in proc.stdout,
+          "Nix check fails on desynced version (drift guard)")
+    proc = run([sys.executable, "packaging/macos/check-macos.py"])
+    check(proc.returncode == 0,
+          f"macOS static check passes ({proc.stdout.strip()})")
+    mac = tmp / "macos-fixture"
+    shutil.copytree(ROOT / "packaging/macos", mac / "packaging/macos")
+    (mac / "crates/app").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/app/Cargo.toml",
+                mac / "crates/app/Cargo.toml")
+    def macos_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "packaging/macos/check-macos.py"),
+                    "--root", str(mac)])
+    check(macos_on_fixture().returncode == 0,
+          "macOS check passes on unmutated fixture")
+    plist = mac / "packaging/macos/Info.plist"
+    plist.write_text(plist.read_text().replace(
+        "__VERSION__", "0.1.0"))
+    proc = macos_on_fixture()
+    check(proc.returncode == 1 and "__VERSION__" in proc.stdout,
+          "macOS check fails on hardcoded plist version (drift guard)")
     proc = run([sys.executable,
                 "packaging/linux/check-shell-integration.py"])
     check(proc.returncode == 0,
@@ -129,6 +211,32 @@ def test_checker(rows, tmp):
     proc = shell_on_fixture()
     check(proc.returncode == 1 and "drifted" in proc.stdout,
           "shell-integration pin fails on drifted Nemo action")
+    proc = run([sys.executable, "android/check-android.py"])
+    check(proc.returncode == 0,
+          f"android lockstep check passes ({proc.stdout.strip()})")
+    android_fixture = tmp / "android-fixture"
+    shutil.copytree(ROOT / "android", android_fixture / "android")
+    (android_fixture / "crates/core/src").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/core/src/nearby.rs",
+                android_fixture / "crates/core/src/nearby.rs")
+    (android_fixture / "crates/crabby-nearby-jni/src").mkdir(parents=True)
+    for name in ["Cargo.toml", "src/lib.rs"]:
+        shutil.copy(ROOT / "crates/crabby-nearby-jni" / name,
+                    android_fixture / "crates/crabby-nearby-jni" / name)
+    def android_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "android/check-android.py"),
+                    "--root", str(android_fixture)])
+    check(android_on_fixture().returncode == 0,
+          "android lockstep check passes on unmutated fixture")
+    protocol = (android_fixture / "android/app/src/main/java"
+                / "com/crabbyfiles/app/Protocol.kt")
+    protocol.write_text(protocol.read_text().replace(
+        "const val FRAME_ACK: Byte = 6",
+        "const val FRAME_ACK: Byte = 7"))
+    proc = android_on_fixture()
+    check(proc.returncode == 1 and "FRAME_ACK" in proc.stdout,
+          "android lockstep check fails on drifted FRAME_ACK")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
 
@@ -286,6 +394,74 @@ def test_linux(rows, tmp):
           "linux: missing binary fails preflight, installs nothing")
     proc = run(install + ["--apps=no-such-app"], env=env2)
     check(proc.returncode != 0, "linux: unknown app id rejected")
+
+    # Argument combinations that would silently ignore input.
+    for bad in (["--apps="], ["--apps=terminal,"],
+                ["--uninstall", str(bins / "crabbyfiles")],
+                ["--list-apps", "--uninstall"],
+                ["--uninstall", "--context-menus"],
+                ["--uninstall", f"--bin-dir={bins}"]):
+        proc = run(install + bad, env=env2)
+        check(proc.returncode != 0,
+              f"linux: rejects {' '.join(bad)}")
+
+    # Prefix safety: uninstall rm's under CRABBY_PREFIX, so
+    # system/relative prefixes are refused before anything runs.
+    for bad_prefix in ("/", "/usr", "relative/prefix"):
+        bad_env = dict(os.environ, CRABBY_PREFIX=bad_prefix)
+        proc = run(install + ["--uninstall"], env=bad_env)
+        check(proc.returncode != 0 and
+              ("CRABBY_PREFIX" in proc.stderr or
+               "refusing" in proc.stderr),
+              f"linux: refuses prefix {bad_prefix!r}")
+
+    # Prefix with spaces and &: Exec lines must quote the path
+    # (and sed must not splice the match back in via &).
+    space_prefix = tmp / "my files & co"
+    space_env = dict(os.environ, CRABBY_PREFIX=str(space_prefix))
+    proc = run(install + ["--apps=terminal", "--context-menus",
+                          f"--bin-dir={bins}",
+                          str(bins / "crabbyfiles")], env=space_env)
+    check(proc.returncode == 0,
+          f"linux: installs into spaced prefix ({proc.stderr})")
+    core_desktop = (space_prefix / "share/applications/"
+                    "crabbyfiles.desktop").read_text()
+    check(f'Exec="{space_prefix}/bin/crabbyfiles" %F' in core_desktop,
+          "linux: core Exec quotes spaced prefix")
+    term_desktop = (space_prefix / "share/applications/"
+                    "crabby-terminal.desktop").read_text()
+    check(f'Exec="{space_prefix}/bin/crabby-terminal"' in term_desktop,
+          "linux: suite Exec quotes spaced prefix")
+    servicemenu = (space_prefix / "share/kio/servicemenus/"
+                   "crabbyfiles.desktop").read_text()
+    check(f'Exec="{space_prefix}/bin/crabbyfiles" --select %f'
+          in servicemenu,
+          "linux: context-menu Exec points at installed binary")
+    nemo = (space_prefix / "share/nemo/actions/"
+            "crabbyfiles.nemo_action").read_text()
+    check(f'Exec="{space_prefix}/bin/crabbyfiles" --select %F' in nemo,
+          "linux: nemo Exec points at installed binary")
+    nautilus = (space_prefix / "share/nautilus/scripts/"
+                "Open in CrabbyFiles").read_text()
+    check(f"exec '{space_prefix}/bin/crabbyfiles'" in nautilus,
+          "linux: nautilus script points at installed binary")
+
+    # Manifest is a union across installs and pruned by
+    # selective uninstall (terminal already installed above).
+    proc = run(install + ["--apps=widgets", f"--bin-dir={bins}",
+                          str(bins / "crabbyfiles")], env=space_env)
+    space_manifest = (space_prefix /
+                      "share/crabbyfiles/installed-apps.txt")
+    check(proc.returncode == 0 and
+          set(space_manifest.read_text().split()) ==
+          {"files", "terminal", "widgets"},
+          "linux: manifest unions across selective installs")
+    proc = run(install + ["--uninstall", "--apps=terminal"],
+               env=space_env)
+    check(proc.returncode == 0 and
+          set(space_manifest.read_text().split()) ==
+          {"files", "widgets"},
+          "linux: selective uninstall prunes the manifest")
 
 
 def test_macos(rows, tmp):
@@ -477,15 +653,22 @@ def test_workflow_wiring():
                 "crates/crabby-installer/**",
                 # check-shell-integration.py pins packaged
                 # shell-integration copies to these templates.
-                "crates/platform/src/shell.rs"]
+                "crates/platform/src/shell.rs",
+                # check-android.py pins the Android companion to
+                # nearby.rs + the JNI crate; all sides trigger.
+                "android/**", "crates/core/src/nearby.rs",
+                "crates/crabby-nearby-jni/**"]
     for path in required:
         check(f'"{path}"' in wf, f"packaging path filter covers {path}")
     check("validate-iss.py" in wf and
           "test_validate_iss.py" in wf and
           "test_generate_sha256sums.py" in wf and
-          "test_verify_release.py" in wf,
+          "test_verify_release.py" in wf and
+          "test_signing_readiness.py" in wf,
           "packaging.yml Linux job runs static .iss validation "
           "+ SHA256SUMS generator tests (not ISCC)")
+    check("check-android.py" in wf,
+          "packaging.yml Linux job runs android lockstep check")
     check("windows-installer:" in wf and "build-installer.ps1 -StubBinaries -SmokeTest" in wf,
           "packaging.yml runs ISCC stub compile + silent smoke on Windows")
     check("full_installer" in wf and "windows-installer-full:" in wf,
@@ -509,6 +692,45 @@ def test_workflow_wiring():
     check("CRABBY_BOOT_OK" in qemu and "crabby.smoke=1" in qemu,
           "qemu-boot-test.sh asserts the boot-smoke marker")
 
+# Leading boundary: install-layout paths such as
+# result/share/icons/hicolor/scalable/apps/crabbyfiles.svg are
+# build outputs, not repo paths.
+WORKFLOW_PATH_RE = re.compile(
+    r"(?<![\w/.-])(?:packaging|tools|android|crates|docs|assets|"
+    r"screenshots|apps|brand|examples|research)/[A-Za-z0-9_./*-]+")
+
+
+def workflow_path_problems(text):
+    """Repo paths a workflow references (run scripts, path filters)
+    that no longer exist. A rename would otherwise silently break
+    a CI trigger or step; globs must match at least one path."""
+    problems = []
+    for ref in sorted(set(WORKFLOW_PATH_RE.findall(text))):
+        ref = ref.rstrip(".,:")
+        if "*" in ref:
+            if not globmod.glob(str(ROOT / ref)):
+                problems.append(ref)
+        elif not (ROOT / ref).exists():
+            problems.append(ref)
+    return problems
+
+
+def test_workflow_paths():
+    workflows = sorted((ROOT / ".github/workflows").glob("*.yml"))
+    check(bool(workflows), "workflow files present")
+    for wf in workflows:
+        problems = workflow_path_problems(wf.read_text())
+        check(not problems,
+              f"{wf.name}: every referenced repo path exists"
+              + (f" (missing: {', '.join(problems)})" if problems else ""))
+    # The guard itself: a renamed script / dead glob is caught.
+    check(workflow_path_problems(
+        "run: python packaging/no-such-checker.py\n"
+        "paths: ['docs/NO_SUCH_*.md']") ==
+        ["docs/NO_SUCH_*.md", "packaging/no-such-checker.py"],
+        "workflow path pin catches missing path + dead glob")
+
+
 def main():
     rows = catalog()
     check(len(rows) == 40, f"catalog has 40 rows (got {len(rows)})")
@@ -516,6 +738,7 @@ def main():
         tmp = pathlib.Path(td)
         test_checker(rows, tmp)
         test_workflow_wiring()
+        test_workflow_paths()
         test_linux(rows, tmp)
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)

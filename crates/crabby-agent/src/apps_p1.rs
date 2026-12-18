@@ -290,7 +290,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "diff_revision"
         ) | (
             "pdf",
-            "page_text" | "search" | "info" | "list_attachments" | "extract_attachment"
+            "page_text"
+                | "search"
+                | "info"
+                | "list_attachments"
+                | "extract_attachment"
+                | "list_pages"
         ) | (
             "archive",
             "read_entry" | "list" | "test_integrity" | "health"
@@ -4560,6 +4565,12 @@ impl PdfApp {
             })
             .collect()
     }
+    /// Host: enable `pdf.organize_pages` (source bytes + the
+    /// one output path). Without this the verb is listed but
+    /// refused, like `save_annotations` without a sidecar.
+    pub fn set_organized_output(&mut self, source: Vec<u8>, path: PathBuf) {
+        self.api.set_organized_output(source, path);
+    }
 }
 
 impl PdfApp {
@@ -4611,6 +4622,11 @@ impl SemanticApp for PdfApp {
                 destructive("clear_annotations", &[]),
                 verb("list_attachments", false, &[]),
                 verb("extract_attachment", false, &[("index", "integer", true)]),
+                verb("list_pages", false, &[]),
+                destructive(
+                    "organize_pages",
+                    &[("order", "array", true), ("rotations", "array", false)],
+                ),
                 destructive("save_annotations", &[]),
             ],
             vec![],
@@ -4866,6 +4882,66 @@ impl SemanticApp for PdfApp {
                         ("op", Json::s("goto_page")),
                         ("page", Json::Num(previous as f64)),
                     ]),
+                )
+            }
+            "list_pages" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_pages()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|p| {
+                        Json::obj(vec![
+                            ("page", Json::Num(p.page as f64)),
+                            ("label", Json::s(&p.label)),
+                            ("width", Json::Num(p.width as f64)),
+                            ("height", Json::Num(p.height as f64)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("pages", Json::Arr(items))]))
+            }
+            "organize_pages" => {
+                let ints = |key: &str, required: bool| -> Result<Vec<i64>, BusError> {
+                    match args.get(key) {
+                        Some(Json::Arr(items)) => items
+                            .iter()
+                            .map(|i| {
+                                i.as_i64().ok_or_else(|| BusError::InvalidInput {
+                                    reason: format!("{key} must be an array of integers"),
+                                })
+                            })
+                            .collect(),
+                        _ if required => Err(BusError::InvalidInput {
+                            reason: format!("missing integer-array argument {key:?}"),
+                        }),
+                        _ => Ok(Vec::new()),
+                    }
+                };
+                let order = ints("order", true)?;
+                let rotations: Vec<i32> = ints("rotations", false)?
+                    .into_iter()
+                    .map(|r| r as i32)
+                    .collect();
+                let (path, summary, warnings) = self
+                    .api
+                    .organize_pages(&order, &rotations, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("path", Json::s(path.to_string_lossy())),
+                        ("output_pages", Json::Num(summary.output_pages as f64)),
+                        ("kept", Json::Num(summary.kept as f64)),
+                        ("removed", Json::Num(summary.removed as f64)),
+                        ("duplicates", Json::Num(summary.duplicates as f64)),
+                        ("blanks", Json::Num(summary.blanks as f64)),
+                        ("rotated", Json::Num(summary.rotated as f64)),
+                        (
+                            "warnings",
+                            Json::Arr(warnings.iter().map(Json::s).collect()),
+                        ),
+                    ]),
+                    "the organized copy was written; delete it to undo",
                 )
             }
             "save_annotations" => {
@@ -6792,6 +6868,53 @@ mod reading_list_bus_tests {
         let reloaded = browser_app().with_profile_dir(dir.clone());
         assert_eq!(reloaded.reading.len(), 1);
         assert_eq!(reloaded.reading.items()[0].title, "Kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod pdf_leap3_bus_tests {
+    use super::*;
+
+    #[test]
+    fn pdf_organize_verbs_described_called_and_refused_without_host_output() {
+        let mut app = PdfApp::new(
+            crabby_pdf::Document::sample(),
+            crabby_pdf::AnnotationStore::new(),
+            None,
+            false,
+        );
+        let ids: Vec<String> = app.descriptors().into_iter().map(|d| d.id).collect();
+        for verb in ["list_pages", "organize_pages"] {
+            assert!(
+                ids.contains(&format!("pdf.{verb}")),
+                "descriptor pdf.{verb}"
+            );
+        }
+        let now = 2_000;
+        let pages = app
+            .call("list_pages", &Json::obj(vec![]), false, now)
+            .unwrap();
+        assert!(pages.result.to_string_compact().contains("\"label\":\"1\""));
+        // No host-configured output: refused even confirmed.
+        let order = Json::obj(vec![(
+            "order",
+            Json::Arr(vec![Json::Num(2.0), Json::Num(0.0)]),
+        )]);
+        assert!(app.call("organize_pages", &order, true, now).is_err());
+        // Host-configured: writes the copy, reports counts.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-agent-pdf-organize-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("sample.organized.pdf");
+        app.set_organized_output(crabby_pdf::sample::sample_pdf(), out.clone());
+        let done = app.call("organize_pages", &order, true, now).unwrap();
+        assert_eq!(
+            done.result.get("output_pages").and_then(Json::as_u64),
+            Some(2)
+        );
+        assert_eq!(done.result.get("removed").and_then(Json::as_u64), Some(1));
+        assert!(out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

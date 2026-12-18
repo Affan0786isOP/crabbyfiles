@@ -22,8 +22,11 @@
 
 use std::path::PathBuf;
 
-use crate::annotations::{backup_corrupt_sidecar, AnnotationStore, HighlightColor, PageRect};
+use crate::annotations::{
+    backup_corrupt_sidecar, sidecar_path, AnnotationStore, HighlightColor, PageRect,
+};
 use crate::document::Document;
+use crate::pages::{organize_pages, PageEntry, PagePlan, PlanSummary};
 use crate::scan::{DocumentProperties, LinkTarget};
 use crate::search::{find_all_capped, SearchHit, SearchOptions};
 use crate::view::ViewState;
@@ -102,6 +105,15 @@ pub struct LinkInfo {
     pub followable: bool,
 }
 
+/// One page's metadata for `list_pages` (no content).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageInfo {
+    pub page: usize,
+    pub label: String,
+    pub width: f32,
+    pub height: f32,
+}
+
 pub struct AgentApi {
     pub document: Document,
     pub view: ViewState,
@@ -113,6 +125,13 @@ pub struct AgentApi {
     /// back the unreadable file up first, never clobber it
     /// (same protection as the GUI Ctrl+S path).
     sidecar_load_failed: bool,
+    /// Host-configured page-organizer source bytes + output
+    /// path; both `None` = `organize_pages` is refused. The
+    /// agent never chooses either: source is the document the
+    /// host opened, output is the one copy path the host
+    /// named (same shape as the annotation sidecar).
+    organized_source: Option<Vec<u8>>,
+    organized_path: Option<PathBuf>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
@@ -131,6 +150,8 @@ impl AgentApi {
             annotations,
             sidecar,
             sidecar_load_failed: false,
+            organized_source: None,
+            organized_path: None,
             permissions,
             audit: Vec::new(),
         }
@@ -142,6 +163,14 @@ impl AgentApi {
     /// `.corrupt-<unix>` before writing, or refuses.
     pub fn set_sidecar_load_failed(&mut self, failed: bool) {
         self.sidecar_load_failed = failed;
+    }
+
+    /// Host: enable `organize_pages` with the opened
+    /// document's source bytes and the single output path the
+    /// organized copy may be written to.
+    pub fn set_organized_output(&mut self, source: Vec<u8>, path: PathBuf) {
+        self.organized_source = Some(source);
+        self.organized_path = Some(path);
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
@@ -376,6 +405,24 @@ impl AgentApi {
                     "allowed, audited".into()
                 } else {
                     "permission denied: needs can_read_text".into()
+                },
+            ),
+            mk(
+                "list_pages",
+                "Page labels and sizes (metadata)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "organize_pages",
+                "Write a reorganized copy (reorder/delete/duplicate/rotate/blank) to the host-configured path",
+                self.permissions.can_control && self.organized_path.is_some(),
+                self.permissions.require_confirmation,
+                if self.organized_path.is_none() {
+                    "no organized-copy output configured by host".into()
+                } else {
+                    control_reason.clone()
                 },
             ),
             mk(
@@ -799,6 +846,158 @@ impl AgentApi {
         }
     }
 
+    /// Page labels + sizes. Metadata only, no content.
+    pub fn list_pages(&self) -> Result<Vec<PageInfo>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the document".into());
+        }
+        Ok((0..self.document.page_count())
+            .map(|page| {
+                let (width, height) = self.document.page_size(page).unwrap_or((0.0, 0.0));
+                PageInfo {
+                    page,
+                    label: self.document.page_label(page),
+                    width,
+                    height,
+                }
+            })
+            .collect())
+    }
+
+    /// Write a reorganized copy to the host-configured output
+    /// path. `order` is the output sequence of zero-based
+    /// source pages (repeats duplicate, omissions delete,
+    /// `-1` inserts a blank page sized like the current page);
+    /// `rotations` optionally parallels `order` with clockwise
+    /// degree deltas. Confirmation-gated and audited by counts
+    /// only. The original document is never modified; when
+    /// annotations exist their remapped sidecar is written
+    /// next to the copy. Returns (path, summary, warnings).
+    pub fn organize_pages(
+        &mut self,
+        order: &[i64],
+        rotations: &[i32],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(PathBuf, PlanSummary, Vec<String>), String> {
+        self.gate("organize_pages", confirmed, now)?;
+        let (Some(source), Some(path)) = (&self.organized_source, &self.organized_path) else {
+            self.log(
+                now,
+                "organize_pages",
+                "refused: no organized-copy output configured".into(),
+                false,
+                "no file written",
+            );
+            return Err("no organized-copy output configured by host".into());
+        };
+        let (source, path) = (source.clone(), path.clone());
+        if !rotations.is_empty() && rotations.len() != order.len() {
+            self.log(
+                now,
+                "organize_pages",
+                "refused: rotations must parallel order".into(),
+                false,
+                "no file written",
+            );
+            return Err("rotations must be empty or parallel to order".into());
+        }
+        let (blank_w, blank_h) = self
+            .document
+            .page_size(self.view.page)
+            .unwrap_or((612.0, 792.0));
+        let mut entries = Vec::with_capacity(order.len());
+        for (i, item) in order.iter().enumerate() {
+            let rotate = rotations.get(i).copied().unwrap_or(0);
+            if *item == -1 {
+                entries.push(PageEntry::Blank {
+                    width: blank_w,
+                    height: blank_h,
+                    rotate,
+                });
+            } else if *item >= 0 {
+                entries.push(PageEntry::Source {
+                    page: *item as usize,
+                    rotate_delta: rotate,
+                });
+            } else {
+                self.log(
+                    now,
+                    "organize_pages",
+                    format!("refused: bad order entry {item}"),
+                    false,
+                    "no file written",
+                );
+                return Err(format!(
+                    "order entry {item} is invalid (page index or -1 for blank)"
+                ));
+            }
+        }
+        let plan = PagePlan { entries };
+        if plan.is_identity(self.document.page_count()) {
+            self.log(
+                now,
+                "organize_pages",
+                "refused: plan is unchanged".into(),
+                false,
+                "no file written",
+            );
+            return Err("page plan is unchanged; nothing to write".into());
+        }
+        let outcome = organize_pages(&source, &plan).map_err(|e| {
+            self.log(
+                now,
+                "organize_pages",
+                format!("refused: {e}"),
+                false,
+                "no file written",
+            );
+            e.to_string()
+        })?;
+        crate::atomic_write(&path, &outcome.bytes).map_err(|e| {
+            self.log(
+                now,
+                "organize_pages",
+                format!("write failed: {e}"),
+                false,
+                "no file written",
+            );
+            format!("cannot write {}: {e}", path.display())
+        })?;
+        let mut warnings = outcome.warnings;
+        if !self.annotations.items.is_empty() {
+            let (remapped, dropped) = plan.remap_annotations(&self.annotations);
+            let sidecar = sidecar_path(&path);
+            match remapped.save(&sidecar, &self.document.title) {
+                Ok(()) => warnings.push(format!(
+                    "annotation sidecar remapped to {} ({dropped} on removed pages dropped)",
+                    sidecar.display()
+                )),
+                Err(e) => warnings.push(format!(
+                    "organized copy written but annotation sidecar failed: {e}"
+                )),
+            }
+        }
+        let s = outcome.summary;
+        self.log(
+            now,
+            "organize_pages",
+            format!(
+                "wrote {} ({} pages: {} kept, {} removed, {} duplicates, {} blanks, {} rotated)",
+                path.display(),
+                s.output_pages,
+                s.kept,
+                s.removed,
+                s.duplicates,
+                s.blanks,
+                s.rotated
+            ),
+            true,
+            "delete the organized copy to undo; original was not modified",
+        );
+        Ok((path, s, warnings))
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -920,6 +1119,52 @@ mod tests {
         assert!(api.follow_link(99, 103).is_err());
         assert_eq!(api.goto_label("ii", 104).unwrap(), 1);
         assert!(api.goto_label("zzz", 105).is_err());
+    }
+
+    #[test]
+    fn organize_pages_gated_host_configured_and_audited() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-agent-organize-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("sample.organized.pdf");
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_text: false,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(Document::sample(), AnnotationStore::new(), None, perms);
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        assert!(names.contains(&"list_pages") && names.contains(&"organize_pages"));
+        let pages = api.list_pages().unwrap();
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].label, "1");
+        // Not host-configured yet: refused even confirmed.
+        assert!(api.organize_pages(&[2, 0], &[], true, 600).is_err());
+        api.set_organized_output(crate::sample::sample_pdf(), out.clone());
+        // Confirmation still required.
+        assert!(api.organize_pages(&[2, 0], &[], false, 601).is_err());
+        // Identity and bad entries refused, nothing written.
+        assert!(api.organize_pages(&[0, 1, 2], &[], true, 602).is_err());
+        assert!(api.organize_pages(&[-2], &[], true, 603).is_err());
+        assert!(!out.exists());
+        api.add_note(0, "keep me", 604).unwrap();
+        let (path, summary, warnings) = api
+            .organize_pages(&[2, -1, 0], &[0, 0, 90], true, 605)
+            .unwrap();
+        assert_eq!(path, out);
+        assert_eq!(summary.output_pages, 3);
+        assert_eq!(summary.blanks, 1);
+        assert_eq!(summary.rotated, 1);
+        let doc = Document::open_path(&out).unwrap();
+        assert_eq!(doc.page_count(), 3);
+        // Remapped sidecar: note followed page 1 to position 3.
+        assert!(warnings.iter().any(|w| w.contains("sidecar remapped")));
+        let store = AnnotationStore::load(&sidecar_path(&out)).unwrap();
+        assert_eq!(store.items.len(), 1);
+        assert_eq!(store.items[0].page, 2);
+        assert!(api.audit().last().unwrap().ok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

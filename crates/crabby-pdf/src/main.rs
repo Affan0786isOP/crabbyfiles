@@ -12,7 +12,9 @@
 //! annotations sidecar, Ctrl+B bake annotations into a copy of
 //! the PDF (<name>.annotated.pdf, original untouched),
 //! Ctrl+Z / Ctrl+Y annotation undo/redo, Ctrl+I document
-//! properties, Ctrl+H/U/K/T
+//! properties, Ctrl+E organize pages (reorder/delete/
+//! duplicate/rotate-in-file/insert blank, saved as an
+//! .organized.pdf copy; original untouched), Ctrl+H/U/K/T
 //! highlight/underline/strikeout/free-text tools (also in the
 //! Notes tab tool row), R rotate, Ctrl+L
 //! Layers tab (Tab traverses controls incl. sidebar tabs;
@@ -45,7 +47,7 @@
 //! names/roles/states via `push_semantic`, so the same registry
 //! serves pointer, keyboard and the semantics tree published
 //! to the AT-SPI bridge on Unix. Dialogs (print/note/open/
-//! forms/password) are modal in the registry: only their own
+//! forms/password/organize) are modal in the registry: only their own
 //! controls are reachable while open, focus lands inside on
 //! open and returns on close. The password field's accessible
 //! name carries only a character count — the password itself
@@ -68,7 +70,7 @@
 //! rejected attempt, for screenshot QA only);
 //! CRABBY_PDF_RENDER_STATE=demo|forms|print|print-setup|open|
 //! password|password-error|search-no-matches|notes|attachments|
-//! links|properties
+//! links|properties|organize
 //! selects a
 //! screenshot-QA state through `apply_render_state` (unknown
 //! names are inert);
@@ -122,10 +124,10 @@ use crabby_pdf::password_prompt::{
 use crabby_pdf::print::{ColorMode, Duplex, PageRange, PaperSize};
 use crabby_pdf::recent::default_recent_path;
 use crabby_pdf::{
-    atomic_write, bake_annotations, breadcrumb, collapse_key, outline_rows, section_progress,
-    visible_rows, write_form_values, AnnotationStore, BakeMode, Document, EditHistory, FieldKind,
-    HighlightColor, PageRect, PrintSettings, RecentFiles, SearchOptions, SearchSession, ViewState,
-    ZoomMode, MAX_PDF_BYTES,
+    atomic_write, bake_annotations, breadcrumb, collapse_key, organize_pages, outline_rows,
+    section_progress, visible_rows, write_form_values, AnnotationStore, BakeMode, Document,
+    EditHistory, FieldKind, HighlightColor, PageEntry, PagePlan, PageRect, PrintSettings,
+    RecentFiles, SearchOptions, SearchSession, ViewState, ZoomMode, MAX_PDF_BYTES,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
@@ -268,6 +270,7 @@ enum Dialog {
     Forms,
     Attachments,
     Properties,
+    Organize,
 }
 
 /// Sidebar Document-tools actions (backend features that have
@@ -277,6 +280,7 @@ enum ToolAction {
     Forms,
     Files,
     Properties,
+    Organize,
     ExportText,
     ExportNotes,
     Rotate,
@@ -347,6 +351,10 @@ struct App {
     search_options: SearchOptions,
     form_selected: usize,
     attachment_selected: usize,
+    /// Page-organizer plan being edited in the dialog
+    /// (identity until the reader changes it; reset on open).
+    organize_plan: PagePlan,
+    organize_selected: usize,
     recent: RecentFiles,
     search: SearchSession,
     search_open: bool,
@@ -450,6 +458,8 @@ impl App {
             search_options: SearchOptions::default(),
             form_selected: 0,
             attachment_selected: 0,
+            organize_plan: PagePlan::identity(page_count),
+            organize_selected: 0,
             recent: RecentFiles::load(&default_recent_path()),
             search: SearchSession::default(),
             search_open: false,
@@ -542,6 +552,8 @@ impl App {
         self.annotations_dirty = false;
         self.history = EditHistory::new();
         self.form_selected = 0;
+        self.organize_plan = PagePlan::identity(page_count);
+        self.organize_selected = 0;
         self.outline_focus = 0;
         self.collapsed_outline.clear();
         self.sidebar_scroll = 0.0;
@@ -1046,6 +1058,152 @@ impl App {
             ),
             Err(e) => format!("Save filled form failed: {e}"),
         };
+    }
+
+    /// Open the page organizer on the current page.
+    fn open_organize(&mut self) {
+        if self.organize_plan.entries.len() != self.doc.page_count()
+            && self.organize_plan.validate(self.doc.page_count()).is_err()
+        {
+            self.organize_plan = PagePlan::identity(self.doc.page_count());
+        }
+        self.organize_selected = self
+            .view
+            .page
+            .min(self.organize_plan.entries.len().saturating_sub(1));
+        self.dialog = Dialog::Organize;
+        self.status =
+            "Organize pages: move, rotate, duplicate, delete or insert blank pages, then Save copy. The original is never modified."
+                .into();
+    }
+
+    /// One organizer edit by semantic id suffix; shared by
+    /// pointer, keyboard and AT activation.
+    fn organize_action(&mut self, action: &str) {
+        let sel = self.organize_selected;
+        let n = self.organize_plan.entries.len();
+        match action {
+            "up" => {
+                if let Some(at) = self.organize_plan.move_entry(sel, -1) {
+                    self.organize_selected = at;
+                }
+            }
+            "down" => {
+                if let Some(at) = self.organize_plan.move_entry(sel, 1) {
+                    self.organize_selected = at;
+                }
+            }
+            "rotate" => {
+                self.organize_plan.rotate_entry(sel, 90);
+            }
+            "duplicate" => {
+                if let Some(at) = self.organize_plan.duplicate_entry(sel) {
+                    self.organize_selected = at;
+                }
+            }
+            "blank" => {
+                let (w, h) = match self.organize_plan.entries.get(sel) {
+                    Some(PageEntry::Source { page, .. }) => {
+                        self.doc.page_size(*page).unwrap_or((612.0, 792.0))
+                    }
+                    Some(PageEntry::Blank { width, height, .. }) => (*width, *height),
+                    None => (612.0, 792.0),
+                };
+                if let Some(at) = self.organize_plan.insert_blank_after(sel, w, h) {
+                    self.organize_selected = at;
+                }
+            }
+            "delete" => {
+                if self.organize_plan.remove_entry(sel) {
+                    self.organize_selected =
+                        sel.min(self.organize_plan.entries.len().saturating_sub(1));
+                } else if n <= 1 {
+                    self.status = "A document needs at least one page.".into();
+                    return;
+                }
+            }
+            "reset" => {
+                self.organize_plan = PagePlan::identity(self.doc.page_count());
+                self.organize_selected =
+                    self.view.page.min(self.doc.page_count().saturating_sub(1));
+            }
+            "save" => {
+                self.save_organized();
+                return;
+            }
+            _ => return,
+        }
+        let s = self.organize_plan.summary(self.doc.page_count());
+        self.status = format!(
+            "Plan: {} page(s) - {} kept, {} removed, {} duplicate(s), {} blank, {} rotated. Save copy writes .organized.pdf; original untouched.",
+            s.output_pages, s.kept, s.removed, s.duplicates, s.blanks, s.rotated
+        );
+    }
+
+    /// Write the organized copy next to the original
+    /// (incremental update; original bytes untouched) plus a
+    /// remapped annotation sidecar when annotations exist.
+    fn save_organized(&mut self) {
+        let Some(path) = self.doc.path.clone() else {
+            self.status = "Sample document: open a PDF file to save an organized copy.".into();
+            return;
+        };
+        if self.organize_plan.is_identity(self.doc.page_count()) {
+            self.status = "Page plan is unchanged; nothing to save.".into();
+            return;
+        }
+        let plan = self.organize_plan.clone();
+        let result = std::fs::metadata(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|meta| {
+                if meta.len() > MAX_PDF_BYTES {
+                    return Err("PDF exceeds the in-memory limit".to_string());
+                }
+                std::fs::read(&path).map_err(|e| e.to_string())
+            })
+            .and_then(|bytes| organize_pages(&bytes, &plan).map_err(|e| e.to_string()))
+            .and_then(|outcome| {
+                let stem = path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".into());
+                let out = path.with_file_name(format!("{stem}.organized.pdf"));
+                atomic_write(&out, &outcome.bytes).map_err(|e| e.to_string())?;
+                Ok((out, outcome))
+            });
+        match result {
+            Ok((out, outcome)) => {
+                let mut notes = outcome.warnings;
+                if !self.annotations.items.is_empty() {
+                    let (remapped, dropped) = plan.remap_annotations(&self.annotations);
+                    let sidecar = sidecar_path(&out);
+                    match remapped.save(&sidecar, &self.doc.title) {
+                        Ok(()) => notes.push(format!(
+                            "annotations remapped to {} ({dropped} on removed pages dropped)",
+                            sidecar
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        )),
+                        Err(e) => notes.push(format!("annotation sidecar failed: {e}")),
+                    }
+                }
+                self.dialog = Dialog::None;
+                self.status = format!(
+                    "Saved organized copy {} ({} pages, original untouched){}",
+                    out.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    outcome.summary.output_pages,
+                    if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" - {}", notes.join("; "))
+                    }
+                );
+            }
+            Err(e) => self.status = format!("Organize failed: {e}"),
+        }
     }
 
     fn run_search(&mut self) {
@@ -2204,9 +2362,9 @@ fn set_tool(app: &mut App, tool: Tool) {
 
 fn sidebar_tools(h: f32, app: &App) -> Vec<(Rect, ToolAction, String, bool, bool)> {
     // (rect, action, label, enabled, active)
-    let card_y = h - status_h() - 170.0;
+    let card_y = h - status_h() - 204.0;
     let bw = (SIDEBAR_W - 32.0) / 2.0;
-    let items: [(ToolAction, String, bool, bool); 8] = [
+    let items: [(ToolAction, String, bool, bool); 9] = [
         (
             ToolAction::Forms,
             if app.doc.has_form() {
@@ -2236,6 +2394,12 @@ fn sidebar_tools(h: f32, app: &App) -> Vec<(Rect, ToolAction, String, bool, bool
             crabby_pdf::tr_chrome(app.locale, "properties").into(),
             true,
             app.dialog == Dialog::Properties,
+        ),
+        (
+            ToolAction::Organize,
+            crabby_pdf::tr_chrome(app.locale, "organize").into(),
+            app.doc.page_count() > 0,
+            app.dialog == Dialog::Organize,
         ),
         (
             ToolAction::ExportText,
@@ -2397,6 +2561,7 @@ fn tool_action_id(action: ToolAction) -> &'static str {
         ToolAction::Forms => "tool:forms",
         ToolAction::Files => "tool:files",
         ToolAction::Properties => "tool:properties",
+        ToolAction::Organize => "tool:organize",
         ToolAction::ExportText => "tool:export-text",
         ToolAction::ExportNotes => "tool:export-notes",
         ToolAction::Rotate => "tool:rotate",
@@ -2652,6 +2817,30 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
             );
             return;
         }
+        Dialog::Organize => {
+            let rect = organize_dialog_rect(w, h);
+            for (idx, row) in organize_rows(app, w, h) {
+                app.hits.push_semantic(
+                    row,
+                    format!("organize:row:{idx}"),
+                    HitMeta::button(organize_row_label(app, idx))
+                        .group("Organized pages")
+                        .role(ui::Role::ListItem)
+                        .selected(idx == app.organize_selected),
+                );
+            }
+            for (id, label, enabled, brow) in organize_buttons(app, w, h) {
+                app.hits.push_semantic(
+                    brow,
+                    id,
+                    HitMeta::button(label)
+                        .group("Page organizer")
+                        .disabled(!enabled),
+                );
+            }
+            let _ = rect;
+            return;
+        }
         Dialog::Properties => {
             let rect = properties_dialog_rect(w, h);
             app.hits.push_semantic(
@@ -2723,7 +2912,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
     }
     // Visible sidebar rows (roving group per tab).
     let top = toolbar_h() + 50.0;
-    let bottom = h - status_h() - 178.0;
+    let bottom = h - status_h() - 212.0;
     let visible = |rect: Rect| rect.bottom() > top && rect.y() < bottom;
     match app.tab {
         SidebarTab::Outline => {
@@ -2809,6 +2998,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
             ToolAction::Forms => format!("Form fields, {}", label),
             ToolAction::Files => format!("Embedded files, {}", label),
             ToolAction::Rotate => format!("Rotate view, currently {} degrees", app.view.rotation),
+            ToolAction::Organize => "Organize pages".into(),
             _ => label,
         };
         app.hits.push_semantic(
@@ -2925,6 +3115,7 @@ fn modal_first_id(app: &App) -> Option<String> {
             }
         }
         Dialog::Properties => Some("properties:close".into()),
+        Dialog::Organize => Some(format!("organize:row:{}", app.organize_selected)),
         Dialog::None => None,
     }
 }
@@ -2934,6 +3125,7 @@ fn handle_tool_action(app: &mut App, action: ToolAction) {
         ToolAction::Forms => app.dialog = Dialog::Forms,
         ToolAction::Files => app.dialog = Dialog::Attachments,
         ToolAction::Properties => app.dialog = Dialog::Properties,
+        ToolAction::Organize => app.open_organize(),
         ToolAction::ExportText => app.export_text(),
         ToolAction::ExportNotes => app.export_notes(),
         ToolAction::Rotate => {
@@ -2987,7 +3179,7 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
             app.status.clear();
             app.open_document(Document::sample());
         }
-        "recent:close" | "forms:close" | "files:close" | "properties:close" => {
+        "recent:close" | "forms:close" | "files:close" | "properties:close" | "organize:close" => {
             app.dialog = Dialog::None
         }
         "search:case" => {
@@ -3032,6 +3224,7 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
                 ToolAction::Forms,
                 ToolAction::Files,
                 ToolAction::Properties,
+                ToolAction::Organize,
                 ToolAction::ExportText,
                 ToolAction::ExportNotes,
                 ToolAction::Rotate,
@@ -3096,6 +3289,14 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
                 if let Some(pt) = centre {
                     forms_dialog_click(app, pt, w, h);
                 }
+            } else if let Some(rest) = id.strip_prefix("organize:row:") {
+                if let Ok(idx) = rest.parse::<usize>() {
+                    if idx < app.organize_plan.entries.len() {
+                        app.organize_selected = idx;
+                    }
+                }
+            } else if let Some(rest) = id.strip_prefix("organize:") {
+                app.organize_action(rest);
             } else if id.starts_with("file:") {
                 if let Some(pt) = centre {
                     attachments_dialog_click(app, pt, w, h);
@@ -3114,6 +3315,13 @@ fn after_focus_move(app: &mut App, outcome: &A11yKeyOutcome) {
             if let Ok(idx) = rest.parse::<usize>() {
                 if idx < app.doc.form.fields.len() {
                     app.form_selected = idx;
+                }
+            }
+        }
+        if let Some(rest) = id.strip_prefix("organize:row:") {
+            if let Ok(idx) = rest.parse::<usize>() {
+                if idx < app.organize_plan.entries.len() {
+                    app.organize_selected = idx;
                 }
             }
         }
@@ -3437,6 +3645,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Dialog::Forms => draw_forms_dialog(app, text, &mut p, w, h),
         Dialog::Attachments => draw_attachments_dialog(app, text, &mut p, w, h),
         Dialog::Properties => draw_properties_dialog(app, text, &mut p, w, h),
+        Dialog::Organize => draw_organize_dialog(app, text, &mut p, w, h),
         Dialog::None => {}
     }
     if app.prompt.is_some() {
@@ -3720,7 +3929,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
         }
     }
     let top = toolbar_h() + 50.0;
-    let bottom = h - status_h() - 178.0;
+    let bottom = h - status_h() - 212.0;
     p.push_clip(Rect::new(0.0, top, SIDEBAR_W, bottom - top));
     match app.tab {
         SidebarTab::Outline => {
@@ -4141,7 +4350,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
     p.pop_clip();
 
     // Document tools card (always visible, every tab).
-    let card = Rect::new(8.0, h - status_h() - 170.0, SIDEBAR_W - 16.0, 162.0);
+    let card = Rect::new(8.0, h - status_h() - 204.0, SIDEBAR_W - 16.0, 196.0);
     p.rounded_rect(card, 10.0, t.control);
     p.border(card, 10.0, 1.0, t.border);
     p.fill_rect(
@@ -5286,6 +5495,241 @@ fn draw_properties_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f3
     );
 }
 
+// ---------- page organizer dialog (Leap-3) ----------
+
+fn organize_dialog_rect(w: f32, h: f32) -> Rect {
+    Rect::new(
+        (w - 620.0) / 2.0,
+        ((h - 640.0) / 2.0).max(12.0),
+        620.0,
+        640.0_f32.min(h - 24.0),
+    )
+}
+
+/// Visible plan rows: (plan index, row rect), at most 8,
+/// windowed to keep the selection in view.
+fn organize_rows(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
+    let rect = organize_dialog_rect(w, h);
+    let total = app.organize_plan.entries.len();
+    let start = if app.organize_selected >= 8 {
+        app.organize_selected - 7
+    } else {
+        0
+    };
+    (start..total.min(start + 8))
+        .enumerate()
+        .map(|(vi, idx)| {
+            (
+                idx,
+                Rect::new(
+                    rect.x() + 22.0,
+                    rect.y() + 96.0 + vi as f32 * 42.0,
+                    rect.width() - 44.0,
+                    38.0,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn organize_row_label(app: &App, idx: usize) -> String {
+    let entry = app.organize_plan.entries[idx];
+    let rot = entry.rotation();
+    let rot_part = if rot == 0 {
+        String::new()
+    } else {
+        format!(", rotated {rot} degrees")
+    };
+    match entry {
+        PageEntry::Source { page, .. } => {
+            let (pw, ph) = app.doc.page_size(page).unwrap_or((0.0, 0.0));
+            format!(
+                "Position {}: page {} of {}, {:.0} by {:.0} points{rot_part}",
+                idx + 1,
+                app.doc.page_label(page),
+                app.doc.page_count(),
+                pw,
+                ph
+            )
+        }
+        PageEntry::Blank { width, height, .. } => format!(
+            "Position {}: blank page, {:.0} by {:.0} points{rot_part}",
+            idx + 1,
+            width,
+            height
+        ),
+    }
+}
+
+/// Organizer buttons: (semantic id, label, enabled, rect).
+/// One geometry source for drawing, pointer and semantics.
+fn organize_buttons(app: &App, w: f32, h: f32) -> Vec<(&'static str, String, bool, Rect)> {
+    let rect = organize_dialog_rect(w, h);
+    let tr = |key: &'static str| crabby_pdf::tr_chrome(app.locale, key).to_string();
+    let sel = app.organize_selected;
+    let n = app.organize_plan.entries.len();
+    let changed = !app.organize_plan.is_identity(app.doc.page_count());
+    let x = rect.x() + 22.0;
+    let bw = (rect.width() - 44.0 - 3.0 * 8.0) / 4.0;
+    let row1_y = rect.bottom() - 156.0;
+    let row2_y = rect.bottom() - 112.0;
+    let cell = |col: usize, y: f32| Rect::new(x + col as f32 * (bw + 8.0), y, bw, 36.0);
+    vec![
+        ("organize:up", tr("move_up"), sel > 0, cell(0, row1_y)),
+        (
+            "organize:down",
+            tr("move_down"),
+            sel + 1 < n,
+            cell(1, row1_y),
+        ),
+        ("organize:rotate", tr("rotate"), n > 0, cell(2, row1_y)),
+        (
+            "organize:duplicate",
+            tr("duplicate"),
+            n > 0,
+            cell(3, row1_y),
+        ),
+        ("organize:blank", tr("insert_blank"), n > 0, cell(0, row2_y)),
+        ("organize:delete", tr("delete"), n > 1, cell(1, row2_y)),
+        ("organize:reset", tr("reset"), changed, cell(2, row2_y)),
+        (
+            "organize:close",
+            tr("close"),
+            true,
+            Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0),
+        ),
+        (
+            "organize:save",
+            tr("save_copy"),
+            changed,
+            Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 104.0, 36.0),
+        ),
+    ]
+}
+
+/// Page organizer: the plan as an ordered list with move /
+/// rotate / duplicate / blank / delete / reset edits and a
+/// Save-copy write. Opaque in every theme (dialog_frame).
+fn draw_organize_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme.clone();
+    let title = crabby_pdf::tr_chrome(app.locale, "organize_pages");
+    let frame = organize_dialog_rect(w, h);
+    let rect = dialog_frame(app, text, p, w, h, frame.width(), frame.height(), title);
+    let x = rect.x() + 22.0;
+    wrap_text(
+        text,
+        p,
+        "Reorder, rotate, duplicate or delete pages, or insert blanks. Save copy writes an .organized.pdf next to the original - the original is never modified, and annotations are remapped into the copy's sidecar.",
+        x,
+        rect.y() + 62.0,
+        rect.width() - 44.0,
+        12.0,
+        t.text_muted,
+    );
+    for (idx, row) in organize_rows(app, w, h) {
+        let selected = idx == app.organize_selected;
+        if selected {
+            p.rounded_rect(row, 8.0, t.surface_selected);
+            p.border(row, 8.0, 1.5, CRAB);
+        } else if row.contains(app.hover) {
+            p.rounded_rect(row, 8.0, t.surface_hover);
+        }
+        let entry = app.organize_plan.entries[idx];
+        let (main, detail) = match entry {
+            PageEntry::Source { page, .. } => {
+                let (pw, ph) = app.doc.page_size(page).unwrap_or((0.0, 0.0));
+                (
+                    format!(
+                        "{}. {} {}",
+                        idx + 1,
+                        crabby_pdf::tr_chrome(app.locale, "page"),
+                        app.doc.page_label(page)
+                    ),
+                    format!("{pw:.0} x {ph:.0} pt"),
+                )
+            }
+            PageEntry::Blank { width, height, .. } => (
+                format!(
+                    "{}. {}",
+                    idx + 1,
+                    crabby_pdf::tr_chrome(app.locale, "blank_page")
+                ),
+                format!("{width:.0} x {height:.0} pt"),
+            ),
+        };
+        text.draw(p, &main, row.x() + 12.0, row.y() + 24.0, 13.5, t.text);
+        let rot = entry.rotation();
+        let detail = if rot == 0 {
+            detail
+        } else {
+            format!("{detail} - {rot}°")
+        };
+        let dw = text.width(&detail, 11.5);
+        text.draw(
+            p,
+            &detail,
+            row.right() - dw - 12.0,
+            row.y() + 24.0,
+            11.5,
+            t.text_faint,
+        );
+    }
+    let total = app.organize_plan.entries.len();
+    if total > 8 {
+        text.draw(
+            p,
+            &format!(
+                "Page {} of {total} in plan - Tab moves to the next",
+                app.organize_selected + 1
+            ),
+            x,
+            rect.bottom() - 170.0,
+            11.5,
+            t.text_faint,
+        );
+    }
+    for (_id, label, enabled, brow) in organize_buttons(app, w, h) {
+        button(p, text, &t, brow, &label, enabled, false, app.hover);
+    }
+    // Plan summary, left of Close/Save.
+    let s = app.organize_plan.summary(app.doc.page_count());
+    let summary = if app.organize_plan.is_identity(app.doc.page_count()) {
+        "Unchanged".to_string()
+    } else {
+        format!(
+            "{} pages: {} removed, {} dup, {} blank, {} rotated",
+            s.output_pages, s.removed, s.duplicates, s.blanks, s.rotated
+        )
+    };
+    text.draw(
+        p,
+        &text.fit(&summary, 12.0, rect.width() - 280.0),
+        x,
+        rect.bottom() - 30.0,
+        12.0,
+        t.text_muted,
+    );
+}
+
+fn organize_dialog_click(app: &mut App, pt: Point, w: f32, h: f32) {
+    for (idx, row) in organize_rows(app, w, h) {
+        if row.contains(pt) {
+            app.organize_selected = idx;
+            return;
+        }
+    }
+    for (id, _label, enabled, brow) in organize_buttons(app, w, h) {
+        if enabled && brow.contains(pt) {
+            if id == "organize:close" {
+                app.dialog = Dialog::None;
+            } else if let Some(rest) = id.strip_prefix("organize:") {
+                app.organize_action(rest);
+            }
+            return;
+        }
+    }
+}
+
 fn attachments_dialog_click(app: &mut App, pt: Point, w: f32, h: f32) {
     let rect = attachments_dialog_rect(app, w, h);
     let close = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
@@ -5472,6 +5916,10 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             }
             return;
         }
+        Dialog::Organize => {
+            organize_dialog_click(app, pt, w, h);
+            return;
+        }
         Dialog::None => {}
     }
 
@@ -5519,6 +5967,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 ToolAction::Forms => app.dialog = Dialog::Forms,
                 ToolAction::Files => app.dialog = Dialog::Attachments,
                 ToolAction::Properties => app.dialog = Dialog::Properties,
+                ToolAction::Organize => app.open_organize(),
                 ToolAction::ExportText => app.export_text(),
                 ToolAction::ExportNotes => app.export_notes(),
                 ToolAction::Rotate => {
@@ -5959,6 +6408,22 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
                 "{} link(s) on this document - Tab reaches them, Enter follows",
                 app.doc.links().len()
             );
+            true
+        }
+        Some("organize") => {
+            // Screenshot QA through the real plan-edit path:
+            // last page first, a blank after it, page 1
+            // rotated in-file, selection on the rotated page.
+            app.open_organize();
+            let last = app.organize_plan.entries.len().saturating_sub(1);
+            app.organize_selected = last;
+            while app.organize_selected > 0 {
+                app.organize_action("up");
+            }
+            app.organize_action("blank");
+            app.organize_selected = 2.min(app.organize_plan.entries.len() - 1);
+            app.organize_action("rotate");
+            app.search_open = false;
             true
         }
         Some("notes") => {
@@ -6749,7 +7214,7 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
             }
             return;
         }
-        Dialog::Attachments | Dialog::Properties => {
+        Dialog::Attachments | Dialog::Properties | Dialog::Organize => {
             match key {
                 Key::Escape => app.dialog = Dialog::None,
                 Key::Tab
@@ -6782,6 +7247,7 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
             }
             Key::Char(c) if c.eq_ignore_ascii_case(&'p') => app.dialog = Dialog::Print,
             Key::Char(c) if c.eq_ignore_ascii_case(&'i') => app.dialog = Dialog::Properties,
+            Key::Char(c) if c.eq_ignore_ascii_case(&'e') => app.open_organize(),
             Key::Char(c) if c.eq_ignore_ascii_case(&'l') => {
                 app.tab = SidebarTab::Layers;
                 app.sidebar_scroll = 0.0;
@@ -8264,6 +8730,53 @@ mod gui_wiring_tests {
             .map(|(_, _, label, _, _)| label.clone())
             .collect();
         assert!(labels.iter().any(|l| l == "Properties"), "{labels:?}");
+    }
+
+    #[test]
+    fn organize_dialog_is_modal_edits_plan_and_saves_copy() {
+        let dir = std::env::temp_dir().join(format!("crabby-pdf-organize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("doc.pdf");
+        std::fs::write(&pdf, crabby_pdf::sample::sample_pdf()).unwrap();
+        let mut app = app();
+        app.open_path(pdf.clone());
+        handle_key(&mut app, Key::Char('e'), true, false, false, 1280.0, 800.0);
+        assert!(matches!(app.dialog, Dialog::Organize));
+        warm(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"organize:row:0"), "{ids:?}");
+        assert!(ids.contains(&"organize:save"), "{ids:?}");
+        assert!(!ids.contains(&"action:search"), "modal: {ids:?}");
+        // Edit through the semantic activation path: last page
+        // first, blank after it, rotate page 1 in-file.
+        activate_id(&mut app, "organize:row:2", 1280.0, 800.0);
+        activate_id(&mut app, "organize:up", 1280.0, 800.0);
+        activate_id(&mut app, "organize:up", 1280.0, 800.0);
+        activate_id(&mut app, "organize:blank", 1280.0, 800.0);
+        activate_id(&mut app, "organize:row:2", 1280.0, 800.0);
+        activate_id(&mut app, "organize:rotate", 1280.0, 800.0);
+        assert_eq!(app.organize_plan.entries.len(), 4);
+        // Save copy: organized file appears, original untouched,
+        // dialog closes with the summary in the status line.
+        let original = std::fs::read(&pdf).unwrap();
+        activate_id(&mut app, "organize:save", 1280.0, 800.0);
+        assert!(matches!(app.dialog, Dialog::None), "{}", app.status);
+        assert!(app.status.contains("organized copy"), "{}", app.status);
+        assert_eq!(std::fs::read(&pdf).unwrap(), original);
+        let organized = dir.join("doc.organized.pdf");
+        let doc = Document::open_path(&organized).unwrap();
+        assert_eq!(doc.page_count(), 4);
+        assert!(doc.page_text(1).trim().is_empty(), "blank page");
+        let (w, h) = doc.page_size(2).unwrap();
+        assert!(w > h, "rotated in file: {w}x{h}");
+        // Tools card carries Organize too.
+        let labels: Vec<String> = sidebar_tools(800.0, &app)
+            .iter()
+            .map(|(_, _, label, _, _)| label.clone())
+            .collect();
+        assert!(labels.iter().any(|l| l == "Organize"), "{labels:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

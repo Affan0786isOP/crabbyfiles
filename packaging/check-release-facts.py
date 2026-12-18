@@ -12,6 +12,11 @@ Guards the counts that silently stale between releases:
 - Draft notes must stay labelled DRAFT / not published while
   no v0.2.0 tag claim is made (publishing is Roshan-gated;
   this checker never publishes anything).
+- Every repo path backticked in the public docs (README,
+  PACKAGING, DISTRO, CONTRIBUTING, RELEASE_CHECKLIST) exists,
+  and every relative markdown link in them resolves, so a
+  renamed script/doc cannot leave public docs pointing at
+  nothing.
 
 Read-only. Exit 1 with one line per drift.
 """
@@ -87,12 +92,99 @@ def check(root):
         problems.append("draft notes lost their DRAFT/not-published label")
     if "no `v0.2.0` tag" not in draft:
         problems.append("draft notes no longer state no v0.2.0 tag exists")
+    problems.extend(doc_path_problems(root))
+    return problems
+
+
+# Backticked repo-relative paths in the public docs. Globs
+# (crates/*/Cargo.toml, draft-*/) and placeholders (<version>) are
+# patterns, not paths, and are skipped. Bare script names
+# (`check-macos.py`) must exist under packaging/ or tools/; other
+# bare names (INSTALL-MACOS.md, SHA256SUMS.txt) are generated
+# artifacts, not repo files, and are not pinned. Relative markdown
+# links must resolve against the doc's own directory.
+_PATH_RE = re.compile(
+    r"^(?:packaging|tools|docs|crates|screenshots|android|assets|apps)/"
+    r"[A-Za-z0-9_./-]+$"
+)
+_BARE_SCRIPT_RE = re.compile(r"^[A-Za-z0-9_-]+\.(?:py|sh|ps1)$")
+_ROOT_FILES = ("CHANGELOG.md", "Cargo.lock", "LICENSE")
+_DOCS = (
+    "README.md",
+    "CONTRIBUTING.md",
+    "docs/PACKAGING.md",
+    "docs/DISTRO.md",
+    "docs/RELEASE_CHECKLIST.md",
+)
+
+
+def doc_path_problems(root):
+    problems = []
+    for rel in _DOCS:
+        doc = root / rel
+        if not doc.exists():
+            problems.append(f"{rel} is missing")
+            continue
+        text = doc.read_text()
+        seen = set()
+        for span in re.findall(r"`([^`]+)`", text):
+            for token in span.replace("\\", "/").split():
+                token = token.strip("(),:;")
+                if token in seen or "*" in token or "<" in token:
+                    continue
+                seen.add(token)
+                if _PATH_RE.match(token):
+                    if not (root / token).exists():
+                        problems.append(
+                            f"{rel} references missing path {token}"
+                        )
+                elif _BARE_SCRIPT_RE.match(token):
+                    found = any(
+                        next((root / d).rglob(token), None) is not None
+                        for d in ("packaging", "tools")
+                    )
+                    if not found:
+                        problems.append(
+                            f"{rel} references missing script {token}"
+                        )
+                elif token in _ROOT_FILES and not (root / token).exists():
+                    problems.append(
+                        f"{rel} references missing root file {token}"
+                    )
+        for target in re.findall(r"\]\(([^)\s]+)\)", text):
+            if target.startswith(("http://", "https://", "#", "mailto:")):
+                continue
+            local = target.split("#")[0]
+            if local and not (doc.parent / local).exists():
+                problems.append(f"{rel} links to missing {target}")
     return problems
 
 
 def self_test():
     # Wrong-count detection on synthetic text via check() pieces.
     assert re.findall(r"\*\*(\d+) typed actions\*\*", "**1 typed actions**") == ["1"]
+    # Doc path/link pin: existing paths pass, renamed/missing fail,
+    # globs and generated-artifact names are not pinned.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        (root / "docs").mkdir()
+        (root / "packaging").mkdir()
+        (root / "packaging/real.py").write_text("")
+        for rel in _DOCS:
+            (root / rel).write_text("")
+        (root / "README.md").write_text(
+            "run `python3 packaging/real.py`, see `crates/*/Cargo.toml`,"
+            " ship `SHA256SUMS.txt`, [packaging](docs/PACKAGING.md)\n"
+        )
+        assert doc_path_problems(root) == []
+        (root / "README.md").write_text(
+            "run `packaging/renamed-away.py` and `check-gone.py`,"
+            " [gone](docs/GONE.md)\n"
+        )
+        problems = doc_path_problems(root)
+        assert len(problems) == 3, problems
     return True
 
 

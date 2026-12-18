@@ -40,6 +40,22 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CATALOG="$REPO_ROOT/packaging/suite-apps.tsv"
 PREFIX="${CRABBY_PREFIX:-$HOME/.local}"
+# Uninstall rm's paths under $PREFIX, so refuse prefixes that
+# would aim it at system dirs or the caller's cwd: the prefix
+# must be absolute, not "/", and free of control characters
+# (a newline cannot be represented in a desktop Exec line).
+PREFIX="${PREFIX%/}"
+case "$PREFIX" in
+    /*) ;;
+    *) echo "error: CRABBY_PREFIX must be an absolute path (got '$PREFIX')" >&2; exit 1 ;;
+esac
+case "$PREFIX" in
+    ""|/|/usr|/etc|/bin|/sbin|/var|/home)
+        echo "error: refusing system prefix '$PREFIX' (per-user install; use ~/.local)" >&2; exit 1 ;;
+esac
+if [[ "$PREFIX" == *[$'\001'-$'\037'$'\177']* ]]; then
+    echo "error: CRABBY_PREFIX contains control characters" >&2; exit 1
+fi
 BIN_DIR="$PREFIX/bin"
 APP_DIR="$PREFIX/share/applications"
 ICON_BASE="$PREFIX/share/icons/hicolor"
@@ -51,6 +67,36 @@ refresh_caches() {
         update-desktop-database "$APP_DIR" 2>/dev/null || true
     command -v gtk-update-icon-cache >/dev/null 2>&1 &&
         gtk-update-icon-cache -q "$ICON_BASE" 2>/dev/null || true
+}
+
+# Desktop-entry Exec quoting: an unquoted path containing spaces
+# (e.g. a prefix under "My Files") splits into bogus arguments.
+# Quote when needed, escaping the reserved characters per the
+# desktop entry spec (" ` $ \ inside double quotes).
+exec_quote() { # path -> Exec-safe form
+    local p="$1"
+    if [[ "$p" =~ ^[A-Za-z0-9_/.:+-]+$ ]]; then
+        printf '%s' "$p"
+    else
+        p="${p//\\/\\\\}"; p="${p//\"/\\\"}"
+        p="${p//\`/\\\`}"; p="${p//\$/\\\$}"
+        printf '"%s"' "$p"
+    fi
+}
+# Escape a string for use as a sed replacement with | delimiter
+# (& and \ are special there; an unescaped & in a prefix would
+# splice the matched text into the Exec line).
+sed_replacement() { # string -> escaped
+    local s="$1"
+    s="${s//\\/\\\\}"; s="${s//&/\\&}"; s="${s//|/\\|}"
+    printf '%s' "$s"
+}
+# Rewrite "Exec=<bare> ..." lines in a desktop file to the
+# installed absolute path, preserving trailing arguments.
+rewrite_exec() { # desktop-file bare-name installed-path
+    local esc
+    esc="$(sed_replacement "$(exec_quote "$3")")"
+    sed -i "s|^Exec=$2\$|Exec=$esc|; s|^Exec=$2 |Exec=$esc |" "$1"
 }
 
 # Catalog rows, parallel arrays indexed alike.
@@ -115,13 +161,20 @@ for arg in "$@"; do
             SELECTION=suite; add_group "${arg#--suite=}" ;;
         --apps=*)
             SELECTION=apps
+            [[ -n "${arg#--apps=}" ]] || {
+                echo "error: --apps needs at least one app id (see --list-apps)" >&2; exit 1; }
             IFS=',' read -ra wanted <<< "${arg#--apps=}"
             for id in "${wanted[@]}"; do
+                [[ -n "$id" ]] || {
+                    echo "error: empty app id in --apps list" >&2; exit 1; }
                 index_of "$id" >/dev/null || {
                     echo "error: unknown app id '$id' (see --list-apps)" >&2; exit 1; }
                 SELECTED+=("$id")
             done ;;
-        --bin-dir=*) SOURCE_DIR="${arg#--bin-dir=}" ;;
+        --bin-dir=*)
+            SOURCE_DIR="${arg#--bin-dir=}"
+            [[ -n "$SOURCE_DIR" ]] || {
+                echo "error: --bin-dir needs a directory" >&2; exit 1; } ;;
         --bin-dir) echo "error: use --bin-dir=DIR" >&2; exit 1 ;;
         --*) echo "error: unknown option $arg (see --help)" >&2; exit 1 ;;
         *) [[ -z "$POSITIONAL" ]] || {
@@ -129,6 +182,20 @@ for arg in "$@"; do
            POSITIONAL="$arg" ;;
     esac
 done
+
+# Reject combinations that would silently ignore an argument.
+if [[ "$UNINSTALL" == 1 && "$LIST" == 1 ]]; then
+    echo "error: --uninstall and --list-apps cannot be combined" >&2; exit 1
+fi
+if [[ -n "$POSITIONAL" && ( "$UNINSTALL" == 1 || "$LIST" == 1 ) ]]; then
+    echo "error: a binary path only applies to install, not --uninstall/--list-apps" >&2; exit 1
+fi
+if [[ "$CONTEXT_MENUS" == 1 && ( "$UNINSTALL" == 1 || "$LIST" == 1 ) ]]; then
+    echo "error: --context-menus only applies to install" >&2; exit 1
+fi
+if [[ -n "$SOURCE_DIR" && ( "$UNINSTALL" == 1 || "$LIST" == 1 ) ]]; then
+    echo "error: --bin-dir only applies to install" >&2; exit 1
+fi
 
 if [[ "$LIST" == 1 ]]; then
     printf '%-14s %-24s %-6s %s\n' ID BINARY GROUP NAME
@@ -162,6 +229,16 @@ if [[ "$UNINSTALL" == 1 ]]; then
         [[ "$id" == files ]] && removed_core=1
         echo "removed ${DISPLAYS[$i]}"
     done
+    if [[ "$removed_core" == 0 && -f "$MANIFEST" ]]; then
+        # Keep the manifest truthful after a selective uninstall.
+        remaining="$(grep -vxF -f <(printf '%s\n' "${SELECTED[@]}") \
+            "$MANIFEST" || true)"
+        if [[ -n "$remaining" ]]; then
+            printf '%s\n' "$remaining" > "$MANIFEST"
+        else
+            rm -f "$MANIFEST"
+        fi
+    fi
     if [[ "$removed_core" == 1 ]]; then
         rm -f "$PREFIX/share/nautilus/scripts/Open in CrabbyFiles"
         rm -f "$PREFIX/share/kio/servicemenus/crabbyfiles.desktop"
@@ -212,7 +289,7 @@ install -Dm755 "$CORE_BINARY" "$BIN_DIR/crabbyfiles"
 install -Dm644 "$SCRIPT_DIR/crabbyfiles.desktop" "$APP_DIR/crabbyfiles.desktop"
 # Per-user prefix may not be on the GUI session PATH; point Exec
 # (main entry + new-window action) at the installed binary.
-sed -i "s|^Exec=crabbyfiles|Exec=$BIN_DIR/crabbyfiles|" "$APP_DIR/crabbyfiles.desktop"
+rewrite_exec "$APP_DIR/crabbyfiles.desktop" crabbyfiles "$BIN_DIR/crabbyfiles"
 install -Dm644 "$REPO_ROOT/assets/icon.svg" "$ICON_BASE/scalable/apps/crabbyfiles.svg"
 for size in $SIZES; do
     icon="$REPO_ROOT/assets/icons/crabbyfiles-${size}.png"
@@ -239,7 +316,7 @@ for id in "${SELECTED[@]:-}"; do
     fi
     if [[ "$id" == shell && -f "$SCRIPT_DIR/crabby-shell.desktop" ]]; then
         install -Dm644 "$SCRIPT_DIR/crabby-shell.desktop" "$APP_DIR/$binary.desktop"
-        sed -i "s|^Exec=crabby-shell|Exec=$BIN_DIR/crabby-shell|" "$APP_DIR/$binary.desktop"
+        rewrite_exec "$APP_DIR/$binary.desktop" crabby-shell "$BIN_DIR/crabby-shell"
         sed -i "s|^Icon=.*|Icon=$icon_name|" "$APP_DIR/$binary.desktop"
     else
         mkdir -p "$APP_DIR"
@@ -251,9 +328,9 @@ for id in "${SELECTED[@]:-}"; do
             echo "GenericName=${GENERICS[$i]}"
             echo "Comment=${COMMENTS[$i]}"
             if [[ -n "${EXECARGS[$i]}" ]]; then
-                echo "Exec=$BIN_DIR/$binary ${EXECARGS[$i]}"
+                echo "Exec=$(exec_quote "$BIN_DIR/$binary") ${EXECARGS[$i]}"
             else
-                echo "Exec=$BIN_DIR/$binary"
+                echo "Exec=$(exec_quote "$BIN_DIR/$binary")"
             fi
             echo "Icon=$icon_name"
             echo "Terminal=${TERMINALS[$i]}"
@@ -272,7 +349,12 @@ for id in "${SELECTED[@]:-}"; do
 done
 
 mkdir -p "$(dirname "$MANIFEST")"
-{ echo files; printf '%s\n' "${SELECTED[@]:-}"; } | grep -v '^$' | sort -u > "$MANIFEST"
+# Union with any previous install's manifest: a second selective
+# install must not erase the record of the first.
+{ echo files; printf '%s\n' "${SELECTED[@]:-}"
+  [[ -f "$MANIFEST" ]] && cat "$MANIFEST"; true
+} | grep -v '^$' | sort -u > "$MANIFEST.tmp"
+mv "$MANIFEST.tmp" "$MANIFEST"
 
 if [[ "$CONTEXT_MENUS" == "1" ]]; then
     install -Dm755 "$SCRIPT_DIR/shell/Open in CrabbyFiles" \
@@ -281,6 +363,18 @@ if [[ "$CONTEXT_MENUS" == "1" ]]; then
         "$PREFIX/share/kio/servicemenus/crabbyfiles.desktop"
     install -Dm644 "$SCRIPT_DIR/shell/crabbyfiles.nemo_action" \
         "$PREFIX/share/nemo/actions/crabbyfiles.nemo_action"
+    # Point the installed copies at the installed binary (the
+    # prefix may not be on the GUI session PATH); the packaged
+    # templates stay byte-pinned to shell.rs generation.
+    rewrite_exec "$PREFIX/share/kio/servicemenus/crabbyfiles.desktop" \
+        crabbyfiles "$BIN_DIR/crabbyfiles"
+    nemo_esc="$(sed_replacement "$(exec_quote "$BIN_DIR/crabbyfiles")")"
+    sed -i "s|^Exec=\"crabbyfiles\" |Exec=$nemo_esc |" \
+        "$PREFIX/share/nemo/actions/crabbyfiles.nemo_action"
+    nautilus_path="${BIN_DIR//\'/\'\\\'\'}/crabbyfiles"
+    nautilus_esc="$(sed_replacement "$nautilus_path")"
+    sed -i "s|exec 'crabbyfiles'|exec '$nautilus_esc'|g" \
+        "$PREFIX/share/nautilus/scripts/Open in CrabbyFiles"
     echo "  context menus: Nautilus / Dolphin / Nemo"
 fi
 refresh_caches
