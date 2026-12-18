@@ -244,7 +244,8 @@ const WINDOWS_MARKERS: &[&str] = &["setup.exe", "sources", "bootmgr", "efi", "au
 /// anything that is not a structurally valid ISO9660 image;
 /// recoverable oddities come back as warnings.
 pub fn inspect_iso(path: &Path) -> Result<IsoInspection, String> {
-    let mut file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let mut file = crate::textfmt::open_regular_file(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let file_size = file
         .metadata()
         .map_err(|e| format!("cannot stat {}: {e}", path.display()))?

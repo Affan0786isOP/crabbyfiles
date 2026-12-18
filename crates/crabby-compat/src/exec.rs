@@ -220,7 +220,7 @@ pub fn sniff_bytes(path: &Path, head: &[u8]) -> Sniffed {
 /// papered over as `Unknown`.
 pub fn sniff_file(path: &Path) -> std::io::Result<Sniffed> {
     use std::io::Read as _;
-    let mut f = std::fs::File::open(path)?;
+    let mut f = crate::textfmt::open_regular_file(path)?;
     let mut head = vec![0u8; 65536];
     let mut filled = 0;
     while filled < head.len() {

@@ -130,21 +130,44 @@ pub(crate) fn refuse_symlinked_store_parent(
 /// stores enforce, so no compat read loads an unbounded file.
 pub const MAX_TEXT_INPUT_BYTES: u64 = 1024 * 1024;
 
+/// Open `path` for reading only if the opened object is a
+/// regular file. The open itself is O_NONBLOCK on Unix: a fifo
+/// (planted directly, or swapped in after a caller's stat)
+/// would otherwise block `open` forever before any metadata
+/// check could refuse it. Symlinks to a regular file are
+/// followed; callers that must refuse links check
+/// `symlink_metadata` first (and the ticket reader additionally
+/// opens O_NOFOLLOW). O_NONBLOCK is a no-op for regular files.
+pub fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NONBLOCK: i32 = 0x0004;
+        opts.custom_flags(O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 /// Read a whole text file, refusing non-regular files (a fifo
 /// would block the open; a device could stream forever) and
 /// anything over `cap` bytes. The size is proven by reading
 /// cap+1, never by trusting metadata alone.
 pub fn read_bounded_text(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
     use std::io::Read;
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
     let mut buf = Vec::new();
-    std::fs::File::open(path)?
+    open_regular_file(path)?
         .take(cap + 1)
         .read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
@@ -166,14 +189,8 @@ pub fn read_bounded_text(path: &std::path::Path, cap: u64) -> std::io::Result<St
 /// empty head, matching the previous whole-read fallback.
 pub fn read_head_bytes(path: &std::path::Path, n: u64) -> Vec<u8> {
     use std::io::Read;
-    let Ok(meta) = std::fs::metadata(path) else {
-        return Vec::new();
-    };
-    if !meta.is_file() {
-        return Vec::new();
-    }
     let mut buf = Vec::new();
-    match std::fs::File::open(path) {
+    match open_regular_file(path) {
         Ok(f) => {
             let _ = f.take(n).read_to_end(&mut buf);
             buf
@@ -185,6 +202,7 @@ pub fn read_head_bytes(path: &std::path::Path, n: u64) -> Vec<u8> {
 #[cfg(test)]
 mod parent_guard_tests {
     use super::refuse_symlinked_store_parent;
+
     use std::path::PathBuf;
 
     fn fixture(tag: &str) -> PathBuf {
@@ -244,6 +262,19 @@ mod parent_guard_tests {
         assert_eq!(super::read_head_bytes(&big, 8).len(), 8);
         assert!(super::read_head_bytes(&dir, 8).is_empty());
         assert!(super::read_head_bytes(&dir.join("missing"), 8).is_empty());
+        #[cfg(unix)]
+        {
+            // A fifo must refuse, not block the open forever.
+            let fifo = dir.join("pipe");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert!(super::read_bounded_text(&fifo, 16).is_err());
+            assert!(super::read_head_bytes(&fifo, 8).is_empty());
+            assert!(super::open_regular_file(&fifo).is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

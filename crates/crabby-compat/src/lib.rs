@@ -126,7 +126,7 @@ pub use qmp_transport::qmp_exchange;
 pub use qmp_transport::{qmp_exec_unix, render_json, QmpOutcome, MAX_QMP_MESSAGES};
 pub use spice::{plan_spice, SpiceDisplay, SpiceListen, SpicePlan, SpiceRequest};
 pub use swtpm::{detect_swtpm, parse_swtpm_argv, plan_swtpm, SwtpmSpec, SwtpmSupervisor};
-pub use textfmt::{read_bounded_text, read_head_bytes, MAX_TEXT_INPUT_BYTES};
+pub use textfmt::{open_regular_file, read_bounded_text, read_head_bytes, MAX_TEXT_INPUT_BYTES};
 pub use vfio::{
     execute_vfio_steps, load_prepared_state, parse_prepared_state, plan_passthrough,
     probe_iommu_groups, render_prepared_state, restore_steps_for, save_prepared_state, IommuGroup,
