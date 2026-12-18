@@ -1,0 +1,27 @@
+{
+  "generated_from": "apps/media/app.toml",
+  "name": "Crabby Media",
+  "slug": "media",
+  "tier": 1,
+  "pitch": "A music and video player with a local library, on Crabby's pure-Rust engine \u2014 no C codec stack.",
+  "category": "media-player",
+  "accent": "#8E44AD",
+  "icon_master": "assets/icons/suite/crabby-media.svg",
+  "path": "/apps/media",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/media",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-media",
+  "honest_limits": [
+    "Codec coverage is pure-Rust and narrower than VLC/ffmpeg-based players: Opus SILK/Hybrid PCM, AAC coupling (CCE), and multichannel HE-AAC not synthesized; AAC-LC plays up to 8 channels.",
+    "Windows/macOS audio output backends not yet implemented; Linux ALSA/pipe or decode-only.",
+    "Not yet released as a standalone download."
+  ],
+  "long_description_status": "owner-fill-in"
+}
