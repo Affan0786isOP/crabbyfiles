@@ -76,6 +76,15 @@ pub use tasks::{
     RemoteTaskResource, Task, TaskRelType, TaskRelation, TaskStatus, TaskSyncAction, WorkingHours,
     MAX_TASK_RECURRENCE_DATES, MAX_TASK_RELATIONS,
 };
+pub mod transition_planner;
+pub use transition_planner::{
+    classify_location, normalize_location, plan_transitions, transition_events_from_store,
+    validate_transition_config, BufferBlock, BufferKind, ClassifiedLocation, LegSeverity,
+    LocationKind, ProposalKind, TransitionConfig, TransitionDiagnostic, TransitionEvent,
+    TransitionLeg, TransitionPlan, TransitionProposal, TransitionReport, TransitionSeverity,
+    TravelOverride, TravelSource, MAX_LOCATION_CHARS, MAX_PREP_MINUTES, MAX_TRANSITION_EVENTS,
+    MAX_TRANSITION_GAP_MINUTES, MAX_TRAVEL_MINUTES, MAX_TRAVEL_MODE_CHARS, MAX_TRAVEL_OVERRIDES,
+};
 pub mod tz;
 pub mod vtimezone;
 pub use crabby_suite_ui::png;

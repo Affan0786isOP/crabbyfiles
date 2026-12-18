@@ -56,6 +56,9 @@ use crate::model::{Calendar, CalendarStore, Event, EventStatus, Occurrence};
 use crate::scheduling::{
     AttendeeAvailability, FbType, HoldBook, SchedulingRequest, SlotCandidate, TentativeHold,
 };
+use crate::transition_planner::{
+    plan_transitions, transition_events_from_store, TransitionConfig, TransitionPlan,
+};
 
 /// Cap on rows returned by one read.
 pub const MAX_RESULTS: usize = 500;
@@ -1378,6 +1381,52 @@ impl AgentApi {
         }
     }
 
+    /// Travel/prep transition plan (Leap-13) over occurrences in
+    /// `[from, to)`: leg feasibility between consecutive events,
+    /// leave-by times, buffer collisions, ranked proposals.
+    /// Read-only and audited; titles/times/locations only (the
+    /// scheduling surface), nothing moved. Travel minutes are
+    /// caller estimates; unknown locations stay unknown.
+    pub fn plan_transitions(
+        &mut self,
+        from: DateTime,
+        to: DateTime,
+        config: &TransitionConfig,
+        now: i64,
+    ) -> Result<TransitionPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "plan_transitions",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if to <= from || from.seconds_until(to) > MAX_WINDOW_DAYS * 86_400 {
+            let e = format!("window must be positive and at most {MAX_WINDOW_DAYS} days");
+            self.log(
+                now,
+                "plan_transitions",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let events = transition_events_from_store(&self.store, from, to);
+        let plan = plan_transitions(&events, config);
+        self.log(
+            now,
+            "plan_transitions",
+            plan.summary(),
+            true,
+            "read-only plan",
+        );
+        Ok(plan)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1504,6 +1553,13 @@ impl AgentApi {
             info(
                 "plan_availability",
                 "Plan ranked free/busy availability slots (working windows, buffers, all-day/tentative treatment) over the store; times only, nothing booked",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_transitions",
+                "Plan travel/prep transitions between consecutive events: leg feasibility, leave-by, buffer collisions, proposals (caller travel estimates; unknown locations stay unknown); nothing moved",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -2274,7 +2330,7 @@ mod tests {
         assert!(find("health").allowed && !find("health").requires_confirmation);
         assert!(find("upcoming_reminders").allowed);
         assert!(!find("create_calendar").allowed && find("create_calendar").requires_confirmation);
-        assert_eq!(actions.len(), 26); // +Leap-9 scheduling, +Leap-11 conflict planner, +Leap-12 availability
+        assert_eq!(actions.len(), 27); // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions
     }
 
     #[test]
@@ -2884,5 +2940,35 @@ mod tests {
             },
         );
         assert!(denied.plan_availability(&config, 1_797_595_200).is_err());
+    }
+
+    #[test]
+    fn leap13_transition_verb_is_read_gated() {
+        let mut api = demo_api(AgentPermissions::default());
+        let now = 1_797_595_200;
+        let config = TransitionConfig::default();
+        let before = api.store.events.len();
+        let plan = api
+            .plan_transitions(at(2026, 12, 15, 0, 0), at(2026, 12, 22, 0, 0), &config, now)
+            .unwrap();
+        assert!(plan.report.events_kept > 0);
+        assert_eq!(api.store.events.len(), before, "planning moved nothing");
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "plan_transitions" && a.allowed));
+        assert!(api
+            .plan_transitions(at(2026, 12, 22, 0, 0), at(2026, 12, 15, 0, 0), &config, now)
+            .is_err());
+        let mut denied = AgentApi::new(
+            CalendarStore::default(),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied
+            .plan_transitions(at(2026, 12, 15, 0, 0), at(2026, 12, 22, 0, 0), &config, now)
+            .is_err());
     }
 }
