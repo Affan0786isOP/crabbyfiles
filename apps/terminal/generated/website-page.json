@@ -1,0 +1,31 @@
+{
+  "generated_from": "apps/terminal/app.toml",
+  "name": "Crabby Terminal",
+  "slug": "terminal",
+  "tier": 1,
+  "pitch": "A tabbed terminal for PowerShell and bash on Crabby's own UI engine \u2014 small, fast, no webview.",
+  "category": "terminal",
+  "accent": "#2F9E6E",
+  "icon_master": "assets/icons/suite/crabby-terminal.svg",
+  "path": "/apps/terminal",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/terminal",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-terminal",
+  "honest_limits": [
+    "Real-Windows ConPTY + PowerShell (pwsh, powershell, cmd preference) verification still owed; macOS PTY/resize/signal proof also owed.",
+    "Not yet released as a standalone download; no signing or store submission claimed.",
+    "Chrome is localized en/fr/de/es; shell output, profile names and engine diagnostics stay as written, pending native-speaker review.",
+    "No file associations are claimed; scripts are never executed by double-click through Crabby Terminal.",
+    "Agent execution is confirmation-gated argv only; shell-string execution and keystroke injection are never offered to agents.",
+    "Screen-reader proof with a real AT (Orca/Narrator/VoiceOver) still owed."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby Terminal is a tabbed terminal for PowerShell and bash on Crabby's own UI engine: pure Rust, no webview, no frameworks, no telemetry. Every tab is a real PTY session (forkpty on Linux/macOS, ConPTY on Windows) with a full VT grid: truecolor, scrollback with find, split panes, drag and block selection, bracketed paste, sixel/kitty/iTerm2 inline images, shell-integration prompt marks and clickable links. A profile that is not installed opens an explanatory tab instead of silently substituting another shell, and profiles can be imported (report-only) from Windows Terminal, alacritty or kitty configs. Session layout, font size and theme restore on start from an owner-only session file. Agents get semantic verbs with strict gates: tab metadata and output reads are grant-gated and audited, running a program needs explicit confirmation of the exact argv, and shell-string execution and keystroke injection are never offered. Honest limits: real-Windows ConPTY/PowerShell and macOS PTY proof is still owed, chrome is localized en/fr/de/es while shell output and diagnostics stay as written, and it is not yet released as a standalone download."
+}
