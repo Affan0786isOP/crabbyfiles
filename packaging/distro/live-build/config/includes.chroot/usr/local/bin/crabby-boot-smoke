@@ -151,21 +151,39 @@ if [ -n "$INSTALL_MODE" ]; then
   # An installed boot is never a live boot.
   [ "$BOOT_LIVE" = 1 ] && IFAIL="$IFAIL live-boot-param;"
   [ "$PERSIST" = 1 ] && IFAIL="$IFAIL persistence-param;"
+  # Bounded, regular-file-only reads for every probe input: a
+  # fifo mounts/os-release/fstab would hang this root service
+  # forever (never powering off) and a huge file would load
+  # whole. Oversize refuses outright instead of parsing a
+  # truncated prefix that could hide the root mount or fstab
+  # row the probe exists to verify. /proc/mounts stats regular.
+  bounded_probe_read() { # path cap -> stdout; rc1 unusable/oversize
+    [ -f "$1" ] || return 1
+    _sz=$(wc -c < "$1" 2>/dev/null | tr -d ' \t')
+    case "$_sz" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_sz" -gt "$2" ] && return 1
+    head -c "$2" "$1" 2>/dev/null
+  }
   # Root mount must be a real installed filesystem.
-  ROOT_SRC=$(awk '$2 == "/" {print $1; exit}' "$MOUNTS_FILE" 2>/dev/null)
-  ROOT_FS=$(awk '$2 == "/" {print $3; exit}' "$MOUNTS_FILE" 2>/dev/null)
+  MOUNTS_TEXT=$(bounded_probe_read "$MOUNTS_FILE" 1048576) \
+    || IFAIL="$IFAIL mounts-unreadable;"
+  ROOT_SRC=$(printf '%s\n' "$MOUNTS_TEXT" \
+    | awk '$2 == "/" {print $1; exit}' 2>/dev/null)
+  ROOT_FS=$(printf '%s\n' "$MOUNTS_TEXT" \
+    | awk '$2 == "/" {print $3; exit}' 2>/dev/null)
   case "$ROOT_FS" in
     ''|overlay|tmpfs|squashfs|ramfs) IFAIL="$IFAIL root-fs:$ROOT_FS;" ;;
   esac
   case "$ROOT_SRC" in
     ''|/dev/loop*|overlay|tmpfs|none) IFAIL="$IFAIL root-src:$ROOT_SRC;" ;;
   esac
-  grep -qx "ID=crabby" "$IROOT/etc/os-release" 2>/dev/null \
+  bounded_probe_read "$IROOT/etc/os-release" 65536 2>/dev/null \
+    | grep -qx "ID=crabby" 2>/dev/null \
     || IFAIL="$IFAIL os-release;"
   if [ -n "$ROOT_UUID" ]; then
-    awk -v u="UUID=$ROOT_UUID" \
-      '$1 == u && $2 == "/" {found=1} END {exit !found}' \
-      "$IROOT/etc/fstab" 2>/dev/null \
+    bounded_probe_read "$IROOT/etc/fstab" 262144 2>/dev/null \
+      | awk -v u="UUID=$ROOT_UUID" \
+        '$1 == u && $2 == "/" {found=1} END {exit !found}' 2>/dev/null \
       || IFAIL="$IFAIL fstab-root-uuid-mismatch;"
   fi
   # Bounded, regular-file-only token read: a fifo/huge/symlinked

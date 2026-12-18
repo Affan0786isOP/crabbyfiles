@@ -471,7 +471,7 @@ fi
 # Without flock, the mkdir+pid fallback reclaims a dead owner's lock
 # and still blocks while the owner is alive.
 mkdir -p "$STAGE_TMP/minbin"
-for tool in cat mkdir rmdir rm sleep sh; do
+for tool in cat head mkdir rmdir rm sleep sh; do
   ln -sf "$(command -v "$tool")" "$STAGE_TMP/minbin/$tool"
 done
 cp "$STAGE_TMP/stubbin/crabby-installer" "$STAGE_TMP/minbin/crabby-installer"
@@ -1283,8 +1283,53 @@ case "$OUT" in
   CRABBY_INSTALL_FAIL:*install-token-marker-mismatch*) ;;
   *) err "install probe did not refuse a fifo token marker: $OUT" ;;
 esac
+# Fifo/oversized probe inputs must fail closed, never hang the
+# root service or parse a truncated prefix as verified.
+rm "$IP_TMP/root/var/lib/crabby/install-probe-token"
+printf 'tok-9\n' > "$IP_TMP/root/var/lib/crabby/install-probe-token"
+mkfifo "$IP_TMP/mounts-fifo"
+printf '%s\n' "$IBASE" > "$IP_TMP/cmdline"
+OUT=$(timeout 10 env CRABBY_SMOKE_CMDLINE_FILE="$IP_TMP/cmdline" \
+  CRABBY_INSTALL_ROOT="$IP_TMP/root" \
+  CRABBY_SMOKE_MOUNTS_FILE="$IP_TMP/mounts-fifo" \
+  CRABBY_SMOKE_SERIAL="$IP_TMP/serial" CRABBY_SMOKE_NO_POWEROFF=1 \
+  sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null)
+case "$OUT" in
+  CRABBY_INSTALL_FAIL:*mounts-unreadable*) ;;
+  *) err "install probe did not refuse a fifo mounts file: $OUT" ;;
+esac
+{ printf '/dev/vda2 / ext4 rw 0 0\n'; head -c 1048576 /dev/zero | tr '\0' 'x'; } \
+  > "$IP_TMP/mounts-huge"
+case "$(iprobe "$IBASE" "$IP_TMP/mounts-huge")" in
+  CRABBY_INSTALL_FAIL:*mounts-unreadable*) ;;
+  *) err "install probe parsed an oversized mounts file" ;;
+esac
+rm "$IP_TMP/root/etc/os-release"
+mkfifo "$IP_TMP/root/etc/os-release"
+OUT=$(timeout 10 env CRABBY_SMOKE_CMDLINE_FILE="$IP_TMP/cmdline" \
+  CRABBY_INSTALL_ROOT="$IP_TMP/root" \
+  CRABBY_SMOKE_MOUNTS_FILE="$IP_TMP/mounts" \
+  CRABBY_SMOKE_SERIAL="$IP_TMP/serial" CRABBY_SMOKE_NO_POWEROFF=1 \
+  sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null)
+case "$OUT" in
+  CRABBY_INSTALL_FAIL:*os-release*) ;;
+  *) err "install probe did not refuse a fifo os-release: $OUT" ;;
+esac
+rm "$IP_TMP/root/etc/os-release"
+printf 'ID=crabby\n' > "$IP_TMP/root/etc/os-release"
+rm "$IP_TMP/root/etc/fstab"
+mkfifo "$IP_TMP/root/etc/fstab"
+OUT=$(timeout 10 env CRABBY_SMOKE_CMDLINE_FILE="$IP_TMP/cmdline" \
+  CRABBY_INSTALL_ROOT="$IP_TMP/root" \
+  CRABBY_SMOKE_MOUNTS_FILE="$IP_TMP/mounts" \
+  CRABBY_SMOKE_SERIAL="$IP_TMP/serial" CRABBY_SMOKE_NO_POWEROFF=1 \
+  sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null)
+case "$OUT" in
+  CRABBY_INSTALL_FAIL:*fstab-root-uuid-mismatch*) ;;
+  *) err "install probe did not refuse a fifo fstab: $OUT" ;;
+esac
 rm -rf "$IP_TMP"
-echo "install probe: good fixture ok, live/persistence/overlay/uuid/token refusals fail closed"
+echo "install probe: good fixture ok, live/persistence/overlay/uuid/token refusals fail closed, fifo/oversized probe inputs refused"
 
 # --- update channel wiring (Debian base only, Crabby channel gated) ---
 APT_SOURCES="$CFG/includes.chroot/etc/apt/sources.list.d/crabby-debian.sources"

@@ -111,13 +111,15 @@ else
   # rm and rmdir below would act inside the link target.
   [ -L "$LOCK_DIR" ] && exit 0
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    OWNER=$([ -f "$LOCK_DIR/pid" ] && [ ! -L "$LOCK_DIR/pid" ] && cat "$LOCK_DIR/pid" 2>/dev/null)
+    # Bounded pid read: a huge planted pid file must not load
+    # whole into the reclaim check (a real pid is a few bytes).
+    OWNER=$([ -f "$LOCK_DIR/pid" ] && [ ! -L "$LOCK_DIR/pid" ] && head -c 64 "$LOCK_DIR/pid" 2>/dev/null)
     if [ -z "$OWNER" ]; then
       # A live owner writes its pid immediately after mkdir; give it a
       # moment, then treat a still pid-less lock as a leftover from
       # the old scheme (which never wrote a pid) and reclaim it.
       sleep 1 2>/dev/null || true
-      OWNER=$([ -f "$LOCK_DIR/pid" ] && [ ! -L "$LOCK_DIR/pid" ] && cat "$LOCK_DIR/pid" 2>/dev/null)
+      OWNER=$([ -f "$LOCK_DIR/pid" ] && [ ! -L "$LOCK_DIR/pid" ] && head -c 64 "$LOCK_DIR/pid" 2>/dev/null)
     fi
     case "$OWNER" in
       '') ;;
