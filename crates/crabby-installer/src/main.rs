@@ -2019,6 +2019,8 @@ struct Args {
     probe_requirements: bool,
     probe_hardware: bool,
     sandbox_image: Option<String>,
+    install_probe_root: Option<String>,
+    install_probe_token: Option<String>,
     sandbox_digest: Option<String>,
     demo: bool,
     probed: bool,
@@ -2044,6 +2046,8 @@ fn parse_args() -> Result<Args, String> {
         probe_requirements: false,
         probe_hardware: false,
         sandbox_image: None,
+        install_probe_root: None,
+        install_probe_token: None,
         sandbox_digest: None,
         demo: false,
         probed: false,
@@ -2067,6 +2071,10 @@ fn parse_args() -> Result<Args, String> {
             "--probe-hardware" => a.probe_hardware = true,
             "--sandbox-image" => a.sandbox_image = Some(value("--sandbox-image")?),
             "--sandbox-digest" => a.sandbox_digest = Some(value("--sandbox-digest")?),
+            "--write-install-probe-token" => {
+                a.install_probe_root = Some(value("--write-install-probe-token")?);
+                a.install_probe_token = Some(value("--write-install-probe-token TOKEN")?);
+            }
             "--demo" => a.demo = true,
             "--probed" => a.probed = true,
             "--check-persistence" => {
@@ -2127,6 +2135,9 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --sandbox-image IMG --sandbox-digest HEX
                         (apply sealed demo plan layout to a pre-sized regular
                         file only; inert metadata, devices/symlinks refused)
+       crabby-installer --write-install-probe-token TARGET_ROOT TOKEN
+                        (write guest install-probe marker into a mounted
+                        installed Crabby root; fail-closed validation)
        crabby-installer --demo            (labelled demo disks/requirements; default GUI probes this machine read-only, screenshots render demo unless --probed)
        crabby-installer --probed          (force probed state even when rendering)
 
@@ -2435,6 +2446,19 @@ fn main() {
                 for r in &refusals {
                     eprintln!("  [{}] {}", r.code, r.message);
                 }
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let (Some(root), Some(token)) = (&args.install_probe_root, &args.install_probe_token) {
+        match crabby_installer::installprobe::write_install_probe_token(
+            std::path::Path::new(root),
+            token,
+        ) {
+            Ok(marker) => println!("install-probe marker written: {}", marker.display()),
+            Err(reason) => {
+                eprintln!("install-probe marker refused: {reason}");
                 std::process::exit(1);
             }
         }

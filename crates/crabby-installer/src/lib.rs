@@ -28,6 +28,7 @@ pub mod app_install;
 pub mod configgen;
 pub mod firstboot;
 pub mod hardware;
+pub mod installprobe;
 pub mod manifest;
 pub mod model;
 pub mod persistence;
