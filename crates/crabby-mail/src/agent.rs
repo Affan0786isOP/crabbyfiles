@@ -26,6 +26,7 @@
 //! Library facade only, not a network service or MCP endpoint;
 //! see README.
 
+use crate::authentication::SenderAuthentication;
 use crate::interop::{
     message_invite, message_to_eml, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport,
     Rsvp, UnsubscribeAction,
@@ -975,6 +976,13 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             info(
+                "sender_authentication",
+                "SPF/DKIM/DMARC verdict recorded for a message, with alignment and display-name checks (read-only; None when no auth headers)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
                 "calendar_invite",
                 "Parsed calendar invite on a message, if any (audited body read)",
                 p.can_read_body,
@@ -1582,6 +1590,20 @@ impl AgentApi {
         }
     }
 
+    /// Sender authentication verdict recorded for a message
+    /// (Leap-8): SPF/DKIM/DMARC as the receiving server
+    /// recorded them, with alignment and display-name checks.
+    /// Header metadata, not body data, so `can_read` suffices
+    /// and no audit entry is owed. `None` means no auth
+    /// headers were present at import time (not a failure).
+    pub fn sender_authentication(&self, id: &str) -> Result<Option<SenderAuthentication>, String> {
+        self.read_gate()?;
+        self.store
+            .message(id)
+            .map(|m| m.authentication.clone())
+            .ok_or_else(|| format!("no message with id {id}"))
+    }
+
     pub fn unsubscribe_actions(&self, id: &str) -> Result<Vec<UnsubscribeAction>, String> {
         self.read_gate()?;
         self.store
@@ -1704,6 +1726,40 @@ mod tests {
             .id
             .clone();
         (AgentApi::new(store, perms), account, inbox)
+    }
+
+    #[test]
+    fn sender_authentication_verb_is_metadata_gated() {
+        use crate::authentication::{evaluate_sender_authentication, AuthVerdict};
+        let (mut api, _account, inbox) = demo_api(AgentPermissions::default());
+        let id = api.list_messages(&inbox).unwrap()[0].id.clone();
+        // Demo mail carries no auth headers: None, not a failure.
+        assert_eq!(api.sender_authentication(&id).unwrap(), None);
+        // Record a failed verdict and read it back.
+        let msg = api.store.messages.iter_mut().find(|m| m.id == id).unwrap();
+        msg.authentication = evaluate_sender_authentication(
+            &msg.from.clone(),
+            None,
+            &["mx.example; dmarc=fail header.from=example.com".to_string()],
+            None,
+            &[],
+        );
+        let auth = api.sender_authentication(&id).unwrap().unwrap();
+        assert_eq!(auth.verdict, AuthVerdict::Failed);
+        assert!(api.sender_authentication("no-such-id").is_err());
+        // The verb is advertised under the read grant.
+        let info = api
+            .actions()
+            .into_iter()
+            .find(|a| a.name == "sender_authentication")
+            .expect("verb advertised");
+        assert!(info.allowed && !info.requires_confirmation);
+        // Without the read grant it refuses like other metadata.
+        let (api2, _a, _i) = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(api2.sender_authentication(&id).is_err());
     }
 
     #[test]

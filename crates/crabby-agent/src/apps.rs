@@ -3085,16 +3085,17 @@ mod catalog_pin_tests {
             "backup.execute_bundle_import",
             "store.resolve_plan",
             // Leap-7 facade verbs wired in the catalog repair
-            // (500 + 4 = 504).
+            // (500 + 4 = 504), plus Leap-8 shell.search_overlay.
             "browser.suggestions",
             "mail.run_vacation_trigger",
             "calendar.task_dependencies",
             "store.host_conditions",
+            "shell.search_overlay",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 504; // 500 + 4 Leap-7 facade verbs (browser.suggestions, mail.run_vacation_trigger, calendar.task_dependencies, store.host_conditions)
+    const CATALOG_PIN: usize = 505; // 504 + 1 Leap-8 facade verb (shell.search_overlay)
 }

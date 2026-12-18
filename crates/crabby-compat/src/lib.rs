@@ -98,10 +98,12 @@ pub use looking_glass::{
 };
 pub use media::{inspect_iso, IsoEntry, IsoInspection};
 pub use prefix::{
-    execute_create_prefix, execute_delete_prefix, inspect_prefix, load_registry_file,
-    plan_create_prefix, plan_delete_prefix, register_prefix_path, save_registry_file,
-    ManagedPrefix, PrefixArch, PrefixCreateReport, PrefixDeleteReport, PrefixHealth,
-    PrefixInspection, PrefixKind, PrefixPlan, PrefixRegistry,
+    execute_add_drive_mapping, execute_create_prefix, execute_delete_prefix,
+    execute_remove_drive_mapping, inspect_prefix, load_registry_file, plan_add_drive_mapping,
+    plan_create_prefix, plan_delete_prefix, plan_remove_drive_mapping, register_prefix_path,
+    save_registry_file, DriveMapping, DriveMappingReport, ManagedPrefix, PrefixArch,
+    PrefixCreateReport, PrefixDeleteReport, PrefixHealth, PrefixInspection, PrefixKind, PrefixPlan,
+    PrefixRegistry,
 };
 pub use probe::{
     apply_probed_version, parse_version_output, plan_version_probe, read_proton_version_file,
@@ -112,16 +114,18 @@ pub use profile::{
     ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
 };
 pub use qmp::{
-    parse_json, parse_message, parse_outbound, Json, QmpCommand, QmpMessage, QmpSession,
-    MAX_QMP_DEPTH, MAX_QMP_LINE_BYTES, MAX_QMP_PENDING,
+    parse_json, parse_message, parse_outbound, Json, PasswordProtocol, QmpCommand, QmpMessage,
+    QmpSession, MAX_QMP_DEPTH, MAX_QMP_LINE_BYTES, MAX_QMP_PENDING,
 };
 #[cfg(unix)]
 pub use qmp_transport::qmp_exchange;
 pub use qmp_transport::{qmp_exec_unix, render_json, QmpOutcome, MAX_QMP_MESSAGES};
 pub use spice::{plan_spice, SpiceDisplay, SpiceListen, SpicePlan, SpiceRequest};
 pub use vfio::{
-    plan_passthrough, probe_iommu_groups, IommuGroup, PassthroughPlan, PassthroughRequest,
-    PciAddress, PciDevice, VfioStep,
+    execute_vfio_steps, load_prepared_state, parse_prepared_state, plan_passthrough,
+    probe_iommu_groups, render_prepared_state, restore_steps_for, save_prepared_state, IommuGroup,
+    PassthroughPlan, PassthroughRequest, PciAddress, PciDevice, VfioExecError, VfioExecReport,
+    VfioStep,
 };
 pub use virtio_serial::{
     plan_virtio_serial, VirtioSerialPlan, VirtioSerialRequest, GUEST_AGENT_PORT_NAME,

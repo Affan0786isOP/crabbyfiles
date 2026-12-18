@@ -2,12 +2,15 @@
 //! injectable sysfs root and a validated passthrough plan (QEMU
 //! `vfio-pci` device fragments plus host preparation/restore steps).
 //!
-//! Honest scope: this probes and plans. It never unbinds a host
-//! driver, writes to sysfs, loads a module, or starts QEMU — the
-//! preparation steps are data for a future privileged executor to
-//! re-validate at run time, exactly like the other plans in this
-//! crate. Real passthrough (IOMMU hardware, ACS behaviour, guest
-//! driver reset quirks) is unproven until run on a real host.
+//! Honest scope: probing and planning never unbind a host driver,
+//! write to sysfs, load a module, or start QEMU. The guarded
+//! executor ([`execute_vfio_steps`]) performs prepare/restore
+//! steps only after re-validating every step's exact shape
+//! against an allowlist, and only when a caller explicitly asks;
+//! the original-driver record is persisted first so restore can
+//! rebind what prepare took. Real passthrough (IOMMU hardware,
+//! ACS behaviour, guest driver reset quirks) is unproven until
+//! run on a real host; executor evidence is fixture sysfs trees.
 //!
 //! The rules that matter and are enforced here:
 //! - An IOMMU group cannot be split: every non-bridge device in a
@@ -259,6 +262,12 @@ pub struct PassthroughPlan {
     pub qemu_args: Vec<String>,
     pub prepare_steps: Vec<VfioStep>,
     pub restore_steps: Vec<VfioStep>,
+    /// Devices prepare would actually move, with the host driver
+    /// each was bound to (`None` = unbound). Persisted before
+    /// executing prepare so restore can rebind the originals;
+    /// devices already on `vfio-pci` are excluded (restore must
+    /// leave them alone).
+    pub recorded_drivers: Vec<(PciAddress, Option<String>)>,
     pub warnings: Vec<String>,
 }
 
@@ -398,7 +407,7 @@ pub fn plan_passthrough(
         "modprobe".into(),
         "vfio-pci".into(),
     ])];
-    let mut restore_steps: Vec<VfioStep> = Vec::new();
+    let mut recorded_drivers: Vec<(PciAddress, Option<String>)> = Vec::new();
     for device in &devices {
         let sysfs = format!("/sys/bus/pci/devices/{}", device.address);
         match device.driver.as_deref() {
@@ -429,34 +438,388 @@ pub fn plan_passthrough(
                     path: "/sys/bus/pci/drivers/vfio-pci/bind".into(),
                     contents: device.address.to_string(),
                 });
-                restore_steps.push(VfioStep::WriteFile {
-                    path: format!("{sysfs}/driver_override"),
-                    contents: String::new(),
-                });
-                restore_steps.push(VfioStep::WriteFile {
-                    path: format!("{sysfs}/driver/unbind"),
-                    contents: device.address.to_string(),
-                });
-                match other {
-                    Some(driver) => restore_steps.push(VfioStep::WriteFile {
-                        path: format!("/sys/bus/pci/drivers/{driver}/bind"),
-                        contents: device.address.to_string(),
-                    }),
-                    None => restore_steps.push(VfioStep::Note(format!(
-                        "{} had no host driver; nothing to rebind on restore",
-                        device.address
-                    ))),
-                }
+                recorded_drivers.push((device.address, other.map(str::to_string)));
             }
         }
     }
+    let restore_steps = restore_steps_for(&recorded_drivers);
     Ok(PassthroughPlan {
         devices,
         qemu_args,
         prepare_steps,
         restore_steps,
+        recorded_drivers,
         warnings,
     })
+}
+
+/// Restore steps for devices prepare moved: clear the override,
+/// unbind from `vfio-pci`, rebind the recorded original driver
+/// (or note there was none). Built from the persisted record, not
+/// a fresh probe — after prepare every device reports `vfio-pci`.
+pub fn restore_steps_for(recorded: &[(PciAddress, Option<String>)]) -> Vec<VfioStep> {
+    let mut steps = Vec::new();
+    for (addr, driver) in recorded {
+        let sysfs = format!("/sys/bus/pci/devices/{addr}");
+        steps.push(VfioStep::WriteFile {
+            path: format!("{sysfs}/driver_override"),
+            contents: String::new(),
+        });
+        steps.push(VfioStep::WriteFile {
+            path: format!("{sysfs}/driver/unbind"),
+            contents: addr.to_string(),
+        });
+        match driver {
+            Some(driver) => steps.push(VfioStep::WriteFile {
+                path: format!("/sys/bus/pci/drivers/{driver}/bind"),
+                contents: addr.to_string(),
+            }),
+            None => steps.push(VfioStep::Note(format!(
+                "{addr} had no host driver; nothing to rebind on restore"
+            ))),
+        }
+    }
+    steps
+}
+
+fn driver_name_safe(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !name.starts_with('.')
+}
+
+/// Render the prepared-state record: one `addr<TAB>driver` line
+/// per moved device (`-` = was unbound).
+pub fn render_prepared_state(recorded: &[(PciAddress, Option<String>)]) -> String {
+    let mut out = String::from("# crabbyfiles vfio prepared state v1\n");
+    for (addr, driver) in recorded {
+        out.push_str(&format!("{addr}\t{}\n", driver.as_deref().unwrap_or("-")));
+    }
+    out
+}
+
+/// Parse a prepared-state record. Strict: unknown shapes,
+/// duplicates, unsafe driver names, and a recorded `vfio-pci`
+/// (prepare never records devices it did not move) are refused.
+pub fn parse_prepared_state(text: &str) -> Result<Vec<(PciAddress, Option<String>)>, String> {
+    const MAX_DEVICES: usize = 256;
+    let mut recorded: Vec<(PciAddress, Option<String>)> = Vec::new();
+    for (lineno, line) in text.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (addr, driver) = line
+            .split_once('\t')
+            .ok_or_else(|| format!("state line {} is not addr<TAB>driver", lineno + 1))?;
+        let addr =
+            PciAddress::parse(addr).map_err(|e| format!("state line {}: {e}", lineno + 1))?;
+        if recorded.iter().any(|(a, _)| *a == addr) {
+            return Err(format!("state records {addr} twice"));
+        }
+        let driver = match driver {
+            "-" => None,
+            "vfio-pci" => {
+                return Err(format!(
+                    "state records {addr} as originally on vfio-pci; refusing"
+                ))
+            }
+            name if driver_name_safe(name) => Some(name.to_string()),
+            name => {
+                return Err(format!(
+                    "state line {}: unsafe driver name {name:?}",
+                    lineno + 1
+                ))
+            }
+        };
+        recorded.push((addr, driver));
+        if recorded.len() > MAX_DEVICES {
+            return Err(format!("state records more than {MAX_DEVICES} devices"));
+        }
+    }
+    if recorded.is_empty() {
+        return Err("state records no devices".into());
+    }
+    Ok(recorded)
+}
+
+/// Persist the prepared-state record before executing prepare.
+/// Refuses to overwrite an existing file: a leftover record means
+/// a previous prepare was never restored, and clobbering it would
+/// lose the original-driver mapping. Atomic temp+rename, 0600.
+pub fn save_prepared_state(
+    path: &Path,
+    recorded: &[(PciAddress, Option<String>)],
+) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "vfio state file already exists; restore the previous prepare first",
+        ));
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vfio-state".to_string());
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(render_prepared_state(recorded).as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
+}
+
+/// Load a prepared-state record (64 KiB cap, non-UTF-8 refused,
+/// symlinked state file refused).
+pub fn load_prepared_state(path: &Path) -> Result<Vec<(PciAddress, Option<String>)>, String> {
+    const MAX_STATE_BYTES: u64 = 64 * 1024;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot read vfio state {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "vfio state {} is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_STATE_BYTES {
+        return Err(format!(
+            "vfio state {} exceeds {MAX_STATE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read vfio state {}: {e}", path.display()))?;
+    parse_prepared_state(&text)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VfioExecReport {
+    /// Descriptions of steps actually performed, in order.
+    pub completed: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VfioExecError {
+    pub completed: Vec<String>,
+    pub message: String,
+}
+
+impl std::fmt::Display for VfioExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+enum ValidatedStep {
+    Modprobe(PathBuf),
+    Write {
+        target: PathBuf,
+        contents: String,
+        describe: String,
+    },
+    Note(String),
+}
+
+/// Re-validate one planned step against the executor allowlist.
+/// A hand-built or tampered plan must not turn the executor into
+/// an arbitrary file-write / command-run primitive: the only
+/// command is exactly `modprobe vfio-pci` (resolved to a probed
+/// absolute executable), and the only writes are the three sysfs
+/// shapes prepare/restore generate, with contents pinned to the
+/// device in the path.
+fn validate_step(
+    step: &VfioStep,
+    sysfs_root: &Path,
+    path_dirs: &[PathBuf],
+) -> Result<ValidatedStep, String> {
+    match step {
+        VfioStep::Note(text) => Ok(ValidatedStep::Note(text.clone())),
+        VfioStep::Command(argv) => {
+            if argv.len() != 2 || argv[0] != "modprobe" || argv[1] != "vfio-pci" {
+                return Err(format!(
+                    "refusing command step {argv:?}: only `modprobe vfio-pci` is allowed"
+                ));
+            }
+            for dir in path_dirs {
+                let candidate = dir.join("modprobe");
+                let executable = std::fs::metadata(&candidate)
+                    .map(|m| {
+                        if !m.is_file() {
+                            return false;
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            m.permissions().mode() & 0o111 != 0
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if executable {
+                    return Ok(ValidatedStep::Modprobe(candidate));
+                }
+            }
+            Err("modprobe not found executable in the searched directories".into())
+        }
+        VfioStep::WriteFile { path, contents } => {
+            let rel = path
+                .strip_prefix("/sys/")
+                .ok_or_else(|| format!("refusing write outside /sys: {path}"))?;
+            let parts: Vec<&str> = rel.split('/').collect();
+            let addr_in_path = |s: &str| PciAddress::parse(s).ok();
+            let contents_addr = PciAddress::parse(contents).ok();
+            let allowed = match parts.as_slice() {
+                ["bus", "pci", "devices", addr, "driver_override"] => {
+                    addr_in_path(addr).is_some() && (contents == "vfio-pci" || contents.is_empty())
+                }
+                ["bus", "pci", "devices", addr, "driver", "unbind"] => {
+                    matches!((addr_in_path(addr), contents_addr), (Some(a), Some(c)) if a == c)
+                }
+                ["bus", "pci", "drivers", driver, "bind"] => {
+                    driver_name_safe(driver) && contents_addr.is_some()
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(format!(
+                    "refusing sysfs write {contents:?} to {path}: not a prepare/restore shape"
+                ));
+            }
+            let target = sysfs_root.join(rel);
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "refusing to write through symlinked {}",
+                        target.display()
+                    ));
+                }
+                Ok(meta) if !meta.is_file() => {
+                    return Err(format!("sysfs target {} is not a file", target.display()));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "sysfs target {} unavailable: {e}",
+                        target.display()
+                    ));
+                }
+            }
+            Ok(ValidatedStep::Write {
+                target,
+                contents: contents.clone(),
+                describe: step.describe(),
+            })
+        }
+    }
+}
+
+/// Execute prepare/restore steps. Every step is re-validated
+/// (shape allowlist + target checks) before anything runs, so a
+/// bad step late in the list cannot leave earlier devices moved.
+/// Writes go under `sysfs_root` (real `/sys` in production, a
+/// fixture tree in tests). On failure the completed steps are
+/// reported so the caller can attempt the inverse plan.
+pub fn execute_vfio_steps(
+    steps: &[VfioStep],
+    sysfs_root: &Path,
+    path_dirs: &[PathBuf],
+) -> Result<VfioExecReport, VfioExecError> {
+    let mut validated = Vec::with_capacity(steps.len());
+    for step in steps {
+        match validate_step(step, sysfs_root, path_dirs) {
+            Ok(v) => validated.push(v),
+            Err(message) => {
+                return Err(VfioExecError {
+                    completed: Vec::new(),
+                    message,
+                })
+            }
+        }
+    }
+    let mut report = VfioExecReport::default();
+    for step in validated {
+        let result: Result<String, String> = match step {
+            ValidatedStep::Note(text) => Ok(format!("note: {text}")),
+            ValidatedStep::Modprobe(binary) => {
+                run_modprobe(&binary).map(|()| format!("run: {} vfio-pci", binary.display()))
+            }
+            ValidatedStep::Write {
+                target,
+                contents,
+                describe,
+            } => {
+                // Clearing driver_override needs an actual write
+                // for the kernel store handler to run; a bare
+                // newline is the empty value sysfs accepts.
+                let payload = if contents.is_empty() { "\n" } else { &contents };
+                std::fs::write(&target, payload)
+                    .map(|()| describe)
+                    .map_err(|e| format!("write {} failed: {e}", target.display()))
+            }
+        };
+        match result {
+            Ok(done) => report.completed.push(done),
+            Err(message) => {
+                return Err(VfioExecError {
+                    completed: report.completed,
+                    message,
+                })
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn run_modprobe(binary: &Path) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(binary)
+        .arg("vfio-pci")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn {} failed: {e}", binary.display()))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!("modprobe vfio-pci exited with {status}"));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("modprobe vfio-pci timed out after 30s".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("waiting on modprobe failed: {e}")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -658,6 +1021,123 @@ mod tests {
         assert_eq!(d.driver.as_deref(), Some("nvidia"));
         // No IOMMU tree at all: empty, honest.
         assert!(probe_iommu_groups(&root.join("nowhere")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn executor_prepare_restore_and_hostile_refusals() {
+        use crate::detection::testutil::make_exe;
+        let root = fixture_dir("vfio-exec");
+        let sysfs = root.join("sys");
+        for addr in ["0000:01:00.0", "0000:01:00.1"] {
+            let dev = sysfs.join(format!("bus/pci/devices/{addr}"));
+            std::fs::create_dir_all(dev.join("driver")).unwrap();
+            std::fs::write(dev.join("driver_override"), "").unwrap();
+            std::fs::write(dev.join("driver/unbind"), "").unwrap();
+        }
+        for driver in ["vfio-pci", "nvidia", "snd_hda_intel"] {
+            let dir = sysfs.join(format!("bus/pci/drivers/{driver}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("bind"), "").unwrap();
+        }
+        let bin = root.join("bin");
+        make_exe(&bin.join("modprobe"));
+        let path_dirs = vec![bin];
+
+        let req = PassthroughRequest {
+            devices: vec![addr("01:00.0"), addr("01:00.1")],
+            ..Default::default()
+        };
+        let plan = plan_passthrough(&req, &groups()).unwrap();
+        assert_eq!(plan.recorded_drivers.len(), 2);
+
+        // State persists before prepare and refuses overwrite.
+        let state = root.join("vfio-state.txt");
+        save_prepared_state(&state, &plan.recorded_drivers).unwrap();
+        assert!(save_prepared_state(&state, &plan.recorded_drivers).is_err());
+        let recorded = load_prepared_state(&state).unwrap();
+        assert_eq!(recorded, plan.recorded_drivers);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let report = execute_vfio_steps(&plan.prepare_steps, &sysfs, &path_dirs).unwrap();
+        assert_eq!(report.completed.len(), plan.prepare_steps.len());
+        let dev0 = sysfs.join("bus/pci/devices/0000:01:00.0");
+        assert_eq!(
+            std::fs::read_to_string(dev0.join("driver_override")).unwrap(),
+            "vfio-pci"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dev0.join("driver/unbind")).unwrap(),
+            "0000:01:00.0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sysfs.join("bus/pci/drivers/vfio-pci/bind")).unwrap(),
+            "0000:01:00.1"
+        );
+
+        // Restore is rebuilt from the record, not a fresh probe.
+        let restore = restore_steps_for(&recorded);
+        execute_vfio_steps(&restore, &sysfs, &path_dirs).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dev0.join("driver_override")).unwrap(),
+            "\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sysfs.join("bus/pci/drivers/nvidia/bind")).unwrap(),
+            "0000:01:00.0"
+        );
+
+        // Hostile hand-built plans: preflight refuses before any
+        // write, even when a valid write comes first.
+        std::fs::write(dev0.join("driver_override"), "untouched").unwrap();
+        for hostile in [
+            vec![
+                VfioStep::WriteFile {
+                    path: "/sys/bus/pci/devices/0000:01:00.0/driver_override".into(),
+                    contents: "vfio-pci".into(),
+                },
+                VfioStep::Command(vec!["modprobe".into(), "evil".into()]),
+            ],
+            vec![VfioStep::WriteFile {
+                path: "/etc/passwd".into(),
+                contents: "x".into(),
+            }],
+            vec![VfioStep::WriteFile {
+                path: "/sys/bus/pci/devices/0000:01:00.0/driver_override".into(),
+                contents: "nvidia".into(),
+            }],
+            vec![VfioStep::WriteFile {
+                path: "/sys/bus/pci/devices/0000:01:00.0/driver/unbind".into(),
+                contents: "0000:01:00.1".into(),
+            }],
+            vec![VfioStep::WriteFile {
+                path: "/sys/bus/pci/drivers/../../etc/bind".into(),
+                contents: "0000:01:00.0".into(),
+            }],
+        ] {
+            let err = execute_vfio_steps(&hostile, &sysfs, &path_dirs).unwrap_err();
+            assert!(err.completed.is_empty(), "{err:?}");
+            assert_eq!(
+                std::fs::read_to_string(dev0.join("driver_override")).unwrap(),
+                "untouched"
+            );
+        }
+
+        // State parser refusals.
+        for bad in [
+            "0000:01:00.0 vfio-pci\n",
+            "0000:01:00.0\tvfio-pci\n",
+            "0000:01:00.0\tnvidia\n0000:01:00.0\tnvidia\n",
+            "0000:01:00.0\t../evil\n",
+            "# only a header\n",
+        ] {
+            assert!(parse_prepared_state(bad).is_err(), "{bad:?}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

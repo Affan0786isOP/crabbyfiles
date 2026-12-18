@@ -134,7 +134,19 @@ refuse to launch, and `assoc decide` stays decision-only.
   observed state after external drift is an explicit step, never
   silent). Create/delete/drive-mapping
   are plans with hard refusals (shallow paths, foreign
-  directories, remapping `c:`); Proton compatdata honestly has no
+  directories, remapping `c:`), and drive mappings also have a
+  guarded executor (`prefix drive list|add|remove <prefix-dir>
+  [letter] [abs-target] [--execute]`, dry-run unless
+  `--execute`): the plan re-validates against live state at
+  execution, the target must be an absolute existing directory
+  (a relative symlink target would resolve against
+  `dosdevices/`), an existing entry of any kind on the letter
+  is refused and never replaced, a symlinked `dosdevices` is
+  refused, and removal unlinks only a real mapping symlink —
+  never `c:`, never a regular file squatting on the letter,
+  never the target directory. Proton compatdata mappings land
+  in `pfx/dosdevices`. Evidence is fixture prefixes only; no
+  real Wine prefix drive has been remapped on this VM. Proton compatdata honestly has no
   init command — it initializes on first launch. Creation also
   has a guarded executor (`prefix create <base> <name>
   [--execute]`, dry-run by default): the base must already exist
@@ -313,13 +325,23 @@ refuse to launch, and `assoc decide` stays decision-only.
   existing socket refused, socket-ready wait, kill + socket
   cleanup after QEMU exits; dry-run spawns nothing). Evidence
   is a fake-`virtiofsd` fixture; no real virtiofsd/QEMU run or
-  Linux-guest mount is proven yet. GPU passthrough is
-  planning only (`vfio.rs`, CLI `vfio groups|plan`): IOMMU
+  Linux-guest mount is proven yet. GPU passthrough
+  (`vfio.rs`, CLI `vfio groups|plan|prepare|restore`): IOMMU
   groups are probed from sysfs, whole-group and boot-VGA rules
   are enforced, and the plan carries `vfio-pci` QEMU fragments
-  plus prepare/restore steps — but nothing unbinds a host
-  driver or writes sysfs, and no real passthrough run is
-  verified.
+  plus prepare/restore steps. Prepare/restore execute only on
+  explicit `--execute` through a shape-re-validating executor
+  (exact `modprobe vfio-pci` via a probed absolute binary; only
+  the three prepare/restore sysfs write shapes, contents pinned
+  to the device in the path, symlinked targets refused, every
+  step preflighted before anything runs). Prepare first
+  persists the original-driver record to a 0600 `--state` file
+  (existing record never clobbered), attempts rollback on
+  failure, and restore rebinds from that record — a fresh probe
+  after prepare would only see `vfio-pci`. Dry-run by default.
+  Evidence is fixture sysfs trees plus a fake `modprobe`; no
+  real host driver has been unbound and no real passthrough
+  run is verified.
   Looking Glass (`looking_glass.rs`, CLI `looking-glass plan`):
   IVSHMEM shared-memory sizing from resolution (1920x1080 ->
   32 MiB, 2560x1440 -> 64, 3840x2160 -> 128), the QEMU
@@ -344,12 +366,18 @@ refuse to launch, and `assoc decide` stays decision-only.
   (`qmp_transport.rs`, CLI `qmp exec <socket> <command>
   [--execute]`, dry-run by default): an allowlist of commands
   (capabilities, query-status, stop/cont, system_powerdown,
-  quit, snapshot-save/load/delete — no human-monitor escape
+  quit, snapshot-save/load/delete, set_password — no
+  human-monitor escape
   hatch) encodes to JSON lines, inbound greeting/return/error/
   event messages parse under size/depth caps, and a session
   validator enforces greeting-first, capabilities-first
   negotiation, and id-matched responses over the live stream
   (capped lines/messages, read timeout, events collected).
+  `set_password` rotates the SPICE/VNC ticket over the monitor
+  so it never sits in QEMU argv (world-readable via /proc):
+  the CLI reads the ticket from `--password-file` only, plan
+  and dry-run output print it redacted, and `Debug`/notes never
+  carry it; only the wire encoding does.
   Evidence is fixture Unix-socket servers only — no live QMP
   session against real QEMU has been verified;
   `system_powerdown` is an ACPI request the guest may ignore,
