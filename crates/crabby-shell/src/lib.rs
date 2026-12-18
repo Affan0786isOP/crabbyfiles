@@ -9,6 +9,8 @@ pub mod capture;
 pub mod core;
 pub mod desktop;
 pub mod desktop_icon_layout;
+pub mod family_usage;
+pub mod idle_watcher;
 pub mod layer_taskbar;
 pub mod lock_screen_policy;
 pub mod notification_center_model;
