@@ -3,7 +3,7 @@
 Run top to bottom for every release. Nothing ships with an unchecked box
 unless the exception is written next to it.
 
-## v0.2.0 status snapshot (2026-12-16, visual/release QA prep)
+## v0.2.0 status snapshot (refreshed 2026-12-18, Leap 5 factual upkeep)
 
 Prepared, not published: no tag, no GitHub release, no spending.
 Latest published release is still v0.1.3; everything below stays
@@ -14,10 +14,15 @@ unsigned/pre-release until the publish steps are done for real.
       Inno `.iss`, macOS `Info.plist`, AUR, Nix —
       `packaging/check-suite-catalog.py` green and now checks
       every crate manifest (`crabby-office` 0.1.3 slip fixed).
-- [x] Screenshots: 772 PNGs in `screenshots/`, index recounted
-      against disk, sha256 audit = no exact duplicates, no blank
-      frames; Light/Dark/Glass for explorer, suite apps (36 via
+- [x] Screenshots: gallery index recounted exact against disk
+      (1,970 PNGs on `main` at refresh; recount at publish),
+      sha256 audit = no exact duplicates, no blank frames;
+      Light/Dark/Glass for explorer, suite apps (36 via
       `tools/render-suite-screenshots.sh`), shell and Settings.
+- [x] Release facts drift-checked: README agent catalog count
+      matches source (449 typed actions), suite catalog 40 rows,
+      draft notes describe current distro state honestly;
+      `packaging/check-release-facts.py` guards the counts.
 - [x] Draft release notes current and honest
       (`docs/releases/v0.2.0-draft-notes.md`): unsigned
       everywhere, macOS arm64-only/unnotarized, real-hardware
