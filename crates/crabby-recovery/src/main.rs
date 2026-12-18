@@ -2644,7 +2644,7 @@ fn main() {
             .unwrap_or_else(|| "/proc/cmdline".to_string());
         // Lossy UTF-8: a hostile/non-UTF8 command line must classify
         // (or fail closed), never panic.
-        let status = match std::fs::read(&path) {
+        let status = match boot_mode::read_cmdline_file(std::path::Path::new(&path)) {
             Ok(bytes) => boot_status_from_cmdline(&String::from_utf8_lossy(&bytes)),
             Err(e) => boot_status_unknown(&format!("cannot read {path}: {e}")),
         };

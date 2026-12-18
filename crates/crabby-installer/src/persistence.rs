@@ -41,6 +41,9 @@ pub const RECOMMENDED_GIB: u32 = 8;
 /// The only path the default design persists.
 pub const PERSISTED_HOME: &str = "/home/crabby";
 pub const TEMPLATE_CONF: &str = "/home/crabby union\n";
+/// Hard cap on `persistence.conf` bytes considered. A real conf is
+/// one short line; anything beyond this is oversized, never parsed.
+pub const MAX_CONF_BYTES: usize = 4096;
 pub const FULL_UNION_CONF: &str = "/ union\n";
 
 /// What the overlay covers. Home-only is the default design;
@@ -281,6 +284,55 @@ pub fn default_boot_params() -> &'static str {
     "boot=live components hostname=crabby username=crabby"
 }
 
+/// Read a user-supplied `persistence.conf` for [`check_conf`]
+/// without loading it whole: at most `MAX_CONF_BYTES + 1` bytes
+/// are read (the extra byte proves oversize, which `check_conf`
+/// then reports exactly as before), and a non-regular file (fifo,
+/// device) is refused instead of blocking the checker. A symlink
+/// to a regular file is followed, as with a plain read. Non-UTF-8
+/// content within the cap is an error, as `read_to_string` was.
+pub fn read_conf_file(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    // Stat before opening: opening a fifo for reading blocks until
+    // a writer appears, so the regular-file check must come first.
+    // O_NONBLOCK then closes the stat-then-open swap window (it is
+    // harmless on a regular file); the fstat re-check refuses a
+    // non-regular file swapped in after the stat.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NONBLOCK: i32 = 0x0004;
+        opts.custom_flags(O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONF_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CONF_BYTES {
+        // Oversized: hand check_conf a string it rejects as
+        // oversized, without decoding (or loading) the rest.
+        return Ok("x".repeat(MAX_CONF_BYTES + 1));
+    }
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// Validate a proposed `persistence.conf` under the default
 /// home-only design (Rust twin of `check-persistence.py`).
 pub fn check_conf(text: &str) -> Vec<String> {
@@ -295,8 +347,8 @@ pub fn check_conf(text: &str) -> Vec<String> {
 /// case-variant option) is rejected, never normalized away.
 pub fn check_conf_scoped(text: &str, scope: Scope) -> Vec<String> {
     let mut problems = Vec::new();
-    if text.len() > 4096 {
-        problems.push("conf is oversized (>4096 bytes)".into());
+    if text.len() > MAX_CONF_BYTES {
+        problems.push(format!("conf is oversized (>{MAX_CONF_BYTES} bytes)"));
         return problems;
     }
     if text
@@ -696,5 +748,31 @@ mod tests {
         let steps = PersistencePlan::default().setup_steps();
         assert!(steps.iter().any(|s| s.contains("persistence.conf")));
         assert!(steps.iter().any(|s| s.contains("opt-in")));
+    }
+
+    #[test]
+    fn read_conf_file_is_bounded_and_regular_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-installer-conf-read-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("persistence.conf");
+        std::fs::write(&good, TEMPLATE_CONF).unwrap();
+        assert_eq!(read_conf_file(&good).unwrap(), TEMPLATE_CONF);
+        // Oversized: bounded read, check_conf still reports oversize.
+        let big = dir.join("big.conf");
+        std::fs::write(&big, "x".repeat(MAX_CONF_BYTES * 4)).unwrap();
+        let text = read_conf_file(&big).unwrap();
+        assert_eq!(text.len(), MAX_CONF_BYTES + 1);
+        assert!(check_conf(&text)[0].contains("oversized"));
+        // Non-UTF-8 within the cap stays an error.
+        let bad = dir.join("bad.conf");
+        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+        assert!(read_conf_file(&bad).is_err());
+        // A directory is refused, never read.
+        assert!(read_conf_file(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

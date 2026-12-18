@@ -25,6 +25,52 @@ pub const MAX_CMDLINE_BYTES: usize = 16_384;
 /// Hard cap on tokens considered.
 pub const MAX_CMDLINE_TOKENS: usize = 512;
 
+/// Read a command-line file for [`boot_status_from_cmdline`]
+/// without loading it whole. The parser considers at most
+/// `MAX_CMDLINE_BYTES` chars and reports truncation beyond
+/// `MAX_CMDLINE_BYTES` bytes, so reading `4 * MAX_CMDLINE_BYTES + 1`
+/// bytes (the widest UTF-8 encoding of the considered chars, plus
+/// one byte proving there was more) preserves its verdict and
+/// findings exactly. A non-regular file (fifo, device) is refused
+/// instead of blocking; `/proc/cmdline` reports as a regular file.
+/// A symlink to a regular file is followed, as with a plain read.
+pub fn read_cmdline_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    // Stat before opening: opening a fifo for reading blocks until
+    // a writer appears, so the regular-file check must come first.
+    // O_NONBLOCK then closes the stat-then-open swap window (it is
+    // harmless on a regular file); the fstat re-check refuses a
+    // non-regular file swapped in after the stat.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NONBLOCK: i32 = 0x0004;
+        opts.custom_flags(O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(4 * MAX_CMDLINE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootMode {
     /// No recovery flag: an ordinary (live or installed) boot.
@@ -455,5 +501,39 @@ mod tests {
         let s = boot_status_from_cmdline("root=UUID=\"a\\\"b\" crabby.recovery=1");
         let json = s.render_json();
         assert!(!json.contains("a\"b\""), "{json}");
+    }
+
+    #[test]
+    fn read_cmdline_file_is_bounded_and_preserves_verdict() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-recovery-cmdline-read-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("cmdline");
+        std::fs::write(&small, "boot=live crabby.recovery=1").unwrap();
+        let bytes = read_cmdline_file(&small).unwrap();
+        assert_eq!(
+            boot_status_from_cmdline(&String::from_utf8_lossy(&bytes)).mode,
+            BootMode::Recovery
+        );
+        // Oversized: read is capped, truncation finding preserved.
+        let big = dir.join("big-cmdline");
+        let mut content = "boot=live crabby.recovery=1 ".to_string();
+        content.push_str(&"x".repeat(MAX_CMDLINE_BYTES * 8));
+        std::fs::write(&big, &content).unwrap();
+        let bytes = read_cmdline_file(&big).unwrap();
+        assert_eq!(bytes.len(), 4 * MAX_CMDLINE_BYTES + 1);
+        let status = boot_status_from_cmdline(&String::from_utf8_lossy(&bytes));
+        assert_eq!(status.mode, BootMode::Recovery);
+        assert!(
+            status.findings.iter().any(|f| f.contains("truncated")),
+            "{:?}",
+            status.findings
+        );
+        // A directory is refused, never read.
+        assert!(read_cmdline_file(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
