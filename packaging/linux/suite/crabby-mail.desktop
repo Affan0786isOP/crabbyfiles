@@ -8,6 +8,6 @@ Exec=crabby-mail %U
 Icon=crabby-mail
 Terminal=false
 Categories=Network;Email;
-MimeType=x-scheme-handler/mailto;
 Keywords=crabby;email;inbox;messages;imap;smtp;send;receive;
 StartupNotify=true
+MimeType=x-scheme-handler/mailto;

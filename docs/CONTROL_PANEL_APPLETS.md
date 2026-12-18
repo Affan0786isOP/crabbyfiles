@@ -1,6 +1,6 @@
 # Classic Control Panel Applets — registry, mapping & QA
 
-Status: **pure model landed, UI wiring pending** (2026-12-15).
+Status: **pure model landed, UI wiring pending** (2026-12-15; four later-applet models added 2026-12-18).
 Code: `crates/crabby-shell/src/settings_control_applets.rs`
 (pure `std`, no new dependencies, no I/O, **no process execution**).
 Companions: `docs/SETTINGS_CONTROL_PANEL.md` (integration contract),
@@ -22,9 +22,9 @@ page deep-link, a collection view, or an explicit
 |---|---:|---|
 | Available | 8 | Sibling binary crate exists in the workspace |
 | Partial | 9 | Equivalent covers part of the classic applet |
-| Model only | 27 | `settings_*.rs` pure model exists; rendered UI / system wiring pending |
-| Not implemented | 17 | Honest gap, reason carried in the mapping |
-| **Mapped total** | **44 / 61 = 72.1%** | Available alone is 13.1% — do not quote 72.1% as "done" |
+| Model only | 31 | `settings_*.rs` pure model exists; rendered UI / system wiring pending |
+| Not implemented | 13 | Honest gap, reason carried in the mapping |
+| **Mapped total** | **48 / 61 = 78.7%** | Available alone is 13.1% — do not quote 78.7% as "done" |
 
 `coverage()` / `coverage_in(category)` compute this in code;
 `validate_catalogue()` (unique ids/names, allowlisted targets,
@@ -38,16 +38,16 @@ silently drift from the code.
 
 ### System and Security
 
-_total=22 avail=6 partial=4 model=5 gap=7_
+_total=22 avail=6 partial=4 model=9 gap=3_
 
 | Applet | Classic ref | Status | Crabby equivalent | Admin |
 |---|---|---|---|---|
 | Administrative Tools | `Administrative Tools folder` | Model only (UI wiring pending) | Control Panel collection: admin | yes |
-| Advanced System Settings | `sysdm.cpl (Advanced)` | Not implemented | not implemented: environment variables are shell config files today; no editor model yet | yes |
+| Advanced System Settings | `sysdm.cpl (Advanced)` | Model only (UI wiring pending) | Settings > advanced#environment-variables | yes |
 | Backup and Restore | `sdclt.exe` | Available | crabby-backup | no |
 | BitLocker Drive Encryption | `BitLocker (Control Panel)` | Partial | Settings > privacy-security#device-encryption | yes |
 | Computer Management | `compmgmt.msc` | Model only (UI wiring pending) | Control Panel collection: admin | yes |
-| Defragment and Optimize Drives | `dfrgui.exe` | Not implemented | not implemented: no trim/defrag scheduling model; storage overview is in Settings > Storage | yes |
+| Defragment and Optimize Drives | `dfrgui.exe` | Model only (UI wiring pending) | Settings > storage#optimize | yes |
 | Disk Cleanup | `cleanmgr.exe` | Model only (UI wiring pending) | Settings > storage#cleanup | no |
 | Install Crabby Linux | `none (Crabby native)` | Partial | crabby-installer (dry-run prototype: digest-sealed manifest, real disk writes refused) | yes |
 | Event Viewer | `eventvwr.msc` | Available | crabby-eventviewer | no |
@@ -59,8 +59,8 @@ _total=22 avail=6 partial=4 model=5 gap=7_
 | Storage Spaces | `Storage Spaces (Control Panel)` | Not implemented | not implemented: no pooled-storage model; single-disk tools live in Disk Management | yes |
 | System | `sysdm.cpl` | Model only (UI wiring pending) | Settings > system-update#about | no |
 | System Configuration | `msconfig.exe` | Partial | Settings > apps#startup | yes |
-| Task Scheduler | `taskschd.msc` | Not implemented | not implemented: no scheduler model yet; startup apps are in Settings > Apps | yes |
-| Troubleshooting | `Troubleshooting (Control Panel)` | Not implemented | not implemented: no guided-diagnostics model yet | no |
+| Task Scheduler | `taskschd.msc` | Model only (UI wiring pending) | Settings > scheduler#tasks | yes |
+| Troubleshooting | `Troubleshooting (Control Panel)` | Model only (UI wiring pending) | Settings > troubleshooting#flows | no |
 | Windows Defender Firewall | `firewall.cpl` | Available | crabby-firewall | yes |
 | Windows Security | `wscui.cpl` | Available | crabby-security | no |
 | Windows Update | `wuapp / Settings > Windows Update` | Model only (UI wiring pending) | Settings > system-update#updates | yes |
@@ -170,7 +170,7 @@ Columns = `max(1, content_width / cell_w)`. Chrome, Explorer-like:
 breadcrumb `Control Panel` (+ `> Category` when drilled in),
 search box top-right ("Search Control Panel"), left nav with
 Favourites / Recent / Administrative Tools, status line showing
-item count + coverage ("60 items · 43 mapped · 17 not yet").
+item count + coverage ("61 items · 48 mapped · 13 not yet").
 Tiles for `NotImplemented` applets render at reduced opacity with
 a "Not yet" badge and open an explanation card (reason + nearest
 equivalent) instead of launching anything. `ModelOnly` tiles get

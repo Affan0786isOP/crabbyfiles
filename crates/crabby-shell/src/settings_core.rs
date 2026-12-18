@@ -1,4 +1,5 @@
-//! Settings core page catalog (LEAP 3, 2026-12-17): the 42 core
+//! Settings core page catalog (LEAP 3, 2026-12-17; complete-OS
+//! later pages added 2026-12-18): the 46 core
 //! pages, grouped into the eleven Windows-Settings-familiar
 //! bundles, each mapped to the surface that actually backs it —
 //! a core [`Category`] page (live backend rows), a registered
@@ -179,7 +180,7 @@ impl BackendStatus {
     }
 }
 
-/// One of the 42 core pages.
+/// One of the 46 core pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CorePage {
     /// Stable dotted id, e.g. `system.display`.
@@ -242,9 +243,10 @@ const fn sibling_page(
     }
 }
 
-/// The 42 core pages. Order is sidebar order within each bundle.
+/// The 46 core pages (42 launch + 4 complete-OS later pages).
+/// Order is sidebar order within each bundle.
 pub const CORE_PAGES: &[CorePage] = &[
-    // System (7)
+    // System (9)
     page(
         "system.display",
         B::System,
@@ -307,6 +309,24 @@ pub const CORE_PAGES: &[CorePage] = &[
         Some("system_update"),
         Mixed,
         "device specifications version rename remote desktop clipboard",
+    ),
+    page(
+        "system.advanced",
+        B::System,
+        "Advanced system settings",
+        C::Update,
+        Some("advanced"),
+        Stored,
+        "environment variables performance startup recovery sysdm advanced",
+    ),
+    page(
+        "system.optimize-drives",
+        B::System,
+        "Optimize drives",
+        C::Storage,
+        Some("optimize"),
+        Stored,
+        "defrag trim ssd hdd fragmentation optimize drives",
     ),
     // Devices (5)
     page(
@@ -418,7 +438,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         Stored,
         "font cursor text scale ui scale weight",
     ),
-    // Apps (5)
+    // Apps (6)
     page(
         "apps.defaults",
         B::Apps,
@@ -462,6 +482,15 @@ pub const CORE_PAGES: &[CorePage] = &[
         C::DefaultApps,
         "crabby-services",
         "services daemon start stop restart systemd",
+    ),
+    page(
+        "apps.scheduler",
+        B::Apps,
+        "Task Scheduler",
+        C::Startup,
+        Some("scheduler"),
+        Stored,
+        "scheduled tasks cron trigger logon boot timer automation",
     ),
     // Accounts (3)
     page(
@@ -601,7 +630,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         Locked,
         "telemetry diagnostics feedback data collection",
     ),
-    // Update (3)
+    // Update (4)
     page(
         "update.windows-update",
         B::Update,
@@ -619,6 +648,15 @@ pub const CORE_PAGES: &[CorePage] = &[
         Some("system_update"),
         Stored,
         "optional updates delivery optimization active hours",
+    ),
+    page(
+        "update.troubleshooting",
+        B::Update,
+        "Troubleshooting",
+        C::Update,
+        Some("troubleshooting"),
+        Stored,
+        "troubleshooter diagnostics fix problems guided repair",
     ),
     sibling_page(
         "update.recovery",
@@ -728,9 +766,9 @@ pub fn search_pages(query: &str) -> Vec<&'static CorePage> {
 /// as a self-audit. Returns every violation found (empty = ok).
 pub fn audit_catalog() -> Vec<String> {
     let mut problems = Vec::new();
-    if CORE_PAGES.len() != 42 {
+    if CORE_PAGES.len() != 46 {
         problems.push(format!(
-            "expected 42 core pages, found {}",
+            "expected 46 core pages, found {}",
             CORE_PAGES.len()
         ));
     }
@@ -1060,7 +1098,7 @@ mod tests {
 
     #[test]
     fn catalog_is_complete_and_consistent() {
-        assert_eq!(CORE_PAGES.len(), 42);
+        assert_eq!(CORE_PAGES.len(), 46);
         assert_eq!(audit_catalog(), Vec::<String>::new());
     }
 

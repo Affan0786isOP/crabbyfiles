@@ -138,10 +138,11 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 /// Key names whose values are credentials wherever they
-/// appear as `--key=value`, `--key value`, `key=value` or
-/// `KEY=value`. Matched case-insensitively as a substring of
-/// the key, so `api-token`, `client_secret`, `DB_PASSWORD`
-/// all hit.
+/// appear as `--key=value`, `--key value`, `key=value`,
+/// `KEY=value` or a `Key: value` header. Matched
+/// case-insensitively against the key's `-`/`_`-separated
+/// segments (see [`key_is_secret`]), so `api-token`,
+/// `client_secret`, `DB_PASSWORD` and `x-api-key` all hit.
 const SECRET_KEY_MARKERS: &[&str] = &[
     "token",
     "password",
@@ -164,20 +165,42 @@ const SECRET_KEY_MARKERS: &[&str] = &[
 
 fn key_is_secret(key: &str) -> bool {
     let key = key.trim_start_matches('-').to_ascii_lowercase();
-    // `author`/`authority` contain "auth" but are not
-    // credentials; require the marker to be a whole
-    // `-`/`_`-separated segment or the whole key.
-    key.split(['-', '_'])
-        .any(|segment| SECRET_KEY_MARKERS.contains(&segment))
-        || SECRET_KEY_MARKERS.contains(&key.as_str())
+    // `author`/`authority` contain "auth" and `tokenizer`
+    // contains "token", but neither is a credential; require
+    // the marker to appear as whole `-`/`_`-separated
+    // segments. Multi-segment markers (`api-key`) must appear
+    // as a contiguous run, so `x-api-key`, `X_API_KEY` and
+    // `ssh-private-key` hit even though no single segment
+    // equals the marker.
+    let segments: Vec<&str> = key
+        .split(['-', '_'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    SECRET_KEY_MARKERS.iter().any(|marker| {
+        let marker_segments: Vec<&str> = marker.split(['-', '_']).collect();
+        segments
+            .windows(marker_segments.len())
+            .any(|window| window == marker_segments.as_slice())
+    })
+}
+
+/// Auth scheme words that precede the actual credential
+/// (`Authorization: Bearer <token>`). The scheme itself is
+/// not secret; the token after it is.
+const AUTH_SCHEMES: &[&str] = &["bearer", "basic", "token", "apikey", "api-key"];
+
+fn is_auth_scheme(value: &str) -> bool {
+    AUTH_SCHEMES.contains(&value.to_ascii_lowercase().as_str())
 }
 
 /// Mask credential-shaped values in a space-joined command
 /// line. Handles `--key=value`, `--key value`, `KEY=value`,
-/// `Authorization: Bearer …` / bare `Bearer …`, and URL
-/// userinfo (`scheme://user:pass@host`). The key itself is
-/// kept so the shape of the invocation stays recognisable;
-/// only the value becomes `•••`.
+/// `Key: value` headers (`x-api-key: …`, `Cookie: …`),
+/// `Authorization: Bearer …` / bare `Bearer …`, URL userinfo
+/// (`scheme://user:pass@host`) and credential-named URL
+/// query parameters (`?token=…`). The key itself is kept so
+/// the shape of the invocation stays recognisable; only the
+/// value becomes `•••`.
 pub fn redact_cmdline(cmdline: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut mask_next = false;
@@ -189,8 +212,7 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             // `Authorization: Bearer <token>`: the scheme word
             // is not the credential — swallow it and keep
             // masking so the token after it is what is hidden.
-            let lower = token.to_ascii_lowercase();
-            if lower == "bearer" || lower == "basic" {
+            if is_auth_scheme(token) {
                 continue;
             }
             out.push("•••".to_string());
@@ -204,24 +226,45 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             continue;
         }
         if let Some((key, value)) = token.split_once('=') {
-            if key_is_secret(key) {
-                out.push(format!("{key}=•••"));
+            // A `/` in the key means this is a URL or path
+            // (`https://user:pass@host/?x-api-key=…`), not a
+            // flag/env assignment; the URL handler below masks
+            // its userinfo and query instead of only the part
+            // after the first `=`.
+            if !key.contains('/') && key_is_secret(key) {
                 // `--authorization=Bearer <token>`: the scheme
-                // word was the value; the credential follows.
-                let value = value.to_ascii_lowercase();
-                if value == "bearer" || value == "basic" {
+                // word is not the credential — keep it visible
+                // and mask the token that follows.
+                if is_auth_scheme(value) {
+                    out.push(format!("{key}={value}"));
                     mask_next = true;
+                } else {
+                    out.push(format!("{key}=•••"));
                 }
                 continue;
             }
         }
-        // `Authorization:Bearer` / `token:value` colon form.
+        // `Authorization:Bearer` / `x-api-key:value` colon
+        // form, and the `x-api-key: value` header form where
+        // the colon ends the token and the value is the next
+        // one.
         if let Some((key, value)) = token.split_once(':') {
-            if !key.contains('/') && key_is_secret(key) {
-                out.push(format!("{key}:•••"));
-                let value = value.to_ascii_lowercase();
-                if value == "bearer" || value == "basic" {
+            // `--header=Authorization:Bearer`: the credential
+            // name is the part after the last `=`.
+            let name = key.rsplit('=').next().unwrap_or(key);
+            if !key.contains('/') && key_is_secret(name) {
+                if is_auth_scheme(value) {
+                    // `Authorization:Bearer <token>`: keep the
+                    // scheme word, mask what follows.
+                    out.push(format!("{key}:{value}"));
                     mask_next = true;
+                } else if value.is_empty() {
+                    // `x-api-key: <value>`: the value is the
+                    // next token; it becomes the `•••`.
+                    out.push(format!("{key}:"));
+                    mask_next = true;
+                } else {
+                    out.push(format!("{key}:•••"));
                 }
                 continue;
             }
@@ -238,18 +281,56 @@ pub fn redact_cmdline(cmdline: &str) -> String {
     out.join(" ")
 }
 
-/// `scheme://user:pass@host/path` → `scheme://user:•••@host/path`.
+/// `scheme://user:pass@host/path` → `scheme://user:•••@host/path`,
+/// plus credential-named query parameters in the tail.
+///
+/// The authority ends at the first `/`, `?` or `#`, and the
+/// userinfo within it ends at the *last* `@`: a password may
+/// itself contain `@` (raw or percent-encoded), so splitting
+/// on the first `@` would leak the tail of the password as
+/// part of the "host". Bounding the authority first also
+/// keeps an `@` or `:` in the path/query from being mistaken
+/// for userinfo. A username with no password is kept as-is.
 fn redact_url_userinfo(token: &str) -> String {
     let Some((scheme, rest)) = token.split_once("://") else {
         return token.to_string();
     };
-    let Some((userinfo, host)) = rest.split_once('@') else {
-        return token.to_string();
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let authority = match authority.rfind('@') {
+        Some(at) => {
+            let (userinfo, host) = authority.split_at(at);
+            match userinfo.split_once(':') {
+                // `host` still carries its leading `@`.
+                Some((user, _pass)) => format!("{user}:•••{host}"),
+                None => authority.to_string(),
+            }
+        }
+        None => authority.to_string(),
     };
-    match userinfo.split_once(':') {
-        Some((user, _pass)) => format!("{scheme}://{user}:•••@{host}"),
-        None => token.to_string(),
-    }
+    format!("{scheme}://{authority}{}", redact_url_query(tail))
+}
+
+/// Mask credential-named parameters in a URL tail's query
+/// string: `/path?token=abc&page=2#frag` →
+/// `/path?token=•••&page=2#frag`.
+fn redact_url_query(tail: &str) -> String {
+    let Some(query_start) = tail.find('?') else {
+        return tail.to_string();
+    };
+    let (before, rest) = tail.split_at(query_start + 1);
+    let (query, fragment) = match rest.find('#') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let masked: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _value)) if key_is_secret(key) => format!("{key}=•••"),
+            _ => pair.to_string(),
+        })
+        .collect();
+    format!("{before}{}{fragment}", masked.join("&"))
 }
 
 #[cfg(test)]
@@ -292,6 +373,95 @@ mod tests {
             "app --author=ada --output=/tmp/x"
         );
         assert_eq!(redact_cmdline(""), "");
+    }
+
+    #[test]
+    fn redacts_api_key_header_and_flag_forms() {
+        // Header forms: the value is the next token, or glued
+        // to the colon. `x-api-key` has no single segment equal
+        // to a marker, so this needs the contiguous-run match.
+        assert_eq!(
+            redact_cmdline("curl -H x-api-key: abc123 https://x.test"),
+            "curl -H x-api-key: ••• https://x.test"
+        );
+        assert_eq!(
+            redact_cmdline("curl -H X-Api-Key:abc123 https://x.test"),
+            "curl -H X-Api-Key:••• https://x.test"
+        );
+        // Flag and env forms with a prefix on the key name.
+        assert_eq!(
+            redact_cmdline("app --x-api-key=abc123 run"),
+            "app --x-api-key=••• run"
+        );
+        assert_eq!(
+            redact_cmdline("app --x-api-key abc123 run"),
+            "app --x-api-key ••• run"
+        );
+        assert_eq!(
+            redact_cmdline("env X_API_KEY=abc123 app"),
+            "env X_API_KEY=••• app"
+        );
+        assert_eq!(
+            redact_cmdline("app --ssh-private-key=hunter2 run"),
+            "app --ssh-private-key=••• run"
+        );
+        // Other header shapes whose value is the next token.
+        assert_eq!(
+            redact_cmdline("curl -H Cookie: session=abc123 https://x.test"),
+            "curl -H Cookie: ••• https://x.test"
+        );
+        assert_eq!(
+            redact_cmdline("curl -H Authorization: Token abc123 https://x.test"),
+            "curl -H Authorization: ••• https://x.test"
+        );
+        assert_eq!(
+            redact_cmdline("curl --header=Authorization:Bearer abc123 https://x.test"),
+            "curl --header=Authorization:Bearer ••• https://x.test"
+        );
+        // Lookalike non-credentials survive untouched.
+        assert_eq!(
+            redact_cmdline("app --tokenizer=bert --keyboard=us --api-version=2"),
+            "app --tokenizer=bert --keyboard=us --api-version=2"
+        );
+    }
+
+    #[test]
+    fn url_userinfo_uses_last_at_in_authority() {
+        // `@` inside the password: splitting on the first `@`
+        // would leak the `ss` tail as part of the host.
+        assert_eq!(
+            redact_cmdline("git clone https://user:p@ss@host/repo.git"),
+            "git clone https://user:•••@host/repo.git"
+        );
+        assert_eq!(
+            redact_cmdline("app https://user:p@ss@w0rd@host:8443/x"),
+            "app https://user:•••@host:8443/x"
+        );
+        // Percent-encoded `@`/`:` in the password.
+        assert_eq!(
+            redact_cmdline("app https://user:p%40ss%3Aword@host/x"),
+            "app https://user:•••@host/x"
+        );
+        // Username only, and `@`/`:` confined to the path or
+        // query, are not credentials and survive untouched.
+        assert_eq!(
+            redact_cmdline("git clone https://user@host/repo.git"),
+            "git clone https://user@host/repo.git"
+        );
+        assert_eq!(
+            redact_cmdline("app https://host/p:q@x https://host/repo@2"),
+            "app https://host/p:q@x https://host/repo@2"
+        );
+        // Credential-named query parameters are masked;
+        // ordinary parameters and the fragment survive.
+        assert_eq!(
+            redact_cmdline("app https://host/x?token=abc123&page=2#frag"),
+            "app https://host/x?token=•••&page=2#frag"
+        );
+        assert_eq!(
+            redact_cmdline("app https://user:p@ss@host/x?x-api-key=abc123"),
+            "app https://user:•••@host/x?x-api-key=•••"
+        );
     }
 
     #[cfg(unix)]

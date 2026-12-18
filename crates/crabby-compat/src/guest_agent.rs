@@ -278,7 +278,7 @@ fn check_drag_name(name: &str) -> Result<(), String> {
 /// titles/names, which are chrome and refuse them. A consumer
 /// rendering clipboard text must treat it as untrusted plain
 /// text, never as markup or a terminal stream.
-fn check_clipboard_payload(format: ClipboardFormat, data: &[u8]) -> Result<(), String> {
+pub(crate) fn check_clipboard_payload(format: ClipboardFormat, data: &[u8]) -> Result<(), String> {
     match format {
         ClipboardFormat::Text => {
             let text = std::str::from_utf8(data)

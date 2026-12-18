@@ -8,6 +8,6 @@ Exec=crabby-calendar %F
 Icon=crabby-calendar
 Terminal=false
 Categories=Office;Calendar;
-MimeType=text/calendar;
 Keywords=crabby;schedule;events;reminders;agenda;dates;appointments;ics;
 StartupNotify=true
+MimeType=text/calendar;

@@ -1,0 +1,582 @@
+//! Settings complete-OS depth: Advanced System Settings —
+//! environment variables editor model.
+//!
+//! The classic `sysdm.cpl (Advanced)` applet edits two scopes of
+//! environment variables: per-user and system-wide, user values
+//! shadowing system values of the same name. Crabby keeps
+//! environment in plain local config files; this module is the
+//! pure model an editor UI drives — validation, shadowing,
+//! `$VAR` expansion preview, PATH-list editing, and bounded
+//! text serialization. It performs no I/O and never mutates the
+//! process environment: applying a set is the integrator's job,
+//! through the normal confirmation-gated settings path, and a
+//! changed variable only takes effect for newly started
+//! processes (the model says so in its row descriptions).
+
+pub const MAX_VARS_PER_SCOPE: usize = 512;
+pub const MAX_NAME_LEN: usize = 128;
+pub const MAX_VALUE_LEN: usize = 4096;
+pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_EXPAND_DEPTH: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scope {
+    User,
+    System,
+}
+
+impl Scope {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Scope::User => "user",
+            Scope::System => "system",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Scope::User => "User variables",
+            Scope::System => "System variables",
+        }
+    }
+    pub fn from_slug(s: &str) -> Option<Scope> {
+        match s {
+            "user" => Some(Scope::User),
+            "system" => Some(Scope::System),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvVar {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnvError {
+    InvalidName(String),
+    ValueTooLong { name: String, len: usize },
+    ValueHasControl { name: String },
+    ScopeFull(Scope),
+    NotFound { scope: Scope, name: String },
+}
+
+impl std::fmt::Display for EnvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EnvError::InvalidName(n) => write!(f, "invalid variable name: {n:?}"),
+            EnvError::ValueTooLong { name, len } => {
+                write!(f, "value for {name} is {len} bytes (max {MAX_VALUE_LEN})")
+            }
+            EnvError::ValueHasControl { name } => {
+                write!(f, "value for {name} contains control characters")
+            }
+            EnvError::ScopeFull(s) => {
+                write!(
+                    f,
+                    "{} scope already holds {MAX_VARS_PER_SCOPE} variables",
+                    s.slug()
+                )
+            }
+            EnvError::NotFound { scope, name } => {
+                write!(f, "no {} variable named {name}", scope.slug())
+            }
+        }
+    }
+}
+impl std::error::Error for EnvError {}
+
+/// Portable variable name: `[A-Za-z_][A-Za-z0-9_]*`, bounded.
+/// Names are case-sensitive (POSIX semantics); the editor shows
+/// both scopes verbatim rather than folding case like Windows.
+pub fn valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    name.len() <= MAX_NAME_LEN && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn validate(name: &str, value: &str) -> Result<(), EnvError> {
+    if !valid_name(name) {
+        return Err(EnvError::InvalidName(name.to_string()));
+    }
+    if value.len() > MAX_VALUE_LEN {
+        return Err(EnvError::ValueTooLong {
+            name: name.to_string(),
+            len: value.len(),
+        });
+    }
+    if value.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(EnvError::ValueHasControl {
+            name: name.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// The two scopes. Each scope keeps insertion order for display;
+/// lookups are exact-name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EnvSet {
+    pub user: Vec<EnvVar>,
+    pub system: Vec<EnvVar>,
+}
+
+impl EnvSet {
+    fn scope_vars(&self, scope: Scope) -> &Vec<EnvVar> {
+        match scope {
+            Scope::User => &self.user,
+            Scope::System => &self.system,
+        }
+    }
+    fn scope_vars_mut(&mut self, scope: Scope) -> &mut Vec<EnvVar> {
+        match scope {
+            Scope::User => &mut self.user,
+            Scope::System => &mut self.system,
+        }
+    }
+
+    pub fn get_in(&self, scope: Scope, name: &str) -> Option<&str> {
+        self.scope_vars(scope)
+            .iter()
+            .find(|v| v.name == name)
+            .map(|v| v.value.as_str())
+    }
+
+    /// Effective value: user scope shadows system scope.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.get_in(Scope::User, name)
+            .or_else(|| self.get_in(Scope::System, name))
+    }
+
+    /// Which scope supplies the effective value, if any.
+    pub fn effective_scope(&self, name: &str) -> Option<Scope> {
+        if self.get_in(Scope::User, name).is_some() {
+            Some(Scope::User)
+        } else if self.get_in(Scope::System, name).is_some() {
+            Some(Scope::System)
+        } else {
+            None
+        }
+    }
+
+    pub fn set(&mut self, scope: Scope, name: &str, value: &str) -> Result<(), EnvError> {
+        validate(name, value)?;
+        let vars = self.scope_vars_mut(scope);
+        if let Some(v) = vars.iter_mut().find(|v| v.name == name) {
+            v.value = value.to_string();
+            return Ok(());
+        }
+        if vars.len() >= MAX_VARS_PER_SCOPE {
+            return Err(EnvError::ScopeFull(scope));
+        }
+        vars.push(EnvVar {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+        Ok(())
+    }
+
+    pub fn remove(&mut self, scope: Scope, name: &str) -> Result<EnvVar, EnvError> {
+        let vars = self.scope_vars_mut(scope);
+        match vars.iter().position(|v| v.name == name) {
+            Some(i) => Ok(vars.remove(i)),
+            None => Err(EnvError::NotFound {
+                scope,
+                name: name.to_string(),
+            }),
+        }
+    }
+
+    /// Merged effective view, sorted by name, with the supplying
+    /// scope — what a newly started process would inherit.
+    pub fn effective(&self) -> Vec<(String, String, Scope)> {
+        let mut names: Vec<&str> = self
+            .system
+            .iter()
+            .chain(self.user.iter())
+            .map(|v| v.name.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+            .into_iter()
+            .map(|n| {
+                let scope = self.effective_scope(n).expect("name came from a scope");
+                (
+                    n.to_string(),
+                    self.get(n).unwrap_or_default().to_string(),
+                    scope,
+                )
+            })
+            .collect()
+    }
+
+    /// Expand `$VAR` and `${VAR}` against the effective view.
+    /// Unknown names expand to empty (shell semantics) and are
+    /// reported so the editor can warn instead of silently
+    /// blanking. `$$` is a literal dollar. Recursion is depth-
+    /// capped; a self-referential variable stops expanding at
+    /// the cap and is reported as unresolved.
+    pub fn expand(&self, value: &str) -> Expansion {
+        let mut unresolved = Vec::new();
+        let text = self.expand_inner(value, 0, &mut unresolved);
+        unresolved.sort();
+        unresolved.dedup();
+        Expansion { text, unresolved }
+    }
+
+    fn expand_inner(&self, value: &str, depth: usize, unresolved: &mut Vec<String>) -> String {
+        let mut out = String::with_capacity(value.len());
+        let bytes = value.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'$' {
+                // Copy one UTF-8 char verbatim.
+                let ch_len = utf8_len(bytes[i]);
+                out.push_str(&value[i..i + ch_len]);
+                i += ch_len;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                out.push('$');
+                i += 2;
+                continue;
+            }
+            let (name, next) = if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                match value[i + 2..].find('}') {
+                    Some(end) => (&value[i + 2..i + 2 + end], i + 2 + end + 1),
+                    None => {
+                        out.push('$');
+                        i += 1;
+                        continue;
+                    }
+                }
+            } else {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end == start {
+                    out.push('$');
+                    i += 1;
+                    continue;
+                }
+                (&value[start..end], end)
+            };
+            if !valid_name(name) || depth >= MAX_EXPAND_DEPTH {
+                unresolved.push(name.to_string());
+            } else {
+                match self.get(name) {
+                    Some(v) => {
+                        let v = v.to_string();
+                        out.push_str(&self.expand_inner(&v, depth + 1, unresolved));
+                    }
+                    None => unresolved.push(name.to_string()),
+                }
+            }
+            i = next;
+        }
+        out
+    }
+
+    // -------------------------------------------------- PATH lists
+
+    /// Entries of a colon-separated list variable (PATH shape).
+    /// Empty entries are kept and flagged by [`Self::path_issues`]
+    /// because an empty entry means "current directory".
+    pub fn path_entries(&self, name: &str) -> Vec<String> {
+        match self.get(name) {
+            Some(v) if !v.is_empty() => v.split(':').map(str::to_string).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn path_issues(&self, name: &str) -> Vec<PathIssue> {
+        let entries = self.path_entries(name);
+        let mut issues = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            if e.is_empty() {
+                issues.push(PathIssue::EmptyEntry { index: i });
+            } else if !e.starts_with('/') && !e.starts_with('$') {
+                issues.push(PathIssue::RelativeEntry {
+                    index: i,
+                    entry: e.clone(),
+                });
+            }
+            if entries[..i].contains(e) && !e.is_empty() {
+                issues.push(PathIssue::DuplicateEntry {
+                    index: i,
+                    entry: e.clone(),
+                });
+            }
+        }
+        issues
+    }
+
+    /// Rewrite a list variable in one scope with duplicates and
+    /// empty entries removed, order preserved.
+    pub fn dedupe_path(&mut self, scope: Scope, name: &str) -> Result<usize, EnvError> {
+        let current = self
+            .get_in(scope, name)
+            .ok_or_else(|| EnvError::NotFound {
+                scope,
+                name: name.to_string(),
+            })?
+            .to_string();
+        let mut kept: Vec<&str> = Vec::new();
+        for e in current.split(':') {
+            if !e.is_empty() && !kept.contains(&e) {
+                kept.push(e);
+            }
+        }
+        let removed = current.split(':').count() - kept.len();
+        self.set(scope, name, &kept.join(":"))?;
+        Ok(removed)
+    }
+
+    // -------------------------------------------------- text form
+
+    /// `user.NAME=value` / `system.NAME=value` lines, `%`-escaped
+    /// so values survive round-trip byte-exact.
+    pub fn to_text(&self) -> String {
+        let mut lines = Vec::new();
+        for (scope, vars) in [(Scope::User, &self.user), (Scope::System, &self.system)] {
+            for v in vars {
+                lines.push(format!("{}.{}={}", scope.slug(), v.name, esc(&v.value)));
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// Bounded parse: oversize text is refused whole (never a
+    /// truncated prefix silently dropping variables); corrupt
+    /// lines are skipped and counted.
+    pub fn from_text(text: &str) -> Result<ParsedEnv, EnvError> {
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(EnvError::ValueTooLong {
+                name: "<env text>".into(),
+                len: text.len(),
+            });
+        }
+        let mut set = EnvSet::default();
+        let mut skipped = 0usize;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parsed = (|| {
+                let (key, value) = line.split_once('=')?;
+                let (scope, name) = key.split_once('.')?;
+                let scope = Scope::from_slug(scope)?;
+                Some((scope, name.to_string(), unesc(value)))
+            })();
+            match parsed {
+                Some((scope, name, value)) if set.set(scope, &name, &value).is_ok() => {}
+                _ => skipped += 1,
+            }
+        }
+        Ok(ParsedEnv { set, skipped })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expansion {
+    pub text: String,
+    pub unresolved: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathIssue {
+    EmptyEntry { index: usize },
+    RelativeEntry { index: usize, entry: String },
+    DuplicateEntry { index: usize, entry: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedEnv {
+    pub set: EnvSet,
+    pub skipped: usize,
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >> 5 == 0b110 {
+        2
+    } else if first >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D")
+        .replace('\t', "%09")
+}
+
+fn unesc(s: &str) -> String {
+    s.replace("%09", "\t")
+        .replace("%0D", "\r")
+        .replace("%0A", "\n")
+        .replace("%25", "%")
+}
+
+/// Editor preferences rendered as the Advanced page rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvSettings {
+    pub set: EnvSet,
+    /// Show the expanded value under each variable in the editor.
+    pub expand_preview: bool,
+    /// Show the system scope (admin-gated to edit).
+    pub show_system: bool,
+}
+
+impl Default for EnvSettings {
+    fn default() -> Self {
+        EnvSettings {
+            set: EnvSet::default(),
+            expand_preview: true,
+            show_system: true,
+        }
+    }
+}
+
+impl EnvSettings {
+    pub fn to_text(&self) -> String {
+        let mut lines = vec![
+            format!("env.expand_preview={}", self.expand_preview),
+            format!("env.show_system={}", self.show_system),
+        ];
+        let vars = self.set.to_text();
+        if !vars.is_empty() {
+            lines.push(vars);
+        }
+        lines.join("\n")
+    }
+
+    pub fn from_text(text: &str) -> EnvSettings {
+        let mut s = EnvSettings::default();
+        let mut var_lines = Vec::new();
+        for line in text.lines() {
+            match line.trim().split_once('=') {
+                Some(("env.expand_preview", v)) => s.expand_preview = v.trim() == "true",
+                Some(("env.show_system", v)) => s.show_system = v.trim() == "true",
+                _ => var_lines.push(line),
+            }
+        }
+        if let Ok(parsed) = EnvSet::from_text(&var_lines.join("\n")) {
+            s.set = parsed.set;
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> EnvSet {
+        let mut s = EnvSet::default();
+        s.set(Scope::System, "PATH", "/usr/bin:/bin").unwrap();
+        s.set(Scope::System, "HOME", "/home/user").unwrap();
+        s.set(Scope::User, "PATH", "/home/user/bin:$PATH").unwrap();
+        s.set(Scope::User, "EDITOR", "crabby-editor").unwrap();
+        s
+    }
+
+    #[test]
+    fn user_scope_shadows_system() {
+        let s = fixture();
+        assert_eq!(s.get("PATH"), Some("/home/user/bin:$PATH"));
+        assert_eq!(s.effective_scope("PATH"), Some(Scope::User));
+        assert_eq!(s.effective_scope("HOME"), Some(Scope::System));
+        assert_eq!(s.effective_scope("NOPE"), None);
+        let eff = s.effective();
+        assert_eq!(eff.len(), 3);
+        assert_eq!(eff[0].0, "EDITOR");
+    }
+
+    #[test]
+    fn validation_refuses_bad_names_and_values() {
+        let mut s = EnvSet::default();
+        assert!(matches!(
+            s.set(Scope::User, "1BAD", "x"),
+            Err(EnvError::InvalidName(_))
+        ));
+        assert!(matches!(
+            s.set(Scope::User, "HAS-DASH", "x"),
+            Err(EnvError::InvalidName(_))
+        ));
+        assert!(matches!(
+            s.set(Scope::User, "OK", "a\nb"),
+            Err(EnvError::ValueHasControl { .. })
+        ));
+        assert!(matches!(
+            s.set(Scope::User, "OK", &"x".repeat(MAX_VALUE_LEN + 1)),
+            Err(EnvError::ValueTooLong { .. })
+        ));
+        assert!(s.set(Scope::User, "_OK_1", "tab\tfine").is_ok());
+    }
+
+    #[test]
+    fn expansion_resolves_shadowing_and_reports_unknown() {
+        let s = fixture();
+        let e = s.expand("$HOME/bin:${EDITOR} $$ $MISSING");
+        assert_eq!(e.text, "/home/user/bin:crabby-editor $ ");
+        assert_eq!(e.unresolved, vec!["MISSING".to_string()]);
+        // Self-reference stops at the depth cap, reported.
+        let mut s2 = EnvSet::default();
+        s2.set(Scope::User, "LOOP", "$LOOP").unwrap();
+        let e2 = s2.expand("$LOOP");
+        assert_eq!(e2.unresolved, vec!["LOOP".to_string()]);
+    }
+
+    #[test]
+    fn path_issues_and_dedupe() {
+        let mut s = EnvSet::default();
+        s.set(Scope::User, "PATH", "/usr/bin::relative:/usr/bin:$HOME/bin")
+            .unwrap();
+        let issues = s.path_issues("PATH");
+        assert!(issues.contains(&PathIssue::EmptyEntry { index: 1 }));
+        assert!(issues
+            .iter()
+            .any(|i| matches!(i, PathIssue::RelativeEntry { .. })));
+        assert!(issues
+            .iter()
+            .any(|i| matches!(i, PathIssue::DuplicateEntry { .. })));
+        assert_eq!(s.dedupe_path(Scope::User, "PATH").unwrap(), 2);
+        assert_eq!(s.get("PATH"), Some("/usr/bin:relative:$HOME/bin"));
+    }
+
+    #[test]
+    fn text_round_trip_and_bounded_parse() {
+        let s = fixture();
+        let parsed = EnvSet::from_text(&s.to_text()).unwrap();
+        assert_eq!(parsed.set, s);
+        assert_eq!(parsed.skipped, 0);
+        let messy = EnvSet::from_text("user.OK=1\ngarbage\nfoo.BAR=2\nuser.1BAD=3\n").unwrap();
+        assert_eq!(messy.skipped, 3);
+        assert_eq!(messy.set.get("OK"), Some("1"));
+        assert!(EnvSet::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn settings_text_round_trip() {
+        let mut s = EnvSettings::default();
+        s.set = fixture();
+        s.expand_preview = false;
+        assert_eq!(EnvSettings::from_text(&s.to_text()), s);
+        assert!(!EnvSettings::default().to_text().is_empty());
+    }
+}

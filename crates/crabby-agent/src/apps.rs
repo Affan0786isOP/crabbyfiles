@@ -1012,6 +1012,45 @@ fn response_json(r: &AgentResponse) -> Json {
                 ),
             ),
         ]),
+        AgentResponse::TransferPlanned {
+            root,
+            dest,
+            plan,
+            files_scanned,
+            excluded_entries,
+            truncated,
+        } => Json::obj(vec![
+            ("root", Json::s(root.to_string_lossy())),
+            ("dest", Json::s(dest.to_string_lossy())),
+            ("can_execute", Json::Bool(plan.can_execute())),
+            (
+                "summary",
+                Json::obj(vec![
+                    ("candidates", Json::Num(plan.summary.candidates as f64)),
+                    ("actionable", Json::Num(plan.summary.actionable as f64)),
+                    ("blocked", Json::Num(plan.summary.blocked as f64)),
+                    ("excluded", Json::Num(plan.summary.excluded as f64)),
+                    ("total_bytes", Json::Num(plan.summary.total_bytes as f64)),
+                    (
+                        "bytes_to_write",
+                        Json::Num(plan.summary.bytes_to_write as f64),
+                    ),
+                    (
+                        "dirs_to_create",
+                        Json::Num(plan.summary.dirs_to_create as f64),
+                    ),
+                ]),
+            ),
+            ("files_scanned", Json::Num(*files_scanned as f64)),
+            ("excluded_entries", Json::Num(*excluded_entries as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            (
+                "note",
+                Json::s(
+                    "read-only transfer dry-run plan summary; nothing copied or created, actionable entries stay behind the host confirmation token",
+                ),
+            ),
+        ]),
         AgentResponse::StorageAnalyzed {
             root,
             files,
