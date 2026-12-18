@@ -331,7 +331,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   `guest-agent serve <socket-path>`): a 0600 Unix socket,
   existing path and symlinked parent components refused
   (same plain-parent guard on the virtiofsd socket and the
-  Looking Glass config dirs/temp path), frame length refused from the
+  Looking Glass config dirs/temp path; VM-spec validation
+  likewise refuses guest-agent/QMP/SPICE/TPM socket paths
+  under a symlinked parent component, so a spec cannot plan
+  clean and bind in a link target at run), frame length refused from the
   header before allocation, every frame session-validated,
   one best-effort `Error` frame on violation, message cap,
   socket removed on exit — proven against a fake guest over

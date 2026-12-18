@@ -409,6 +409,52 @@ fn parent_access_warnings(label: &str, path: &std::path::Path, v: &mut VmValidat
 #[cfg(not(unix))]
 fn parent_access_warnings(_label: &str, _path: &std::path::Path, _v: &mut VmValidation) {}
 
+/// Error when an existing parent component of a socket path is
+/// a symlink or a non-directory: QEMU/swtpm would bind the
+/// socket in the link target, not where the spelled path says,
+/// and the guest-agent bind and swtpm supervisor already refuse
+/// the same shape at execute — a spec must not plan clean and
+/// land elsewhere (or fail) at run. Missing components are not
+/// an error here; the missing-parent warnings cover those.
+/// macOS's canonical `/tmp`, `/var`, `/etc` links to
+/// `/private/*` are exempt, matching the executor guards.
+fn socket_parent_problem(label: &str, socket: &std::path::Path) -> Option<String> {
+    let parent = socket.parent()?;
+    for component in parent.ancestors() {
+        if component.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(component) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let canonical_ok = matches!(component.to_str(), Some("/tmp" | "/var" | "/etc"))
+                    && component.file_name().is_some_and(|name| {
+                        std::fs::canonicalize(component)
+                            .map(|c| c == std::path::Path::new("/private").join(name))
+                            .unwrap_or(false)
+                    });
+                if !canonical_ok {
+                    return Some(format!(
+                        "{label} socket parent {} passes through symlinked component {}; \
+                         the socket would bind in the link target — use a plain directory",
+                        parent.display(),
+                        component.display()
+                    ));
+                }
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Some(format!(
+                    "{label} socket parent {} passes through non-directory {}; \
+                     the socket cannot bind there",
+                    parent.display(),
+                    component.display()
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation {
     let mut v = VmValidation::default();
     if spec.name.trim().is_empty() {
@@ -492,6 +538,9 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
                  socket before launch"
             ));
         }
+        if let Some(e) = socket_parent_problem("guest-agent", socket) {
+            v.errors.push(e);
+        }
     }
     if let Some(socket) = &spec.qmp_socket {
         // Non-UTF-8 would be lossily mangled by display() in
@@ -566,6 +615,9 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
                 "a file already exists at the QMP socket path {shown}; QEMU \
                  may fail to bind or replace it — remove a stale socket first"
             ));
+        }
+        if let Some(e) = socket_parent_problem("QMP", socket) {
+            v.errors.push(e);
         }
     }
     let mut tags: Vec<&str> = Vec::new();
@@ -720,6 +772,9 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
                             .into(),
                     );
                 }
+                if let Some(e) = socket_parent_problem("SPICE", socket) {
+                    v.errors.push(e);
+                }
             }
         }
     }
@@ -777,6 +832,9 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
             ));
         }
         parent_access_warnings("TPM socket", socket, &mut v);
+        if let Some(e) = socket_parent_problem("TPM", socket) {
+            v.errors.push(e);
+        }
         if socket.exists() {
             v.warnings.push(format!(
                 "TPM socket {} already exists; a stale socket or a running swtpm would collide",
@@ -2332,5 +2390,47 @@ mod tests {
             assert!(!validate_vm_spec(&bad, &host()).is_ok());
             assert!(build_vm_plan(&bad, &host(), "qemu").is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_parent_symlink_refused_for_all_vm_sockets() {
+        // A symlinked parent component would land the bound
+        // socket in the link target; the guest-agent bind and
+        // swtpm supervisor already refuse this at execute, so
+        // spec validation refuses it at plan for every socket.
+        let base =
+            std::env::temp_dir().join(format!("crabby-vm-sock-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let victim = base.join("victim");
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::os::unix::fs::symlink(&victim, base.join("linked")).unwrap();
+        let linked_sock = base.join("linked").join("vm.sock");
+        let plain_sock = plain.join("vm.sock");
+
+        for set in [
+            (|s: &mut SeamlessVmSpec, p: PathBuf| s.guest_agent_socket = Some(p))
+                as fn(&mut SeamlessVmSpec, PathBuf),
+            |s: &mut SeamlessVmSpec, p: PathBuf| s.qmp_socket = Some(p),
+            |s: &mut SeamlessVmSpec, p: PathBuf| s.spice_socket = Some(p),
+            |s: &mut SeamlessVmSpec, p: PathBuf| s.tpm_socket = Some(p),
+        ] {
+            let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+            set(&mut spec, linked_sock.clone());
+            let v = validate_vm_spec(&spec, &host());
+            assert!(
+                v.errors.iter().any(|e| e.contains("symlinked component")),
+                "{v:?}"
+            );
+            assert!(build_vm_plan(&spec, &host(), "qemu").is_err());
+            // Same socket under a plain directory validates.
+            set(&mut spec, plain_sock.clone());
+            assert!(validate_vm_spec(&spec, &host()).is_ok());
+        }
+        // Nothing was created in the link target.
+        assert!(!victim.join("vm.sock").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
