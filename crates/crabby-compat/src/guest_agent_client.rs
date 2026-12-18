@@ -1478,4 +1478,178 @@ mod tests {
         drop(server);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn client_sends_file_to_host_verdict_and_receives_into_inbox() {
+        let path = temp_socket("filexfer");
+        let dir = path.parent().unwrap().to_path_buf();
+        let send_path = dir.join("guest.bin");
+        let guest_data: Vec<u8> = (0..5000u32).map(|i| (i % 241) as u8).collect();
+        std::fs::write(&send_path, &guest_data).unwrap();
+        let inbox = dir.join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        let host_data = b"from the host".to_vec();
+        let listener = UnixListener::bind(&path).unwrap();
+        let host_data_thread = host_data.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let _hello = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(&mut stream, &ack(caps::FILE_TRANSFER, 0)).unwrap();
+            // Guest offer -> accept, collect chunks to complete,
+            // confirm stored.
+            let offer = read_frame(&mut stream).unwrap().unwrap();
+            let (id, size, digest) = match offer {
+                AgentMessage::FileOffer {
+                    transfer_id,
+                    guest_to_host,
+                    name,
+                    size,
+                    sha256,
+                } => {
+                    assert!(guest_to_host);
+                    assert_eq!(name, "guest.bin");
+                    (transfer_id, size, sha256)
+                }
+                other => panic!("expected offer, got {}", other.describe()),
+            };
+            write_frame(
+                &mut stream,
+                &AgentMessage::FileAccept { transfer_id: id },
+            )
+            .unwrap();
+            let mut received = Vec::new();
+            loop {
+                match read_frame(&mut stream).unwrap().unwrap() {
+                    AgentMessage::FileChunk { offset, data, .. } => {
+                        assert_eq!(offset, received.len() as u64);
+                        received.extend_from_slice(&data);
+                    }
+                    AgentMessage::FileComplete { .. } => break,
+                    other => panic!("expected chunk/complete, got {}", other.describe()),
+                }
+            }
+            assert_eq!(received.len() as u64, size);
+            assert_eq!(crate::file_transfer::sha256(&received), digest);
+            write_frame(
+                &mut stream,
+                &AgentMessage::FileStored { transfer_id: id },
+            )
+            .unwrap();
+            // Now offer a host file; client must accept, store,
+            // and confirm.
+            write_frame(
+                &mut stream,
+                &AgentMessage::FileOffer {
+                    transfer_id: 77,
+                    guest_to_host: false,
+                    name: "host.txt".into(),
+                    size: host_data_thread.len() as u64,
+                    sha256: crate::file_transfer::sha256(&host_data_thread),
+                },
+            )
+            .unwrap();
+            match read_frame(&mut stream).unwrap().unwrap() {
+                AgentMessage::FileAccept { transfer_id: 77 } => {}
+                other => panic!("expected accept, got {}", other.describe()),
+            }
+            write_frame(
+                &mut stream,
+                &AgentMessage::FileChunk {
+                    transfer_id: 77,
+                    offset: 0,
+                    data: host_data_thread.clone(),
+                },
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &AgentMessage::FileComplete { transfer_id: 77 },
+            )
+            .unwrap();
+            match read_frame(&mut stream).unwrap().unwrap() {
+                AgentMessage::FileStored { transfer_id: 77 } => {}
+                other => panic!("expected stored, got {}", other.describe()),
+            }
+            write_frame(
+                &mut stream,
+                &AgentMessage::Shutdown {
+                    reason: "host done".into(),
+                },
+            )
+            .unwrap();
+            received
+        });
+        let report = run_client_with_files(
+            &path,
+            "crabby-guest-agent",
+            caps::FILE_TRANSFER,
+            &[],
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            &ClientFileOptions {
+                send_file: Some(send_path),
+                inbox: Some(inbox.clone()),
+                max_file_bytes: MAX_FILE_BYTES,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.files_sent, vec!["guest.bin".to_string()]);
+        assert_eq!(report.files_received, vec!["host.txt".to_string()]);
+        assert_eq!(std::fs::read(inbox.join("host.txt")).unwrap(), host_data);
+        let received = server.join().unwrap();
+        assert_eq!(received, guest_data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn client_host_abort_of_sent_file_is_an_error() {
+        let path = temp_socket("fileabort");
+        let dir = path.parent().unwrap().to_path_buf();
+        let send_path = dir.join("guest.bin");
+        std::fs::write(&send_path, b"data").unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let _hello = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(&mut stream, &ack(caps::FILE_TRANSFER, 0)).unwrap();
+            let offer = read_frame(&mut stream).unwrap().unwrap();
+            let id = match offer {
+                AgentMessage::FileOffer { transfer_id, .. } => transfer_id,
+                other => panic!("expected offer, got {}", other.describe()),
+            };
+            write_frame(
+                &mut stream,
+                &AgentMessage::FileAbort {
+                    transfer_id: id,
+                    reason: "inbox full".into(),
+                },
+            )
+            .unwrap();
+        });
+        let err = run_client_with_files(
+            &path,
+            "crabby-guest-agent",
+            caps::FILE_TRANSFER,
+            &[],
+            Duration::from_secs(5),
+            Duration::ZERO,
+            &ClientFileOptions {
+                send_file: Some(send_path),
+                inbox: None,
+                max_file_bytes: MAX_FILE_BYTES,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("host aborted"), "{err}");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

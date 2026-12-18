@@ -670,4 +670,208 @@ mod tests {
         assert!(path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-guest-transport-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn file_options(inbox: Option<PathBuf>, send_files: Vec<PathBuf>) -> ServeFileOptions {
+        ServeFileOptions {
+            policy: FileTransferPolicy::permissive(),
+            inbox,
+            send_files,
+        }
+    }
+
+    #[test]
+    fn guest_file_received_into_inbox_and_confirmed() {
+        let inbox = temp_dir("inbox");
+        let data = b"guest bytes over the wire".to_vec();
+        let inbound = stream(&[
+            hello(),
+            AgentMessage::FileOffer {
+                transfer_id: 1,
+                guest_to_host: true,
+                name: "note.txt".into(),
+                size: data.len() as u64,
+                sha256: crate::file_transfer::sha256(&data),
+            },
+            AgentMessage::FileChunk {
+                transfer_id: 1,
+                offset: 0,
+                data: data.clone(),
+            },
+            AgentMessage::FileComplete { transfer_id: 1 },
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let mut reader = Cursor::new(inbound);
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &file_options(Some(inbox.clone()), Vec::new()),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.files_received, vec!["note.txt".to_string()]);
+        assert_eq!(report.files_aborted, 0);
+        assert_eq!(std::fs::read(inbox.join("note.txt")).unwrap(), data);
+        let replies = crate::guest_agent::decode_stream(&writer).unwrap();
+        assert!(matches!(replies[0], AgentMessage::HelloAck { .. }));
+        assert!(matches!(
+            replies[1],
+            AgentMessage::FileAccept { transfer_id: 1 }
+        ));
+        assert!(matches!(
+            replies[2],
+            AgentMessage::FileStored { transfer_id: 1 }
+        ));
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    fn guest_file_aborted_without_inbox_or_on_digest_mismatch() {
+        let data = b"abc".to_vec();
+        let offer = AgentMessage::FileOffer {
+            transfer_id: 1,
+            guest_to_host: true,
+            name: "a.bin".into(),
+            size: 3,
+            sha256: crate::file_transfer::sha256(b"xyz"),
+        };
+        // No inbox: offer aborted, session continues to shutdown.
+        let inbound = stream(&[
+            hello(),
+            offer.clone(),
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let mut reader = Cursor::new(inbound);
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &file_options(None, Vec::new()),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.files_aborted, 1);
+        assert!(report.files_received.is_empty());
+        let replies = crate::guest_agent::decode_stream(&writer).unwrap();
+        assert!(matches!(
+            &replies[1],
+            AgentMessage::FileAbort { reason, .. } if reason.contains("no file inbox")
+        ));
+        // Digest mismatch: chunks accepted, complete rejected,
+        // nothing stored, session still clean.
+        let inbox = temp_dir("mismatch");
+        let inbound = stream(&[
+            hello(),
+            offer,
+            AgentMessage::FileChunk {
+                transfer_id: 1,
+                offset: 0,
+                data,
+            },
+            AgentMessage::FileComplete { transfer_id: 1 },
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let mut reader = Cursor::new(inbound);
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &file_options(Some(inbox.clone()), Vec::new()),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.files_aborted, 1);
+        assert!(report.clean_close);
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    fn host_file_offered_and_counted_sent_on_stored() {
+        let dir = temp_dir("send");
+        let path = dir.join("host.bin");
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        // Guest script: hello, accept the host offer (id starts
+        // at 0x8000_0000), confirm stored, shutdown. The host
+        // streams chunks between accept and stored; the stream
+        // fixture pre-scripts the replies in order.
+        let inbound = stream(&[
+            hello(),
+            AgentMessage::FileAccept {
+                transfer_id: 0x8000_0000,
+            },
+            AgentMessage::FileStored {
+                transfer_id: 0x8000_0000,
+            },
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let mut reader = Cursor::new(inbound);
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &file_options(None, vec![path]),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.files_sent, vec!["host.bin".to_string()]);
+        let frames = crate::guest_agent::decode_stream(&writer).unwrap();
+        // ack, offer, chunk(s), complete.
+        assert!(matches!(frames[0], AgentMessage::HelloAck { .. }));
+        match &frames[1] {
+            AgentMessage::FileOffer {
+                transfer_id,
+                guest_to_host,
+                name,
+                size,
+                sha256,
+            } => {
+                assert_eq!(*transfer_id, 0x8000_0000);
+                assert!(!guest_to_host);
+                assert_eq!(name, "host.bin");
+                assert_eq!(*size, data.len() as u64);
+                assert_eq!(*sha256, crate::file_transfer::sha256(&data));
+            }
+            other => panic!("expected offer, got {}", other.describe()),
+        }
+        let mut reassembled = Vec::new();
+        for frame in &frames[2..] {
+            if let AgentMessage::FileChunk { data, .. } = frame {
+                reassembled.extend_from_slice(data);
+            }
+        }
+        assert_eq!(reassembled, data);
+        assert!(matches!(
+            frames.last().unwrap(),
+            AgentMessage::FileComplete { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
