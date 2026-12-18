@@ -160,6 +160,9 @@ pub struct AgentApi {
     /// rollout bucketing. Empty = not configured (partial
     /// waves then fail closed for updates). Never transmitted.
     device_id: String,
+    /// Host-supplied persisted activity journal (read-only
+    /// here; the GUI/state layer records it).
+    journal: Vec<crate::JournalEntry>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
@@ -178,6 +181,7 @@ impl AgentApi {
             last_manifest_at: None,
             verified_manifest: None,
             device_id: String::new(),
+            journal: Vec::new(),
             permissions,
             audit: Vec::new(),
         }
@@ -197,6 +201,29 @@ impl AgentApi {
             String::new()
         };
         self
+    }
+
+    /// Supply the persisted activity journal for the `history`
+    /// read verb (bounded by the state layer already).
+    pub fn with_journal(mut self, journal: Vec<crate::JournalEntry>) -> Self {
+        self.journal = journal;
+        self
+    }
+
+    /// Recorded store activity, newest first, at most `limit`
+    /// (clamped to 512). Empty when the host supplied no journal
+    /// — never fabricated from preview state.
+    pub fn history(&self, limit: usize) -> Result<Vec<crate::JournalEntry>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        Ok(self
+            .journal
+            .iter()
+            .rev()
+            .take(limit.min(512))
+            .cloned()
+            .collect())
     }
 
     /// Why an *update* to `app_id` under `manifest` is deferred
@@ -566,6 +593,13 @@ impl AgentApi {
             mk(
                 "health",
                 "Aggregate store health: counts, manifest state, blockers",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "history",
+                "Recorded store activity journal, newest first (host-supplied)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
