@@ -276,7 +276,7 @@ impl AgentApi {
             .gallery
             .paths
             .iter()
-            .take(limit.clamp(1, MAX_RESULTS))
+            .take(limit.min(MAX_RESULTS))
             .enumerate()
             .map(|(i, p)| self.summary(i, p))
             .collect())
@@ -326,7 +326,7 @@ impl AgentApi {
         if tokens.len() > 16 {
             return Err("search query has too many tokens (16 max)".into());
         }
-        let limit = limit.clamp(1, MAX_RESULTS);
+        let limit = limit.min(MAX_RESULTS);
         let mut out = Vec::new();
         for (i, path) in self.gallery.paths.iter().enumerate() {
             // Match on the path text only; summary() stats the
@@ -385,8 +385,19 @@ impl AgentApi {
         now: i64,
     ) -> Result<MetadataReport, String> {
         let (_, path, name) = self.sensitive_path("read_metadata", index, now)?;
-        let prefix = safeio::read_prefix_bounded(&path, MAX_EXIF_PREFIX_BYTES, "image file")
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let prefix = match safeio::read_prefix_bounded(&path, MAX_EXIF_PREFIX_BYTES, "image file") {
+            Ok(prefix) => prefix,
+            Err(e) => {
+                self.log(
+                    now,
+                    "read_metadata",
+                    format!("XMP read of {name:?} failed"),
+                    false,
+                    "read-only",
+                );
+                return Err(format!("cannot read {}: {e}", path.display()));
+            }
+        };
         let metadata = xmp_metadata(&prefix);
         self.log(
             now,
@@ -415,10 +426,33 @@ impl AgentApi {
         now: i64,
     ) -> Result<AnalysisReport, String> {
         let (_, path, name) = self.sensitive_path("analyze_image", index, now)?;
-        let data = safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file")
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let data = match safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file") {
+            Ok(data) => data,
+            Err(e) => {
+                self.log(
+                    now,
+                    "analyze_image",
+                    format!("analysis of {name:?} failed"),
+                    false,
+                    "read-only",
+                );
+                return Err(format!("cannot read {}: {e}", path.display()));
+            }
+        };
         let format = format_name(&data);
-        let img = crate::decode_still(&data).map_err(|e| format!("cannot decode {name}: {e}"))?;
+        let img = match crate::decode_still(&data) {
+            Ok(img) => img,
+            Err(e) => {
+                self.log(
+                    now,
+                    "analyze_image",
+                    format!("analysis of {name:?} failed"),
+                    false,
+                    "read-only",
+                );
+                return Err(format!("cannot decode {name}: {e}"));
+            }
+        };
         let analysis = analyze(&img);
         self.log(
             now,
@@ -540,8 +574,19 @@ impl AgentApi {
         let Some(path) = self.gallery.paths.get(index).cloned() else {
             return Err(format!("no image with index {index}"));
         };
-        let prefix = safeio::read_prefix_bounded(&path, MAX_EXIF_PREFIX_BYTES, "image file")
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let prefix = match safeio::read_prefix_bounded(&path, MAX_EXIF_PREFIX_BYTES, "image file") {
+            Ok(prefix) => prefix,
+            Err(e) => {
+                self.log(
+                    now,
+                    "read_color_profile",
+                    format!("colour profile read of image {index} failed"),
+                    false,
+                    "read-only",
+                );
+                return Err(format!("cannot read {}: {e}", path.display()));
+            }
+        };
         let info = color_info(&prefix);
         self.log(
             now,
@@ -655,7 +700,19 @@ impl AgentApi {
             );
             return Err("favorites scope is not available to agents (GUI library only)".into());
         }
-        let dir = self.export_dir()?;
+        let dir = match self.export_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.log(
+                    now,
+                    "batch_export",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         let paths: Vec<std::path::PathBuf> = if settings.scope == BatchScope::Keepers {
             let scan = scan_paths(&self.gallery.paths, DEFAULT_MAX_DISTANCE);
             let non = scan.non_keepers();
@@ -693,7 +750,19 @@ impl AgentApi {
         now: i64,
     ) -> Result<std::path::PathBuf, String> {
         self.always_confirm_gate("contact_sheet", confirmed, now)?;
-        let dir = self.export_dir()?;
+        let dir = match self.export_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.log(
+                    now,
+                    "contact_sheet",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         let mut entries = Vec::new();
         for path in self.gallery.paths.iter().take(120) {
             if let Ok(img) = load_for_export(path) {
@@ -705,11 +774,31 @@ impl AgentApi {
                 ));
             }
         }
-        let out = write_contact_sheet(&entries, &dir, &settings.clamped())?;
+        let out = match write_contact_sheet(&entries, &dir, &settings.clamped()) {
+            Ok(out) => out,
+            Err(e) => {
+                self.log(
+                    now,
+                    "contact_sheet",
+                    format!("contact sheet failed: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         self.log(
             now,
             "contact_sheet",
-            format!("contact sheet of {} photos written", entries.len()),
+            format!(
+                "contact sheet of {} photos written{}",
+                entries.len(),
+                if self.gallery.paths.len() > 120 {
+                    format!(" (first 120 of {})", self.gallery.paths.len())
+                } else {
+                    String::new()
+                }
+            ),
             true,
             "delete the contact sheet to undo",
         );
@@ -1347,13 +1436,43 @@ impl AgentApi {
         };
         let stack = stack.clamped();
         let sidecar = Self::sidecar_path(&path);
-        let previous_sidecar = safeio::read_text_bounded_nofollow(
+        // No-clobber: a present-but-corrupt/oversized/symlinked
+        // sidecar is preserved and the edit refused. The old
+        // `.ok()` turned it into "no previous sidecar", so an
+        // identity edit deleted it and undo could not restore
+        // what was never read.
+        let previous_sidecar = match safeio::read_text_bounded_nofollow(
             &sidecar,
             safeio::MAX_EDIT_SIDECAR_BYTES,
             "edit sidecar",
-        )
-        .ok();
-        let applied_sidecar = if stack.is_identity() {
+        ) {
+            Ok(text) => {
+                if EditStack::from_sidecar(&text).is_none() {
+                    return Err(refuse(
+                        self,
+                        format!("refused edit of image {index}: existing sidecar corrupt"),
+                        "existing edit sidecar is corrupt/unsupported and was preserved".into(),
+                    ));
+                }
+                Some(text)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(refuse(
+                    self,
+                    format!("refused edit of image {index}: existing sidecar unreadable"),
+                    format!("existing edit sidecar unreadable and was preserved: {e}"),
+                ));
+            }
+        };
+        // The GUI's filter rides in the same sidecar; an agent
+        // stack edit must not silently drop it.
+        let filter_line = previous_sidecar.as_ref().and_then(|text| {
+            text.lines()
+                .find(|l| l.starts_with("filter "))
+                .map(|l| l.to_string())
+        });
+        let applied_sidecar = if stack.is_identity() && filter_line.is_none() {
             match std::fs::remove_file(&sidecar) {
                 Ok(()) => None,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1366,7 +1485,11 @@ impl AgentApi {
                 }
             }
         } else {
-            let text = stack.to_sidecar();
+            let mut text = stack.to_sidecar();
+            if let Some(filter_line) = &filter_line {
+                text.push_str(filter_line);
+                text.push('\n');
+            }
             if let Err(e) = safeio::write_edit_sidecar_atomic(&sidecar, &text) {
                 return Err(refuse(
                     self,
@@ -1450,16 +1573,46 @@ impl AgentApi {
             );
             return Err("sidecar text exceeds the edit-sidecar cap".into());
         }
+        // Caller-supplied texts must be structurally valid
+        // sidecars; restoring arbitrary text would persist a
+        // file the next load rejects (and then blocks on).
+        for text in [expected, previous].into_iter().flatten() {
+            if EditStack::from_sidecar(text).is_none() {
+                self.log(
+                    now,
+                    "edit_image",
+                    format!("refused edit undo of image {index}: invalid sidecar text"),
+                    false,
+                    "no state changed",
+                );
+                return Err("sidecar text is not a valid edit sidecar".into());
+            }
+        }
         let Some(path) = self.gallery.paths.get(index).cloned() else {
             return Err(format!("no image with index {index}"));
         };
         let sidecar = Self::sidecar_path(&path);
-        let current = safeio::read_text_bounded_nofollow(
+        // Unreadable current sidecar is not "absent": refusing
+        // here keeps an oversized/symlinked file from being
+        // clobbered by an undo expecting None.
+        let current = match safeio::read_text_bounded_nofollow(
             &sidecar,
             safeio::MAX_EDIT_SIDECAR_BYTES,
             "edit sidecar",
-        )
-        .ok();
+        ) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                self.log(
+                    now,
+                    "edit_image",
+                    format!("refused edit undo of image {index}: sidecar unreadable"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("edit sidecar unreadable and was preserved: {e}"));
+            }
+        };
         if current.as_deref() != expected {
             self.log(
                 now,
@@ -1892,6 +2045,37 @@ mod tests {
             api.copy_path_to_clipboard(0, true, now).unwrap(),
             photo.display().to_string()
         );
+        // Corrupt existing sidecar: edit (even identity) and
+        // undo refuse, file preserved byte-for-byte.
+        std::fs::write(&sidecar, "crabby-edit 99\nbrightness 0.5\n").unwrap();
+        assert!(api.edit_image(0, stack, true, now).is_err());
+        assert!(api.edit_image(0, EditStack::default(), true, now).is_err());
+        assert!(api.restore_edit(0, None, None, true, now).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).unwrap(),
+            "crabby-edit 99\nbrightness 0.5\n"
+        );
+        // GUI filter line survives an agent stack edit, and an
+        // identity stack keeps a filter-only sidecar.
+        std::fs::write(&sidecar, "crabby-edit 1\nbrightness 0.1000\nfilter Blur\n").unwrap();
+        let outcome = api.edit_image(0, stack, true, now).unwrap();
+        assert!(
+            outcome
+                .applied_sidecar
+                .as_deref()
+                .is_some_and(|t| t.contains("filter Blur")),
+            "{:?}",
+            outcome.applied_sidecar
+        );
+        let reset = api.edit_image(0, EditStack::default(), true, now).unwrap();
+        assert!(
+            reset
+                .applied_sidecar
+                .as_deref()
+                .is_some_and(|t| t.contains("filter Blur")),
+            "filter-only sidecar kept"
+        );
+        assert!(sidecar.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
     #[test]

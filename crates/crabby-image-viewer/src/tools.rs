@@ -321,13 +321,55 @@ impl DismissedGroups {
     }
 
     pub fn load(path: &Path) -> Self {
-        safeio::read_text_bounded_nofollow(
+        Self::load_checked(path).unwrap_or_default()
+    }
+
+    /// Strict load (Leap-5): a missing file is empty, but a
+    /// present-yet-corrupt/oversized/symlinked sidecar is an
+    /// error the caller must surface and must not overwrite —
+    /// the tolerant load turned it into "no dismissals" and
+    /// the next dismissal clobbered every prior one.
+    pub fn load_checked(path: &Path) -> Result<Self, String> {
+        match safeio::read_text_bounded_nofollow(
             path,
             safeio::MAX_LIBRARY_SIDECAR_BYTES,
             "duplicates sidecar",
-        )
-        .map(|t| Self::from_text(&t))
-        .unwrap_or_default()
+        ) {
+            Ok(text) => Self::from_text_checked(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("duplicates sidecar: {e}")),
+        }
+    }
+
+    /// Structural validation mirroring [`Self::to_text`]:
+    /// exact header, only `dismissed <16 lowercase hex>` lines,
+    /// no duplicates, within the signature cap.
+    pub fn from_text_checked(text: &str) -> Result<Self, String> {
+        let mut lines = text.lines();
+        match lines.next() {
+            Some("# Crabby Image Viewer dismissed duplicate groups") => {}
+            _ => return Err("duplicates sidecar: bad header".into()),
+        }
+        let mut signatures = BTreeSet::new();
+        for line in lines {
+            let sig = line
+                .strip_prefix("dismissed ")
+                .ok_or("duplicates sidecar: unknown record")?;
+            if sig.len() != 16
+                || !sig
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+            {
+                return Err("duplicates sidecar: bad signature".into());
+            }
+            if !signatures.insert(sig.to_string()) {
+                return Err("duplicates sidecar: duplicate signature".into());
+            }
+            if signatures.len() > MAX_DISMISSED_GROUPS {
+                return Err("duplicates sidecar: too many signatures".into());
+            }
+        }
+        Ok(Self { signatures })
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -469,22 +511,41 @@ pub fn load_for_export(path: &Path) -> Result<Image, String> {
         _ => img,
     };
     let sidecar = format!("{}.crabbyedit", path.display());
-    if let Ok(text) = safeio::read_text_bounded_nofollow(
+    match safeio::read_text_bounded_nofollow(
         Path::new(&sidecar),
         safeio::MAX_EDIT_SIDECAR_BYTES,
         "edit sidecar",
     ) {
-        if let Some(stack) = EditStack::from_sidecar(&text) {
-            let filter = text
+        Ok(text) => {
+            // A present-but-corrupt sidecar must fail this
+            // photo by name: silently exporting the unedited
+            // original would claim an edit that never applied.
+            let stack = EditStack::from_sidecar(&text).ok_or_else(|| {
+                format!("{}: edit sidecar is corrupt/unsupported", path.display())
+            })?;
+            let filter = match text
                 .lines()
                 .find_map(|l| l.strip_prefix("filter "))
-                .map(filter_from_label)
-                .unwrap_or(Filter::None);
+                .map(|label| label.trim())
+            {
+                None => Filter::None,
+                Some(label) => {
+                    let filter = filter_from_label(label);
+                    if filter.is_none() && label != "None" {
+                        return Err(format!(
+                            "{}: edit sidecar names unknown filter {label:?}",
+                            path.display()
+                        ));
+                    }
+                    filter
+                }
+            };
             let edited = stack.render(&img);
-            return Ok(crate::filters::apply_filter(&edited, filter));
+            Ok(crate::filters::apply_filter(&edited, filter))
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(img),
+        Err(e) => Err(format!("{}: edit sidecar unreadable: {e}", path.display())),
     }
-    Ok(img)
 }
 
 /// Facts for one file (decode + hash of the raw bytes).
@@ -534,6 +595,13 @@ impl DuplicateScan {
 
 pub fn scan_paths(paths: &[PathBuf], max_distance: u32) -> DuplicateScan {
     let mut scan = DuplicateScan::default();
+    if paths.len() > MAX_TOOL_PHOTOS {
+        scan.failures.push(format!(
+            "scan cap: {} photo(s) skipped ({} per scan max)",
+            paths.len() - MAX_TOOL_PHOTOS,
+            MAX_TOOL_PHOTOS
+        ));
+    }
     let total = paths.len().min(MAX_TOOL_PHOTOS);
     let (mut bytes_seen, mut pixels_seen) = (0u64, 0u64);
     for (index, path) in paths.iter().take(MAX_TOOL_PHOTOS).enumerate() {
@@ -643,6 +711,13 @@ fn export_batch_budgeted(
 ) -> BatchReport {
     let settings = settings.clamped();
     let mut report = BatchReport::default();
+    if entries.len() > MAX_TOOL_PHOTOS {
+        report.failures.push(format!(
+            "export cap: {} photo(s) skipped ({} per batch max)",
+            entries.len() - MAX_TOOL_PHOTOS,
+            MAX_TOOL_PHOTOS
+        ));
+    }
     for (name, img) in entries.iter().take(MAX_TOOL_PHOTOS) {
         let resized = if settings.max_dim > 0
             && (img.width > settings.max_dim || img.height > settings.max_dim)
@@ -693,6 +768,13 @@ pub fn export_batch_paths(
     settings: &BatchSettings,
 ) -> BatchReport {
     let mut report = BatchReport::default();
+    if paths.len() > MAX_TOOL_PHOTOS {
+        report.failures.push(format!(
+            "export cap: {} photo(s) skipped ({} per batch max)",
+            paths.len() - MAX_TOOL_PHOTOS,
+            MAX_TOOL_PHOTOS
+        ));
+    }
     let mut written_total = 0u64;
     for path in paths.iter().take(MAX_TOOL_PHOTOS) {
         match load_for_export(path) {
@@ -920,6 +1002,18 @@ mod tests {
                 .len(),
             1
         );
+        // Strict load rejects what the tolerant one skips.
+        for bad in [
+            "dismissed 0123456789abcdef\n",
+            "# Crabby Image Viewer dismissed duplicate groups\ndismissed nope\n",
+            "# Crabby Image Viewer dismissed duplicate groups\ndismissed 0123456789ABCDEF\n",
+            "# Crabby Image Viewer dismissed duplicate groups\ndismissed 0123456789abcdef\ndismissed 0123456789abcdef\n",
+            "# Crabby Image Viewer dismissed duplicate groups\n\n",
+            "",
+        ] {
+            assert!(DismissedGroups::from_text_checked(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(DismissedGroups::from_text_checked(&d.to_text()).unwrap(), d);
     }
 
     #[test]

@@ -99,9 +99,13 @@ fn luma_grid(img: &Image, gw: u32, gh: u32) -> Vec<f32> {
     out
 }
 
+fn pixels_match_dims(img: &Image) -> bool {
+    img.pixels.len() as u64 == img.width as u64 * img.height as u64
+}
+
 /// 64-bit dHash: horizontal gradient of a 9x8 luma grid.
 pub fn dhash(img: &Image) -> u64 {
-    if img.width == 0 || img.height == 0 {
+    if img.width == 0 || img.height == 0 || !pixels_match_dims(img) {
         return 0;
     }
     let grid = luma_grid(img, 9, 8);
@@ -119,7 +123,7 @@ pub fn dhash(img: &Image) -> u64 {
 
 /// 64-bit aHash: 8x8 luma grid thresholded at its mean.
 pub fn ahash(img: &Image) -> u64 {
-    if img.width == 0 || img.height == 0 {
+    if img.width == 0 || img.height == 0 || !pixels_match_dims(img) {
         return 0;
     }
     let grid = luma_grid(img, 8, 8);
@@ -155,6 +159,9 @@ pub fn similarity_label(distance: u32) -> &'static str {
 /// 2+ are returned, each sorted, groups ordered by first id.
 /// Input is capped by the caller; this is O(n^2) pairwise.
 pub fn duplicate_groups(ids_hashes: &[(u64, u64)], max_distance: u32) -> Vec<Vec<u64>> {
+    // O(n^2) pairwise: enforce the cap here, not just in
+    // callers, so a direct call cannot force unbounded work.
+    let ids_hashes = &ids_hashes[..ids_hashes.len().min(5_000)];
     let n = ids_hashes.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -219,7 +226,7 @@ pub fn exposure_label(mean_luma: f32, clipped_black: f32, clipped_white: f32) ->
 /// Full aggregate analysis of one decoded image.
 pub fn analyze(img: &Image) -> ImageAnalysis {
     let (w, h) = (img.width, img.height);
-    if w == 0 || h == 0 || img.pixels.is_empty() {
+    if w == 0 || h == 0 || img.pixels.is_empty() || !pixels_match_dims(img) {
         return ImageAnalysis {
             width: w,
             height: h,

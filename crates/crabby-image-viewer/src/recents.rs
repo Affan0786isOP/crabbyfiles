@@ -30,6 +30,7 @@ impl Recents {
                 match c {
                     '\\' => out.push_str("\\\\"),
                     '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
                     c => out.push(c),
                 }
             }
@@ -41,8 +42,11 @@ impl Recents {
     pub fn from_text(text: &str) -> Self {
         let mut r = Recents::default();
         for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            // No trimming and no comment skipping beyond the
+            // exact header: a path may legitimately start with
+            // '#' or carry leading/trailing spaces, and the old
+            // trim/'#' skip silently dropped such recents.
+            if line.is_empty() || line == "# Crabby Image Viewer recent photos" {
                 continue;
             }
             let mut s = String::new();
@@ -51,6 +55,7 @@ impl Recents {
                 if c == '\\' {
                     match chars.next() {
                         Some('n') => s.push('\n'),
+                        Some('r') => s.push('\r'),
                         Some(other) => s.push(other),
                         None => s.push('\\'),
                     }
@@ -99,8 +104,7 @@ pub fn default_recents_path() -> Option<PathBuf> {
             return Some(PathBuf::from(p));
         }
     }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".config/crabby/image-viewer-recents.txt"))
+    crate::safeio::home_config_path("image-viewer-recents.txt")
 }
 
 #[cfg(test)]
@@ -129,5 +133,11 @@ mod tests {
         let back = Recents::from_text(&r.to_text());
         assert_eq!(back.paths, r.paths);
         assert_eq!(back.paths[0], weird);
+        // Leading '#', surrounding spaces and CR survive too.
+        let mut r2 = Recents::default();
+        for p in ["#hashtag.jpg", " spaced .jpg", "/photos/cr\r.jpg"] {
+            r2.record(PathBuf::from(p));
+        }
+        assert_eq!(Recents::from_text(&r2.to_text()).paths, r2.paths);
     }
 }

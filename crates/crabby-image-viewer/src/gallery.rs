@@ -91,6 +91,20 @@ pub const MAX_DIR_ENTRIES: usize = 100_000;
 /// surface truncation honestly in status. Unreadable entries
 /// are skipped, never fatal.
 pub fn scan_dir_capped(dir: &Path) -> (Vec<PathBuf>, bool) {
+    let (mut out, mut truncated) = scan_dir_sorted(dir);
+    if out.len() > MAX_GALLERY {
+        truncated = true;
+        out.truncate(MAX_GALLERY);
+    }
+    (out, truncated)
+}
+
+/// All images in `dir`, naturally sorted, bounded by the
+/// examined-entry cap. Collect-then-sort-then-truncate (in
+/// the caller) keeps the capped gallery deterministic: the
+/// old cap-while-iterating kept an arbitrary filesystem-order
+/// subset of a large folder.
+fn scan_dir_sorted(dir: &Path) -> (Vec<PathBuf>, bool) {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut truncated = false;
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -102,10 +116,6 @@ pub fn scan_dir_capped(dir: &Path) -> (Vec<PathBuf>, bool) {
             let Ok(entry) = entry else { continue };
             let p = entry.path();
             if p.is_file() && is_image_path(&p) {
-                if out.len() >= MAX_GALLERY {
-                    truncated = true;
-                    break;
-                }
                 out.push(p);
             }
         }
@@ -138,14 +148,14 @@ pub fn scan_gallery_capped(target: &Path) -> (Vec<PathBuf>, usize, bool) {
     }
     if target.is_file() {
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        let (mut paths, truncated) = scan_dir_capped(parent);
+        let (mut paths, mut truncated) = scan_dir_sorted(parent);
         let canon = target
             .canonicalize()
             .unwrap_or_else(|_| target.to_path_buf());
-        let index = match paths
+        let found = paths
             .iter()
-            .position(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == canon)
-        {
+            .position(|p| p == target || p.canonicalize().unwrap_or_else(|_| p.clone()) == canon);
+        let index = match found {
             Some(i) => i,
             None => {
                 paths.push(target.to_path_buf());
@@ -153,6 +163,18 @@ pub fn scan_gallery_capped(target: &Path) -> (Vec<PathBuf>, usize, bool) {
                 paths.iter().position(|p| p == target).unwrap_or(0)
             }
         };
+        if paths.len() > MAX_GALLERY {
+            truncated = true;
+            if index >= MAX_GALLERY {
+                // The explicitly opened file is never dropped
+                // by the cap: it takes the last slot.
+                let target_path = paths[index].clone();
+                paths.truncate(MAX_GALLERY - 1);
+                paths.push(target_path);
+                return (paths, MAX_GALLERY - 1, truncated);
+            }
+            paths.truncate(MAX_GALLERY);
+        }
         return (paths, index, truncated);
     }
     (Vec::new(), 0, false)
