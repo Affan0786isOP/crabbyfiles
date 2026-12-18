@@ -912,6 +912,47 @@ def test_workflow_paths():
         "workflow path pin catches missing path + dead glob")
 
 
+REQUIRED_IGNORES = [".env", ".env.*", "*.p12", "*.pfx",
+                    "*.keystore", "*.jks"]
+KEY_LIKE_RE = re.compile(
+    r"(^|/)\.env($|\.)|\.(pem|key|p12|pfx|keystore|jks)$")
+
+
+def gitignore_problems(ignore_text, tracked):
+    """Secret-hygiene pin: .gitignore must keep env files and
+    signing keystores out, and the only tracked key-like files
+    may be test fixtures (the tls-rustls prototype's). A real
+    private key committed anywhere else fails here."""
+    patterns = {line.strip() for line in ignore_text.splitlines()
+                if line.strip() and not line.startswith("#")}
+    problems = [f".gitignore missing {p}"
+                for p in REQUIRED_IGNORES if p not in patterns]
+    for path in tracked:
+        if KEY_LIKE_RE.search(path) and \
+                "/tests/fixtures/" not in f"/{path}":
+            problems.append(f"tracked key-like file outside "
+                            f"tests/fixtures: {path}")
+    return problems
+
+
+def test_gitignore_secrets():
+    tracked = run(["git", "ls-files"]).stdout.splitlines()
+    check(bool(tracked), "git ls-files lists tracked files")
+    problems = gitignore_problems(
+        (ROOT / ".gitignore").read_text(), tracked)
+    check(not problems,
+          "gitignore secret patterns present; tracked key-like "
+          "files only under tests/fixtures"
+          + (f" ({'; '.join(problems)})" if problems else ""))
+    # The guard itself: a dropped pattern and a stray key fail.
+    fixture = gitignore_problems(
+        ".env\n", ["tools/signing/release.key",
+                   "crates/x/tests/fixtures/ca.pem"])
+    check(len(fixture) == 6,
+          "gitignore pin catches dropped patterns + stray key "
+          f"(got {len(fixture)} problems)")
+
+
 def main():
     rows = catalog()
     check(len(rows) == 40, f"catalog has 40 rows (got {len(rows)})")
@@ -920,6 +961,7 @@ def main():
         test_checker(rows, tmp)
         test_workflow_wiring()
         test_workflow_paths()
+        test_gitignore_secrets()
         test_linux(rows, tmp)
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)

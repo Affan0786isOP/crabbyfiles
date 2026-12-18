@@ -76,6 +76,7 @@ on:
       - "crates/tls-rustls/Cargo.lock"
       - ".github/workflows/ci.yml"
       - "docs/DEPENDENCY_AUDIT.md"
+      - ".gitignore"
   pull_request:
     paths:
       - "packaging/**"
@@ -111,6 +112,7 @@ on:
       - "crates/tls-rustls/Cargo.lock"
       - ".github/workflows/ci.yml"
       - "docs/DEPENDENCY_AUDIT.md"
+      - ".gitignore"
   workflow_dispatch:
     inputs:
       full_installer:
