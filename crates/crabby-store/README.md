@@ -347,6 +347,34 @@ installed. This drives the verified state machine like
 single installs; on-disk staging stays with the GUI/CLI
 verified-download path, and bus registration is still owed.
 
+## Dependency-aware uninstall (Leap-22)
+
+`deps::plan_uninstall` is the mirror of resolution:
+removing an app that installed dependents require (plain
+signed/caller `depends:` or ranged `required`) blocks with
+each dependent named, unless the caller opts into cascade,
+which pulls dependents in transitively. Removal order is
+dependents first (alphabetical tie-break); a dependency
+cycle inside the removal set, a duplicate request, and a
+not-installed request block. Orphaned dependencies (nothing
+remaining requires them) are named in `kept_orphans` and
+only removed with explicit opt-in, iterated so removing an
+orphan can orphan its own requirements; recommended/
+optional relations a remaining app holds on a removed app
+warn instead of blocking. Agent facade `uninstall_plan`
+(read-only) and `uninstall_batch` (control + confirmation,
+whole batch preflighted against catalog + installed
+versions before anything is removed, dependents-first
+execution); single `uninstall` now refuses while installed
+dependents require the app when a verified manifest is
+loaded, and the GUI detail uninstall refuses the same way
+with the dependents named. CLI `--uninstall-plan --request
+<app-id>... [--cascade-dependents] [--remove-orphans]`
+reuses the `--depends`/`--range-depends`/`--manifest-file`/
+`--installed` inputs and is plan-only. Bus registration is
+still owed; on-disk artifact removal stays with the GUI
+verified path, the agent drives the state machine.
+
 ## Tests
 
 ```sh

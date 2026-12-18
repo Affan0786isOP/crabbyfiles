@@ -46,6 +46,10 @@ pub struct JobDraft {
     pub retention: Retention,
     pub enabled: bool,
     pub excludes: Vec<String>,
+    /// Orchestration settings carried through edits (Leap-22);
+    /// the GUI does not edit them yet, but an edit must never
+    /// silently drop dependencies configured in the jobs file.
+    pub orchestration: crate::orchestration::JobOrchestration,
 }
 
 impl Default for JobDraft {
@@ -59,6 +63,7 @@ impl Default for JobDraft {
             retention: Retention::default(),
             enabled: true,
             excludes: vec!["*.tmp".into(), ".DS_Store".into()],
+            orchestration: Default::default(),
         }
     }
 }
@@ -74,6 +79,7 @@ impl JobDraft {
             retention: job.retention,
             enabled: job.enabled,
             excludes: job.excludes.clone(),
+            orchestration: job.orchestration.clone(),
         }
     }
 
@@ -113,6 +119,7 @@ impl JobDraft {
             retention: self.retention,
             enabled: self.enabled,
             excludes: self.excludes.clone(),
+            orchestration: self.orchestration.clone(),
         };
         job.validate()?;
         Ok(job)

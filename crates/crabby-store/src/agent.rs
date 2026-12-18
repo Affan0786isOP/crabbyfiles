@@ -40,8 +40,9 @@ use std::path::Path;
 
 use crate::channels::{Channel, UpdatePolicy, VersionHistory};
 use crate::deps::{
-    merge_ranged_relations, merge_relations, relations_from_manifest, resolve_install_full,
-    signed_install_blockers, AppRelations, FullResolutionPlan, ResolutionPlan,
+    merge_ranged_relations, merge_relations, plan_uninstall, relations_from_manifest,
+    resolve_install_full, signed_install_blockers, AppRelations, FullResolutionPlan,
+    ResolutionPlan, UninstallPlan, UninstallPolicy,
 };
 use crate::entitlement::{
     plan_update_access, resolve_channel, ChannelOffer, ChannelResolution, UpdateAccessInput,
@@ -204,6 +205,25 @@ impl BatchInstallReport {
             self.total_bytes,
             self.already_satisfied.len(),
             self.plan.skipped.len()
+        )
+    }
+}
+
+/// Result of a batch uninstall (Leap-22).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchUninstallReport {
+    pub plan: UninstallPlan,
+    /// (app_id, version) actually removed, in removal order.
+    pub removed: Vec<(String, String)>,
+}
+
+impl BatchUninstallReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "batch uninstall: {} removed, {} warning(s), {} orphan(s) kept",
+            self.removed.len(),
+            self.plan.warnings.len(),
+            self.plan.kept_orphans.len()
         )
     }
 }
@@ -1593,7 +1613,7 @@ impl AgentApi {
                 "Detailed rollback plan with retention/migration gates and confirmation fingerprint (preview only)",
                 self.permissions.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
             ),
             mk(
                 "load_manifest",
@@ -1617,8 +1637,28 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "uninstall_plan",
+                "Dependency-aware removal plan: dependents block or cascade, orphans named; removes nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "uninstall_batch",
+                "Batch uninstall in dependents-first order over the uninstall plan (preflighted; blocked plan removes nothing)",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                if !self.permissions.can_control {
+                    "permission denied: agent has read-only access".into()
+                } else if self.permissions.require_confirmation {
+                    "allowed with explicit confirmation".into()
+                } else {
+                    "allowed".into()
+                },
+            ),
+            mk(
                 "uninstall",
-                "Uninstall an app (state machine)",
+                "Uninstall an app (state machine; refuses while installed dependents require it)",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 // Uninstall needs no signing key: it removes, it
@@ -2190,6 +2230,189 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Relations for uninstall planning: signed (from the
+    /// verified manifest, when loaded) merged with caller
+    /// relations, union-style like resolution. Without a
+    /// verified manifest only caller relations are known and
+    /// the plan says so via the audit detail at the call site.
+    fn uninstall_relations(
+        &self,
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+    ) -> (Vec<AppRelations>, Vec<RangedRelation>) {
+        let signed = self
+            .verified_manifest
+            .as_ref()
+            .map(relations_from_manifest)
+            .unwrap_or_default();
+        let signed_ranged = self
+            .verified_manifest
+            .as_ref()
+            .map(ranged_relations_from_manifest)
+            .unwrap_or_default();
+        (
+            merge_relations(&signed, relations),
+            merge_ranged_relations(&signed_ranged, ranged),
+        )
+    }
+
+    fn installed_pairs(&self) -> Vec<(String, crate::Version)> {
+        self.store
+            .installed()
+            .into_iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Dependency-aware uninstall plan (Leap-22). Read-only;
+    /// audited; removes nothing. Signed relations from the
+    /// verified manifest always apply; caller relations may
+    /// add/tighten, never weaken.
+    pub fn uninstall_plan(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+        policy: &UninstallPolicy,
+        now: i64,
+    ) -> Result<UninstallPlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "uninstall_plan",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (relations, ranged) = self.uninstall_relations(relations, ranged);
+        let plan = plan_uninstall(
+            requested,
+            &self.installed_pairs(),
+            &relations,
+            &ranged,
+            policy,
+        );
+        self.log(
+            now,
+            "uninstall_plan",
+            format!(
+                "{}{}",
+                plan.summary(),
+                if self.verified_manifest.is_none() {
+                    " (no verified manifest: signed relations unknown, caller relations only)"
+                } else {
+                    ""
+                }
+            ),
+            true,
+            "plan only; nothing removed",
+        );
+        Ok(plan)
+    }
+
+    /// Batch uninstall (Leap-22): execute the uninstall plan
+    /// dependents-first. The whole batch is preflighted
+    /// before any state change — plan must proceed, every
+    /// app in the catalog and currently installed at the
+    /// planned version — so a blocked plan removes nothing.
+    /// Control + confirmation, audited as `uninstall_batch`
+    /// plus each `uninstall`.
+    pub fn uninstall_batch(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+        policy: &UninstallPolicy,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<BatchUninstallReport, String> {
+        self.gate("uninstall_batch", confirmed, now)?;
+        let refuse = |api: &mut Self, detail: String| -> String {
+            api.log(
+                now,
+                "uninstall_batch",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            detail
+        };
+        let (relations, ranged) = self.uninstall_relations(relations, ranged);
+        let plan = plan_uninstall(
+            requested,
+            &self.installed_pairs(),
+            &relations,
+            &ranged,
+            policy,
+        );
+        if !plan.can_proceed() {
+            return Err(refuse(
+                self,
+                format!("refused: {}", plan.blockers.join("; ")),
+            ));
+        }
+        for app in &plan.ordered {
+            if self.catalog.get(&app.app_id).is_none() {
+                return Err(refuse(
+                    self,
+                    format!("refused: {:?} is not in the catalog", app.app_id),
+                ));
+            }
+            match self.store.state(&app.app_id).installed_version() {
+                Some(v) if *v == app.version => {}
+                Some(v) => {
+                    return Err(refuse(
+                        self,
+                        format!(
+                            "refused: {} installed version {v} changed since planning ({})",
+                            app.app_id, app.version
+                        ),
+                    ))
+                }
+                None => {
+                    return Err(refuse(
+                        self,
+                        format!("refused: {} is not installed", app.app_id),
+                    ))
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for app in &plan.ordered {
+            match self.uninstall(&app.app_id, true, now) {
+                Ok(_) => removed.push((app.app_id.clone(), app.version.to_string())),
+                Err(e) => {
+                    let done: Vec<String> =
+                        removed.iter().map(|(id, v)| format!("{id} {v}")).collect();
+                    let detail = format!(
+                        "batch stopped at {}: {e}; already removed in this batch: [{}]",
+                        app.app_id,
+                        done.join(", ")
+                    );
+                    self.log(
+                        now,
+                        "uninstall_batch",
+                        detail.clone(),
+                        false,
+                        "reinstall removed apps from a verified manifest to undo",
+                    );
+                    return Err(detail);
+                }
+            }
+        }
+        let report = BatchUninstallReport { plan, removed };
+        self.log(
+            now,
+            "uninstall_batch",
+            report.summary(),
+            true,
+            "reinstall from a verified manifest to undo",
+        );
+        Ok(report)
+    }
+
     pub fn uninstall(
         &mut self,
         app_id: &str,
@@ -2206,6 +2429,36 @@ impl AgentApi {
                 "no state changed",
             );
             return Err(format!("{app_id:?} is not in the catalog"));
+        }
+        // Leap-22: never strand an installed dependent. With
+        // a verified manifest loaded, signed relations decide;
+        // batch uninstall is the way to remove a set together.
+        if self.verified_manifest.is_some() {
+            let (relations, ranged) = self.uninstall_relations(&[], &[]);
+            let plan = plan_uninstall(
+                &[app_id.to_string()],
+                &self.installed_pairs(),
+                &relations,
+                &ranged,
+                &UninstallPolicy::default(),
+            );
+            let dependent_blockers: Vec<&String> = plan
+                .blockers
+                .iter()
+                .filter(|b| b.contains("requires"))
+                .collect();
+            if !dependent_blockers.is_empty() {
+                let detail = format!(
+                    "refused: {}; use uninstall_batch with cascade to remove the set",
+                    dependent_blockers
+                        .iter()
+                        .map(|b| b.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
+                self.log(now, "uninstall", detail.clone(), false, "no state changed");
+                return Err(detail);
+            }
         }
         let result = self
             .store
@@ -3476,5 +3729,100 @@ mod tests {
             Err(e) => assert!(!e.is_empty()),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap22_uninstall_plan_and_batch() {
+        let mut api = AgentApi::new(
+            None,
+            "stable",
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        api.store
+            .set_installed("com.crabbyfiles.files", Version::parse("1.0.0").unwrap());
+        api.store
+            .set_installed("com.crabbyfiles.store", Version::parse("1.0.0").unwrap());
+        let relations = vec![AppRelations {
+            app_id: "com.crabbyfiles.files".into(),
+            depends_on: vec![crate::Dependency {
+                app_id: "com.crabbyfiles.store".into(),
+                min_version: None,
+            }],
+            conflicts_with: Vec::new(),
+        }];
+        // Plan blocks without cascade; nothing removed.
+        let plan = api
+            .uninstall_plan(
+                &["com.crabbyfiles.store".into()],
+                &relations,
+                &[],
+                &UninstallPolicy::default(),
+                100,
+            )
+            .unwrap();
+        assert!(!plan.can_proceed());
+        // Batch with the same policy refuses, removes nothing.
+        let err = api
+            .uninstall_batch(
+                &["com.crabbyfiles.store".into()],
+                &relations,
+                &[],
+                &UninstallPolicy::default(),
+                true,
+                101,
+            )
+            .unwrap_err();
+        assert!(err.contains("requires"), "{err}");
+        assert_eq!(api.installed().unwrap().len(), 2);
+        // Confirmation gate.
+        assert!(api
+            .uninstall_batch(
+                &["com.crabbyfiles.store".into()],
+                &relations,
+                &[],
+                &UninstallPolicy {
+                    cascade_dependents: true,
+                    remove_orphans: false,
+                },
+                false,
+                102,
+            )
+            .is_err());
+        // Cascade batch: dependent first, then the dependency.
+        let report = api
+            .uninstall_batch(
+                &["com.crabbyfiles.store".into()],
+                &relations,
+                &[],
+                &UninstallPolicy {
+                    cascade_dependents: true,
+                    remove_orphans: false,
+                },
+                true,
+                103,
+            )
+            .unwrap();
+        assert_eq!(
+            report.removed,
+            vec![
+                ("com.crabbyfiles.files".to_string(), "1.0.0".to_string()),
+                ("com.crabbyfiles.store".to_string(), "1.0.0".to_string()),
+            ]
+        );
+        assert!(api.installed().unwrap().is_empty());
+        for name in ["uninstall_plan", "uninstall_batch"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+            assert!(
+                api.audit().iter().any(|e| e.action == name),
+                "{name} audited"
+            );
+        }
     }
 }

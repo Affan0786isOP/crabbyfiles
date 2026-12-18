@@ -420,6 +420,33 @@ external dependencies, no telemetry):
   all conditional formatting; icon glyphs are bucket
   shapes, not Excel's artwork; agent/bus verbs still owed.
 
+- **Leap-22 data validation**: whole/decimal/date/time/
+  text-length comparison rules (formula operands relative
+  to the rule top-left), fixed and range-sourced list
+  rules, and custom-formula rules, with allow-blank,
+  dropdown, stop/warning/information error styles and
+  error/prompt text. Data > Validate prompt (`whole
+  between 1 10`, `list:Red,Green,Blue`, `list:$F$1:$F$3`,
+  `date >=2026-01-01`, `textlen <=20`, `custom:$A1>0`,
+  `no-blank warn msg:<text>`, `clear`) + Clear valid.;
+  typed entry is enforced in the grid (Stop rejects and
+  keeps the edit up, Warning/Information accept with the
+  message in the status line; formula entry is not judged,
+  matching Excel), invalid cells are circled in
+  Light/Dark/Glass with the violation in the semantic
+  label, undo/redo and insert/delete row/column shifting
+  cover the rules, own-format `dv` records round-trip,
+  `.xlsx` `<dataValidations>` export and import (sqref
+  multi-ranges, inverted `showDropDown` flipped both ways,
+  ISO date operands written as Excel serials; cross-sheet
+  list sources reported, not approximated), and lint
+  findings for invalid cells and blank list sources.
+  `.ods` writing omits data validation (no ODF equivalent
+  in this writer; never approximated), ODS import does not
+  read it, there is no in-cell dropdown picker yet (list
+  rules validate typed values), and agent/bus verbs are
+  still owed.
+
 - **Leap-19 dynamic-filter clock re-anchor**: date-kind
   dynamic filters can be re-anchored to a host-supplied
   today (`Sheet::reanchor_dynamic_filters`, Data >
@@ -504,7 +531,7 @@ What does **not** exist — no compatibility is claimed:
   .xlsx/.ods; no
   charts as
   cell objects (the inspector chart is derived from D2:D7),
-  no pivot builder GUI (engine below), data validation,
+  no pivot builder GUI (engine below),
   array formulas, a date/time cell type
   (imported dates become ISO text).
   Formula range expansion is capped. Range selection exists

@@ -36,8 +36,8 @@ use std::collections::HashMap;
 use crabby_core::ZipWriter;
 
 use crate::sheet::{
-    CellAddr, CellFormat, CellValue, CfKind, CfStyle, CfTextOp, CfThreshold, DynamicFilterKind,
-    NumFmt, Sheet,
+    CellAddr, CellFormat, CellValue, CfKind, CfOp, CfStyle, CfTextOp, CfThreshold, DvKind,
+    DynamicFilterKind, NumFmt, Sheet,
 };
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle, Paragraph, Table};
 
@@ -1331,6 +1331,107 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         out.push_str(&inner);
         out.push_str("</cfRule></conditionalFormatting>");
     }
+    // Data validation (Leap-22): CT_Worksheet order puts
+    // dataValidations after conditionalFormatting. OOXML
+    // showDropDown is inverted (1 = hide the dropdown); the
+    // model keeps honest polarity, so flip here and on import.
+    if !sheet.dv_rules.is_empty() {
+        out.push_str(&format!(
+            "<dataValidations count=\"{}\">",
+            sheet.dv_rules.len()
+        ));
+        for rule in &sheet.dv_rules {
+            let (operator, formula1, formula2): (Option<CfOp>, String, Option<String>) =
+                match &rule.kind {
+                    DvKind::Whole {
+                        op,
+                        formula1,
+                        formula2,
+                    }
+                    | DvKind::Decimal {
+                        op,
+                        formula1,
+                        formula2,
+                    }
+                    | DvKind::Time {
+                        op,
+                        formula1,
+                        formula2,
+                    }
+                    | DvKind::TextLength {
+                        op,
+                        formula1,
+                        formula2,
+                    } => (Some(*op), formula1.clone(), formula2.clone()),
+                    DvKind::Date {
+                        op,
+                        formula1,
+                        formula2,
+                    } => (
+                        Some(*op),
+                        dv_date_operand(formula1),
+                        formula2.as_ref().map(|f| dv_date_operand(f)),
+                    ),
+                    DvKind::List { items } => (
+                        None,
+                        format!("\"{}\"", items.join(",").replace('"', "\"\"")),
+                        None,
+                    ),
+                    DvKind::ListRange { lo, hi } => (
+                        None,
+                        format!(
+                            "${}${}:${}${}",
+                            CellAddr::col_letters(lo.col),
+                            lo.row + 1,
+                            CellAddr::col_letters(hi.col),
+                            hi.row + 1
+                        ),
+                        None,
+                    ),
+                    DvKind::Custom { formula } => (None, formula.clone(), None),
+                };
+            out.push_str(&format!(
+                "<dataValidation type=\"{}\"{} allowBlank=\"{}\" showDropDown=\"{}\" showErrorMessage=\"{}\" showInputMessage=\"{}\" errorStyle=\"{}\"",
+                rule.kind.type_token(),
+                operator
+                    .map(|op| format!(" operator=\"{}\"", op.token()))
+                    .unwrap_or_default(),
+                rule.allow_blank as u8,
+                (!rule.show_dropdown) as u8,
+                rule.show_error as u8,
+                rule.show_prompt as u8,
+                rule.error_style.token(),
+            ));
+            if !rule.error_title.is_empty() {
+                out.push_str(&format!(" errorTitle=\"{}\"", esc_attr(&rule.error_title)));
+            }
+            if !rule.error_message.is_empty() {
+                out.push_str(&format!(" error=\"{}\"", esc_attr(&rule.error_message)));
+            }
+            if !rule.prompt_title.is_empty() {
+                out.push_str(&format!(
+                    " promptTitle=\"{}\"",
+                    esc_attr(&rule.prompt_title)
+                ));
+            }
+            if !rule.prompt_message.is_empty() {
+                out.push_str(&format!(" prompt=\"{}\"", esc_attr(&rule.prompt_message)));
+            }
+            out.push_str(&format!(" sqref=\"{}\">", rule.reference()));
+            out.push_str(&format!(
+                "<formula1>{}</formula1>",
+                esc_text(&xlsx_formula_text(formula1.trim().trim_start_matches('=')))
+            ));
+            if let Some(formula2) = &formula2 {
+                out.push_str(&format!(
+                    "<formula2>{}</formula2>",
+                    esc_text(&xlsx_formula_text(formula2.trim().trim_start_matches('=')))
+                ));
+            }
+            out.push_str("</dataValidation>");
+        }
+        out.push_str("</dataValidations>");
+    }
     out.push_str("</worksheet>");
     out
 }
@@ -1343,6 +1444,39 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
 /// format and stay bare.) The importer strips the prefix
 /// back off. Occurrences inside string literals and longer
 /// identifiers (e.g. `MYXLOOKUP`) are left alone.
+
+/// XLSX date-validation operand: an ISO date in the model
+/// becomes its Excel serial (formula1 must be a formula;
+/// `2026-01-01` bare would parse as arithmetic in Excel).
+/// Numbers, refs and formulas pass through unchanged.
+fn dv_date_operand(text: &str) -> String {
+    let t = text.trim();
+    let parts: Vec<&str> = t.split('-').collect();
+    if parts.len() == 3 && parts[0].len() == 4 {
+        if let (Ok(y), Ok(m), Ok(d)) = (
+            parts[0].parse::<i64>(),
+            parts[1].parse::<u32>(),
+            parts[2].parse::<u32>(),
+        ) {
+            // Days from civil (Howard Hinnant's algorithm),
+            // then offset to the Excel 1900 system (serial 1 =
+            // 1900-01-01, with the fictitious 1900-02-29).
+            let yy = if m <= 2 { y - 1 } else { y };
+            let era = yy.div_euclid(400);
+            let yoe = yy.rem_euclid(400);
+            let mp = ((m + 9) % 12) as i64;
+            let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            let days = era * 146_097 + doe - 719_468; // since 1970-01-01
+            let serial = days + 25_569; // 1970-01-01 = serial 25569
+            if serial >= 1 {
+                return serial.to_string();
+            }
+        }
+    }
+    text.to_string()
+}
+
 fn xlsx_formula_text(body: &str) -> String {
     let chars: Vec<char> = body.chars().collect();
     let mut out = String::new();
@@ -7015,5 +7149,42 @@ mod tests {
         let serial = crate::sheet::unix_to_excel_serial(1_797_609_539, 0).unwrap();
         assert_eq!(back[0].reanchor_time_period_rules(serial), 1);
         assert_eq!(back[0].effective_format(a("B1")).fill, Some(0xC6EFCE));
+    }
+
+    #[test]
+    fn leap22_xlsx_data_validation_round_trip() {
+        use crate::sheet::{CellAddr, DvErrorStyle, DvRule};
+        let mut sheet = Sheet::new("Data");
+        sheet.set(CellAddr::parse("A1").unwrap(), "5");
+        let a1 = CellAddr::parse("A1").unwrap();
+        let a3 = CellAddr::parse("A3").unwrap();
+        assert!(
+            sheet.add_dv_rule(DvRule::parse("whole between 1 10 msg:One_to_ten", a1, a3).unwrap())
+        );
+        let b1 = CellAddr::parse("B1").unwrap();
+        let mut list = DvRule::parse("list:Red,Green,Blue no-blank warn", b1, b1).unwrap();
+        list.show_dropdown = false;
+        assert!(sheet.add_dv_rule(list));
+        let c1 = CellAddr::parse("C1").unwrap();
+        assert!(sheet.add_dv_rule(DvRule::parse("date >=2026-01-01", c1, c1).unwrap()));
+        let bytes = export_xlsx(std::slice::from_ref(&sheet), 0);
+        let (back, _report) = crate::import::import_xlsx_bytes(&bytes).unwrap();
+        assert_eq!(back[0].dv_rules.len(), 3, "{:?}", back[0].dv_rules);
+        assert_eq!(back[0].dv_rules[0].kind, sheet.dv_rules[0].kind);
+        assert_eq!(back[0].dv_rules[0].error_message, "One to ten");
+        assert_eq!(back[0].dv_rules[1].kind, sheet.dv_rules[1].kind);
+        assert!(!back[0].dv_rules[1].allow_blank);
+        assert!(
+            !back[0].dv_rules[1].show_dropdown,
+            "inverted showDropDown round-trips"
+        );
+        assert_eq!(back[0].dv_rules[1].error_style, DvErrorStyle::Warning);
+        // Date operand came back as an Excel serial formula.
+        match &back[0].dv_rules[2].kind {
+            crate::sheet::DvKind::Date { formula1, .. } => {
+                assert_eq!(formula1, "46023", "2026-01-01 serial");
+            }
+            other => panic!("expected date rule, got {other:?}"),
+        }
     }
 }

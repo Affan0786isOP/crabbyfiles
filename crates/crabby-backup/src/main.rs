@@ -332,6 +332,10 @@ struct EditorState {
     enabled: bool,
     error: Option<String>,
     confirm_delete: bool,
+    /// Orchestration settings carried through the edit
+    /// (Leap-22): not editable in the window yet, but saving
+    /// must never drop dependencies set in the jobs file.
+    orchestration: JobOrchestration,
 }
 
 impl EditorState {
@@ -348,6 +352,7 @@ impl EditorState {
             enabled: true,
             error: None,
             confirm_delete: false,
+            orchestration: JobOrchestration::default(),
         }
     }
     fn from_job(job: &BackupJob) -> Self {
@@ -368,6 +373,7 @@ impl EditorState {
             enabled: draft.enabled,
             error: None,
             confirm_delete: false,
+            orchestration: draft.orchestration.clone(),
         }
     }
     fn field_mut(&mut self, id: &str) -> Option<&mut String> {
@@ -391,6 +397,7 @@ impl EditorState {
             retention: parse_retention_text(&self.retention).map_err(|e| e.to_string())?,
             enabled: self.enabled,
             excludes: parse_excludes_field(&self.excludes),
+            orchestration: self.orchestration.clone(),
         })
     }
 }
@@ -3725,6 +3732,24 @@ fn apply_render_state(app: &mut App, state: RenderState) {
     }
 }
 
+/// Orchestration policy from the `--orch-*` flags (Leap-22).
+fn orch_policy(args: &Args, now: u64) -> OrchestrationPolicy {
+    OrchestrationPolicy {
+        now_unix: now,
+        max_parallel: args.orch_parallel.unwrap_or(2),
+        cpu_budget: args.orch_cpu.unwrap_or(4),
+        io_budget: args.orch_io.unwrap_or(2),
+        byte_budget: args.orch_byte_budget,
+        window_secs: args.orch_window_secs,
+        aging_secs_per_point: 3600,
+        failure_policy: if args.orch_run_dependents {
+            FailurePolicy::RunDependents
+        } else {
+            FailurePolicy::SkipDependents
+        },
+    }
+}
+
 fn main() {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
@@ -4679,6 +4704,32 @@ fn main() {
         }
         return;
     }
+    if let Some(jobs_path) = &args.orchestration_plan {
+        // Leap-22: print the wave plan for jobs due now;
+        // runs nothing, writes nothing.
+        let jobs = match load_jobs_file(std::path::Path::new(jobs_path)) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: cannot load jobs file {jobs_path}: {e}");
+                std::process::exit(2);
+            }
+        };
+        let now = now_unix();
+        let policy = if args.skip_missed {
+            CatchUpPolicy::SkipMissed
+        } else {
+            CatchUpPolicy::RunOnceNow
+        };
+        let (plan, fixed, _) = plan_due_orchestration(&jobs, now, policy, &orch_policy(&args, now));
+        print!("{}", plan.report_text());
+        for report in &fixed {
+            println!("{}", report.label());
+        }
+        if !plan.blockers.is_empty() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(jobs_path) = &args.daemon_once {
         let jobs = match load_jobs_file(std::path::Path::new(jobs_path)) {
             Ok(jobs) => jobs,
@@ -4696,7 +4747,13 @@ fn main() {
         } else {
             CatchUpPolicy::RunOnceNow
         };
-        let reports = run_due_jobs(&jobs, now, policy);
+        let reports = if args.daemon_orchestrated {
+            let tick = run_due_jobs_orchestrated(&jobs, now, policy, &orch_policy(&args, now));
+            print!("{}", tick.plan.report_text());
+            tick.reports
+        } else {
+            run_due_jobs(&jobs, now, policy)
+        };
         let mut failed = false;
         for report in &reports {
             println!("{}", report.label());
@@ -4729,6 +4786,9 @@ fn main() {
             stop_flag: Some(stop_flag),
             max_ticks: args.daemon_ticks,
             stop_file: args.daemon_stop_file.clone().map(std::path::PathBuf::from),
+            orchestration: args
+                .daemon_orchestrated
+                .then(|| orch_policy(&args, now_unix())),
         };
         let mut clock = || {
             std::time::SystemTime::now()
