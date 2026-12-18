@@ -112,7 +112,23 @@ can sit an hour off across DST — Clock itself rings at
 local time), a multi-day meeting-overlap finder, an
 hour-by-hour conversion table with date-line shifts, and
 offset-difference labels, all read-gated in the agent
-facade. Space
+facade. Planning depth (Leap-4, core + agent facade; no new
+GUI surface yet): calendar recurrence (daily/weekly/monthly/
+yearly with clamp-or-skip month-end policies) and
+business-day arithmetic with caller-supplied holidays,
+natural-language "when" parsing (`tomorrow 7am`, `in 2
+hours`, `next friday 18:00`, `25 dec 2026`; fixed-offset
+only, so a wall time in a DST gap/fold still needs the
+city-aware resolver), sleep-cycle bedtime/wake options and
+nightly sleep summaries (a planning heuristic, not medical
+advice), daylight-year analytics (longest/shortest day,
+sunrise/sunset extremes, polar counts) and DST-year
+summaries with offset timelines, alarm DST gap/fold impact
+(the dates a daily 02:30 alarm never rings or rings twice
+in a given city), a multi-timer finish timeline across
+repeat cycles, and stopwatch pace plans (even, negative-
+and positive-split targets with required remaining pace).
+All new agent reads are read-gated like the Leap-3 reads. Space
 starts/pauses the stopwatch or focus phase, L records a lap
 (only while running). Alarms that come due while another is
 ringing queue and ring next after snooze/dismiss, including
@@ -203,7 +219,9 @@ through instead of truncating or wrapping it.
 - `agent` — semantic facade: list/next-alarm/next-timer/
   upcoming-alarms/world-clock/city-search/city-detail
   (incl. dawn/dusk/solar noon)/city-transitions/focus/
-  focus-plan/stopwatch reads, add/update/enable/snooze/delete alarm, timer
+  focus-plan/stopwatch/planning (parse-when, sleep options,
+daylight/DST year, offset timeline, alarm DST impact,
+timer timeline, pace plan) reads, add/update/enable/snooze/delete alarm, timer
   add/start/pause/reset/delete/extend/set-cycles, focus
   start/pause/reset/skip/configure and stopwatch
   start/pause/lap/reset behind permissions + confirmation
@@ -215,6 +233,12 @@ through instead of truncating or wrapping it.
   focus control takes Unix seconds, so starts/pauses land on
   a whole-second boundary. Read denials are not audited by
   the facade itself (host bus audit covers calls).
+- `planner` — Leap-4 planning: `CivilDate` arithmetic,
+  recurrence rules and business days, clock-time and
+  natural "when" parsing, sleep-cycle options/summaries,
+  daylight-year and DST-year analytics, offset timelines,
+  alarm DST gap/fold impact, timer finish timeline and
+  stopwatch pace plans. Pure, capped, hostile-input safe.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests

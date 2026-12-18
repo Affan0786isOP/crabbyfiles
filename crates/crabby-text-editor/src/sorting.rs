@@ -1,0 +1,456 @@
+//! Sort-mode depth (Leap-4): the plain case-insensitive
+//! `sort_lines` already existed; this adds the orderings a
+//! Notepad/VS Code-class editor is asked for next — natural
+//! (human) order where `file2` precedes `file10`, numeric
+//! order by the first number in the line, length order,
+//! case-sensitive order, sorting by a delimited field, and
+//! sort-and-dedupe in one command.
+//!
+//! Shared rules with `transforms.rs`: line commands act on the
+//! selected lines or the whole document, the phantom line
+//! after a trailing newline is never sorted, every mutation
+//! is one undo step, and a no-op reports `false` without
+//! dirtying the buffer. Every ordering is total (exact text
+//! is the final tiebreak), so results are deterministic
+//! across runs and platforms — no locale dependence, no
+//! float parsing of hostile numbers.
+
+use std::cmp::Ordering;
+
+use crate::Document;
+
+/// How lines compare. `CaseInsensitive` is the ordering the
+/// original `sort_lines` used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortMode {
+    CaseInsensitive,
+    CaseSensitive,
+    /// Digit runs compare by numeric value (`a2` < `a10`),
+    /// other text case-insensitively.
+    Natural,
+    /// By the first number in the line (sign and decimals
+    /// honoured, compared exactly as digit strings — never
+    /// through `f64`, so huge/hostile numbers cannot become
+    /// `inf`/`NaN`). Lines with no number sort last.
+    Numeric,
+    /// By character count, then case-insensitively.
+    Length,
+}
+
+impl SortMode {
+    /// Stable lowercase name, for command palettes and the
+    /// agent facade.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SortMode::CaseInsensitive => "case_insensitive",
+            SortMode::CaseSensitive => "case_sensitive",
+            SortMode::Natural => "natural",
+            SortMode::Numeric => "numeric",
+            SortMode::Length => "length",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<SortMode> {
+        match name {
+            "case_insensitive" => Some(SortMode::CaseInsensitive),
+            "case_sensitive" => Some(SortMode::CaseSensitive),
+            "natural" => Some(SortMode::Natural),
+            "numeric" => Some(SortMode::Numeric),
+            "length" => Some(SortMode::Length),
+            _ => None,
+        }
+    }
+}
+
+/// Compare two lines under `mode`. Always total: exact byte
+/// order breaks any remaining tie.
+pub fn compare_lines(a: &str, b: &str, mode: SortMode) -> Ordering {
+    let primary = match mode {
+        SortMode::CaseInsensitive => a.to_lowercase().cmp(&b.to_lowercase()),
+        SortMode::CaseSensitive => a.cmp(b),
+        SortMode::Natural => natural_cmp(a, b),
+        SortMode::Numeric => numeric_cmp(a, b),
+        SortMode::Length => a
+            .chars()
+            .count()
+            .cmp(&b.chars().count())
+            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase())),
+    };
+    primary.then_with(|| a.cmp(b))
+}
+
+/// Natural ("human") ordering: maximal digit runs compare by
+/// value (leading zeros ignored for value, fewer leading
+/// zeros wins a value tie so `a1` < `a01` deterministically),
+/// everything else compares case-insensitively char by char.
+/// Digit runs of any length are safe — value comparison is
+/// (trimmed length, then lexicographic), never integer parse.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ai = a.char_indices().peekable();
+    let mut bi = b.char_indices().peekable();
+    loop {
+        match (ai.peek(), bi.peek()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(&(_, ca)), Some(&(_, cb))) => {
+                if ca.is_ascii_digit() && cb.is_ascii_digit() {
+                    let run = |it: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+                               s: &str|
+                     -> (usize, usize) {
+                        // (start, end) byte range of the digit run.
+                        let start = it.peek().map(|&(i, _)| i).unwrap_or(s.len());
+                        let mut end = start;
+                        while let Some(&(i, c)) = it.peek() {
+                            if !c.is_ascii_digit() {
+                                break;
+                            }
+                            end = i + 1;
+                            it.next();
+                        }
+                        (start, end)
+                    };
+                    let (as_, ae) = run(&mut ai, a);
+                    let (bs, be) = run(&mut bi, b);
+                    let ad = a[as_..ae].trim_start_matches('0');
+                    let bd = b[bs..be].trim_start_matches('0');
+                    let ord = ad
+                        .len()
+                        .cmp(&bd.len())
+                        .then_with(|| ad.cmp(bd))
+                        // Same value: fewer leading zeros first.
+                        .then_with(|| (ae - as_).cmp(&(be - bs)));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                } else {
+                    let la: String = ca.to_lowercase().collect();
+                    let lb: String = cb.to_lowercase().collect();
+                    match la.cmp(&lb) {
+                        Ordering::Equal => {
+                            ai.next();
+                            bi.next();
+                        }
+                        ord => return ord,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A parsed first-number: sign, integer digits (leading zeros
+/// trimmed), fraction digits (trailing zeros trimmed).
+struct NumberKey {
+    negative: bool,
+    int: String,
+    frac: String,
+}
+
+fn first_number(line: &str) -> Option<NumberKey> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        // A sign only starts a number when a digit (or .digit)
+        // follows, so "well-known 3" keys on 3, not on "-".
+        let sign_at = (c == '-' || c == '+')
+            && i + 1 < bytes.len()
+            && ((bytes[i + 1] as char).is_ascii_digit()
+                || (bytes[i + 1] == b'.'
+                    && i + 2 < bytes.len()
+                    && (bytes[i + 2] as char).is_ascii_digit()));
+        if c.is_ascii_digit() || sign_at {
+            let negative = c == '-';
+            let mut j = if sign_at { i + 1 } else { i };
+            let int_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                j += 1;
+            }
+            let int_raw = &line[int_start..j];
+            let mut frac_raw = "";
+            if j < bytes.len()
+                && bytes[j] == b'.'
+                && j + 1 < bytes.len()
+                && (bytes[j + 1] as char).is_ascii_digit()
+            {
+                let fs = j + 1;
+                let mut fe = fs;
+                while fe < bytes.len() && (bytes[fe] as char).is_ascii_digit() {
+                    fe += 1;
+                }
+                frac_raw = &line[fs..fe];
+            }
+            let int = int_raw.trim_start_matches('0').to_string();
+            let frac = frac_raw.trim_end_matches('0').to_string();
+            // -0 == 0: normalise the sign of zero away.
+            let negative = negative && !(int.is_empty() && frac.is_empty());
+            return Some(NumberKey {
+                negative,
+                int,
+                frac,
+            });
+        }
+        // Advance one full char so multibyte text is safe.
+        i += line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    None
+}
+
+fn numeric_cmp(a: &str, b: &str) -> Ordering {
+    match (first_number(a), first_number(b)) {
+        (None, None) => a.to_lowercase().cmp(&b.to_lowercase()),
+        // Numbered lines before unnumbered, always (the
+        // caller's descending flip reverses this too, which
+        // is the least surprising reading of "reverse").
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(x), Some(y)) => {
+            let mag = x
+                .int
+                .len()
+                .cmp(&y.int.len())
+                .then_with(|| x.int.cmp(&y.int))
+                .then_with(|| {
+                    // Fraction compare: pad conceptually with
+                    // zeros; trimmed forms compare correctly
+                    // lexicographically only at equal length,
+                    // so walk digit by digit.
+                    let (xf, yf) = (x.frac.as_bytes(), y.frac.as_bytes());
+                    for i in 0..xf.len().max(yf.len()) {
+                        let xd = xf.get(i).copied().unwrap_or(b'0');
+                        let yd = yf.get(i).copied().unwrap_or(b'0');
+                        match xd.cmp(&yd) {
+                            Ordering::Equal => continue,
+                            ord => return ord,
+                        }
+                    }
+                    Ordering::Equal
+                });
+            match (x.negative, y.negative) {
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (true, true) => mag.reverse(),
+                (false, false) => mag,
+            }
+            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+        }
+    }
+}
+
+impl Document {
+    /// Line span shared with the other line commands:
+    /// selected lines or whole document, phantom trailing
+    /// line excluded. (Mirrors `transforms.rs`.)
+    fn sort_line_span(&self) -> (usize, usize) {
+        let (first, last) = if self.has_selection() {
+            self.command_line_span()
+        } else {
+            (0, self.line_count() - 1)
+        };
+        let last = if last > first && self.line_text(last).is_empty() && self.text.ends_with('\n') {
+            last - 1
+        } else {
+            last
+        };
+        (first, last)
+    }
+
+    /// Sort the selected lines (or whole document) under
+    /// `mode`; `unique` also drops exact duplicate lines
+    /// after sorting. One undo step; `false` when nothing
+    /// changed (already sorted / single line).
+    pub fn sort_lines_mode(&mut self, mode: SortMode, descending: bool, unique: bool) -> bool {
+        let (first, last) = self.sort_line_span();
+        if last <= first && !unique {
+            return false;
+        }
+        let mut lines: Vec<String> = (first..=last)
+            .map(|l| self.line_text(l).to_string())
+            .collect();
+        lines.sort_by(|a, b| {
+            let ord = compare_lines(a, b, mode);
+            if descending {
+                ord.reverse()
+            } else {
+                ord
+            }
+        });
+        if unique {
+            lines.dedup();
+        }
+        self.replace_lines(first, last, lines)
+    }
+
+    /// Sort by the `field`-th (0-based) `delimiter`-separated
+    /// field of each line under `mode` — the CSV/TSV/log
+    /// case. Lines missing that field sort last (ascending)
+    /// rather than as empty strings, so short rows stay
+    /// visibly grouped at the end; the whole line breaks
+    /// field ties. One undo step, honest `false` no-op.
+    pub fn sort_lines_by_field(
+        &mut self,
+        delimiter: char,
+        field: usize,
+        mode: SortMode,
+        descending: bool,
+    ) -> bool {
+        let (first, last) = self.sort_line_span();
+        if last <= first {
+            return false;
+        }
+        let key = |line: &str| {
+            line.split(delimiter)
+                .nth(field)
+                .map(|s| s.trim().to_string())
+        };
+        let mut lines: Vec<String> = (first..=last)
+            .map(|l| self.line_text(l).to_string())
+            .collect();
+        lines.sort_by(|a, b| {
+            let ord = match (key(a), key(b)) {
+                (None, None) => compare_lines(a, b, mode),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(ka), Some(kb)) => {
+                    compare_lines(&ka, &kb, mode).then_with(|| compare_lines(a, b, mode))
+                }
+            };
+            if descending {
+                ord.reverse()
+            } else {
+                ord
+            }
+        });
+        self.replace_lines(first, last, lines)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(text: &str) -> Document {
+        Document::from_path(std::path::PathBuf::from("/tmp/sort.txt"), text.to_string())
+    }
+
+    #[test]
+    fn natural_orders_embedded_numbers() {
+        let mut d = doc("file10\nfile2\nfile1\nFile20\n");
+        assert!(d.sort_lines_mode(SortMode::Natural, false, false));
+        assert_eq!(d.text, "file1\nfile2\nfile10\nFile20\n");
+        assert_eq!(natural_cmp("a01", "a1"), Ordering::Greater);
+        assert_eq!(natural_cmp("x9y", "x10y"), Ordering::Less);
+        // Absurdly long digit runs cannot overflow.
+        let big_a = format!("n{}", "9".repeat(500));
+        let big_b = format!("n1{}", "0".repeat(500));
+        assert_eq!(natural_cmp(&big_a, &big_b), Ordering::Less);
+    }
+
+    #[test]
+    fn numeric_uses_first_number_exactly() {
+        let mut d = doc("temp 3.5\ntemp -2\ntemp 10\nno number\ntemp 3.25\n");
+        assert!(d.sort_lines_mode(SortMode::Numeric, false, false));
+        assert_eq!(d.text, "temp -2\ntemp 3.25\ntemp 3.5\ntemp 10\nno number\n");
+        // Beyond f64 integer precision, still exact.
+        assert_eq!(
+            compare_lines(
+                "x 99999999999999999999",
+                "x 100000000000000000000",
+                SortMode::Numeric
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_lines("a -0", "b 0", SortMode::Numeric),
+            Ordering::Less // tie broken by text: a < b
+        );
+        // Hyphenated words do not fake a negative number.
+        assert_eq!(
+            compare_lines("well-known 5", "plain 3", SortMode::Numeric),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn length_and_case_modes() {
+        let mut d = doc("ccc\nb\naa\n");
+        assert!(d.sort_lines_mode(SortMode::Length, false, false));
+        assert_eq!(d.text, "b\naa\nccc\n");
+        let mut d2 = doc("banana\nApple\ncherry\n");
+        assert!(d2.sort_lines_mode(SortMode::CaseSensitive, false, false));
+        assert_eq!(d2.text, "Apple\nbanana\ncherry\n");
+        let mut d3 = doc("banana\nApple\ncherry\n");
+        assert!(d3.sort_lines_mode(SortMode::CaseInsensitive, true, false));
+        assert_eq!(d3.text, "cherry\nbanana\nApple\n");
+    }
+
+    #[test]
+    fn unique_dedupes_after_sorting_one_undo() {
+        let mut d = doc("b\na\nb\na\na\n");
+        assert!(d.sort_lines_mode(SortMode::Natural, false, true));
+        assert_eq!(d.text, "a\nb\n");
+        assert!(d.undo());
+        assert_eq!(d.text, "b\na\nb\na\na\n");
+        // Already sorted + unique with no dupes: honest no-op.
+        let mut d2 = doc("a\nb\n");
+        assert!(!d2.sort_lines_mode(SortMode::Natural, false, true));
+        assert!(!d2.dirty);
+    }
+
+    #[test]
+    fn field_sort_missing_field_last() {
+        let mut d = doc("ann,30\nbob,5\nshort\ncid,12\n");
+        assert!(d.sort_lines_by_field(',', 1, SortMode::Numeric, false));
+        assert_eq!(d.text, "bob,5\ncid,12\nann,30\nshort\n");
+        let mut d2 = doc("x\tpear\ny\tapple\n");
+        assert!(d2.sort_lines_by_field('\t', 1, SortMode::CaseInsensitive, false));
+        assert_eq!(d2.text, "y\tapple\nx\tpear\n");
+    }
+
+    #[test]
+    fn selection_scope_and_trailing_newline() {
+        let mut d = doc("z\nb\na\n");
+        // Select lines 2-3 only ("b\na\n" region).
+        d.anchor = 2;
+        d.cursor = 6;
+        assert!(d.sort_lines_mode(SortMode::Natural, false, false));
+        assert_eq!(d.text, "z\na\nb\n");
+        // Single line / empty: no-op, not dirty.
+        let mut d2 = doc("only\n");
+        assert!(!d2.sort_lines_mode(SortMode::Natural, false, false));
+        assert!(!d2.dirty);
+        let mut d3 = doc("");
+        assert!(!d3.sort_lines_mode(SortMode::Natural, false, true));
+    }
+
+    #[test]
+    fn mode_names_round_trip() {
+        for m in [
+            SortMode::CaseInsensitive,
+            SortMode::CaseSensitive,
+            SortMode::Natural,
+            SortMode::Numeric,
+            SortMode::Length,
+        ] {
+            assert_eq!(SortMode::from_name(m.name()), Some(m));
+        }
+        assert_eq!(SortMode::from_name("bogus"), None);
+    }
+
+    #[test]
+    fn hostile_lines_do_not_panic() {
+        let mut d = doc("\u{202e}9\n🎉2\n\0\n-999999999999999999999.5\n");
+        for m in [
+            SortMode::Natural,
+            SortMode::Numeric,
+            SortMode::Length,
+            SortMode::CaseSensitive,
+        ] {
+            let mut d2 = doc(&d.text.clone());
+            let _ = d2.sort_lines_mode(m, false, true);
+            let _ = d2.sort_lines_by_field(',', usize::MAX, m, true);
+        }
+        let _ = &mut d;
+    }
+}

@@ -44,6 +44,25 @@ import tempfile
 LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^ \t]+)$")
 
 
+class _Once(argparse.Action):
+    """Refuse a repeated flag instead of silently last-winning."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest + "_seen", False):
+            parser.error(f"{option_string} given more than once")
+        setattr(namespace, self.dest + "_seen", True)
+        setattr(namespace, self.dest, values)
+
+
+class _OnceTrue(_Once):
+    def __init__(self, option_strings, dest, default=False, **kw):
+        super().__init__(option_strings, dest, nargs=0, const=True,
+                         default=default, **kw)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, True, option_string)
+
+
 def digest(path):
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -126,22 +145,28 @@ def check(out_path, assets):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     allow_abbrev=False)
     parser.add_argument("inputs", nargs="*", type=pathlib.Path,
                         help="asset files to hash")
-    parser.add_argument("--dir", type=pathlib.Path, default=None,
+    parser.add_argument("--dir", action=_Once, type=pathlib.Path,
+                        default=None,
                         help="hash every regular file in this "
                              "directory (non-recursive)")
-    parser.add_argument("--out", type=pathlib.Path, default=None,
+    parser.add_argument("--out", action=_Once, type=pathlib.Path,
+                        default=None,
                         help="sums file to write/check (default: "
                              "<dir>/SHA256SUMS.txt, else "
                              "./SHA256SUMS.txt)")
-    parser.add_argument("--check", action="store_true",
+    parser.add_argument("--check", action=_OnceTrue,
                         help="verify --out against the assets "
                              "instead of writing it")
-    parser.add_argument("--force", action="store_true",
+    parser.add_argument("--force", action=_OnceTrue,
                         help="overwrite an existing sums file")
     args = parser.parse_args(argv)
+    if args.check and args.force:
+        parser.error("--check and --force conflict "
+                     "(check verifies, force overwrites)")
     out = args.out or ((args.dir / "SHA256SUMS.txt") if args.dir
                        else pathlib.Path("SHA256SUMS.txt"))
     try:

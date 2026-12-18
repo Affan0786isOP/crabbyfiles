@@ -133,6 +133,23 @@ class GenerateSha256SumsTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("cannot list itself", proc.stderr)
 
+    def test_repeated_and_conflicting_flags_refused_rc2(self):
+        # A repeated --dir used to last-win and write sums for the
+        # wrong directory rc0; --check+--force silently checked.
+        for args in (
+            ("--dir", str(self.dir), "--dir", str(self.dir)),
+            ("--dir", str(self.dir), "--out", str(self.sums),
+             "--out", str(self.sums)),
+            ("--dir", str(self.dir), "--check", "--check"),
+            ("--dir", str(self.dir), "--force", "--force"),
+            ("--dir", str(self.dir), "--check", "--force"),
+            ("--di", str(self.dir)),
+        ):
+            proc = self.run_gen(*args)
+            self.assertEqual(proc.returncode, 2, (args, proc.stderr))
+            self.assertNotIn("Traceback", proc.stderr)
+        self.assertFalse(self.sums.exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
