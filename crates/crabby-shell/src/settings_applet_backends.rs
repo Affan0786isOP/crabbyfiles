@@ -83,10 +83,12 @@ pub fn default_roots() -> BackendRoots {
         .parent()
         .map(|p| p.join("applets"))
         .unwrap_or_else(|| PathBuf::from("applets"));
+    // XDG spec: a relative XDG_CONFIG_HOME must be ignored, or
+    // external syncs would land relative to the process cwd.
     let config_home = std::env::var("XDG_CONFIG_HOME")
         .ok()
-        .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .unwrap_or_else(|| settings::home_dir().join(".config"));
     BackendRoots {
         state_dir,
@@ -105,6 +107,15 @@ const MAX_STATE_BYTES: u64 = 1024 * 1024;
 fn refuse_symlinked_components(dir: &Path) -> Result<(), String> {
     let mut cur = PathBuf::new();
     for comp in dir.components() {
+        // A `..` component resolves through whatever precedes
+        // it, so it can walk out of the intended tree even
+        // when every named component is a plain directory.
+        if comp == std::path::Component::ParentDir {
+            return Err(format!(
+                "{} contains a parent-directory component; refusing",
+                dir.display()
+            ));
+        }
         cur.push(comp.as_os_str());
         match std::fs::symlink_metadata(&cur) {
             Ok(md) => {
@@ -149,9 +160,16 @@ fn read_bounded_regular(path: &Path) -> Result<Option<String>, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK: even if the path was swapped for a fifo
-        // after the stat, the open cannot block.
-        opts.custom_flags(0o4000);
+        // O_NOFOLLOW|O_NONBLOCK: even if the path was swapped
+        // for a symlink or fifo after the stat, the open
+        // refuses the link and cannot block. Values are
+        // platform-specific (Linux vs macOS/BSD), mirroring
+        // crabby-compat's open_no_follow.
+        #[cfg(target_os = "linux")]
+        const FLAGS: i32 = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(target_os = "linux"))]
+        const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+        opts.custom_flags(FLAGS);
     }
     let mut f = opts
         .open(path)
@@ -900,6 +918,17 @@ mod tests {
         }
         assert!(load_state_text(&r, "fonts").is_none());
         assert!(sync_module(&r, "fonts", &[]).is_err());
+    }
+
+    #[test]
+    fn parent_dir_component_in_root_refused() {
+        let r = roots("parentdir");
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        let escaping = r.state_dir.join("..").join("applets");
+        let err = refuse_symlinked_components(&escaping).expect_err(".. refused");
+        assert!(err.contains("parent-directory"), "{err}");
+        // The plain path itself is still accepted.
+        refuse_symlinked_components(&r.state_dir).expect("plain dir ok");
     }
 
     #[cfg(unix)]
