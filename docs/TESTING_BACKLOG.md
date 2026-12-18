@@ -1337,6 +1337,16 @@ app, the testing still owed before the app can be called done.
       ICC assignment to display backend, font install/enable,
       glyph rendering + clipboard copy) — pure-model unit
       evidence only so far
+- [ ] Complete-OS later applet models round 3 (remote/
+      power plans/phone-modem/graphics diagnostic/family/
+      explorer options/speech, 2026-12-18; applet map
+      61/61): rendered page Light/Dark/Glass for the seven
+      new core pages; backend wiring proof (remote host
+      enable + auth, power-plan apply via privileged
+      helper, modem enumeration, GPU/driver probing,
+      family enforcement, explorer option consumption by
+      CrabbyFiles, speech engine + microphone calibration)
+      — pure-model unit evidence only so far
 
 ## Compat guest-agent binary (2026-12-18, glint)
 - [x] `crabby-guest-agent` session loop vs fixture host over
