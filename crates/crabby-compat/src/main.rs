@@ -13,6 +13,7 @@ use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::classify_failure;
 use crabby_compat::lifecycle::observed_state;
 use crabby_compat::looking_glass::{client_present_in, plan_looking_glass, LookingGlassRequest};
+use crabby_compat::media::inspect_iso;
 use crabby_compat::prefix::{
     execute_delete_prefix, inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix,
     PrefixArch, PrefixKind, PrefixPlan,
@@ -37,7 +38,7 @@ use std::time::Duration;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -1071,6 +1072,52 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
+            }
+        }
+        Some("media") => {
+            if args.get(1).map(String::as_str) != Some("inspect") || args.len() != 3 {
+                return usage();
+            }
+            let path = PathBuf::from(&args[2]);
+            match inspect_iso(&path) {
+                Ok(got) => {
+                    println!("path: {}", got.path.display());
+                    println!("volume label: {}", got.volume_label);
+                    if !got.system_id.is_empty() {
+                        println!("system id: {}", got.system_id);
+                    }
+                    println!(
+                        "size: {} bytes on disk, {} declared by the volume",
+                        got.file_size_bytes, got.declared_size_bytes
+                    );
+                    println!(
+                        "bootable (El Torito): {}",
+                        if got.bootable { "yes" } else { "no" }
+                    );
+                    println!("joliet: {}", if got.joliet { "yes" } else { "no" });
+                    for e in &got.root_entries {
+                        println!(
+                            "  {}{} ({} bytes)",
+                            e.name,
+                            if e.is_dir { "/" } else { "" },
+                            e.size_bytes
+                        );
+                    }
+                    if got.looks_like_windows_install_media() {
+                        println!(
+                            "windows install-media markers: {}",
+                            got.windows_markers.join(", ")
+                        );
+                    }
+                    for w in &got.warnings {
+                        println!("warning: {w}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    ExitCode::from(1)
+                }
             }
         }
         Some("gaming") => {
