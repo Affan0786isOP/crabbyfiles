@@ -189,8 +189,15 @@ pub fn probe_iommu_groups(sysfs_root: &Path) -> Vec<IommuGroup> {
                 continue;
             };
             let dir = dev.path();
+            // Attr reads are bounded like every other compat
+            // read: counts above are capped, but a fifo or huge
+            // planted attr under the sysfs root would otherwise
+            // hang the probe or load whole. Real sysfs attrs are
+            // a few bytes; refusal keeps the same fallback
+            // values (0 / false) an unreadable attr already got.
+            const MAX_ATTR_BYTES: u64 = 4096;
             let read_hex = |name: &str| -> u32 {
-                std::fs::read_to_string(dir.join(name))
+                crate::textfmt::read_bounded_text(&dir.join(name), MAX_ATTR_BYTES)
                     .ok()
                     .and_then(|s| {
                         let s = s.trim().strip_prefix("0x").unwrap_or(s.trim());
@@ -202,7 +209,7 @@ pub fn probe_iommu_groups(sysfs_root: &Path) -> Vec<IommuGroup> {
                 .ok()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .filter(|d| !d.is_empty());
-            let boot_vga = std::fs::read_to_string(dir.join("boot_vga"))
+            let boot_vga = crate::textfmt::read_bounded_text(&dir.join("boot_vga"), MAX_ATTR_BYTES)
                 .map(|s| s.trim() == "1")
                 .unwrap_or(false);
             devices.push(PciDevice {
@@ -1131,6 +1138,39 @@ mod tests {
         assert_eq!(d.driver.as_deref(), Some("nvidia"));
         // No IOMMU tree at all: empty, honest.
         assert!(probe_iommu_groups(&root.join("nowhere")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_hostile_attr_files_do_not_hang_or_load() {
+        // A fifo or oversized planted attr under the sysfs root
+        // must not hang the probe or load whole; the device is
+        // still listed with the unreadable-attr fallbacks.
+        let root = fixture_dir("vfio-hostile-attrs");
+        let dev = root.join("kernel/iommu_groups/3/devices/0000:02:00.0");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("vendor"), "0x8086\n").unwrap();
+        std::fs::write(dev.join("device"), "0x".repeat(8192)).unwrap();
+        std::fs::write(dev.join("class"), "0x020000\n").unwrap();
+        #[cfg(unix)]
+        {
+            let made = std::process::Command::new("mkfifo")
+                .arg(dev.join("boot_vga"))
+                .status()
+                .map(|st| st.success())
+                .unwrap_or(false);
+            assert!(made, "mkfifo fixture");
+        }
+        #[cfg(not(unix))]
+        std::fs::write(dev.join("boot_vga"), "1".repeat(8192)).unwrap();
+
+        let groups = probe_iommu_groups(&root);
+        assert_eq!(groups.len(), 1);
+        let d = &groups[0].devices[0];
+        assert_eq!(d.vendor_id, 0x8086);
+        assert_eq!(d.device_id, 0, "oversized attr falls back, not loaded");
+        assert_eq!(d.class_code, 0x020000);
+        assert!(!d.boot_vga, "fifo/oversized boot_vga falls back");
         let _ = std::fs::remove_dir_all(&root);
     }
 
