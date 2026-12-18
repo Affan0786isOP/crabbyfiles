@@ -412,9 +412,13 @@ refuse to launch, and `assoc decide` stays decision-only.
   material: explicit and absolute, created 0700 when missing,
   refused when symlinked or group/world accessible, and never
   deleted on stop. Evidence is a fake-`swtpm` fixture; no real
-  swtpm/QEMU run or guest TPM is proven yet, and wiring the
-  supervisor into `vm-run --execute` for TPM specs is still
-  owed.
+  swtpm/QEMU run or guest TPM is proven yet. `vm-run
+  --execute` for a TPM spec now spawns the supervisor first
+  (`--tpm-state-dir DIR [--swtpm PATH]`, also with
+  `--registry`; without a state dir execute still refuses
+  rather than start QEMU with a dead TPM) and stops it after
+  QEMU exits; dry-run prints the swtpm plan and spawns
+  nothing.
 - QMP planning/validation (`qmp.rs`, CLI `qmp plan` /
   `qmp check`) plus a Unix-socket client transport
   (`qmp_transport.rs`, CLI `qmp exec <socket> <command>
