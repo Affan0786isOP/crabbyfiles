@@ -43,10 +43,36 @@ pub const MAX_QMP_EVENTS_KEPT: usize = 256;
 
 // ------------------------------------------------------------ commands
 
+/// Display protocol whose ticket `set_password` rotates. QEMU
+/// accepts exactly these two; anything else is not encodable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordProtocol {
+    Spice,
+    Vnc,
+}
+
+impl PasswordProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Spice => "spice",
+            Self::Vnc => "vnc",
+        }
+    }
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "spice" => Some(Self::Spice),
+            "vnc" => Some(Self::Vnc),
+            _ => None,
+        }
+    }
+}
+
 /// The allowlisted QMP commands Crabby may plan. Snapshot commands
 /// carry the vmstate device name QEMU requires; the tag is
 /// validated with the same rules as registry snapshot names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` is hand-written so a `SetPassword` ticket never lands
+/// in a log line.
+#[derive(Clone, PartialEq, Eq)]
 pub enum QmpCommand {
     /// Must be the first command after the greeting.
     Capabilities,
@@ -72,6 +98,34 @@ pub enum QmpCommand {
         tag: String,
         vmstate: String,
     },
+    /// Rotate the SPICE/VNC ticket over the monitor instead of
+    /// putting it in QEMU argv (world-readable via /proc).
+    /// `connected` is QEMU's keep-existing-clients flag: true
+    /// keeps already-connected display clients, false drops them
+    /// so the new ticket takes effect immediately.
+    SetPassword {
+        protocol: PasswordProtocol,
+        password: String,
+        connected: bool,
+    },
+}
+
+impl std::fmt::Debug for QmpCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SetPassword {
+                protocol,
+                connected,
+                ..
+            } => f
+                .debug_struct("SetPassword")
+                .field("protocol", protocol)
+                .field("password", &"<redacted>")
+                .field("connected", connected)
+                .finish(),
+            other => write!(f, "{}", other.execute_name()),
+        }
+    }
 }
 
 impl QmpCommand {
@@ -86,6 +140,7 @@ impl QmpCommand {
             Self::SnapshotSave { .. } => "snapshot-save",
             Self::SnapshotLoad { .. } => "snapshot-load",
             Self::SnapshotDelete { .. } => "snapshot-delete",
+            Self::SetPassword { .. } => "set_password",
         }
     }
 
@@ -116,6 +171,20 @@ impl QmpCommand {
             Self::SnapshotDelete { tag, .. } => {
                 vec![format!("Deletes snapshot {tag:?}; this cannot be undone")]
             }
+            Self::SetPassword {
+                protocol,
+                connected,
+                ..
+            } => vec![format!(
+                "Sets the {} display ticket over QMP (never in QEMU argv); \
+                 {}",
+                protocol.as_str(),
+                if *connected {
+                    "already-connected clients stay connected"
+                } else {
+                    "already-connected clients are dropped"
+                }
+            )],
         }
     }
 
@@ -134,6 +203,16 @@ impl QmpCommand {
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
                 {
                     return Err(format!("invalid vmstate device name {vmstate:?}"));
+                }
+                Ok(())
+            }
+            Self::SetPassword { password, .. } => {
+                // Never echo the ticket in an error.
+                if password.is_empty() || password.chars().count() > 128 {
+                    return Err("display ticket must be 1..=128 characters".into());
+                }
+                if password.chars().any(|c| c.is_control()) {
+                    return Err("display ticket contains control characters".into());
                 }
                 Ok(())
             }
@@ -164,10 +243,41 @@ impl QmpCommand {
                     json_string(vmstate),
                 ));
             }
+            Self::SetPassword {
+                protocol,
+                password,
+                connected,
+            } => {
+                out.push_str(&format!(
+                    ",\"arguments\":{{\"protocol\":{},\"password\":{},\"connected\":{}}}",
+                    json_string(protocol.as_str()),
+                    json_string(password),
+                    connected,
+                ));
+            }
             _ => {}
         }
         out.push_str(&format!(",\"id\":{id}}}"));
         Ok(out)
+    }
+
+    /// Like [`Self::encode`], but safe to print: a `SetPassword`
+    /// ticket is replaced, never shown. Plan/dry-run output must
+    /// use this; only the transport sends the real encoding.
+    pub fn encode_redacted(&self, id: u64) -> Result<String, String> {
+        match self {
+            Self::SetPassword {
+                protocol,
+                connected,
+                ..
+            } => Self::SetPassword {
+                protocol: *protocol,
+                password: "<redacted>".into(),
+                connected: *connected,
+            }
+            .encode(id),
+            other => other.encode(id),
+        }
     }
 }
 
@@ -769,6 +879,40 @@ pub fn parse_outbound(line: &str) -> Result<(QmpCommand, u64), String> {
         "snapshot-save" => snapshot(true, false)?,
         "snapshot-load" => snapshot(false, true)?,
         "snapshot-delete" => snapshot(false, false)?,
+        "set_password" => {
+            let args = value
+                .get("arguments")
+                .ok_or("set_password command lacks arguments")?;
+            let Json::Object(pairs) = args else {
+                return Err("set_password arguments are not an object".into());
+            };
+            let mut keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+            keys.sort_unstable();
+            if keys != ["connected", "password", "protocol"] {
+                return Err(format!(
+                    "set_password arguments have unexpected keys {keys:?}"
+                ));
+            }
+            let protocol = args
+                .get("protocol")
+                .and_then(Json::as_str)
+                .and_then(PasswordProtocol::parse)
+                .ok_or("set_password protocol is not spice or vnc")?;
+            let password = args
+                .get("password")
+                .and_then(Json::as_str)
+                .ok_or("set_password command lacks a password")?
+                .to_string();
+            let connected = match args.get("connected") {
+                Some(Json::Bool(b)) => *b,
+                _ => return Err("set_password connected is not a boolean".into()),
+            };
+            QmpCommand::SetPassword {
+                protocol,
+                password,
+                connected,
+            }
+        }
         other => return Err(format!("QMP command {other:?} is not in the allowlist")),
     };
     if !matches!(
@@ -776,6 +920,7 @@ pub fn parse_outbound(line: &str) -> Result<(QmpCommand, u64), String> {
         QmpCommand::SnapshotSave { .. }
             | QmpCommand::SnapshotLoad { .. }
             | QmpCommand::SnapshotDelete { .. }
+            | QmpCommand::SetPassword { .. }
     ) && value.get("arguments").is_some()
     {
         // Crabby sends no arguments with these commands; a capture
@@ -982,6 +1127,47 @@ mod tests {
             r#"{"execute":"snapshot-save","arguments":{"job-id":"crabby-snapshot-save-3","tag":"s1","vmstate":"disk0","devices":["disk0"],"extra":1},"id":3}"#,
         ] {
             assert!(parse_outbound(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn set_password_redacted_everywhere_but_the_wire() {
+        let cmd = QmpCommand::SetPassword {
+            protocol: PasswordProtocol::Spice,
+            password: "s3cret-ticket".into(),
+            connected: false,
+        };
+        assert_eq!(
+            cmd.encode(7).unwrap(),
+            r#"{"execute":"set_password","arguments":{"protocol":"spice","password":"s3cret-ticket","connected":false},"id":7}"#
+        );
+        let redacted = cmd.encode_redacted(7).unwrap();
+        assert!(redacted.contains("<redacted>"), "{redacted}");
+        assert!(!redacted.contains("s3cret"), "{redacted}");
+        assert!(!format!("{cmd:?}").contains("s3cret"));
+        assert!(!cmd.notes().join(" ").contains("s3cret"));
+        // Round-trip through the exact outbound shape.
+        let (parsed, id) = parse_outbound(&cmd.encode(7).unwrap()).unwrap();
+        assert_eq!((parsed, id), (cmd, 7));
+        for bad in [
+            // Extra key, non-bool connected, unknown protocol.
+            r#"{"execute":"set_password","arguments":{"protocol":"spice","password":"x","connected":false,"extra":1},"id":1}"#,
+            r#"{"execute":"set_password","arguments":{"protocol":"spice","password":"x","connected":"no"},"id":1}"#,
+            r#"{"execute":"set_password","arguments":{"protocol":"rdp","password":"x","connected":false},"id":1}"#,
+            r#"{"execute":"set_password","id":1}"#,
+        ] {
+            assert!(parse_outbound(bad).is_err(), "{bad}");
+        }
+        // Ticket validation never echoes the ticket.
+        for password in ["", "has\nnewline", &"x".repeat(129)] {
+            let err = QmpCommand::SetPassword {
+                protocol: PasswordProtocol::Vnc,
+                password: password.into(),
+                connected: true,
+            }
+            .encode(1)
+            .unwrap_err();
+            assert!(!err.contains("newline"), "{err}");
         }
     }
 }

@@ -31,6 +31,15 @@ Known gaps / not proven:
   idempotent passes queueing Outbox drafts; host calls it on
   arrival, GUI surface owed) — but there is still no real-server
   (4190/STARTTLS socket) proof. PGP still absent.
+- Sender authentication (Leap-8): SPF/DKIM/DMARC verdicts are
+  read from the receiving server's `Authentication-Results`
+  (topmost only) / `Received-SPF` headers at import, aligned
+  against `From:` (organizational-domain approximation, no
+  full public-suffix list), bannered in the reading pane when
+  failed/caution, and exposed via the in-crate
+  `sender_authentication` agent verb. No DNS lookups, no DKIM
+  signature verification of our own, no ARC chain validation;
+  banner screenshots (Light/Dark/Glass) owed.
 - Real-account IMAP/SMTP interop still owed (IDLE, APPEND,
   expunge, CONDSTORE, SPECIAL-USE/LIST-EXTENDED, LIST-STATUS,
   PIPELINING/BDAT/8BITMIME/SMTPUTF8, DSN) — see
