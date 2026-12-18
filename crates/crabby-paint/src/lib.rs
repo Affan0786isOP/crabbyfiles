@@ -69,9 +69,24 @@
 //! smudge carries one colour), and the agent API is a library
 //! facade, not a network endpoint.
 
+//! Leap-7 depth: interchange codecs (QOI/TGA/Netpbm +
+//! PNG metadata inspection, `codecs`), an SVG subset
+//! import/rasterise/export (`svg`), colour-vision
+//! accessibility (simulation, daltonization, contrast
+//! audit, confusable pairs, gamut mapping, `access`),
+//! layer effects/clipping/blend-if (`effects`), and
+//! analysis/print/batch planning (perceptual hashes,
+//! equalisation/CLAHE, Canny edges, print/poster/batch
+//! plans, `analyze`). All library/agent-API only; GUI
+//! wiring is owed integration.
+
+pub mod access;
 pub mod agent;
+pub mod analyze;
 pub mod canvas;
+pub mod codecs;
 pub mod document;
+pub mod effects;
 pub mod font_picker;
 pub mod imaging;
 pub mod paint_ops;
@@ -81,6 +96,7 @@ pub mod project;
 pub mod selection_mask;
 pub mod strings;
 pub mod studio;
+pub mod svg;
 pub mod text_tool;
 pub use crabby_suite_ui::png;
 
@@ -150,3 +166,30 @@ pub fn now_unix() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
+
+pub use access::{
+    audit_palette_contrast, best_text_on, chromaticity, confusable_pairs, daltonize_canvas,
+    daltonize_color, gamut_map_lab, in_gamut, simulate_canvas, simulate_color, ColorGamut,
+    ConfusablePair, ContrastAudit, ContrastPair, VisionDeficiency, MAX_AUDIT_COLORS,
+    MAX_REPORT_PAIRS,
+};
+pub use analyze::{
+    average_hash, canny_edges, clahe, difference_hash, equalize_histogram, hamming_distance,
+    hash_similarity, laplacian_edges, perceptual_hash, plan_batch, plan_poster, plan_print,
+    BatchInput, BatchItemPlan, BatchOp, BatchPlan, EdgeMap, PaperSize, PosterPlan, PrintFit,
+    PrintPlan, Similarity, MAX_BATCH_ITEMS, MAX_TEMPLATE_CHARS,
+};
+pub use codecs::{
+    decode_interchange, decode_netpbm, decode_qoi, decode_tga, encode_pgm, encode_ppm, encode_qoi,
+    encode_tga, parse_png_metadata, sniff_format, ImageFormat, PngMetadata, PngTextEntry,
+    MAX_CODEC_BYTES, MAX_CODEC_PIXELS, MAX_PNG_CHUNKS, MAX_PNG_TEXT_CHARS, MAX_PNG_TEXT_ENTRIES,
+};
+pub use effects::{
+    apply_blend_if, apply_clipping_mask, apply_effects, drop_shadow, inner_shadow, outer_glow,
+    stroke_outline, BlendIf, LayerEffect, StrokePosition, MAX_EFFECT_OFFSET, MAX_EFFECT_RADIUS,
+    MAX_EFFECT_STACK,
+};
+pub use svg::{
+    canvas_to_svg, export_svg, parse_svg, rasterize_svg, SvgDocument, SvgShape, MAX_SVG_BYTES,
+    MAX_SVG_COORD, MAX_SVG_EXPORT_PIXELS, MAX_SVG_POINTS, MAX_SVG_SHAPES, MAX_SVG_TOTAL_POINTS,
+};
