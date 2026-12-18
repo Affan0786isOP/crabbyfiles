@@ -7,6 +7,28 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Glint Leap-6 distro (2026-12-17 night)
+- **Installer probing + wizard wiring** (PR #286, merged
+  `54649cd`): read-only disk/requirements probing
+  (`--probe-disks/--probe-requirements`, boot-medium/
+  running-root/mounted/virtual/unknown-size refusals), PCI
+  hardware/driver inventory (`--probe-hardware`), probed
+  verdicts wired into the wizard (refused targets blocked,
+  labelled demo fallback), per-partition fs/label/UUID
+  identity probing (fixture-proven; no hardware claim).
+- **Privileged-helper design + sandbox executor**: gate-1
+  design in `docs/DISTRO_HELPER.md` (polkit-style split,
+  helper-side validation/re-probing, audit log; helper
+  itself not implemented/shipped) and `sandbox.rs`
+  (`--sandbox-image/--sandbox-digest`) applying a sealed
+  plan's layout as inert metadata to a pre-sized regular
+  file only, with tested device/symlink/virtual-path/
+  system-dir/mounted/too-small/digest refusals. Installer
+  tests 76 lib + 5 e2e; `validate-distro.sh` OK.
+- **Gallery index exact**: installer partitions
+  Light/Dark/Glass trio from #286 indexed; refs == disk at
+  1,970 PNGs.
+
 ### Chief 23:11 EST cycle (2026-12-17 night)
 - **Task Manager Leap-2** (Tejaswi PR #283, union-integrated):
   Insights health tab, pause/refresh interval, subtree rollup,

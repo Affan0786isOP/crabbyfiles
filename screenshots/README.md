@@ -2268,6 +2268,15 @@ Crabby Installer prototype welcome step (Calamares-style, dry-run only, demo dat
 ### installer-location-light.png
 <img src="apps/installer/installer-location-light.png" width="720" alt="installer-location-light.png">
 
+### installer-partitions-dark.png
+<img src="apps/installer/installer-partitions-dark.png" width="720" alt="installer-partitions-dark.png">
+
+### installer-partitions-glass.png
+<img src="apps/installer/installer-partitions-glass.png" width="720" alt="installer-partitions-glass.png">
+
+### installer-partitions-light.png
+<img src="apps/installer/installer-partitions-light.png" width="720" alt="installer-partitions-light.png">
+
 ### installer-summary-dark.png
 <img src="apps/installer/installer-summary-dark.png" width="720" alt="installer-summary-dark.png">
 
