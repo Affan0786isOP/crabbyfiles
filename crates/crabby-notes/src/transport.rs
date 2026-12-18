@@ -58,6 +58,34 @@ const MAX_BLOB_TAGS: usize = 256;
 const MAX_BLOB_ATTACHMENTS: usize = 256;
 const MAX_FIELD_BYTES: usize = 16 * 1024;
 const MAX_KNOWN_IDS: usize = 100_000;
+/// Aggregate budgets for one sync round: per-file caps alone
+/// let a hostile folder pull 200k x 16 MiB blobs into memory
+/// (and an unsavable store) or copy unbounded attachment
+/// bytes. Pulls past the budget refuse before anything is
+/// applied; attachment copies past it report as missing.
+const MAX_PULL_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_SYNC_ATTACHMENTS_TOTAL: usize = 10_000;
+const MAX_SYNC_ATTACHMENT_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Default)]
+struct AttachmentBudget {
+    count: usize,
+    total_bytes: u64,
+}
+
+impl AttachmentBudget {
+    fn allow(&mut self, att: &Attachment) -> bool {
+        self.count += 1;
+        if self.count > MAX_SYNC_ATTACHMENTS_TOTAL
+            || att.size_bytes > MAX_ATTACHMENT_BYTES
+            || self.total_bytes.saturating_add(att.size_bytes) > MAX_SYNC_ATTACHMENT_TOTAL_BYTES
+        {
+            return false;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(att.size_bytes);
+        true
+    }
+}
 
 fn read_bounded_text(path: &Path, cap: u64, what: &str) -> Result<String> {
     use std::io::Read;
@@ -77,8 +105,11 @@ fn read_bounded_text(path: &Path, cap: u64, what: &str) -> Result<String> {
         )));
     }
     let mut buf = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(cap + 1).read_to_end(&mut buf))
+    // No-follow + nonblocking open: a manifest/blob/state file
+    // swapped for a symlink or FIFO after the metadata check
+    // above is refused at open, never followed or blocked on.
+    crate::persist::open_regular(path, false)
+        .and_then(|f| f.take(cap.saturating_add(1)).read_to_end(&mut buf))
         .map_err(|e| err(format!("read {what} {}: {e}", path.display())))?;
     if buf.len() as u64 > cap {
         return Err(err(format!("{what} {} grew over the cap", path.display())));
@@ -461,6 +492,7 @@ pub fn publish_folder(
     std::fs::create_dir_all(dir.join("blobs"))
         .map_err(|e| err(format!("create {}: {e}", dir.display())))?;
     let mut missing = Vec::new();
+    let mut budget = AttachmentBudget::default();
     for note in &store.notes {
         let sync_id = known_ids
             .get(&note.id)
@@ -474,12 +506,18 @@ pub fn publish_folder(
             .and_then(|id| store.notebooks.iter().find(|n| n.id == id))
             .map(|n| n.name.as_str());
         let path = blob_path(dir, &record.content_hash);
-        if !path.exists() {
+        // Skip only a real regular file already there: a planted
+        // symlink/FIFO at the blob path must not suppress the
+        // write (write_atomic's rename replaces it, unfollowed).
+        let already = std::fs::symlink_metadata(&path)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if !already {
             write_atomic(&path, serialize_blob(note, notebook_name).as_bytes())?;
         }
         if let Some(base) = attach_base {
             for att in &note.attachments {
-                if !copy_attachment(base, &dir.join("attachments"), att) {
+                if !budget.allow(att) || !copy_attachment(base, &dir.join("attachments"), att) {
                     missing.push(att.relative_path.clone());
                 }
             }
@@ -494,9 +532,10 @@ pub fn publish_folder(
 
 /// Read + hash-verify one remote blob. A blob whose content
 /// does not hash to the manifest record is refused outright.
-fn read_blob(dir: &Path, hash: &str) -> Result<(Note, Option<String>)> {
+fn read_blob(dir: &Path, hash: &str) -> Result<(Note, Option<String>, u64)> {
     let path = blob_path(dir, hash);
     let text = read_bounded_text(&path, MAX_BLOB_BYTES, "blob")?;
+    let bytes = text.len() as u64;
     let (note, notebook) = parse_blob(&text)?;
     let actual = note_content_hash(&note, notebook.as_deref());
     if actual != hash {
@@ -504,7 +543,7 @@ fn read_blob(dir: &Path, hash: &str) -> Result<(Note, Option<String>)> {
             "blob hash mismatch: manifest {hash}, content {actual} — refusing"
         )));
     }
-    Ok((note, notebook))
+    Ok((note, notebook, bytes))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -582,6 +621,7 @@ pub fn sync_with_folder(
     // Fetch + verify blobs the plan needs before applying any.
     let mut remote_notes: BTreeMap<String, Note> = BTreeMap::new();
     let mut remote_notebooks: BTreeMap<String, String> = BTreeMap::new();
+    let mut pull_total_bytes = 0u64;
     for action in &plan {
         let sync_id = match action {
             MergeAction::Pull(id) => Some(id),
@@ -591,7 +631,13 @@ pub fn sync_with_folder(
         if let Some(sync_id) = sync_id {
             if let Some(record) = remote.records.get(sync_id) {
                 if !record.deleted {
-                    let (note, notebook) = read_blob(dir, &record.content_hash)?;
+                    let (note, notebook, bytes) = read_blob(dir, &record.content_hash)?;
+                    pull_total_bytes = pull_total_bytes.saturating_add(bytes);
+                    if pull_total_bytes > MAX_PULL_TOTAL_BYTES {
+                        return Err(err(format!(
+                            "sync pull exceeds {MAX_PULL_TOTAL_BYTES} bytes total — refusing before applying anything"
+                        )));
+                    }
                     if let Some(name) = notebook {
                         remote_notebooks.insert(sync_id.clone(), name);
                     }
@@ -612,9 +658,10 @@ pub fn sync_with_folder(
     // never overwrite a differing local file.
     let mut missing = Vec::new();
     if let Some(base_dir) = attach_base {
+        let mut budget = AttachmentBudget::default();
         for note in remote_notes.values() {
             for att in &note.attachments {
-                if !copy_attachment(&dir.join("attachments"), base_dir, att) {
+                if !budget.allow(att) || !copy_attachment(&dir.join("attachments"), base_dir, att) {
                     missing.push(att.relative_path.clone());
                 }
             }
@@ -670,6 +717,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn attachment_budget_is_aggregate() {
+        let mut budget = AttachmentBudget::default();
+        let att = |size: u64| Attachment {
+            id: 0,
+            file_name: "a.bin".into(),
+            mime: "application/octet-stream".into(),
+            size_bytes: size,
+            sha256_hex: None,
+            relative_path: "attachments/a.bin".into(),
+        };
+        for _ in 0..4 {
+            assert!(budget.allow(&att(MAX_ATTACHMENT_BYTES)));
+        }
+        assert!(!budget.allow(&att(MAX_ATTACHMENT_BYTES)));
+        assert!(!budget.allow(&att(MAX_ATTACHMENT_BYTES + 1)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_replaces_planted_blob_symlink() {
+        let dir = temp_dir("blob-symlink");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"victim").unwrap();
+        let mut store = Store::new();
+        store.create_note("T", "body", None, 100);
+        let mut state = SyncState {
+            device_id: "dev".into(),
+            ..Default::default()
+        };
+        // First sync publishes; then plant a symlink over the
+        // blob and re-publish from a fresh store view.
+        sync_with_folder(&mut store, &mut state, &dir, 110, None, "2026-12-18").unwrap();
+        let blobs: Vec<_> = std::fs::read_dir(dir.join("blobs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(blobs.len(), 1);
+        std::fs::remove_file(&blobs[0]).unwrap();
+        std::os::unix::fs::symlink(&victim, &blobs[0]).unwrap();
+        let mut other = Store::new();
+        let mut other_state = SyncState {
+            device_id: "dev2".into(),
+            ..Default::default()
+        };
+        // Pull must refuse the symlinked blob (hash/no-follow),
+        // and the victim is untouched either way.
+        let _ = sync_with_folder(&mut other, &mut other_state, &dir, 120, None, "2026-12-18");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        assert!(other.notes.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

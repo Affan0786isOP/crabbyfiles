@@ -1467,6 +1467,15 @@ impl App {
             &crabby_notes::civil_date(now),
         ) {
             Ok(report) => {
+                // Store first, sync state second (see CLI path):
+                // never advance the base manifest past notes
+                // that are not durable yet.
+                if let Err(e) = save_store(&self.store, &store_path) {
+                    self.status = format!(
+                        "Synced in memory but store save failed: {e} (sync state not advanced; Ctrl+S to retry)"
+                    );
+                    return;
+                }
                 if let Err(e) = save_sync_state(&store_path, &state) {
                     self.status = format!("Synced but sync-state save failed: {e}");
                     return;
@@ -5428,6 +5437,14 @@ fn main() {
                 &crabby_notes::civil_date(now_unix()),
             ) {
                 Ok(r) => {
+                    // Store first, sync state second: advancing
+                    // the base manifest before the merged notes
+                    // are durable could pull-delete them on the
+                    // next round if the store save then fails.
+                    if let Err(e) = save_store(&store, path) {
+                        eprintln!("crabby-notes: cannot save {}: {e}", path.display());
+                        std::process::exit(1);
+                    }
                     if let Err(e) = save_sync_state(path, &state) {
                         eprintln!("crabby-notes: sync-state save failed: {e}");
                         std::process::exit(1);

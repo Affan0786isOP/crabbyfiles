@@ -93,6 +93,12 @@ pub fn parse_wiki_links(body: &str) -> Vec<WikiLink> {
 
 fn parse_line(line: &str, base: usize, out: &mut Vec<WikiLink>) {
     let bytes = line.as_bytes();
+    // `]]` positions indexed once: rescanning to end-of-line
+    // for every `[[` is quadratic on a hostile line of openers
+    // with no closer.
+    let closers: Vec<usize> = (0..bytes.len().saturating_sub(1))
+        .filter(|&j| bytes[j] == b']' && bytes[j + 1] == b']')
+        .collect();
     let mut i = 0;
     let mut in_code = false;
     while i + 1 < bytes.len() {
@@ -102,7 +108,10 @@ fn parse_line(line: &str, base: usize, out: &mut Vec<WikiLink>) {
             continue;
         }
         if !in_code && bytes[i] == b'[' && bytes[i + 1] == b'[' {
-            if let Some(end_rel) = line[i + 2..].find("]]") {
+            let closer = closers
+                .get(closers.partition_point(|&p| p < i + 2))
+                .map(|&p| p - (i + 2));
+            if let Some(end_rel) = closer {
                 let inner = &line[i + 2..i + 2 + end_rel];
                 if !inner.contains('[') && !inner.trim().is_empty() {
                     let (target_part, alias) = match inner.split_once('|') {
@@ -700,6 +709,18 @@ mod tests {
         s.add_tag(beta, "release", 200);
         s.add_tag(gamma, "demo", 100);
         (s, alpha, beta, gamma)
+    }
+
+    #[test]
+    fn hostile_openers_without_closers_parse_empty() {
+        let body = "[[".repeat(50_000);
+        assert!(parse_wiki_links(&body).is_empty());
+        // A later real link after complete (non-nesting) text
+        // still parses.
+        let body = format!("{} [[Real]]", "plain ".repeat(10_000));
+        let links = parse_wiki_links(&body);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target, "Real");
     }
 
     #[test]

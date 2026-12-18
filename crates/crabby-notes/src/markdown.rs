@@ -119,9 +119,22 @@ impl Block {
     }
 }
 
+/// Inline nesting cap: bold/italic/strike content is parsed
+/// recursively, and a hostile body (imported/synced) must not
+/// be able to grow the call stack without bound. Past the cap
+/// the inner text stays a single literal span (flags applied).
+const MAX_INLINE_DEPTH: usize = 32;
+/// Table width cap: a separator row of millions of cells would
+/// otherwise force every body row to be padded to that width.
+const MAX_TABLE_COLUMNS: usize = 64;
+
 /// Parse inline markup into spans. Delimiters without a closing
 /// partner stay literal.
 pub fn parse_inline(src: &str) -> Vec<Span> {
+    parse_inline_depth(src, 0)
+}
+
+fn parse_inline_depth(src: &str, depth: usize) -> Vec<Span> {
     let chars: Vec<char> = src.chars().collect();
     let mut spans: Vec<Span> = Vec::new();
     let mut buf = String::new();
@@ -132,12 +145,29 @@ pub fn parse_inline(src: &str) -> Vec<Span> {
             spans.push(Span::plain(std::mem::take(buf)));
         }
     };
-    // Find `delim` starting at or after `from`; returns its index.
-    let find = |from: usize, delim: &[char]| -> Option<usize> {
-        if delim.is_empty() || from + delim.len() > chars.len() {
-            return None;
+    // Delimiter positions, indexed once: searching for a closing
+    // delimiter by rescanning to end-of-text at every opener is
+    // quadratic on hostile input (`[[[[...`, `[[a [[a ...` with
+    // no closers in a 16 MiB imported body). Binary search in
+    // the position list keeps each lookup logarithmic.
+    let mut positions: std::collections::HashMap<char, Vec<usize>> = Default::default();
+    let mut pair_positions: std::collections::HashMap<char, Vec<usize>> = Default::default();
+    for (idx, &c) in chars.iter().enumerate() {
+        if matches!(c, ']' | ')' | '>' | '`' | '*' | '~' | '_') {
+            positions.entry(c).or_default().push(idx);
+            if chars.get(idx + 1) == Some(&c) {
+                pair_positions.entry(c).or_default().push(idx);
+            }
         }
-        (from..=chars.len() - delim.len()).find(|&j| chars[j..j + delim.len()] == *delim)
+    }
+    let find = |from: usize, delim: &[char]| -> Option<usize> {
+        let list = match delim {
+            [c] => positions.get(c)?,
+            [c, d] if c == d => pair_positions.get(c)?,
+            _ => return None,
+        };
+        let at = list.partition_point(|&p| p < from);
+        list.get(at).copied()
     };
     let slice = |a: usize, b: usize| -> String { chars[a..b].iter().collect() };
 
@@ -193,10 +223,13 @@ pub fn parse_inline(src: &str) -> Vec<Span> {
         // Bare URL autolink at a word boundary.
         if (c == 'h' || c == 'w') && (i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '(')
         {
-            let rest: String = chars[i..].iter().collect();
-            let is_url = rest.starts_with("https://")
-                || rest.starts_with("http://")
-                || rest.starts_with("www.");
+            // Prefix check on the char slice: collecting the
+            // rest of the text here made `h h h ...` quadratic.
+            let starts = |pat: &str| {
+                chars.len() - i >= pat.len()
+                    && pat.chars().enumerate().all(|(k, pc)| chars[i + k] == pc)
+            };
+            let is_url = starts("https://") || starts("http://") || starts("www.");
             if is_url {
                 let mut end = i;
                 while end < chars.len()
@@ -252,7 +285,12 @@ pub fn parse_inline(src: &str) -> Vec<Span> {
                 if end > i + 2 {
                     flush(&mut spans, &mut buf);
                     // Bold content may itself carry italic/code spans.
-                    for mut inner in parse_inline(&slice(i + 2, end)) {
+                    let inner_spans = if depth >= MAX_INLINE_DEPTH {
+                        vec![Span::plain(slice(i + 2, end))]
+                    } else {
+                        parse_inline_depth(&slice(i + 2, end), depth + 1)
+                    };
+                    for mut inner in inner_spans {
                         if c == '*' {
                             inner.bold = true;
                         } else {
@@ -270,7 +308,12 @@ pub fn parse_inline(src: &str) -> Vec<Span> {
             if let Some(end) = find(i + 1, &[c]) {
                 if end > i + 1 {
                     flush(&mut spans, &mut buf);
-                    for mut inner in parse_inline(&slice(i + 1, end)) {
+                    let inner_spans = if depth >= MAX_INLINE_DEPTH {
+                        vec![Span::plain(slice(i + 1, end))]
+                    } else {
+                        parse_inline_depth(&slice(i + 1, end), depth + 1)
+                    };
+                    for mut inner in inner_spans {
                         inner.italic = true;
                         spans.push(inner);
                     }
@@ -491,7 +534,7 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
         if trimmed.contains('|') {
             if let Some(aligns) = lines.peek().and_then(|next| table_aligns(next.trim())) {
                 let header_cells = split_table_row(trimmed);
-                if header_cells.len() == aligns.len() {
+                if header_cells.len() == aligns.len() && aligns.len() <= MAX_TABLE_COLUMNS {
                     flush_para!();
                     lines.next(); // separator
                     let width = header_cells.len();
@@ -707,6 +750,43 @@ pub fn excerpt(src: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hostile_inline_input_stays_bounded_and_literal() {
+        // Unmatched openers of every kind, no closers: must
+        // complete (position-indexed lookup, not quadratic
+        // rescans) and keep the text.
+        for src in [
+            "[".repeat(50_000),
+            "[[".repeat(25_000),
+            "![".repeat(25_000),
+            "<".repeat(50_000),
+            "`".repeat(50_000),
+            "h ".repeat(25_000),
+            "w ".repeat(25_000),
+        ] {
+            let spans = parse_inline(&src);
+            let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert!(!text.is_empty());
+        }
+        // Deep alternating nesting hits the depth cap, not the
+        // stack limit.
+        let mut src = String::new();
+        for _ in 0..500 {
+            src.push_str("**a *b ~~c _d ");
+        }
+        src.push_str("core");
+        for _ in 0..500 {
+            src.push_str(" d_ c~~ b* a**");
+        }
+        let spans = parse_inline(&src);
+        assert!(spans.iter().any(|s| s.text.contains("core")));
+        // Oversized table header degrades to paragraph text.
+        let header = format!("|{}|", " a |".repeat(500));
+        let sep = format!("|{}|", "---|".repeat(500));
+        let blocks = parse_markdown(&format!("{header}\n{sep}\n| x |\n"));
+        assert!(!matches!(blocks.first(), Some(Block::Table { .. })));
+    }
 
     #[test]
     fn wiki_links_render_as_note_links() {
