@@ -362,9 +362,13 @@ pub fn run_due_jobs(
 
 // ------------------------------------------------------------ daemon loop
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DaemonLoopConfig {
     pub interval_secs: u64,
+    /// Graceful stop flag (Leap-19): set by the Unix signal
+    /// handler (`service::install_stop_signals`) or any host.
+    /// Checked exactly like the stop file.
+    pub stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// `None` = until the stop file appears (the CLI
     /// requires one bound or the other).
     pub max_ticks: Option<u64>,
@@ -375,6 +379,7 @@ impl Default for DaemonLoopConfig {
     fn default() -> Self {
         Self {
             interval_secs: 60,
+            stop_flag: None,
             max_ticks: None,
             stop_file: None,
         }
@@ -392,6 +397,8 @@ pub struct DaemonLoopReport {
     pub jobs_failed: u64,
     pub jobs_backed_off: u64,
     pub stopped_by_file: bool,
+    /// Stopped via the shared stop flag / signal (Leap-19).
+    pub stopped_by_signal: bool,
 }
 
 impl DaemonLoopReport {
@@ -403,7 +410,9 @@ impl DaemonLoopReport {
             self.jobs_failed,
             self.jobs_backed_off,
             self.load_errors,
-            if self.stopped_by_file {
+            if self.stopped_by_signal {
+                ", stopped by signal"
+            } else if self.stopped_by_file {
                 ", stopped by stop file"
             } else {
                 ""
@@ -434,7 +443,17 @@ pub fn run_daemon_loop(
     let mut report = DaemonLoopReport::default();
     let stop_present =
         |config: &DaemonLoopConfig| config.stop_file.as_ref().is_some_and(|p| p.exists());
+    let signal_present = |config: &DaemonLoopConfig| {
+        config
+            .stop_flag
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+    };
     loop {
+        if signal_present(config) {
+            report.stopped_by_signal = true;
+            break;
+        }
         if stop_present(config) {
             report.stopped_by_file = true;
             break;
@@ -468,6 +487,10 @@ pub fn run_daemon_loop(
         // Sleep until the next tick, sliced for the stop file.
         let mut remaining = config.interval_secs.max(1);
         while remaining > 0 {
+            if signal_present(config) {
+                report.stopped_by_signal = true;
+                return report;
+            }
             if stop_present(config) {
                 report.stopped_by_file = true;
                 return report;
@@ -1178,6 +1201,7 @@ enabled false
         };
         let config = DaemonLoopConfig {
             interval_secs: 3600,
+            stop_flag: None,
             max_ticks: Some(3),
             stop_file: None,
         };
@@ -1204,6 +1228,7 @@ enabled false
             CatchUpPolicy::RunOnceNow,
             &DaemonLoopConfig {
                 interval_secs: 1,
+                stop_flag: None,
                 max_ticks: Some(2),
                 stop_file: None,
             },
@@ -1223,6 +1248,7 @@ enabled false
             CatchUpPolicy::RunOnceNow,
             &DaemonLoopConfig {
                 interval_secs: 1,
+                stop_flag: None,
                 max_ticks: None,
                 stop_file: Some(stop.clone()),
             },
@@ -1245,6 +1271,7 @@ enabled false
             CatchUpPolicy::RunOnceNow,
             &DaemonLoopConfig {
                 interval_secs: 3600,
+                stop_flag: None,
                 max_ticks: None,
                 stop_file: Some(stop),
             },
@@ -1254,6 +1281,28 @@ enabled false
         );
         assert_eq!(report.ticks, 1);
         assert!(report.stopped_by_file);
+        // Stop flag (Leap-19 signal path) set during sleep.
+        let flag = crate::service::new_stop_flag();
+        let flag2 = std::sync::Arc::clone(&flag);
+        let mut sleep4 = move |_: std::time::Duration| {
+            flag2.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let report = run_daemon_loop(
+            &jobs_path,
+            CatchUpPolicy::RunOnceNow,
+            &DaemonLoopConfig {
+                interval_secs: 3600,
+                stop_flag: Some(flag),
+                max_ticks: None,
+                stop_file: None,
+            },
+            &mut clock2,
+            &mut sleep4,
+            &mut on_tick2,
+        );
+        assert_eq!(report.ticks, 1);
+        assert!(report.stopped_by_signal);
+        assert!(report.label().contains("stopped by signal"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

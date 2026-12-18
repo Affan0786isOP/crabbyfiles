@@ -15,8 +15,13 @@
 //! entities), structured conversions (CSV/JSON/Markdown
 //! tables, XML, INI), text metrics/readability, tag
 //! collections with ranked search, diff/merge, retention
-//! and sync planners, MIME negotiation, and a11y
-//! announcements.
+//! and sync planners, MIME negotiation, a11y
+//! announcements, and Leap-7 depth: usage analytics with
+//! forecasting, deep content classification, retention-policy
+//! simulation, privacy auditing, multi-format bundle
+//! packaging/verification, three-way sync-conflict
+//! resolution, transformation-recipe validation, and
+//! screen-reader announcement planning for shell surfaces.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -28,6 +33,9 @@
 //! the agent API is a library facade, not a network endpoint.
 
 pub mod agent;
+pub mod analytics;
+pub mod announce;
+pub mod bundle;
 pub mod codec;
 pub mod collections;
 pub mod exchange;
@@ -116,4 +124,24 @@ pub use structured::{
     entry_ini_to_json, entry_json_to_csv, entry_xml_pretty, ini_to_json, json_to_csv,
     json_to_table, markdown_to_csv, markdown_to_table, parse_delimited, parse_ini, parse_table,
     table_to_delimited, table_to_json, table_to_markdown, xml_minify, xml_pretty, Delimiter, Table,
+};
+
+pub use analytics::{
+    classify_deep, classify_entry, privacy_audit, rank_simulations, simulate_policies,
+    usage_analytics, Classification, ContentClass, DayForecast, PolicySimulation, PrivacyAudit,
+    PrivacyFinding, PrivacyFindingKind, SimulatedPolicy, UsageAnalytics, BURST_MIN_ENTRIES,
+    FORECAST_DAYS, MAX_ANALYTICS_ENTRIES, MAX_CLASSIFY_SCAN_BYTES, MAX_SIMULATED_POLICIES,
+};
+pub use announce::{
+    audit_focus_order, plan_announcements, render_event, sanitize_spoken, AnnounceConfig,
+    AnnounceEvent, AnnouncementPlan, FocusAudit, PlannedAnnouncement, Priority, ShellSurface,
+    TimedEvent, Verbosity, MAX_ANNOUNCE_CHARS, MAX_ANNOUNCE_EVENTS,
+};
+pub use bundle::{
+    crc32, diff_bundles, fnv1a64, pack_bundle, parse_bundle, resolve_sync, serialize_bundle,
+    unpack_bundle, validate_recipe, validate_recipes, verify_bundle, Bundle, BundleCandidate,
+    BundleDiff, BundleEntry, BundlePayload, BundleVerification, Checksum, Recipe, RecipeIssue,
+    RecipeIssueKind, RecipeReport, Representation, SyncDecision, SyncPlan, SyncResolution,
+    SyncSide, BUNDLE_HEADER, MAX_BUNDLE_BYTES, MAX_BUNDLE_ENTRIES, MAX_BUNDLE_PAYLOAD_BYTES,
+    MAX_BUNDLE_REPRESENTATIONS, MAX_RECIPES, MAX_SYNC_RECORDS,
 };

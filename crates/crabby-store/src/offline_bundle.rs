@@ -587,6 +587,7 @@ mod tests {
             revoked: Vec::new(),
             depends_on: Vec::new(),
             conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
         }
     }
 

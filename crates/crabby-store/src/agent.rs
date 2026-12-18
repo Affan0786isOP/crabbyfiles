@@ -1977,6 +1977,7 @@ mod tests {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -2163,6 +2164,7 @@ mod tests {
                     revoked: Vec::new(),
                     depends_on: Vec::new(),
                     conflicts_with: Vec::new(),
+                    range_relations: Vec::new(),
                 }],
             };
             let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -2219,6 +2221,7 @@ mod tests {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -2265,6 +2268,7 @@ mod tests {
             revoked,
             depends_on: Vec::new(),
             conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
         };
         let write = |name: &str, rollout: Option<u8>, e: ManifestEntry| {
             let signed = SignedManifest::sign(
@@ -2382,6 +2386,7 @@ mod tests {
                     revoked: Vec::new(),
                     depends_on: Vec::new(),
                     conflicts_with: Vec::new(),
+                    range_relations: Vec::new(),
                 }],
             };
             let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -2455,6 +2460,7 @@ mod tests {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         };
         let path = dir.join("manifest-expiry.txt");
@@ -2742,6 +2748,7 @@ mod tests {
                     min_version: Some(Version::parse("0.9.0").unwrap()),
                 }],
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         };
         let signed = crate::SignedManifest::sign(manifest, &SEED).unwrap();

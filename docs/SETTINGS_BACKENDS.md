@@ -179,7 +179,10 @@ config-editor materializes the non-protected tree to
 `crabby/config-tree.txt` with a `load_config_value` reader
 (protected subtrees never materialized or served); power-plans
 syncs active-plan timeouts to `crabby/power-plan.txt` for an
-idle watcher (`effective_timeouts_now`), with lid/button/
+idle watcher (`effective_timeouts_now`; round 3 adds the
+`idle_watcher` model — activity/AC-DC/tick deadlines emitting
+DisplayOff/Lock/Sleep/Hibernate requests once per idle period,
+actuators owed), with lid/button/
 processor settings reported not-applied (privileged helper);
 explorer-options is read through `explorer_view_defaults`
 (toggles + per-folder memory); charmap's copy buffer goes to a
@@ -187,7 +190,9 @@ explorer-options is read through `explorer_view_defaults`
 is read through `policy_gate`/`agent_access_allowed` (computer
 scope wins; agent-facade wiring owed); family through
 `family_decision` (bedtime/screen-time/category for login/lock;
-usage tracking owed); troubleshooting runs observe-only host
+round 3 adds `family_usage` guarded daily accounting feeding
+`family_decision_now`, fail-closed on corrupt state; session
+watcher + login/lock enforcement owed); troubleshooting runs observe-only host
 probes and writes a probe report. Remote, speech, phone/modem,
 storage spaces, and optimize stay state-only and say so in the
 apply status. Overrides the model parser rejects stay stored-only and

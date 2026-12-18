@@ -59,7 +59,20 @@ plan) and agent facade verbs `plan_repair` (read-only,
 bounded view, stores the plan) / `execute_repair` (control +
 confirmation, runs the stored plan once, bounded report);
 bus registration in crabby-agent is still chief-batch
-shared work. Leap-18: monthly schedule (`monthly <1-31>
+shared work. Leap-19: OS service plan (`src/service.rs`,
+CLI `--service-plan systemd|launchd|windows
+--service-exe <path> --service-jobs <path>`, agent facade
+`service_plan`/`local_next_runs`): generated systemd user
+unit+timer, launchd agent plist, and Windows Task
+Scheduler XML with escaped paths and named install/
+uninstall steps — plan only, nothing written/installed/run;
+Unix SIGINT/SIGTERM graceful stop for `--daemon-loop`
+(handler sets an atomic, loop checks it like the stop file,
+a running backup finishes its job; non-Unix says so and
+keeps the stop file); local-time schedule evaluation
+(`--tz-next <schedule> --tz utc|+05:30|us:-05:00|eu:+01:00`,
+fixed offset + US/EU DST rules with gap-shift/overlap
+policies). Leap-18: monthly schedule (`monthly <1-31>
 HH:MM`, clamped to month end, jobs file + editor + cycle
 button), in-process daemon loop (`--daemon-loop` with
 `--daemon-ticks` or `--daemon-stop-file`, jobs file
@@ -86,10 +99,14 @@ Honest limits / not yet:
   swapped since planning), bus registration still owed.
 - **No installed scheduler/service.** A host (shell service,
   cron, Task Scheduler) must start `--daemon-once` ticks or
-  the `--daemon-loop` process; nothing registers with the
-  OS scheduler, installs a service, or handles signals
-  beyond the loop's stop file. Schedule times are UTC
-  (no local-time/DST schedules).
+  the `--daemon-loop` process. Leap-19 generates the exact
+  service files/steps for review but still installs
+  nothing itself; the user/host runs the steps. Unix
+  signals stop the loop gracefully; Windows keeps the stop
+  file. Jobs-file schedule times remain UTC; local-time
+  evaluation is a stated-zone rule engine (fixed/US/EU
+  DST), not a tz database and not host-zone detection, and
+  due assessment still runs on the UTC template.
 - **Unsigned manifests.** Digest-chained (tamper-evident), not
   signed: a writer who rewrites every manifest defeats the
   chain. Snapshot folders are plain; encryption is the

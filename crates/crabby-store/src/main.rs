@@ -985,19 +985,20 @@ impl App {
                             .role(ui::Role::Label)
                             .disabled(true),
                     );
-                    let facts = Rect::new(cx + cw - 252.0, header.bottom() + 16.0, 252.0, 330.0);
+                    let facts = Rect::new(cx + cw - 252.0, header.bottom() + 16.0, 252.0, 430.0);
                     if facts.bottom() < h - status_h() {
                         self.hits.push_semantic(
                             facts,
                             "detail-facts",
                             HitMeta::button(format!(
-                                "Version {}, download size {}, license {}, platforms {}, app ID {}, offline bundle: {}",
+                                "Version {}, download size {}, license {}, platforms {}, app ID {}, offline bundle: {}, signed relations: {}",
                                 entry.version_label(),
                                 entry.size_label(),
                                 entry.license,
                                 entry.platforms.join(", "),
                                 entry.id,
-                                offline_bundle_detail(self, &entry.id)
+                                offline_bundle_detail(self, &entry.id),
+                                signed_relations_detail(self, &entry.id)
                             ))
                             .role(ui::Role::Label)
                             .disabled(true),
@@ -2036,6 +2037,7 @@ impl App {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
@@ -2097,6 +2099,7 @@ impl App {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
@@ -2147,6 +2150,7 @@ impl App {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }
         };
         let manifest = Manifest {
@@ -2209,6 +2213,7 @@ impl App {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }
         };
         let manifest = Manifest {
@@ -2273,6 +2278,7 @@ impl App {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }
         };
         let manifest = Manifest {
@@ -4080,6 +4086,50 @@ fn offline_bundle_detail(app: &App, app_id: &str) -> String {
     }
 }
 
+/// Leap-19 GUI wiring: signed relations for one app in the
+/// detail facts panel — Leap-8 depends/conflicts plus signed
+/// ranged relations with kind and range, and whether the
+/// single-app install gate currently blocks. Only a
+/// signature-verified manifest can state these; without one
+/// this says so instead of inventing relations from the
+/// local catalog.
+fn signed_relations_detail(app: &App, app_id: &str) -> String {
+    let Some(manifest) = &app.remote_manifest else {
+        return "needs a signature-verified manifest (run Check for updates first)".into();
+    };
+    let Some(entry) = manifest.entry(app_id) else {
+        return "not offered by the verified manifest".into();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for dep in &entry.depends_on {
+        parts.push(match &dep.min_version {
+            Some(min) => format!("requires {} v{min}+", dep.app_id),
+            None => format!("requires {}", dep.app_id),
+        });
+    }
+    for rel in &entry.range_relations {
+        parts.push(rel.label());
+    }
+    for conflict in &entry.conflicts_with {
+        parts.push(format!("conflicts with {conflict}"));
+    }
+    if parts.is_empty() {
+        return "none signed by the publisher".into();
+    }
+    let installed: Vec<(String, Version)> = app
+        .state
+        .installed
+        .iter()
+        .map(|(id, v)| (id.clone(), v.clone()))
+        .collect();
+    let blockers = signed_install_blockers(entry, &installed);
+    if blockers.is_empty() {
+        format!("{}; install gate clear", parts.join("; "))
+    } else {
+        format!("{}; blocked: {}", parts.join("; "), blockers[0])
+    }
+}
+
 fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw: f32, h: f32) {
     let theme = &app.theme;
     let Some(entry) = app.catalog.get(&app.selected) else {
@@ -4274,7 +4324,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         cx + cw - 252.0,
         header.origin.y + header.size.height + 16.0,
         252.0,
-        330.0,
+        430.0,
     );
     if facts.origin.y + facts.size.height < h - status_h() {
         p.rounded_rect(facts, 10.0, theme.dialog_card());
@@ -4306,6 +4356,22 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
             theme.text_faint,
         );
         for line in text.wrap(&offline_bundle_detail(app, &entry.id), 12.5, 220.0, 4) {
+            fy += 16.0;
+            text.draw(p, &line, facts.origin.x + 16.0, fy, 12.5, theme.text);
+        }
+        // Leap-19: signed relations row (depends/conflicts/
+        // ranged, verified-manifest pinned or honestly
+        // unavailable; required ranges gate install).
+        fy += 24.0;
+        text.draw(
+            p,
+            "Signed relations",
+            facts.origin.x + 16.0,
+            fy,
+            11.5,
+            theme.text_faint,
+        );
+        for line in text.wrap(&signed_relations_detail(app, &entry.id), 12.5, 220.0, 5) {
             fy += 16.0;
             text.draw(p, &line, facts.origin.x + 16.0, fy, 12.5, theme.text);
         }
@@ -4469,6 +4535,7 @@ fn demo_manifest() -> Manifest {
             revoked: Vec::new(),
             depends_on: Vec::new(),
             conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
         }],
     }
 }
@@ -6511,6 +6578,7 @@ mod gui_wiring_tests {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         });
         app
@@ -6822,6 +6890,7 @@ mod gui_wiring_tests {
             revoked: Vec::new(),
             depends_on: Vec::new(),
             conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
         };
         for (version, bytes) in [("0.1.3", &b"old"[..]), ("0.1.4", &b"new!"[..])] {
             let e = mk(version, bytes);
@@ -7304,6 +7373,7 @@ mod gui_wiring_tests {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
             &[],
             Some(1_800_000_000 - 86_400),
@@ -7409,6 +7479,7 @@ mod gui_wiring_tests {
             revoked: Vec::new(),
             depends_on: Vec::new(),
             conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
         };
         assert!(!app.start_verified_download(entry, DownloadKind::Install));
         assert!(app.status.contains("already pending"), "{}", app.status);

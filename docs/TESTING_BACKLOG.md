@@ -1505,9 +1505,11 @@ app, the testing still owed before the app can be called done.
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade
       consulting `policy_gate`, login/lock consulting
-      `family_decision` with real usage tracking, shell
-      file views consuming `explorer_view_defaults`, idle
-      watcher consuming `effective_timeouts_now`,
+      `family_decision_now` (usage accounting landed round 3,
+      `family_usage`), shell file views consuming
+      `explorer_view_defaults`, session loop driving the
+      `idle_watcher` model with real blank/lock/suspend
+      actuators,
       per-module rendered proof that backend state shows
       in the page
 
