@@ -186,8 +186,12 @@ round 5 adds `idle_actuators` — per-session argv plans
 (xset DPMS on X11, loginctl lock, systemctl suspend/hibernate;
 Wayland display-off honestly refused, compositor protocol owed),
 batch coalescing with lock-before-suspend fail-closed rules, and
-a timeout-bounded command executor seam; shell-loop wiring and
-live proof owed), with lid/button/
+a timeout-bounded command executor seam; round 6 adds
+`session_services`, the orchestrator tying idle watcher +
+actuators, the family session watcher, and policy-audit
+recording of block/lock/sleep/hibernate decisions into one
+injected-input tick with next-wake computation; shell-loop
+wiring and live proof owed), with lid/button/
 processor settings reported not-applied (privileged helper);
 explorer-options is read through `explorer_view_defaults`
 (toggles + per-folder memory); charmap's copy buffer goes to a
