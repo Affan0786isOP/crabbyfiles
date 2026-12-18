@@ -79,7 +79,13 @@ pub fn sun_times(city: &WorldCity, year: i64, month: u32, day: u32, offset_min: 
 /// Shared NOAA fractional-year terms for one date: solar noon
 /// (minutes after local midnight, unwrapped) and declination
 /// (radians). Callers wrap minutes into the day.
-fn solar_terms(lon_deg: f64, year: i64, month: u32, day: u32, offset_min: i32) -> (f64, f64) {
+pub(crate) fn solar_terms(
+    lon_deg: f64,
+    year: i64,
+    month: u32,
+    day: u32,
+    offset_min: i32,
+) -> (f64, f64) {
     let doy = (days_from_civil(year, month, day) - days_from_civil(year, 1, 1) + 1) as f64;
     // Fractional year at local noon, radians.
     let gamma = 2.0 * std::f64::consts::PI / 365.0 * (doy - 1.0 + 0.5);
@@ -102,7 +108,7 @@ fn solar_terms(lon_deg: f64, year: i64, month: u32, day: u32, offset_min: i32) -
 }
 
 /// Where the sun sits relative to a zenith angle all day.
-enum ZenithCrossing {
+pub(crate) enum ZenithCrossing {
     /// Crosses twice: half-day span in minutes either side of
     /// solar noon.
     Twice(f64),
@@ -112,7 +118,7 @@ enum ZenithCrossing {
     AlwaysBelow,
 }
 
-fn zenith_crossing(lat_deg: f64, decl: f64, zenith_deg: f64) -> ZenithCrossing {
+pub(crate) fn zenith_crossing(lat_deg: f64, decl: f64, zenith_deg: f64) -> ZenithCrossing {
     let lat = lat_deg.to_radians();
     let cos_ha =
         (zenith_deg.to_radians().cos() / (lat.cos() * decl.cos())) - lat.tan() * decl.tan();

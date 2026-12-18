@@ -112,7 +112,13 @@ can sit an hour off across DST — Clock itself rings at
 local time), a multi-day meeting-overlap finder, an
 hour-by-hour conversion table with date-line shifts, and
 offset-difference labels, all read-gated in the agent
-facade. Planning depth (Leap-4, core + agent facade; no new
+facade. Calendar/speech depth (Leap-6, core + agent facade; no
+new GUI surface yet): Easter computus and movable feasts,
+fiscal and 4-4-5 retail calendars, RFC 5545 RRULE-subset
+expansion with exclusions, interval algebra, drift
+estimation, twilight bands and solar position, spoken
+time with an announcement queue, and milestones.
+Planning depth (Leap-4, core + agent facade; no new
 GUI surface yet): calendar recurrence (daily/weekly/monthly/
 yearly with clamp-or-skip month-end policies) and
 business-day arithmetic with caller-supplied holidays,
@@ -239,7 +245,19 @@ timer timeline, pace plan) reads, add/update/enable/snooze/delete alarm, timer
   daylight-year and DST-year analytics, offset timelines,
   alarm DST gap/fold impact, timer finish timeline and
   stopwatch pace plans. Pure, capped, hostile-input safe.
-- `png` — dependency-free PNG writer for screenshot QA.
+- `leap6` — Leap-6 calendar/speech depth: Easter computus
+  (Western and Orthodox) and movable feasts, fiscal and
+  4-4-5 retail calendars, an RFC 5545 RRULE subset
+  (FREQ/INTERVAL/COUNT/UNTIL/BYDAY/BYMONTHDAY/BYMONTH/
+  BYSETPOS/WKST) with EXDATE exclusions at a fixed offset,
+  interval algebra with gap/slot finding, clock drift/skew
+  estimation with outlier rejection, civil/nautical/
+  astronomical twilight bands, solar elevation/azimuth and
+  generic depression-angle / shadow-factor times,
+  spoken-time phrasing with a coalescing accessibility
+  announcement queue and countdown announcement schedule,
+  and countdown/anniversary milestones. Pure, capped,
+  hostile-input safe; read-gated in the agent facade.
 
 ## Tests
 
