@@ -21,6 +21,10 @@
 # that is intentional for the try-it live demo. With home-only
 # persistence the marker persists, so it runs once (PERSISTENCE.md).
 set -u
+if [ "$#" -ne 0 ]; then
+  echo "usage: crabby-first-boot (no arguments)" >&2
+  exit 2
+fi
 [ "${CRABBY_FIRST_BOOT:-1}" = "0" ] && exit 0
 CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
 if [ -r "$CMDLINE_FILE" ]; then
