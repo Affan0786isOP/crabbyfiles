@@ -906,6 +906,14 @@ echo "recovery status: normal/recovery/inconsistent/unknown verdicts, plan + ref
 # --- prose drift (current-state docs vs tree) ---
 python3 "$DISTRO/check-doc-drift.py" || FAIL=1
 python3 "$DISTRO/check-doc-drift.py" --self-test || FAIL=1
+# Strict CLI: unknown/extra/repeated flags and a valueless
+# --root are rc2, never silently ignored or a traceback.
+for bad_args in "--bogus" "extra" "--root" "--self-test --self-test"; do
+  rc=0
+  # shellcheck disable=SC2086
+  python3 "$DISTRO/check-doc-drift.py" $bad_args >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || err "check-doc-drift.py accepted bad args: $bad_args"
+done
 
 if [ "$FAIL" != 0 ]; then echo "validate-distro: FAILED" >&2; exit 1; fi
 echo "validate-distro: OK"
