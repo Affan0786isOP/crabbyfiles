@@ -863,6 +863,7 @@ impl App {
                 ConflictPolicy::KeepBoth => "policy.keep_both",
                 ConflictPolicy::FailOnConflict => "policy.fail",
                 ConflictPolicy::Overwrite => "policy.overwrite",
+                ConflictPolicy::KeepNewer => "policy.keep_newer",
             },
             &[],
         )
@@ -2114,8 +2115,9 @@ fn dialog_rect(w: f32, h: f32) -> Rect {
     // the demo snapshot; at 400 the last segments were cut.
     Rect::new((w - 580.0) / 2.0, (h - 460.0) / 2.0, 580.0, 460.0)
 }
-const POLICIES: [ConflictPolicy; 4] = [
+const POLICIES: [ConflictPolicy; 5] = [
     ConflictPolicy::KeepBoth,
+    ConflictPolicy::KeepNewer,
     ConflictPolicy::Overwrite,
     ConflictPolicy::SkipExisting,
     ConflictPolicy::FailOnConflict,
@@ -2136,14 +2138,16 @@ fn health_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
 fn health_close_rect(d: Rect) -> Rect {
     Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
 }
-fn policy_rows(w: f32, h: f32) -> [Rect; 4] {
+fn policy_rows(w: f32, h: f32) -> [Rect; 5] {
     let d = dialog_rect(w, h);
-    [0, 1, 2, 3].map(|i| {
+    // Five policies (Leap-9 added keep-newer) in the same
+    // dialog: 34px pitch keeps the last row above the summary.
+    [0, 1, 2, 3, 4].map(|i| {
         Rect::new(
             d.x() + 24.0,
-            d.y() + 118.0 + i as f32 * 42.0,
+            d.y() + 118.0 + i as f32 * 34.0,
             d.width() - 48.0,
-            36.0,
+            30.0,
         )
     })
 }
@@ -3809,6 +3813,8 @@ fn main() {
         || args.delete_job.is_some()
         || args.verify_job.is_some()
         || args.timeline.is_some()
+        || args.diff.is_some()
+        || args.restore_plan.is_some()
     {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
@@ -3962,6 +3968,79 @@ fn main() {
                 limit: args.timeline_limit.unwrap_or(20),
             }) {
                 println!("{line}");
+            }
+            return;
+        }
+        if args.diff.is_some() || args.restore_plan.is_some() {
+            // Leap-9: snapshot diff with moved-file detection,
+            // and the restore dry-run report. Both read-only:
+            // --diff writes nothing, --restore-plan prints the
+            // plan (keep-newer by default) and writes nothing.
+            let id = args.diff.as_ref().or(args.restore_plan.as_ref()).unwrap();
+            let jobs = match load_jobs_file(path) {
+                Ok(jobs) => jobs,
+                Err(e) => fail(e),
+            };
+            let Some(job) = jobs.iter().find(|j| &j.id == id) else {
+                eprintln!("crabby-backup: no job with id {id:?} in {}", path.display());
+                std::process::exit(2);
+            };
+            let snapshots = list_snapshots(job);
+            let pick = |wanted: &Option<String>| -> Option<&SnapshotInfo> {
+                match wanted {
+                    Some(snap_id) => snapshots.iter().find(|s| &s.id == snap_id),
+                    None => snapshots.last(),
+                }
+            };
+            if args.diff.is_some() {
+                let to = pick(&args.diff_to);
+                let from = match &args.diff_from {
+                    Some(_) => pick(&args.diff_from),
+                    // Default: the snapshot before `to`.
+                    None => to.and_then(|to| {
+                        let pos = snapshots.iter().position(|s| s.id == to.id)?;
+                        pos.checked_sub(1).map(|i| &snapshots[i])
+                    }),
+                };
+                let (Some(from), Some(to)) = (from, to) else {
+                    eprintln!(
+                        "crabby-backup: job {id:?} needs two snapshots to diff (or name --diff-from/--diff-to)"
+                    );
+                    std::process::exit(1);
+                };
+                match diff_snapshots_detailed(&from.dir, &to.dir) {
+                    Ok(detail) => {
+                        for line in detail.report_lines(args.diff_limit.unwrap_or(20)) {
+                            println!("{line}");
+                        }
+                    }
+                    Err(e) => fail(e),
+                }
+                return;
+            }
+            let Some(destination) = &args.destination else {
+                eprintln!("crabby-backup: --restore-plan needs --destination <dir>");
+                std::process::exit(2);
+            };
+            let Some(snap) = pick(&args.restore_snapshot) else {
+                eprintln!("crabby-backup: job {id:?} has no matching snapshot");
+                std::process::exit(1);
+            };
+            let policy = args
+                .restore_policy
+                .as_deref()
+                .and_then(parse_conflict_policy)
+                .unwrap_or(ConflictPolicy::KeepNewer);
+            match dry_run_restore(&snap.dir, std::path::Path::new(destination), policy) {
+                Ok((_plan, dry)) => {
+                    for line in dry.report_lines(args.diff_limit.unwrap_or(20)) {
+                        println!("{line}");
+                    }
+                    if dry.conflicts() > 0 {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => fail(e),
             }
             return;
         }
@@ -4523,6 +4602,10 @@ mod gui_wiring_tests {
         assert!(app.dialog);
         drawn(&mut app);
         assert_eq!(app.a11y.focused_id(), Some("policy:0"));
+        assert!(app.handle_key(Key::Down, Modifiers::NONE));
+        drawn(&mut app);
+        // Leap-9: keep-newer sits between keep-both and overwrite.
+        assert_eq!(app.policy, ConflictPolicy::KeepNewer);
         assert!(app.handle_key(Key::Down, Modifiers::NONE));
         drawn(&mut app);
         assert_eq!(app.policy, ConflictPolicy::Overwrite);

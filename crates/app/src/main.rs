@@ -824,6 +824,15 @@ struct App {
     index_rx: Option<std::sync::mpsc::Receiver<IndexMsg>>,
     global: Option<GlobalSearch>,
     dup_view: Option<Vec<crabby_core::DuplicateGroup>>,
+    /// Cleanup plan preview for `dup_view` (Leap-9): keep rule,
+    /// keep/trash decision per group. Rebuilt on rule change;
+    /// execution needs the two-step Enter confirmation below.
+    dup_rule: crabby_core::KeepRule,
+    dup_plan: Option<crabby_core::DuplicatePlan>,
+    /// True after the first Enter in the duplicate view: the
+    /// plan is shown as a confirmation prompt and a second Enter
+    /// executes it. Any rule change or Esc disarms it.
+    dup_confirm: bool,
     treemap: Option<Vec<(String, u64, PathBuf, bool)>>,
     overlay_scroll: f32,
     settings: AppSettings,
@@ -972,6 +981,9 @@ impl App {
             index_rx: None,
             global: None,
             dup_view: None,
+            dup_rule: crabby_core::KeepRule::default(),
+            dup_plan: None,
+            dup_confirm: false,
             treemap: None,
             overlay_scroll: 0.0,
             settings,

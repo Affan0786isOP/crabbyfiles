@@ -73,6 +73,27 @@ pub struct SharedFolder {
     pub backend: SharedFolderBackend,
 }
 
+/// UEFI firmware (OVMF) for the guest: read-only code pflash
+/// plus a per-VM writable vars pflash. `None` in the spec plans
+/// QEMU's default BIOS (SeaBIOS), which cannot install Windows
+/// 11 (UEFI + Secure Boot + TPM 2.0 are its stated requirements).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirmwareSpec {
+    /// OVMF code image (e.g. `/usr/share/OVMF/OVMF_CODE_4M.fd`),
+    /// planned read-only; never written by the guest.
+    pub code_path: PathBuf,
+    /// Per-VM vars image (boot entries, Secure Boot keys).
+    /// Must be a private copy of the vars template, never the
+    /// shared template itself: two VMs sharing one vars file
+    /// corrupt each other's boot entries.
+    pub vars_path: PathBuf,
+    /// Secure Boot: plans SMM + the pflash secure property.
+    /// Only meaningful with a Secure-Boot-capable OVMF build and
+    /// enrolled keys in the vars image, which a plan cannot
+    /// verify — validation says so instead of claiming it.
+    pub secure_boot: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct SeamlessVmSpec {
     pub name: String,
@@ -95,6 +116,15 @@ pub struct SeamlessVmSpec {
     /// opt-in surface, and the guest-side agent binary is still
     /// owed, so a spec must ask for it explicitly.
     pub guest_agent_socket: Option<PathBuf>,
+    /// Opt-in UEFI firmware; `None` plans no pflash surface.
+    pub firmware: Option<FirmwareSpec>,
+    /// Opt-in TPM 2.0 via a `swtpm` Unix socket the guest sees
+    /// as a `tpm-tis` device. `None` plans no TPM surface. The
+    /// socket is served by swtpm, not QEMU: the plan names the
+    /// daemon step, and vm-run --execute refuses until a guarded
+    /// swtpm supervisor exists (same honesty rule as virtiofsd
+    /// before its supervisor landed).
+    pub tpm_socket: Option<PathBuf>,
 }
 
 impl SeamlessVmSpec {
@@ -113,6 +143,8 @@ impl SeamlessVmSpec {
             network: NetworkMode::Nat,
             want_kvm: true,
             guest_agent_socket: None,
+            firmware: None,
+            tpm_socket: None,
         }
     }
 }
@@ -126,6 +158,9 @@ pub struct HostCaps {
     /// `virtiofsd` found (PATH or the usual libexec locations).
     /// Only virtiofs shared folders need it; 9p does not.
     pub virtiofsd_present: bool,
+    /// `swtpm` found on PATH. Only a TPM socket in the spec
+    /// needs it.
+    pub swtpm_present: bool,
 }
 
 impl HostCaps {
@@ -142,6 +177,7 @@ impl HostCaps {
                 .unwrap_or(0),
             qemu_present: detect_qemu(path_dirs).is_some(),
             virtiofsd_present: detect_virtiofsd(path_dirs).is_some(),
+            swtpm_present: detect_swtpm(path_dirs).is_some(),
         }
     }
 }
@@ -185,6 +221,13 @@ pub fn detect_virtiofsd(path_dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+/// `swtpm` on the given PATH dirs. Delegates to
+/// [`crate::swtpm::detect_swtpm`] (absolute, executable) so VM
+/// planning and the supervisor agree on what counts as present.
+pub fn detect_swtpm(path_dirs: &[PathBuf]) -> Option<PathBuf> {
+    crate::swtpm::detect_swtpm(path_dirs)
+}
+
 /// Socket a folder's virtiofsd listens on and QEMU connects to.
 /// Tag-only (tags are validated `[a-z0-9_-]`, max 32) so the path
 /// is argv-safe and unique per folder.
@@ -211,6 +254,57 @@ fn valid_tag(tag: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
+
+/// Path rules for firmware/TPM paths that land inside a
+/// comma-separated QEMU fragment (`file=...`, `path=...`) and in
+/// printed steps: absolute, argv-safe, no whitespace/control
+/// (step stays shell-unambiguous), no `..`, valid UTF-8, names
+/// a file. Returns an error string, or None when acceptable.
+fn firmware_path_problem(label: &str, path: &std::path::Path) -> Option<String> {
+    let Some(shown) = path.to_str() else {
+        return Some(format!("{label} path is not valid UTF-8"));
+    };
+    if !path.is_absolute() {
+        return Some(format!("{label} path {shown:?} must be absolute"));
+    }
+    if shown
+        .chars()
+        .any(|c| c == ',' || c.is_whitespace() || c.is_control())
+    {
+        return Some(format!(
+            "{label} path {shown:?} must not contain commas, whitespace, or control characters (argv safety)"
+        ));
+    }
+    if shown.split('/').any(|part| part == "..") {
+        return Some(format!("{label} path {shown:?} must not contain .."));
+    }
+    if shown.ends_with('/') || path.file_name().is_none() {
+        return Some(format!("{label} path {shown:?} must name a file"));
+    }
+    None
+}
+
+#[cfg(unix)]
+fn parent_access_warnings(label: &str, path: &std::path::Path, v: &mut VmValidation) {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(parent) = path.parent() else { return };
+    match std::fs::metadata(parent) {
+        Ok(md) => {
+            if md.permissions().mode() & 0o077 != 0 {
+                v.warnings.push(format!(
+                    "{label} parent {} is group/world accessible; the socket/file permissions are the only access control",
+                    parent.display()
+                ));
+            }
+        }
+        Err(_) => v.warnings.push(format!(
+            "{label} parent {} does not exist yet",
+            parent.display()
+        )),
+    }
+}
+#[cfg(not(unix))]
+fn parent_access_warnings(_label: &str, _path: &std::path::Path, _v: &mut VmValidation) {}
 
 pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation {
     let mut v = VmValidation::default();
@@ -377,6 +471,83 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
             }
         }
     }
+    if let Some(fw) = &spec.firmware {
+        if let Some(e) = firmware_path_problem("firmware code", &fw.code_path) {
+            v.errors.push(e);
+        }
+        if let Some(e) = firmware_path_problem("firmware vars", &fw.vars_path) {
+            v.errors.push(e);
+        }
+        // String equality plus canonical equality when both exist, so a
+        // symlinked/hardlinked vars image pointing at the code image (or
+        // the shared template) is refused too.
+        let same_file = fw.code_path == fw.vars_path
+            || match (
+                std::fs::canonicalize(&fw.code_path),
+                std::fs::canonicalize(&fw.vars_path),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+        if same_file {
+            v.errors.push(
+                "firmware code and vars must be different files; the vars image is writable per-VM state"
+                    .into(),
+            );
+        }
+        if !fw.code_path.exists() {
+            v.warnings.push(format!(
+                "firmware code {} not found; install OVMF (edk2-ovmf) before running",
+                fw.code_path.display()
+            ));
+        }
+        if !fw.vars_path.exists() {
+            v.warnings.push(format!(
+                "firmware vars {} does not exist yet; copy the OVMF vars template there (never share one vars file between VMs)",
+                fw.vars_path.display()
+            ));
+        }
+        if fw.secure_boot {
+            v.warnings.push(
+                "Secure Boot planned (SMM + pflash secure property), but a plan cannot verify the OVMF build is Secure-Boot-capable or that keys are enrolled in the vars image"
+                    .into(),
+            );
+        }
+    }
+    if let Some(socket) = &spec.tpm_socket {
+        if let Some(e) = firmware_path_problem("TPM socket", socket) {
+            v.errors.push(e);
+        }
+        if socket.to_string_lossy().len() > 107 {
+            v.errors.push(format!(
+                "TPM socket path {:?} exceeds the 107-byte sun_path limit",
+                socket.display().to_string()
+            ));
+        }
+        parent_access_warnings("TPM socket", socket, &mut v);
+        if socket.exists() {
+            v.warnings.push(format!(
+                "TPM socket {} already exists; a stale socket or a running swtpm would collide",
+                socket.display()
+            ));
+        }
+        if !host.swtpm_present {
+            v.warnings.push(
+                "TPM socket planned but swtpm was not found on PATH; the guest TPM cannot start until it is installed"
+                    .into(),
+            );
+        }
+    }
+    if spec.guest == GuestOs::Windows && (spec.firmware.is_none() || spec.tpm_socket.is_none()) {
+        let missing = match (spec.firmware.is_none(), spec.tpm_socket.is_none()) {
+            (true, true) => "no UEFI firmware or TPM",
+            (true, false) => "no UEFI firmware",
+            _ => "no TPM",
+        };
+        v.warnings.push(format!(
+            "{missing} planned: Windows 11 setup requires UEFI, Secure Boot, and TPM 2.0 (Windows 10 does not)"
+        ));
+    }
     if spec.want_kvm && !host.kvm_available {
         v.warnings.push(
             "KVM not available (/dev/kvm missing): plan falls back to \
@@ -436,11 +607,17 @@ pub fn build_vm_plan(
         "-name".into(),
         spec.name.clone(),
         "-machine".into(),
-        if kvm {
-            "q35,accel=kvm".into()
-        } else {
-            "q35,accel=tcg".into()
-        },
+        format!(
+            "q35,accel={}{}",
+            if kvm { "kvm" } else { "tcg" },
+            // Secure Boot needs SMM so the guest cannot rewrite
+            // the pflash vars it is supposed to be checked by.
+            if spec.firmware.as_ref().is_some_and(|fw| fw.secure_boot) {
+                ",smm=on"
+            } else {
+                ""
+            }
+        ),
         "-cpu".into(),
         if kvm { "host".into() } else { "qemu64".into() },
         "-smp".into(),
@@ -459,6 +636,30 @@ pub fn build_vm_plan(
     // all — a disabled toggle must remove the surface, not just
     // relabel it in the steps text. The SPICE display itself stays
     // (it is the VM's console window, not an integration channel).
+    if let Some(fw) = &spec.firmware {
+        if fw.secure_boot {
+            argv.push("-global".into());
+            argv.push("driver=cfi.pflash01,property=secure,value=on".into());
+        }
+        argv.push("-drive".into());
+        argv.push(format!(
+            "if=pflash,format=raw,unit=0,readonly=on,file={}",
+            fw.code_path.display()
+        ));
+        argv.push("-drive".into());
+        argv.push(format!(
+            "if=pflash,format=raw,unit=1,file={}",
+            fw.vars_path.display()
+        ));
+    }
+    if let Some(socket) = &spec.tpm_socket {
+        argv.push("-chardev".into());
+        argv.push(format!("socket,id=chrtpm,path={}", socket.display()));
+        argv.push("-tpmdev".into());
+        argv.push("emulator,id=tpm0,chardev=chrtpm".into());
+        argv.push("-device".into());
+        argv.push("tpm-tis,tpmdev=tpm0".into());
+    }
     let vdagent_channel = spec.seamless_windows || spec.shared_clipboard || spec.drag_and_drop;
     let mut warnings = validation.warnings.clone();
     if vdagent_channel || spec.guest_agent_socket.is_some() {
@@ -661,6 +862,24 @@ pub fn build_vm_plan(
     });
     if spec.shared_folders.is_empty() {
         steps.push("No shared folders: guest has no host filesystem access by default".into());
+    }
+    if let Some(fw) = &spec.firmware {
+        steps.push(format!(
+            "UEFI firmware: code {} read-only, per-VM vars {} (copy the OVMF vars template there first if missing; never share one vars file between VMs){}",
+            fw.code_path.display(),
+            fw.vars_path.display(),
+            if fw.secure_boot {
+                "; Secure Boot via SMM, keys must be enrolled in the vars image"
+            } else {
+                ""
+            }
+        ));
+    }
+    if let Some(socket) = &spec.tpm_socket {
+        steps.push(format!(
+            "TPM 2.0 via swtpm: start swtpm serving {} before QEMU (guarded supervisor still owed; vm-run --execute refuses TPM specs until it lands)",
+            socket.display()
+        ));
     }
     if spec.guest == GuestOs::Windows {
         steps.push(
@@ -967,6 +1186,7 @@ mod tests {
             host_cpus: 8,
             qemu_present: true,
             virtiofsd_present: true,
+            swtpm_present: true,
         }
     }
 
@@ -1324,5 +1544,72 @@ mod tests {
             Some(dir.join("virtiofsd"))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn firmware_and_tpm_plan_fragments_and_hostile_paths() {
+        let mut spec = SeamlessVmSpec::windows_default("win11", PathBuf::from("/vm/win11.qcow2"));
+        // Default: no firmware/TPM surface, Win11 warning present.
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(!joined.contains("pflash"), "{joined}");
+        assert!(!joined.contains("tpm-tis"), "{joined}");
+        assert!(plan.warnings.iter().any(|w| w.contains("Windows 11")));
+
+        spec.firmware = Some(FirmwareSpec {
+            code_path: PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.fd"),
+            vars_path: PathBuf::from("/vm/win11-vars.fd"),
+            secure_boot: true,
+        });
+        spec.tpm_socket = Some(PathBuf::from("/run/user/1000/crabby/win11-tpm.sock"));
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(joined.contains("q35,accel=kvm,smm=on"), "{joined}");
+        assert!(
+            joined.contains("driver=cfi.pflash01,property=secure,value=on"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(
+                "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd"
+            ),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("if=pflash,format=raw,unit=1,file=/vm/win11-vars.fd"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("socket,id=chrtpm,path=/run/user/1000/crabby/win11-tpm.sock"),
+            "{joined}"
+        );
+        assert!(joined.contains("tpm-tis,tpmdev=tpm0"), "{joined}");
+        assert!(!plan.warnings.iter().any(|w| w.contains("Windows 11")));
+        assert!(plan.warnings.iter().any(|w| w.contains("cannot verify")));
+        assert!(plan.steps.iter().any(|s| s.contains("swtpm")));
+
+        // Hostile: relative, comma, same code/vars, long socket.
+        for mutate in [
+            |s: &mut SeamlessVmSpec| {
+                s.firmware.as_mut().unwrap().code_path = PathBuf::from("relative.fd")
+            },
+            |s: &mut SeamlessVmSpec| {
+                s.firmware.as_mut().unwrap().vars_path = PathBuf::from("/vm/a,b.fd")
+            },
+            |s: &mut SeamlessVmSpec| {
+                let fw = s.firmware.as_mut().unwrap();
+                fw.vars_path = fw.code_path.clone();
+            },
+            |s: &mut SeamlessVmSpec| {
+                s.tpm_socket = Some(PathBuf::from(format!("/{}.sock", "x".repeat(120))))
+            },
+            |s: &mut SeamlessVmSpec| s.tpm_socket = Some(PathBuf::from("/tmp/../etc/tpm.sock")),
+        ] {
+            let mut bad = spec.clone();
+            mutate(&mut bad);
+            assert!(!validate_vm_spec(&bad, &host()).is_ok());
+            assert!(build_vm_plan(&bad, &host(), "qemu").is_err());
+        }
     }
 }
