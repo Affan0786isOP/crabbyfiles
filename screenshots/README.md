@@ -53,7 +53,7 @@ Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exac
 - [apps/diskmgr](#appsdiskmgr) — 9 shots. Crabby Disk Management
 - [apps/eventviewer](#appseventviewer) — 21 shots. Crabby Event Viewer
 - [apps/firewall](#appsfirewall) — 18 shots. Crabby Firewall
-- [apps/image-viewer](#appsimageviewer) — 87 shots. Crabby Image Viewer and EXIF
+- [apps/image-viewer](#appsimageviewer) — 90 shots. Crabby Image Viewer and EXIF
 - [apps/installer](#appsinstaller) — 18 shots. Crabby Installer prototype (dry-run, Light/Dark/Glass)
 - [apps/launcher](#appslauncher) — 3 shots. Crabby Launcher
 - [apps/lock](#appslock) — 3 shots. Crabby Lock screen
@@ -2191,6 +2191,15 @@ Crabby Image Viewer and EXIF. Suite polish round 2: `image-viewer-light/dark/gla
 
 ### viewer-tiff-pages-light.png
 <img src="apps/image-viewer/viewer-tiff-pages-light.png" width="720" alt="viewer-tiff-pages-light.png">
+
+### viewer-tools-dark.png
+<img src="apps/image-viewer/viewer-tools-dark.png" width="720" alt="viewer-tools-dark.png">
+
+### viewer-tools-glass.png
+<img src="apps/image-viewer/viewer-tools-glass.png" width="720" alt="viewer-tools-glass.png">
+
+### viewer-tools-light.png
+<img src="apps/image-viewer/viewer-tools-light.png" width="720" alt="viewer-tools-light.png">
 
 ### viewer-zoom-pan-dark.png
 <img src="apps/image-viewer/viewer-zoom-pan-dark.png" width="720" alt="viewer-zoom-pan-dark.png">
