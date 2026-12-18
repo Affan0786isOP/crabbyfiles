@@ -7,6 +7,6 @@ Comment=Suite catalog, installs and signed updates
 Exec=crabby-store
 Icon=crabby-store
 Terminal=false
-Categories=System;
+Categories=System;PackageManager;Utility;
 Keywords=crabby;store;install;update;apps;catalog;download;updater;
 StartupNotify=true

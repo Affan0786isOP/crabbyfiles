@@ -7,6 +7,6 @@ Comment=World clock, stopwatch, timers and alarms
 Exec=crabby-clock
 Icon=crabby-clock
 Terminal=false
-Categories=Utility;
+Categories=Utility;Clock;
 Keywords=crabby;time;timer;alarm;stopwatch;countdown;world;clock;
 StartupNotify=true

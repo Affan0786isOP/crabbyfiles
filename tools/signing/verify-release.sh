@@ -28,9 +28,31 @@ fi
 
 fail=0
 listed=""
-while read -r expected name _rest; do
-  case "$expected" in ''|'#'*) continue ;; esac
-  name=$(printf '%s' "$name" | sed 's/^\*//')
+entries=0
+# Parse strictly, at parity with generate-sha256sums.py: a sums
+# file that generator would refuse to write or --check must not
+# verify here. CRLF endings and uppercase hashes (Windows
+# tooling) are normalized; everything else malformed fails.
+while IFS= read -r line || [ -n "$line" ]; do
+  line=$(printf '%s' "$line" | tr -d '\r')
+  case "$line" in ''|'#'*) continue ;; esac
+  expected=$(printf '%s' "$line" | cut -c1-64 | tr 'A-F' 'a-f')
+  sep=$(printf '%s' "$line" | cut -c65-66)
+  name=$(printf '%s' "$line" | cut -c67-)
+  case "$expected" in *[!0-9a-f]*|'')
+    echo "MALFORMED $line"; fail=1; continue ;;
+  esac
+  [ ${#expected} -eq 64 ] || { echo "MALFORMED $line"; fail=1; continue; }
+  case "$sep" in '  '|' *') ;; *)
+    echo "MALFORMED $line"; fail=1; continue ;;
+  esac
+  case "$name" in ''|.|..|*/*|*\\*|*' '*|*"$(printf '\t')"*)
+    echo "MALFORMED $line"; fail=1; continue ;;
+  esac
+  case " $listed " in
+    *" $name "*) echo "DUPLICATE $name"; fail=1; continue ;;
+  esac
+  entries=$((entries + 1))
   listed="$listed $name"
   if [ ! -f "$dir/$name" ]; then
     echo "MISSING  $name"
@@ -45,6 +67,11 @@ while read -r expected name _rest; do
     fail=1
   fi
 done < "$sums"
+
+if [ "$entries" -eq 0 ]; then
+  echo "verify-release: $sums lists no assets; refusing vacuous pass" >&2
+  fail=1
+fi
 
 for path in "$dir"/*; do
   [ -f "$path" ] || continue

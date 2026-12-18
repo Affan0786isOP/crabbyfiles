@@ -7,6 +7,6 @@ Comment=Firewall status and traffic rules
 Exec=crabby-firewall
 Icon=crabby-firewall
 Terminal=false
-Categories=System;Security;
+Categories=System;Security;Network;
 Keywords=crabby;firewall;network;rules;ports;traffic;block;allow;
 StartupNotify=true

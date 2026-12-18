@@ -7,6 +7,6 @@ Comment=Protection status, quarantine and privacy
 Exec=crabby-security
 Icon=crabby-security
 Terminal=false
-Categories=System;Security;
+Categories=System;Security;Utility;
 Keywords=crabby;security;protection;quarantine;hash;privacy;permissions;audit;
 StartupNotify=true

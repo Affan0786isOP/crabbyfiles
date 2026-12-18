@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Pin packaged Linux shell-integration files to the templates the
+app itself generates (crates/platform/src/shell.rs).
+
+install.sh ships checked-in copies (Nautilus script, Dolphin/KIO
+service menu, Nemo action, crabbyfiles.desktop) while
+`crabbyfiles --register-shell` generates the same files in-app.
+Nothing kept the two in sync: a CLI or template change in Rust
+would silently stale the packaged copies. This checker extracts
+the format! templates from shell.rs, substitutes the packaged
+executable name, and compares.
+
+Intentional differences for the packaged crabbyfiles.desktop:
+- no X-CrabbyFiles-Generated marker (package-owned file; the
+  in-app unregister path must not delete it), and
+- no open-home action (the home path is only known at runtime).
+"""
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+if "--root" in sys.argv:
+    ROOT = pathlib.Path(sys.argv[sys.argv.index("--root") + 1])
+SHELL_RS = ROOT / "crates/platform/src/shell.rs"
+LINUX = ROOT / "packaging/linux"
+INSTALL_SH = LINUX / "install.sh"
+
+errors = []
+
+
+def err(msg):
+    errors.append(msg)
+
+
+def rust_template(src, fn_name):
+    """Extract and unescape the format! string of `pub fn fn_name`."""
+    m = re.search(rf"pub fn {fn_name}\b", src)
+    if not m:
+        err(f"shell.rs: pub fn {fn_name} not found")
+        return None
+    fmt = src.find("format!(", m.end())
+    if fmt < 0:
+        err(f"shell.rs: {fn_name} has no format! template")
+        return None
+    i = src.find('"', fmt)
+    out = []
+    i += 1
+    while i < len(src):
+        c = src[i]
+        if c == '"':
+            break
+        if c == "\\":
+            nxt = src[i + 1]
+            if nxt == "\n":
+                # Line continuation: skip following whitespace.
+                i += 2
+                while i < len(src) and src[i] in " \t":
+                    i += 1
+                continue
+            if nxt == "n":
+                out.append("\n")
+            elif nxt == "x":
+                out.append(chr(int(src[i + 2:i + 4], 16)))
+                i += 2
+            else:
+                out.append(nxt)
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def marker_value(src, const_name):
+    m = re.search(rf'const {const_name}: &str = "([^"]*)"', src)
+    if not m:
+        err(f"shell.rs: const {const_name} not found")
+        return ""
+    return m.group(1)
+
+
+def check_file(label, packaged_path, expected):
+    if expected is None:
+        return
+    if not packaged_path.is_file():
+        err(f"{label}: packaged file missing: {packaged_path}")
+        return
+    actual = packaged_path.read_text()
+    if actual != expected:
+        err(f"{label}: {packaged_path.relative_to(ROOT)} drifted from "
+            f"the shell.rs template\n--- expected ---\n{expected}"
+            f"--- actual ---\n{actual}")
+
+
+def main():
+    src = SHELL_RS.read_text()
+    generated = marker_value(src, "GENERATED_MARKER")
+    script = marker_value(src, "SCRIPT_MARKER")
+
+    def render(fn, **subs):
+        tpl = rust_template(src, fn)
+        if tpl is None:
+            return None
+        tpl = tpl.replace("{GENERATED_MARKER}", generated)
+        tpl = tpl.replace("{SCRIPT_MARKER}", script)
+        for key, val in subs.items():
+            tpl = tpl.replace("{" + key + "}", val)
+        leftover = re.findall(r"\{[a-z_]+\}", tpl)
+        if leftover:
+            err(f"shell.rs {fn}: unsubstituted placeholders {leftover}")
+        return tpl
+
+    check_file("nautilus", LINUX / "shell/Open in CrabbyFiles",
+               render("nautilus_script", exe="crabbyfiles"))
+    check_file("dolphin", LINUX / "shell/crabbyfiles-servicemenu.desktop",
+               render("dolphin_service_menu", exe="crabbyfiles"))
+    check_file("nemo", LINUX / "shell/crabbyfiles.nemo_action",
+               render("nemo_action", exe="crabbyfiles"))
+
+    desktop = render("desktop_entry", exe="crabbyfiles", home="__HOME__")
+    if desktop is not None:
+        # Packaged copy: no generated marker, no open-home action.
+        desktop = desktop.replace(generated + "\n", "")
+        desktop = desktop.replace("Actions=new-window;open-home;",
+                                  "Actions=new-window;")
+        desktop = re.sub(r"\n\[Desktop Action open-home\]\n"
+                         r"Name=Open Home Folder\nExec=\S+ __HOME__\n",
+                         "", desktop)
+        if "__HOME__" in desktop:
+            err("desktop_entry template changed shape; update checker")
+        check_file("desktop", LINUX / "crabbyfiles.desktop", desktop)
+
+    install = INSTALL_SH.read_text()
+    for dest in ("share/nautilus/scripts/Open in CrabbyFiles",
+                 "share/kio/servicemenus/crabbyfiles.desktop",
+                 "share/nemo/actions/crabbyfiles.nemo_action"):
+        # Installed and removed by --uninstall.
+        if install.count(dest) < 2:
+            err(f"install.sh: {dest} must appear in install and "
+                f"uninstall paths")
+
+    if errors:
+        for e in errors:
+            print(f"FAIL: {e}")
+        return 1
+    print("check-shell-integration: OK "
+          "(nautilus/dolphin/nemo/desktop pinned to shell.rs)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

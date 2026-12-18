@@ -45,6 +45,29 @@ missing synthesis stage.
   Hann-windowed radix-2 FFT, log-frequency spectrogram, spectral
   centroid and dominant frequency from decoded PCM (synthetic
   demo signal is labeled as such in the UI).
+- **Settings + DSP + lyrics** (Leap 3, `src/settings.rs`,
+  `src/dsp.rs`, `src/lyrics.rs`): one validated settings object
+  (playback speed, crossfade, gapless, loudness normalization,
+  5-band EQ presets/custom gains, sleep timer, subtitle
+  language/size/forced/HI, resume/autoplay, output sink, seek
+  step, scan options, keep-awake) shared by the in-app Settings
+  view (12 keyboard/click rows, i18n en/fr/de/es; the remaining
+  fields are agent/persistence-only), session persistence
+  (additive `setting`/`bookmark` state lines) and agent verbs
+  (`settings`/`set_setting`/`ab_loop`/`bookmark`). Live-honoured
+  today: speed (transport position rate), A-B loop, sleep-timer
+  expiry pause, subtitle-language re-pick, seek step. DSP is
+  pure PCM library code: RBJ peaking EQ, equal-power crossfade,
+  peak-capped normalization gain, sleep fade gain, varispeed
+  resample (pitch follows speed; no time-stretch claim).
+  Sidecar `.lrc`/`.txt` lyrics parse synced/plain with offset
+  (library only, not yet shown in the UI); embedded lyrics tags
+  are not read yet. Owed: engine-sink wiring of
+  EQ/crossfade/normalize/varispeed audio/sleep fade into the
+  live output chain, honouring gapless/resume/autoplay/
+  output-sink/subtitle-size/forced/HI/scan/keep-awake settings,
+  lyrics display, and WASAPI/CoreAudio device choice (see
+  limits).
 - **UI** (`src/main.rs`): library + now-playing + up-next on the
   Crabby engine, Light/Dark/Glass, navy/crab/paper identity, vector
   icons (no emoji), click/keyboard transport, live search.
@@ -123,7 +146,7 @@ cargo test --manifest-path crates/crabby-media/Cargo.toml
 
 Screenshot hooks: `CRABBY_MEDIA_RENDER=/path/out.ppm`,
 `CRABBY_MEDIA_THEME=light|dark|glass`,
-`CRABBY_MEDIA_VIEW=library|songs|videos|albums|artists|playlists|recent`.
+`CRABBY_MEDIA_VIEW=library|songs|videos|albums|artists|playlists|recent|smart|settings`.
 
 ## Agent API
 

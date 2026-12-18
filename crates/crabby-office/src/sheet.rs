@@ -2627,6 +2627,151 @@ impl Sheet {
                     }
                 }))
             }
+
+            // ---- Leap-4 date/time/workday family ----
+            // All on Excel 1900 serials (see DATE above). Time
+            // fractions are preserved where Excel preserves them
+            // (EDATE/EOMONTH/WORKDAY); NOW/TODAY are deliberately
+            // absent: the model has no clock, and a fake one
+            // would be worse than #NAME?.
+            "TIME" => {
+                if values.len() < 3 {
+                    return Err("#VALUE!".into());
+                }
+                let h = values[0].as_number()?.trunc();
+                let m = values[1].as_number()?.trunc();
+                let sec = values[2].as_number()?.trunc();
+                let total = h * 3600.0 + m * 60.0 + sec;
+                if !total.is_finite() || total < 0.0 {
+                    return Err("#NUM!".into());
+                }
+                Ok(CellValue::Number((total % 86_400.0) / 86_400.0))
+            }
+            "HOUR" | "MINUTE" | "SECOND" => {
+                let serial = one_num(&values)?;
+                if !serial.is_finite() || serial < 0.0 {
+                    return Err("#NUM!".into());
+                }
+                // Round to the nearest second first so binary
+                // fractions like 0.9999999 do not read 59:59.
+                let secs = ((serial.fract() * 86_400.0).round() as i64) % 86_400;
+                Ok(CellValue::Number(match name {
+                    "HOUR" => (secs / 3600) as f64,
+                    "MINUTE" => ((secs % 3600) / 60) as f64,
+                    _ => (secs % 60) as f64,
+                }))
+            }
+            "EDATE" | "EOMONTH" => {
+                if values.len() < 2 {
+                    return Err("#VALUE!".into());
+                }
+                let start = values[0].as_number()?;
+                let months = values[1].as_number()?.trunc() as i64;
+                match add_months_serial(start, months, name == "EOMONTH") {
+                    Some(serial) => Ok(CellValue::Number(serial)),
+                    None => Err("#NUM!".into()),
+                }
+            }
+            "DAYS" => {
+                if values.len() < 2 {
+                    return Err("#VALUE!".into());
+                }
+                let end = values[0].as_number()?;
+                let start = values[1].as_number()?;
+                Ok(CellValue::Number(end.trunc() - start.trunc()))
+            }
+            "NETWORKDAYS" | "NETWORKDAYS.INTL" => {
+                if values.len() < 2 {
+                    return Err("#VALUE!".into());
+                }
+                let start = values[0].as_number()?.floor() as i64;
+                let end = values[1].as_number()?.floor() as i64;
+                let (weekend, holidays) = if name.ends_with("INTL") {
+                    let spec = values.get(2).cloned().unwrap_or(CellValue::Number(1.0));
+                    (
+                        weekend_mask(&spec)?,
+                        holiday_serials(&values[3.min(values.len())..])?,
+                    )
+                } else {
+                    (
+                        weekend_mask(&CellValue::Number(1.0))?,
+                        holiday_serials(&values[2..])?,
+                    )
+                };
+                match networkdays(start, end, weekend, &holidays) {
+                    Some(n) => Ok(CellValue::Number(n as f64)),
+                    None => Err("#NUM!".into()),
+                }
+            }
+            "WORKDAY" | "WORKDAY.INTL" => {
+                if values.len() < 2 {
+                    return Err("#VALUE!".into());
+                }
+                let start = values[0].as_number()?;
+                let days = values[1].as_number()?.trunc() as i64;
+                let (weekend, holidays) = if name.ends_with("INTL") {
+                    let spec = values.get(2).cloned().unwrap_or(CellValue::Number(1.0));
+                    (
+                        weekend_mask(&spec)?,
+                        holiday_serials(&values[3.min(values.len())..])?,
+                    )
+                } else {
+                    (
+                        weekend_mask(&CellValue::Number(1.0))?,
+                        holiday_serials(&values[2..])?,
+                    )
+                };
+                match workday(start, days, weekend, &holidays) {
+                    Some(serial) => Ok(CellValue::Number(serial)),
+                    None => Err("#NUM!".into()),
+                }
+            }
+            "WEEKNUM" => {
+                let serial = one_num(&values)?;
+                let ty = values
+                    .get(1)
+                    .map(|v| v.as_number())
+                    .transpose()?
+                    .unwrap_or(1.0)
+                    .trunc() as i64;
+                match weeknum(serial, ty) {
+                    Some(n) => Ok(CellValue::Number(n as f64)),
+                    None => Err("#NUM!".into()),
+                }
+            }
+            "ISOWEEKNUM" => {
+                let serial = one_num(&values)?;
+                match weeknum(serial, 21) {
+                    Some(n) => Ok(CellValue::Number(n as f64)),
+                    None => Err("#NUM!".into()),
+                }
+            }
+            "DATEDIF" => {
+                if values.len() < 3 {
+                    return Err("#VALUE!".into());
+                }
+                let start = values[0].as_number()?;
+                let end = values[1].as_number()?;
+                let unit = text_of(&values[2])?.to_ascii_uppercase();
+                match datedif(start, end, &unit) {
+                    Some(n) => Ok(CellValue::Number(n as f64)),
+                    None => Err("#NUM!".into()),
+                }
+            }
+            "DATEVALUE" => {
+                let text = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                match parse_datevalue(&text) {
+                    Some(serial) => Ok(CellValue::Number(serial as f64)),
+                    None => Err("#VALUE!".into()),
+                }
+            }
+            "TIMEVALUE" => {
+                let text = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                match parse_timevalue(&text) {
+                    Some(frac) => Ok(CellValue::Number(frac)),
+                    None => Err("#VALUE!".into()),
+                }
+            }
             "PI" => Ok(CellValue::Number(std::f64::consts::PI)),
             _ => Err("#NAME?".into()),
         }
@@ -3275,6 +3420,359 @@ fn excel_serial_ymd(serial: i64) -> (i64, u32, u32) {
     }
     let adjusted = if serial > 60 { serial - 1 } else { serial };
     civil_from_days_sheet(adjusted - 25_568)
+}
+
+/// Days in a Gregorian month (1900 is not a leap year here;
+/// the fictitious 1900-02-29 only exists as serial 60).
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// EDATE/EOMONTH core: shift a serial by whole months, clamping
+/// the day to the target month (Jan 31 + 1 month = Feb 28/29),
+/// or landing on the target month's last day for EOMONTH. The
+/// time fraction is preserved. `None` outside Excel's range.
+fn add_months_serial(serial: f64, months: i64, end_of_month: bool) -> Option<f64> {
+    if !serial.is_finite() || serial < 1.0 {
+        return None;
+    }
+    let day_serial = serial.floor() as i64;
+    let frac = serial - day_serial as f64;
+    let (y, m, d) = excel_serial_ymd(day_serial);
+    let total = y
+        .checked_mul(12)?
+        .checked_add(m as i64 - 1)?
+        .checked_add(months)?;
+    let ny = total.div_euclid(12);
+    let nm = (total.rem_euclid(12) + 1) as u32;
+    let last = days_in_month(ny, nm);
+    let nd = if end_of_month { last } else { d.min(last) };
+    let base = excel_date_serial(ny, nm as i64, nd as i64)?;
+    Some(base as f64 + frac)
+}
+
+/// Weekday of an Excel serial, Monday=0..Sunday=6, using the
+/// same serial arithmetic as WEEKDAY (so pre-1900-03 dates
+/// match Excel, fictitious leap day included).
+fn serial_weekday_mon0(serial: i64) -> usize {
+    let dow_sun1 = (serial - 1).rem_euclid(7) + 1;
+    ((dow_sun1 + 5) % 7) as usize
+}
+
+/// Weekend mask, index Monday=0..Sunday=6, from an INTL spec:
+/// a 7-character "0000011" string (Monday first, 1 = weekend)
+/// or Excel's numeric codes 1..7 (two-day) and 11..17
+/// (single-day). All-weekend masks are refused, as in Excel.
+fn weekend_mask(spec: &CellValue) -> Result<[bool; 7], String> {
+    let mut mask = [false; 7];
+    match spec {
+        CellValue::Text(t) => {
+            let t = t.trim();
+            if t.len() != 7 || !t.bytes().all(|b| b == b'0' || b == b'1') {
+                return Err("#VALUE!".into());
+            }
+            for (i, b) in t.bytes().enumerate() {
+                mask[i] = b == b'1';
+            }
+        }
+        CellValue::Number(n) => {
+            let code = n.trunc() as i64;
+            let days: &[usize] = match code {
+                1 => &[5, 6],
+                2 => &[6, 0],
+                3 => &[0, 1],
+                4 => &[1, 2],
+                5 => &[2, 3],
+                6 => &[3, 4],
+                7 => &[4, 5],
+                11 => &[6],
+                12 => &[0],
+                13 => &[1],
+                14 => &[2],
+                15 => &[3],
+                16 => &[4],
+                17 => &[5],
+                _ => return Err("#VALUE!".into()),
+            };
+            for &d in days {
+                mask[d] = true;
+            }
+        }
+        CellValue::Error(e) => return Err(e.clone()),
+        _ => return Err("#VALUE!".into()),
+    }
+    if mask.iter().all(|&w| w) {
+        return Err("#VALUE!".into());
+    }
+    Ok(mask)
+}
+
+/// Holiday serials from flattened argument values: numbers
+/// (floored, deduplicated), empties ignored, errors propagate,
+/// text is #VALUE! as in Excel.
+fn holiday_serials(values: &[CellValue]) -> Result<std::collections::HashSet<i64>, String> {
+    let mut out = std::collections::HashSet::new();
+    for v in values {
+        match v {
+            CellValue::Number(n) => {
+                out.insert(n.floor() as i64);
+            }
+            CellValue::Empty => {}
+            CellValue::Error(e) => return Err(e.clone()),
+            _ => return Err("#VALUE!".into()),
+        }
+    }
+    Ok(out)
+}
+
+/// NETWORKDAYS core: working days in the inclusive range,
+/// negative when end precedes start. Arithmetic over whole
+/// weeks, so even a millennium range is O(holidays).
+fn networkdays(
+    start: i64,
+    end: i64,
+    weekend: [bool; 7],
+    holidays: &std::collections::HashSet<i64>,
+) -> Option<i64> {
+    if start < 1 || end < 1 || start > 2_958_465 || end > 2_958_465 {
+        return None;
+    }
+    let (lo, hi, sign) = if start <= end {
+        (start, end, 1i64)
+    } else {
+        (end, start, -1i64)
+    };
+    let span = hi - lo + 1;
+    let work_per_week = weekend.iter().filter(|&&w| !w).count() as i64;
+    let mut count = (span / 7) * work_per_week;
+    let mut day = lo + (span / 7) * 7;
+    while day <= hi {
+        if !weekend[serial_weekday_mon0(day)] {
+            count += 1;
+        }
+        day += 1;
+    }
+    for &h in holidays {
+        if h >= lo && h <= hi && !weekend[serial_weekday_mon0(h)] {
+            count -= 1;
+        }
+    }
+    Some(sign * count)
+}
+
+/// WORKDAY core: move `days` working days from start (either
+/// direction), skipping weekends and holidays; the time
+/// fraction is preserved and 0 returns the start unchanged.
+fn workday(
+    start: f64,
+    days: i64,
+    weekend: [bool; 7],
+    holidays: &std::collections::HashSet<i64>,
+) -> Option<f64> {
+    if !start.is_finite() || start < 1.0 || days.abs() > 1_000_000 {
+        return None;
+    }
+    let frac = start - start.floor();
+    let mut day = start.floor() as i64;
+    let step: i64 = if days >= 0 { 1 } else { -1 };
+    let mut remaining = days.abs();
+    while remaining > 0 {
+        day += step;
+        if !(1..=2_958_465).contains(&day) {
+            return None;
+        }
+        if !weekend[serial_weekday_mon0(day)] && !holidays.contains(&day) {
+            remaining -= 1;
+        }
+    }
+    Some(day as f64 + frac)
+}
+
+/// WEEKNUM core: type 1 weeks start Sunday, type 2 Monday
+/// (week 1 contains Jan 1 either way), type 21 is ISO 8601.
+fn weeknum(serial: f64, ty: i64) -> Option<i64> {
+    if !serial.is_finite() || serial < 1.0 {
+        return None;
+    }
+    let day = serial.floor() as i64;
+    let (y, m, d) = excel_serial_ymd(day);
+    match ty {
+        21 => {
+            // ISO: the Thursday of this week fixes the ISO year.
+            let epoch = days_from_civil(y, m, d);
+            let mon0 = (epoch + 3).rem_euclid(7);
+            let thursday = epoch + (3 - mon0);
+            let (iso_year, _, _) = civil_from_days_sheet(thursday);
+            let jan1 = days_from_civil(iso_year, 1, 1);
+            Some((thursday - jan1) / 7 + 1)
+        }
+        1 | 2 => {
+            let jan1_serial = excel_date_serial(y, 1, 1)?;
+            // Weekday of Jan 1 in the chosen system (0 = first
+            // day of a week): type 1 Sunday-first, type 2
+            // Monday-first.
+            let jan1_mon0 = serial_weekday_mon0(jan1_serial) as i64;
+            let offset = if ty == 1 {
+                (jan1_mon0 + 1) % 7
+            } else {
+                jan1_mon0
+            };
+            let doy = days_from_civil(y, m, d) - days_from_civil(y, 1, 1);
+            Some((doy + offset) / 7 + 1)
+        }
+        _ => None,
+    }
+}
+
+/// DATEDIF core: complete years/months/days between two
+/// serials. Units Y, M, D, YM (months past whole years), YD
+/// (days past whole years), MD (days past whole months).
+fn datedif(start: f64, end: f64, unit: &str) -> Option<i64> {
+    if !start.is_finite() || !end.is_finite() || start < 1.0 || end < start {
+        return None;
+    }
+    let (sy, sm, sd) = excel_serial_ymd(start.floor() as i64);
+    let (ey, em, ed) = excel_serial_ymd(end.floor() as i64);
+    let total_days = end.floor() as i64 - start.floor() as i64;
+    // Complete months: month difference, minus one when the
+    // end day-of-month has not reached the start's (clamped to
+    // the end month's length, so Jan 31 -> Feb 28 is a month).
+    let mut months = (ey - sy) * 12 + em as i64 - sm as i64;
+    if (ed as i64) < (sd as i64).min(days_in_month(ey, em) as i64) {
+        months -= 1;
+    }
+    match unit {
+        "D" => Some(total_days),
+        "M" => Some(months),
+        "Y" => Some(months / 12),
+        "YM" => Some(months % 12),
+        "YD" => {
+            // Days since the most recent anniversary of start.
+            let years = months / 12;
+            let anniversary = add_months_serial(start.floor(), years * 12, false)?;
+            Some(end.floor() as i64 - anniversary as i64)
+        }
+        "MD" => {
+            let anchor = add_months_serial(start.floor(), months, false)?;
+            Some(end.floor() as i64 - anchor as i64)
+        }
+        _ => None,
+    }
+}
+
+fn month_from_name(name: &str) -> Option<u32> {
+    let n = name.trim().to_ascii_lowercase();
+    [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ]
+    .iter()
+    .position(|&m| n.starts_with(m))
+    .map(|i| i as u32 + 1)
+}
+
+/// DATEVALUE core. Accepted, locale-independent forms:
+/// `YYYY-MM-DD`, `MM/DD/YYYY`, `DD-Mon-YYYY`, `Mon DD, YYYY`
+/// and `DD Mon YYYY` (month names English, any case). Anything
+/// else is #VALUE! rather than a locale guess.
+fn parse_datevalue(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let num = |s: &str| s.trim().parse::<i64>().ok();
+    // YYYY-MM-DD
+    let parts: Vec<&str> = t.split('-').collect();
+    if parts.len() == 3 {
+        if let (Some(y), Some(m), Some(d)) = (num(parts[0]), num(parts[1]), num(parts[2])) {
+            if parts[0].trim().len() == 4 {
+                return excel_date_serial(y, m, d);
+            }
+        }
+        // DD-Mon-YYYY
+        if let (Some(d), Some(m), Some(y)) =
+            (num(parts[0]), month_from_name(parts[1]), num(parts[2]))
+        {
+            return excel_date_serial(y, m as i64, d);
+        }
+    }
+    // MM/DD/YYYY
+    let parts: Vec<&str> = t.split('/').collect();
+    if parts.len() == 3 {
+        if let (Some(m), Some(d), Some(y)) = (num(parts[0]), num(parts[1]), num(parts[2])) {
+            return excel_date_serial(y, m, d);
+        }
+    }
+    // Mon DD, YYYY / DD Mon YYYY
+    let cleaned = t.replace(',', " ");
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.len() == 3 {
+        if let (Some(m), Some(d), Some(y)) =
+            (month_from_name(words[0]), num(words[1]), num(words[2]))
+        {
+            return excel_date_serial(y, m as i64, d);
+        }
+        if let (Some(d), Some(m), Some(y)) =
+            (num(words[0]), month_from_name(words[1]), num(words[2]))
+        {
+            return excel_date_serial(y, m as i64, d);
+        }
+    }
+    None
+}
+
+/// TIMEVALUE core: `HH:MM[:SS]` with optional AM/PM. A leading
+/// date part is not accepted (DATEVALUE+TIMEVALUE composes).
+fn parse_timevalue(text: &str) -> Option<f64> {
+    let mut t = text.trim().to_ascii_uppercase();
+    let mut pm: Option<bool> = None;
+    for suffix in ["AM", "PM"] {
+        if let Some(stripped) = t.strip_suffix(suffix) {
+            pm = Some(suffix == "PM");
+            t = stripped.trim().to_string();
+            break;
+        }
+    }
+    let parts: Vec<&str> = t.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let mut h: i64 = parts[0].trim().parse().ok()?;
+    let m: i64 = parts[1].trim().parse().ok()?;
+    let sec: i64 = if parts.len() == 3 {
+        parts[2].trim().parse().ok()?
+    } else {
+        0
+    };
+    if !(0..60).contains(&m) || !(0..60).contains(&sec) {
+        return None;
+    }
+    match pm {
+        Some(is_pm) => {
+            if !(1..=12).contains(&h) {
+                return None;
+            }
+            if is_pm && h != 12 {
+                h += 12;
+            }
+            if !is_pm && h == 12 {
+                h = 0;
+            }
+        }
+        None => {
+            if !(0..24).contains(&h) {
+                return None;
+            }
+        }
+    }
+    Some((h * 3600 + m * 60 + sec) as f64 / 86_400.0)
 }
 
 fn civil_from_days_sheet(z: i64) -> (i64, u32, u32) {
@@ -4039,6 +4537,135 @@ mod tests {
         // Year 1800 reads as 3800 in Excel (0..=1899 add 1900),
         // so this is a valid far-future serial, not an error.
         assert!(num(&s, "A8") > 44927.0);
+    }
+
+    #[test]
+    fn leap4_date_time_workday_functions() {
+        let mut s = Sheet::new("t");
+        let set = |s: &mut Sheet, addr: &str, f: &str| {
+            s.set(CellAddr::parse(addr).unwrap(), f);
+        };
+        // TIME / HOUR / MINUTE / SECOND, with overflow wrap.
+        set(&mut s, "A1", "=TIME(13,30,15)");
+        set(&mut s, "A2", "=HOUR(A1)&\":\"&MINUTE(A1)&\":\"&SECOND(A1)");
+        set(&mut s, "A3", "=HOUR(TIME(27,0,0))");
+        set(&mut s, "A4", "=TIME(-1,0,0)");
+        // EDATE clamps Jan 31 -> Feb 29 (2024 leap); EOMONTH.
+        set(&mut s, "B1", "=EDATE(DATE(2024,1,31),1)");
+        set(&mut s, "B2", "=EOMONTH(DATE(2024,1,15),1)");
+        set(&mut s, "B3", "=EDATE(DATE(2024,3,31),-1)");
+        set(&mut s, "B4", "=DAYS(DATE(2024,1,8),DATE(2024,1,1))");
+        // 2024-01-01 is a Monday; Jan 1..7 has 5 workdays.
+        set(&mut s, "C1", "=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7))");
+        set(
+            &mut s,
+            "C2",
+            "=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),DATE(2024,1,1))",
+        );
+        set(&mut s, "C3", "=NETWORKDAYS(DATE(2024,1,7),DATE(2024,1,1))");
+        // Holiday on a weekend must not double-subtract.
+        set(
+            &mut s,
+            "C4",
+            "=NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),DATE(2024,1,6))",
+        );
+        // INTL: Friday/Saturday weekend (code 7) -> Sun..Thu work.
+        set(
+            &mut s,
+            "C5",
+            "=NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,7),7)",
+        );
+        set(
+            &mut s,
+            "C6",
+            "=NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,7),\"0000011\")",
+        );
+        // WORKDAY: Fri Jan 5 + 1 = Mon Jan 8; holiday pushes on.
+        set(&mut s, "D1", "=WORKDAY(DATE(2024,1,5),1)");
+        set(&mut s, "D2", "=WORKDAY(DATE(2024,1,5),1,DATE(2024,1,8))");
+        set(&mut s, "D3", "=WORKDAY(DATE(2024,1,8),-1)");
+        set(&mut s, "D4", "=WORKDAY(DATE(2024,1,6),0)");
+        // Week numbers.
+        set(&mut s, "E1", "=WEEKNUM(DATE(2024,1,1))");
+        set(&mut s, "E2", "=WEEKNUM(DATE(2024,1,7))");
+        set(&mut s, "E3", "=ISOWEEKNUM(DATE(2023,1,1))");
+        set(&mut s, "E4", "=ISOWEEKNUM(DATE(2024,1,1))");
+        set(&mut s, "E5", "=WEEKNUM(DATE(2024,1,1),21)");
+        // DATEDIF 2020-01-15 -> 2024-03-20.
+        set(
+            &mut s,
+            "F1",
+            "=DATEDIF(DATE(2020,1,15),DATE(2024,3,20),\"Y\")",
+        );
+        set(
+            &mut s,
+            "F2",
+            "=DATEDIF(DATE(2020,1,15),DATE(2024,3,20),\"M\")",
+        );
+        set(
+            &mut s,
+            "F3",
+            "=DATEDIF(DATE(2020,1,15),DATE(2024,3,20),\"YM\")",
+        );
+        set(
+            &mut s,
+            "F4",
+            "=DATEDIF(DATE(2020,1,15),DATE(2024,3,20),\"MD\")",
+        );
+        set(
+            &mut s,
+            "F5",
+            "=DATEDIF(DATE(2020,1,15),DATE(2024,3,20),\"YD\")",
+        );
+        set(
+            &mut s,
+            "F6",
+            "=DATEDIF(DATE(2024,1,1),DATE(2020,1,1),\"Y\")",
+        );
+        // DATEVALUE / TIMEVALUE.
+        set(&mut s, "G1", "=DATEVALUE(\"2024-01-01\")");
+        set(&mut s, "G2", "=DATEVALUE(\"01/01/2024\")");
+        set(&mut s, "G3", "=DATEVALUE(\"1-Jan-2024\")");
+        set(&mut s, "G4", "=DATEVALUE(\"Jan 1, 2024\")");
+        set(&mut s, "G5", "=TIMEVALUE(\"13:30\")");
+        set(&mut s, "G6", "=TIMEVALUE(\"1:30 PM\")");
+        set(&mut s, "G7", "=DATEVALUE(\"not a date\")");
+
+        assert!((num(&s, "A1") - (13.5 * 3600.0 + 15.0) / 86_400.0).abs() < 1e-12);
+        assert_eq!(val(&s, "A2"), CellValue::Text("13:30:15".into()));
+        assert_eq!(num(&s, "A3"), 3.0);
+        assert_eq!(val(&s, "A4"), CellValue::Error("#NUM!".into()));
+        assert_eq!(num(&s, "B1"), num(&s, "B2")); // both 2024-02-29
+        assert_eq!(num(&s, "B3"), 45351.0); // 2024-02-29
+        assert_eq!(num(&s, "B4"), 7.0);
+        assert_eq!(num(&s, "C1"), 5.0);
+        assert_eq!(num(&s, "C2"), 4.0);
+        assert_eq!(num(&s, "C3"), -5.0);
+        assert_eq!(num(&s, "C4"), 5.0);
+        assert_eq!(num(&s, "C5"), 5.0); // Mon-Thu + Sun
+        assert_eq!(num(&s, "C6"), 5.0);
+        assert_eq!(num(&s, "D1"), 45299.0); // 2024-01-08
+        assert_eq!(num(&s, "D2"), 45300.0);
+        assert_eq!(num(&s, "D3"), 45296.0); // 2024-01-05
+        assert_eq!(num(&s, "D4"), 45297.0); // Saturday, unchanged
+        assert_eq!(num(&s, "E1"), 1.0);
+        assert_eq!(num(&s, "E2"), 2.0);
+        assert_eq!(num(&s, "E3"), 52.0);
+        assert_eq!(num(&s, "E4"), 1.0);
+        assert_eq!(num(&s, "E5"), 1.0);
+        assert_eq!(num(&s, "F1"), 4.0);
+        assert_eq!(num(&s, "F2"), 50.0);
+        assert_eq!(num(&s, "F3"), 2.0);
+        assert_eq!(num(&s, "F4"), 5.0);
+        assert_eq!(num(&s, "F5"), 65.0);
+        assert_eq!(val(&s, "F6"), CellValue::Error("#NUM!".into()));
+        assert_eq!(num(&s, "G1"), 45292.0);
+        assert_eq!(num(&s, "G2"), 45292.0);
+        assert_eq!(num(&s, "G3"), 45292.0);
+        assert_eq!(num(&s, "G4"), 45292.0);
+        assert!((num(&s, "G5") - 13.5 / 24.0).abs() < 1e-12);
+        assert!((num(&s, "G6") - 13.5 / 24.0).abs() < 1e-12);
+        assert_eq!(val(&s, "G7"), CellValue::Error("#VALUE!".into()));
     }
 
     #[test]

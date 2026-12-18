@@ -7,6 +7,6 @@ Comment=Notebooks, tags and markdown notes
 Exec=crabby-notes
 Icon=crabby-notes
 Terminal=false
-Categories=Office;
+Categories=Office;TextEditor;Utility;
 Keywords=crabby;markdown;notebook;memo;writing;tags;journal;
 StartupNotify=true

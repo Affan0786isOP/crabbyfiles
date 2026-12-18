@@ -10,7 +10,12 @@ manifest cross-checked execution, selective restore, compare,
 GFS retention planning, plan-first chunk GC, self-contained
 snapshot bundles (`.crabbundle`: manifest + every referenced
 chunk/legacy file, hash-verified export/inspect/import,
-plan-first, lock-serialized; Leap-3), scheduling due
+plan-first, lock-serialized; Leap-3), cross-snapshot
+timeline (file version history, deleted-file recovery
+candidates, point-in-time listing and restore-to-time
+planning, churn, unique-chunk growth and quota forecast,
+parent-chain health; library only, no GUI/agent wiring yet;
+Leap-4), scheduling due
 assessment, daemon tick, per-job inter-process lock with
 plan/confirm break, encrypted `.crabenc` exports, in-window job
 editor, progress/cancel, en/es/fr/de chrome (185 labels),

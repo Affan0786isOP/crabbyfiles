@@ -25,7 +25,7 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Pairing QR deep link: crabby-share://pair?v=2&name=..&fp=..&pin=..&addr=.. -->
+            <!-- Pairing QR deep link: crabby-share://pair?v=3&name=..&fp=..&tok=ct1_..&addr=.. (legacy pin= still parses) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

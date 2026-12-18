@@ -572,18 +572,17 @@ impl App {
 
     pub(crate) fn scroll_row_into_view(&mut self, vi: usize, w: f32, h: f32) {
         let content_h = (h - content_top() - STATUS_H).max(self.row_h());
-        let (y, row_h) = if self.is_grid() && !self.dual {
-            let cols = grid_cols(self.content_right(w) - self.content_left(w)).max(1);
-            ((vi / cols) as f32 * self.cell_h(), self.cell_h())
+        let (cols, row_h) = if self.is_grid() && !self.dual {
+            (
+                grid_cols(self.content_right(w) - self.content_left(w)).max(1),
+                self.cell_h(),
+            )
         } else {
-            (vi as f32 * self.row_h(), self.row_h())
+            (1, self.row_h())
         };
-        let tab = self.tab();
-        if y < tab.scroll {
-            tab.scroll = y;
-        } else if y + row_h > tab.scroll + content_h {
-            tab.scroll = y + row_h - content_h;
-        }
+        let vp = Viewport::new(self.tab_ref().visible.len(), cols, row_h, content_h);
+        let scroll = vp.ensure_visible(self.tab_ref().scroll, vi);
+        self.tab().scroll = scroll;
     }
 
     /// Activate the keyboard-focused control (Enter / Space).

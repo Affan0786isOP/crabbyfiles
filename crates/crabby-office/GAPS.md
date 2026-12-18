@@ -40,7 +40,16 @@ external dependencies, no telemetry):
   COUNTBLANK/ISBLANK/ISNUMBER/ISTEXT/ISERROR/ISNA/ISLOGICAL
   and DATE/YEAR/MONTH/DAY/WEEKDAY on Excel 1900 serials
   (overflow normalisation, fictitious 1900-02-29 = serial 60;
-  Leap-2); cycle detection (`#CYCLE!`), spreadsheet
+  Leap-2), TIME/HOUR/MINUTE/SECOND, EDATE/EOMONTH (month-end
+  clamping), DAYS, NETWORKDAYS/WORKDAY and their .INTL forms
+  (weekend codes and 7-char masks, holiday ranges, negative
+  ranges), WEEKNUM (types 1/2/21), ISOWEEKNUM, DATEDIF
+  (Y/M/D/YM/YD/MD), DATEVALUE (ISO, MM/DD/YYYY, DD-Mon-YYYY,
+  Mon DD YYYY) and TIMEVALUE (HH:MM[:SS], AM/PM) (Leap-4;
+  ISOWEEKNUM/DAYS/.INTL forms carry the `_xlfn.` prefix in
+  .xlsx; no NOW/TODAY — the model has no clock, and ODS
+  writing passes the new names through unconverted, so
+  LibreOffice recalculation of them is unverified); cycle detection (`#CYCLE!`), spreadsheet
   error codes (incl. `#REF!` literals after deletes), number
   formats (General/0.00/Percent/Currency/thousands),
   merged cells (model + own format + .xlsx `<mergeCells>` and
