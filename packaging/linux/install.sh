@@ -44,13 +44,20 @@ PREFIX="${CRABBY_PREFIX:-$HOME/.local}"
 # would aim it at system dirs or the caller's cwd: the prefix
 # must be absolute, not "/", and free of control characters
 # (a newline cannot be represented in a desktop Exec line).
-PREFIX="${PREFIX%/}"
+while [[ "$PREFIX" == */ && "$PREFIX" != / ]]; do PREFIX="${PREFIX%/}"; done
 case "$PREFIX" in
     /*) ;;
     *) echo "error: CRABBY_PREFIX must be an absolute path (got '$PREFIX')" >&2; exit 1 ;;
 esac
+# Dot components or doubled slashes could spell a system dir
+# past the check below (/tmp/../usr/local, //usr/local).
 case "$PREFIX" in
-    ""|/|/usr|/etc|/bin|/sbin|/var|/home)
+    *//*|*/./*|*/.|*/../*|*/..)
+        echo "error: CRABBY_PREFIX must be a plain absolute path (got '$PREFIX')" >&2; exit 1 ;;
+esac
+case "$PREFIX" in
+    ""|/|/home|/var|/usr|/usr/*|/etc|/etc/*|/bin|/bin/*|/sbin|/sbin/*|\
+/boot|/boot/*|/sys|/sys/*|/proc|/proc/*|/dev|/dev/*|/root|/root/*)
         echo "error: refusing system prefix '$PREFIX' (per-user install; use ~/.local)" >&2; exit 1 ;;
 esac
 if [[ "$PREFIX" == *[$'\001'-$'\037'$'\177']* ]]; then
@@ -149,18 +156,47 @@ add_group() { # group name -> append its ids to SELECTED
     done
     return 0
 }
+# --help is only meaningful alone; mixed with other arguments
+# it would silently ignore them.
+if [[ "$#" -gt 1 ]]; then
+    for arg in "$@"; do
+        case "$arg" in
+            --help|-h)
+                echo "error: --help takes no other arguments" >&2; exit 1 ;;
+        esac
+    done
+fi
+# Repeated flags/selections are refused rather than silently
+# last-won or unioned: a duplicated flag usually means the
+# caller spelled a different install than they intended.
+seen_selection() {
+    [[ -z "$SELECTION" ]] || {
+        echo "error: give only one of --suite/--apps" >&2; exit 1; }
+}
 for arg in "$@"; do
     case "$arg" in
-        --context-menus) CONTEXT_MENUS=1 ;;
-        --uninstall) UNINSTALL=1 ;;
-        --list-apps) LIST=1 ;;
+        --context-menus)
+            [[ "$CONTEXT_MENUS" == 0 ]] || {
+                echo "error: repeated --context-menus" >&2; exit 1; }
+            CONTEXT_MENUS=1 ;;
+        --uninstall)
+            [[ "$UNINSTALL" == 0 ]] || {
+                echo "error: repeated --uninstall" >&2; exit 1; }
+            UNINSTALL=1 ;;
+        --list-apps)
+            [[ "$LIST" == 0 ]] || {
+                echo "error: repeated --list-apps" >&2; exit 1; }
+            LIST=1 ;;
         --help|-h) usage; exit 0 ;;
-        --suite|--suite=full) SELECTION=suite; add_group apps; add_group tools ;;
-        --suite=all) SELECTION=suite; add_group apps; add_group tools; add_group shell ;;
+        --suite|--suite=full)
+            seen_selection; SELECTION=suite; add_group apps; add_group tools ;;
+        --suite=all)
+            seen_selection; SELECTION=suite
+            add_group apps; add_group tools; add_group shell ;;
         --suite=apps|--suite=tools|--suite=shell)
-            SELECTION=suite; add_group "${arg#--suite=}" ;;
+            seen_selection; SELECTION=suite; add_group "${arg#--suite=}" ;;
         --apps=*)
-            SELECTION=apps
+            seen_selection; SELECTION=apps
             [[ -n "${arg#--apps=}" ]] || {
                 echo "error: --apps needs at least one app id (see --list-apps)" >&2; exit 1; }
             IFS=',' read -ra wanted <<< "${arg#--apps=}"
@@ -172,6 +208,8 @@ for arg in "$@"; do
                 SELECTED+=("$id")
             done ;;
         --bin-dir=*)
+            [[ -z "$SOURCE_DIR" ]] || {
+                echo "error: repeated --bin-dir" >&2; exit 1; }
             SOURCE_DIR="${arg#--bin-dir=}"
             [[ -n "$SOURCE_DIR" ]] || {
                 echo "error: --bin-dir needs a directory" >&2; exit 1; } ;;
@@ -195,6 +233,9 @@ if [[ "$CONTEXT_MENUS" == 1 && ( "$UNINSTALL" == 1 || "$LIST" == 1 ) ]]; then
 fi
 if [[ -n "$SOURCE_DIR" && ( "$UNINSTALL" == 1 || "$LIST" == 1 ) ]]; then
     echo "error: --bin-dir only applies to install" >&2; exit 1
+fi
+if [[ -n "$SELECTION" && "$LIST" == 1 ]]; then
+    echo "error: --suite/--apps only apply to install/uninstall, not --list-apps" >&2; exit 1
 fi
 
 if [[ "$LIST" == 1 ]]; then

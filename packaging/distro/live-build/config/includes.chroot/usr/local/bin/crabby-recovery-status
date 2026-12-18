@@ -13,6 +13,11 @@
 # (tests); CRABBY_RECOVERY_BIN overrides the binary (empty = force
 # the shell fallback).
 set -u
+if [ "$#" -gt 1 ]; then
+  echo "usage: crabby-recovery-status [--status | --json]" >&2
+  echo "restore/reset execution is refused in this prototype" >&2
+  exit 2
+fi
 MODE_OUT="text"
 if [ "$#" -gt 1 ]; then
   echo "usage: crabby-recovery-status [--status | --json]" >&2

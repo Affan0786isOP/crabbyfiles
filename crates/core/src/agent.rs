@@ -336,6 +336,24 @@ pub enum AgentRequest {
         include_hidden: bool,
         rule: crate::dup_plan::KeepRule,
     },
+    /// Storage analytics for a folder (Leap-10, read-only):
+    /// per-folder rollup, category/extension breakdown, largest
+    /// and stale files, from one bounded metadata-only walk
+    /// (`crate::storage`). Credential-named, denied-subtree, and
+    /// (unless asked) hidden entries are excluded before
+    /// counting, so their names and sizes never enter the
+    /// numbers; symlinks are never followed and a link whose
+    /// target escapes the grant (or is credential-named) is
+    /// excluded entirely. `stale_days` sets the stale horizon
+    /// (default 365); `limit` caps each returned list, with the
+    /// policy cap still applying. Nothing is removed or written:
+    /// cleanup stays with the trash verb, one path at a time.
+    StorageAnalyze {
+        path: PathBuf,
+        include_hidden: bool,
+        stale_days: Option<u32>,
+        limit: Option<usize>,
+    },
     /// Move to the agent trash. Needs the trash grant. Undoable.
     Trash { path: PathBuf },
     /// Undo the most recent mutation by this agent.
@@ -361,6 +379,7 @@ impl AgentRequest {
             AgentRequest::ChecksumCreate { .. } => "checksum_create",
             AgentRequest::ChecksumVerify { .. } => "checksum_verify",
             AgentRequest::DuplicatesFind { .. } => "duplicates_find",
+            AgentRequest::StorageAnalyze { .. } => "storage_analyze",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
             AgentRequest::Redo => "redo",
@@ -379,6 +398,7 @@ impl AgentRequest {
                 | AgentRequest::Usage { .. }
                 | AgentRequest::ChecksumVerify { .. }
                 | AgentRequest::DuplicatesFind { .. }
+                | AgentRequest::StorageAnalyze { .. }
         )
     }
 
@@ -393,6 +413,7 @@ impl AgentRequest {
             | AgentRequest::ChecksumCreate { path, .. }
             | AgentRequest::ChecksumVerify { path }
             | AgentRequest::DuplicatesFind { path, .. }
+            | AgentRequest::StorageAnalyze { path, .. }
             | AgentRequest::Trash { path } => vec![path.clone()],
             AgentRequest::Search { root, .. } => vec![root.clone()],
             AgentRequest::Copy { src, dest, .. } | AgentRequest::Move { src, dest, .. } => {
@@ -445,6 +466,26 @@ pub struct AgentDuplicateGroup {
     pub sha256_hex: String,
     pub keep: PathBuf,
     pub remove: Vec<PathBuf>,
+}
+
+/// One folder in a `StorageAnalyze` rollup (recursive totals).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentFolderUsage {
+    pub path: PathBuf,
+    pub total_files: u64,
+    pub total_logical_bytes: u64,
+    pub total_unique_bytes: u64,
+}
+
+/// One file in a `StorageAnalyze` largest/stale list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentStorageFile {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified_unix: i64,
+    /// True when another hard link already holds the unique-byte
+    /// credit; trashing this link alone reclaims nothing.
+    pub hardlink_duplicate: bool,
 }
 
 /// Typed result of a successful request.
@@ -553,6 +594,33 @@ pub enum AgentResponse {
         /// `dup_plan::DuplicatePlan::fingerprint`), so a host can
         /// bind a confirmation prompt to this exact preview.
         plan_fingerprint: String,
+    },
+    /// Outcome of `StorageAnalyze` (read-only). Breakdown rows
+    /// are `(label, files, unique_bytes)`; category labels are
+    /// fixed vocabulary and extension labels come only from
+    /// counted (visible) files. Excluded entries are a count
+    /// only, never named. Lists are capped at the request limit;
+    /// `truncated` says when a cap or the scan bound cut them.
+    StorageAnalyzed {
+        root: PathBuf,
+        files: u64,
+        dirs: u64,
+        symlinks: u64,
+        logical_bytes: u64,
+        unique_bytes: u64,
+        allocated_bytes: u64,
+        visited: usize,
+        /// Entries excluded by policy (sensitive/denied/hidden/
+        /// escaping links) or unreadable, counted only.
+        skipped: u64,
+        truncated: bool,
+        folders: Vec<AgentFolderUsage>,
+        categories: Vec<(String, u64, u64)>,
+        extensions: Vec<(String, u64, u64)>,
+        largest: Vec<AgentStorageFile>,
+        stale: Vec<AgentStorageFile>,
+        stale_count: u64,
+        stale_bytes: u64,
     },
     Trashed {
         original: PathBuf,
@@ -688,6 +756,12 @@ enum Validated {
         include_hidden: bool,
         rule: crate::dup_plan::KeepRule,
     },
+    StorageAnalyze {
+        root: PathBuf,
+        include_hidden: bool,
+        stale_days: u32,
+        limit: usize,
+    },
     Trash {
         path: PathBuf,
     },
@@ -761,6 +835,15 @@ impl Validated {
                     "Find duplicates under {} (keep {}, read-only plan preview)",
                     root.display(),
                     rule.label()
+                ),
+                vec![root.clone()],
+            ),
+            Validated::StorageAnalyze {
+                root, stale_days, ..
+            } => (
+                format!(
+                    "Analyze storage under {} (stale after {stale_days} days, read-only)",
+                    root.display()
                 ),
                 vec![root.clone()],
             ),
@@ -1229,6 +1312,15 @@ impl Agent {
                         "Find duplicates under {} ({} groups, {reclaimable_bytes} bytes reclaimable)",
                         root.display(),
                         groups.len()
+                    ),
+                    AgentResponse::StorageAnalyzed {
+                        root,
+                        files,
+                        unique_bytes,
+                        ..
+                    } => format!(
+                        "Analyze storage under {} ({files} files, {unique_bytes} unique bytes)",
+                        root.display()
                     ),
                     AgentResponse::Trashed { original, trashed } => {
                         format!("Trash {} -> {}", original.display(), trashed.display())
@@ -1893,6 +1985,37 @@ impl Agent {
                     rule: *rule,
                 })
             }
+            AgentRequest::StorageAnalyze {
+                path,
+                include_hidden,
+                stale_days,
+                limit,
+            } => {
+                let root = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&root)?;
+                if !root.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a directory: {}", root.display()),
+                    });
+                }
+                let stale_days = stale_days.unwrap_or(365);
+                if stale_days > 36_500 {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("stale_days too large: {stale_days}"),
+                    });
+                }
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::StorageAnalyze {
+                    root,
+                    include_hidden: *include_hidden,
+                    stale_days,
+                    limit: self.cap(*limit),
+                })
+            }
             AgentRequest::Trash { path } => {
                 if !self.policy.allow_trash {
                     return Err(AgentError::PermissionDenied {
@@ -2111,6 +2234,12 @@ impl Agent {
                 include_hidden,
                 rule,
             } => Ok(self.run_duplicates_find(root, include_hidden, rule)),
+            Validated::StorageAnalyze {
+                root,
+                include_hidden,
+                stale_days,
+                limit,
+            } => Ok(self.run_storage_analyze(root, include_hidden, stale_days, limit)),
             Validated::Trash { path } => {
                 let trashed = self.move_into_trash(&path)?;
                 self.push_record(Record::Trash {
@@ -2437,6 +2566,153 @@ impl Agent {
             reclaimable_bytes,
             truncated,
             plan_fingerprint,
+        }
+    }
+
+    fn run_storage_analyze(
+        &self,
+        root: PathBuf,
+        include_hidden: bool,
+        stale_days: u32,
+        limit: usize,
+    ) -> AgentResponse {
+        let now = now_unix();
+        let options = crate::storage::StorageOptions {
+            max_entries: self.policy.max_search_visited,
+            include_hidden,
+            max_largest: limit,
+            max_stale: limit,
+            stale_before_unix: Some(now.saturating_sub(stale_days as i64 * 24 * 60 * 60)),
+            now_unix: Some(now),
+            ..crate::storage::StorageOptions::default()
+        };
+        // Exclusion happens inside the walk, before counting:
+        // denied subtrees are not descended, credential-named and
+        // Windows-unsafe names never enter the numbers, and a
+        // symlink is judged by its target (escaping, denied, or
+        // credential-named targets exclude the link entirely, so
+        // even its existence/size stays undisclosed).
+        let report = crate::storage::scan_storage_with(
+            &root,
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &mut |path, kind| {
+                if !self
+                    .access_for(path)
+                    .is_some_and(|a| a.allows(Access::ReadOnly))
+                {
+                    return true;
+                }
+                if let Some(name) = path.file_name() {
+                    let name = name.to_string_lossy();
+                    if !self.policy.allow_sensitive_read
+                        && crabby_agent_types::is_sensitive_file_name(&name)
+                    {
+                        return true;
+                    }
+                    if crabby_agent_types::windows_unsafe_name_reason(&name).is_some() {
+                        return true;
+                    }
+                }
+                if kind == crate::storage::StorageEntryKind::Symlink {
+                    match fs::canonicalize(path) {
+                        Ok(target) => {
+                            !(self
+                                .access_for(&target)
+                                .is_some_and(|a| a.allows(Access::ReadOnly))
+                                && self.check_not_sensitive(&target).is_ok())
+                        }
+                        // Broken/escaping link: invisible, like
+                        // list/search treat it. The target cannot
+                        // be judged, so the link is not counted.
+                        Err(_) => true,
+                    }
+                } else {
+                    false
+                }
+            },
+        );
+        let report = match report {
+            Ok(report) => report,
+            // The root was validated readable moments ago; a race
+            // (root removed/unreadable mid-flight) reports as an
+            // empty truncated analysis rather than leaking an
+            // io reason naming paths outside the grant.
+            Err(_) => {
+                return AgentResponse::StorageAnalyzed {
+                    root,
+                    files: 0,
+                    dirs: 0,
+                    symlinks: 0,
+                    logical_bytes: 0,
+                    unique_bytes: 0,
+                    allocated_bytes: 0,
+                    visited: 0,
+                    skipped: 0,
+                    truncated: true,
+                    folders: Vec::new(),
+                    categories: Vec::new(),
+                    extensions: Vec::new(),
+                    largest: Vec::new(),
+                    stale: Vec::new(),
+                    stale_count: 0,
+                    stale_bytes: 0,
+                };
+            }
+        };
+        let mut truncated = !report.is_complete();
+        let mut folders: Vec<AgentFolderUsage> = report
+            .folders
+            .iter()
+            .map(|f| AgentFolderUsage {
+                path: f.path.clone(),
+                total_files: f.total_files,
+                total_logical_bytes: f.total_logical_bytes,
+                total_unique_bytes: f.total_unique_bytes,
+            })
+            .collect();
+        if folders.len() > limit {
+            folders.truncate(limit);
+            truncated = true;
+        }
+        let mut extensions: Vec<(String, u64, u64)> = report
+            .extensions
+            .iter()
+            .map(|e| (e.label().to_string(), e.files, e.unique_bytes))
+            .collect();
+        if extensions.len() > limit {
+            extensions.truncate(limit);
+            truncated = true;
+        }
+        let to_agent_file = |f: &crate::storage::StorageFile| AgentStorageFile {
+            path: f.path.clone(),
+            size: f.size,
+            modified_unix: f.modified_unix,
+            hardlink_duplicate: f.hardlink_duplicate,
+        };
+        AgentResponse::StorageAnalyzed {
+            root,
+            files: report.files,
+            dirs: report.dirs,
+            symlinks: report.symlinks,
+            logical_bytes: report.logical_bytes,
+            unique_bytes: report.unique_bytes,
+            allocated_bytes: report.allocated_bytes,
+            visited: report.visited,
+            skipped: report.skipped_hidden + report.excluded_entries + report.error_count,
+            truncated,
+            folders,
+            categories: report
+                .categories
+                .iter()
+                .map(|c| (c.category.label().to_string(), c.files, c.unique_bytes))
+                .collect(),
+            extensions,
+            largest: report.largest.iter().map(to_agent_file).collect(),
+            stale: report.stale.iter().map(to_agent_file).collect(),
+            stale_count: report.stale_count,
+            stale_bytes: report.stale_bytes,
         }
     }
 
@@ -4192,6 +4468,133 @@ mod tests {
                 rule: crate::dup_plan::KeepRule::Newest,
             })
             .is_err());
+    }
+
+    #[test]
+    fn storage_analyze_is_read_only_and_policy_filtered() {
+        let f = fixture("agent-storage");
+        fs::create_dir(f.root.join("photos")).unwrap();
+        fs::write(f.root.join("photos/a.png"), vec![1u8; 400]).unwrap();
+        fs::write(f.root.join("notes.txt"), vec![2u8; 100]).unwrap();
+        // Credential-named, hidden, and denied-subtree bytes must
+        // never enter the numbers or the lists.
+        fs::write(f.root.join(".env"), vec![3u8; 10_000]).unwrap();
+        fs::write(f.root.join(".hidden.bin"), vec![4u8; 5_000]).unwrap();
+        fs::create_dir(f.root.join("vault")).unwrap();
+        fs::write(f.root.join("vault/big.bin"), vec![5u8; 20_000]).unwrap();
+        // An old visible file is stale under the default horizon.
+        let old = f.root.join("old.bin");
+        fs::write(&old, vec![6u8; 50]).unwrap();
+        crate::dup_plan::set_modified_unix(&old, 1_000_000).unwrap();
+        #[cfg(unix)]
+        {
+            // A benign-named link escaping the grant is excluded
+            // entirely; a link to a visible file counts as a link.
+            std::os::unix::fs::symlink(f.outside.join("x"), f.root.join("escape-link")).unwrap();
+            std::os::unix::fs::symlink(f.root.join("notes.txt"), f.root.join("ok-link")).unwrap();
+        }
+        let policy = AgentPolicy::read_only(&f.root).grant(f.root.join("vault"), Access::Deny);
+        let mut agent = Agent::new("test-agent", policy, &f.trash).unwrap();
+        let request = AgentRequest::StorageAnalyze {
+            path: f.root.clone(),
+            include_hidden: false,
+            stale_days: None,
+            limit: None,
+        };
+        assert!(!request.is_mutation());
+        assert_eq!(request.kind(), "storage_analyze");
+        let plan = agent.plan(&request).unwrap();
+        assert!(!plan.mutates && !plan.requires_confirmation);
+        match agent.execute(request).unwrap() {
+            AgentResponse::StorageAnalyzed {
+                files,
+                unique_bytes,
+                skipped,
+                truncated,
+                folders,
+                categories,
+                largest,
+                stale,
+                stale_count,
+                ..
+            } => {
+                assert_eq!(files, 3, "only visible files counted");
+                assert_eq!(unique_bytes, 550);
+                assert!(skipped >= 3, "excluded counted, unnamed: {skipped}");
+                assert!(!truncated);
+                assert!(folders.iter().all(|d| !d.path.ends_with("vault")));
+                assert_eq!(folders[0].total_unique_bytes, 550);
+                assert!(categories
+                    .iter()
+                    .any(|(label, n, bytes)| label == "Images" && *n == 1 && *bytes == 400));
+                assert_eq!(largest[0].size, 400);
+                assert!(largest.iter().all(|file| file.size <= 400));
+                assert_eq!(stale_count, 1);
+                assert_eq!(stale.len(), 1);
+                assert!(stale[0].path.ends_with("old.bin"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Audit detail is counts-only: no excluded names anywhere.
+        let audit = agent.audit_jsonl();
+        assert!(audit.contains("storage_analyze"), "{audit}");
+        assert!(!audit.contains(".env"), "{audit}");
+        assert!(!audit.contains("vault"), "{audit}");
+        // Hidden included still excludes credential names.
+        match agent
+            .execute(AgentRequest::StorageAnalyze {
+                path: f.root.clone(),
+                include_hidden: true,
+                stale_days: Some(0),
+                limit: Some(1),
+            })
+            .unwrap()
+        {
+            AgentResponse::StorageAnalyzed {
+                files,
+                unique_bytes,
+                largest,
+                truncated,
+                ..
+            } => {
+                assert_eq!(files, 4);
+                assert_eq!(unique_bytes, 5_550);
+                assert_eq!(largest.len(), 1);
+                assert!(truncated, "limit caps the folder list");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Outside the grant, a file root, and bad knobs are denied.
+        for bad in [
+            AgentRequest::StorageAnalyze {
+                path: f.outside.clone(),
+                include_hidden: false,
+                stale_days: None,
+                limit: None,
+            },
+            AgentRequest::StorageAnalyze {
+                path: f.root.join("notes.txt"),
+                include_hidden: false,
+                stale_days: None,
+                limit: None,
+            },
+            AgentRequest::StorageAnalyze {
+                path: f.root.clone(),
+                include_hidden: false,
+                stale_days: Some(99_999),
+                limit: None,
+            },
+            AgentRequest::StorageAnalyze {
+                path: f.root.clone(),
+                include_hidden: false,
+                stale_days: None,
+                limit: Some(0),
+            },
+        ] {
+            assert!(agent.execute(bad).is_err());
+        }
+        // Read-only analysis wrote nothing.
+        assert!(f.root.join("vault/big.bin").exists());
     }
 
     #[test]

@@ -47,7 +47,10 @@
 //! subsets (see `engine` docs), synchronous fetch. Service
 //! workers are designed but not wired (`service_worker`,
 //! SERVICE_WORKER.md).
-//! See README.md and `engine` module docs. `agent` adds the
+//! [`restore`] adds multi-window session snapshots, crash
+//! detection and selective restore planning above the
+//! single-window session model. See README.md and `engine`
+//! module docs. `agent` adds the
 //! semantic agent facade (permissions, confirmation, audit;
 //! history behind its own grant).
 
@@ -68,6 +71,7 @@ pub mod print;
 pub mod profile;
 pub mod reading_list;
 pub mod regex;
+pub mod restore;
 pub use crabby_suite_ui::png;
 pub mod service_worker;
 pub mod session;
@@ -78,8 +82,8 @@ pub mod webfonts;
 
 pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
-    AuditEntry as AgentAuditEntry, BrowserHealth, SitePermissionView, TabGroupView, TabView,
-    MAX_AUDIT_ENTRIES,
+    AuditEntry as AgentAuditEntry, BrowserHealth, RestoreSummaryView, SitePermissionView,
+    SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
 };
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
@@ -142,6 +146,17 @@ pub use print::{
 };
 pub use profile::{profile_dir, Profile, PROFILE_ENV, PROFILE_FILE};
 pub use reading_list::{ReadingItem, ReadingList, ReadingSort};
+pub use restore::{
+    apply_restore_plan, capture_snapshot, plan_restore, sanitize_form_fields, validate_restore_url,
+    DedupeMode, FormFieldInput, LoadReport as RestoreLoadReport, LoadedStore, PlannedTab,
+    PlannedWindow, PruneReport, RestoreOffer, RestorePlan, RestoreSelection, RestoredWindow,
+    RetentionPolicy, RunMarker, SafeFormField, SessionSnapshot, SkipReason, SkippedTab,
+    SnapshotScheduler, SnapshotStore, SnapshotTrigger, StartupAssessment, StartupKind, TabExtras,
+    TabRef, TabSnapshot, WindowCapture, WindowGeometry, WindowSnapshot,
+    DEFAULT_SNAPSHOT_INTERVAL_SECS, DEFAULT_STALE_HEARTBEAT_SECS, MAX_FORM_FIELDS,
+    MAX_FORM_NAME_CHARS, MAX_FORM_VALUE_CHARS, MAX_SNAPSHOTS, MAX_SNAPSHOT_TABS, MAX_WINDOWS,
+    RESTORE_FILE,
+};
 pub use session::{
     host_key, sanitize_group_name, GroupColor, LoadState, NavEntry, Session, SiteZoom, StripItem,
     Tab, TabGroup, MAX_GROUPS, MAX_GROUP_NAME_CHARS, MAX_RECENTLY_CLOSED, MAX_TABS, MAX_TAB_STACK,

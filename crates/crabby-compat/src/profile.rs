@@ -609,6 +609,27 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
     notes
 }
 
+/// Resolve `program` against the store and apply the result to a
+/// launch request, returning display lines: which profile won (or
+/// that none matched), the resolution provenance, and the notes
+/// for settings the request cannot express. This is the wiring
+/// `run`/`open --profile-store` use, so a stored profile actually
+/// reaches the launch plan instead of only being resolvable.
+pub fn apply_store(store: &ProfileStore, program: &Path, req: &mut LaunchRequest) -> Vec<String> {
+    let resolved = store.resolve(program);
+    let mut lines = vec![format!(
+        "profile: {}",
+        resolved.profile_id.as_deref().unwrap_or("none matched")
+    )];
+    for p in &resolved.provenance {
+        lines.push(format!("  {p}"));
+    }
+    for note in apply_to_request(&resolved, req) {
+        lines.push(format!("  note: {note}"));
+    }
+    lines
+}
+
 /// Starting-point templates. These are generic shapes (a DX11 game,
 /// a legacy 32-bit app, an installer), not per-title claims —
 /// Crabby has not verified any specific program against them.
@@ -836,6 +857,35 @@ mod tests {
             .contains(&("WINEDLLOVERRIDES".into(), "d3d11=n,b".into())));
         assert_eq!(req.desktop.as_ref().unwrap().width, 1920);
         assert!(notes.iter().any(|n| n.contains("Windows version")));
+    }
+
+    #[test]
+    fn apply_store_resolves_applies_and_reports() {
+        let store = store();
+        let mut req = LaunchRequest::new(
+            PathBuf::from("/games/Starfall.exe"),
+            BinaryKind::PeExecutable,
+            PathBuf::from("/home/u/compat/starfall"),
+        );
+        let lines = apply_store(&store, Path::new("/games/Starfall.exe"), &mut req);
+        assert_eq!(lines[0], "profile: starfall");
+        assert!(lines.iter().any(|l| l.contains("Starfall")));
+        assert!(lines.iter().any(|l| l.contains("note: Windows version")));
+        assert_eq!(
+            req.choice,
+            RuntimeChoice::ById("proton:GE-Proton9-20".into())
+        );
+        assert!(!req.dxvk);
+
+        // No match still applies the global layer and says so.
+        let mut req = LaunchRequest::new(
+            PathBuf::from("/docs/readme.txt"),
+            BinaryKind::PeExecutable,
+            PathBuf::from("/home/u/compat/default"),
+        );
+        let lines = apply_store(&store, Path::new("/docs/readme.txt"), &mut req);
+        assert_eq!(lines[0], "profile: none matched");
+        assert!(req.dxvk);
     }
 
     #[test]

@@ -159,6 +159,27 @@ impl VmRegistry {
             if let Some(primary) = vm.vfio_primary_gpu {
                 out.push_str(&format!("vfio-primary\t{}\t{}\n", esc(&vm.name), primary));
             }
+            // Named line, not a 10th vm field: #396's qmp socket
+            // claimed that position too, and a positional union
+            // would make field 10 ambiguous (Remy, #399). Named
+            // lines union cleanly, as #402's looking-glass line.
+            if let Some(socket) = &vm.guest_agent_socket {
+                out.push_str(&format!(
+                    "guest-agent-socket\t{}\t{}\n",
+                    esc(&vm.name),
+                    esc(&socket.to_string_lossy()),
+                ));
+            }
+            // Named line, not a 10th vm field: #399's guest-agent
+            // socket claimed that position too, and a positional
+            // union would make field 10 ambiguous (Remy, #399).
+            if let Some(socket) = &vm.qmp_socket {
+                out.push_str(&format!(
+                    "qmp-socket\t{}\t{}\n",
+                    esc(&vm.name),
+                    esc(&socket.to_string_lossy()),
+                ));
+            }
             if let Some(fw) = &vm.firmware {
                 out.push_str(&format!(
                     "firmware\t{}\t{}\t{}\t{}\n",
@@ -216,6 +237,16 @@ impl VmRegistry {
                         skipped += 1;
                     }
                 }
+                Some("guest-agent-socket") => {
+                    if !parse_guest_agent_socket_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
+                Some("qmp-socket") => {
+                    if !parse_qmp_socket_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
                 Some("firmware") => {
                     if !parse_firmware_line(&fields, &mut registry) {
                         skipped += 1;
@@ -247,6 +278,8 @@ impl VmRegistry {
 }
 
 fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
+    // 9 fields = pre-QMP-socket registry; 10th field is the
+    // optional QMP socket path (empty = none).
     if fields.len() != 9 {
         return None;
     }
@@ -283,6 +316,8 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         firmware: None,
         tpm_socket: None,
         disk_path: PathBuf::from(unesc(fields[8])),
+        guest_agent_socket: None,
+        qmp_socket: None,
     })
 }
 
@@ -313,6 +348,39 @@ fn parse_vfio_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
             true
         }
     }
+}
+
+fn parse_guest_agent_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 3 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    // One channel per VM; a second line is corruption, not an
+    // override. Path rules are re-checked by the structural
+    // validation pass after parsing.
+    if vm.guest_agent_socket.is_some() || fields[2].is_empty() {
+        return false;
+    }
+    vm.guest_agent_socket = Some(PathBuf::from(unesc(fields[2])));
+    true
+}
+
+fn parse_qmp_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 3 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    if vm.qmp_socket.is_some() || fields[2].is_empty() {
+        return false;
+    }
+    vm.qmp_socket = Some(PathBuf::from(unesc(fields[2])));
+    true
 }
 /// Named `firmware` line (not a vm-line field, so it unions
 /// with other named lines): ghost/duplicate lines skip; a
@@ -512,6 +580,92 @@ mod tests {
         assert!(registry.remove("windows-apps").is_ok());
         assert!(registry.remove("windows-apps").is_err());
         assert_eq!(registry.vms.len(), 1);
+    }
+
+    #[test]
+    fn guest_agent_socket_round_trips_and_hostile_is_skipped() {
+        let mut registry = VmRegistry::new();
+        let mut with_socket = spec("agent-vm");
+        with_socket.guest_agent_socket = Some(PathBuf::from("/run/user/1000/crabby-agent.sock"));
+        registry.add(with_socket).unwrap();
+        registry.add(spec("plain-vm")).unwrap();
+        let text = registry.to_text();
+        // Socket-less VM keeps the legacy 9-field line shape.
+        assert!(text
+            .lines()
+            .any(|l| l.starts_with("vm\tplain-vm\t") && l.split('\t').count() == 9));
+        let (loaded, skipped) = VmRegistry::parse(&text);
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            loaded.get("agent-vm").unwrap().guest_agent_socket,
+            Some(PathBuf::from("/run/user/1000/crabby-agent.sock"))
+        );
+        assert_eq!(loaded.get("plain-vm").unwrap().guest_agent_socket, None);
+        // Named line, never a 10th vm field (field 10 was also
+        // claimed by #396's qmp socket).
+        assert!(text.lines().any(
+            |l| l.starts_with("guest-agent-socket\tagent-vm\t/run/user/1000/crabby-agent.sock")
+        ));
+        assert!(text
+            .lines()
+            .filter(|l| l.starts_with("vm\t"))
+            .all(|l| l.split('\t').count() == 9));
+        // Hand-edited hostile lines are skipped, never repaired:
+        // relative path (structural), duplicate line, ghost VM.
+        let hostile = format!(
+            "{text}guest-agent-socket\tplain-vm\trelative.sock\n\
+             guest-agent-socket\tagent-vm\t/run/user/1000/other.sock\n\
+             guest-agent-socket\tghost\t/run/user/1000/g.sock\n"
+        );
+        let (loaded, skipped) = VmRegistry::parse(&hostile);
+        assert_eq!(loaded.vms.len(), 1);
+        assert_eq!(skipped, 3);
+        assert_eq!(
+            loaded.get("agent-vm").unwrap().guest_agent_socket,
+            Some(PathBuf::from("/run/user/1000/crabby-agent.sock"))
+        );
+    }
+
+    #[test]
+    fn qmp_socket_round_trips_and_legacy_lines_parse() {
+        let mut registry = VmRegistry::new();
+        let mut with_qmp = spec("monitored");
+        with_qmp.qmp_socket = Some(PathBuf::from("/run/user/1000/qmp.sock"));
+        registry.add(with_qmp).unwrap();
+        registry.add(spec("plain")).unwrap();
+        let (loaded, skipped) = VmRegistry::parse(&registry.to_text());
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            loaded.get("monitored").unwrap().qmp_socket,
+            Some(PathBuf::from("/run/user/1000/qmp.sock"))
+        );
+        assert_eq!(loaded.get("plain").unwrap().qmp_socket, None);
+
+        // Pre-QMP 9-field line still loads, with no monitor.
+        let legacy = "vm\told\twindows\t4\t8192\t64\tnat\t1111\t/vm/old.qcow2\n";
+        let (loaded, skipped) = VmRegistry::parse(legacy);
+        assert_eq!(skipped, 0);
+        assert_eq!(loaded.get("old").unwrap().qmp_socket, None);
+
+        // Named line, never a 10th vm field (#399 claimed it too).
+        let text = registry.to_text();
+        assert!(text
+            .lines()
+            .any(|l| l.starts_with("qmp-socket\tmonitored\t/run/user/1000/qmp.sock")));
+        assert!(text
+            .lines()
+            .filter(|l| l.starts_with("vm\t"))
+            .all(|l| l.split('\t').count() == 9));
+        // Hand-edited hostile lines skipped: relative path
+        // (structural), duplicate line, ghost VM.
+        let hostile = format!(
+            "{text}qmp-socket\tplain\trelative.sock\n\
+             qmp-socket\tmonitored\t/run/user/1000/other.sock\n\
+             qmp-socket\tghost\t/run/user/1000/g.sock\n"
+        );
+        let (loaded, skipped) = VmRegistry::parse(&hostile);
+        assert_eq!(loaded.vms.len(), 1);
+        assert_eq!(skipped, 3);
     }
 
     #[test]

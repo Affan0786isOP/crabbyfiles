@@ -14,6 +14,11 @@ import subprocess
 import sys
 import textwrap
 
+if len(sys.argv) != 1:
+    print("usage: render-compat-screenshots.py (no arguments)",
+          file=sys.stderr)
+    sys.exit(2)
+
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

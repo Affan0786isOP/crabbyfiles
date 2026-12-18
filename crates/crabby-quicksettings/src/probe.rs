@@ -52,10 +52,17 @@ fn list(dir: &Path) -> Vec<String> {
 
 /// /sys/class/power_supply/BAT*/capacity + status (+ time hints).
 pub fn parse_battery(capacity: &str, status: &str, name: &str) -> Option<Battery> {
-    let percent: u8 = capacity.trim().parse().ok()?;
+    // Parse wide and clamp: some drivers report >100 while
+    // calibrating, and a negative or non-numeric value is no
+    // readout at all rather than a wrapped percentage.
+    let raw: i64 = capacity.trim().parse().ok()?;
+    if raw < 0 {
+        return None;
+    }
+    let percent = raw.min(100) as u8;
     let status = status.trim();
     Some(Battery {
-        percent: percent.min(100),
+        percent,
         charging: status.eq_ignore_ascii_case("Charging"),
         plugged: !status.eq_ignore_ascii_case("Discharging"),
         minutes_left: None,
@@ -66,17 +73,23 @@ pub fn parse_battery(capacity: &str, status: &str, name: &str) -> Option<Battery
 /// Estimate minutes from energy/power or charge/current pairs
 /// (micro-units in sysfs; the ratio is unit-free).
 pub fn estimate_minutes(remaining: f64, rate: f64) -> Option<u32> {
-    if remaining <= 0.0 || rate <= 0.0 {
+    if !remaining.is_finite() || !rate.is_finite() || remaining <= 0.0 || rate <= 0.0 {
         return None;
     }
-    Some((remaining / rate * 60.0).round() as u32)
+    let minutes = (remaining / rate * 60.0).round();
+    if !minutes.is_finite() || minutes < 1.0 {
+        return None;
+    }
+    // Cap at a week: beyond that the estimate is noise from a
+    // near-zero rate, not a runtime anyone should display.
+    Some(minutes.min(7.0 * 24.0 * 60.0) as u32)
 }
 
 /// /sys/class/backlight/*/actual_brightness over max_brightness.
 pub fn parse_brightness(actual: &str, max: &str) -> Option<u8> {
     let a: f64 = actual.trim().parse().ok()?;
     let m: f64 = max.trim().parse().ok()?;
-    if m <= 0.0 {
+    if !a.is_finite() || !m.is_finite() || m <= 0.0 || a < 0.0 {
         return None;
     }
     Some(((a / m) * 100.0).round().clamp(0.0, 100.0) as u8)
@@ -85,11 +98,21 @@ pub fn parse_brightness(actual: &str, max: &str) -> Option<u8> {
 /// /proc/loadavg: "0.52 0.58 0.59 2/123 4567".
 pub fn parse_loadavg(s: &str) -> Option<(f32, f32, f32)> {
     let mut it = s.split_whitespace();
-    Some((
+    let values: (f32, f32, f32) = (
         it.next()?.parse().ok()?,
         it.next()?.parse().ok()?,
         it.next()?.parse().ok()?,
-    ))
+    );
+    // "nan"/"inf"/negative load averages parse as floats but are
+    // not readouts; refuse them instead of displaying nonsense.
+    if [values.0, values.1, values.2]
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.0)
+    {
+        Some(values)
+    } else {
+        None
+    }
 }
 
 /// rfkill state file: 0 = unblocked, 1 = soft-blocked,
@@ -325,11 +348,21 @@ impl Probe {
         if let Some(blocked) = self.rfkill_blocked {
             state.airplane = blocked;
         }
-        state.power_profile = match self.cpu_governor.as_deref() {
-            Some("powersave") => PowerProfile::PowerSaver,
-            Some("performance") => PowerProfile::Performance,
-            _ => PowerProfile::Balanced,
-        };
+        // Only a recognized governor overrides the (possibly
+        // persisted) profile; an unknown/absent governor is not
+        // evidence for Balanced.
+        match self.cpu_governor.as_deref() {
+            Some("powersave") => state.power_profile = PowerProfile::PowerSaver,
+            Some("performance") => state.power_profile = PowerProfile::Performance,
+            Some("schedutil") | Some("ondemand") | Some("conservative") => {
+                state.power_profile = PowerProfile::Balanced
+            }
+            _ => {}
+        }
+        // Seeding can combine readouts into an inconsistent
+        // state (rfkill blocked while an interface reports up);
+        // repair cross-toggle invariants before anyone renders it.
+        state.repair_invariants();
     }
 }
 
@@ -372,5 +405,58 @@ mod tests {
         }
         let mut s = QuickState::default();
         p.seed_state(&mut s);
+    }
+    #[test]
+    fn hostile_probe_values_are_refused_not_displayed() {
+        assert_eq!(
+            parse_battery("150", "Charging", "BAT0").unwrap().percent,
+            100
+        );
+        assert_eq!(
+            parse_battery("999999999999", "Charging", "BAT0")
+                .unwrap()
+                .percent,
+            100
+        );
+        assert!(parse_battery("-5", "Charging", "BAT0").is_none());
+        assert!(parse_battery("NaN", "Charging", "BAT0").is_none());
+        assert_eq!(estimate_minutes(f64::NAN, 10.0), None);
+        assert_eq!(estimate_minutes(10.0, f64::INFINITY), None);
+        assert_eq!(estimate_minutes(1e18, 1.0), Some(7 * 24 * 60));
+        assert_eq!(parse_brightness("-1", "100"), None);
+        assert_eq!(parse_brightness("nan", "100"), None);
+        assert_eq!(parse_brightness("50", "inf"), None);
+        assert_eq!(parse_brightness("150", "100"), Some(100));
+        assert_eq!(parse_loadavg("nan 0.1 0.2 1/2 3"), None);
+        assert_eq!(parse_loadavg("-1 0.1 0.2 1/2 3"), None);
+        assert_eq!(parse_loadavg("inf 0.1 0.2 1/2 3"), None);
+    }
+
+    #[test]
+    fn seed_state_repairs_invariants_and_keeps_profile() {
+        let probe = Probe {
+            wifi_present: true,
+            wifi_up: true,
+            rfkill_blocked: Some(true),
+            cpu_governor: Some("some-future-governor".into()),
+            ..Default::default()
+        };
+        let mut state = QuickState::default();
+        state.power_profile = PowerProfile::Performance;
+        probe.seed_state(&mut state);
+        assert!(state.airplane);
+        assert!(!state.wifi, "airplane invariant repaired after seeding");
+        assert_eq!(state.saved_radios(), Some((true, false)));
+        assert_eq!(
+            state.power_profile,
+            PowerProfile::Performance,
+            "unknown governor must not overwrite the profile"
+        );
+        let probe = Probe {
+            cpu_governor: Some("schedutil".into()),
+            ..Default::default()
+        };
+        probe.seed_state(&mut state);
+        assert_eq!(state.power_profile, PowerProfile::Balanced);
     }
 }

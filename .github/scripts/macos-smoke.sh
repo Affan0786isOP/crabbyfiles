@@ -4,6 +4,18 @@
 # are best-effort: runner sessions often deny Accessibility/Screen
 # Recording, so failures there are reported, not fatal.
 set -u
+# Strict args: extra arguments were silently ignored, and an
+# empty/flag-shaped EXE or OUT fell through to the defaults and
+# still created directories / launched a process. Refuse rc2
+# before any mkdir or launch.
+if [ "$#" -gt 2 ]; then
+  echo "usage: macos-smoke.sh [EXE [OUT_DIR]]" >&2; exit 2
+fi
+for arg in "$@"; do
+  case "$arg" in
+    ""|-*) echo "usage: macos-smoke.sh [EXE [OUT_DIR]]" >&2; exit 2 ;;
+  esac
+done
 EXE="${1:-target/release/crabbyfiles}"
 OUT="${2:-smoke-out}"
 mkdir -p "$OUT"

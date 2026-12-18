@@ -118,6 +118,19 @@ pub struct SeamlessVmSpec {
     pub vfio_devices: Vec<PciAddress>,
     /// Device marked `x-vga=on`; must be in `vfio_devices`.
     pub vfio_primary_gpu: Option<PciAddress>,
+    /// Host Unix socket for the Crabby guest-agent virtio-serial
+    /// channel (`org.crabbyfiles.guest-agent.0`). `None` (the
+    /// default) plans no guest-agent port at all: the channel is
+    /// opt-in surface, and the guest-side agent binary is still
+    /// owed, so a spec must ask for it explicitly.
+    pub guest_agent_socket: Option<PathBuf>,
+    /// Optional QMP monitor Unix socket. When set, the plan adds
+    /// a `socket` chardev (`server=on,wait=off`) plus
+    /// `-mon mode=control`, which is what `qmp exec` /
+    /// `set-password` connect to. `None` plans no monitor at
+    /// all — no socket is created by planning either way; QEMU
+    /// creates it at start and removes it at exit.
+    pub qmp_socket: Option<PathBuf>,
     /// Opt-in UEFI firmware; `None` plans no pflash surface.
     pub firmware: Option<FirmwareSpec>,
     /// Opt-in TPM 2.0 via a `swtpm` Unix socket the guest sees
@@ -146,6 +159,8 @@ impl SeamlessVmSpec {
             want_kvm: true,
             vfio_devices: Vec::new(),
             vfio_primary_gpu: None,
+            guest_agent_socket: None,
+            qmp_socket: None,
             firmware: None,
             tpm_socket: None,
         }
@@ -355,6 +370,118 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
     if spec.disk_path.to_string_lossy().contains([',', '\n', '\r']) {
         v.errors
             .push("disk image path must not contain commas or newlines (argv safety)".into());
+    }
+    if let Some(socket) = &spec.guest_agent_socket {
+        // Same rules as the standalone channel plan
+        // (virtio_serial.rs): the path lands in a QEMU chardev
+        // fragment and must fit sun_path.
+        let s = socket.to_string_lossy();
+        if !socket.is_absolute() {
+            v.errors
+                .push(format!("guest-agent socket path {s} must be absolute"));
+        }
+        if s.contains(',') || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            v.errors.push(format!(
+                "guest-agent socket path {s:?} contains a comma, whitespace, or \
+                 control character (argv safety)"
+            ));
+        }
+        if s.len() > 107 {
+            v.errors.push(format!(
+                "guest-agent socket path is {} bytes; sun_path allows at most 107",
+                s.len()
+            ));
+        }
+        // Path::file_name normalizes a trailing slash away
+        // ("/run/user/1000/" -> "1000"), so reject it explicitly:
+        // the socket path must name the file itself.
+        if socket.file_name().is_none() || s.ends_with('/') {
+            v.errors.push(format!(
+                "guest-agent socket path {s} must name a socket file, not a directory"
+            ));
+        }
+        if socket.exists() {
+            v.warnings.push(format!(
+                "a file already exists at the guest-agent socket path {s}; \
+                 QEMU creates the listening socket there, so remove a stale \
+                 socket before launch"
+            ));
+        }
+    }
+    if let Some(socket) = &spec.qmp_socket {
+        // Non-UTF-8 would be lossily mangled by display() in
+        // both the length check and the emitted chardev argv:
+        // QEMU would bind a different path than the spec holds
+        // (Remy, #396). Refuse it outright.
+        if socket.to_str().is_none() {
+            v.errors.push("QMP socket path must be valid UTF-8".into());
+        }
+        let shown = socket.display().to_string();
+        if shown.ends_with('/') {
+            v.errors.push(format!(
+                "QMP socket path {shown:?} must name a socket file, not a directory"
+            ));
+        }
+        if !socket.is_absolute() {
+            v.errors
+                .push(format!("QMP socket path {shown:?} must be absolute"));
+        }
+        if shown.contains([',', '\n', '\r']) || shown.chars().any(|c| c.is_control()) {
+            v.errors.push(
+                "QMP socket path must not contain commas, newlines, or control \
+                 characters (argv safety)"
+                    .into(),
+            );
+        }
+        // sun_path is 108 bytes including the NUL on Linux; a
+        // longer path fails at QEMU start with an opaque error,
+        // so refuse it at plan time instead.
+        if shown.len() > 107 {
+            v.errors.push(format!(
+                "QMP socket path is {} bytes; Unix socket paths are limited \
+                 to 107 bytes",
+                shown.len()
+            ));
+        }
+        if socket.file_name().is_none() {
+            v.errors
+                .push(format!("QMP socket path {shown:?} must name a socket file"));
+        }
+        // QMP has no authentication: anyone who can connect to
+        // the socket owns the VM (quit, snapshots, set-password).
+        // Warn when the parent directory is group/world
+        // accessible (e.g. /tmp) or missing, and when something
+        // already sits at the path (Remy, #396).
+        if let Some(parent) = socket.parent() {
+            match std::fs::metadata(parent) {
+                Err(_) => v.warnings.push(format!(
+                    "QMP socket parent {} does not exist; QEMU cannot create \
+                     the socket until it does",
+                    parent.display()
+                )),
+                Ok(meta) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if meta.permissions().mode() & 0o077 != 0 {
+                            v.warnings.push(format!(
+                                "QMP socket parent {} is group/world accessible; \
+                                 QMP has no authentication, so any local user who \
+                                 can reach the socket controls the VM — prefer a \
+                                 private runtime dir (e.g. /run/user/$UID)",
+                                parent.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if socket.symlink_metadata().is_ok() {
+            v.warnings.push(format!(
+                "a file already exists at the QMP socket path {shown}; QEMU \
+                 may fail to bind or replace it — remove a stale socket first"
+            ));
+        }
     }
     let mut tags: Vec<&str> = Vec::new();
     for folder in &spec.shared_folders {
@@ -668,9 +795,14 @@ pub fn build_vm_plan_with_iommu(
     }
     let vdagent_channel = spec.seamless_windows || spec.shared_clipboard || spec.drag_and_drop;
     let mut warnings = validation.warnings.clone();
-    if vdagent_channel {
+    if vdagent_channel || spec.guest_agent_socket.is_some() {
+        // One virtio-serial bus carries both ports; planning a
+        // second controller for the guest-agent port would be a
+        // needless extra PCI device.
         argv.push("-device".into());
         argv.push("virtio-serial-pci".into());
+    }
+    if vdagent_channel {
         argv.push("-chardev".into());
         argv.push("spicevmc,id=vdagent,name=vdagent".into());
         argv.push("-device".into());
@@ -688,6 +820,40 @@ pub fn build_vm_plan_with_iommu(
                     .into(),
             );
         }
+    }
+    if let Some(socket) = &spec.guest_agent_socket {
+        // server=off: QEMU connects as client to the socket the
+        // host validator (`guest-agent serve`) binds at 0600;
+        // server=on would collide with that bind on the same
+        // path (Remy cross-review, #399). Start the listener
+        // before QEMU. Unix socket only: a TCP chardev would
+        // expose the channel to the network.
+        argv.push("-chardev".into());
+        argv.push(format!(
+            "socket,id=crabby-agent,path={},server=off",
+            socket.display()
+        ));
+        argv.push("-device".into());
+        argv.push(format!(
+            "virtserialport,chardev=crabby-agent,name={}",
+            crate::virtio_serial::GUEST_AGENT_PORT_NAME
+        ));
+    }
+    if let Some(socket) = &spec.qmp_socket {
+        // QMP monitor over a Unix socket: this is the endpoint
+        // `qmp exec` / `set-password` connect to. server=on,
+        // wait=off so QEMU starts without a client attached;
+        // the socket file is created by QEMU at start (its
+        // parent directory must exist) and removed at exit.
+        // Filesystem permissions on the socket are the access
+        // control — QMP has no authentication of its own.
+        argv.push("-chardev".into());
+        argv.push(format!(
+            "socket,id=qmp,path={},server=on,wait=off",
+            socket.display()
+        ));
+        argv.push("-mon".into());
+        argv.push("chardev=qmp,mode=control".into());
     }
     match spec.network {
         NetworkMode::Nat => {
@@ -819,6 +985,30 @@ pub fn build_vm_plan_with_iommu(
                 .into()
         },
     ];
+    if let Some(socket) = &spec.guest_agent_socket {
+        steps.push(format!(
+            "Guest-agent channel planned on {} ({}); start the host \
+             listener BEFORE QEMU with: crabby-compat guest-agent \
+             serve {} (it binds the socket; QEMU connects as \
+             client) — the \
+             guest-side agent binary is still owed, so no live session \
+             is claimed",
+            socket.display(),
+            crate::virtio_serial::GUEST_AGENT_PORT_NAME,
+            socket.display()
+        ));
+        steps.push(match spec.guest {
+            GuestOs::Linux => format!(
+                "In the Linux guest the port appears as \
+                 /dev/virtio-ports/{}",
+                crate::virtio_serial::GUEST_AGENT_PORT_NAME
+            ),
+            GuestOs::Windows => "In the Windows guest install the virtio-win \
+                 serial driver (vioser); the port appears as a COM device \
+                 whose friendly name carries the port name"
+                .into(),
+        });
+    }
     for folder in &spec.shared_folders {
         match folder.backend {
             SharedFolderBackend::NineP => steps.push(format!(
@@ -859,6 +1049,14 @@ pub fn build_vm_plan_with_iommu(
     steps.extend(vfio_steps);
     if spec.shared_folders.is_empty() {
         steps.push("No shared folders: guest has no host filesystem access by default".into());
+    }
+    if let Some(socket) = &spec.qmp_socket {
+        steps.push(format!(
+            "QMP monitor socket at {} (created by QEMU at start, parent \
+             directory must exist); qmp exec/set-password connect there — \
+             socket file permissions are the only access control",
+            socket.display()
+        ));
     }
     if let Some(fw) = &spec.firmware {
         steps.push(format!(
@@ -1253,6 +1451,71 @@ mod tests {
         assert!(plan.steps.iter().any(|s| s.contains("must not sync it")));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn qmp_socket_plans_monitor_chardev_and_validates() {
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        // No socket by default: no monitor surface planned.
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        assert!(!plan.argv.join(" ").contains("mode=control"));
+
+        spec.qmp_socket = Some(PathBuf::from("/run/user/1000/crabby-win-qmp.sock"));
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(
+            joined.contains(
+                "socket,id=qmp,path=/run/user/1000/crabby-win-qmp.sock,server=on,wait=off"
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains("-mon chardev=qmp,mode=control"), "{joined}");
+        assert!(plan.steps.iter().any(|s| s.contains("QMP monitor socket")));
+
+        for bad in [
+            "relative/qmp.sock",
+            "/run/qmp,sock",
+            "/run/qmp\nsock",
+            "/",
+            "/run/qmp.sock/",
+        ] {
+            spec.qmp_socket = Some(PathBuf::from(bad));
+            let v = validate_vm_spec(&spec, &host());
+            assert!(
+                v.errors.iter().any(|e| e.contains("QMP socket")),
+                "{bad:?}: {:?}",
+                v.errors
+            );
+        }
+        // World-accessible parent (/tmp) warns: QMP is unauthenticated.
+        spec.qmp_socket = Some(PathBuf::from("/tmp/crabby-qmp-test.sock"));
+        let v = validate_vm_spec(&spec, &host());
+        assert!(
+            v.warnings.iter().any(|w| w.contains("no authentication")),
+            "{:?}",
+            v.warnings
+        );
+        // Non-UTF-8 path refused, never lossily mangled into argv.
+        {
+            use std::os::unix::ffi::OsStringExt;
+            spec.qmp_socket = Some(PathBuf::from(std::ffi::OsString::from_vec(
+                b"/run/qmp-\xff.sock".to_vec(),
+            )));
+            let v = validate_vm_spec(&spec, &host());
+            assert!(
+                v.errors.iter().any(|e| e.contains("UTF-8")),
+                "{:?}",
+                v.errors
+            );
+        }
+        spec.qmp_socket = Some(PathBuf::from(format!("/{}.sock", "a".repeat(110))));
+        let v = validate_vm_spec(&spec, &host());
+        assert!(
+            v.errors.iter().any(|e| e.contains("107 bytes")),
+            "{:?}",
+            v.errors
+        );
+    }
+
     #[test]
     fn validation_catches_undersized_and_bad_tags() {
         let mut spec = SeamlessVmSpec::windows_default("", PathBuf::from(""));
@@ -1282,6 +1545,63 @@ mod tests {
         assert!(plan.argv.join(" ").contains("accel=tcg"));
         assert!(plan.warnings.iter().any(|w| w.contains("KVM")));
         assert!(plan.warnings.iter().any(|w| w.contains("QEMU")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_agent_socket_plans_channel_on_shared_bus() {
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        // Default: no guest-agent surface at all.
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        assert!(!plan.argv.join(" ").contains("crabby-agent"));
+        spec.guest_agent_socket = Some(PathBuf::from("/run/user/1000/crabby-agent.sock"));
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(
+            joined.contains(
+                "socket,id=crabby-agent,path=/run/user/1000/crabby-agent.sock,server=off"
+            ),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("name=org.crabbyfiles.guest-agent.0"),
+            "{joined}"
+        );
+        // vdagent + guest-agent share one virtio-serial bus.
+        assert_eq!(joined.matches("virtio-serial-pci").count(), 1, "{joined}");
+        assert!(joined.contains("com.redhat.spice.0"), "{joined}");
+        assert!(plan.steps.iter().any(|s| s.contains("guest-agent serve")));
+        assert!(plan.steps.iter().any(|s| s.contains("still owed")));
+        // Channel survives all seamless toggles off (bus planned
+        // for the guest-agent port alone, no vdagent).
+        spec.seamless_windows = false;
+        spec.shared_clipboard = false;
+        spec.drag_and_drop = false;
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(joined.contains("org.crabbyfiles.guest-agent.0"), "{joined}");
+        assert!(!joined.contains("com.redhat.spice.0"), "{joined}");
+        assert_eq!(joined.matches("virtio-serial-pci").count(), 1, "{joined}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_agent_socket_validation_refuses_hostile_paths() {
+        for bad in [
+            "relative/agent.sock",
+            "/run/user/1000/has space.sock",
+            "/run/user/1000/comma,sock",
+            "/run/user/1000/",
+        ] {
+            let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+            spec.guest_agent_socket = Some(PathBuf::from(bad));
+            let v = validate_vm_spec(&spec, &host());
+            assert!(!v.is_ok(), "{bad}: {v:?}");
+            assert!(build_vm_plan(&spec, &host(), "qemu").is_err(), "{bad}");
+        }
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        spec.guest_agent_socket = Some(PathBuf::from(format!("/{}.sock", "a".repeat(110))));
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
     }
 
     #[test]
