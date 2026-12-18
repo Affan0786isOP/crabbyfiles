@@ -88,6 +88,34 @@ pub enum ReadingSort {
     UnreadFirst,
 }
 
+impl ReadingSort {
+    /// Every order, in the shell sort button's cycle order.
+    pub const ALL: [ReadingSort; 5] = [
+        ReadingSort::Recent,
+        ReadingSort::UnreadFirst,
+        ReadingSort::Title,
+        ReadingSort::Host,
+        ReadingSort::Oldest,
+    ];
+
+    /// Next order in the cycle (wraps).
+    pub fn next(self) -> ReadingSort {
+        let pos = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(pos + 1) % Self::ALL.len()]
+    }
+
+    /// Short English label for the sort button / status line.
+    pub fn label(self) -> &'static str {
+        match self {
+            ReadingSort::Recent => "Recent",
+            ReadingSort::Oldest => "Oldest",
+            ReadingSort::Title => "Title",
+            ReadingSort::Host => "Site",
+            ReadingSort::UnreadFirst => "Unread first",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadingList {
     items: Vec<ReadingItem>,
@@ -358,6 +386,28 @@ impl ReadingList {
             }
         }
         out
+    }
+
+    /// The reading page's one query (Leap-15 shell wiring):
+    /// token-AND search + exact-tag filter + unread-only, in a
+    /// chosen sort order. Filtering and ordering compose here
+    /// so the shell never re-implements either half.
+    pub fn search_filtered_sorted(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        unread_only: bool,
+        order: ReadingSort,
+    ) -> Vec<&ReadingItem> {
+        let keep: Vec<u64> = self
+            .search_filtered(query, tag, unread_only)
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        self.sorted(order)
+            .into_iter()
+            .filter(|i| keep.contains(&i.id))
+            .collect()
     }
 
     /// Hosts in use, most items first (ties alphabetical) —
@@ -851,6 +901,49 @@ mod tests {
         assert_eq!(from_ff.items()[0].note, "desc");
         assert!(from_ff.items()[0].tags.contains(&"toolbar".to_string()));
         assert_eq!(from_ff.items()[0].added_unix, 1_700_000_000);
+    }
+
+    #[test]
+    fn leap15_filtered_sorted_query_composes() {
+        let mut list = ReadingList::new();
+        let b = list
+            .save("https://b.example/", "Beta", &["rust"], "", 200)
+            .unwrap();
+        list.save("https://a.example/", "Alpha", &["rust"], "", 300)
+            .unwrap();
+        list.save("https://c.example/", "Gamma", &["docs"], "", 400)
+            .unwrap();
+        list.mark_read(b, 500);
+        // Tag filter + title order.
+        let titles: Vec<&str> = list
+            .search_filtered_sorted("", Some("rust"), false, ReadingSort::Title)
+            .iter()
+            .map(|i| i.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["Alpha", "Beta"]);
+        // Unread-only drops the read item whatever the order.
+        let titles: Vec<&str> = list
+            .search_filtered_sorted("", None, true, ReadingSort::Oldest)
+            .iter()
+            .map(|i| i.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["Alpha", "Gamma"]);
+        // Search text still applies on top of the filters.
+        assert!(list
+            .search_filtered_sorted("gamma", Some("rust"), false, ReadingSort::Recent)
+            .is_empty());
+        // Sort cycle wraps through every order exactly once.
+        let mut seen = Vec::new();
+        let mut order = ReadingSort::Recent;
+        for _ in 0..ReadingSort::ALL.len() {
+            seen.push(order.label());
+            order = order.next();
+        }
+        assert_eq!(order, ReadingSort::Recent);
+        assert_eq!(
+            seen,
+            vec!["Recent", "Unread first", "Title", "Site", "Oldest"]
+        );
     }
 
     #[test]

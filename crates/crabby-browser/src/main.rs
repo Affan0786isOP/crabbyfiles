@@ -19,7 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -524,7 +524,18 @@ enum Action {
     ReadingOpen(u64),
     ReadingToggleRead(u64),
     ReadingRemove(u64),
+    ReadingEdit(u64),
     ClearReadReading,
+    ReadingSortCycle,
+    ReadingUnreadToggle,
+    ReadingTagFilter(Option<String>),
+    ReadingImport,
+    ReadingExport,
+    GroupEdit(u64),
+    EditorField(usize),
+    EditorColor(GroupColor),
+    EditorSave,
+    EditorCancel,
     PermissionsPage,
     PermDefault(PermissionKind, Decision),
     PermSite(String, PermissionKind, Decision),
@@ -568,6 +579,13 @@ struct App {
     history: History,
     bookmarks: Bookmarks,
     reading_list: ReadingList,
+    /// Reading page view state (Leap-15): sort order, exact-tag
+    /// filter chip, unread-only toggle. View-only, not persisted.
+    reading_sort: ReadingSort,
+    reading_tag: Option<String>,
+    reading_unread_only: bool,
+    /// Open modal chrome editor (reading item / tab group).
+    editor: Option<ChromeEditor>,
     site_permissions: SitePermissions,
     downloads: Downloads,
     privacy: PrivacySettings,
@@ -756,6 +774,10 @@ impl App {
             history: History::new(),
             bookmarks,
             reading_list: ReadingList::new(),
+            reading_sort: ReadingSort::Recent,
+            reading_tag: None,
+            reading_unread_only: false,
+            editor: None,
             site_permissions: SitePermissions::new(),
             downloads: Downloads::new(),
             privacy: PrivacySettings::default(),
@@ -2345,6 +2367,172 @@ impl App {
         self.save_profile();
     }
 
+    /// Open the modal editor for one reading-list item
+    /// (Leap-15). The editor state machine seeds from the live
+    /// item; saving writes back through `ReadingList::update`.
+    fn open_reading_editor(&mut self, id: u64) {
+        match self.reading_list.items().iter().find(|i| i.id == id) {
+            Some(item) => {
+                self.editor = Some(ChromeEditor::for_reading(item));
+                self.menu_open = false;
+                self.status = self.tr("editor_hint");
+            }
+            None => {
+                self.status = "That reading-list item no longer exists".into();
+            }
+        }
+    }
+
+    /// Open the modal editor for one tab group (rename +
+    /// recolor). Entry points: the chip edit zone and the menu.
+    fn open_group_editor(&mut self, id: u64) {
+        match self.session.group(id).cloned() {
+            Some(group) => {
+                let members = self.session.group_members(id).len();
+                self.editor = Some(ChromeEditor::for_group(&group, members));
+                self.menu_open = false;
+                self.status = self.tr("editor_hint");
+            }
+            None => {
+                self.status = "That tab group no longer exists".into();
+            }
+        }
+    }
+
+    /// Save the open editor. Validation/apply errors keep the
+    /// dialog open with the error shown; success closes it and
+    /// persists the profile (reading list and session groups
+    /// both live there).
+    fn save_editor(&mut self) {
+        let Some(mut editor) = self.editor.take() else {
+            return;
+        };
+        let result = if editor.is_group() {
+            editor.apply_group(&mut self.session)
+        } else {
+            editor.apply_reading(&mut self.reading_list)
+        };
+        match result {
+            Ok(status) => {
+                self.status = status;
+                self.save_profile();
+            }
+            Err(msg) => {
+                self.status = msg;
+                self.editor = Some(editor);
+            }
+        }
+    }
+
+    fn cancel_editor(&mut self) {
+        if self.editor.take().is_some() {
+            self.status = "Edit cancelled; nothing changed".into();
+        }
+    }
+
+    /// Keyboard for the open editor. True = consumed. While the
+    /// modal is open it owns the keyboard: Tab/Shift+Tab move
+    /// between fields, Enter saves, Esc cancels, Backspace
+    /// edits, and every other key (browser shortcuts included)
+    /// is swallowed so Ctrl+W cannot close a tab mid-edit.
+    fn editor_key(&mut self, key: Key, shift: bool) -> bool {
+        if self.editor.is_none() {
+            return false;
+        }
+        match key {
+            Key::Escape => self.cancel_editor(),
+            Key::Enter => self.save_editor(),
+            Key::Backspace => {
+                if let Some(editor) = &mut self.editor {
+                    editor.backspace();
+                }
+            }
+            Key::Tab => {
+                if let Some(editor) = &mut self.editor {
+                    if shift {
+                        editor.focus_prev();
+                    } else {
+                        editor.focus_next();
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Export the reading list as a Netscape HTML file in the
+    /// Downloads folder (the format `import_html` and other
+    /// browsers read), atomically and collision-free via the
+    /// download save path.
+    fn export_reading_list(&mut self) {
+        if self.reading_list.is_empty() {
+            self.status = "Reading list is empty; nothing to export".into();
+            return;
+        }
+        let html = self.reading_list.export_html();
+        let override_dir =
+            std::env::var_os("CRABBY_BROWSER_DOWNLOADS").map(std::path::PathBuf::from);
+        let dir = downloads_dir(override_dir.as_deref());
+        match save_download(&dir, "crabby-reading-list.html", html.as_bytes()) {
+            Ok(path) => {
+                self.status = format!(
+                    "Exported {} reading item(s) to {}",
+                    self.reading_list.len(),
+                    path.display()
+                );
+            }
+            Err(e) => {
+                self.status = format!("Reading-list export failed: {e}");
+            }
+        }
+    }
+
+    /// Import a Netscape HTML file (our export or a Chrome /
+    /// Firefox bookmark file) chosen in the file picker. The
+    /// read is capped; parsing/merging is the backend's
+    /// hostile-input-safe `import_html`.
+    fn import_reading_list(&mut self, path: &std::path::Path) {
+        const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
+        let bytes = match std::fs::metadata(path) {
+            Ok(meta) if meta.len() > MAX_IMPORT_BYTES => {
+                self.status = format!(
+                    "{} is {} - reading-list imports are capped at {}",
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    human_bytes(meta.len()),
+                    human_bytes(MAX_IMPORT_BYTES)
+                );
+                return;
+            }
+            Ok(_) => match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    self.status = format!("Could not read that file: {e}");
+                    return;
+                }
+            },
+            Err(e) => {
+                self.status = format!("Could not read that file: {e}");
+                return;
+            }
+        };
+        let html = String::from_utf8_lossy(&bytes);
+        let before = self.reading_list.len();
+        let added = self.reading_list.import_html(&html, now_secs());
+        self.status = if added > 0 {
+            format!(
+                "Imported {added} reading item(s) from {} ({} total)",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                self.reading_list.len()
+            )
+        } else if self.reading_list.len() > before {
+            "Import merged into existing reading items; none added".into()
+        } else {
+            "No new reading items in that file (duplicates merge, other schemes are refused)".into()
+        };
+        self.save_profile();
+    }
+
     /// Current value of the focused text control, if any.
     fn focused_control(&self) -> Option<ControlHit> {
         let key = self.form_state.focused.as_ref()?;
@@ -2517,6 +2705,14 @@ impl App {
                             self.tr("no_groups_by_site")
                         };
                     }
+                    "edit-group" => match self.session.active().group_id {
+                        Some(id) => self.open_group_editor(id),
+                        None => {
+                            self.status =
+                                "This tab is not in a group; group it first, then edit the group"
+                                    .into();
+                        }
+                    },
                     "close-others" => {
                         self.stash_scroll();
                         let keep = self.session.active_index();
@@ -2742,6 +2938,41 @@ impl App {
                 let n = self.reading_list.clear_read();
                 self.status = format!("Cleared {n} read item(s) from the reading list");
             }
+            Action::ReadingEdit(id) => self.open_reading_editor(id),
+            Action::GroupEdit(id) => self.open_group_editor(id),
+            Action::EditorField(index) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.set_focus(index);
+                }
+            }
+            Action::EditorColor(color) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.set_color(color);
+                }
+            }
+            Action::EditorSave => self.save_editor(),
+            Action::EditorCancel => self.cancel_editor(),
+            Action::ReadingSortCycle => {
+                self.reading_sort = self.reading_sort.next();
+                self.status = format!("{}: {}", self.tr("sort"), self.reading_sort.label());
+            }
+            Action::ReadingUnreadToggle => {
+                self.reading_unread_only = !self.reading_unread_only;
+                self.status = if self.reading_unread_only {
+                    self.tr("unread_only")
+                } else {
+                    self.tr("reading_list")
+                };
+            }
+            Action::ReadingTagFilter(tag) => {
+                self.status = match &tag {
+                    Some(tag) => format!("#{tag}"),
+                    None => self.tr("all_tags"),
+                };
+                self.reading_tag = tag;
+            }
+            Action::ReadingImport => self.open_reading_import_picker(),
+            Action::ReadingExport => self.export_reading_list(),
             Action::DownloadPauseResume(id) => {
                 if !self.downloads.pause(id) {
                     self.downloads.resume(id);
@@ -2924,6 +3155,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.print_open {
         draw_print(app, text, &mut p, w, h);
     }
+    if app.editor.is_some() {
+        draw_editor(app, text, &mut p, w, h);
+    }
     if app.picker.is_some() {
         draw_picker(app, text, &mut p, w, h);
     }
@@ -3004,6 +3238,55 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
         Action::ReadingToggleRead(_) => (app.tr("mark_read"), Role::ToggleButton),
         Action::ReadingRemove(_) => ("Remove from reading list".into(), Role::Button),
         Action::ClearReadReading => (app.tr("clear_read"), Role::Button),
+        Action::ReadingEdit(id) => {
+            let title = app
+                .reading_list
+                .items()
+                .iter()
+                .find(|i| i.id == *id)
+                .map(|i| i.title.clone())
+                .unwrap_or_default();
+            (format!("{}: {title}", app.tr("edit")), Role::Button)
+        }
+        Action::GroupEdit(id) => {
+            let label = app
+                .session
+                .group(*id)
+                .map(|g| g.label())
+                .unwrap_or_default();
+            (
+                format!("{}: {label}", app.tr("edit_tab_group")),
+                Role::Button,
+            )
+        }
+        Action::EditorField(index) => {
+            let label = app
+                .editor
+                .as_ref()
+                .and_then(|e| e.fields.get(*index))
+                .map(|f| app.tr(f.key))
+                .unwrap_or_else(|| app.tr("edit"));
+            (label, Role::TextField)
+        }
+        Action::EditorColor(color) => (
+            format!("{}: {}", app.tr("group_color"), color.name()),
+            Role::RadioButton,
+        ),
+        Action::EditorSave => (app.tr("save"), Role::Button),
+        Action::EditorCancel => (app.tr("cancel"), Role::Button),
+        Action::ReadingSortCycle => (
+            format!("{}: {}", app.tr("sort"), app.reading_sort.label()),
+            Role::Button,
+        ),
+        Action::ReadingUnreadToggle => (app.tr("unread_only"), Role::ToggleButton),
+        Action::ReadingTagFilter(tag) => (
+            tag.as_ref()
+                .map(|t| format!("#{t}"))
+                .unwrap_or_else(|| app.tr("all_tags")),
+            Role::ToggleButton,
+        ),
+        Action::ReadingImport => (app.tr("import"), Role::Button),
+        Action::ReadingExport => (app.tr("export"), Role::Button),
         Action::SuggestionRow(index) => (
             app.omnibox
                 .rows()
@@ -3470,7 +3753,7 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             StripItem::Group(id) => app.session.group(*id),
             StripItem::Tab(_) => None,
         })
-        .map(|g| (g.label().chars().count() as f32 * 7.0 + 46.0).min(180.0))
+        .map(|g| (g.label().chars().count() as f32 * 7.0 + 68.0).min(202.0))
         .sum();
     let avail = (w - 300.0 - chip_w).max(240.0);
     let tab_w = (avail / visible_tabs.max(1) as f32).clamp(96.0, 228.0);
@@ -3533,10 +3816,12 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                     label.clone()
                 };
                 let label_w = text.width(&shown, 12.5).min(140.0);
-                let chip_w = label_w + 34.0;
+                // +22 for the edit zone (rename/recolor) at the
+                // chip's right edge; the rest toggles collapse.
+                let chip_w = label_w + 56.0;
                 let rect = Rect::new(x, 10.0, chip_w, tab_bar_h() - 13.0);
                 p.rounded_rect(rect, 9.0, *color);
-                let fitted = text.fit(&shown, 12.5, chip_w - 26.0);
+                let fitted = text.fit(&shown, 12.5, chip_w - 48.0);
                 text.draw(
                     p,
                     &fitted,
@@ -3546,6 +3831,24 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                     Color::rgb(0xff, 0xff, 0xff),
                 );
                 hit(app, rect, Action::GroupChip(*id));
+                // Edit dots, drawn geometry; registered after
+                // the chip hit so this zone wins the click.
+                let edit = Rect::new(rect.right() - 24.0, rect.y(), 24.0, rect.height());
+                if edit.contains(app.hover) {
+                    p.rounded_rect(
+                        Rect::new(edit.x() + 2.0, edit.y() + 3.0, 20.0, edit.height() - 6.0),
+                        6.0,
+                        Color::rgba(255, 255, 255, 56),
+                    );
+                }
+                for dy in [-6.0, 0.0, 6.0] {
+                    p.circle(
+                        Point::new(edit.center().x, edit.center().y + dy),
+                        1.8,
+                        Color::rgb(0xff, 0xff, 0xff),
+                    );
+                }
+                hit(app, edit, Action::GroupEdit(*id));
                 x += chip_w + 6.0;
             }
             Cell::Tab {
@@ -4137,6 +4440,9 @@ fn list_row(
     title: &str,
     sub: &str,
     meta: &str,
+    // Width kept clear at the right for row buttons/meta, so
+    // long titles never paint under them.
+    reserve_right: f32,
 ) {
     let t = app.theme;
     suite::list_row(
@@ -4152,7 +4458,7 @@ fn list_row(
         9.0,
         t.text_muted,
     );
-    let title = text.fit(title, 14.0, rect.width() - 260.0);
+    let title = text.fit(title, 14.0, rect.width() - reserve_right);
     text.draw(
         p,
         &title,
@@ -4161,7 +4467,7 @@ fn list_row(
         14.0,
         t.text,
     );
-    let sub = text.fit(sub, 12.0, rect.width() - 260.0);
+    let sub = text.fit(sub, 12.0, rect.width() - reserve_right);
     text.draw(
         p,
         &sub,
@@ -4336,7 +4642,7 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         } else {
             format!("{visits} visits")
         };
-        list_row(app, text, p, rect, &title, &url, &meta);
+        list_row(app, text, p, rect, &title, &url, &meta, 260.0);
         let remove = Rect::new(rect.right() - 40.0, rect.center().y - 13.0, 26.0, 26.0);
         icon_x(p, remove.center(), 5.0, t.text_faint);
         hit(app, remove, Action::HistoryRemove(url.clone()));
@@ -4404,7 +4710,7 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
         } else {
             folder
         };
-        list_row(app, text, p, rect, &title, &url, &meta);
+        list_row(app, text, p, rect, &title, &url, &meta, 260.0);
         let remove = Rect::new(rect.right() - 40.0, rect.center().y - 13.0, 26.0, 26.0);
         icon_x(p, remove.center(), 5.0, t.text_faint);
         hit(app, remove, Action::BookmarkRemove(id));
@@ -4413,12 +4719,62 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
     }
 }
 
+/// One filter chip on the reading page: pill with a selected
+/// state (accent fill), returning its width for row layout.
+fn filter_chip(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    label: &str,
+    selected: bool,
+    action: Action,
+) -> f32 {
+    let t = app.theme;
+    let width = text.width(label, 12.5) + 28.0;
+    let rect = Rect::new(x, y, width, 32.0);
+    if selected {
+        p.rounded_rect(rect, 16.0, CRAB);
+        text.draw_center(
+            p,
+            label,
+            rect.center().x,
+            rect.center().y + 4.5,
+            12.5,
+            Color::WHITE,
+        );
+    } else {
+        p.rounded_rect(
+            rect,
+            16.0,
+            if rect.contains(app.hover) {
+                t.surface_hover
+            } else {
+                card_fill(app)
+            },
+        );
+        p.border(rect, 16.0, 1.0, t.border);
+        text.draw_center(
+            p,
+            label,
+            rect.center().x,
+            rect.center().y + 4.5,
+            12.5,
+            t.text,
+        );
+    }
+    hit(app, rect, action);
+    width
+}
+
 fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 920.0);
     let title = app.tr("reading_list");
     let mut y = page_title(app, text, p, col, &title, &app.tr("reading_note"));
-    let clear_btn = Rect::new(col.right() - 170.0, content.y() + 30.0, 170.0, 36.0);
+    // Header actions: import/export (Netscape HTML) + clear read.
+    let clear_btn = Rect::new(col.right() - 150.0, content.y() + 30.0, 150.0, 36.0);
     button(
         app,
         text,
@@ -4428,11 +4784,38 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         false,
         Action::ClearReadReading,
     );
+    let export_btn = Rect::new(col.right() - 246.0, content.y() + 30.0, 88.0, 36.0);
+    button(
+        app,
+        text,
+        p,
+        export_btn,
+        &app.tr("export"),
+        false,
+        Action::ReadingExport,
+    );
+    let import_btn = Rect::new(col.right() - 342.0, content.y() + 30.0, 88.0, 36.0);
+    button(
+        app,
+        text,
+        p,
+        import_btn,
+        &app.tr("import"),
+        false,
+        Action::ReadingImport,
+    );
     let total = app.reading_list.len();
     let unread = app.reading_list.unread_count();
+    // One composed query: search + tag chip + unread toggle +
+    // sort order (backend, Leap-15).
     let filtered: Vec<(u64, String, String, Vec<String>, bool, String)> = app
         .reading_list
-        .search(&app.manager_query.clone())
+        .search_filtered_sorted(
+            &app.manager_query.clone(),
+            app.reading_tag.as_deref(),
+            app.reading_unread_only,
+            app.reading_sort,
+        )
         .iter()
         .map(|i| {
             (
@@ -4455,6 +4838,73 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         filtered.len(),
         total,
     );
+    // Filter bar: sort cycle, unread-only toggle, tag chips
+    // (All + the most-used tags; the selected tag filters).
+    {
+        let mut x = col.x();
+        let sort_label = format!("{}: {}", app.tr("sort"), app.reading_sort.label());
+        x += filter_chip(
+            app,
+            text,
+            p,
+            x,
+            y,
+            &sort_label,
+            false,
+            Action::ReadingSortCycle,
+        ) + 8.0;
+        x += filter_chip(
+            app,
+            text,
+            p,
+            x,
+            y,
+            &app.tr("unread_only"),
+            app.reading_unread_only,
+            Action::ReadingUnreadToggle,
+        ) + 16.0;
+        x += filter_chip(
+            app,
+            text,
+            p,
+            x,
+            y,
+            &app.tr("all_tags"),
+            app.reading_tag.is_none(),
+            Action::ReadingTagFilter(None),
+        ) + 8.0;
+        // Most-used tags first, capped so chips never overflow
+        // the column; a selected tag beyond the cap still shows.
+        let mut tags = app.reading_list.tag_counts();
+        tags.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        if let Some(selected) = &app.reading_tag {
+            if !tags.iter().take(6).any(|(tag, _)| tag == selected) {
+                if let Some(pos) = tags.iter().position(|(tag, _)| tag == selected) {
+                    let entry = tags.remove(pos);
+                    tags.insert(0, entry);
+                }
+            }
+        }
+        for (tag, count) in tags.into_iter().take(6) {
+            let label = format!("#{tag} ({count})");
+            let width = text.width(&label, 12.5) + 28.0;
+            if x + width > col.right() {
+                break;
+            }
+            let selected = app.reading_tag.as_deref() == Some(tag.as_str());
+            x += filter_chip(
+                app,
+                text,
+                p,
+                x,
+                y,
+                &label,
+                selected,
+                Action::ReadingTagFilter(Some(tag)),
+            ) + 8.0;
+        }
+        y += 46.0;
+    }
     if filtered.is_empty() {
         let rect = Rect::new(col.x(), y, col.width(), 120.0);
         card(p, app, rect);
@@ -4517,7 +4967,17 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         }
         // No meta column: the toggle button occupies that space
         // and already labels the read state.
-        list_row(app, text, p, rect, &title, &sub, "");
+        list_row(app, text, p, rect, &title, &sub, "", 340.0);
+        let edit = Rect::new(rect.right() - 274.0, rect.center().y - 15.0, 70.0, 30.0);
+        button(
+            app,
+            text,
+            p,
+            edit,
+            &app.tr("edit"),
+            false,
+            Action::ReadingEdit(id),
+        );
         let toggle = Rect::new(rect.right() - 196.0, rect.center().y - 15.0, 140.0, 30.0);
         let toggle_label = if is_unread {
             app.tr("mark_read")
@@ -6273,7 +6733,7 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
     // (action key, i18n label key, shortcut)
-    let items: [(&str, &str, &str); 16] = [
+    let items: [(&str, &str, &str); 17] = [
         ("history", "history", "Ctrl+H"),
         ("bookmarks", "bookmarks", "Ctrl+D"),
         ("reading-list", "reading_list", "Ctrl+Shift+L"),
@@ -6285,6 +6745,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         ("print", "print_pdf", "Ctrl+P"),
         ("restore", "restore_tab", "Ctrl+Shift+T"),
         ("group-this-tab", "group_this_tab", ""),
+        ("edit-group", "edit_tab_group", ""),
         ("group-by-site", "group_by_site", ""),
         ("close-others", "close_others", ""),
         ("clear", "clear_data", ""),
@@ -6581,7 +7042,17 @@ enum Picker {
         highlight: usize,
         scroll: usize,
         chosen: Option<std::path::PathBuf>,
+        purpose: FilePurpose,
     },
+}
+
+/// What confirming the file picker does with the chosen file:
+/// stage it for a form submission, or import it into the
+/// reading list (Leap-15 shell wiring for `import_html`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilePurpose {
+    FormUpload,
+    ReadingImport,
 }
 
 const PICKER_ROW_H: f32 = 40.0;
@@ -6646,9 +7117,32 @@ impl App {
             highlight: 0,
             scroll: 0,
             chosen: None,
+            purpose: FilePurpose::FormUpload,
         });
         self.status =
             "Choose a file to upload (Esc cancels; nothing is sent until you submit)".into();
+    }
+
+    /// File picker for reading-list import: same dialog, HTML
+    /// bookmark files only, confirm imports instead of staging
+    /// an upload.
+    fn open_reading_import_picker(&mut self) {
+        let accept = ".html,.htm".to_string();
+        let dir = picker_start_dir();
+        let entries = list_dir(&dir, &accept);
+        self.picker = Some(Picker::File {
+            key: "reading-import".into(),
+            accept,
+            multiple: false,
+            dir,
+            entries,
+            highlight: 0,
+            scroll: 0,
+            chosen: None,
+            purpose: FilePurpose::ReadingImport,
+        });
+        self.status =
+            "Choose a Netscape HTML file to import (Esc cancels; duplicates merge)".into();
     }
 
     /// Apply one select option (single: set + close; multiple:
@@ -6725,6 +7219,7 @@ impl App {
             highlight,
             scroll,
             chosen,
+            purpose,
             ..
         }) = &mut self.picker
         else {
@@ -6744,9 +7239,13 @@ impl App {
         } else {
             *chosen = Some(entry.path.clone());
             self.status = format!(
-                "{} ({}) - Choose sends it with the form",
+                "{} ({}) - {}",
                 entry.name,
-                human_bytes(entry.size)
+                human_bytes(entry.size),
+                match purpose {
+                    FilePurpose::FormUpload => "Choose sends it with the form",
+                    FilePurpose::ReadingImport => "Choose imports it into the reading list",
+                }
             );
         }
     }
@@ -6777,13 +7276,24 @@ impl App {
     /// into memory for the next form submission. The page never
     /// sees a path, only the file name and bytes at submit.
     fn picker_file_confirm(&mut self) {
-        let Some(Picker::File { key, chosen, .. }) = &self.picker else {
+        let Some(Picker::File {
+            key,
+            chosen,
+            purpose,
+            ..
+        }) = &self.picker
+        else {
             return;
         };
         let Some(path) = chosen.clone() else {
             self.status = "Select a file first".into();
             return;
         };
+        if *purpose == FilePurpose::ReadingImport {
+            self.picker = None;
+            self.import_reading_list(&path);
+            return;
+        }
         let key = key.clone();
         match std::fs::metadata(&path) {
             Ok(meta) if meta.len() > MAX_UPLOAD_BYTES => {
@@ -7126,9 +7636,10 @@ fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             highlight,
             scroll,
             chosen,
+            purpose,
             ..
         }) => {
-            let (accept, multiple, dir, entries, highlight, scroll, chosen) = (
+            let (accept, multiple, dir, entries, highlight, scroll, chosen, purpose) = (
                 accept.clone(),
                 *multiple,
                 dir.clone(),
@@ -7136,6 +7647,7 @@ fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 *highlight,
                 *scroll,
                 chosen.clone(),
+                *purpose,
             );
             p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 110));
             let rows = entries.len().clamp(3, PICKER_VISIBLE) as f32;
@@ -7144,13 +7656,18 @@ fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             picker_panel(app, p, rect);
             text.draw(
                 p,
-                "Choose a file",
+                match purpose {
+                    FilePurpose::FormUpload => "Choose a file",
+                    FilePurpose::ReadingImport => "Import reading list",
+                },
                 rect.x() + 28.0,
                 rect.y() + 42.0,
                 19.0,
                 t.text,
             );
-            let sub = if accept.is_empty() {
+            let sub = if purpose == FilePurpose::ReadingImport {
+                "Netscape HTML bookmark file - duplicates merge, read state is kept".to_string()
+            } else if accept.is_empty() {
                 format!(
                     "Uploads up to {}. Hidden files are not shown.",
                     human_bytes(MAX_UPLOAD_BYTES)
@@ -7278,9 +7795,208 @@ fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
             button(app, text, p, cancel, "Cancel", false, Action::PickerCancel);
             let choose = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
-            button(app, text, p, choose, "Choose", true, Action::PickerConfirm);
+            let choose_label = match purpose {
+                FilePurpose::FormUpload => "Choose".to_string(),
+                FilePurpose::ReadingImport => app.tr("import"),
+            };
+            button(
+                app,
+                text,
+                p,
+                choose,
+                &choose_label,
+                true,
+                Action::PickerConfirm,
+            );
         }
     }
+}
+
+/// Tail of `value` that fits `max_w`, for editor fields: typing
+/// appends at the end, so the end (and the caret after it) is
+/// what must stay visible. A leading ellipsis marks truncation.
+fn fit_tail(text: &Text, value: &str, size: f32, max_w: f32) -> String {
+    if text.width(value, size) <= max_w {
+        return value.to_string();
+    }
+    let mut tail = String::new();
+    let mut width = text.width("\u{2026}", size);
+    for c in value.chars().rev() {
+        let cw = text.width(&c.to_string(), size);
+        if width + cw > max_w {
+            break;
+        }
+        width += cw;
+        tail.push(c);
+    }
+    let tail: String = tail.chars().rev().collect();
+    format!("\u{2026}{tail}")
+}
+
+/// Modal chrome editor (Leap-15): reading item title/tags/note
+/// or tab-group name/color, over the `ChromeEditor` state
+/// machine in `editor.rs`. Opaque dialog surface in every
+/// theme, Glass included, like the other dialogs.
+fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme;
+    let Some(editor) = app.editor.clone() else {
+        return;
+    };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 130));
+    let panel_w = 580.0f32.min((w - 32.0).max(320.0));
+    let color_row_h = if editor.color.is_some() { 78.0 } else { 0.0 };
+    let panel_h = 92.0 + editor.fields.len() as f32 * 76.0 + color_row_h + 30.0 + 68.0;
+    let rect = Rect::new(
+        (w - panel_w) / 2.0,
+        ((h - panel_h) / 2.0).max(16.0),
+        panel_w,
+        panel_h,
+    );
+    picker_panel(app, p, rect);
+    if editor.is_group() {
+        // Group color dot beside the heading, live as swatches
+        // are picked.
+        if let Some(color) = editor.color {
+            let (r, g, b) = color.rgb();
+            p.circle(
+                Point::new(rect.x() + 40.0, rect.y() + 38.0),
+                11.0,
+                Color::rgb(r, g, b),
+            );
+        }
+    } else {
+        icon_book(p, Point::new(rect.x() + 40.0, rect.y() + 38.0), 12.0, CRAB);
+    }
+    let heading = if editor.is_group() {
+        app.tr("edit_tab_group")
+    } else {
+        app.tr("edit_reading_item")
+    };
+    text.draw(p, &heading, rect.x() + 64.0, rect.y() + 44.0, 19.0, t.text);
+    let subtitle = text.fit(&editor.subtitle, 12.5, rect.width() - 92.0);
+    text.draw(
+        p,
+        &subtitle,
+        rect.x() + 64.0,
+        rect.y() + 66.0,
+        12.5,
+        t.text_muted,
+    );
+    let mut y = rect.y() + 92.0;
+    for (index, field) in editor.fields.iter().enumerate() {
+        text.draw(
+            p,
+            &app.tr(field.key),
+            rect.x() + 28.0,
+            y + 14.0,
+            12.5,
+            t.text_muted,
+        );
+        let input = Rect::new(rect.x() + 28.0, y + 20.0, rect.width() - 56.0, 42.0);
+        p.rounded_rect(input, 10.0, card_fill(app));
+        let focused = index == editor.focus;
+        p.border(
+            input,
+            10.0,
+            if focused { 2.0 } else { 1.0 },
+            if focused { CRAB } else { t.border },
+        );
+        let shown = fit_tail(text, &field.value, 14.5, input.width() - 36.0);
+        text.draw(
+            p,
+            &shown,
+            input.x() + 14.0,
+            input.center().y + 5.0,
+            14.5,
+            t.text,
+        );
+        if focused {
+            let caret_x = input.x() + 16.0 + text.width(&shown, 14.5);
+            p.fill_rect(
+                Rect::new(caret_x.min(input.right() - 8.0), input.y() + 9.0, 1.6, 24.0),
+                CRAB,
+            );
+        }
+        hit(app, input, Action::EditorField(index));
+        y += 76.0;
+    }
+    if let Some(selected) = editor.color {
+        text.draw(
+            p,
+            &app.tr("group_color"),
+            rect.x() + 28.0,
+            y + 14.0,
+            12.5,
+            t.text_muted,
+        );
+        let mut x = rect.x() + 28.0;
+        for color in GroupColor::ALL {
+            let swatch = Rect::new(x, y + 22.0, 40.0, 40.0);
+            let (r, g, b) = color.rgb();
+            p.rounded_rect(swatch, 10.0, Color::rgb(r, g, b));
+            if color == selected {
+                p.border(swatch, 10.0, 2.5, t.text);
+                // Check mark, drawn geometry, on the selection.
+                let c = swatch.center();
+                p.line(
+                    Point::new(c.x - 7.0, c.y),
+                    Point::new(c.x - 2.0, c.y + 5.0),
+                    2.4,
+                    Color::WHITE,
+                );
+                p.line(
+                    Point::new(c.x - 2.0, c.y + 5.0),
+                    Point::new(c.x + 8.0, c.y - 6.0),
+                    2.4,
+                    Color::WHITE,
+                );
+            } else if swatch.contains(app.hover) {
+                p.border(swatch, 10.0, 1.5, t.text_muted);
+            }
+            hit(app, swatch, Action::EditorColor(color));
+            x += 52.0;
+        }
+        // Selected color name beside the swatches.
+        text.draw(p, selected.name(), x + 6.0, y + 47.0, 13.0, t.text_muted);
+        y += color_row_h;
+    }
+    // Error (validation) or the keyboard hint.
+    match &editor.error {
+        Some(error) => {
+            let shown = text.fit(error, 12.5, rect.width() - 56.0);
+            text.draw(p, &shown, rect.x() + 28.0, y + 18.0, 12.5, CRAB);
+        }
+        None => {
+            text.draw(
+                p,
+                &app.tr("editor_hint"),
+                rect.x() + 28.0,
+                y + 18.0,
+                12.5,
+                t.text_faint,
+            );
+        }
+    }
+    let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
+    button(
+        app,
+        text,
+        p,
+        cancel,
+        &app.tr("cancel"),
+        false,
+        Action::EditorCancel,
+    );
+    let save = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
+    button(
+        app,
+        text,
+        p,
+        save,
+        &app.tr("save"),
+        true,
+        Action::EditorSave,
+    );
 }
 
 fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -7427,7 +8143,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -7755,6 +8471,31 @@ fn apply_page(app: &mut App, page: &str) {
             app.manager_query = "crab".into();
             app.manager_focused = true;
         }
+        "reading-edit" => {
+            // Leap-15 screenshot seed: reading page with the
+            // editor open on the first seeded item (tags/note
+            // filled so every field shows real content).
+            app.navigate_input(InternalPage::ReadingList.url());
+            if let Some(item) = app.reading_list.items().first().cloned() {
+                app.reading_list
+                    .set_note(item.id, "Re-read the engine notes section");
+                app.open_reading_editor(item.id);
+            }
+        }
+        "group-edit" => {
+            // Leap-15 screenshot seed: tab-groups strip with
+            // the rename/recolor editor open on the Rust group.
+            apply_page(app, "tabgroups");
+            if let Some(group) = app
+                .session
+                .groups()
+                .iter()
+                .find(|g| g.name == "Rust")
+                .cloned()
+            {
+                app.open_group_editor(group.id);
+            }
+        }
         _ => {}
     }
 }
@@ -7889,7 +8630,9 @@ fn main() {
                 delta_y,
                 modifiers,
             }) => {
-                if app.picker.is_some() {
+                if app.editor.is_some() {
+                    // Modal editor: the page behind does not scroll.
+                } else if app.picker.is_some() {
                     let step = if delta_y > 0.0 { 1isize } else { -1 };
                     for _ in 0..3 {
                         app.picker_key(if step > 0 { Key::Down } else { Key::Up });
@@ -7921,7 +8664,27 @@ fn main() {
                 ..
             }) => {
                 let pt = Point::new(x as f32, y as f32);
-                if app.picker.is_some() {
+                if app.editor.is_some() {
+                    // Modal editor: only its own hits count;
+                    // clicking anywhere else cancels without
+                    // activating what is underneath.
+                    let action = app
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|(rect, _)| rect.contains(pt))
+                        .map(|(_, a)| a.clone());
+                    match action {
+                        Some(
+                            action @ (Action::EditorField(_)
+                            | Action::EditorColor(_)
+                            | Action::EditorSave
+                            | Action::EditorCancel),
+                        ) => app.apply(action),
+                        _ => app.cancel_editor(),
+                    }
+                    dirty = true;
+                } else if app.picker.is_some() {
                     // Modal picker: only its own hits count;
                     // clicking outside cancels.
                     let action = app
@@ -7991,7 +8754,9 @@ fn main() {
                 }
             }
             Some(Event::Text(s)) => {
-                if matches!(app.picker, Some(Picker::Color { .. })) {
+                if let Some(editor) = &mut app.editor {
+                    editor.type_text(&s);
+                } else if matches!(app.picker, Some(Picker::Color { .. })) {
                     if let Some(Picker::Color { hex, .. }) = &mut app.picker {
                         for c in s.chars() {
                             if c == '#' || c.is_ascii_hexdigit() {
@@ -8040,6 +8805,8 @@ fn main() {
                 let primary = modifiers.primary();
                 if !app.script_dialogs.is_empty() && matches!(key, Key::Enter | Key::Escape) {
                     app.script_dialogs.pop_front();
+                } else if app.editor_key(key, modifiers.shift) {
+                    // consumed by the open editor (modal)
                 } else if app.picker_key(key) {
                     // consumed by the open picker
                 } else if key == Key::Tab

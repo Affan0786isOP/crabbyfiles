@@ -29,10 +29,10 @@ what is real today; this file is the owed list.
   and no "ask every time" one-shot grants.
 
 ## Localization / accessibility
-- Chrome i18n is partial: 118 keys en/es/fr/de/ar (print,
+- Chrome i18n is partial: 162 keys en/es/fr/de/ar (print,
   start, manager empty states/search hints, settings
   descriptions, reading-list page/menu, site-permissions
-  page/menu wired); engine/error
+  page/menu, Leap-15 editor/filter labels wired); engine/error
   text, page content and
   long dynamic status strings remain English (fallback,
   labeled in the settings language row).
@@ -70,18 +70,23 @@ what is real today; this file is the owed list.
 - Tab groups render in the strip (Leap-8: chips, color bars,
   collapse/expand, menu group/group-by-site; `--page
   tabgroups` seed for screenshot QA, Light/Dark/Glass trio
-  owed). No rename/recolor editor UI yet (agent verbs +
-  auto name/color only), no drag-to-group, and group chips
-  do not shrink tabs to fit a narrow window.
+  owed). Rename/recolor editor UI landed in Leap-15 (chip
+  edit zone + menu Edit tab group, modal name/color editor
+  over `src/editor.rs`; `--page group-edit` seed, trio
+  owed). Still owed: drag-to-group, and group chips do not
+  shrink tabs to fit a narrow window.
 - Suggestions dropdown renders in the GUI address bar
   (Leap-7: merged bookmark/reading/history rows, badges,
   search fallback, keyboard cycle, Esc dismissal, ghost-text
   host completion; `--page omnibox` seed for screenshot QA,
-  Light/Dark/Glass trio owed). Reading-list tags/notes have an editor
-  backend + agent verb and notes render on the page, but
-  no shell editor UI yet (save-for-later stores
-  title/URL only); import/export likewise have no shell
-  file-picker wiring yet.
+  Light/Dark/Glass trio owed). Reading-list shell wiring
+  landed in Leap-15: per-item title/tags/note editor (same
+  modal; `--page reading-edit` seed, trio owed), sort cycle
+  + unread-only + tag filter chips over
+  `search_filtered_sorted`, and Netscape HTML import (file
+  picker, capped read, merge) / export (atomic save to
+  Downloads). Save-for-later still stores title/URL only
+  until edited.
 - Download resume is a verified model, not yet a streaming
   fetch: validators (ETag/Last-Modified), Range/If-Range
   resume planning, 206-vs-200 verdicts, bounded retry and

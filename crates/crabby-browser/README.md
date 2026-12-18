@@ -35,7 +35,11 @@ Real today:
   actions to group/remove the current tab and to group tabs
   by site, new tabs join the active tab's group, pinned tabs
   are never grouped, and groups persist in the session format
-  (v3; v1/v2 profiles still restore).
+  (v3; v1/v2 profiles still restore). Leap-15 adds the
+  rename/recolor editor: chip edit zone (dots) or menu Edit
+  tab group opens a modal name + palette-color editor
+  (`src/editor.rs` state machine, Tab/Enter/Esc, opaque in
+  every theme; `--page group-edit` seed).
 - Site permissions (Leap-9, `src/permissions.rs`,
   `crabby://permissions`, menu + Settings link): per-origin
   camera/microphone/location/notifications/clipboard/autoplay
@@ -321,7 +325,7 @@ cargo run -p crabby-browser -- --once
 # --page web/engine/reader render the bundled fixture offline,
 # labeled as a demo -- real navigation fetches the typed URL):
 cargo run -p crabby-browser -- --render out.png --theme glass --page engine
-# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n
+# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit
 # (--page posfloat renders the floats/positioning/webfont fixture)
 # (--page layout renders the flex/grid/images/widgets fixture;
 #  CRABBY_BROWSER_SCROLL=520 renders it scrolled)
@@ -379,6 +383,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   plans, expiry sweeps, bounded audit.
 - `src/omnibox.rs` -- suggestions dropdown state machine
   (highlight cycle, dismissal, acceptance, inline completion).
+- `src/editor.rs` -- Leap-15 modal chrome editor state
+  machine (reading item title/tags/note, tab-group
+  name/color) behind the shell dialog.
 - `src/print.rs` -- print settings, pagination, PDF writer.
 - PNG encoding for `--render` comes from `crabby-suite-ui`.
 - `src/main.rs` -- GUI shell on the engine crates.
@@ -480,10 +487,11 @@ transport layer.
   history-search queries, audit ring capped at 1,000 with a
   dropped count, tab/input caps, bookmarks store the resolved
   URL never raw input.
-- **i18n**: 115 chrome keys en/es/fr/de/ar (was 104), wiring
+- **i18n**: 162 chrome keys en/es/fr/de/ar, wiring
   print dialog, start page, history/bookmarks/downloads empty
   states and search hints, settings descriptions, common
-  status strings, and the reading-list page/menu. Deeper
+  status strings, the reading-list page/menu, site
+  permissions, and the Leap-15 editor/filter labels. Deeper
   engine/error text still falls back to English (labeled);
   mirrored RTL chrome still owed.
 
@@ -519,8 +527,16 @@ transport layer.
   history only). Suggestions now include reading-list
   items, merged with bookmark/history rows for the same
   URL. Catalog wiring for the Leap-6 verbs is owed in
-  `crabby-agent`, as is a shell tags/notes editor UI over
-  the backend.
+  `crabby-agent`. Leap-15 wires the shell over the backend:
+  per-item Edit opens the modal title/tags/note editor
+  (empty title refused in-dialog, tags comma-separated and
+  normalized by the backend; `--page reading-edit` seed),
+  the page gains a sort cycle (Recent/Unread first/Title/
+  Site/Oldest), unread-only toggle and tag filter chips
+  composing with search in `search_filtered_sorted`, and
+  Import (own file picker, `.html/.htm`, 8 MiB cap, merge
+  semantics) / Export (atomic Netscape HTML save to
+  Downloads, collision-free name) header buttons.
   Leap-8 adds tab-group verbs: `list_tab_groups` (read) and
   `create_tab_group` / `rename_tab_group` /
   `set_tab_group_color` / `toggle_tab_group_collapsed` /

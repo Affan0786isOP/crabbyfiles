@@ -5,7 +5,9 @@
 //! parsing and normalization, history, bookmarks (including
 //! Netscape HTML import/export), downloads list state machine,
 //! find-in-page, reader-mode extraction, privacy settings and
-//! clear-data, tab groups, address suggestions, site permissions -- and now fetching plus
+//! clear-data, tab groups, address suggestions, site permissions, the Leap-15
+//! modal chrome editor (reading item title/tags/note and
+//! tab-group name/color, [`editor`]) -- and now fetching plus
 //! rendering simple pages: `file://`, `data:text/html|plain`,
 //! `http://`, and `https://` over the foundation TLS 1.3 client,
 //! with an own HTML tokenizer/DOM, basic CSS cascade and box /
@@ -82,6 +84,7 @@ pub mod agent;
 pub mod autofill;
 pub mod download_queue;
 pub mod downloads;
+pub mod editor;
 pub mod engine;
 pub mod forms;
 pub mod gzip;
@@ -136,6 +139,7 @@ pub use downloads::{
     validators_from_headers, ContentRange, DownloadReason, NavigationDisposition, RangeVerdict,
     MAX_SAVE_BYTES,
 };
+pub use editor::{parse_tags, ChromeEditor, EditorField, EditorTarget};
 pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, cookie_count, decode_entities,
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
