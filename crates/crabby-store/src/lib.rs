@@ -96,9 +96,10 @@ pub use preflight::{
 pub mod channels;
 pub mod deps;
 pub use deps::{
-    merge_ranged_relations, merge_relations, relations_from_manifest, resolve_install,
-    resolve_install_full, signed_install_blockers, AppRelations, Dependency, FullResolutionPlan,
-    ResolutionPlan, ResolveAction, ResolvedApp,
+    merge_ranged_relations, merge_relations, plan_uninstall, relations_from_manifest,
+    resolve_install, resolve_install_full, signed_install_blockers, AppRelations, Dependency,
+    FullResolutionPlan, PlannedUninstall, ResolutionPlan, ResolveAction, ResolvedApp,
+    UninstallPlan, UninstallPolicy, UninstallReason,
 };
 pub mod delta;
 pub mod entitlement;

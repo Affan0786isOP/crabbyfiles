@@ -91,10 +91,28 @@ maintenance-window deferrals with named reasons (dependents
 of deferred/disabled jobs defer transitively), oversized-job
 and cycle blockers, critical path, plan fingerprint for
 confirm-before-run, and failure simulation (skip-dependents
-transitively with root cause, exact rerun set). The daemon
-does not execute waves yet: it still runs due jobs
-sequentially in jobs-file order, and GUI/agent wiring for
-the planner is still owed.
+transitively with root cause, exact rerun set). Leap-22
+executes the waves: per-job orchestration settings persist
+in the jobs file (`priority`, `depends`, `exclusive-group`,
+`cpu-units`, `io-units`, `est-bytes`, `est-secs`; unknown/
+self/duplicate dependencies refuse the file, editor edits
+carry the settings through), `--orchestration-plan
+<jobs-file>` prints the wave plan for jobs due now and runs
+nothing, and `--daemon-orchestrated` (with `--orch-parallel/
+--orch-cpu/--orch-io/--orch-byte-budget/--orch-window-secs/
+--orch-run-dependents`) makes daemon-once/loop ticks run
+wave jobs concurrently on scoped threads, dependencies in
+earlier waves, exclusive groups never sharing a wave.
+Dependents of a failed/locked job defer transitively with
+the root cause named (or run under `--orch-run-dependents`);
+a dependency that is disabled/manual/backed-off defers its
+dependents, one that is not due with a success on record
+counts as satisfied, plan blockers (cycle, oversized job)
+run nothing, and deferred jobs record no backoff. Agent
+facade `orchestration_plan` (read-only) /
+`run_orchestrated_tick` (control + confirmation); bus
+registration and GUI wiring are still owed. The plain tick
+still runs due jobs sequentially in jobs-file order.
 
 Honest limits / not yet:
 

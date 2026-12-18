@@ -582,6 +582,7 @@ mod tests {
             schedule: crate::Schedule::Manual,
             retention: crate::Retention::default(),
             excludes: vec![],
+            orchestration: Default::default(),
             enabled: true,
         };
         let report = crate::run_backup(&job, 1_700_000_000).unwrap();

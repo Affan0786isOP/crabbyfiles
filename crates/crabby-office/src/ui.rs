@@ -115,6 +115,9 @@ pub struct OfficeApp {
     /// (range lo, range hi, buffer) while up; Enter adds the
     /// parsed rule over that range, Esc cancels.
     pub cf_prompt: Option<(CellAddr, CellAddr, String)>,
+    /// Sheets data-validation prompt (Leap-22): same shape
+    /// as the conditional prompt; Enter adds the rule.
+    pub dv_prompt: Option<(CellAddr, CellAddr, String)>,
     /// Slides presenter view: slide fills the window content,
     /// arrows/Enter/click advance, Esc exits. Notes stay hidden
     /// from the audience surface (status line shows them to the
@@ -183,6 +186,7 @@ impl OfficeApp {
             replace_prompt: None,
             filter_prompt: None,
             cf_prompt: None,
+            dv_prompt: None,
             presenting: false,
             notes_focus: false,
             sort_ascending: false,
@@ -551,6 +555,8 @@ impl OfficeApp {
             self.status = self.locale.t("presenter.closed").into();
         } else if self.cf_prompt.take().is_some() {
             self.status = "Conditional formatting unchanged.".into();
+        } else if self.dv_prompt.take().is_some() {
+            self.status = "Data validation unchanged.".into();
         } else if self.filter_prompt.take().is_some() {
             self.status = "Filter criterion unchanged.".into();
         } else if self.replace_prompt.take().is_some() {
@@ -890,6 +896,92 @@ impl OfficeApp {
         }
     }
 
+    /// Data > Validate (Leap-22): prompt for a validation
+    /// rule over the selected range (or used range).
+    pub fn begin_validate(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Data validation is a Sheets action.".into();
+            return;
+        }
+        let (lo, hi) = match self.sheet_range() {
+            Some(range) => range,
+            None => match self.sheet.used_range() {
+                Some((max_col, max_row)) => (CellAddr::new(0, 0), CellAddr::new(max_col, max_row)),
+                None => {
+                    self.status = "Data validation: the sheet is empty.".into();
+                    return;
+                }
+            },
+        };
+        self.open_error = None;
+        self.dv_prompt = Some((lo, hi, String::new()));
+        self.status = format!(
+            "Data validation {}:{}: whole between 1 10, decimal >0, list:Red,Green,Blue, list:$F$1:$F$3, date >=2026-01-01, textlen <=20, custom:$A1>0, with no-blank warn info msg:<text>. Enter adds, Esc cancels.",
+            lo.name(),
+            hi.name()
+        );
+    }
+
+    /// Enter in the validation prompt: parse + add the rule.
+    /// `clear` removes rules intersecting the range instead.
+    pub fn confirm_validate(&mut self) {
+        let Some((lo, hi, buf)) = self.dv_prompt.clone() else {
+            return;
+        };
+        if buf.trim().eq_ignore_ascii_case("clear") {
+            let removed = self.sheet.clear_dv_rules_in(lo, hi);
+            self.dv_prompt = None;
+            if removed > 0 {
+                self.dirty = true;
+            }
+            self.status = format!(
+                "Cleared {removed} validation rule(s) intersecting {}:{}.",
+                lo.name(),
+                hi.name()
+            );
+            return;
+        }
+        match crate::sheet::DvRule::parse(&buf, lo, hi) {
+            Some(rule) if self.sheet.add_dv_rule(rule.clone()) => {
+                self.dv_prompt = None;
+                self.dirty = true;
+                let (_, invalid) = self.sheet.dv_invalid_cells(0);
+                self.status = format!(
+                    "Validation rule added: {} ({invalid} invalid cell(s) circled; {} rule(s) on sheet).",
+                    rule.label(),
+                    self.sheet.dv_rules.len()
+                );
+            }
+            _ => {
+                self.status = format!(
+                    "Validation rule not understood: {buf:?}. Use whole between 1 10, decimal >0, list:Red,Green,Blue, date >=2026-01-01, textlen <=20, custom:$A1>0, or clear."
+                );
+            }
+        }
+    }
+
+    /// Data > Clear validation.
+    pub fn clear_validate(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Data validation is a Sheets action.".into();
+            return;
+        }
+        let (lo, hi) = match self.sheet_range() {
+            Some(range) => range,
+            None => (
+                CellAddr::new(0, 0),
+                CellAddr::new(u32::MAX / 2, u32::MAX / 2),
+            ),
+        };
+        let removed = self.sheet.clear_dv_rules_in(lo, hi);
+        if removed > 0 {
+            self.dirty = true;
+            self.status = format!("Cleared {removed} validation rule(s).");
+        } else {
+            self.status = "No validation rules to clear.".into();
+        }
+    }
+
     /// Review > Lint / Ctrl+L: run the Leap-14 lint planner
     /// over the current surface only (Writer document, the
     /// whole workbook in tab order, or the deck) and show
@@ -1127,6 +1219,8 @@ impl OfficeApp {
                                 *buf = text;
                                 self.find_cursor = 0;
                             } else if let Some((_, _, buf)) = &mut self.cf_prompt {
+                                *buf = text;
+                            } else if let Some((_, _, buf)) = &mut self.dv_prompt {
                                 *buf = text;
                             } else if let Some((_, buf)) = &mut self.filter_prompt {
                                 *buf = text;
@@ -1822,8 +1916,12 @@ impl OfficeApp {
             (AppMode::Sheets, "reanchor-filters") => self.reanchor_filters(),
             (AppMode::Sheets, "conditional") => self.begin_conditional(),
             (AppMode::Sheets, "clear-conditional") => self.clear_conditional(),
+            (AppMode::Sheets, "validate") => self.begin_validate(),
+            (AppMode::Sheets, "clear-validate") => self.clear_validate(),
             (_, "cf-confirm") => self.confirm_conditional(),
             (_, "cf-close") => self.escape(),
+            (_, "dv-confirm") => self.confirm_validate(),
+            (_, "dv-close") => self.escape(),
             (_, "filter-confirm") => self.confirm_filter(),
             (_, "filter-close") => self.escape(),
             (_, "copy-cells") => {
@@ -2027,6 +2125,10 @@ impl OfficeApp {
             buf.push_str(s);
             return;
         }
+        if let Some((_, _, buf)) = &mut self.dv_prompt {
+            buf.push_str(s);
+            return;
+        }
         if let Some((_, buf)) = &mut self.filter_prompt {
             buf.push_str(s);
             return;
@@ -2104,6 +2206,10 @@ impl OfficeApp {
             buf.pop();
             return;
         }
+        if let Some((_, _, buf)) = &mut self.dv_prompt {
+            buf.pop();
+            return;
+        }
         if let Some((_, buf)) = &mut self.filter_prompt {
             buf.pop();
             return;
@@ -2178,6 +2284,10 @@ impl OfficeApp {
             self.confirm_conditional();
             return;
         }
+        if self.dv_prompt.is_some() {
+            self.confirm_validate();
+            return;
+        }
         if self.filter_prompt.is_some() {
             self.confirm_filter();
             return;
@@ -2214,8 +2324,32 @@ impl OfficeApp {
             AppMode::Sheets => {
                 if let Some(edit) = self.sheet_edit.take() {
                     let sel = self.sheet.selected;
-                    self.sheet.set(sel, edit);
-                    self.status = format!("{} = {}", sel.name(), self.sheet.display(sel));
+                    // Data validation (Leap-22): a Stop rule
+                    // rejects the entry and keeps the edit up;
+                    // Warning/Information accept with the
+                    // message in the status line.
+                    match self.sheet.dv_check_input(sel, &edit) {
+                        Some(v) if v.style == crate::sheet::DvErrorStyle::Stop => {
+                            self.sheet_edit = Some(edit);
+                            self.status =
+                                format!("Entry rejected at {}: {}", sel.name(), v.message);
+                            return;
+                        }
+                        Some(v) => {
+                            self.sheet.set(sel, edit);
+                            self.status = format!(
+                                "{} = {} (validation {}: {})",
+                                sel.name(),
+                                self.sheet.display(sel),
+                                v.style.token(),
+                                v.message
+                            );
+                        }
+                        None => {
+                            self.sheet.set(sel, edit);
+                            self.status = format!("{} = {}", sel.name(), self.sheet.display(sel));
+                        }
+                    }
                 }
                 self.sheet_anchor = None;
                 self.sheet.selected.row = (self.sheet.selected.row + 1).min(999);
@@ -2533,6 +2667,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:reanchor-filters", "Re-anchor", "reanchor"),
                     b("act:conditional", "Conditional", "conditional"),
                     b("act:clear-conditional", "Clear cond.", "clear-conditional"),
+                    b("act:validate", "Validate", "validate"),
+                    b("act:clear-validate", "Clear valid.", "clear-validate"),
                     b("act:freeze", "Freeze", "freeze"),
                     b("act:insert-row", "Insert row", "row"),
                     b("act:merge", "Merge", "merge"),
@@ -4298,6 +4434,17 @@ fn draw_sheets(
                     Color::WHITE,
                 );
             }
+            // Circle invalid data (Leap-22): a danger ring on
+            // cells breaking a validation rule, in every theme
+            // (pal.danger is theme-aware).
+            let dv_violation = if merge.is_none() && !app.sheet.dv_rules.is_empty() {
+                app.sheet.dv_violation(addr, None)
+            } else {
+                None
+            };
+            if dv_violation.is_some() {
+                p.border(r.inflate(-2.0), 9.0, 1.8, pal.danger);
+            }
             if merge.is_none() && app.sheet.is_formula(addr) {
                 p.polygon(
                     &[
@@ -4364,7 +4511,14 @@ fn draw_sheets(
             app.hits.push_semantic(
                 r,
                 format!("cell:{}", addr.name()),
-                HitMeta::button(if visual.is_empty() {
+                HitMeta::button(if let Some(v) = &dv_violation {
+                    format!(
+                        "Cell {}, {}, invalid: {}",
+                        addr.name(),
+                        app.sheet.display(addr),
+                        v.message
+                    )
+                } else if visual.is_empty() {
                     if display.is_empty() {
                         format!("Cell {}, empty", addr.name())
                     } else {
@@ -5484,6 +5638,7 @@ fn draw_open_overlay(
         && app.replace_prompt.is_none()
         && app.filter_prompt.is_none()
         && app.cf_prompt.is_none()
+        && app.dv_prompt.is_none()
         && app.pending_confirm.is_none()
     {
         return;
@@ -5653,6 +5808,62 @@ fn draw_open_overlay(
             card,
             pal,
             &[("act:cf-close", "Cancel"), ("act:cf-confirm", "Add rule")],
+        );
+    } else if let Some((lo, hi, buf)) = app.dv_prompt.clone() {
+        chrome::heading(
+            text,
+            p,
+            &format!("Data validation {}:{}", lo.name(), hi.name()),
+            x,
+            card.y() + 34.0,
+            pal,
+        );
+        for (i, line) in text
+            .wrap(
+                "whole between 1 10, decimal >0, list:Red,Green,Blue, list:$F$1:$F$3, date >=2026-01-01, time between 0.25 0.75, textlen <=20, custom:$A1>0; options no-blank warn info no-dropdown msg:<text>; clear removes rules here. Enter adds; Esc cancels.",
+                12.5,
+                inner_w,
+                3,
+            )
+            .iter()
+            .enumerate()
+        {
+            text.draw(p, line, x, card.y() + 58.0 + i as f32 * 17.0, 12.5, pal.muted);
+        }
+        let field = Rect::new(x, card.y() + 116.0, inner_w, 38.0);
+        p.rounded_rect(field, 9.0, pal.field);
+        p.border(field, 9.0, 1.2, pal.accent);
+        app.hits.push_semantic(
+            field,
+            "prompt-field",
+            HitMeta::button("Prompt text field").role(ui::Role::TextField),
+        );
+        let shown = if buf.is_empty() {
+            "whole between 1 10".to_string()
+        } else {
+            buf.clone()
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 13.0, inner_w - 36.0),
+            field.x() + 14.0,
+            field.center().y + 4.5,
+            13.0,
+            if buf.is_empty() { pal.faint } else { pal.ink },
+        );
+        if !buf.is_empty() {
+            let caret_x = field.x() + 16.0 + text.width(&shown, 13.0);
+            if caret_x < field.right() - 8.0 {
+                p.fill_rect(Rect::new(caret_x, field.y() + 9.0, 2.0, 20.0), CRAB);
+            }
+        }
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[("act:dv-close", "Cancel"), ("act:dv-confirm", "Add rule")],
         );
     } else if let Some((col, buf)) = app.filter_prompt.clone() {
         chrome::heading(
@@ -6811,6 +7022,39 @@ mod gui_wiring_tests {
                 app.hits.entries().any(|(_, id, _)| id == "act:freeze"),
                 "{kind:?} Data ribbon freeze hit"
             );
+        }
+    }
+
+    #[test]
+    fn leap22_validate_prompt_entry_rejection_and_clear() {
+        for theme in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let mut app = OfficeApp::new(theme, AppMode::Sheets, false);
+            app.sheet = Sheet::from_csv("t", "item,qty\na,5\nb,50\n");
+            app.activate("cell:B2");
+            app.extend_selection_to(CellAddr::parse("B3").unwrap());
+            app.activate("act:validate");
+            assert!(app.dv_prompt.is_some(), "{}", app.status);
+            app.type_text("whole between 1 10 msg:Qty_one_to_ten");
+            app.enter();
+            assert!(app.dv_prompt.is_none(), "{}", app.status);
+            assert_eq!(app.sheet.dv_rules.len(), 1);
+            assert!(app.status.contains("1 invalid cell(s)"), "{}", app.status);
+            // Stop rule rejects typed entry, edit stays up.
+            app.activate("cell:B2");
+            app.sheet_edit = Some("99".into());
+            app.enter();
+            assert_eq!(app.sheet.display(CellAddr::parse("B2").unwrap()), "5");
+            assert!(app.status.contains("Entry rejected"), "{}", app.status);
+            assert_eq!(app.sheet_edit.as_deref(), Some("99"));
+            // Valid entry commits.
+            app.sheet_edit = Some("7".into());
+            app.enter();
+            assert_eq!(app.sheet.display(CellAddr::parse("B2").unwrap()), "7");
+            // Clear validation over the selection.
+            app.activate("cell:B2");
+            app.extend_selection_to(CellAddr::parse("B3").unwrap());
+            app.activate("act:clear-validate");
+            assert!(app.sheet.dv_rules.is_empty(), "{}", app.status);
         }
     }
 }

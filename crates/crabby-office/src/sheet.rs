@@ -616,6 +616,7 @@ type SheetSnapshot = (
     Vec<(CellAddr, CellAddr)>,
     BTreeMap<String, NamedRange>,
     Vec<CfRule>,
+    Vec<DvRule>,
 );
 
 /// Largest rectangle copy/paste/fill will move, matching the
@@ -2348,6 +2349,418 @@ impl CfRule {
     }
 }
 
+// ---------------- data validation (Leap-22) ----------------
+
+/// What happens when an entered value breaks a validation
+/// rule (Excel error alert styles).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DvErrorStyle {
+    /// Reject the entry.
+    #[default]
+    Stop,
+    /// Accept, but warn (the UI surfaces the message).
+    Warning,
+    /// Accept with an informational note.
+    Information,
+}
+
+impl DvErrorStyle {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Warning => "warning",
+            Self::Information => "information",
+        }
+    }
+    pub fn from_token(text: &str) -> Option<Self> {
+        match text {
+            "stop" => Some(Self::Stop),
+            "warning" => Some(Self::Warning),
+            "information" => Some(Self::Information),
+            _ => None,
+        }
+    }
+}
+
+/// One validation condition. Operands are formula text
+/// evaluated relative to the rule's top-left, exactly like
+/// conditional-formatting operands (`$` axes stay fixed).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DvKind {
+    Whole {
+        op: CfOp,
+        formula1: String,
+        formula2: Option<String>,
+    },
+    Decimal {
+        op: CfOp,
+        formula1: String,
+        formula2: Option<String>,
+    },
+    /// Date serial comparison; ISO date text in a cell counts
+    /// as its serial (the sheet has no date cell type).
+    Date {
+        op: CfOp,
+        formula1: String,
+        formula2: Option<String>,
+    },
+    /// Time-of-day fraction comparison (`0.5` = noon);
+    /// `HH:MM` text in a cell counts as its fraction.
+    Time {
+        op: CfOp,
+        formula1: String,
+        formula2: Option<String>,
+    },
+    TextLength {
+        op: CfOp,
+        formula1: String,
+        formula2: Option<String>,
+    },
+    /// Fixed choice list (Excel's `"Red,Green,Blue"`).
+    List { items: Vec<String> },
+    /// Choices read live from a range on this sheet.
+    ListRange { lo: CellAddr, hi: CellAddr },
+    /// Custom formula that must evaluate truthy for the cell
+    /// (relative refs shift per cell, as in Excel).
+    Custom { formula: String },
+}
+
+impl DvKind {
+    pub fn type_token(&self) -> &'static str {
+        match self {
+            Self::Whole { .. } => "whole",
+            Self::Decimal { .. } => "decimal",
+            Self::Date { .. } => "date",
+            Self::Time { .. } => "time",
+            Self::TextLength { .. } => "textLength",
+            Self::List { .. } | Self::ListRange { .. } => "list",
+            Self::Custom { .. } => "custom",
+        }
+    }
+    fn label(&self) -> String {
+        let cmp = |what: &str, op: CfOp, f1: &str, f2: &Option<String>| match f2 {
+            Some(f2) => format!("{what} {} {f1} and {f2}", op.token()),
+            None => format!("{what} {} {f1}", op.token()),
+        };
+        match self {
+            Self::Whole {
+                op,
+                formula1,
+                formula2,
+            } => cmp("whole number", *op, formula1, formula2),
+            Self::Decimal {
+                op,
+                formula1,
+                formula2,
+            } => cmp("decimal", *op, formula1, formula2),
+            Self::Date {
+                op,
+                formula1,
+                formula2,
+            } => cmp("date", *op, formula1, formula2),
+            Self::Time {
+                op,
+                formula1,
+                formula2,
+            } => cmp("time", *op, formula1, formula2),
+            Self::TextLength {
+                op,
+                formula1,
+                formula2,
+            } => cmp("text length", *op, formula1, formula2),
+            Self::List { items } => format!("one of {}", items.join(", ")),
+            Self::ListRange { lo, hi } => {
+                format!("one of {}:{}", lo.name(), hi.name())
+            }
+            Self::Custom { formula } => format!("custom {formula}"),
+        }
+    }
+}
+
+/// One data-validation rule over an inclusive range.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DvRule {
+    pub lo: CellAddr,
+    pub hi: CellAddr,
+    pub kind: DvKind,
+    /// Blank cells pass (Excel default).
+    pub allow_blank: bool,
+    /// Show the in-cell dropdown for list rules. (OOXML stores
+    /// this inverted as `showDropDown`; the model keeps the
+    /// honest polarity and export/import flip it.)
+    pub show_dropdown: bool,
+    pub error_style: DvErrorStyle,
+    pub show_error: bool,
+    pub error_title: String,
+    pub error_message: String,
+    pub show_prompt: bool,
+    pub prompt_title: String,
+    pub prompt_message: String,
+}
+
+pub const MAX_DV_RULES: usize = 256;
+pub const MAX_DV_LIST_ITEMS: usize = 1_000;
+
+impl Default for DvRule {
+    fn default() -> Self {
+        Self {
+            lo: CellAddr::new(0, 0),
+            hi: CellAddr::new(0, 0),
+            kind: DvKind::Decimal {
+                op: CfOp::GreaterEqual,
+                formula1: "0".into(),
+                formula2: None,
+            },
+            allow_blank: true,
+            show_dropdown: true,
+            error_style: DvErrorStyle::Stop,
+            show_error: true,
+            error_title: String::new(),
+            error_message: String::new(),
+            show_prompt: false,
+            prompt_title: String::new(),
+            prompt_message: String::new(),
+        }
+    }
+}
+
+impl DvRule {
+    pub fn reference(&self) -> String {
+        if self.lo == self.hi {
+            self.lo.name()
+        } else {
+            format!("{}:{}", self.lo.name(), self.hi.name())
+        }
+    }
+    pub fn contains(&self, addr: CellAddr) -> bool {
+        addr.col >= self.lo.col
+            && addr.col <= self.hi.col
+            && addr.row >= self.lo.row
+            && addr.row <= self.hi.row
+    }
+    pub fn label(&self) -> String {
+        format!("{}: {}", self.reference(), self.kind.label())
+    }
+    /// Message shown when a value breaks this rule: the
+    /// author's error text when set, else the rule label.
+    pub fn violation_message(&self) -> String {
+        if !self.error_message.is_empty() {
+            self.error_message.clone()
+        } else if !self.error_title.is_empty() {
+            self.error_title.clone()
+        } else {
+            format!("value must be {}", self.kind.label())
+        }
+    }
+    fn shape_ok(&self) -> bool {
+        let text_ok = |t: &str| t.len() <= 1_024;
+        if !text_ok(&self.error_title)
+            || !text_ok(&self.error_message)
+            || !text_ok(&self.prompt_title)
+            || !text_ok(&self.prompt_message)
+        {
+            return false;
+        }
+        let operand_ok = |f1: &String, f2: &Option<String>, op: CfOp| {
+            !f1.is_empty()
+                && f1.len() <= 1_024
+                && match (op, f2) {
+                    (CfOp::Between | CfOp::NotBetween, Some(f2)) => {
+                        !f2.is_empty() && f2.len() <= 1_024
+                    }
+                    (CfOp::Between | CfOp::NotBetween, None) => false,
+                    _ => true,
+                }
+        };
+        match &self.kind {
+            DvKind::Whole {
+                op,
+                formula1,
+                formula2,
+            }
+            | DvKind::Decimal {
+                op,
+                formula1,
+                formula2,
+            }
+            | DvKind::Date {
+                op,
+                formula1,
+                formula2,
+            }
+            | DvKind::Time {
+                op,
+                formula1,
+                formula2,
+            }
+            | DvKind::TextLength {
+                op,
+                formula1,
+                formula2,
+            } => operand_ok(formula1, formula2, *op),
+            DvKind::List { items } => {
+                !items.is_empty()
+                    && items.len() <= MAX_DV_LIST_ITEMS
+                    && items.iter().all(|i| !i.is_empty() && i.len() <= 255)
+            }
+            DvKind::ListRange { lo, hi } => {
+                u64::from(hi.col.abs_diff(lo.col) + 1) * u64::from(hi.row.abs_diff(lo.row) + 1)
+                    <= MAX_CF_RANGE_CELLS
+            }
+            DvKind::Custom { formula } => !formula.is_empty() && formula.len() <= 4_096,
+        }
+    }
+
+    /// Prompt spelling (Data > Validate):
+    /// `whole between 1 10`, `decimal >0`, `decimal >=$B$1`,
+    /// `list:Red,Green,Blue`, `list:$F$1:$F$3`,
+    /// `date >=2026-01-01`, `time between 0.25 0.75`,
+    /// `textlen <=20`, `custom:$A1>0`, with option tokens
+    /// `no-blank`, `warn`, `info`, `no-dropdown`,
+    /// `msg:<text-without-spaces>`.
+    pub fn parse(text: &str, lo: CellAddr, hi: CellAddr) -> Option<Self> {
+        let mut rule = Self {
+            lo: CellAddr::new(lo.col.min(hi.col), lo.row.min(hi.row)),
+            hi: CellAddr::new(lo.col.max(hi.col), lo.row.max(hi.row)),
+            ..Self::default()
+        };
+        let mut words: Vec<&str> = Vec::new();
+        for word in text.split_whitespace() {
+            match word {
+                "no-blank" => rule.allow_blank = false,
+                "blank" => rule.allow_blank = true,
+                "warn" => rule.error_style = DvErrorStyle::Warning,
+                "info" => rule.error_style = DvErrorStyle::Information,
+                "stop" => rule.error_style = DvErrorStyle::Stop,
+                "no-dropdown" => rule.show_dropdown = false,
+                _ => {
+                    if let Some(msg) = word.strip_prefix("msg:") {
+                        rule.error_message = msg.replace('_', " ");
+                    } else {
+                        words.push(word);
+                    }
+                }
+            }
+        }
+        let first = *words.first()?;
+        let comparison = |words: &[&str]| -> Option<(CfOp, String, Option<String>)> {
+            // `between a b` / `notbetween a b` / `>a` / `>=a` ...
+            match words.first().copied() {
+                Some("between") | Some("notbetween") => Some((
+                    if words[0] == "between" {
+                        CfOp::Between
+                    } else {
+                        CfOp::NotBetween
+                    },
+                    words.get(1)?.to_string(),
+                    Some(words.get(2)?.to_string()),
+                )),
+                Some(word) => {
+                    let (op, operand) = [
+                        (">=", CfOp::GreaterEqual),
+                        ("<=", CfOp::LessEqual),
+                        ("<>", CfOp::NotEqual),
+                        (">", CfOp::GreaterThan),
+                        ("<", CfOp::LessThan),
+                        ("=", CfOp::Equal),
+                    ]
+                    .iter()
+                    .find_map(|(prefix, op)| word.strip_prefix(prefix).map(|rest| (*op, rest)))?;
+                    if operand.is_empty() {
+                        return None;
+                    }
+                    Some((op, operand.to_string(), None))
+                }
+                None => None,
+            }
+        };
+        rule.kind = if let Some(rest) = first.strip_prefix("list:") {
+            if rest.is_empty() {
+                return None;
+            }
+            // A range spelling (A1:B3, $ optional) is a list
+            // source; anything else is a comma list. A single
+            // ref is a one-cell source.
+            let cleaned: String = rest.chars().filter(|c| *c != '$').collect();
+            let range = cleaned
+                .split_once(':')
+                .and_then(|(a, b)| Some((CellAddr::parse(a)?, CellAddr::parse(b)?)));
+            match range {
+                Some((a, b)) if !rest.contains(',') => DvKind::ListRange {
+                    lo: CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+                    hi: CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+                },
+                _ => {
+                    // Join remaining words so `list:Red, Green`
+                    // still reads as two items.
+                    let joined = std::iter::once(rest)
+                        .chain(words[1..].iter().copied())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let items: Vec<String> = joined
+                        .split(',')
+                        .map(|i| i.trim().to_string())
+                        .filter(|i| !i.is_empty())
+                        .collect();
+                    if items.is_empty() {
+                        return None;
+                    }
+                    DvKind::List { items }
+                }
+            }
+        } else if let Some(rest) = first.strip_prefix("custom:") {
+            if rest.is_empty() {
+                return None;
+            }
+            let formula = std::iter::once(rest)
+                .chain(words[1..].iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ");
+            DvKind::Custom { formula }
+        } else {
+            let (op, formula1, formula2) = comparison(&words[1..])?;
+            match first.to_ascii_lowercase().as_str() {
+                "whole" => DvKind::Whole {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                "decimal" => DvKind::Decimal {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                "date" => DvKind::Date {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                "time" => DvKind::Time {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                "textlen" | "text-length" => DvKind::TextLength {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                _ => return None,
+            }
+        };
+        rule.shape_ok().then_some(rule)
+    }
+}
+
+/// A value breaking a validation rule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DvViolation {
+    pub addr: CellAddr,
+    pub rule_index: usize,
+    pub style: DvErrorStyle,
+    pub message: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
@@ -2365,6 +2778,8 @@ pub struct Sheet {
     pub filter: Option<AutoFilter>,
     /// Conditional-formatting rules, priority order (Leap-20).
     pub cf_rules: Vec<CfRule>,
+    /// Data-validation rules (Leap-22), in added order.
+    pub dv_rules: Vec<DvRule>,
     pub selected: CellAddr,
     pub dirty: bool,
     cache: HashMap<CellAddr, CellValue>,
@@ -2389,6 +2804,7 @@ impl Sheet {
             freeze: (0, 0),
             filter: None,
             cf_rules: Vec::new(),
+            dv_rules: Vec::new(),
             selected: CellAddr::new(0, 0),
             dirty: false,
             cache: HashMap::new(),
@@ -2403,6 +2819,7 @@ impl Sheet {
             self.merges.clone(),
             self.names.clone(),
             self.cf_rules.clone(),
+            self.dv_rules.clone(),
         ));
         if self.undo.len() > UNDO_CAP {
             self.undo.remove(0);
@@ -2415,12 +2832,13 @@ impl Sheet {
     }
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
-            Some((prev_cells, prev_merges, prev_names, prev_cf)) => {
+            Some((prev_cells, prev_merges, prev_names, prev_cf, prev_dv)) => {
                 let cur = (
                     std::mem::replace(&mut self.cells, prev_cells),
                     std::mem::replace(&mut self.merges, prev_merges),
                     std::mem::replace(&mut self.names, prev_names),
                     std::mem::replace(&mut self.cf_rules, prev_cf),
+                    std::mem::replace(&mut self.dv_rules, prev_dv),
                 );
                 self.redo.push(cur);
                 self.recalc();
@@ -2431,12 +2849,13 @@ impl Sheet {
     }
     pub fn redo(&mut self) -> bool {
         match self.redo.pop() {
-            Some((next_cells, next_merges, next_names, next_cf)) => {
+            Some((next_cells, next_merges, next_names, next_cf, next_dv)) => {
                 let cur = (
                     std::mem::replace(&mut self.cells, next_cells),
                     std::mem::replace(&mut self.merges, next_merges),
                     std::mem::replace(&mut self.names, next_names),
                     std::mem::replace(&mut self.cf_rules, next_cf),
+                    std::mem::replace(&mut self.dv_rules, next_dv),
                 );
                 self.undo.push(cur);
                 self.recalc();
@@ -2939,6 +3358,329 @@ impl Sheet {
             self.undo.pop();
         }
         removed
+    }
+    /// Add a data-validation rule (one undo step). Bounded
+    /// like CF: at most [`MAX_DV_RULES`] rules over at most
+    /// [`MAX_CF_RANGE_CELLS`] cells, shape-checked.
+    pub fn add_dv_rule(&mut self, mut rule: DvRule) -> bool {
+        let (lo, hi) = (
+            CellAddr::new(rule.lo.col.min(rule.hi.col), rule.lo.row.min(rule.hi.row)),
+            CellAddr::new(rule.lo.col.max(rule.hi.col), rule.lo.row.max(rule.hi.row)),
+        );
+        rule.lo = lo;
+        rule.hi = hi;
+        let cells = u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1);
+        if self.dv_rules.len() >= MAX_DV_RULES || cells > MAX_CF_RANGE_CELLS || !rule.shape_ok() {
+            return false;
+        }
+        self.checkpoint();
+        self.dv_rules.push(rule);
+        true
+    }
+    /// Record a rule without undo (import / own-format load).
+    pub(crate) fn add_dv_rule_quiet(&mut self, rule: DvRule) -> bool {
+        let cells = u64::from(rule.hi.col.abs_diff(rule.lo.col) + 1)
+            * u64::from(rule.hi.row.abs_diff(rule.lo.row) + 1);
+        if self.dv_rules.len() >= MAX_DV_RULES || cells > MAX_CF_RANGE_CELLS || !rule.shape_ok() {
+            return false;
+        }
+        self.dv_rules.push(rule);
+        true
+    }
+    pub fn remove_dv_rule(&mut self, index: usize) -> bool {
+        if index >= self.dv_rules.len() {
+            return false;
+        }
+        self.checkpoint();
+        self.dv_rules.remove(index);
+        true
+    }
+    /// Remove every validation rule intersecting `lo..=hi`;
+    /// returns how many (Excel's Clear All in the dialog).
+    pub fn clear_dv_rules_in(&mut self, lo: CellAddr, hi: CellAddr) -> usize {
+        let before = self.dv_rules.len();
+        if before == 0 {
+            return 0;
+        }
+        self.checkpoint();
+        self.dv_rules.retain(|r| {
+            r.hi.col < lo.col || r.lo.col > hi.col || r.hi.row < lo.row || r.lo.row > hi.row
+        });
+        let removed = before - self.dv_rules.len();
+        if removed == 0 {
+            self.undo.pop();
+        }
+        removed
+    }
+    /// Rules covering `addr`, in added order.
+    pub fn dv_rules_at(&self, addr: CellAddr) -> Vec<&DvRule> {
+        self.dv_rules.iter().filter(|r| r.contains(addr)).collect()
+    }
+    /// Evaluate a validation operand at `addr` (relative refs
+    /// shift from the rule's top-left, as for CF operands).
+    fn dv_operand(&self, rule: &DvRule, addr: CellAddr, text: &str) -> Option<CellValue> {
+        let shifted = translate_formula(
+            text,
+            i64::from(addr.col) - i64::from(rule.lo.col),
+            i64::from(addr.row) - i64::from(rule.lo.row),
+        );
+        match parse_formula(&shifted) {
+            Ok(expr) => {
+                let mut visiting = HashSet::new();
+                self.eval(&expr, &mut visiting).ok()
+            }
+            Err(_) => Some(CellValue::Text(text.to_string())),
+        }
+    }
+    fn dv_number(&self, rule: &DvRule, addr: CellAddr, text: &str) -> Option<f64> {
+        match self.dv_operand(rule, addr, text)? {
+            CellValue::Number(n) if n.is_finite() => Some(n),
+            CellValue::Text(t) => t.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+            _ => None,
+        }
+    }
+    /// Does `value` satisfy `rule` at `addr`? Blank handling
+    /// is the caller's (`allow_blank`); an error value never
+    /// satisfies a rule, and an operand that cannot evaluate
+    /// makes the rule unsatisfiable rather than silently
+    /// passing (lint names such rules).
+    pub fn dv_satisfied(&self, rule: &DvRule, addr: CellAddr, value: &CellValue) -> bool {
+        if matches!(value, CellValue::Error(_)) {
+            return false;
+        }
+        let cmp = |op: CfOp, f1: &str, f2: &Option<String>, x: f64| -> bool {
+            let Some(a) = self.dv_number(rule, addr, f1) else {
+                return false;
+            };
+            let b = match f2 {
+                Some(f2) => match self.dv_number(rule, addr, f2) {
+                    Some(b) => Some(b),
+                    None => return false,
+                },
+                None => None,
+            };
+            op.test(x, a, b)
+        };
+        match &rule.kind {
+            DvKind::Whole {
+                op,
+                formula1,
+                formula2,
+            } => match value {
+                CellValue::Number(n) => {
+                    n.is_finite() && n.fract() == 0.0 && cmp(*op, formula1, formula2, *n)
+                }
+                _ => false,
+            },
+            DvKind::Decimal {
+                op,
+                formula1,
+                formula2,
+            } => match value {
+                CellValue::Number(n) => n.is_finite() && cmp(*op, formula1, formula2, *n),
+                _ => false,
+            },
+            DvKind::Date {
+                op,
+                formula1,
+                formula2,
+            } => {
+                // Operand may be an ISO date; convert both sides
+                // to serials. Cell side: serial number or ISO
+                // text (no date cell type in this sheet).
+                let serial = |v: &CellValue| -> Option<f64> {
+                    cell_serial_day(v).map(|s| s as f64).or(match v {
+                        CellValue::Number(n) if n.is_finite() => Some(*n),
+                        _ => None,
+                    })
+                };
+                let Some(x) = serial(value) else { return false };
+                // An ISO operand is a date, not arithmetic:
+                // `2026-01-01` must not evaluate as 2026-1-1.
+                let operand_serial = |text: &str| -> Option<f64> {
+                    cell_serial_day(&CellValue::Text(text.trim().to_string()))
+                        .map(|s| s as f64)
+                        .or_else(|| self.dv_operand(rule, addr, text).and_then(|v| serial(&v)))
+                };
+                let Some(a) = operand_serial(formula1) else {
+                    return false;
+                };
+                let b = match formula2 {
+                    Some(f2) => match operand_serial(f2) {
+                        Some(b) => Some(b),
+                        None => return false,
+                    },
+                    None => None,
+                };
+                op.test(x, a, b)
+            }
+            DvKind::Time {
+                op,
+                formula1,
+                formula2,
+            } => {
+                let fraction = |v: &CellValue| -> Option<f64> {
+                    match v {
+                        CellValue::Number(n) if n.is_finite() => Some(n.fract().abs()),
+                        CellValue::Text(t) => {
+                            let (h, m) = t.trim().split_once(':')?;
+                            let h: f64 = h.parse().ok()?;
+                            let m: f64 = m.parse().ok()?;
+                            ((0.0..24.0).contains(&h) && (0.0..60.0).contains(&m))
+                                .then_some((h * 60.0 + m) / 1440.0)
+                        }
+                        _ => None,
+                    }
+                };
+                let Some(x) = fraction(value) else {
+                    return false;
+                };
+                let Some(a) = self
+                    .dv_operand(rule, addr, formula1)
+                    .and_then(|v| fraction(&v))
+                else {
+                    return false;
+                };
+                let b = match formula2 {
+                    Some(f2) => match self.dv_operand(rule, addr, f2).and_then(|v| fraction(&v)) {
+                        Some(b) => Some(b),
+                        None => return false,
+                    },
+                    None => None,
+                };
+                op.test(x, a, b)
+            }
+            DvKind::TextLength {
+                op,
+                formula1,
+                formula2,
+            } => {
+                let len = value.display().chars().count() as f64;
+                cmp(*op, formula1, formula2, len)
+            }
+            DvKind::List { items } => {
+                let shown = value.display();
+                items.iter().any(|i| i.eq_ignore_ascii_case(&shown))
+            }
+            DvKind::ListRange { lo, hi } => {
+                let shown = value.display();
+                (lo.row..=hi.row).any(|row| {
+                    (lo.col..=hi.col).any(|col| {
+                        let cell = self.value(CellAddr::new(col, row));
+                        !matches!(cell, CellValue::Empty)
+                            && cell.display().eq_ignore_ascii_case(&shown)
+                    })
+                })
+            }
+            DvKind::Custom { formula } => {
+                let shifted = translate_formula(
+                    formula,
+                    i64::from(addr.col) - i64::from(rule.lo.col),
+                    i64::from(addr.row) - i64::from(rule.lo.row),
+                );
+                match parse_formula(&shifted) {
+                    Ok(expr) => {
+                        let mut visiting = HashSet::new();
+                        self.eval(&expr, &mut visiting)
+                            .is_ok_and(|v| v.truthy().unwrap_or(false))
+                    }
+                    Err(_) => false,
+                }
+            }
+        }
+    }
+    /// First violation of any rule covering `addr` for
+    /// `value` (the cell's current value when `None`).
+    pub fn dv_violation(&self, addr: CellAddr, value: Option<&CellValue>) -> Option<DvViolation> {
+        let current;
+        let value = match value {
+            Some(v) => v,
+            None => {
+                current = self.value(addr);
+                &current
+            }
+        };
+        for (index, rule) in self.dv_rules.iter().enumerate() {
+            if !rule.contains(addr) {
+                continue;
+            }
+            if matches!(value, CellValue::Empty) {
+                if rule.allow_blank {
+                    continue;
+                }
+                return Some(DvViolation {
+                    addr,
+                    rule_index: index,
+                    style: rule.error_style,
+                    message: rule.violation_message(),
+                });
+            }
+            if !self.dv_satisfied(rule, addr, value) {
+                return Some(DvViolation {
+                    addr,
+                    rule_index: index,
+                    style: rule.error_style,
+                    message: rule.violation_message(),
+                });
+            }
+        }
+        None
+    }
+    /// Would entering `input` at `addr` break a rule? Literal
+    /// input is judged as its literal value; formula input is
+    /// not judged here (Excel validates typed entry, not
+    /// formula results — `invalid_cells` circles those).
+    pub fn dv_check_input(&self, addr: CellAddr, input: &str) -> Option<DvViolation> {
+        if input.trim_start().starts_with('=') {
+            return None;
+        }
+        let value = literal_value(input);
+        self.dv_violation(addr, Some(&value))
+    }
+    /// Cells inside validation ranges whose current value
+    /// breaks a rule (Excel's Circle Invalid Data): at most
+    /// `limit` addresses plus the exact total. Only non-empty
+    /// cells are scanned unless a rule forbids blanks, in
+    /// which case its whole range is scanned (bounded by the
+    /// rule range cap).
+    pub fn dv_invalid_cells(&self, limit: usize) -> (Vec<CellAddr>, usize) {
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        let mut seen: HashSet<CellAddr> = HashSet::new();
+        for rule in &self.dv_rules {
+            if rule.allow_blank {
+                for addr in self.cells.keys() {
+                    if !rule.contains(*addr) || seen.contains(addr) {
+                        continue;
+                    }
+                    if self.dv_violation(*addr, None).is_some() {
+                        seen.insert(*addr);
+                        total += 1;
+                        if out.len() < limit {
+                            out.push(*addr);
+                        }
+                    }
+                }
+            } else {
+                for row in rule.lo.row..=rule.hi.row {
+                    for col in rule.lo.col..=rule.hi.col {
+                        let addr = CellAddr::new(col, row);
+                        if seen.contains(&addr) {
+                            continue;
+                        }
+                        if self.dv_violation(addr, None).is_some() {
+                            seen.insert(addr);
+                            total += 1;
+                            if out.len() < limit {
+                                out.push(addr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|a| (a.row, a.col));
+        (out, total)
     }
     /// Numeric values inside a rule range (finite only).
     fn cf_numbers(&self, rule: &CfRule) -> Vec<f64> {
@@ -3815,6 +4557,23 @@ impl Sheet {
                 _ => {}
             }
         }
+        for rule in &mut self.dv_rules {
+            if rule.lo.row >= at {
+                rule.lo.row += 1;
+            }
+            if rule.hi.row >= at {
+                rule.hi.row += 1;
+            }
+            dv_shift_kind(&mut rule.kind, |text| shift_formula_refs(text, 0, at, 1));
+            if let DvKind::ListRange { lo, hi } = &mut rule.kind {
+                if lo.row >= at {
+                    lo.row += 1;
+                }
+                if hi.row >= at {
+                    hi.row += 1;
+                }
+            }
+        }
         self.recalc();
     }
     /// Delete row `at`, shifting cells up. Formula refs below the
@@ -3911,6 +4670,37 @@ impl Sheet {
                     }
                 }
                 _ => {}
+            }
+            true
+        });
+        self.dv_rules.retain_mut(|rule| {
+            if rule.lo.row == at && rule.hi.row == at {
+                return false;
+            }
+            if rule.lo.row > at {
+                rule.lo.row -= 1;
+            }
+            if rule.hi.row >= at && rule.hi.row > rule.lo.row {
+                rule.hi.row -= 1;
+            }
+            dv_shift_kind(&mut rule.kind, |text| {
+                rewrite_refs(text, |a, other| {
+                    if a.row < at || (a.row == at && other.is_some_and(|o| o.row != at)) {
+                        Some(a)
+                    } else if a.row == at {
+                        None
+                    } else {
+                        Some(CellAddr::new(a.col, a.row - 1))
+                    }
+                })
+            });
+            if let DvKind::ListRange { lo, hi } = &mut rule.kind {
+                if lo.row > at {
+                    lo.row -= 1;
+                }
+                if hi.row >= at && hi.row > lo.row {
+                    hi.row -= 1;
+                }
             }
             true
         });
@@ -4015,6 +4805,37 @@ impl Sheet {
             true
         });
         self.col_widths.remove(&at);
+        self.dv_rules.retain_mut(|rule| {
+            if rule.lo.col == at && rule.hi.col == at {
+                return false;
+            }
+            if rule.lo.col > at {
+                rule.lo.col -= 1;
+            }
+            if rule.hi.col >= at && rule.hi.col > rule.lo.col {
+                rule.hi.col -= 1;
+            }
+            dv_shift_kind(&mut rule.kind, |text| {
+                rewrite_refs(text, |a, other| {
+                    if a.col < at || (a.col == at && other.is_some_and(|o| o.col != at)) {
+                        Some(a)
+                    } else if a.col == at {
+                        None
+                    } else {
+                        Some(CellAddr::new(a.col - 1, a.row))
+                    }
+                })
+            });
+            if let DvKind::ListRange { lo, hi } = &mut rule.kind {
+                if lo.col > at {
+                    lo.col -= 1;
+                }
+                if hi.col >= at && hi.col > lo.col {
+                    hi.col -= 1;
+                }
+            }
+            true
+        });
         if self.selected.col > at {
             self.selected.col -= 1;
         }
@@ -6745,6 +7566,76 @@ impl Sheet {
             out.push_str(&line);
             out.push('\n');
         }
+        for rule in &self.dv_rules {
+            let mut line = format!(
+                "dv|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                rule.lo.col,
+                rule.lo.row,
+                rule.hi.col,
+                rule.hi.row,
+                rule.allow_blank as u8,
+                rule.show_dropdown as u8,
+                rule.error_style.token(),
+                rule.show_error as u8,
+                rule.show_prompt as u8,
+                esc(&rule.error_title),
+                esc(&rule.error_message),
+                esc(&rule.prompt_title),
+                esc(&rule.prompt_message),
+            );
+            let cmp = |line: &mut String, name: &str, op: CfOp, f1: &str, f2: &Option<String>| {
+                line.push_str(&format!(
+                    "|{name}|{}|{}|{}",
+                    op.token(),
+                    esc(f1),
+                    esc(f2.as_deref().unwrap_or_default())
+                ));
+            };
+            match &rule.kind {
+                DvKind::Whole {
+                    op,
+                    formula1,
+                    formula2,
+                } => cmp(&mut line, "whole", *op, formula1, formula2),
+                DvKind::Decimal {
+                    op,
+                    formula1,
+                    formula2,
+                } => cmp(&mut line, "decimal", *op, formula1, formula2),
+                DvKind::Date {
+                    op,
+                    formula1,
+                    formula2,
+                } => cmp(&mut line, "date", *op, formula1, formula2),
+                DvKind::Time {
+                    op,
+                    formula1,
+                    formula2,
+                } => cmp(&mut line, "time", *op, formula1, formula2),
+                DvKind::TextLength {
+                    op,
+                    formula1,
+                    formula2,
+                } => cmp(&mut line, "textLength", *op, formula1, formula2),
+                DvKind::List { items } => {
+                    line.push_str("|list");
+                    for item in items {
+                        line.push_str(&format!("|{}", esc(item)));
+                    }
+                }
+                DvKind::ListRange { lo, hi } => {
+                    line.push_str(&format!(
+                        "|listrange|{}|{}|{}|{}",
+                        lo.col, lo.row, hi.col, hi.row
+                    ));
+                }
+                DvKind::Custom { formula } => {
+                    line.push_str(&format!("|custom|{}", esc(formula)));
+                }
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
         out
     }
     pub fn from_own_format(s: &str) -> Result<Self, String> {
@@ -7051,6 +7942,89 @@ impl Sheet {
                                     italic: opt_bool(9),
                                 },
                                 stop_if_true: f.get(5).map(|v| v == "1").unwrap_or(false),
+                            });
+                        }
+                    }
+                }
+                Some("dv") => {
+                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
+                    let flag =
+                        |i: usize, default: bool| f.get(i).map(|v| v == "1").unwrap_or(default);
+                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
+                        let cmp = |make: fn(CfOp, String, Option<String>) -> DvKind| {
+                            f.get(15).and_then(|t| CfOp::from_token(t)).map(|op| {
+                                make(
+                                    op,
+                                    f.get(16).cloned().unwrap_or_default(),
+                                    f.get(17).filter(|v| !v.is_empty()).cloned(),
+                                )
+                            })
+                        };
+                        let kind = match f.get(14).map(|v| v.as_str()) {
+                            Some("whole") => cmp(|op, formula1, formula2| DvKind::Whole {
+                                op,
+                                formula1,
+                                formula2,
+                            }),
+                            Some("decimal") => cmp(|op, formula1, formula2| DvKind::Decimal {
+                                op,
+                                formula1,
+                                formula2,
+                            }),
+                            Some("date") => cmp(|op, formula1, formula2| DvKind::Date {
+                                op,
+                                formula1,
+                                formula2,
+                            }),
+                            Some("time") => cmp(|op, formula1, formula2| DvKind::Time {
+                                op,
+                                formula1,
+                                formula2,
+                            }),
+                            Some("textLength") => {
+                                cmp(|op, formula1, formula2| DvKind::TextLength {
+                                    op,
+                                    formula1,
+                                    formula2,
+                                })
+                            }
+                            Some("list") => {
+                                let items: Vec<String> = f.iter().skip(15).cloned().collect();
+                                (!items.is_empty()).then_some(DvKind::List { items })
+                            }
+                            Some("listrange") => match (n(15), n(16), n(17), n(18)) {
+                                (Some(a), Some(b), Some(c), Some(d)) => Some(DvKind::ListRange {
+                                    lo: CellAddr::new(a.min(c), b.min(d)),
+                                    hi: CellAddr::new(a.max(c), b.max(d)),
+                                }),
+                                _ => None,
+                            },
+                            Some("custom") => {
+                                f.get(15)
+                                    .filter(|v| !v.is_empty())
+                                    .map(|formula| DvKind::Custom {
+                                        formula: formula.clone(),
+                                    })
+                            }
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            sheet.add_dv_rule_quiet(DvRule {
+                                lo: CellAddr::new(c1.min(c2), r1.min(r2)),
+                                hi: CellAddr::new(c1.max(c2), r1.max(r2)),
+                                kind,
+                                allow_blank: flag(5, true),
+                                show_dropdown: flag(6, true),
+                                error_style: f
+                                    .get(7)
+                                    .and_then(|t| DvErrorStyle::from_token(t))
+                                    .unwrap_or_default(),
+                                show_error: flag(8, true),
+                                show_prompt: flag(9, false),
+                                error_title: f.get(10).cloned().unwrap_or_default(),
+                                error_message: f.get(11).cloned().unwrap_or_default(),
+                                prompt_title: f.get(12).cloned().unwrap_or_default(),
+                                prompt_message: f.get(13).cloned().unwrap_or_default(),
                             });
                         }
                     }
@@ -8491,6 +9465,36 @@ fn rename_in_formula(formula: &str, old: &str, new: &str) -> String {
 /// `#REF!` (a range with either endpoint off-grid collapses
 /// to one `#REF!`). Function names, defined names, booleans
 /// and string literals are copied verbatim.
+
+/// Rewrite every formula operand inside a validation kind
+/// (row/column insert/delete), mirroring CF operand shifting.
+fn dv_shift_kind(kind: &mut DvKind, mut shift: impl FnMut(&str) -> String) {
+    match kind {
+        DvKind::Whole {
+            formula1, formula2, ..
+        }
+        | DvKind::Decimal {
+            formula1, formula2, ..
+        }
+        | DvKind::Date {
+            formula1, formula2, ..
+        }
+        | DvKind::Time {
+            formula1, formula2, ..
+        }
+        | DvKind::TextLength {
+            formula1, formula2, ..
+        } => {
+            *formula1 = shift(formula1);
+            if let Some(f2) = formula2 {
+                *f2 = shift(f2);
+            }
+        }
+        DvKind::Custom { formula } => *formula = shift(formula),
+        DvKind::List { .. } | DvKind::ListRange { .. } => {}
+    }
+}
+
 fn translate_formula(formula: &str, dcol: i64, drow: i64) -> String {
     enum Part {
         Text(String),
@@ -10727,5 +11731,107 @@ mod tests {
             assert_eq!(CfThreshold::decode(&th.encode()), Some(th));
         }
         assert!(CfThreshold::decode("percent:101").is_none());
+    }
+
+    #[test]
+    fn leap22_data_validation_kinds_and_entry_check() {
+        let mut sheet = Sheet::new("Data");
+        let a1 = CellAddr::parse("A1").unwrap();
+        let a3 = CellAddr::parse("A3").unwrap();
+        assert!(sheet.add_dv_rule(DvRule::parse("whole between 1 10", a1, a3).unwrap()));
+        sheet.set(a1, "5");
+        sheet.set(CellAddr::parse("A2").unwrap(), "11");
+        sheet.set(a3, "2.5");
+        // A2 out of range, A3 not whole.
+        let (invalid, total) = sheet.dv_invalid_cells(10);
+        assert_eq!(total, 2);
+        assert_eq!(invalid.len(), 2);
+        // Entry check: literal judged, formula not, blank passes.
+        assert!(sheet.dv_check_input(a1, "7").is_none());
+        assert!(sheet.dv_check_input(a1, "70").is_some());
+        assert!(sheet.dv_check_input(a1, "=70").is_none());
+        assert!(sheet.dv_check_input(a1, "").is_none());
+        assert!(sheet.dv_check_input(a1, "text").is_some());
+
+        // List + no-blank + warning style.
+        let b1 = CellAddr::parse("B1").unwrap();
+        let rule = DvRule::parse(
+            "list:Red,Green,Blue no-blank warn msg:Pick_a_colour",
+            b1,
+            b1,
+        )
+        .unwrap();
+        assert_eq!(rule.error_style, DvErrorStyle::Warning);
+        assert_eq!(rule.error_message, "Pick a colour");
+        assert!(sheet.add_dv_rule(rule));
+        assert!(sheet.dv_check_input(b1, "green").is_none());
+        assert!(sheet.dv_check_input(b1, "Purple").is_some());
+        assert!(
+            sheet.dv_check_input(b1, "").is_some(),
+            "no-blank rejects blank"
+        );
+
+        // List range source, date, text length, custom.
+        sheet.set(CellAddr::parse("F1").unwrap(), "North");
+        sheet.set(CellAddr::parse("F2").unwrap(), "South");
+        let c1 = CellAddr::parse("C1").unwrap();
+        assert!(sheet.add_dv_rule(DvRule::parse("list:$F$1:$F$2", c1, c1).unwrap()));
+        assert!(sheet.dv_check_input(c1, "South").is_none());
+        assert!(sheet.dv_check_input(c1, "East").is_some());
+        let d1 = CellAddr::parse("D1").unwrap();
+        assert!(sheet.add_dv_rule(DvRule::parse("date >=2026-01-01", d1, d1).unwrap()));
+        assert!(sheet.dv_check_input(d1, "2026-12-18").is_none());
+        assert!(sheet.dv_check_input(d1, "2025-12-31").is_some());
+        let e1 = CellAddr::parse("E1").unwrap();
+        assert!(sheet.add_dv_rule(DvRule::parse("textlen <=3", e1, e1).unwrap()));
+        assert!(sheet.dv_check_input(e1, "abc").is_none());
+        assert!(sheet.dv_check_input(e1, "abcd").is_some());
+        let g1 = CellAddr::parse("G1").unwrap();
+        assert!(sheet.add_dv_rule(DvRule::parse("custom:$A1>0", g1, g1).unwrap()));
+        assert!(sheet
+            .dv_violation(g1, Some(&CellValue::Number(1.0)))
+            .is_none());
+        // Bad prompts refuse.
+        assert!(DvRule::parse("whole between 1", a1, a1).is_none());
+        assert!(DvRule::parse("bogus >1", a1, a1).is_none());
+        assert!(DvRule::parse("list:", a1, a1).is_none());
+    }
+
+    #[test]
+    fn leap22_dv_own_format_undo_and_row_shift() {
+        let mut sheet = Sheet::new("Data");
+        let a2 = CellAddr::parse("A2").unwrap();
+        let a4 = CellAddr::parse("A4").unwrap();
+        assert!(sheet.add_dv_rule(
+            DvRule::parse("decimal >0 no-blank info msg:Positive_only", a2, a4).unwrap()
+        ));
+        assert!(sheet.add_dv_rule(
+            DvRule::parse(
+                "list:Yes,No",
+                CellAddr::parse("B2").unwrap(),
+                CellAddr::parse("B2").unwrap()
+            )
+            .unwrap()
+        ));
+        let back = Sheet::from_own_format(&sheet.to_own_format()).unwrap();
+        assert_eq!(back.dv_rules, sheet.dv_rules);
+        // Undo removes the last rule, redo restores it.
+        assert!(sheet.undo());
+        assert_eq!(sheet.dv_rules.len(), 1);
+        assert!(sheet.redo());
+        assert_eq!(sheet.dv_rules.len(), 2);
+        // Insert row above shifts rule ranges.
+        sheet.insert_row(0);
+        assert_eq!(sheet.dv_rules[0].lo, CellAddr::parse("A3").unwrap());
+        assert_eq!(sheet.dv_rules[0].hi, CellAddr::parse("A5").unwrap());
+        // Delete the rule's only row removes a single-row rule.
+        sheet.delete_row(2);
+        assert_eq!(sheet.dv_rules.len(), 1, "{:?}", sheet.dv_rules);
+        // Clear intersecting.
+        assert_eq!(
+            sheet.clear_dv_rules_in(CellAddr::new(0, 0), CellAddr::new(9, 9)),
+            1
+        );
+        assert!(sheet.dv_rules.is_empty());
     }
 }

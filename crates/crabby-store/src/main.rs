@@ -2463,6 +2463,42 @@ impl App {
     }
 
     fn uninstall(&mut self, app_id: &str) {
+        // Leap-22: with a verified manifest, never strand an
+        // installed dependent that requires this app. The
+        // refusal names the dependents; removing the set is
+        // the batch surface (agent/CLI plan), not a silent
+        // cascade from one button.
+        if let Some(manifest) = &self.remote_manifest {
+            let installed: Vec<(String, Version)> = self
+                .state
+                .installed
+                .iter()
+                .map(|(id, v)| (id.clone(), v.clone()))
+                .collect();
+            let plan = plan_uninstall(
+                &[app_id.to_string()],
+                &installed,
+                &relations_from_manifest(manifest),
+                &ranged_relations_from_manifest(manifest),
+                &UninstallPolicy::default(),
+            );
+            let blockers: Vec<&String> = plan
+                .blockers
+                .iter()
+                .filter(|b| b.contains("requires"))
+                .collect();
+            if !blockers.is_empty() {
+                self.status = format!(
+                    "Uninstall refused: {}",
+                    blockers
+                        .iter()
+                        .map(|b| b.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
+                return;
+            }
+        }
         self.library_audit = None;
         self.reclaim_armed = false;
         let version = self.store.state(app_id).installed_version().cloned();
@@ -4463,6 +4499,20 @@ Usage:
                --budget-bytes drops optional then
                recommended; plan only, exits nonzero when
                blocked)
+  crabby-store --uninstall-plan --request <app-id> ...
+               [--cascade-dependents] [--remove-orphans]
+               [--depends <app>:<dependency>[@<min-version>] ...]
+               [--range-depends <app>:<dependency>:<kind>:<range> ...]
+               [--manifest-file <signed manifest> --pubkey <64 hex>]
+               [--installed <app-id>=<version> ...]
+               (Leap-22 dependency-aware removal plan,
+               dependents first; installed dependents block
+               unless --cascade-dependents, orphaned
+               dependencies are named and only removed with
+               --remove-orphans, recommended/optional losses
+               warn; signed relations from the verified
+               manifest always apply; plan only, exits
+               nonzero when blocked)
   crabby-store --offline-bundle --request <app-id> ...
                --manifest-file <signed manifest> --pubkey <64 hex>
                [--depends <app>:<dependency>[@<min-version>] ...]
@@ -5236,6 +5286,74 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 if !report.complete {
                     return Err("bundle contents do not exactly match the plan".into());
                 }
+            }
+            return Ok(());
+        }
+        if has("--uninstall-plan") {
+            // Leap-22: dependency-aware removal plan. Signed
+            // relations from the verified manifest (when
+            // given) always apply; caller --depends/
+            // --range-depends may add/tighten. Plan only:
+            // removes nothing, exits nonzero when blocked.
+            let mut requested: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                if args[i] == "--request" {
+                    let id = args.get(i + 1).ok_or("--request needs an app id")?;
+                    if id.is_empty() || id.chars().count() > 128 {
+                        return Err(format!("bad --request app id {id:?}"));
+                    }
+                    requested.push(id.clone());
+                    i += 1;
+                }
+                i += 1;
+            }
+            if requested.is_empty() {
+                return Err("--uninstall-plan needs at least one --request <app-id>".into());
+            }
+            let caller_relations = parse_relation_specs(args)?;
+            let manifest = match arg_value(args, "--manifest-file") {
+                Some(path) => Some(
+                    load_signed_manifest_file(std::path::Path::new(path), &cli_pubkey(args)?)
+                        .map_err(|e| e.to_string())?,
+                ),
+                None => None,
+            };
+            if manifest.is_none() {
+                println!(
+                    "no signed manifest given: signed relations are unknown, only caller --depends/--range-depends apply"
+                );
+            }
+            let relations = merge_relations(
+                &manifest
+                    .as_ref()
+                    .map(relations_from_manifest)
+                    .unwrap_or_default(),
+                &caller_relations,
+            );
+            let (caller_ranged, _) = parse_ranged_specs(args)?;
+            let ranged = merge_ranged_relations(
+                &manifest
+                    .as_ref()
+                    .map(ranged_relations_from_manifest)
+                    .unwrap_or_default(),
+                &caller_ranged,
+            );
+            let policy = UninstallPolicy {
+                cascade_dependents: has("--cascade-dependents"),
+                remove_orphans: has("--remove-orphans"),
+            };
+            let plan = plan_uninstall(
+                &requested,
+                &installed_set(args)?,
+                &relations,
+                &ranged,
+                &policy,
+            );
+            print!("{}", plan.report_text());
+            println!("plan only: nothing was removed");
+            if !plan.can_proceed() {
+                return Err(format!("uninstall blocked: {}", plan.summary()));
             }
             return Ok(());
         }
