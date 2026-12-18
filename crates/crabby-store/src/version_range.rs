@@ -36,14 +36,18 @@
 //!
 //! Nothing here fetches, downloads or installs; the signed
 //! manifest remains the trust root and callers must only feed
-//! offers from a signature-verified manifest. Ranges are not
-//! (yet) signed manifest lines — a publisher-declared range
-//! would need a new signed line kind, which is host/manifest
-//! work, not something this planner can bless on its own.
+//! offers from a signature-verified manifest. Leap-19 adds
+//! the signed line kind this planner was missing:
+//! `range-depends: <app>|<dependency>|<kind>|<range>` inside
+//! the signed canonical bytes (see [`SignedRangeRelation`]
+//! and [`VersionRange::signed_text`]), so a publisher-declared
+//! required/recommended/optional range is tamper-evident and
+//! stripping or weakening it breaks the signature, exactly
+//! like the Leap-8 `depends:`/`conflicts:` lines.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::Version;
+use crate::{Manifest, ManifestEntry, Version};
 
 /// Longest range text accepted.
 pub const MAX_RANGE_TEXT_LEN: usize = 512;
@@ -397,6 +401,43 @@ impl VersionRange {
         })
     }
 
+    /// Signed-manifest encoding (Leap-19): comparators joined
+    /// by `,`, alternatives by `;`, `*` for any — no `|`, no
+    /// spaces, so it fits one `range-depends:` field and the
+    /// bytes a human audits are the bytes the signature
+    /// covers. E.g. `>=1.2.0,<2.0.0;=3.0.0`.
+    pub fn signed_text(&self) -> String {
+        self.alternatives
+            .iter()
+            .map(|set| {
+                if set.is_empty() {
+                    "*".to_string()
+                } else {
+                    set.iter()
+                        .map(|c| format!("{}{}", c.op.label(), c.version.raw))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+    /// Parse the signed encoding strictly: the text must
+    /// already be canonical (`signed_text()` of the parsed
+    /// range equals the input), so `^1.2.3`, `>= 1.2`, or
+    /// reordered-but-equivalent spellings in a signed line
+    /// are refused instead of silently re-canonicalised.
+    pub fn parse_signed_text(text: &str) -> Option<Self> {
+        if text.is_empty()
+            || text.len() > MAX_RANGE_TEXT_LEN
+            || text.chars().any(|c| c.is_whitespace() || c == '|')
+        {
+            return None;
+        }
+        let display = text.replace(';', " || ").replace(',', " ");
+        let range = Self::parse(&display)?;
+        (range.signed_text() == text).then_some(range)
+    }
     /// Canonical comparator text, e.g. `>=1.2.0 <2.0.0 || =3.0.0`.
     pub fn canonical(&self) -> String {
         self.alternatives
@@ -429,6 +470,18 @@ pub enum RelationKind {
 }
 
 impl RelationKind {
+    /// Signed-line token (same spelling as the label).
+    pub fn token(self) -> &'static str {
+        self.label()
+    }
+    pub fn from_token(text: &str) -> Option<Self> {
+        match text {
+            "required" => Some(Self::Required),
+            "recommended" => Some(Self::Recommended),
+            "optional" => Some(Self::Optional),
+            _ => None,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             RelationKind::Required => "required",
@@ -446,6 +499,119 @@ pub struct RangedRelation {
     /// Range text as declared; parsed by the planner so a
     /// malformed range is a named blocker/skip, not a panic.
     pub range: String,
+}
+
+/// One publisher-signed ranged relation (Leap-19), as
+/// carried on a manifest entry: `range` is the canonical
+/// signed encoding ([`VersionRange::signed_text`]), validated
+/// at manifest parse/sign time. The owning app is the entry
+/// it sits on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedRangeRelation {
+    pub dependency: String,
+    pub kind: RelationKind,
+    pub range: String,
+}
+
+impl SignedRangeRelation {
+    /// Build from a human range (`^1.2.3`), storing the
+    /// canonical signed encoding. `None` for a bad range.
+    pub fn new(dependency: impl Into<String>, kind: RelationKind, range: &str) -> Option<Self> {
+        let parsed = VersionRange::parse(range)?;
+        Some(Self {
+            dependency: dependency.into(),
+            kind,
+            range: parsed.signed_text(),
+        })
+    }
+    pub fn parsed_range(&self) -> Option<VersionRange> {
+        VersionRange::parse_signed_text(&self.range)
+    }
+    /// Display form, e.g. `required com.example.runtime >=1.2.0 <2.0.0`.
+    pub fn label(&self) -> String {
+        let range = self
+            .parsed_range()
+            .map(|r| r.canonical())
+            .unwrap_or_else(|| self.range.clone());
+        format!("{} {} {}", self.kind.label(), self.dependency, range)
+    }
+}
+
+/// Every ranged relation a signature-verified manifest
+/// declares (Leap-19): Leap-8 `depends:` minimums become
+/// required `>=min` (or `*`) relations and signed
+/// `range-depends:` lines keep their kind, ready for
+/// [`plan_optional`]. Conflicts are not ranged relations and
+/// stay with the deps planner / offer rows. The caller must
+/// have verified the signature first.
+pub fn ranged_relations_from_manifest(manifest: &Manifest) -> Vec<RangedRelation> {
+    let mut out = Vec::new();
+    for entry in &manifest.entries {
+        for dep in &entry.depends_on {
+            out.push(RangedRelation {
+                app_id: entry.app_id.clone(),
+                dependency: dep.app_id.clone(),
+                kind: RelationKind::Required,
+                range: match &dep.min_version {
+                    Some(min) => format!(">={}", min.raw),
+                    None => "*".into(),
+                },
+            });
+        }
+        for rel in &entry.range_relations {
+            out.push(RangedRelation {
+                app_id: entry.app_id.clone(),
+                dependency: rel.dependency.clone(),
+                kind: rel.kind,
+                range: rel
+                    .parsed_range()
+                    .map(|r| r.canonical())
+                    .unwrap_or_else(|| rel.range.clone()),
+            });
+        }
+    }
+    out
+}
+
+/// Why installing `entry` alone would violate its signed
+/// *required* ranged relations against the installed set
+/// (Leap-19 single-app gate, companion to
+/// `deps::signed_install_blockers`). Recommended/optional
+/// relations never block a single install; they are planner
+/// inclusions. Empty = clear.
+pub fn signed_range_blockers(
+    entry: &ManifestEntry,
+    installed: &[(String, Version)],
+) -> Vec<String> {
+    let mut blockers = Vec::new();
+    for rel in &entry.range_relations {
+        if rel.kind != RelationKind::Required {
+            continue;
+        }
+        let Some(range) = rel.parsed_range() else {
+            blockers.push(format!(
+                "{} declares an unreadable signed range for {}; refusing",
+                entry.app_id, rel.dependency
+            ));
+            continue;
+        };
+        match installed.iter().find(|(id, _)| id == &rel.dependency) {
+            None => blockers.push(format!(
+                "{} requires {} {}, which is not installed; install it first (or resolve the set together)",
+                entry.app_id,
+                rel.dependency,
+                range.canonical()
+            )),
+            Some((_, have)) if !range.matches(have) => blockers.push(format!(
+                "{} requires {} {}, but v{have} is installed; update it first",
+                entry.app_id,
+                rel.dependency,
+                range.canonical()
+            )),
+            _ => {}
+        }
+    }
+    blockers
 }
 
 /// One offered build from a verified manifest.
@@ -1040,5 +1206,44 @@ mod tests {
         );
         assert!(plan.can_proceed(), "{}", plan.summary());
         assert!(plan.skipped.iter().any(|s| s.reason.contains("conflicts")));
+    }
+    #[test]
+    fn signed_text_is_canonical_and_strict() {
+        let r = VersionRange::parse("^1.2.3").unwrap();
+        assert_eq!(r.signed_text(), ">=1.2.3,<2.0.0");
+        assert_eq!(
+            VersionRange::parse_signed_text(">=1.2.3,<2.0.0")
+                .unwrap()
+                .canonical(),
+            ">=1.2.3 <2.0.0"
+        );
+        assert_eq!(VersionRange::parse("*").unwrap().signed_text(), "*");
+        assert_eq!(
+            VersionRange::parse(">=1.0.0 <2.0.0 || =3.0.0")
+                .unwrap()
+                .signed_text(),
+            ">=1.0.0,<2.0.0;=3.0.0"
+        );
+        // Non-canonical spellings refused in signed lines.
+        for bad in [
+            "^1.2.3",
+            ">= 1.2.3",
+            ">=1.2",
+            "",
+            ">=1.2.3|<2.0.0",
+            "1.2.3 - 2.0.0",
+        ] {
+            assert!(VersionRange::parse_signed_text(bad).is_none(), "{bad}");
+        }
+        let rel = SignedRangeRelation::new("com.example.runtime", RelationKind::Required, "^1.2.3")
+            .unwrap();
+        assert_eq!(rel.range, ">=1.2.3,<2.0.0");
+        assert_eq!(rel.label(), "required com.example.runtime >=1.2.3 <2.0.0");
+        assert!(SignedRangeRelation::new("x", RelationKind::Optional, "bogus!!").is_none());
+        assert_eq!(
+            RelationKind::from_token("recommended"),
+            Some(RelationKind::Recommended)
+        );
+        assert_eq!(RelationKind::from_token("wanted"), None);
     }
 }

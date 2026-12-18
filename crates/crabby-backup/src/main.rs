@@ -4475,6 +4475,56 @@ fn main() {
         print_once(jobs_path);
         return;
     }
+    if let Some(kind) = &args.service_plan {
+        // Leap-19: print the OS service plan; write/install nothing.
+        let fail = |e: BackupError| -> ! {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(1);
+        };
+        let kind = match ServiceKind::parse(kind) {
+            Ok(k) => k,
+            Err(e) => fail(e),
+        };
+        match plan_service(
+            kind,
+            std::path::Path::new(args.service_exe.as_deref().unwrap_or_default()),
+            std::path::Path::new(args.service_jobs.as_deref().unwrap_or_default()),
+            args.service_interval_secs.unwrap_or(60),
+        ) {
+            Ok(plan) => print!("{}", plan.render()),
+            Err(e) => fail(e),
+        }
+        return;
+    }
+    if let (Some(schedule_text), Some(zone_text)) = (&args.tz_next, &args.tz) {
+        // Leap-19: local-time schedule evaluation with DST rules.
+        let fail = |e: BackupError| -> ! {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(1);
+        };
+        let schedule = match parse_schedule_text(schedule_text) {
+            Ok(s) => s,
+            Err(e) => fail(e),
+        };
+        let zone = match TimeZone::parse(zone_text) {
+            Ok(z) => z,
+            Err(e) => fail(e),
+        };
+        let now = now_unix();
+        match next_after_local(schedule, zone, now) {
+            Some(next) => println!(
+                "{}: next {} ({})",
+                local_schedule_label(schedule, zone),
+                zone.format_unix(next),
+                format_unix(next)
+            ),
+            None => println!(
+                "{}: no next run (manual schedule)",
+                local_schedule_label(schedule, zone)
+            ),
+        }
+        return;
+    }
     if let Some(jobs_path) = &args.daemon_once {
         let jobs = match load_jobs_file(std::path::Path::new(jobs_path)) {
             Ok(jobs) => jobs,
@@ -4513,8 +4563,16 @@ fn main() {
         } else {
             CatchUpPolicy::RunOnceNow
         };
+        // Leap-19: SIGINT/SIGTERM stop the loop gracefully
+        // between ticks on Unix; elsewhere the stop file is
+        // the mechanism and that is said, not hidden.
+        let stop_flag = new_stop_flag();
+        if let Err(e) = install_stop_signals(&stop_flag) {
+            eprintln!("crabby-backup: {e}");
+        }
         let config = DaemonLoopConfig {
             interval_secs: args.daemon_interval_secs.unwrap_or(60),
+            stop_flag: Some(stop_flag),
             max_ticks: args.daemon_ticks,
             stop_file: args.daemon_stop_file.clone().map(std::path::PathBuf::from),
         };

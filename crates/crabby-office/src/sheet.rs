@@ -1249,6 +1249,39 @@ impl DynamicFilter {
             }
         }
     }
+    /// Re-anchor to a new reference day (Leap-19 clock
+    /// re-anchor): date kinds get the new reference and any
+    /// imported `val`/`maxVal` bounds are dropped so bounds
+    /// recompute from the anchor; average/quarter/month kinds
+    /// need no anchor and are returned unchanged. `None` for
+    /// an out-of-range serial.
+    pub fn reanchored(&self, reference_serial: i64) -> Option<Self> {
+        if !self.kind.needs_reference() {
+            return Some(*self);
+        }
+        if !(1..=2_958_465).contains(&reference_serial) {
+            return None;
+        }
+        Some(Self {
+            kind: self.kind,
+            reference_serial: Some(reference_serial),
+            val: None,
+            max_val: None,
+        })
+    }
+    /// Days between this filter's anchor and `reference_serial`
+    /// (positive = anchor is that many days old). `None` when
+    /// the kind needs no anchor or has only imported bounds.
+    pub fn anchor_age_days(&self, reference_serial: i64) -> Option<i64> {
+        self.reference_serial.map(|r| reference_serial - r)
+    }
+    /// True when a date kind is not anchored to
+    /// `reference_serial` (stale anchor, or imported bounds
+    /// with no anchor at all): its window no longer means
+    /// "today/this month/..." relative to that day.
+    pub fn is_stale(&self, reference_serial: i64) -> bool {
+        self.kind.needs_reference() && self.reference_serial != Some(reference_serial)
+    }
     pub fn label(&self) -> String {
         match self.reference_serial {
             Some(r) => {
@@ -1287,6 +1320,43 @@ fn cell_serial_day(value: &CellValue) -> Option<i64> {
             (excel_serial_ymd(serial) == (y, m as u32, d as u32)).then_some(serial)
         }
         _ => None,
+    }
+}
+
+/// Excel serial day for a Unix timestamp at a stated UTC
+/// offset (minutes east). The model still has no clock of
+/// its own: the host/UI supplies `unix_secs` and the offset,
+/// and the resulting anchor is stored explicitly in the
+/// filter label (`dynamic:today@2026-12-18`), never hidden.
+/// `None` outside Excel's serial range.
+pub fn unix_to_excel_serial(unix_secs: i64, utc_offset_mins: i32) -> Option<i64> {
+    let shifted = unix_secs.checked_add(utc_offset_mins as i64 * 60)?;
+    let days = shifted.div_euclid(86_400);
+    // Unix epoch day 0 = 1970-01-01 = Excel serial 25569.
+    let serial = days.checked_add(25_569)?;
+    (1..=2_958_465).contains(&serial).then_some(serial)
+}
+
+/// Outcome of [`Sheet::reanchor_dynamic_filters`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReanchorReport {
+    /// Date-kind filters moved to the new anchor.
+    pub changed: usize,
+    /// Date-kind filters already anchored to that day.
+    pub already_current: usize,
+    /// Of `changed`, how many had only imported bounds
+    /// (no anchor) before.
+    pub from_imported_bounds: usize,
+    /// Average/quarter/month filters left untouched.
+    pub not_date_kinds: usize,
+}
+
+impl ReanchorReport {
+    pub fn label(&self) -> String {
+        format!(
+            "{} dynamic filter(s) re-anchored ({} from imported bounds), {} already current, {} not date-based",
+            self.changed, self.from_imported_bounds, self.already_current, self.not_date_kinds
+        )
     }
 }
 
@@ -1420,6 +1490,14 @@ impl ColumnFilter {
     /// `ends:`; anything else is a comma-separated checkbox
     /// value list with an optional `(blanks)` token.
     pub fn parse(text: &str) -> Option<Self> {
+        Self::parse_at(text, None)
+    }
+    /// Parse with a host-supplied clock anchor (Leap-19):
+    /// `dynamic:today` without `@date` anchors to
+    /// `reference_serial` when given; without one it is
+    /// still refused rather than guessing today. An explicit
+    /// `@date` always wins over the supplied anchor.
+    pub fn parse_at(text: &str, reference_serial: Option<i64>) -> Option<Self> {
         let text = text.trim();
         if text.is_empty() {
             return None;
@@ -1464,9 +1542,16 @@ impl ColumnFilter {
                         let serial = cell_serial_day(&CellValue::Text(date.trim().to_string()))?;
                         (k, Some(serial))
                     }
-                    None => (rest, None),
+                    None => (rest, reference_serial),
                 };
                 let kind = DynamicFilterKind::from_token(kind_text)?;
+                // Average/quarter/month kinds take no anchor
+                // even when the host supplied one.
+                let reference = if kind.needs_reference() {
+                    reference
+                } else {
+                    None
+                };
                 return DynamicFilter::new(kind, reference).map(Self::dynamic);
             }
             if matches!(lower.as_str(), "above-average" | "below-average") {
@@ -1476,7 +1561,10 @@ impl ColumnFilter {
         }
         for (joiner, and) in [(" and ", true), (" or ", false)] {
             if let Some((a, b)) = text.split_once(joiner) {
-                let (Some(a), Some(b)) = (Self::parse(a), Self::parse(b)) else {
+                let (Some(a), Some(b)) = (
+                    Self::parse_at(a, reference_serial),
+                    Self::parse_at(b, reference_serial),
+                ) else {
                     return None;
                 };
                 if a.is_custom() && b.is_custom() {
@@ -1791,6 +1879,85 @@ impl Sheet {
     /// Set one column's dynamic filter (Leap-18).
     pub fn set_filter_dynamic(&mut self, col: u32, dynamic: DynamicFilter) -> bool {
         self.set_filter_column(col, ColumnFilter::dynamic(dynamic))
+    }
+    /// Prompt-text criterion with a host clock anchor
+    /// (Leap-19): `dynamic:today` anchors to
+    /// `reference_serial`; see [`ColumnFilter::parse_at`].
+    pub fn set_filter_column_text_at(
+        &mut self,
+        col: u32,
+        text: &str,
+        reference_serial: Option<i64>,
+    ) -> bool {
+        let Some(f) = &mut self.filter else {
+            return false;
+        };
+        if col < f.lo.col || col > f.hi.col {
+            return false;
+        }
+        if text.trim().is_empty() {
+            f.criteria.remove(&col);
+            self.dirty = true;
+            return true;
+        }
+        let Some(column) = ColumnFilter::parse_at(text, reference_serial) else {
+            return false;
+        };
+        f.criteria.insert(col, column);
+        self.dirty = true;
+        true
+    }
+    /// Re-anchor every date-kind dynamic filter to
+    /// `reference_serial` (Leap-19): the "recalculate
+    /// today/this-month filters against the real clock"
+    /// action Excel performs on open. Imported-bounds
+    /// filters gain a real anchor; average/quarter/month
+    /// filters are untouched. Marks the sheet dirty only
+    /// when something actually changed.
+    pub fn reanchor_dynamic_filters(&mut self, reference_serial: i64) -> ReanchorReport {
+        let mut report = ReanchorReport::default();
+        let Some(f) = &mut self.filter else {
+            return report;
+        };
+        for column in f.criteria.values_mut() {
+            let Some(dynamic) = &mut column.dynamic else {
+                continue;
+            };
+            if !dynamic.kind.needs_reference() {
+                report.not_date_kinds += 1;
+                continue;
+            }
+            if dynamic.reference_serial == Some(reference_serial) {
+                report.already_current += 1;
+                continue;
+            }
+            if dynamic.reference_serial.is_none() {
+                report.from_imported_bounds += 1;
+            }
+            if let Some(next) = dynamic.reanchored(reference_serial) {
+                *dynamic = next;
+                report.changed += 1;
+            }
+        }
+        if report.changed > 0 {
+            self.dirty = true;
+        }
+        report
+    }
+    /// Columns whose dynamic filter is stale relative to
+    /// `reference_serial`, with the filter, in column order.
+    pub fn stale_dynamic_filters(&self, reference_serial: i64) -> Vec<(u32, DynamicFilter)> {
+        let Some(f) = &self.filter else {
+            return Vec::new();
+        };
+        f.criteria
+            .iter()
+            .filter_map(|(col, c)| {
+                c.dynamic
+                    .filter(|d| d.is_stale(reference_serial))
+                    .map(|d| (*col, d))
+            })
+            .collect()
     }
     fn set_filter_column(&mut self, col: u32, column: ColumnFilter) -> bool {
         let Some(f) = &mut self.filter else {
@@ -8679,5 +8846,84 @@ mod tests {
             back.filter.as_ref().unwrap().criteria[&2].label(),
             "dynamic:this-month@2026-12-18"
         );
+    }
+
+    #[test]
+    fn dynamic_filter_clock_reanchor() {
+        // Unix 2026-12-18T15:58:59Z -> serial for 2026-12-18;
+        // offset shifts the local day honestly.
+        let serial = unix_to_excel_serial(1_797_609_539, 0).unwrap();
+        assert_eq!(excel_serial_ymd(serial), (2026, 12, 18));
+        assert_eq!(
+            unix_to_excel_serial(1_797_609_539, 330).map(excel_serial_ymd),
+            Some((2026, 12, 18))
+        );
+        assert_eq!(unix_to_excel_serial(-2_600_000_000, 0), None);
+        // Bare dynamic:today needs the host anchor; explicit wins.
+        assert!(ColumnFilter::parse("dynamic:today").is_none());
+        let f = ColumnFilter::parse_at("dynamic:today", Some(serial)).unwrap();
+        assert_eq!(f.label(), "dynamic:today@2026-12-18");
+        let f = ColumnFilter::parse_at("dynamic:today@2026-01-01", Some(serial)).unwrap();
+        assert_eq!(f.label(), "dynamic:today@2026-01-01");
+        // Average kinds ignore a supplied anchor.
+        let f = ColumnFilter::parse_at("dynamic:above-average", Some(serial)).unwrap();
+        assert_eq!(f.label(), "dynamic:above-average");
+
+        let mut s = Sheet::new("Data");
+        for (addr, v) in [
+            ("A1", "When"),
+            ("B1", "Sales"),
+            ("A2", "2026-12-18"),
+            ("B2", "10"),
+            ("A3", "2026-11-30"),
+            ("B3", "20"),
+            ("A4", "2027-01-05"),
+            ("B4", "30"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        assert!(s.set_filter(AutoFilter {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("B4").unwrap(),
+            criteria: BTreeMap::new(),
+        }));
+        // Stale November anchor: this-month shows Nov row only.
+        assert!(s.set_filter_column_text(0, "dynamic:this-month@2026-11-15"));
+        assert_eq!(s.filter_counts(), (1, 3));
+        assert_eq!(s.stale_dynamic_filters(serial).len(), 1);
+        // Imported-bounds filter on B is stale too, then the
+        // re-anchor moves both; counts follow the new window.
+        assert!(s.set_filter_dynamic(
+            1,
+            DynamicFilter {
+                kind: DynamicFilterKind::ThisMonth,
+                reference_serial: None,
+                val: Some(1.0),
+                max_val: Some(2.0),
+            }
+        ));
+        let report = s.reanchor_dynamic_filters(serial);
+        assert_eq!(report.changed, 2);
+        assert_eq!(report.from_imported_bounds, 1);
+        assert!(s.stale_dynamic_filters(serial).is_empty());
+        // A=this-month Dec (row2), B=this-month over numbers
+        // 10/20/30 as serials in 1900: no row passes both.
+        assert_eq!(s.filter_counts(), (0, 3));
+        // Second re-anchor is a no-op and says so.
+        let report = s.reanchor_dynamic_filters(serial);
+        assert_eq!((report.changed, report.already_current), (0, 2));
+        // Clear B: December row visible again.
+        assert!(s.set_filter_column_text(1, ""));
+        assert_eq!(s.filter_counts(), (1, 3));
+        assert_eq!(
+            s.filter.as_ref().unwrap().criteria[&0].label(),
+            "dynamic:this-month@2026-12-18"
+        );
+        // Anchor age / stale primitives.
+        let d = s.filter.as_ref().unwrap().criteria[&0].dynamic.unwrap();
+        assert_eq!(d.anchor_age_days(serial + 31), Some(31));
+        assert!(d.is_stale(serial + 1));
+        assert!(!d.is_stale(serial));
+        assert!(d.reanchored(0).is_none());
     }
 }

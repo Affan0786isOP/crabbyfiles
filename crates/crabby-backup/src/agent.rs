@@ -532,6 +532,68 @@ impl AgentApi {
         Ok(out)
     }
 
+    /// OS service install plan (Leap-19): generated unit /
+    /// plist / task text plus install/uninstall steps.
+    /// Read-only and audited; writes and installs nothing —
+    /// a host/user runs the steps deliberately. Bus
+    /// registration is chief-batch shared work.
+    pub fn service_plan(
+        &mut self,
+        kind: &str,
+        exe: &Path,
+        jobs_file: &Path,
+        interval_secs: u64,
+        now: i64,
+    ) -> Result<crate::service::ServicePlan, String> {
+        self.read_gate("service_plan", now)?;
+        let kind = crate::service::ServiceKind::parse(kind).map_err(|e| e.to_string())?;
+        let plan = crate::service::plan_service(kind, exe, jobs_file, interval_secs)
+            .map_err(|e| e.to_string())?;
+        self.log(
+            now,
+            "service_plan",
+            format!("{} plan, {} file(s)", kind.label(), plan.files.len()),
+            true,
+            "plan only; nothing written or installed",
+        );
+        Ok(plan)
+    }
+
+    /// Next local-time run per job in a stated zone
+    /// (Leap-19): `(job_id, local label, next unix)` bounded
+    /// like `daemon_status`. Read-only; audited. The jobs
+    /// file schedule itself stays UTC — this is evaluation
+    /// of the same template as local wall-clock.
+    pub fn local_next_runs(
+        &mut self,
+        zone: &str,
+        now: i64,
+    ) -> Result<Vec<(String, String, Option<u64>)>, String> {
+        self.read_gate("local_next_runs", now)?;
+        let zone = crate::service::TimeZone::parse(zone).map_err(|e| e.to_string())?;
+        let now_u = now.max(0) as u64;
+        let out: Vec<(String, String, Option<u64>)> = self
+            .jobs
+            .iter()
+            .take(MAX_AGENT_LIST)
+            .map(|job| {
+                (
+                    job.id.clone(),
+                    crate::service::local_schedule_label(job.schedule, zone),
+                    crate::service::next_after_local(job.schedule, zone, now_u),
+                )
+            })
+            .collect();
+        self.log(
+            now,
+            "local_next_runs",
+            format!("{} job(s) in {}", out.len(), zone.label()),
+            true,
+            "no state changed",
+        );
+        Ok(out)
+    }
+
     /// Manifest-deep diff of two snapshots of one job (Verify is
     /// the re-hash check). Read-only; audited.
     pub fn compare(
