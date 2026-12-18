@@ -1022,8 +1022,24 @@ app, the testing still owed before the app can be called done.
       PCI hardware (current evidence is VM + fixtures only)
 - [ ] Update channel design + proof (gate 6): Debian +
       Crabby repo; signing/spending need Roshan
-- [ ] Screen-reader/keyboard pass over installer wizard steps
-      with probed (non-demo) data states
+- [x] Keyboard pass over installer wizard + first-boot steps
+      (2026-12-18, glint): focus model synced from the
+      renderer's semantic hit registry (same ids/order/
+      disabled state), Tab/Shift+Tab wrap, arrows select in
+      radio groups, Enter/Space = click handler, refused
+      disks/blocked Execute/disabled footer/locked telemetry
+      skipped by Tab and explained on click, step-change
+      entry focus, teal focus ring Light/Dark/Glass,
+      label-only status announcements, secrets never echoed;
+      exact Tab order asserted per rendered step incl.
+      probed-shaped refused-disk state; installer 155 tests,
+      keyboard/partitions/install/privacy trios refreshed,
+      gallery 1997 exact, offline
+- [ ] Screen-reader pass over installer wizard steps with
+      probed (non-demo) data states: semantic metadata is
+      registered per control, but no AT-SPI/UIA bridge is
+      published and no real screen reader (Orca/NVDA/
+      VoiceOver) has verified the wizard yet
 
 ## Explorer Leap-5 group-by + multi-key sort (2026-12-18, chief)
 - [x] Core grouped_visible_order + grouped geometry
