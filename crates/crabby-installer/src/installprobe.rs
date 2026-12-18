@@ -42,7 +42,7 @@ pub fn write_install_probe_token(target_root: &Path, token: &str) -> Result<Path
     if canon == Path::new("/") {
         return Err("target-root-is-running-root".into());
     }
-    let os_release = fs::read_to_string(canon.join("etc/os-release"))
+    let os_release = crate::read_bounded_text(&canon.join("etc/os-release"))
         .map_err(|_| "target-root-no-os-release".to_string())?;
     if !os_release.lines().any(|l| l.trim() == "ID=crabby") {
         return Err("target-root-not-crabby".into());

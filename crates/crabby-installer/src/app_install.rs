@@ -1224,7 +1224,7 @@ fn write_journal(dest: &Path, journal: &[JournalEntry], committed: bool) -> Resu
 }
 
 fn read_journal(dest: &Path) -> Option<(Vec<JournalEntry>, bool)> {
-    let text = fs::read_to_string(dest.join(META_DIR).join(JOURNAL_FILE)).ok()?;
+    let text = crate::read_bounded_text(&dest.join(META_DIR).join(JOURNAL_FILE)).ok()?;
     let mut entries = Vec::new();
     let mut committed = false;
     for line in text.lines() {
@@ -1386,7 +1386,7 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
         ));
     }
     let path = dest.join(META_DIR).join(MANIFEST_FILE);
-    let text = fs::read_to_string(&path)
+    let text = crate::read_bounded_text(&path)
         .map_err(|e| format!("no uninstall manifest at {}: {e}", path.display()))?;
     let mut m = UninstallManifest {
         app_name: String::new(),
