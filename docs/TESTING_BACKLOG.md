@@ -1247,3 +1247,75 @@ app, the testing still owed before the app can be called done.
       confirmation or undo surface); real Windows/Mac/
       hardware proof for every planner surface above
       (VM/headless evidence only so far)
+## Chief Leap-13 bundles + integration catalog wiring (2026-12-18, catalog 631 -> 645)
+- [ ] Explorer Leap-13 organize-by-rules planner:
+      organize dialog Light/Dark/Glass screenshots (rule
+      editor, ready/blocked/skipped rows, collision
+      resolution, folder creation, rule issues/shadowing);
+      host-executor wiring proof (confirmed plan executed
+      through the journal with undo, re-validation against
+      a changed tree, no move released from a blocked
+      plan); real-input plan + execute on a large real
+      folder on real Windows and macOS
+- [ ] Browser Leap-13 download-queue planner: downloads
+      panel Light/Dark/Glass screenshots (slots, per-host
+      caps, waiting/held reasons, budgets, retry times);
+      host wiring proof (GUI supplies progress/throughput
+      so stall detection engages, queue plan drives the
+      real scheduler, executables stay held until the
+      confirmed start); real-network download queue with
+      slow/failing hosts on Win/Mac
+- [ ] Mail Leap-13 retention/storage + calendar Leap-13
+      transitions: retention/storage surfaces
+      Light/Dark/Glass screenshots (policy editor,
+      protected rows, quota projection, age/folder/domain
+      buckets, largest messages); host-executor wiring
+      proof on a real mailbox (archive/trash apply is a
+      confirmed user action, expunge separate, nothing
+      moved by the planner); transition surface
+      Light/Dark/Glass (legs, leave-by, tight/impossible
+      severity, buffer collisions, proposals) with real
+      timezone/location input and caller travel estimates
+      on Win/Mac (no geocoding claim)
+- [ ] Backup Leap-13 coverage / office compare-merge /
+      store rollout-wave planners: coverage panel
+      Light/Dark/Glass (verdict, RPO headroom/deadline,
+      gap breaches, location classes, RTO estimate) with
+      host wiring proof (real verification history and
+      location registry feeding verified/offsite points,
+      restore rate measured not invented); Writer
+      compare/merge Light/Dark/Glass (word diffs,
+      conflict rows, manual resolution) with host wiring
+      proof (applying a merge is a confirmed edit with
+      undo, conflicts never auto-applied); store rollout
+      surface Light/Dark/Glass (wave decision, blockers,
+      device bucket, promotion checklist) with real
+      signed-manifest percentages and publisher pipeline
+      proof on Win/Mac
+- [ ] Shell Leap-13 session-restore + search Leap-13
+      index-maintenance planners: session-restore
+      Light/Dark/Glass (health score, crash-loop
+      quarantine, restore waves, skips with reasons);
+      host-executor wiring proof (real login restore on
+      Win/Mac/Linux with monitor topology changes, scale
+      changes, already-running and missing apps, titles
+      withheld at the bus); index-maintenance surface
+      Light/Dark/Glass (per-root action/reason/estimates,
+      health grade, deferrals) with host wiring proof
+      (real index statistics feeding the planner, planned
+      privacy purge executed confirmation-gated, battery/
+      disk conditions from the real host)
+- [ ] Integration catalog wiring (645): agent-host GUI/MCP
+      discovery of the 14 Leap-13 verbs with real grants
+      (readonly excludes sensitive retention/storage/
+      transitions/coverage/compare/merge/session/index-
+      maintenance reads; plan_session_restore
+      confirmation-token flow, host executes); real
+      Windows/Mac/hardware/network/mailbox proof for
+      every planner surface above (VM/headless evidence
+      only so far)
+- [ ] Pre-existing failure on the Leap-13 base (not
+      introduced by catalog wiring):
+      suite::packaged_desktop_files_match_registry
+      (shell+search run: 599 + 99 tests, this 1 failure);
+      fix the packaging registry drift and re-run
