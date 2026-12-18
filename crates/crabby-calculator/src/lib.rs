@@ -8,8 +8,11 @@
 //! (foundation/platform/render/text/ui path crates).
 //!
 //! Also: graphing (expressions in x), statistics, date
-//! arithmetic and loan maths (`analysis`), and gamma-based
-//! factorial for non-integers.
+//! arithmetic and loan maths (`analysis`), gamma-based
+//! factorial for non-integers, exact number theory
+//! (Pollard-rho factorisation, totient/Mobius/divisor
+//! functions, Lehmer prime counting), more distributions,
+//! one-way ANOVA and a quadratic solver.
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -27,9 +30,12 @@ pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Health};
 pub use analysis::{
-    best_rational, chi_square_cdf, chi_square_goodness_of_fit, continued_fraction,
-    mean_confidence_interval, nth_weekday_of_month, one_sample_t_test, student_t_cdf,
-    student_t_inverse_cdf, welch_t_test, western_easter, TTest,
+    best_rational, chi_square_cdf, chi_square_goodness_of_fit, continued_fraction, exponential_cdf,
+    f_cdf, geometric_cdf, geometric_pmf, hypergeometric_cdf, hypergeometric_pmf, lognormal_cdf,
+    mean_confidence_interval, negative_binomial_cdf, negative_binomial_pmf, nth_weekday_of_month,
+    one_sample_t_test, one_way_anova, quadratic_roots, root_mean_square, student_t_cdf,
+    student_t_inverse_cdf, weibull_cdf, welch_t_test, western_easter, Anova, QuadraticRoots, TTest,
+    MAX_DISTRIBUTION_N,
 };
 pub use calc::{Calculator, HistoryEntry, Key};
 pub use convert::{
@@ -38,7 +44,8 @@ pub use convert::{
     CATEGORIES,
 };
 pub use engine::{
-    evaluate, evaluate_with_x, format_number, gamma, is_multi_arg_function, AngleMode, CalcError,
+    evaluate, evaluate_with_x, format_number, gamma, is_multi_arg_function, prime_factorization,
+    prime_pi, AngleMode, CalcError, MAX_PRIMEPI_N,
 };
 pub use graph::{
     analysis_summary, arc_length, average_value, derivative, find_extrema, find_inflections,
