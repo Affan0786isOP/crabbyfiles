@@ -1627,6 +1627,21 @@ app, the testing still owed before the app can be called done.
       plan-level; no QEMU run has carried the protocol)
 - [ ] Windows guest agent (daemon is Linux/Unix only;
       Windows seamless guests have no Crabby agent)
+- [x] Large-file soak at the 512 MiB protocol ceiling
+      over a socket host (2026-12-18, glint): ignored
+      `soak_512mib` test, run explicitly, full
+      `MAX_FILE_BYTES` transfer guest client -> host serve
+      over a local Unix socket, deterministic streaming
+      content (never held whole in RAM), 2048 chunks of
+      256 KiB, stored size + SHA-256 verified streaming,
+      pre-existing inbox file untouched, no
+      partial/sidecar left; stays ignored in normal suites
 - [ ] Large-file soak at the 512 MiB protocol ceiling
-      (chunk/message caps, timeouts, memory) over a
-      socket host, then over a live guest channel
+      over a live guest channel (chunk/message caps,
+      timeouts, memory on the real virtio-serial path)
+- [ ] File resume over a live guest channel: interrupted
+      transfer inside a real QEMU guest resumed in both
+      directions (retained partial/sidecar in the real
+      inbox, suffix-only resend, stale/active-state
+      operator clearing); socket/socketpair evidence only
+      so far

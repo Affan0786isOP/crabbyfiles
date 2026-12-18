@@ -9,15 +9,34 @@
 //!   inbox directory that already exists as a plain directory
 //!   (no symlinked component), under the offered *base name*
 //!   only — the sender never dictates a path. Bytes land in a
-//!   `.crabby-xfer-*.part` temp file created `O_EXCL` at mode
-//!   0600; the final name appears only after the exact size
-//!   and SHA-256 verify, via a hard link that refuses to
-//!   overwrite an existing file. Any failure removes the temp
-//!   file; nothing partial is ever visible under the offered
-//!   name.
+//!   digest-keyed `.crabby-xfer-<sha256hex>.part` file created
+//!   `O_EXCL` at mode 0600, beside a `.crabby-xfer-<sha256hex>
+//!   .meta` sidecar recording the offered name/size/digest and
+//!   whether the partial is active or suspended; the final
+//!   name appears only after the exact size and SHA-256
+//!   verify, via a hard link that refuses to overwrite an
+//!   existing file. Nothing partial is ever visible under the
+//!   offered name — a retained partial is visible only as
+//!   those two dotfiles in the inbox.
+//! - Resume: [`FileReceiver::suspend`] retains the partial so a
+//!   later offer of the same digest can continue from the
+//!   retained length (the driver answers `FileResume` instead
+//!   of `FileAccept`); abort, drop without suspend, and a
+//!   failed finish (digest mismatch / incomplete) all delete
+//!   the retained state. Resuming stream-rehashes the retained
+//!   prefix to rebuild the digest state, so resume costs a
+//!   read of the prefix and never skips verification. Retained
+//!   state that is corrupt, mismatched, symlinked, or not a
+//!   regular file is refused and nothing is deleted — planted
+//!   files are never followed or removed. A partial left
+//!   `active` by a crashed receiver refuses later begins for
+//!   that digest (it may be a live writer); an operator can
+//!   remove the two dotfiles to clear it. A zero-size file has
+//!   no resume offset; it stores empty as before.
 //! - The sender reads only a regular file (symlinks refused),
-//!   hashes it streaming before offering, and detects the file
-//!   changing size under it. Contents are never printed.
+//!   hashes it streaming before offering, detects the file
+//!   changing size under it, and can seek to a resume offset.
+//!   Contents are never printed.
 //! - SHA-256 is implemented here because this crate is pure
 //!   std with no dependencies (the workspace `crabby-core`
 //!   copy is not linkable from here); it is pinned by the
@@ -190,9 +209,247 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     hasher.finalize()
 }
 
+/// Lowercase hex of a digest: the retained-state file key.
+fn digest_hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The `.meta` sidecar record: a small bounded text form,
+/// parsed strictly (exact lines, canonical numbers) so a
+/// corrupt or hand-edited record is refused, never guessed at.
+struct RetainedMeta {
+    name: String,
+    size: u64,
+    sha256_hex: String,
+    active: bool,
+    received: u64,
+}
+
+/// Hard bound on the sidecar: the longest legitimate record
+/// (128-byte name, 64-char digest) is well under this.
+const MAX_META_BYTES: u64 = 1024;
+
+fn format_meta(name: &str, size: u64, sha256_hex: &str, active: bool, received: u64) -> String {
+    format!(
+        "crabby-xfer-meta v1\nname={name}\nsize={size}\nsha256={sha256_hex}\nstate={}\nreceived={received}\n",
+        if active { "active" } else { "suspended" }
+    )
+}
+
+fn parse_meta(text: &str) -> Result<RetainedMeta, String> {
+    let corrupt = |why: &str| format!("retained transfer meta is corrupt: {why}");
+    let lines: Vec<&str> = text.split('\n').collect();
+    if lines.len() != 7 || !lines[6].is_empty() {
+        return Err(corrupt("wrong line count"));
+    }
+    if lines[0] != "crabby-xfer-meta v1" {
+        return Err(corrupt("bad header"));
+    }
+    let field = |line: &str, key: &str| -> Result<String, String> {
+        line.strip_prefix(key)
+            .map(str::to_string)
+            .ok_or_else(|| corrupt("missing or out-of-order field"))
+    };
+    let name = field(lines[1], "name=")?;
+    check_drag_name(&name).map_err(|_| corrupt("bad file name"))?;
+    let number = |line: &str, key: &str| -> Result<u64, String> {
+        let raw = field(line, key)?;
+        let value: u64 = raw.parse().map_err(|_| corrupt("bad number"))?;
+        if value.to_string() != raw {
+            return Err(corrupt("non-canonical number"));
+        }
+        Ok(value)
+    };
+    let size = number(lines[2], "size=")?;
+    let sha256_hex = field(lines[3], "sha256=")?;
+    if sha256_hex.len() != 64
+        || !sha256_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(corrupt("bad digest"));
+    }
+    let active = match field(lines[4], "state=")?.as_str() {
+        "active" => true,
+        "suspended" => false,
+        _ => return Err(corrupt("bad state")),
+    };
+    let received = number(lines[5], "received=")?;
+    if received > size {
+        return Err(corrupt("received past size"));
+    }
+    Ok(RetainedMeta {
+        name,
+        size,
+        sha256_hex,
+        active,
+        received,
+    })
+}
+
+/// `symlink_metadata` as an option: `None` only when the path
+/// does not exist; other errors are reported, not hidden.
+fn stat_optional(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot stat {}: {e}", path.display())),
+    }
+}
+
+/// Retained state must be a plain regular file: symlinks,
+/// fifos, directories, and devices are refused (and, by the
+/// callers, left exactly as found).
+fn check_regular(path: &Path, meta: &std::fs::Metadata, what: &str) -> Result<(), String> {
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "{what} {} is a symlink; refusing, nothing deleted",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "{what} {} is not a regular file; refusing, nothing deleted",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether two stats name the same file (closes the
+/// stat-then-open swap race where the platform exposes it).
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Create a new file `O_EXCL` at mode 0600: a planted symlink
+/// or stale file at the name fails instead of being followed.
+fn create_new_0600(path: &Path) -> Result<File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))
+}
+
+/// Fresh retained state: partial first, then the `active`
+/// sidecar. If the sidecar cannot be created, the just-created
+/// partial is removed so no half-state is left behind.
+fn create_retained_fresh(
+    temp_path: &Path,
+    meta_path: &Path,
+    name: &str,
+    size: u64,
+    hex: &str,
+) -> Result<File, String> {
+    let file = create_new_0600(temp_path)?;
+    let written = create_new_0600(meta_path).and_then(|mut meta_file| {
+        meta_file
+            .write_all(format_meta(name, size, hex, true, 0).as_bytes())
+            .and_then(|()| meta_file.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", meta_path.display()))
+    });
+    match written {
+        Ok(()) => Ok(file),
+        Err(e) => {
+            drop(file);
+            let _ = std::fs::remove_file(temp_path);
+            Err(e)
+        }
+    }
+}
+
+/// Read and parse the sidecar without following symlinks,
+/// bounded to [`MAX_META_BYTES`].
+fn read_meta(meta_path: &Path) -> Result<RetainedMeta, String> {
+    let stat = std::fs::symlink_metadata(meta_path)
+        .map_err(|e| format!("cannot stat retained meta {}: {e}", meta_path.display()))?;
+    check_regular(meta_path, &stat, "retained meta")?;
+    if stat.len() > MAX_META_BYTES {
+        return Err(format!(
+            "retained meta {} is {} bytes, over the {MAX_META_BYTES}-byte bound; \
+             refusing, nothing deleted",
+            meta_path.display(),
+            stat.len()
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc_o_nofollow());
+    }
+    let file = options
+        .open(meta_path)
+        .map_err(|e| format!("cannot open retained meta {}: {e}", meta_path.display()))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("cannot stat retained meta {}: {e}", meta_path.display()))?;
+    if !opened.is_file() || opened.len() != stat.len() || !same_file(&stat, &opened) {
+        return Err(format!(
+            "retained meta {} changed while opening; refusing, nothing deleted",
+            meta_path.display()
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_META_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("cannot read retained meta {}: {e}", meta_path.display()))?;
+    if raw.len() as u64 > MAX_META_BYTES {
+        return Err(format!(
+            "retained meta {} grew past the {MAX_META_BYTES}-byte bound; \
+             refusing, nothing deleted",
+            meta_path.display()
+        ));
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| "retained transfer meta is corrupt: not UTF-8".to_string())?;
+    parse_meta(text)
+}
+
+/// Replace the sidecar record: refuse a symlinked/non-regular
+/// current sidecar, write the new record to a fresh `O_EXCL`
+/// temp at 0600, then rename over our own sidecar (rename
+/// replaces the name, never a symlink target).
+fn rewrite_meta(meta_path: &Path, meta_tmp_path: &Path, contents: &str) -> Result<(), String> {
+    let stat = std::fs::symlink_metadata(meta_path)
+        .map_err(|e| format!("cannot stat retained meta {}: {e}", meta_path.display()))?;
+    check_regular(meta_path, &stat, "retained meta")?;
+    // A planted file at the temp name fails O_EXCL and is
+    // left alone; only a temp we created is ever removed.
+    let mut tmp = create_new_0600(meta_tmp_path)?;
+    if let Err(e) = tmp
+        .write_all(contents.as_bytes())
+        .and_then(|()| tmp.sync_all())
+    {
+        drop(tmp);
+        let _ = std::fs::remove_file(meta_tmp_path);
+        return Err(format!("cannot write {}: {e}", meta_tmp_path.display()));
+    }
+    drop(tmp);
+    std::fs::rename(meta_tmp_path, meta_path).map_err(|e| {
+        let _ = std::fs::remove_file(meta_tmp_path);
+        format!("cannot replace retained meta {}: {e}", meta_path.display())
+    })
+}
+
 /// The receiving half of one transfer. See the module docs for
-/// the containment rules; `Drop` removes an unfinished temp
-/// file so an abandoned transfer leaves nothing behind.
+/// the containment and resume rules; `Drop` removes an
+/// unfinished partial unless [`FileReceiver::suspend`] retained
+/// it for a later resume.
 #[derive(Debug)]
 pub struct FileReceiver {
     transfer_id: u32,
@@ -200,18 +457,27 @@ pub struct FileReceiver {
     size: u64,
     expected_sha256: [u8; 32],
     received: u64,
+    /// Bytes already held when this receiver began (the resume
+    /// offset to answer with, 0 for a fresh start).
+    resumed_from: u64,
     hasher: Sha256,
     final_path: PathBuf,
     temp_path: PathBuf,
+    meta_path: PathBuf,
+    meta_tmp_path: PathBuf,
     file: Option<File>,
     finished: bool,
+    /// Suspended: retained state survives drop.
+    retain: bool,
 }
 
 impl FileReceiver {
-    /// Begin receiving into `inbox`. Refuses (before creating
-    /// anything) a missing/symlinked inbox, a non-base name, a
-    /// size over `max_file_bytes`, and a final name that
-    /// already exists — transfers never overwrite.
+    /// Begin receiving into `inbox`, resuming a retained
+    /// partial for the same digest when one is suspended
+    /// there. Equivalent to [`FileReceiver::begin_with_resume`]
+    /// with `allow_resume = true`; check
+    /// [`FileReceiver::resumed_from`] for the offset to answer
+    /// the offer with.
     pub fn begin(
         inbox: &Path,
         transfer_id: u32,
@@ -219,6 +485,37 @@ impl FileReceiver {
         size: u64,
         sha256: [u8; 32],
         max_file_bytes: u64,
+    ) -> Result<Self, String> {
+        Self::begin_with_resume(inbox, transfer_id, name, size, sha256, max_file_bytes, true)
+    }
+
+    /// Begin receiving into `inbox`. Refuses (before creating
+    /// or deleting anything) a missing/symlinked inbox, a
+    /// non-base name, a size over `max_file_bytes`, and a final
+    /// name that already exists — transfers never overwrite.
+    ///
+    /// Retained state is the digest-keyed `.part`/`.meta`
+    /// dotfile pair in the inbox (see module docs). With
+    /// `allow_resume`, a valid suspended partial matching this
+    /// offer exactly is resumed: the prefix is stream-rehashed
+    /// (that read is the resume cost), `received` starts at
+    /// the retained length, and chunks append from there. With
+    /// `allow_resume = false` (the peer cannot resume) a valid
+    /// suspended partial is removed and the transfer starts
+    /// fresh. Corrupt, mismatched, symlinked, non-regular, or
+    /// half-present retained state is refused with nothing
+    /// deleted, either way; an `active` partial (a live writer
+    /// or a crashed receiver's leavings) is likewise refused —
+    /// a second concurrent receiver for the same digest never
+    /// shares the partial.
+    pub fn begin_with_resume(
+        inbox: &Path,
+        transfer_id: u32,
+        name: &str,
+        size: u64,
+        sha256: [u8; 32],
+        max_file_bytes: u64,
+        allow_resume: bool,
     ) -> Result<Self, String> {
         check_drag_name(name)?;
         if size > max_file_bytes.min(MAX_FILE_BYTES) {
@@ -240,37 +537,206 @@ impl FileReceiver {
                 final_path.display()
             ));
         }
-        // O_EXCL temp creation: a planted symlink or stale temp
-        // at this name fails instead of being followed. The pid
-        // keeps concurrent receivers in one inbox apart; the
-        // transfer id keeps same-process transfers apart.
-        let temp_path = inbox.join(format!(
-            ".crabby-xfer-{}-{}.part",
-            std::process::id(),
-            transfer_id
+        let hex = digest_hex(&sha256);
+        let temp_path = inbox.join(format!(".crabby-xfer-{hex}.part"));
+        let meta_path = inbox.join(format!(".crabby-xfer-{hex}.meta"));
+        let meta_tmp_path = inbox.join(format!(
+            ".crabby-xfer-{hex}.meta.tmp-{}-{transfer_id}",
+            std::process::id()
         ));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let part_stat = stat_optional(&temp_path)?;
+        let meta_stat = stat_optional(&meta_path)?;
+        let fresh = |received: u64, resumed_from: u64, hasher: Sha256, file: File| -> Self {
+            Self {
+                transfer_id,
+                name: name.to_string(),
+                size,
+                expected_sha256: sha256,
+                received,
+                resumed_from,
+                hasher,
+                final_path: final_path.clone(),
+                temp_path: temp_path.clone(),
+                meta_path: meta_path.clone(),
+                meta_tmp_path: meta_tmp_path.clone(),
+                file: Some(file),
+                finished: false,
+                retain: false,
+            }
+        };
+        match (part_stat, meta_stat) {
+            (None, None) => {
+                let file = create_retained_fresh(&temp_path, &meta_path, name, size, &hex)?;
+                Ok(fresh(0, 0, Sha256::new(), file))
+            }
+            (Some(_), None) | (None, Some(_)) => Err(format!(
+                "inconsistent retained transfer state in {}: only one of {} / {} exists; \
+                 refusing, nothing deleted",
+                inbox.display(),
+                temp_path.display(),
+                meta_path.display()
+            )),
+            (Some(part_stat), Some(_)) => {
+                // Validate everything before deleting or
+                // appending to anything: a planted symlink,
+                // fifo, or mismatched record must leave every
+                // file exactly as found.
+                check_regular(&temp_path, &part_stat, "retained partial")?;
+                let record = read_meta(&meta_path)?;
+                if record.name != name || record.size != size || record.sha256_hex != hex {
+                    return Err(format!(
+                        "retained transfer state {} does not match this offer \
+                         (name/size/digest); refusing, nothing deleted",
+                        meta_path.display()
+                    ));
+                }
+                if part_stat.len() > size {
+                    return Err(format!(
+                        "retained partial {} is {} bytes, past the offered size {size}; \
+                         refusing, nothing deleted",
+                        temp_path.display(),
+                        part_stat.len()
+                    ));
+                }
+                if record.active {
+                    return Err(format!(
+                        "retained transfer state for {name:?} is active (a live receiver \
+                         or a crashed one's leavings); refusing — an operator may remove \
+                         {} and {} to clear it",
+                        temp_path.display(),
+                        meta_path.display()
+                    ));
+                }
+                if record.received != part_stat.len() {
+                    return Err(format!(
+                        "retained transfer state {} records {} bytes but {} holds {}; \
+                         refusing, nothing deleted",
+                        meta_path.display(),
+                        record.received,
+                        temp_path.display(),
+                        part_stat.len()
+                    ));
+                }
+                if !allow_resume {
+                    // Valid suspended state and the peer cannot
+                    // resume: remove it and start fresh.
+                    std::fs::remove_file(&temp_path).map_err(|e| {
+                        format!(
+                            "cannot remove retained partial {}: {e}",
+                            temp_path.display()
+                        )
+                    })?;
+                    std::fs::remove_file(&meta_path).map_err(|e| {
+                        format!("cannot remove retained meta {}: {e}", meta_path.display())
+                    })?;
+                    let file = create_retained_fresh(&temp_path, &meta_path, name, size, &hex)?;
+                    return Ok(fresh(0, 0, Sha256::new(), file));
+                }
+                // Resume: open without following symlinks, prove
+                // the opened file is the one just stat'ed, then
+                // stream-rehash the retained prefix.
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc_o_nofollow());
+                }
+                let mut file = options.open(&temp_path).map_err(|e| {
+                    format!("cannot open retained partial {}: {e}", temp_path.display())
+                })?;
+                let opened = file.metadata().map_err(|e| {
+                    format!("cannot stat retained partial {}: {e}", temp_path.display())
+                })?;
+                if !opened.is_file()
+                    || opened.len() != record.received
+                    || !same_file(&part_stat, &opened)
+                {
+                    return Err(format!(
+                        "retained partial {} changed while opening; refusing, \
+                         nothing deleted",
+                        temp_path.display()
+                    ));
+                }
+                let mut hasher = Sha256::new();
+                let mut remaining = record.received;
+                let mut buf = vec![0u8; 64 * 1024];
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let n = file.read(&mut buf[..want]).map_err(|e| {
+                        format!("cannot read retained partial {}: {e}", temp_path.display())
+                    })?;
+                    if n == 0 {
+                        return Err(format!(
+                            "retained partial {} shrank while rehashing; refusing, \
+                             nothing deleted",
+                            temp_path.display()
+                        ));
+                    }
+                    hasher.update(&buf[..n]);
+                    remaining -= n as u64;
+                }
+                let mut extra = [0u8; 1];
+                if file.read(&mut extra).map_err(|e| {
+                    format!("cannot read retained partial {}: {e}", temp_path.display())
+                })? != 0
+                {
+                    return Err(format!(
+                        "retained partial {} grew while rehashing; refusing, \
+                         nothing deleted",
+                        temp_path.display()
+                    ));
+                }
+                file.seek(SeekFrom::Start(record.received)).map_err(|e| {
+                    format!("cannot seek retained partial {}: {e}", temp_path.display())
+                })?;
+                let mut receiver = fresh(record.received, record.received, hasher, file);
+                // Mark active so a concurrent begin for this
+                // digest is refused. On failure the suspended
+                // state is retained untouched for a later try.
+                if let Err(e) = receiver.rewrite_meta(true) {
+                    receiver.retain = true;
+                    return Err(e);
+                }
+                Ok(receiver)
+            }
         }
-        let file = options
-            .open(&temp_path)
-            .map_err(|e| format!("cannot create transfer temp {}: {e}", temp_path.display()))?;
-        Ok(Self {
-            transfer_id,
-            name: name.to_string(),
-            size,
-            expected_sha256: sha256,
-            received: 0,
-            hasher: Sha256::new(),
-            final_path,
-            temp_path,
-            file: Some(file),
-            finished: false,
-        })
+    }
+
+    /// Rewrite the sidecar record for this receiver's current
+    /// `received` count and active/suspended state.
+    fn rewrite_meta(&self, active: bool) -> Result<(), String> {
+        rewrite_meta(
+            &self.meta_path,
+            &self.meta_tmp_path,
+            &format_meta(
+                &self.name,
+                self.size,
+                &digest_hex(&self.expected_sha256),
+                active,
+                self.received,
+            ),
+        )
+    }
+
+    /// Retain the partial for a later resume instead of
+    /// deleting it: flush the partial, record
+    /// `state=suspended received=<n>` in the sidecar, and drop
+    /// without cleanup. On error the partial is still retained
+    /// (its sidecar may read `active`, which an operator can
+    /// clear as the module docs describe) — suspend never
+    /// silently deletes received bytes.
+    pub fn suspend(mut self) -> Result<(), String> {
+        self.retain = true;
+        let flushed = match self.file.as_mut() {
+            Some(file) => file
+                .flush()
+                .and_then(|()| file.sync_all())
+                .map_err(|e| format!("cannot flush {}: {e}", self.temp_path.display())),
+            None => Err(format!("transfer {} temp file closed", self.transfer_id)),
+        };
+        self.file = None;
+        flushed.and_then(|()| self.rewrite_meta(false))
     }
 
     pub fn transfer_id(&self) -> u32 {
@@ -287,6 +753,13 @@ impl FileReceiver {
 
     pub fn received(&self) -> u64 {
         self.received
+    }
+
+    /// Bytes retained from an earlier suspended transfer when
+    /// this receiver began: the `FileResume` offset to answer
+    /// with, or 0 for a fresh start (answer `FileAccept`).
+    pub fn resumed_from(&self) -> u64 {
+        self.resumed_from
     }
 
     /// Accept the next in-order chunk. Out-of-order, empty,
@@ -330,8 +803,11 @@ impl FileReceiver {
     }
 
     /// Verify size + digest and publish the final name. On any
-    /// failure the temp file is removed and nothing is stored
-    /// under the offered name.
+    /// failure (incomplete, digest mismatch, overwrite) the
+    /// retained partial and sidecar are removed — a poisoned
+    /// or short prefix is never kept for another resume — and
+    /// nothing is stored under the offered name. On success
+    /// the sidecar is removed with the partial.
     pub fn finish(mut self) -> Result<PathBuf, String> {
         let result = self.finish_inner();
         if result.is_err() {
@@ -389,18 +865,26 @@ impl FileReceiver {
             }
         }
         self.finished = true;
+        // Stored: the sidecar goes with the partial. A removal
+        // failure leaves a lone sidecar that refuses later
+        // same-digest begins until an operator clears it; the
+        // stored file itself is already published.
+        let _ = std::fs::remove_file(&self.meta_path);
         Ok(self.final_path.clone())
     }
 
-    /// Abandon the transfer: temp file removed, nothing stored.
+    /// Abandon the transfer: retained partial and sidecar
+    /// removed, nothing stored, nothing left to resume.
     pub fn abort(mut self) {
+        self.retain = false;
         self.cleanup_temp();
     }
 
     fn cleanup_temp(&mut self) {
         self.file = None;
-        if !self.finished {
+        if !self.finished && !self.retain {
             let _ = std::fs::remove_file(&self.temp_path);
+            let _ = std::fs::remove_file(&self.meta_path);
         }
     }
 }
@@ -528,6 +1012,27 @@ impl FileSender {
 
     pub fn is_exhausted(&self) -> bool {
         self.sent == self.size
+    }
+
+    /// Seek to a resume offset: the next chunk continues from
+    /// `offset` instead of 0. `offset` must not pass the file
+    /// size; `offset == size` leaves the sender exhausted (the
+    /// driver answers the resume with `FileComplete` and no
+    /// chunks). A file that shrank under the seek is caught by
+    /// the next chunk's short-read check, as mid-send.
+    pub fn seek_to(&mut self, offset: u64) -> Result<(), String> {
+        if offset > self.size {
+            return Err(format!(
+                "resume offset {offset} past {} size {}",
+                self.path.display(),
+                self.size
+            ));
+        }
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("cannot seek {}: {e}", self.path.display()))?;
+        self.sent = offset;
+        Ok(())
     }
 
     pub fn offer(&self, transfer_id: u32, guest_to_host: bool) -> AgentMessage {
@@ -745,14 +1250,16 @@ mod tests {
         let link = base.join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert!(FileReceiver::begin(&link, 1, "a.bin", 1, sha256(b"x"), MAX_FILE_BYTES).is_err());
-        // Planted symlink at the temp name: O_EXCL refuses, the
-        // victim is untouched.
+        // Planted symlink at the digest-keyed partial name:
+        // refused (half-present retained state), the victim is
+        // untouched, and the planted link is left in place.
         let victim = base.join("victim");
         std::fs::write(&victim, b"precious").unwrap();
-        let temp = real.join(format!(".crabby-xfer-{}-9.part", std::process::id()));
+        let temp = real.join(format!(".crabby-xfer-{}.part", hex(&sha256(b"x"))));
         std::os::unix::fs::symlink(&victim, &temp).unwrap();
         assert!(FileReceiver::begin(&real, 9, "a.bin", 1, sha256(b"x"), MAX_FILE_BYTES).is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(temp.symlink_metadata().unwrap().file_type().is_symlink());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -800,6 +1307,317 @@ mod tests {
             assert!(FileSender::open(&link, MAX_FILE_BYTES)
                 .unwrap_err()
                 .contains("symlink"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn retained_paths(inbox: &Path, digest: &[u8; 32]) -> (PathBuf, PathBuf) {
+        (
+            inbox.join(format!(".crabby-xfer-{}.part", hex(digest))),
+            inbox.join(format!(".crabby-xfer-{}.meta", hex(digest))),
+        )
+    }
+
+    /// Begin, write `prefix` bytes of `data`, suspend.
+    fn suspend_partial(inbox: &Path, name: &str, data: &[u8], prefix: usize) {
+        let mut rx = FileReceiver::begin(
+            inbox,
+            1,
+            name,
+            data.len() as u64,
+            sha256(data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        if prefix > 0 {
+            rx.write_chunk(0, &data[..prefix]).unwrap();
+        }
+        rx.suspend().unwrap();
+    }
+
+    #[test]
+    fn receiver_suspend_then_begin_resumes_and_finish_cleans_sidecar() {
+        let inbox = temp_dir("resume");
+        let data = b"hello resumed transfer".to_vec();
+        suspend_partial(&inbox, "a.bin", &data, 5);
+        // Retained partial visible only as the dotfile pair,
+        // never under the offered name.
+        let (part, meta) = retained_paths(&inbox, &sha256(&data));
+        assert!(part.exists() && meta.exists());
+        assert!(!inbox.join("a.bin").exists());
+        // A fresh begin for the same digest resumes.
+        let mut rx = FileReceiver::begin(
+            &inbox,
+            2,
+            "a.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(rx.resumed_from(), 5);
+        assert_eq!(rx.received(), 5);
+        // Chunks continue from the resume offset.
+        assert!(rx.write_chunk(0, &data[..5]).is_err());
+        rx.write_chunk(5, &data[5..]).unwrap();
+        let stored = rx.finish().unwrap();
+        assert_eq!(std::fs::read(&stored).unwrap(), data);
+        // Sidecar and partial gone; only the stored file.
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 1);
+        // Full-prefix resume: suspend with every byte held,
+        // finish with no further chunks.
+        let data2 = b"complete prefix".to_vec();
+        suspend_partial(&inbox, "b.bin", &data2, data2.len());
+        let rx = FileReceiver::begin(
+            &inbox,
+            3,
+            "b.bin",
+            data2.len() as u64,
+            sha256(&data2),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(rx.resumed_from(), data2.len() as u64);
+        assert_eq!(std::fs::read(rx.finish().unwrap()).unwrap(), data2);
+        // Zero-size: suspend/resume stores empty, offset 0.
+        suspend_partial(&inbox, "empty", b"", 0);
+        let rx = FileReceiver::begin(&inbox, 4, "empty", 0, sha256(b""), MAX_FILE_BYTES).unwrap();
+        assert_eq!(rx.resumed_from(), 0);
+        assert_eq!(std::fs::read(rx.finish().unwrap()).unwrap().len(), 0);
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 3);
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    fn receiver_abort_and_digest_mismatch_delete_retained() {
+        let inbox = temp_dir("resume-abort");
+        let data = b"0123456789".to_vec();
+        // Abort after resuming deletes the retained pair.
+        suspend_partial(&inbox, "a.bin", &data, 4);
+        let rx = FileReceiver::begin(
+            &inbox,
+            2,
+            "a.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(rx.resumed_from(), 4);
+        rx.abort();
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
+        // A poisoned prefix is caught by the digest at finish
+        // and the retained state is deleted, not kept.
+        let mut rx = FileReceiver::begin(
+            &inbox,
+            3,
+            "b.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        rx.write_chunk(0, b"XXXX").unwrap();
+        rx.suspend().unwrap();
+        let mut rx = FileReceiver::begin(
+            &inbox,
+            4,
+            "b.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        rx.write_chunk(4, &data[4..]).unwrap();
+        assert!(rx.finish().unwrap_err().contains("SHA-256 mismatch"));
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
+        // Incomplete finish after resume also deletes retained.
+        suspend_partial(&inbox, "c.bin", &data, 4);
+        let rx = FileReceiver::begin(
+            &inbox,
+            5,
+            "c.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        assert!(rx.finish().unwrap_err().contains("incomplete"));
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    fn receiver_allow_resume_false_starts_fresh_and_active_refused() {
+        let inbox = temp_dir("resume-off");
+        let data = b"fresh start please".to_vec();
+        suspend_partial(&inbox, "a.bin", &data, 5);
+        // Peer cannot resume: valid suspended state is removed
+        // and the transfer starts at 0.
+        let mut rx = FileReceiver::begin_with_resume(
+            &inbox,
+            2,
+            "a.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rx.resumed_from(), 0);
+        assert_eq!(rx.received(), 0);
+        // Concurrent identical-digest receiver refused while
+        // this one is active, resume or not.
+        assert!(FileReceiver::begin(
+            &inbox,
+            3,
+            "a.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap_err()
+        .contains("active"));
+        assert!(FileReceiver::begin_with_resume(
+            &inbox,
+            3,
+            "a.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+            false,
+        )
+        .is_err());
+        rx.write_chunk(0, &data).unwrap();
+        assert_eq!(std::fs::read(rx.finish().unwrap()).unwrap(), data);
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receiver_hostile_retained_state_refused_victim_intact() {
+        let data = b"hostile retained state".to_vec();
+        let digest = sha256(&data);
+        // Each case: suspend a real partial, tamper, then begin
+        // must refuse and delete nothing.
+        let cases = [
+            "meta-mismatch",
+            "meta-corrupt",
+            "symlink-part",
+            "symlink-meta",
+            "fifo-part",
+            "meta-only",
+            "part-only",
+            "stale-active",
+        ];
+        for case in cases {
+            let inbox = temp_dir(&format!("hostile-{case}"));
+            let victim = inbox.join("victim");
+            std::fs::write(&victim, b"precious").unwrap();
+            suspend_partial(&inbox, "a.bin", &data, 5);
+            let (part, meta) = retained_paths(&inbox, &digest);
+            match case {
+                "meta-mismatch" => {
+                    let text = std::fs::read_to_string(&meta).unwrap();
+                    std::fs::write(&meta, text.replace("name=a.bin", "name=other.bin")).unwrap();
+                }
+                "meta-corrupt" => std::fs::write(&meta, b"not a record\n").unwrap(),
+                "symlink-part" => {
+                    std::fs::remove_file(&part).unwrap();
+                    std::os::unix::fs::symlink(&victim, &part).unwrap();
+                }
+                "symlink-meta" => {
+                    std::fs::remove_file(&meta).unwrap();
+                    std::os::unix::fs::symlink(&victim, &meta).unwrap();
+                }
+                "fifo-part" => {
+                    std::fs::remove_file(&part).unwrap();
+                    let status = std::process::Command::new("mkfifo")
+                        .arg(&part)
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                }
+                "meta-only" => std::fs::remove_file(&part).unwrap(),
+                "part-only" => std::fs::remove_file(&meta).unwrap(),
+                "stale-active" => {
+                    let text = std::fs::read_to_string(&meta).unwrap();
+                    std::fs::write(&meta, text.replace("state=suspended", "state=active")).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            for allow_resume in [true, false] {
+                assert!(
+                    FileReceiver::begin_with_resume(
+                        &inbox,
+                        9,
+                        "a.bin",
+                        data.len() as u64,
+                        digest,
+                        MAX_FILE_BYTES,
+                        allow_resume,
+                    )
+                    .is_err(),
+                    "case {case} allow_resume={allow_resume}"
+                );
+            }
+            // Victim intact, offered name never appeared, and
+            // whatever retained files existed still exist.
+            assert_eq!(std::fs::read(&victim).unwrap(), b"precious", "case {case}");
+            assert!(!inbox.join("a.bin").exists(), "case {case}");
+            if case != "meta-only" {
+                assert!(part.symlink_metadata().is_ok(), "case {case}");
+            }
+            if case != "part-only" {
+                assert!(meta.symlink_metadata().is_ok(), "case {case}");
+            }
+            let _ = std::fs::remove_dir_all(&inbox);
+        }
+    }
+
+    #[test]
+    fn sender_seek_to_resume_offset() {
+        let dir = temp_dir("send-seek");
+        let path = dir.join("payload.bin");
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let mut tx = FileSender::open(&path, MAX_FILE_BYTES).unwrap();
+        // Past size refused, position unchanged.
+        assert!(tx.seek_to(1001).is_err());
+        assert_eq!(tx.sent(), 0);
+        // Seek mid-file: chunks are the exact suffix.
+        tx.seek_to(400).unwrap();
+        assert_eq!(tx.sent(), 400);
+        assert!(!tx.is_exhausted());
+        let mut suffix = Vec::new();
+        while let Some(chunk) = tx.next_chunk(1) {
+            match chunk.unwrap() {
+                AgentMessage::FileChunk { offset, data, .. } => {
+                    assert_eq!(offset, 400 + suffix.len() as u64);
+                    suffix.extend_from_slice(&data);
+                }
+                other => panic!("expected chunk, got {}", other.describe()),
+            }
+        }
+        assert_eq!(suffix, data[400..]);
+        assert!(tx.is_exhausted());
+        // Seek to exactly size: exhausted, no chunks.
+        tx.seek_to(1000).unwrap();
+        assert!(tx.is_exhausted());
+        assert!(tx.next_chunk(1).is_none());
+        // Seek back to 0 restarts the stream.
+        tx.seek_to(0).unwrap();
+        match tx.next_chunk(1).unwrap().unwrap() {
+            AgentMessage::FileChunk {
+                offset,
+                data: bytes,
+                ..
+            } => {
+                assert_eq!(offset, 0);
+                assert_eq!(bytes, data);
+            }
+            other => panic!("expected chunk, got {}", other.describe()),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -35,9 +35,18 @@
 //! name. Dotfiles and `.part`/`.sent` names are skipped, so
 //! writers should stage under such a name and rename into
 //! place. The file-transfer cap is offered only when at
-//! least one of the two directories is configured. Evidence
-//! is fixture hosts over real sockets; no live guest channel
-//! has been verified.
+//! least one of the two directories is configured, and
+//! file resume is offered with it: when the host also
+//! grants resume, a receive interrupted by EOF, a transport
+//! error, or a host abort retains its partial bytes in the
+//! inbox (reported as retained, never as stored) and a
+//! re-offer of the same file is answered `FileResume` from
+//! the retained offset; a host resume request for an
+//! outbox file seeks the sender so only the suffix crosses.
+//! Without the granted cap, partials are cleaned up and
+//! transfers start at 0, as before. Evidence is fixture
+//! hosts over real sockets; no live guest channel has been
+//! verified.
 
 use crate::file_transfer::{FileReceiver, FileSender};
 use crate::guest_agent::{
@@ -157,7 +166,7 @@ pub fn offered_caps(config: &GuestAgentConfig) -> u32 {
         offered |= caps::DRAG_DROP;
     }
     if config.file_inbox_dir.is_some() || config.file_outbox_dir.is_some() {
-        offered |= caps::FILE_TRANSFER;
+        offered |= caps::FILE_TRANSFER | caps::FILE_RESUME;
     }
     offered
 }
@@ -378,8 +387,21 @@ pub struct GuestAgentReport {
     /// Failed or refused file transfers in either direction
     /// (refused offers, chunk/digest failures, host aborts,
     /// unreadable outbox files), including a `.sent` rename
-    /// that could not be done after a confirmed send.
+    /// that could not be done after a confirmed send. A
+    /// receive suspended for resume is not counted here; it
+    /// is listed in `files_retained_for_resume` instead.
     pub file_errors: usize,
+    /// Receives interrupted before completion whose partial
+    /// bytes were retained in the inbox for a later resume
+    /// (only when resume was negotiated): `(name, retained
+    /// bytes, total size)`. These files were NOT stored
+    /// under their offered name.
+    pub files_retained_for_resume: Vec<(String, u64, u64)>,
+    /// Outbox files the host resumed from a retained offset:
+    /// `(name, resumed-from offset)`. Only non-zero offsets
+    /// are listed; the file still counts in `files_sent`
+    /// once the host confirms storage.
+    pub files_sent_resumed_from: Vec<(String, u64)>,
     /// Drag-drop seam error transitions (subset of
     /// `feed_errors`): unreadable/invalid outbox list, or
     /// an inbox record that could not be written.
@@ -624,6 +646,53 @@ fn abort_reason(reason: &str) -> String {
         .collect()
 }
 
+/// Suspend one interrupted receiver for a later resume when
+/// resume was negotiated and it holds bytes worth keeping;
+/// otherwise abort it (partial removed), as before resume
+/// existed. Returns a suspend failure to report: the
+/// partial is still retained then, but its sidecar may read
+/// active and refuse a later begin until an operator
+/// clears it, so it is not listed as cleanly retained.
+fn retain_or_abort(
+    receiver: FileReceiver,
+    resume_negotiated: bool,
+    retained: &mut Vec<(String, u64, u64)>,
+) -> Option<String> {
+    if resume_negotiated && receiver.received() > 0 {
+        let entry = (
+            receiver.name().to_string(),
+            receiver.received(),
+            receiver.size(),
+        );
+        match receiver.suspend() {
+            Ok(()) => {
+                retained.push(entry);
+                None
+            }
+            Err(reason) => Some(format!(
+                "retaining {} ({} of {} bytes) for resume failed: {reason}",
+                entry.0, entry.1, entry.2
+            )),
+        }
+    } else {
+        receiver.abort();
+        None
+    }
+}
+
+/// Honest suffix for an error that leaves retained partials
+/// behind: they are resumable, never stored.
+fn retained_note(retained: &[(String, u64, u64)]) -> String {
+    if retained.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = retained
+        .iter()
+        .map(|(name, kept, size)| format!("{name} ({kept} of {size} bytes)"))
+        .collect();
+    format!("; retained for resume, not stored: {}", parts.join(", "))
+}
+
 /// One outbound (guest->host) send in flight. At most one
 /// exists at a time; `offered` is false while the offer is
 /// still pending (e.g. waiting out the concurrent-transfer
@@ -636,6 +705,8 @@ struct OutboundSend {
     offered: bool,
     accepted: bool,
     complete_sent: bool,
+    /// Offset the host resumed this send from (0 = fresh).
+    resumed_from: u64,
 }
 
 /// First transfer id at or after `start` not held by an
@@ -921,6 +992,8 @@ where
         files_sent: 0,
         files_received: 0,
         file_errors: 0,
+        files_retained_for_resume: Vec::new(),
+        files_sent_resumed_from: Vec::new(),
         drag_drop_errors: 0,
         feed_errors: 0,
         windows_feed_errors: 0,
@@ -1023,531 +1096,671 @@ where
         report.heartbeats_sent += 1;
     }
 
-    loop {
-        if inbound_flooded.load(Ordering::SeqCst) {
-            return Err(inbound_flood_error());
-        }
-        if let Some(max) = config.max_runtime {
-            if started.elapsed() >= max {
-                report.end_reason = EndReason::MaxRuntime;
-                break;
+    // The session loop runs as a closure so every exit —
+    // host shutdown/error, EOF, max runtime, transport or
+    // protocol error — passes the receiver cleanup below:
+    // an interrupted receive is suspended for resume (when
+    // negotiated) instead of being dropped and deleted.
+    let loop_result: Result<(), String> = (|| {
+        loop {
+            if inbound_flooded.load(Ordering::SeqCst) {
+                return Err(inbound_flood_error());
             }
-        }
-        // While an accepted outbox send still has chunks to
-        // stream, wake promptly between bursts instead of
-        // waiting out the full poll interval; inbound is
-        // still checked every iteration.
-        let streaming = outbound_send
-            .as_ref()
-            .is_some_and(|active| active.accepted && !active.complete_sent);
-        let wait = if streaming {
-            config.poll_interval.min(Duration::from_millis(5))
-        } else {
-            config.poll_interval
-        };
-        match rx.recv_timeout(wait) {
-            Ok(Inbound::Message(msg)) => {
-                let is_shutdown = matches!(msg, AgentMessage::Shutdown { .. });
-                let is_error = matches!(msg, AgentMessage::Error { .. });
-                session.accept_inbound(&msg)?;
-                match &msg {
-                    AgentMessage::Clipboard { data, .. } => {
-                        if let Some(file) = &config.clipboard_file {
-                            write_clipboard_file(file, data)?;
-                            clipboard_state = Some(data.clone());
-                            clipboard_stamp = seam_stamp(file);
-                            clipboard_error_tracker.record_ok();
-                            // Echo suppression: what the host
-                            // just gave us is not re-announced
-                            // as a guest clipboard change.
-                            last_clipboard_sent = Some(data.clone());
-                            report.clipboard_received += 1;
-                        }
-                    }
-                    AgentMessage::DragDropOffer { names, .. } => {
-                        // Names only; nothing is materialized
-                        // in the guest filesystem. With a seam
-                        // directory the offer is recorded to
-                        // the inbox for an operator bridge; a
-                        // failed record is counted, never
-                        // fatal to the session.
-                        report.drag_offers_received += 1;
-                        if let Some(dir) = &config.drag_drop_dir {
-                            let inbox = crate::drag_drop::drag_inbox_path(dir);
-                            match crate::drag_drop::write_drag_names(&inbox, names) {
-                                Ok(()) => drag_error_tracker.record_ok(),
-                                Err(_) => {
-                                    if drag_error_tracker.record_error() {
-                                        report.drag_drop_errors += 1;
-                                        report.feed_errors += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // File transfer. `accept_inbound` above has
-                    // already validated direction, caps, ids,
-                    // offsets, and sizes; what remains is the
-                    // storage/send bookkeeping. Every reply
-                    // goes through `send`, so outbound state is
-                    // validated the same way.
-                    AgentMessage::FileOffer {
-                        transfer_id,
-                        name,
-                        size,
-                        sha256,
-                        ..
-                    } => {
-                        let reply = match &config.file_inbox_dir {
-                            Some(inbox) => match FileReceiver::begin(
-                                inbox,
-                                *transfer_id,
-                                name,
-                                *size,
-                                *sha256,
-                                config.file_max_bytes,
-                            ) {
-                                Ok(receiver) => {
-                                    file_receivers.insert(*transfer_id, receiver);
-                                    AgentMessage::FileAccept {
-                                        transfer_id: *transfer_id,
-                                    }
-                                }
-                                Err(reason) => {
-                                    report.file_errors += 1;
-                                    AgentMessage::FileAbort {
-                                        transfer_id: *transfer_id,
-                                        reason: abort_reason(&reason),
-                                    }
-                                }
-                            },
-                            None => {
-                                report.file_errors += 1;
-                                AgentMessage::FileAbort {
-                                    transfer_id: *transfer_id,
-                                    reason: "no file inbox configured".into(),
-                                }
-                            }
-                        };
-                        send(&mut writer, &mut session, &reply)?;
-                    }
-                    AgentMessage::FileChunk {
-                        transfer_id,
-                        offset,
-                        data,
-                    } => {
-                        let failure = match file_receivers.get_mut(transfer_id) {
-                            Some(receiver) => receiver.write_chunk(*offset, data).err(),
-                            None => Some(format!("no active receiver for transfer {transfer_id}")),
-                        };
-                        if let Some(reason) = failure {
-                            if let Some(receiver) = file_receivers.remove(transfer_id) {
-                                receiver.abort();
-                            }
-                            report.file_errors += 1;
-                            send(
-                                &mut writer,
-                                &mut session,
-                                &AgentMessage::FileAbort {
-                                    transfer_id: *transfer_id,
-                                    reason: abort_reason(&reason),
-                                },
-                            )?;
-                        }
-                    }
-                    AgentMessage::FileComplete { transfer_id } => {
-                        let reply = match file_receivers.remove(transfer_id) {
-                            Some(receiver) => match receiver.finish() {
-                                Ok(_) => {
-                                    report.files_received += 1;
-                                    AgentMessage::FileStored {
-                                        transfer_id: *transfer_id,
-                                    }
-                                }
-                                Err(reason) => {
-                                    report.file_errors += 1;
-                                    AgentMessage::FileAbort {
-                                        transfer_id: *transfer_id,
-                                        reason: abort_reason(&reason),
-                                    }
-                                }
-                            },
-                            None => {
-                                report.file_errors += 1;
-                                AgentMessage::FileAbort {
-                                    transfer_id: *transfer_id,
-                                    reason: format!(
-                                        "no active receiver for transfer {transfer_id}"
-                                    ),
-                                }
-                            }
-                        };
-                        send(&mut writer, &mut session, &reply)?;
-                    }
-                    AgentMessage::FileAbort { transfer_id, .. } => {
-                        // Host killed a transfer: drop the
-                        // inbound receiver (temp file removed)
-                        // or mark the outbound file failed for
-                        // this session, leaving it in place.
-                        if let Some(receiver) = file_receivers.remove(transfer_id) {
-                            receiver.abort();
-                            report.file_errors += 1;
-                        } else if outbound_send
-                            .as_ref()
-                            .is_some_and(|active| active.transfer_id == *transfer_id)
-                        {
-                            let done = outbound_send.take().unwrap();
-                            failed_files.insert(done.name);
-                            report.file_errors += 1;
-                        }
-                    }
-                    AgentMessage::FileAccept { transfer_id } => {
-                        if let Some(active) = outbound_send.as_mut() {
-                            if active.transfer_id == *transfer_id {
-                                // Streaming happens in the
-                                // outbox poll below, this same
-                                // iteration.
-                                active.accepted = true;
-                            }
-                        }
-                    }
-                    AgentMessage::FileStored { transfer_id } => {
-                        if outbound_send
-                            .as_ref()
-                            .is_some_and(|active| active.transfer_id == *transfer_id)
-                        {
-                            let done = outbound_send.take().unwrap();
-                            // Record sent before the rename: if
-                            // the rename cannot be done the file
-                            // stays in place but is not
-                            // re-offered this session.
-                            sent_files.insert(done.name);
-                            report.files_sent += 1;
-                            if rename_sent_file(&done.path, *transfer_id).is_err() {
-                                report.file_errors += 1;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                if is_shutdown {
-                    report.end_reason = EndReason::HostShutdown;
-                    break;
-                }
-                if is_error {
-                    report.end_reason = EndReason::HostError;
-                    break;
+            if let Some(max) = config.max_runtime {
+                if started.elapsed() >= max {
+                    report.end_reason = EndReason::MaxRuntime;
+                    return Ok(());
                 }
             }
-            Ok(Inbound::Closed) => {
-                report.end_reason = EndReason::HostClosed;
-                break;
-            }
-            Ok(Inbound::Failed(e)) => return Err(e),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if inbound_flooded.load(Ordering::SeqCst) {
-                    return Err(inbound_flood_error());
-                }
-                report.end_reason = EndReason::HostClosed;
-                break;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-
-        if negotiated & caps::HEARTBEAT != 0 && Instant::now() >= next_heartbeat {
-            heartbeat_seq += 1;
-            send(
-                &mut writer,
-                &mut session,
-                &AgentMessage::Heartbeat { seq: heartbeat_seq },
-            )?;
-            report.heartbeats_sent += 1;
-            next_heartbeat = Instant::now() + config.heartbeat_interval;
-        }
-
-        if negotiated & caps::WINDOWS != 0 {
-            if let Some(feed) = &config.windows_feed {
-                let stamp = seam_stamp(feed);
-                if !seam_unchanged(windows_stamp, stamp, SystemTime::now()) {
-                    match read_windows_feed(feed) {
-                        Ok(current) => {
-                            windows_stamp = stamp;
-                            windows_error_tracker.record_ok();
-                            if current != windows {
-                                for msg in diff_windows(&windows, &current) {
-                                    send(&mut writer, &mut session, &msg)?;
-                                    report.window_messages_sent += 1;
-                                }
-                                windows = current;
+            // While an accepted outbox send still has chunks to
+            // stream, wake promptly between bursts instead of
+            // waiting out the full poll interval; inbound is
+            // still checked every iteration.
+            let streaming = outbound_send
+                .as_ref()
+                .is_some_and(|active| active.accepted && !active.complete_sent);
+            let wait = if streaming {
+                config.poll_interval.min(Duration::from_millis(5))
+            } else {
+                config.poll_interval
+            };
+            match rx.recv_timeout(wait) {
+                Ok(Inbound::Message(msg)) => {
+                    let is_shutdown = matches!(msg, AgentMessage::Shutdown { .. });
+                    let is_error = matches!(msg, AgentMessage::Error { .. });
+                    session.accept_inbound(&msg)?;
+                    match &msg {
+                        AgentMessage::Clipboard { data, .. } => {
+                            if let Some(file) = &config.clipboard_file {
+                                write_clipboard_file(file, data)?;
+                                clipboard_state = Some(data.clone());
+                                clipboard_stamp = seam_stamp(file);
+                                clipboard_error_tracker.record_ok();
+                                // Echo suppression: what the host
+                                // just gave us is not re-announced
+                                // as a guest clipboard change.
+                                last_clipboard_sent = Some(data.clone());
+                                report.clipboard_received += 1;
                             }
                         }
-                        Err(_) => {
-                            // Keep last good state; a torn feed
-                            // write must not flap every window.
-                            // Count the transition into broken,
-                            // not every poll while broken.
-                            if windows_error_tracker.record_error() {
-                                report.windows_feed_errors += 1;
-                                report.feed_errors += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if negotiated & caps::CLIPBOARD != 0 {
-            if let Some(file) = &config.clipboard_file {
-                let stamp = seam_stamp(file);
-                if !seam_unchanged(clipboard_stamp, stamp, SystemTime::now()) {
-                    match read_seam_file(file, MAX_CLIPBOARD_FILE_BYTES) {
-                        Ok(bytes) => {
-                            clipboard_stamp = stamp;
-                            let changed = last_clipboard_sent.as_deref() != Some(bytes.as_slice())
-                                && clipboard_state.as_deref() != Some(bytes.as_slice());
-                            if changed {
-                                let announce = if bytes.len()
-                                    > session.clipboard_max_bytes() as usize
-                                    || session.clipboard_max_bytes() == 0
-                                {
-                                    Err(())
-                                } else {
-                                    classify_clipboard_payload(&bytes).map_err(|_| ())
-                                };
-                                match announce {
-                                    Ok(format) => {
-                                        send(
-                                            &mut writer,
-                                            &mut session,
-                                            &AgentMessage::Clipboard {
-                                                guest_to_host: true,
-                                                format,
-                                                data: bytes.clone(),
-                                            },
-                                        )?;
-                                        report.clipboard_sent += 1;
-                                        last_clipboard_sent = Some(bytes.clone());
-                                        clipboard_error_tracker.record_ok();
-                                    }
-                                    Err(()) => {
-                                        // Binary/invalid/oversize
-                                        // seam payload: skip, count
-                                        // the error transition, do
-                                        // not announce as text.
-                                        if clipboard_error_tracker.record_error() {
-                                            report.clipboard_errors += 1;
+                        AgentMessage::DragDropOffer { names, .. } => {
+                            // Names only; nothing is materialized
+                            // in the guest filesystem. With a seam
+                            // directory the offer is recorded to
+                            // the inbox for an operator bridge; a
+                            // failed record is counted, never
+                            // fatal to the session.
+                            report.drag_offers_received += 1;
+                            if let Some(dir) = &config.drag_drop_dir {
+                                let inbox = crate::drag_drop::drag_inbox_path(dir);
+                                match crate::drag_drop::write_drag_names(&inbox, names) {
+                                    Ok(()) => drag_error_tracker.record_ok(),
+                                    Err(_) => {
+                                        if drag_error_tracker.record_error() {
+                                            report.drag_drop_errors += 1;
                                             report.feed_errors += 1;
                                         }
                                     }
                                 }
-                                clipboard_state = Some(bytes);
                             }
                         }
-                        Err(_) if !file.exists() => {
-                            clipboard_stamp = None;
+                        // File transfer. `accept_inbound` above has
+                        // already validated direction, caps, ids,
+                        // offsets, and sizes; what remains is the
+                        // storage/send bookkeeping. Every reply
+                        // goes through `send`, so outbound state is
+                        // validated the same way.
+                        AgentMessage::FileOffer {
+                            transfer_id,
+                            name,
+                            size,
+                            sha256,
+                            ..
+                        } => {
+                            let reply = match &config.file_inbox_dir {
+                                Some(inbox) => match FileReceiver::begin_with_resume(
+                                    inbox,
+                                    *transfer_id,
+                                    name,
+                                    *size,
+                                    *sha256,
+                                    config.file_max_bytes,
+                                    negotiated & caps::FILE_RESUME != 0,
+                                ) {
+                                    Ok(receiver) => {
+                                        let resumed_from = receiver.resumed_from();
+                                        file_receivers.insert(*transfer_id, receiver);
+                                        if resumed_from > 0 {
+                                            AgentMessage::FileResume {
+                                                transfer_id: *transfer_id,
+                                                offset: resumed_from,
+                                            }
+                                        } else {
+                                            AgentMessage::FileAccept {
+                                                transfer_id: *transfer_id,
+                                            }
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        report.file_errors += 1;
+                                        AgentMessage::FileAbort {
+                                            transfer_id: *transfer_id,
+                                            reason: abort_reason(&reason),
+                                        }
+                                    }
+                                },
+                                None => {
+                                    report.file_errors += 1;
+                                    AgentMessage::FileAbort {
+                                        transfer_id: *transfer_id,
+                                        reason: "no file inbox configured".into(),
+                                    }
+                                }
+                            };
+                            send(&mut writer, &mut session, &reply)?;
                         }
-                        Err(_) => {
-                            if clipboard_error_tracker.record_error() {
-                                report.clipboard_errors += 1;
-                                report.feed_errors += 1;
+                        AgentMessage::FileChunk {
+                            transfer_id,
+                            offset,
+                            data,
+                        } => {
+                            let failure = match file_receivers.get_mut(transfer_id) {
+                                Some(receiver) => receiver.write_chunk(*offset, data).err(),
+                                None => {
+                                    Some(format!("no active receiver for transfer {transfer_id}"))
+                                }
+                            };
+                            if let Some(reason) = failure {
+                                if let Some(receiver) = file_receivers.remove(transfer_id) {
+                                    let name = receiver.name().to_string();
+                                    receiver.abort();
+                                    report
+                                        .files_retained_for_resume
+                                        .retain(|(kept, _, _)| kept != &name);
+                                }
+                                report.file_errors += 1;
+                                send(
+                                    &mut writer,
+                                    &mut session,
+                                    &AgentMessage::FileAbort {
+                                        transfer_id: *transfer_id,
+                                        reason: abort_reason(&reason),
+                                    },
+                                )?;
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        if negotiated & caps::DRAG_DROP != 0 {
-            if let Some(dir) = &config.drag_drop_dir {
-                let outbox = crate::drag_drop::drag_outbox_path(dir);
-                let stamp = seam_stamp(&outbox);
-                if !seam_unchanged(drag_stamp, stamp, SystemTime::now()) {
-                    match crate::drag_drop::read_drag_names(&outbox) {
-                        Ok(current) => {
-                            drag_stamp = stamp;
-                            drag_error_tracker.record_ok();
-                            if current != drag_state {
-                                // Empty = offer cleared: the
-                                // protocol has no retract, so
-                                // nothing is sent; a later
-                                // non-empty list announces anew
-                                // even if it repeats an earlier
-                                // offer.
-                                if !current.is_empty() && current != last_drag_sent {
+                        AgentMessage::FileComplete { transfer_id } => {
+                            let reply = match file_receivers.remove(transfer_id) {
+                                Some(receiver) => {
+                                    let name = receiver.name().to_string();
+                                    match receiver.finish() {
+                                        Ok(_) => {
+                                            report
+                                                .files_retained_for_resume
+                                                .retain(|(kept, _, _)| kept != &name);
+                                            report.files_received += 1;
+                                            AgentMessage::FileStored {
+                                                transfer_id: *transfer_id,
+                                            }
+                                        }
+                                        Err(reason) => {
+                                            // Digest/size mismatch
+                                            // deletes the retained
+                                            // state too.
+                                            report
+                                                .files_retained_for_resume
+                                                .retain(|(kept, _, _)| kept != &name);
+                                            report.file_errors += 1;
+                                            AgentMessage::FileAbort {
+                                                transfer_id: *transfer_id,
+                                                reason: abort_reason(&reason),
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    report.file_errors += 1;
+                                    AgentMessage::FileAbort {
+                                        transfer_id: *transfer_id,
+                                        reason: format!(
+                                            "no active receiver for transfer {transfer_id}"
+                                        ),
+                                    }
+                                }
+                            };
+                            send(&mut writer, &mut session, &reply)?;
+                        }
+                        AgentMessage::FileAbort { transfer_id, .. } => {
+                            // Host interrupted a transfer: retain
+                            // an inbound partial for a later resume
+                            // when resume was negotiated (a
+                            // suspension, not a file error), else
+                            // drop the receiver; or mark the
+                            // outbound file failed for this
+                            // session, leaving it in place.
+                            if let Some(receiver) = file_receivers.remove(transfer_id) {
+                                let before = report.files_retained_for_resume.len();
+                                if let Some(error) = retain_or_abort(
+                                    receiver,
+                                    negotiated & caps::FILE_RESUME != 0,
+                                    &mut report.files_retained_for_resume,
+                                ) {
+                                    return Err(error);
+                                }
+                                if report.files_retained_for_resume.len() == before {
+                                    report.file_errors += 1;
+                                }
+                            } else if outbound_send
+                                .as_ref()
+                                .is_some_and(|active| active.transfer_id == *transfer_id)
+                            {
+                                let done = outbound_send.take().unwrap();
+                                failed_files.insert(done.name);
+                                report.file_errors += 1;
+                            }
+                        }
+                        AgentMessage::FileAccept { transfer_id } => {
+                            if let Some(active) = outbound_send.as_mut() {
+                                if active.transfer_id == *transfer_id {
+                                    // Streaming happens in the
+                                    // outbox poll below, this same
+                                    // iteration.
+                                    active.accepted = true;
+                                }
+                            }
+                        }
+                        AgentMessage::FileResume {
+                            transfer_id,
+                            offset,
+                        } => {
+                            // Host retained `offset` bytes of the
+                            // outbox file from an earlier session:
+                            // seek so only the suffix streams (in
+                            // the outbox poll below, this same
+                            // iteration). An offset past the file
+                            // is a host protocol violation: abort
+                            // the transfer and end the session,
+                            // like other protocol violations. A
+                            // local seek failure instead aborts
+                            // and marks the file failed, leaving
+                            // it in place.
+                            let active_size = outbound_send
+                                .as_ref()
+                                .filter(|active| active.transfer_id == *transfer_id)
+                                .map(|active| active.sender.size());
+                            if let Some(size) = active_size {
+                                if *offset > size {
+                                    let reason = format!(
+                                        "file resume offset {offset} past file size {size}"
+                                    );
+                                    let _ = send(
+                                        &mut writer,
+                                        &mut session,
+                                        &AgentMessage::FileAbort {
+                                            transfer_id: *transfer_id,
+                                            reason: reason.clone(),
+                                        },
+                                    );
+                                    return Err(reason);
+                                }
+                                let seek_result = {
+                                    let active = outbound_send.as_mut().unwrap();
+                                    match active.sender.seek_to(*offset) {
+                                        Ok(()) => {
+                                            active.accepted = true;
+                                            active.resumed_from = *offset;
+                                            Ok(())
+                                        }
+                                        Err(reason) => Err(reason),
+                                    }
+                                };
+                                if let Err(reason) = seek_result {
+                                    let done = outbound_send.take().unwrap();
+                                    failed_files.insert(done.name);
+                                    report.file_errors += 1;
                                     send(
                                         &mut writer,
                                         &mut session,
-                                        &AgentMessage::DragDropOffer {
-                                            guest_to_host: true,
-                                            names: current.clone(),
+                                        &AgentMessage::FileAbort {
+                                            transfer_id: *transfer_id,
+                                            reason: abort_reason(&reason),
                                         },
                                     )?;
-                                    report.drag_offers_sent += 1;
                                 }
-                                if current.is_empty() {
-                                    last_drag_sent = Vec::new();
-                                } else {
-                                    last_drag_sent = current.clone();
-                                }
-                                drag_state = current;
                             }
                         }
-                        Err(_) if !outbox.exists() => {
-                            drag_stamp = None;
-                            drag_state = Vec::new();
-                            last_drag_sent = Vec::new();
-                        }
-                        Err(_) => {
-                            // Torn/invalid outbox: keep last
-                            // good state, count the transition.
-                            if drag_error_tracker.record_error() {
-                                report.drag_drop_errors += 1;
-                                report.feed_errors += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if negotiated & caps::FILE_TRANSFER != 0 {
-            if let Some(outbox) = &config.file_outbox_dir {
-                // Pick the next file to offer (one active
-                // send at a time). An unreadable/oversize
-                // file is marked failed for this session and
-                // counted, never retried in a hot loop.
-                if outbound_send.is_none() {
-                    match scan_file_outbox(outbox, &sent_files, &failed_files) {
-                        Ok(Some(path)) => {
-                            outbox_error_tracker.record_ok();
-                            let name = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            match FileSender::open(&path, config.file_max_bytes) {
-                                Ok(sender) => {
-                                    outbound_send = Some(OutboundSend {
-                                        transfer_id: next_free_transfer_id(
-                                            next_transfer_id,
-                                            &file_receivers,
-                                        ),
-                                        path,
-                                        name,
-                                        sender,
-                                        offered: false,
-                                        accepted: false,
-                                        complete_sent: false,
-                                    });
+                        AgentMessage::FileStored { transfer_id } => {
+                            if outbound_send
+                                .as_ref()
+                                .is_some_and(|active| active.transfer_id == *transfer_id)
+                            {
+                                let done = outbound_send.take().unwrap();
+                                if done.resumed_from > 0 {
+                                    report
+                                        .files_sent_resumed_from
+                                        .push((done.name.clone(), done.resumed_from));
                                 }
-                                Err(_) => {
-                                    failed_files.insert(name);
+                                // Record sent before the rename: if
+                                // the rename cannot be done the file
+                                // stays in place but is not
+                                // re-offered this session.
+                                sent_files.insert(done.name);
+                                report.files_sent += 1;
+                                if rename_sent_file(&done.path, *transfer_id).is_err() {
                                     report.file_errors += 1;
                                 }
                             }
                         }
-                        Ok(None) => outbox_error_tracker.record_ok(),
-                        Err(_) => {
-                            // Outbox became unreadable mid-
-                            // session: count the transition,
-                            // keep the session alive.
-                            if outbox_error_tracker.record_error() {
+                        _ => {}
+                    }
+                    if is_shutdown {
+                        report.end_reason = EndReason::HostShutdown;
+                        return Ok(());
+                    }
+                    if is_error {
+                        report.end_reason = EndReason::HostError;
+                        return Ok(());
+                    }
+                }
+                Ok(Inbound::Closed) => {
+                    report.end_reason = EndReason::HostClosed;
+                    return Ok(());
+                }
+                Ok(Inbound::Failed(e)) => return Err(e),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if inbound_flooded.load(Ordering::SeqCst) {
+                        return Err(inbound_flood_error());
+                    }
+                    report.end_reason = EndReason::HostClosed;
+                    return Ok(());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+
+            if negotiated & caps::HEARTBEAT != 0 && Instant::now() >= next_heartbeat {
+                heartbeat_seq += 1;
+                send(
+                    &mut writer,
+                    &mut session,
+                    &AgentMessage::Heartbeat { seq: heartbeat_seq },
+                )?;
+                report.heartbeats_sent += 1;
+                next_heartbeat = Instant::now() + config.heartbeat_interval;
+            }
+
+            if negotiated & caps::WINDOWS != 0 {
+                if let Some(feed) = &config.windows_feed {
+                    let stamp = seam_stamp(feed);
+                    if !seam_unchanged(windows_stamp, stamp, SystemTime::now()) {
+                        match read_windows_feed(feed) {
+                            Ok(current) => {
+                                windows_stamp = stamp;
+                                windows_error_tracker.record_ok();
+                                if current != windows {
+                                    for msg in diff_windows(&windows, &current) {
+                                        send(&mut writer, &mut session, &msg)?;
+                                        report.window_messages_sent += 1;
+                                    }
+                                    windows = current;
+                                }
+                            }
+                            Err(_) => {
+                                // Keep last good state; a torn feed
+                                // write must not flap every window.
+                                // Count the transition into broken,
+                                // not every poll while broken.
+                                if windows_error_tracker.record_error() {
+                                    report.windows_feed_errors += 1;
+                                    report.feed_errors += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if negotiated & caps::CLIPBOARD != 0 {
+                if let Some(file) = &config.clipboard_file {
+                    let stamp = seam_stamp(file);
+                    if !seam_unchanged(clipboard_stamp, stamp, SystemTime::now()) {
+                        match read_seam_file(file, MAX_CLIPBOARD_FILE_BYTES) {
+                            Ok(bytes) => {
+                                clipboard_stamp = stamp;
+                                let changed = last_clipboard_sent.as_deref()
+                                    != Some(bytes.as_slice())
+                                    && clipboard_state.as_deref() != Some(bytes.as_slice());
+                                if changed {
+                                    let announce = if bytes.len()
+                                        > session.clipboard_max_bytes() as usize
+                                        || session.clipboard_max_bytes() == 0
+                                    {
+                                        Err(())
+                                    } else {
+                                        classify_clipboard_payload(&bytes).map_err(|_| ())
+                                    };
+                                    match announce {
+                                        Ok(format) => {
+                                            send(
+                                                &mut writer,
+                                                &mut session,
+                                                &AgentMessage::Clipboard {
+                                                    guest_to_host: true,
+                                                    format,
+                                                    data: bytes.clone(),
+                                                },
+                                            )?;
+                                            report.clipboard_sent += 1;
+                                            last_clipboard_sent = Some(bytes.clone());
+                                            clipboard_error_tracker.record_ok();
+                                        }
+                                        Err(()) => {
+                                            // Binary/invalid/oversize
+                                            // seam payload: skip, count
+                                            // the error transition, do
+                                            // not announce as text.
+                                            if clipboard_error_tracker.record_error() {
+                                                report.clipboard_errors += 1;
+                                                report.feed_errors += 1;
+                                            }
+                                        }
+                                    }
+                                    clipboard_state = Some(bytes);
+                                }
+                            }
+                            Err(_) if !file.exists() => {
+                                clipboard_stamp = None;
+                            }
+                            Err(_) => {
+                                if clipboard_error_tracker.record_error() {
+                                    report.clipboard_errors += 1;
+                                    report.feed_errors += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if negotiated & caps::DRAG_DROP != 0 {
+                if let Some(dir) = &config.drag_drop_dir {
+                    let outbox = crate::drag_drop::drag_outbox_path(dir);
+                    let stamp = seam_stamp(&outbox);
+                    if !seam_unchanged(drag_stamp, stamp, SystemTime::now()) {
+                        match crate::drag_drop::read_drag_names(&outbox) {
+                            Ok(current) => {
+                                drag_stamp = stamp;
+                                drag_error_tracker.record_ok();
+                                if current != drag_state {
+                                    // Empty = offer cleared: the
+                                    // protocol has no retract, so
+                                    // nothing is sent; a later
+                                    // non-empty list announces anew
+                                    // even if it repeats an earlier
+                                    // offer.
+                                    if !current.is_empty() && current != last_drag_sent {
+                                        send(
+                                            &mut writer,
+                                            &mut session,
+                                            &AgentMessage::DragDropOffer {
+                                                guest_to_host: true,
+                                                names: current.clone(),
+                                            },
+                                        )?;
+                                        report.drag_offers_sent += 1;
+                                    }
+                                    if current.is_empty() {
+                                        last_drag_sent = Vec::new();
+                                    } else {
+                                        last_drag_sent = current.clone();
+                                    }
+                                    drag_state = current;
+                                }
+                            }
+                            Err(_) if !outbox.exists() => {
+                                drag_stamp = None;
+                                drag_state = Vec::new();
+                                last_drag_sent = Vec::new();
+                            }
+                            Err(_) => {
+                                // Torn/invalid outbox: keep last
+                                // good state, count the transition.
+                                if drag_error_tracker.record_error() {
+                                    report.drag_drop_errors += 1;
+                                    report.feed_errors += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if negotiated & caps::FILE_TRANSFER != 0 {
+                if let Some(outbox) = &config.file_outbox_dir {
+                    // Pick the next file to offer (one active
+                    // send at a time). An unreadable/oversize
+                    // file is marked failed for this session and
+                    // counted, never retried in a hot loop.
+                    if outbound_send.is_none() {
+                        match scan_file_outbox(outbox, &sent_files, &failed_files) {
+                            Ok(Some(path)) => {
+                                outbox_error_tracker.record_ok();
+                                let name = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                match FileSender::open(&path, config.file_max_bytes) {
+                                    Ok(sender) => {
+                                        outbound_send = Some(OutboundSend {
+                                            transfer_id: next_free_transfer_id(
+                                                next_transfer_id,
+                                                &file_receivers,
+                                            ),
+                                            path,
+                                            name,
+                                            sender,
+                                            offered: false,
+                                            accepted: false,
+                                            complete_sent: false,
+                                            resumed_from: 0,
+                                        });
+                                    }
+                                    Err(_) => {
+                                        failed_files.insert(name);
+                                        report.file_errors += 1;
+                                    }
+                                }
+                            }
+                            Ok(None) => outbox_error_tracker.record_ok(),
+                            Err(_) => {
+                                // Outbox became unreadable mid-
+                                // session: count the transition,
+                                // keep the session alive.
+                                if outbox_error_tracker.record_error() {
+                                    report.file_errors += 1;
+                                }
+                            }
+                        }
+                    }
+
+                    // Offer the pending send. The id is refreshed
+                    // against inbound receivers first (the host
+                    // may have taken the pending id); a collision
+                    // the session validator still reports is
+                    // bumped and retried once, then the file is
+                    // marked failed. Hitting the concurrent cap
+                    // is transient: the send stays pending and is
+                    // retried next poll without re-hashing.
+                    if outbound_send.as_ref().is_some_and(|active| !active.offered) {
+                        let mut offer_result = {
+                            let active = outbound_send.as_mut().unwrap();
+                            active.transfer_id =
+                                next_free_transfer_id(active.transfer_id, &file_receivers);
+                            let offer = active.sender.offer(active.transfer_id, true);
+                            send(&mut writer, &mut session, &offer)
+                        };
+                        if matches!(&offer_result, Err(e) if e.contains("already in use")) {
+                            let active = outbound_send.as_mut().unwrap();
+                            active.transfer_id = next_free_transfer_id(
+                                active.transfer_id.wrapping_add(1),
+                                &file_receivers,
+                            );
+                            let offer = active.sender.offer(active.transfer_id, true);
+                            offer_result = send(&mut writer, &mut session, &offer);
+                        }
+                        match offer_result {
+                            Ok(()) => {
+                                let active = outbound_send.as_mut().unwrap();
+                                active.offered = true;
+                                next_transfer_id = active.transfer_id.wrapping_add(1);
+                                if next_transfer_id == 0 {
+                                    next_transfer_id = 1;
+                                }
+                            }
+                            Err(e) if e.contains("concurrent-transfer cap") => {}
+                            Err(e) if e.contains("already in use") => {
+                                let done = outbound_send.take().unwrap();
+                                failed_files.insert(done.name);
                                 report.file_errors += 1;
                             }
+                            Err(e) => return Err(e),
                         }
                     }
-                }
 
-                // Offer the pending send. The id is refreshed
-                // against inbound receivers first (the host
-                // may have taken the pending id); a collision
-                // the session validator still reports is
-                // bumped and retried once, then the file is
-                // marked failed. Hitting the concurrent cap
-                // is transient: the send stays pending and is
-                // retried next poll without re-hashing.
-                if outbound_send.as_ref().is_some_and(|active| !active.offered) {
-                    let mut offer_result = {
-                        let active = outbound_send.as_mut().unwrap();
-                        active.transfer_id =
-                            next_free_transfer_id(active.transfer_id, &file_receivers);
-                        let offer = active.sender.offer(active.transfer_id, true);
-                        send(&mut writer, &mut session, &offer)
-                    };
-                    if matches!(&offer_result, Err(e) if e.contains("already in use")) {
-                        let active = outbound_send.as_mut().unwrap();
-                        active.transfer_id = next_free_transfer_id(
-                            active.transfer_id.wrapping_add(1),
-                            &file_receivers,
-                        );
-                        let offer = active.sender.offer(active.transfer_id, true);
-                        offer_result = send(&mut writer, &mut session, &offer);
-                    }
-                    match offer_result {
-                        Ok(()) => {
-                            let active = outbound_send.as_mut().unwrap();
-                            active.offered = true;
-                            next_transfer_id = active.transfer_id.wrapping_add(1);
-                            if next_transfer_id == 0 {
-                                next_transfer_id = 1;
+                    // Stream an accepted send in bounded bursts
+                    // so inbound stays responsive; complete as
+                    // soon as the sender is exhausted (including
+                    // a zero-length file, which has no chunks).
+                    let mut stream_failure: Option<String> = None;
+                    if let Some(active) = outbound_send.as_mut() {
+                        if active.offered && active.accepted && !active.complete_sent {
+                            for _ in 0..FILE_CHUNK_BURST {
+                                match active.sender.next_chunk(active.transfer_id) {
+                                    Some(Ok(chunk)) => {
+                                        send(&mut writer, &mut session, &chunk)?;
+                                    }
+                                    Some(Err(reason)) => {
+                                        stream_failure = Some(reason);
+                                        break;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            if stream_failure.is_none() && active.sender.is_exhausted() {
+                                let complete = AgentMessage::FileComplete {
+                                    transfer_id: active.transfer_id,
+                                };
+                                send(&mut writer, &mut session, &complete)?;
+                                active.complete_sent = true;
                             }
                         }
-                        Err(e) if e.contains("concurrent-transfer cap") => {}
-                        Err(e) if e.contains("already in use") => {
-                            let done = outbound_send.take().unwrap();
-                            failed_files.insert(done.name);
-                            report.file_errors += 1;
-                        }
-                        Err(e) => return Err(e),
                     }
-                }
-
-                // Stream an accepted send in bounded bursts
-                // so inbound stays responsive; complete as
-                // soon as the sender is exhausted (including
-                // a zero-length file, which has no chunks).
-                let mut stream_failure: Option<String> = None;
-                if let Some(active) = outbound_send.as_mut() {
-                    if active.offered && active.accepted && !active.complete_sent {
-                        for _ in 0..FILE_CHUNK_BURST {
-                            match active.sender.next_chunk(active.transfer_id) {
-                                Some(Ok(chunk)) => {
-                                    send(&mut writer, &mut session, &chunk)?;
-                                }
-                                Some(Err(reason)) => {
-                                    stream_failure = Some(reason);
-                                    break;
-                                }
-                                None => break,
-                            }
-                        }
-                        if stream_failure.is_none() && active.sender.is_exhausted() {
-                            let complete = AgentMessage::FileComplete {
-                                transfer_id: active.transfer_id,
-                            };
-                            send(&mut writer, &mut session, &complete)?;
-                            active.complete_sent = true;
-                        }
+                    if let Some(reason) = stream_failure {
+                        // The file changed under the sender: abort
+                        // the transfer, mark the file failed for
+                        // this session, leave it in place.
+                        let done = outbound_send.take().unwrap();
+                        failed_files.insert(done.name);
+                        report.file_errors += 1;
+                        send(
+                            &mut writer,
+                            &mut session,
+                            &AgentMessage::FileAbort {
+                                transfer_id: done.transfer_id,
+                                reason: abort_reason(&reason),
+                            },
+                        )?;
                     }
-                }
-                if let Some(reason) = stream_failure {
-                    // The file changed under the sender: abort
-                    // the transfer, mark the file failed for
-                    // this session, leave it in place.
-                    let done = outbound_send.take().unwrap();
-                    failed_files.insert(done.name);
-                    report.file_errors += 1;
-                    send(
-                        &mut writer,
-                        &mut session,
-                        &AgentMessage::FileAbort {
-                            transfer_id: done.transfer_id,
-                            reason: abort_reason(&reason),
-                        },
-                    )?;
                 }
             }
         }
+    })();
+    let mut suspend_errors: Vec<String> = Vec::new();
+    for (_, receiver) in std::mem::take(&mut file_receivers) {
+        if let Some(error) = retain_or_abort(
+            receiver,
+            negotiated & caps::FILE_RESUME != 0,
+            &mut report.files_retained_for_resume,
+        ) {
+            suspend_errors.push(error);
+        }
+    }
+    if let Err(reason) = loop_result {
+        let mut message = format!(
+            "{reason}{}",
+            retained_note(&report.files_retained_for_resume)
+        );
+        if !suspend_errors.is_empty() {
+            message.push_str(&format!("; {}", suspend_errors.join("; ")));
+        }
+        return Err(message);
+    }
+    if !suspend_errors.is_empty() {
+        return Err(format!(
+            "{}{}",
+            suspend_errors.join("; "),
+            retained_note(&report.files_retained_for_resume)
+        ));
     }
 
     Ok(report)
@@ -1777,7 +1990,7 @@ mod tests {
         };
         assert_eq!(
             offered_caps(&inbox_only),
-            caps::HEARTBEAT | caps::FILE_TRANSFER
+            caps::HEARTBEAT | caps::FILE_TRANSFER | caps::FILE_RESUME
         );
         let outbox_only = GuestAgentConfig {
             file_outbox_dir: Some(PathBuf::from("/tmp/file-outbox")),
@@ -1785,7 +1998,7 @@ mod tests {
         };
         assert_eq!(
             offered_caps(&outbox_only),
-            caps::HEARTBEAT | caps::FILE_TRANSFER
+            caps::HEARTBEAT | caps::FILE_TRANSFER | caps::FILE_RESUME
         );
         assert_eq!(GuestAgentConfig::default().file_max_bytes, MAX_FILE_BYTES);
     }
@@ -2174,7 +2387,7 @@ mod tests {
         host_handshake(
             &mut host_read,
             &mut host_write,
-            caps::HEARTBEAT | caps::FILE_TRANSFER,
+            caps::HEARTBEAT | caps::FILE_TRANSFER | caps::FILE_RESUME,
         );
 
         host_send_msg(
@@ -2263,7 +2476,7 @@ mod tests {
         host_handshake(
             &mut host_read,
             &mut host_write,
-            caps::HEARTBEAT | caps::FILE_TRANSFER,
+            caps::HEARTBEAT | caps::FILE_TRANSFER | caps::FILE_RESUME,
         );
 
         let transfer_id = match host_read_non_heartbeat(&mut host_read) {
@@ -2367,7 +2580,7 @@ mod tests {
         host_handshake(
             &mut host_read,
             &mut host_write,
-            caps::HEARTBEAT | caps::FILE_TRANSFER,
+            caps::HEARTBEAT | caps::FILE_TRANSFER | caps::FILE_RESUME,
         );
 
         host_send_msg(
@@ -2402,6 +2615,286 @@ mod tests {
         assert_eq!(report.files_received, 0);
         assert_eq!(report.files_sent, 0);
         assert_eq!(report.file_errors, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn file_inbox_receive_resumes_across_sessions() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = file_test_dir("file-resume-inbox");
+        let inbox = dir.join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        let data: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+        let partial = 100_000usize;
+        let config = GuestAgentConfig {
+            file_inbox_dir: Some(inbox.clone()),
+            heartbeat_interval: Duration::from_millis(50),
+            poll_interval: Duration::from_millis(10),
+            max_runtime: Some(Duration::from_secs(10)),
+            ..GuestAgentConfig::default()
+        };
+        let offer = AgentMessage::FileOffer {
+            transfer_id: 42,
+            guest_to_host: false,
+            name: "hello.bin".into(),
+            size: data.len() as u64,
+            sha256: crate::file_transfer::sha256(&data),
+        };
+
+        // Session 1: partial chunk, then the host drops the
+        // connection. The daemon retains the partial for
+        // resume and does not claim it received or stored.
+        let (host, guest) = UnixStream::pair().unwrap();
+        let guest_reader = guest.try_clone().unwrap();
+        let session_config = config.clone();
+        let agent =
+            std::thread::spawn(move || run_guest_agent(guest_reader, guest, &session_config));
+        let mut host_read = host.try_clone().unwrap();
+        let mut host_write = host;
+        host_handshake(
+            &mut host_read,
+            &mut host_write,
+            caps::HEARTBEAT | caps::FILE_TRANSFER | caps::FILE_RESUME,
+        );
+        host_send_msg(&mut host_write, &offer);
+        match host_read_non_heartbeat(&mut host_read) {
+            AgentMessage::FileAccept { transfer_id: 42 } => {}
+            other => panic!("expected file-accept, got {}", other.describe()),
+        }
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::FileChunk {
+                transfer_id: 42,
+                offset: 0,
+                data: data[..partial].to_vec(),
+            },
+        );
+        drop(host_write);
+        drop(host_read);
+        let report = agent.join().unwrap().unwrap();
+        assert_eq!(report.end_reason, EndReason::HostClosed);
+        assert_eq!(report.files_received, 0);
+        assert_eq!(report.file_errors, 0);
+        assert_eq!(
+            report.files_retained_for_resume,
+            vec![("hello.bin".to_string(), partial as u64, data.len() as u64)]
+        );
+        assert!(!inbox.join("hello.bin").exists());
+
+        // Session 2: same offer resumes from the exact
+        // retained offset; only the suffix is sent.
+        let (host, guest) = UnixStream::pair().unwrap();
+        let guest_reader = guest.try_clone().unwrap();
+        let agent = std::thread::spawn(move || run_guest_agent(guest_reader, guest, &config));
+        let mut host_read = host.try_clone().unwrap();
+        let mut host_write = host;
+        host_handshake(
+            &mut host_read,
+            &mut host_write,
+            caps::HEARTBEAT | caps::FILE_TRANSFER | caps::FILE_RESUME,
+        );
+        host_send_msg(&mut host_write, &offer);
+        match host_read_non_heartbeat(&mut host_read) {
+            AgentMessage::FileResume {
+                transfer_id: 42,
+                offset,
+            } => assert_eq!(offset, partial as u64),
+            other => panic!("expected file-resume, got {}", other.describe()),
+        }
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::FileChunk {
+                transfer_id: 42,
+                offset: partial as u64,
+                data: data[partial..].to_vec(),
+            },
+        );
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::FileComplete { transfer_id: 42 },
+        );
+        match host_read_non_heartbeat(&mut host_read) {
+            AgentMessage::FileStored { transfer_id: 42 } => {}
+            other => panic!("expected file-stored, got {}", other.describe()),
+        }
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::Shutdown {
+                reason: "test done".into(),
+            },
+        );
+        let report = agent.join().unwrap().unwrap();
+        assert_eq!(report.files_received, 1);
+        assert_eq!(report.file_errors, 0);
+        assert!(report.files_retained_for_resume.is_empty());
+        assert_eq!(std::fs::read(inbox.join("hello.bin")).unwrap(), data);
+        assert_eq!(
+            std::fs::read_dir(&inbox).unwrap().count(),
+            1,
+            "partial and sidecar gone after the stored resume"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_outbox_send_resumes_from_host_offset() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = file_test_dir("file-resume-outbox");
+        let outbox = dir.join("outbox");
+        std::fs::create_dir(&outbox).unwrap();
+        let data: Vec<u8> = (0..300_000).map(|i| (i % 253) as u8).collect();
+        let partial = 100_000usize;
+        std::fs::write(outbox.join("payload.bin"), &data).unwrap();
+
+        let (host, guest) = UnixStream::pair().unwrap();
+        let config = GuestAgentConfig {
+            file_outbox_dir: Some(outbox.clone()),
+            heartbeat_interval: Duration::from_millis(50),
+            poll_interval: Duration::from_millis(10),
+            max_runtime: Some(Duration::from_secs(10)),
+            ..GuestAgentConfig::default()
+        };
+        let guest_reader = guest.try_clone().unwrap();
+        let agent = std::thread::spawn(move || run_guest_agent(guest_reader, guest, &config));
+        let mut host_read = host.try_clone().unwrap();
+        let mut host_write = host;
+        host_handshake(
+            &mut host_read,
+            &mut host_write,
+            caps::HEARTBEAT | caps::FILE_TRANSFER | caps::FILE_RESUME,
+        );
+        let transfer_id = match host_read_non_heartbeat(&mut host_read) {
+            AgentMessage::FileOffer {
+                transfer_id,
+                guest_to_host: true,
+                name,
+                size,
+                ..
+            } => {
+                assert_eq!(name, "payload.bin");
+                assert_eq!(size, data.len() as u64);
+                transfer_id
+            }
+            other => panic!("expected file-offer, got {}", other.describe()),
+        };
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::FileResume {
+                transfer_id,
+                offset: partial as u64,
+            },
+        );
+        let mut reassembled: Vec<u8> = Vec::new();
+        let mut first_offset = None;
+        let mut completed = false;
+        for _ in 0..100 {
+            if completed {
+                break;
+            }
+            match host_read_msg(&mut host_read) {
+                AgentMessage::FileChunk {
+                    transfer_id: id,
+                    offset,
+                    data: chunk,
+                } => {
+                    assert_eq!(id, transfer_id);
+                    first_offset.get_or_insert(offset);
+                    assert_eq!(offset, partial as u64 + reassembled.len() as u64);
+                    reassembled.extend_from_slice(&chunk);
+                }
+                AgentMessage::FileComplete { transfer_id: id } => {
+                    assert_eq!(id, transfer_id);
+                    completed = true;
+                }
+                AgentMessage::Heartbeat { .. } => {}
+                other => panic!("unexpected {}", other.describe()),
+            }
+        }
+        assert!(completed);
+        assert_eq!(first_offset, Some(partial as u64));
+        assert_eq!(reassembled, data[partial..], "only the suffix crossed");
+        host_send_msg(&mut host_write, &AgentMessage::FileStored { transfer_id });
+        let sent_path = outbox.join("payload.bin.sent");
+        for _ in 0..200 {
+            if sent_path.exists() && !outbox.join("payload.bin").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(&sent_path).unwrap(), data);
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::Shutdown {
+                reason: "test done".into(),
+            },
+        );
+        let report = agent.join().unwrap().unwrap();
+        assert_eq!(report.files_sent, 1);
+        assert_eq!(report.file_errors, 0);
+        assert_eq!(
+            report.files_sent_resumed_from,
+            vec![("payload.bin".to_string(), partial as u64)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_outbox_send_refuses_resume_offset_past_size() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = file_test_dir("file-resume-oversize");
+        let outbox = dir.join("outbox");
+        std::fs::create_dir(&outbox).unwrap();
+        std::fs::write(outbox.join("payload.bin"), b"data").unwrap();
+
+        let (host, guest) = UnixStream::pair().unwrap();
+        let config = GuestAgentConfig {
+            file_outbox_dir: Some(outbox.clone()),
+            heartbeat_interval: Duration::from_millis(50),
+            poll_interval: Duration::from_millis(10),
+            max_runtime: Some(Duration::from_secs(10)),
+            ..GuestAgentConfig::default()
+        };
+        let guest_reader = guest.try_clone().unwrap();
+        let agent = std::thread::spawn(move || run_guest_agent(guest_reader, guest, &config));
+        let mut host_read = host.try_clone().unwrap();
+        let mut host_write = host;
+        host_handshake(
+            &mut host_read,
+            &mut host_write,
+            caps::HEARTBEAT | caps::FILE_TRANSFER | caps::FILE_RESUME,
+        );
+        let transfer_id = match host_read_non_heartbeat(&mut host_read) {
+            AgentMessage::FileOffer { transfer_id, .. } => transfer_id,
+            other => panic!("expected file-offer, got {}", other.describe()),
+        };
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::FileResume {
+                transfer_id,
+                offset: 5,
+            },
+        );
+        match host_read_non_heartbeat(&mut host_read) {
+            AgentMessage::FileAbort {
+                transfer_id: id,
+                reason,
+            } => {
+                assert_eq!(id, transfer_id);
+                assert!(reason.contains("offset"), "{reason}");
+            }
+            other => panic!("expected file-abort, got {}", other.describe()),
+        }
+        let err = agent.join().unwrap().unwrap_err();
+        assert!(err.contains("offset"), "{err}");
+        assert!(
+            outbox.join("payload.bin").exists(),
+            "file left in place, never renamed or deleted"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
