@@ -390,6 +390,74 @@ def test_linux(rows, tmp):
     proc = run(install + ["--apps=no-such-app"], env=env2)
     check(proc.returncode != 0, "linux: unknown app id rejected")
 
+    # Argument combinations that would silently ignore input.
+    for bad in (["--apps="], ["--apps=terminal,"],
+                ["--uninstall", str(bins / "crabbyfiles")],
+                ["--list-apps", "--uninstall"],
+                ["--uninstall", "--context-menus"],
+                ["--uninstall", f"--bin-dir={bins}"]):
+        proc = run(install + bad, env=env2)
+        check(proc.returncode != 0,
+              f"linux: rejects {' '.join(bad)}")
+
+    # Prefix safety: uninstall rm's under CRABBY_PREFIX, so
+    # system/relative prefixes are refused before anything runs.
+    for bad_prefix in ("/", "/usr", "relative/prefix"):
+        bad_env = dict(os.environ, CRABBY_PREFIX=bad_prefix)
+        proc = run(install + ["--uninstall"], env=bad_env)
+        check(proc.returncode != 0 and
+              ("CRABBY_PREFIX" in proc.stderr or
+               "refusing" in proc.stderr),
+              f"linux: refuses prefix {bad_prefix!r}")
+
+    # Prefix with spaces and &: Exec lines must quote the path
+    # (and sed must not splice the match back in via &).
+    space_prefix = tmp / "my files & co"
+    space_env = dict(os.environ, CRABBY_PREFIX=str(space_prefix))
+    proc = run(install + ["--apps=terminal", "--context-menus",
+                          f"--bin-dir={bins}",
+                          str(bins / "crabbyfiles")], env=space_env)
+    check(proc.returncode == 0,
+          f"linux: installs into spaced prefix ({proc.stderr})")
+    core_desktop = (space_prefix / "share/applications/"
+                    "crabbyfiles.desktop").read_text()
+    check(f'Exec="{space_prefix}/bin/crabbyfiles" %F' in core_desktop,
+          "linux: core Exec quotes spaced prefix")
+    term_desktop = (space_prefix / "share/applications/"
+                    "crabby-terminal.desktop").read_text()
+    check(f'Exec="{space_prefix}/bin/crabby-terminal"' in term_desktop,
+          "linux: suite Exec quotes spaced prefix")
+    servicemenu = (space_prefix / "share/kio/servicemenus/"
+                   "crabbyfiles.desktop").read_text()
+    check(f'Exec="{space_prefix}/bin/crabbyfiles" --select %f'
+          in servicemenu,
+          "linux: context-menu Exec points at installed binary")
+    nemo = (space_prefix / "share/nemo/actions/"
+            "crabbyfiles.nemo_action").read_text()
+    check(f'Exec="{space_prefix}/bin/crabbyfiles" --select %F' in nemo,
+          "linux: nemo Exec points at installed binary")
+    nautilus = (space_prefix / "share/nautilus/scripts/"
+                "Open in CrabbyFiles").read_text()
+    check(f"exec '{space_prefix}/bin/crabbyfiles'" in nautilus,
+          "linux: nautilus script points at installed binary")
+
+    # Manifest is a union across installs and pruned by
+    # selective uninstall (terminal already installed above).
+    proc = run(install + ["--apps=widgets", f"--bin-dir={bins}",
+                          str(bins / "crabbyfiles")], env=space_env)
+    space_manifest = (space_prefix /
+                      "share/crabbyfiles/installed-apps.txt")
+    check(proc.returncode == 0 and
+          set(space_manifest.read_text().split()) ==
+          {"files", "terminal", "widgets"},
+          "linux: manifest unions across selective installs")
+    proc = run(install + ["--uninstall", "--apps=terminal"],
+               env=space_env)
+    check(proc.returncode == 0 and
+          set(space_manifest.read_text().split()) ==
+          {"files", "widgets"},
+          "linux: selective uninstall prunes the manifest")
+
 
 def test_macos(rows, tmp):
     bins = tmp / "mac-bin"
