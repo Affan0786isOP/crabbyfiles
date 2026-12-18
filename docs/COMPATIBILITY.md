@@ -10,7 +10,8 @@ profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 tools | run <program> [--execute] | vm-run [name] [--execute] |
 gaming import <settings.txt> [--program <exe>] |
-guest-agent check <capture.bin>`.
+ guest-agent check <capture.bin> | qmp plan <command> [tag]
+  [vmstate] | qmp check <transcript.txt>`.
 `run`/`vm-run` are dry-run by default; only `--execute` spawns.
 
 ## What is real
@@ -163,17 +164,15 @@ guest-agent check <capture.bin>`.
   fixture trees only; no real user prefix has been deleted.
 - Disk-image creation is planning only (`image create`, dry-run:
   qcow2/raw, size bounds, no-overwrite/mislabelled-extension
-  refusals; nothing is created). No ISO download or Windows
-  licensing. A user-supplied ISO can be checked
-  read-only (`media inspect`): ISO9660 volume label, declared
-  vs actual size (truncation named), El Torito boot record,
-  bounded root listing with Windows install-media markers
-  (`setup.exe`/`sources`/`bootmgr`/`efi`). Nothing is
+  refusals; nothing is created). No ISO download, Windows
+  licensing, or guest-agent communication. A user-supplied ISO
+  can be checked read-only (`media inspect`): ISO9660 volume
+  label, declared vs actual size (truncation named), El Torito
+  boot record, bounded root listing with Windows install-media
+  markers (`setup.exe`/`sources`/`bootmgr`/`efi`). Nothing is
   downloaded, mounted, or executed, and structural validity is
-  not an authenticity claim; UDF-only images are refused. Snapshot reconciliation against a
-  licensing, or guest-agent communication. Snapshot reconciliation against a
-- No disk-image creation, ISO download, or Windows licensing.
-  The guest-agent *protocol* exists (`guest_agent.rs`:
+  not an authenticity claim; UDF-only images are refused. The
+  guest-agent *protocol* exists (`guest_agent.rs`:
   length-prefixed capped framing, versioned hello/capability
   handshake, window/clipboard/drag-drop/heartbeat messages, a
   host-side session validator holding every message to the
@@ -209,6 +208,16 @@ guest-agent check <capture.bin>`.
   file, installs the guest host service, or spawns the
   client, and no real Looking Glass run is verified. It
   only pays off with a passed-through GPU.
+- QMP is planning/validation only (`qmp.rs`, CLI `qmp plan` /
+  `qmp check`): an allowlist of commands (capabilities,
+  query-status, stop/cont, system_powerdown, quit,
+  snapshot-save/load/delete — no human-monitor escape hatch)
+  encodes to JSON lines, inbound greeting/return/error/event
+  messages parse under size/depth caps, and a session validator
+  enforces greeting-first, capabilities-first negotiation, and
+  id-matched responses. No socket is opened and no live QMP
+  session has been verified; `system_powerdown` is an ACPI
+  request the guest may ignore, and `quit` is a hard stop.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
 - Settings gaming profiles are importable (`gaming.rs`): the
