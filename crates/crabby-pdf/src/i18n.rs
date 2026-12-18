@@ -87,6 +87,31 @@ pub fn tr(locale: Locale, key: &'static str) -> &'static str {
         "undo" => &["Undo", "Annuler", "Rückgängig", "Deshacer"],
         "redo" => &["Redo", "Rétablir", "Wiederholen", "Rehacer"],
         "forms" => &["Forms", "Formulaires", "Formulare", "Formularios"],
+        "organize" => &["Organize", "Organiser", "Ordnen", "Organizar"],
+        "organize_pages" => &[
+            "Organize pages",
+            "Organiser les pages",
+            "Seiten ordnen",
+            "Organizar páginas",
+        ],
+        "move_up" => &["Move up", "Monter", "Nach oben", "Subir"],
+        "move_down" => &["Move down", "Descendre", "Nach unten", "Bajar"],
+        "duplicate" => &["Duplicate", "Dupliquer", "Duplizieren", "Duplicar"],
+        "delete" => &["Delete", "Supprimer", "Löschen", "Eliminar"],
+        "insert_blank" => &[
+            "Insert blank",
+            "Page blanche",
+            "Leerseite",
+            "Página en blanco",
+        ],
+        "save_copy" => &["Save copy", "Enregistrer", "Kopie sichern", "Guardar copia"],
+        "reset" => &["Reset", "Réinitialiser", "Zurücksetzen", "Restablecer"],
+        "blank_page" => &[
+            "Blank page",
+            "Page blanche",
+            "Leerseite",
+            "Página en blanco",
+        ],
         _ => return key,
     };
     row[i]
@@ -115,6 +140,16 @@ mod tests {
             "format",
             "file_size",
             "document",
+            "organize",
+            "organize_pages",
+            "move_up",
+            "move_down",
+            "duplicate",
+            "delete",
+            "insert_blank",
+            "save_copy",
+            "reset",
+            "blank_page",
         ] {
             for locale in [Locale::Fr, Locale::De, Locale::Es] {
                 assert_ne!(tr(locale, key), key, "{key} untranslated");
