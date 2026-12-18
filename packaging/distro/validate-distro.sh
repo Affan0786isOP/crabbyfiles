@@ -1778,8 +1778,45 @@ set -e
 if sh "$UPDATE_TOOL" --plan --apply >/dev/null 2>&1; then
   err "crabby-update accepted extra argument"
 fi
+# --- update status / rollback-plan / apply journal ---
+printf 'Inst openssl [3.5.0-1] (3.5.1-1 Debian:13/stable [amd64])\n' > "$UP_TMP/sim.txt"
+touch "$UP_TMP/boot/vmlinuz-6.12.38"
+up_env CRABBY_SNAPSHOT_STATE=none CRABBY_UPDATE_STATE_DIR="$UP_TMP/state" \
+  sh "$UPDATE_TOOL" --status | grep -q 'last apply journal: none recorded' \
+  || err "crabby-update --status did not report absent journal"
+set +e
+up_env CRABBY_SNAPSHOT_STATE=none CRABBY_UPDATE_STATE_DIR="$UP_TMP/state" \
+  sh "$UPDATE_TOOL" --rollback-plan >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update --rollback-plan without snapshot rc=$rc, want 3"
+up_env CRABBY_SNAPSHOT_STATE=snapper CRABBY_UPDATE_STATE_DIR="$UP_TMP/state" \
+  sh "$UPDATE_TOOL" --rollback-plan | grep -q 'snapper rollback' \
+  || err "crabby-update --rollback-plan snapper steps missing"
+up_env CRABBY_SNAPSHOT_STATE=timeshift CRABBY_UPDATE_STATE_DIR="$UP_TMP/state" \
+  sh "$UPDATE_TOOL" --rollback-plan | grep -q 'timeshift --restore' \
+  || err "crabby-update --rollback-plan timeshift steps missing"
+up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=none CRABBY_UPDATE_STATE_DIR="$UP_TMP/state" \
+  sh "$UPDATE_TOOL" --apply --i-understand-no-snapshot >/dev/null \
+  || err "crabby-update --apply with journal failed"
+grep -q 'upgrades: 1' "$UP_TMP/state/last-apply.txt" \
+  || err "crabby-update journal did not record the transaction"
+up_env CRABBY_SNAPSHOT_STATE=none CRABBY_UPDATE_STATE_DIR="$UP_TMP/state" \
+  sh "$UPDATE_TOOL" --status | grep -q 'apply started (apt exit not recorded)' \
+  || err "crabby-update --status did not print the journal"
+printf 'victim\n' > "$UP_TMP/victim.txt"
+rm "$UP_TMP/state/last-apply.txt"
+ln -s "$UP_TMP/victim.txt" "$UP_TMP/state/last-apply.txt"
+set +e
+up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=none CRABBY_UPDATE_STATE_DIR="$UP_TMP/state" \
+  sh "$UPDATE_TOOL" --apply --i-understand-no-snapshot >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update symlinked journal rc=$rc, want 3"
+grep -qx 'victim' "$UP_TMP/victim.txt" \
+  || err "crabby-update journal symlink overwrote the victim"
 rm -rf "$UP_TMP"
-echo "update apply: plan/download/apply gated (downgrade/removal/unauthenticated/live/no-snapshot/no-kernel-fallback refused)"
+echo "update apply: plan/download/apply gated (downgrade/removal/unauthenticated/live/no-snapshot/no-kernel-fallback refused); status/rollback-plan/journal guarded"
 
 # --- recovery boot status (read-only probe, plan + refusals) ---
 REC_STATUS="$CFG/includes.chroot/usr/local/bin/crabby-recovery-status"

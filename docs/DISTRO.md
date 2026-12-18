@@ -138,7 +138,8 @@ of this exact profile has not been observed yet.
 
 - Prototype ≠ distro. No own package repo and installer is
   dry-run only; the Debian base update channel is wired with a
-  gated plan/download/apply flow (`crabby-update`), but there is
+  gated plan/download/apply flow plus read-only status/rollback-plan
+  and a guarded apply journal (`crabby-update`), but there is
   no Crabby suite update channel inside the image yet.
 - X11 session only; Wayland session waits on real-compositor proof.
 - Signing: ISO checksums published; Secure Boot shim signing is Debian's

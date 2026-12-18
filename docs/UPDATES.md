@@ -237,6 +237,15 @@ separate so neither can impersonate the other:
    requires `--i-understand-no-snapshot` when no snapshot tool
    (snapper/timeshift) is configured, so the missing rollback
    story is an explicit user decision, never a silent default.
+   Read-only `--status` reports channel, live/installed session,
+   snapshot tool, kernel count, and the last-apply journal;
+   `--rollback-plan` prints the exact manual snapper/timeshift
+   rollback steps (executing nothing) or refuses honestly when
+   no snapshot tool exists. Apply writes a guarded journal entry
+   (`/var/lib/crabby-update/last-apply.txt`, symlinked state dir
+   or journal refused) recording the transaction before apt
+   runs; apt replaces the process, so the journal claims apply
+   intent only, never apt's exit status.
 2. **Crabby suite**: a Crabby apt repository carrying only
    `crabby-*` packages, signed by a dedicated offline key whose
    public half is pinned in the image at build time. No key
