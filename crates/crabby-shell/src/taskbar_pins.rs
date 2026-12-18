@@ -1,0 +1,740 @@
+//! Taskbar/dock Leap-4 depth: persistent pin store with reorder,
+//! per-app badges, jump lists (recent items + tasks), window
+//! grouping with click-cycle decisions, context-menu model and
+//! Super+number mapping.
+//!
+//! `core` already merges pinned/running items, splits overflow
+//! and renders badge labels; what was missing is everything
+//! *around* that merge: where pins live between restarts, how a
+//! drag-reorder is validated, what a click on a grouped button
+//! should do, and what its right-click menu contains. This
+//! module is that layer. Pure std, no process execution: every
+//! decision is a value the shell integrator acts on. Jump-list
+//! task ids and recent-item paths are opaque strings the host
+//! resolves; nothing here opens a path or runs a command, so a
+//! crafted pin file cannot turn a click into code execution.
+//! Persistence is a bounded, escaped line format; corrupt lines
+//! are skipped, never fatal.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::core::{badge_label, TaskbarItem};
+
+pub const MAX_PINS: usize = 64;
+pub const MAX_RECENT_PER_APP: usize = 12;
+pub const MAX_TASKS_PER_APP: usize = 8;
+pub const MAX_BADGE: u32 = 999_999;
+
+fn clean_id(id: &str) -> Option<String> {
+    let id = id.trim();
+    let ok = (1..=128).contains(&id.len())
+        && !id.chars().any(|c| c.is_control())
+        && !id.contains(['\t', '\n', '\r']);
+    ok.then(|| id.to_string())
+}
+
+fn clean_label(label: &str, max: usize) -> Option<String> {
+    let label = label.trim();
+    let ok =
+        !label.is_empty() && label.chars().count() <= max && !label.chars().any(|c| c.is_control());
+    ok.then(|| label.to_string())
+}
+
+fn esc(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\t', "%09")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D")
+}
+
+fn unesc(s: &str) -> String {
+    s.replace("%09", "\t")
+        .replace("%0A", "\n")
+        .replace("%0D", "\r")
+        .replace("%25", "%")
+}
+
+// ---------------------------------------------------------------- pins
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pin {
+    pub app_id: String,
+    pub label: String,
+}
+
+/// Ordered, persistent set of pinned taskbar apps.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinStore {
+    pins: Vec<Pin>,
+}
+
+impl PinStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn pins(&self) -> &[Pin] {
+        &self.pins
+    }
+    pub fn len(&self) -> usize {
+        self.pins.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty()
+    }
+    pub fn is_pinned(&self, app_id: &str) -> bool {
+        self.pins.iter().any(|p| p.app_id == app_id)
+    }
+    pub fn position(&self, app_id: &str) -> Option<usize> {
+        self.pins.iter().position(|p| p.app_id == app_id)
+    }
+
+    /// Pin at the end (or at `at` when given, clamped). Re-pinning
+    /// an already pinned app only refreshes its label; it never
+    /// duplicates or silently moves it.
+    pub fn pin(&mut self, app_id: &str, label: &str, at: Option<usize>) -> Result<usize, String> {
+        let app_id = clean_id(app_id).ok_or("invalid app id")?;
+        let label = clean_label(label, 80).ok_or("invalid label")?;
+        if let Some(pos) = self.position(&app_id) {
+            self.pins[pos].label = label;
+            return Ok(pos);
+        }
+        if self.pins.len() >= MAX_PINS {
+            return Err(format!("taskbar holds at most {MAX_PINS} pins"));
+        }
+        let pos = at.unwrap_or(self.pins.len()).min(self.pins.len());
+        self.pins.insert(pos, Pin { app_id, label });
+        Ok(pos)
+    }
+
+    pub fn unpin(&mut self, app_id: &str) -> bool {
+        let before = self.pins.len();
+        self.pins.retain(|p| p.app_id != app_id);
+        self.pins.len() != before
+    }
+
+    /// Returns the new pinned state.
+    pub fn toggle(&mut self, app_id: &str, label: &str) -> Result<bool, String> {
+        if self.is_pinned(app_id) {
+            self.unpin(app_id);
+            Ok(false)
+        } else {
+            self.pin(app_id, label, None)?;
+            Ok(true)
+        }
+    }
+
+    /// Drag-reorder: move the pin at `from` to final index `to`
+    /// (both clamped). Returns false when nothing moved.
+    pub fn move_pin(&mut self, from: usize, to: usize) -> bool {
+        if self.pins.is_empty() {
+            return false;
+        }
+        let from = from.min(self.pins.len() - 1);
+        let to = to.min(self.pins.len() - 1);
+        if from == to {
+            return false;
+        }
+        let pin = self.pins.remove(from);
+        self.pins.insert(to, pin);
+        true
+    }
+
+    pub fn move_by(&mut self, app_id: &str, delta: i32) -> bool {
+        let Some(from) = self.position(app_id) else {
+            return false;
+        };
+        let to = (from as i64 + delta as i64).clamp(0, self.pins.len() as i64 - 1) as usize;
+        self.move_pin(from, to)
+    }
+
+    /// Drop pins whose app is no longer installed. Returns the
+    /// removed app ids so the shell can tell the user once.
+    pub fn prune(&mut self, installed: &[&str]) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.pins.retain(|p| {
+            let keep = installed.contains(&p.app_id.as_str());
+            if !keep {
+                removed.push(p.app_id.clone());
+            }
+            keep
+        });
+        removed
+    }
+
+    /// Pinned items in pin order, ready for `core::merge_taskbar`.
+    pub fn taskbar_items(&self, badges: &BadgeStore) -> Vec<TaskbarItem> {
+        self.pins
+            .iter()
+            .map(|p| {
+                let mut item = TaskbarItem::new(&p.app_id, &p.label);
+                item.pinned = true;
+                item.badge = badges.count(&p.app_id);
+                item
+            })
+            .collect()
+    }
+
+    /// Super+1..9 (and Super+0 for the tenth) target in merged
+    /// taskbar order. `digit` is 0..=9 as pressed.
+    pub fn super_number_target<'a>(items: &'a [TaskbarItem], digit: u8) -> Option<&'a TaskbarItem> {
+        let idx = match digit {
+            1..=9 => (digit - 1) as usize,
+            0 => 9,
+            _ => return None,
+        };
+        items.get(idx)
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# Crabby taskbar pins v1\n");
+        for p in &self.pins {
+            out.push_str(&format!("pin\t{}\t{}\n", esc(&p.app_id), esc(&p.label)));
+        }
+        out
+    }
+
+    pub fn deserialize(text: &str) -> PinStore {
+        let mut store = PinStore::new();
+        for line in text.lines().take(MAX_PINS * 2 + 16) {
+            let mut parts = line.split('\t');
+            if parts.next() != Some("pin") {
+                continue;
+            }
+            if let (Some(id), Some(label)) = (parts.next(), parts.next()) {
+                let _ = store.pin(&unesc(id), &unesc(label), None);
+            }
+        }
+        store
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.serialize())
+    }
+    pub fn load_from(path: &Path) -> PinStore {
+        std::fs::read_to_string(path)
+            .map(|t| PinStore::deserialize(&t))
+            .unwrap_or_default()
+    }
+}
+
+pub fn pins_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("taskbar-pins.txt")
+}
+
+// ---------------------------------------------------------------- badges
+
+/// Per-app unread/activity counts feeding taskbar badges.
+/// Counts saturate; a badge is a hint, never an exact ledger.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BadgeStore {
+    counts: BTreeMap<String, u32>,
+}
+
+impl BadgeStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn count(&self, app_id: &str) -> u32 {
+        self.counts.get(app_id).copied().unwrap_or(0)
+    }
+    pub fn label(&self, app_id: &str) -> String {
+        badge_label(self.count(app_id))
+    }
+    pub fn set(&mut self, app_id: &str, count: u32) {
+        let Some(id) = clean_id(app_id) else { return };
+        if count == 0 {
+            self.counts.remove(&id);
+        } else {
+            self.counts.insert(id, count.min(MAX_BADGE));
+        }
+    }
+    pub fn add(&mut self, app_id: &str, delta: u32) -> u32 {
+        let next = self.count(app_id).saturating_add(delta).min(MAX_BADGE);
+        self.set(app_id, next);
+        next
+    }
+    pub fn clear(&mut self, app_id: &str) -> bool {
+        self.counts.remove(app_id).is_some()
+    }
+    pub fn clear_all(&mut self) {
+        self.counts.clear();
+    }
+    /// Total across apps, for a dock/tray aggregate badge.
+    pub fn total(&self) -> u32 {
+        self.counts
+            .values()
+            .fold(0u32, |a, c| a.saturating_add(*c))
+            .min(MAX_BADGE)
+    }
+    pub fn apps_with_badges(&self) -> Vec<(&str, u32)> {
+        self.counts.iter().map(|(k, v)| (k.as_str(), *v)).collect()
+    }
+    /// Fold badges into merged taskbar items in place.
+    pub fn apply(&self, items: &mut [TaskbarItem]) {
+        for item in items {
+            item.badge = item.badge.max(self.count(&item.id));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- jump lists
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpTask {
+    /// Opaque id the host maps to behaviour (never a command).
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JumpList {
+    /// Most-recent-first opaque item ids/paths (host-resolved).
+    pub recent: Vec<String>,
+    pub tasks: Vec<JumpTask>,
+}
+
+impl JumpList {
+    pub fn record_recent(&mut self, item: &str) {
+        let Some(item) = clean_id(item).or_else(|| {
+            let t = item.trim();
+            (!t.is_empty() && t.chars().count() <= 512 && !t.chars().any(|c| c.is_control()))
+                .then(|| t.to_string())
+        }) else {
+            return;
+        };
+        self.recent.retain(|r| r != &item);
+        self.recent.insert(0, item);
+        self.recent.truncate(MAX_RECENT_PER_APP);
+    }
+    pub fn remove_recent(&mut self, item: &str) -> bool {
+        let before = self.recent.len();
+        self.recent.retain(|r| r != item);
+        self.recent.len() != before
+    }
+    pub fn add_task(&mut self, id: &str, label: &str) -> Result<(), String> {
+        let id = clean_id(id).ok_or("invalid task id")?;
+        let label = clean_label(label, 60).ok_or("invalid task label")?;
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.label = label;
+            return Ok(());
+        }
+        if self.tasks.len() >= MAX_TASKS_PER_APP {
+            return Err(format!("jump list holds at most {MAX_TASKS_PER_APP} tasks"));
+        }
+        self.tasks.push(JumpTask { id, label });
+        Ok(())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.recent.is_empty() && self.tasks.is_empty()
+    }
+}
+
+/// Jump lists for every app, persisted beside the pins.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JumpLists {
+    by_app: BTreeMap<String, JumpList>,
+}
+
+impl JumpLists {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn get(&self, app_id: &str) -> Option<&JumpList> {
+        self.by_app.get(app_id)
+    }
+    pub fn entry(&mut self, app_id: &str) -> Option<&mut JumpList> {
+        let id = clean_id(app_id)?;
+        Some(self.by_app.entry(id).or_default())
+    }
+    pub fn record_recent(&mut self, app_id: &str, item: &str) {
+        if let Some(list) = self.entry(app_id) {
+            list.record_recent(item);
+        }
+    }
+    pub fn clear_app(&mut self, app_id: &str) -> bool {
+        self.by_app.remove(app_id).is_some()
+    }
+    pub fn prune(&mut self, installed: &[&str]) -> usize {
+        let before = self.by_app.len();
+        self.by_app.retain(|id, _| installed.contains(&id.as_str()));
+        before - self.by_app.len()
+    }
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# Crabby jump lists v1\n");
+        for (app, list) in &self.by_app {
+            for r in &list.recent {
+                out.push_str(&format!("recent\t{}\t{}\n", esc(app), esc(r)));
+            }
+            for t in &list.tasks {
+                out.push_str(&format!(
+                    "task\t{}\t{}\t{}\n",
+                    esc(app),
+                    esc(&t.id),
+                    esc(&t.label)
+                ));
+            }
+        }
+        out
+    }
+    pub fn deserialize(text: &str) -> JumpLists {
+        let mut lists = JumpLists::new();
+        // Recent lines are stored most-recent-first; replay in
+        // reverse so record_recent restores that order.
+        let lines: Vec<&str> = text.lines().take(8192).collect();
+        for line in &lines {
+            let p: Vec<&str> = line.split('\t').collect();
+            if p.len() == 4 && p[0] == "task" {
+                if let Some(list) = lists.entry(&unesc(p[1])) {
+                    let _ = list.add_task(&unesc(p[2]), &unesc(p[3]));
+                }
+            }
+        }
+        for line in lines.iter().rev() {
+            let p: Vec<&str> = line.split('\t').collect();
+            if p.len() == 3 && p[0] == "recent" {
+                lists.record_recent(&unesc(p[1]), &unesc(p[2]));
+            }
+        }
+        lists
+    }
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.serialize())
+    }
+    pub fn load_from(path: &Path) -> JumpLists {
+        std::fs::read_to_string(path)
+            .map(|t| JumpLists::deserialize(&t))
+            .unwrap_or_default()
+    }
+}
+
+pub fn jump_lists_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("jump-lists.txt")
+}
+
+// ---------------------------------------------------------------- grouping / click decisions
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowRef {
+    pub window_id: u64,
+    pub app_id: String,
+    pub title: String,
+    pub focused: bool,
+    pub minimized: bool,
+    pub urgent: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskbarGroup {
+    pub app_id: String,
+    /// Window ids in MRU order as supplied.
+    pub windows: Vec<u64>,
+    pub focused_window: Option<u64>,
+    pub urgent: bool,
+    pub all_minimized: bool,
+}
+
+/// Group windows by app, preserving first-seen (MRU) app order.
+pub fn group_windows(windows: &[WindowRef]) -> Vec<TaskbarGroup> {
+    let mut groups: Vec<TaskbarGroup> = Vec::new();
+    for w in windows {
+        let group = match groups.iter_mut().find(|g| g.app_id == w.app_id) {
+            Some(g) => g,
+            None => {
+                groups.push(TaskbarGroup {
+                    app_id: w.app_id.clone(),
+                    windows: Vec::new(),
+                    focused_window: None,
+                    urgent: false,
+                    all_minimized: true,
+                });
+                groups.last_mut().expect("just pushed")
+            }
+        };
+        group.windows.push(w.window_id);
+        if w.focused {
+            group.focused_window = Some(w.window_id);
+        }
+        group.urgent |= w.urgent;
+        group.all_minimized &= w.minimized;
+    }
+    groups
+}
+
+/// What a primary click on a taskbar button should do. The host
+/// executes; this module never focuses or launches anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickAction {
+    Launch,
+    Focus(u64),
+    Minimize(u64),
+    /// Cycle to this window (repeated clicks walk the group).
+    CycleTo(u64),
+    /// Several windows and the user asked for previews (hover /
+    /// long-press / right-click thumbnails).
+    ShowThumbnails,
+    NewInstance,
+}
+
+impl TaskbarGroup {
+    /// Windows taskbar semantics: not running -> launch; one
+    /// window -> focus, or minimize when already focused; many
+    /// windows -> focus the most recent, then cycle on repeat
+    /// clicks while one of the group stays focused.
+    pub fn primary_click(&self) -> ClickAction {
+        match self.windows.as_slice() {
+            [] => ClickAction::Launch,
+            [only] => {
+                if self.focused_window == Some(*only) {
+                    ClickAction::Minimize(*only)
+                } else {
+                    ClickAction::Focus(*only)
+                }
+            }
+            many => match self.focused_window {
+                None => ClickAction::Focus(many[0]),
+                Some(focused) => {
+                    let pos = many.iter().position(|w| *w == focused).unwrap_or(0);
+                    ClickAction::CycleTo(many[(pos + 1) % many.len()])
+                }
+            },
+        }
+    }
+    pub fn middle_click(&self) -> ClickAction {
+        ClickAction::NewInstance
+    }
+    pub fn hover(&self) -> Option<ClickAction> {
+        (self.windows.len() > 1).then_some(ClickAction::ShowThumbnails)
+    }
+}
+
+// ---------------------------------------------------------------- context menu model
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuEntry {
+    JumpRecent(String),
+    JumpTask(JumpTask),
+    Separator,
+    NewWindow,
+    Pin,
+    Unpin,
+    CloseWindow(u64),
+    CloseAllWindows(usize),
+    ClearRecent,
+}
+
+impl MenuEntry {
+    pub fn label(&self, app_label: &str) -> String {
+        match self {
+            MenuEntry::JumpRecent(item) => item.clone(),
+            MenuEntry::JumpTask(t) => t.label.clone(),
+            MenuEntry::Separator => String::new(),
+            MenuEntry::NewWindow => format!("New {app_label} window"),
+            MenuEntry::Pin => "Pin to taskbar".into(),
+            MenuEntry::Unpin => "Unpin from taskbar".into(),
+            MenuEntry::CloseWindow(_) => "Close window".into(),
+            MenuEntry::CloseAllWindows(n) => format!("Close all {n} windows"),
+            MenuEntry::ClearRecent => "Clear recent items".into(),
+        }
+    }
+    pub fn is_separator(&self) -> bool {
+        matches!(self, MenuEntry::Separator)
+    }
+}
+
+/// Right-click menu for a taskbar button, Windows-shaped:
+/// jump-list recents/tasks first, then new window, pin toggle,
+/// and close entries only when the app is actually running.
+pub fn context_menu(
+    app_id: &str,
+    pins: &PinStore,
+    jump: Option<&JumpList>,
+    group: Option<&TaskbarGroup>,
+) -> Vec<MenuEntry> {
+    let mut out = Vec::new();
+    if let Some(jump) = jump {
+        for r in &jump.recent {
+            out.push(MenuEntry::JumpRecent(r.clone()));
+        }
+        if !jump.recent.is_empty() && !jump.tasks.is_empty() {
+            out.push(MenuEntry::Separator);
+        }
+        for t in &jump.tasks {
+            out.push(MenuEntry::JumpTask(t.clone()));
+        }
+        if !jump.is_empty() {
+            out.push(MenuEntry::Separator);
+        }
+    }
+    out.push(MenuEntry::NewWindow);
+    out.push(if pins.is_pinned(app_id) {
+        MenuEntry::Unpin
+    } else {
+        MenuEntry::Pin
+    });
+    if let Some(group) = group {
+        match group.windows.as_slice() {
+            [] => {}
+            [only] => out.push(MenuEntry::CloseWindow(*only)),
+            many => out.push(MenuEntry::CloseAllWindows(many.len())),
+        }
+    }
+    if jump.is_some_and(|j| !j.recent.is_empty()) {
+        out.push(MenuEntry::ClearRecent);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_reorder_prune_and_persist() {
+        let mut pins = PinStore::new();
+        pins.pin("files", "Files", None).unwrap();
+        pins.pin("browser", "Browser", None).unwrap();
+        pins.pin("mail", "Mail", Some(1)).unwrap();
+        assert_eq!(
+            pins.pins()
+                .iter()
+                .map(|p| p.app_id.as_str())
+                .collect::<Vec<_>>(),
+            ["files", "mail", "browser"]
+        );
+        // Re-pin refreshes label, keeps position.
+        assert_eq!(pins.pin("mail", "Crabby Mail", None).unwrap(), 1);
+        assert_eq!(pins.pins()[1].label, "Crabby Mail");
+        assert!(pins.move_by("browser", -2));
+        assert_eq!(pins.pins()[0].app_id, "browser");
+        assert!(!pins.move_pin(0, 0));
+        assert_eq!(pins.prune(&["browser", "files"]), ["mail"]);
+        let back = PinStore::deserialize(&pins.serialize());
+        assert_eq!(back, pins);
+        assert!(pins.toggle("files", "Files").unwrap() == false);
+        assert!(pins.toggle("files", "Files").unwrap());
+        assert!(PinStore::new().pin("bad\tid", "x", None).is_err());
+        assert!(PinStore::new().pin("ok", "  ", None).is_err());
+    }
+
+    #[test]
+    fn pin_capacity_and_corrupt_lines() {
+        let mut pins = PinStore::new();
+        for i in 0..MAX_PINS {
+            pins.pin(&format!("app{i}"), "App", None).unwrap();
+        }
+        assert!(pins.pin("one-more", "App", None).is_err());
+        let back =
+            PinStore::deserialize("garbage\npin\tfiles\tFiles\npin\t\t\npin\tmail\tMail\textra\n");
+        assert_eq!(back.len(), 2);
+    }
+
+    #[test]
+    fn badges_saturate_and_apply() {
+        let mut badges = BadgeStore::new();
+        badges.set("mail", 3);
+        assert_eq!(badges.add("mail", 200), 203);
+        assert_eq!(badges.label("mail"), "99+");
+        badges.set("chat", MAX_BADGE + 5);
+        assert_eq!(badges.count("chat"), MAX_BADGE);
+        assert_eq!(badges.total(), MAX_BADGE);
+        let mut items = vec![TaskbarItem::new("mail", "Mail")];
+        badges.apply(&mut items);
+        assert_eq!(items[0].badge, 203);
+        badges.set("mail", 0);
+        assert_eq!(badges.count("mail"), 0);
+        assert!(badges.clear("chat"));
+    }
+
+    #[test]
+    fn jump_list_recent_tasks_persist() {
+        let mut lists = JumpLists::new();
+        lists.record_recent("files", "/home/u/a.txt");
+        lists.record_recent("files", "/home/u/b.txt");
+        lists.record_recent("files", "/home/u/a.txt"); // dedupe to front
+        lists
+            .entry("files")
+            .unwrap()
+            .add_task("new-window", "New window")
+            .unwrap();
+        let list = lists.get("files").unwrap();
+        assert_eq!(list.recent, ["/home/u/a.txt", "/home/u/b.txt"]);
+        let back = JumpLists::deserialize(&lists.serialize());
+        assert_eq!(back, lists);
+        for i in 0..20 {
+            lists.record_recent("files", &format!("/tmp/{i}"));
+        }
+        assert_eq!(lists.get("files").unwrap().recent.len(), MAX_RECENT_PER_APP);
+        assert_eq!(lists.prune(&["other"]), 1);
+    }
+
+    fn win(id: u64, app: &str, focused: bool) -> WindowRef {
+        WindowRef {
+            window_id: id,
+            app_id: app.into(),
+            title: format!("w{id}"),
+            focused,
+            minimized: false,
+            urgent: false,
+        }
+    }
+
+    #[test]
+    fn grouping_and_click_cycle() {
+        let groups = group_windows(&[
+            win(1, "files", true),
+            win(2, "mail", false),
+            win(3, "files", false),
+        ]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].windows, [1, 3]);
+        assert_eq!(groups[0].primary_click(), ClickAction::CycleTo(3));
+        assert_eq!(groups[0].hover(), Some(ClickAction::ShowThumbnails));
+        assert_eq!(groups[1].primary_click(), ClickAction::Focus(2));
+        let single_focused = group_windows(&[win(9, "mail", true)]);
+        assert_eq!(single_focused[0].primary_click(), ClickAction::Minimize(9));
+        let empty = TaskbarGroup {
+            app_id: "x".into(),
+            windows: vec![],
+            focused_window: None,
+            urgent: false,
+            all_minimized: true,
+        };
+        assert_eq!(empty.primary_click(), ClickAction::Launch);
+        assert_eq!(empty.middle_click(), ClickAction::NewInstance);
+    }
+
+    #[test]
+    fn context_menu_and_super_number() {
+        let mut pins = PinStore::new();
+        pins.pin("files", "Files", None).unwrap();
+        let mut jump = JumpList::default();
+        jump.record_recent("/home/u/a.txt");
+        jump.add_task("new", "New window").unwrap();
+        let group = group_windows(&[win(1, "files", true), win(2, "files", false)])
+            .into_iter()
+            .next()
+            .unwrap();
+        let menu = context_menu("files", &pins, Some(&jump), Some(&group));
+        assert!(matches!(menu[0], MenuEntry::JumpRecent(_)));
+        assert!(menu.contains(&MenuEntry::Unpin));
+        assert!(menu.contains(&MenuEntry::CloseAllWindows(2)));
+        assert!(menu.contains(&MenuEntry::ClearRecent));
+        let not_running = context_menu("mail", &pins, None, None);
+        assert_eq!(not_running, [MenuEntry::NewWindow, MenuEntry::Pin]);
+
+        let items = pins.taskbar_items(&BadgeStore::new());
+        assert_eq!(
+            PinStore::super_number_target(&items, 1).unwrap().id,
+            "files"
+        );
+        assert!(PinStore::super_number_target(&items, 0).is_none());
+        assert!(PinStore::super_number_target(&items, 10).is_none());
+    }
+}

@@ -9,6 +9,7 @@ pub mod capture;
 pub mod core;
 pub mod desktop;
 pub mod layer_taskbar;
+pub mod notification_center_model;
 pub mod quick;
 pub mod services;
 pub mod settings;
@@ -30,6 +31,7 @@ pub mod settings_notifications;
 pub mod settings_personalization;
 pub mod settings_power;
 pub mod settings_privacy_security;
+pub mod settings_profiles;
 pub mod settings_registry;
 pub mod settings_search;
 pub mod settings_sound;
@@ -37,6 +39,7 @@ pub mod settings_storage;
 pub mod settings_system_update;
 pub mod settings_time_language;
 pub mod suite;
+pub mod taskbar_pins;
 
 pub use suite::{
     desktop_entry, exe_dir, launcher_apps, merge_launcher_apps, pinned_defaults, program_name,
