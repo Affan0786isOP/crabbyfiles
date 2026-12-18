@@ -9,7 +9,10 @@ use crabby_compat::exec::{
     plan_vm_launch, plan_wine_launch, probe_tools, sniff_file, ExecMode, Route, Sniffed,
 };
 use crabby_compat::gaming::{gaming_import_to_store, parse_gaming_compat};
-use crabby_compat::guest_agent::{decode_stream, AgentSession};
+use crabby_compat::guest_agent::{
+    caps, decode_stream, AgentMessage, AgentSession, ClipboardFormat,
+};
+use crabby_compat::guest_agent_client::{run_client, ClientSession};
 use crabby_compat::guest_transport::{serve_session, DEFAULT_MAX_MESSAGES};
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::classify_failure;
@@ -57,9 +60,8 @@ fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<Option<Vec<u
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat classify <exit-code> <stderr text...>"
-    );    ExitCode::from(2)
-}
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat classify <exit-code> <stderr text...>"
+    );    ExitCode::from(2)}
 
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
     use crabby_compat::exec::ExecOutcome;
@@ -817,6 +819,206 @@ fn main() -> ExitCode {
             let text = args[2.min(args.len())..].join(" ");
             println!("{}", classify_failure(code, &text).label());
             ExitCode::SUCCESS
+        }
+        Some("guest-agent") if args.get(1).map(String::as_str) == Some("client") => {
+            // Guest-side client: handshake + scripted messages
+            // over an existing Unix socket. Dry run by default
+            // (validates the script assuming the host grants
+            // every offered cap; the real ack may narrow them,
+            // and outbound is re-validated against the granted
+            // set at execute time). Nothing connects without
+            // --execute, and the socket is never created.
+            let Some(socket) = args.get(2) else {
+                return usage();
+            };
+            if socket.starts_with("--") {
+                return usage();
+            }
+            let mut execute = false;
+            let mut agent_name = "crabby-guest-agent".to_string();
+            let mut offered = caps::KNOWN;
+            let mut script: Vec<AgentMessage> = Vec::new();
+            let mut wait_secs: u64 = 0;
+            let mut timeout_secs: u64 = 5;
+            let mut seen: Vec<&str> = Vec::new();
+            let mut i = 3;
+            while i < args.len() {
+                let flag = args[i].as_str();
+                let value = |i: &mut usize| -> Option<String> {
+                    *i += 1;
+                    args.get(*i).filter(|v| !v.starts_with("--")).cloned()
+                };
+                match flag {
+                    "--execute" => execute = true,
+                    "--agent" | "--caps" | "--wait-secs" | "--timeout-secs" => {
+                        if seen.contains(&flag) {
+                            return usage();
+                        }
+                        seen.push(flag);
+                        let Some(v) = value(&mut i) else {
+                            return usage();
+                        };
+                        match flag {
+                            "--agent" => agent_name = v,
+                            "--caps" => {
+                                offered = 0;
+                                for name in v.split(',') {
+                                    offered |= match name {
+                                        "windows" => caps::WINDOWS,
+                                        "clipboard" => caps::CLIPBOARD,
+                                        "drag" => caps::DRAG_DROP,
+                                        "heartbeat" => caps::HEARTBEAT,
+                                        _ => return usage(),
+                                    };
+                                }
+                                if offered == 0 {
+                                    return usage();
+                                }
+                            }
+                            "--wait-secs" => {
+                                let Ok(n) = v.parse() else { return usage() };
+                                wait_secs = n;
+                            }
+                            _ => {
+                                let Ok(n) = v.parse::<u64>() else {
+                                    return usage();
+                                };
+                                if n == 0 || n > 3600 {
+                                    return usage();
+                                }
+                                timeout_secs = n;
+                            }
+                        }
+                    }
+                    "--window" => {
+                        let Some(v) = value(&mut i) else {
+                            return usage();
+                        };
+                        let Some((id, title)) = v.split_once(':') else {
+                            return usage();
+                        };
+                        let Ok(id) = id.parse() else { return usage() };
+                        script.push(AgentMessage::WindowOpened {
+                            id,
+                            title: title.to_string(),
+                        });
+                    }
+                    "--focus" | "--close" | "--heartbeat" => {
+                        let Some(v) = value(&mut i) else {
+                            return usage();
+                        };
+                        if flag == "--heartbeat" {
+                            let Ok(seq) = v.parse() else { return usage() };
+                            script.push(AgentMessage::Heartbeat { seq });
+                        } else {
+                            let Ok(id) = v.parse() else { return usage() };
+                            script.push(if flag == "--focus" {
+                                AgentMessage::WindowFocused { id }
+                            } else {
+                                AgentMessage::WindowClosed { id }
+                            });
+                        }
+                    }
+                    "--clipboard-text" => {
+                        let Some(v) = value(&mut i) else {
+                            return usage();
+                        };
+                        script.push(AgentMessage::Clipboard {
+                            guest_to_host: true,
+                            format: ClipboardFormat::Text,
+                            data: v.into_bytes(),
+                        });
+                    }
+                    "--drag" => {
+                        let Some(v) = value(&mut i) else {
+                            return usage();
+                        };
+                        script.push(AgentMessage::DragDropOffer {
+                            guest_to_host: true,
+                            names: v.split(',').map(str::to_string).collect(),
+                        });
+                    }
+                    "--shutdown" => {
+                        let Some(v) = value(&mut i) else {
+                            return usage();
+                        };
+                        script.push(AgentMessage::Shutdown { reason: v });
+                    }
+                    _ => return usage(),
+                }
+                i += 1;
+            }
+            if wait_secs > 3600 {
+                return usage();
+            }
+            if !execute {
+                // Dry run: validate hello + script under the
+                // assumption the host grants all offered caps
+                // with an unbounded clipboard ceiling. The real
+                // ack can only narrow this; execute re-validates.
+                let mut session = ClientSession::new(offered);
+                let hello = match session.hello(&agent_name) {
+                    Ok(hello) => hello,
+                    Err(e) => {
+                        eprintln!("refused: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let assumed_ack = AgentMessage::HelloAck {
+                    version: crabby_compat::guest_agent::PROTOCOL_VERSION,
+                    caps: offered,
+                    clipboard_max_bytes: u32::MAX,
+                };
+                if let Err(e) = session.accept_ack(&assumed_ack) {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(1);
+                }
+                println!("dry run: would connect to {socket} (nothing connected)");
+                println!("  -> {}", hello.describe());
+                for msg in &script {
+                    if let Err(e) = session.check_outbound(msg) {
+                        eprintln!("refused: {}: {e}", msg.describe());
+                        return ExitCode::from(1);
+                    }
+                    println!("  -> {}", msg.describe());
+                }
+                println!(
+                    "ok: {} scripted message(s); host ack may narrow caps 0x{offered:08x} and the clipboard ceiling",
+                    script.len()
+                );
+                return ExitCode::SUCCESS;
+            }
+            match run_client(
+                std::path::Path::new(socket),
+                &agent_name,
+                offered,
+                &script,
+                Duration::from_secs(timeout_secs),
+                Duration::from_secs(wait_secs),
+            ) {
+                Ok(report) => {
+                    println!(
+                        "connected: negotiated caps 0x{:08x}, clipboard ceiling {} bytes",
+                        report.negotiated_caps, report.clipboard_max_bytes
+                    );
+                    for sent in &report.sent {
+                        println!("  -> {sent}");
+                    }
+                    for received in &report.received {
+                        println!("  <- {received}");
+                    }
+                    println!(
+                        "ok: {} sent, {} received",
+                        report.sent.len(),
+                        report.received.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    ExitCode::from(1)
+                }
+            }
         }
         Some("guest-agent") => {
             // Validate a captured guest-agent frame stream

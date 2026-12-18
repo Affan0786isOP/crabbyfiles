@@ -188,15 +188,23 @@ qmp exec <socket> <command> [tag] [vmstate] [--execute]`.
   header before allocation, every frame session-validated,
   one best-effort `Error` frame on violation, message cap,
   socket removed on exit — proven against a fake guest over
-  a real socket. What remains owed: the guest-side agent
-  binary and wiring this session loop to a real
-  virtio-serial/vdagent chardev; no live guest channel has
-  been verified. The virtio-serial wiring is planned
-  (`virtio_serial.rs`, CLI `guest-agent channel-plan`): chardev
-  Unix-socket + virtio-serial-pci + virtserialport
+  a real socket. The guest-side client also exists
+  (`guest_agent_client.rs`, CLI `guest-agent client <socket>`,
+  dry-run unless `--execute`): the hello-ack is pinned to the
+  offered caps/version, outbound messages are held to the
+  negotiated caps and the advertised clipboard ceiling, and
+  inbound host messages are validated over a Unix socket that
+  must already exist (never created). The virtio-serial wiring
+  is planned (`virtio_serial.rs`, CLI
+  `guest-agent channel-plan`): chardev Unix-socket +
+  virtio-serial-pci + virtserialport
   (`org.crabbyfiles.guest-agent.0`) fragments with socket-path
   validation and per-OS guest steps — dry-run only, no QEMU
-  spawned and no live channel verified. Snapshot reconciliation against a
+  spawned. What remains owed: the guest-side agent
+  binary enumerating real guest windows/clipboard and wiring
+  this session loop to a real virtio-serial/vdagent chardev;
+  no live guest channel has been verified, and client
+  evidence is fixture socket servers only. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing
