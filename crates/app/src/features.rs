@@ -270,9 +270,11 @@ impl App {
         if !self.dual {
             self.toggle_dual();
         }
+        self.remember_current_folder_view();
         self.active_pane = 1 - self.active_pane;
         self.search.set_text("");
-        self.refilter();
+        let here = self.tab_ref().current.clone();
+        self.switch_folder_view(&here);
         self.sync_address();
         self.focus = Focus::None;
         self.tab().status = i18n::tf(
@@ -1037,13 +1039,72 @@ impl App {
             self.draw_content_state(p, text, rect, &empty);
         }
         p.push_clip(rect);
-        let window = Viewport::new(state.visible.len(), 1, self.row_h(), rect.height())
-            .visible_window(state.scroll);
-        for vi in window.items.clone() {
+        // Grouped panes render header bands with the same core
+        // geometry as single-pane list (draw/click/wheel agree).
+        let headers = &state.group_headers;
+        let scroll = if headers.is_empty() {
+            Viewport::new(state.visible.len(), 1, self.row_h(), rect.height())
+                .visible_window(state.scroll)
+                .scroll
+        } else {
+            let max_scroll = (crabby_core::grouped_content_height(
+                state.visible.len(),
+                headers.len(),
+                self.row_h(),
+                crate::GROUP_BAND_H,
+            ) - rect.height())
+            .max(0.0);
+            state.scroll.clamp(0.0, max_scroll)
+        };
+        for (hi, header) in headers.iter().enumerate() {
+            let y = rect.top()
+                + crabby_core::grouped_header_top(hi, headers, self.row_h(), crate::GROUP_BAND_H)
+                - scroll;
+            if y + crate::GROUP_BAND_H < rect.top() || y > rect.bottom() {
+                continue;
+            }
+            let band = Rect::new(
+                rect.left() + 6.0,
+                y + 2.0,
+                rect.width() - 12.0,
+                crate::GROUP_BAND_H - 4.0,
+            );
+            p.rounded_rect(band, 6.0, t.surface_hover);
+            let mut label = format!(
+                "{} {}  ({})",
+                if header.collapsed { "▸" } else { "▾" },
+                i18n::group_bucket_label(&header.id, &header.label),
+                i18n::fmt_int(header.count as i64)
+            );
+            if header.total_size > 0 {
+                label.push_str(&format!("  ·  {}", i18n::fmt_size(header.total_size)));
+            }
+            let label = text.fit(&label, 12.5, rect.width() - 32.0);
+            text.draw(
+                p,
+                &label,
+                rect.left() + 16.0,
+                y + crate::GROUP_BAND_H / 2.0 + 4.5,
+                12.5,
+                t.text,
+            );
+        }
+        let start_vi = ((scroll / self.row_h()) as usize)
+            .saturating_sub(headers.len() + 1)
+            .min(state.visible.len());
+        for vi in start_vi..state.visible.len() {
             let Some(entry) = state.visible.get(vi).and_then(|&i| state.entries.get(i)) else {
                 continue;
             };
-            let y = rect.top() + vi as f32 * self.row_h() - window.scroll;
+            let y = rect.top()
+                + crabby_core::grouped_row_top(vi, headers, self.row_h(), crate::GROUP_BAND_H)
+                - scroll;
+            if y > rect.bottom() {
+                break;
+            }
+            if y + self.row_h() < rect.top() {
+                continue;
+            }
             if state.selected.contains(&entry.path) {
                 p.fill_rect(
                     Rect::new(rect.left(), y, rect.width(), self.row_h()),
@@ -1176,12 +1237,44 @@ impl App {
         let pane = if a.contains(Point::new(x, y)) { 0 } else { 1 };
         let rect = if pane == 0 { a } else { b };
         if pane != self.active_pane {
+            self.remember_current_folder_view();
             self.active_pane = pane;
             self.search.set_text("");
-            self.refilter();
+            let here = self.tab_ref().current.clone();
+            self.switch_folder_view(&here);
             self.sync_address();
         }
-        let vi = ((y - rect.top() + self.tab_ref().scroll) / self.row_h()).floor() as usize;
+        // Group header band click toggles collapse in this pane.
+        if !self.tab_ref().group_headers.is_empty() {
+            if let crabby_core::GroupedHit::Header(hi) = crabby_core::grouped_hit(
+                y - rect.top() + self.tab_ref().scroll,
+                self.tab_ref().visible.len(),
+                &self.tab_ref().group_headers,
+                self.row_h(),
+                crate::GROUP_BAND_H,
+            ) {
+                if button == MouseButton::Left {
+                    if let Some(id) = self.tab_ref().group_headers.get(hi).map(|g| g.id.clone()) {
+                        self.toggle_group_collapsed(&id);
+                    }
+                }
+                return true;
+            }
+        }
+        let vi = if self.tab_ref().group_headers.is_empty() {
+            ((y - rect.top() + self.tab_ref().scroll) / self.row_h()).floor() as usize
+        } else {
+            match crabby_core::grouped_hit(
+                y - rect.top() + self.tab_ref().scroll,
+                self.tab_ref().visible.len(),
+                &self.tab_ref().group_headers,
+                self.row_h(),
+                crate::GROUP_BAND_H,
+            ) {
+                crabby_core::GroupedHit::Row(vi) => vi,
+                _ => usize::MAX,
+            }
+        };
         match button {
             MouseButton::Right => {
                 if vi < self.tab_ref().visible.len() {
@@ -1283,17 +1376,42 @@ impl App {
             let pane = if self.hover.x < a.right() { 0 } else { 1 };
             let saved = self.active_pane;
             self.active_pane = pane;
-            let vp = Viewport::new(
-                self.tab_ref().visible.len(),
-                1,
-                self.row_h(),
-                h - content_top() - STATUS_H - self.terminal.height(),
-            );
-            self.tab().scroll = vp.clamp_scroll(self.tab_ref().scroll + delta_y * self.row_h());
+            let pane_h = h - content_top() - STATUS_H - self.terminal.height();
+            if self.tab_ref().group_headers.is_empty() {
+                let vp = Viewport::new(self.tab_ref().visible.len(), 1, self.row_h(), pane_h);
+                self.tab().scroll = vp.clamp_scroll(self.tab_ref().scroll + delta_y * self.row_h());
+            } else {
+                let max_scroll = (crabby_core::grouped_content_height(
+                    self.tab_ref().visible.len(),
+                    self.tab_ref().group_headers.len(),
+                    self.row_h(),
+                    crate::GROUP_BAND_H,
+                ) - pane_h)
+                    .max(0.0);
+                self.tab().scroll =
+                    (self.tab_ref().scroll + delta_y * self.row_h()).clamp(0.0, max_scroll);
+            }
             self.active_pane = saved;
             return;
         }
         let content_h = h - content_top() - STATUS_H - self.terminal.height();
+        if self.view == ViewMode::Grid && !self.tab_ref().group_headers.is_empty() {
+            // Grouped grid height includes header bands.
+            let cols = grid_cols(self.content_right(w) - self.content_left(w));
+            let max_scroll = (10.0
+                + crabby_core::grouped_grid_content_height(
+                    self.tab_ref().visible.len(),
+                    &self.tab_ref().group_headers,
+                    cols,
+                    self.cell_h(),
+                    crate::GROUP_BAND_H,
+                )
+                - content_h)
+                .max(0.0);
+            self.tab().scroll =
+                (self.tab_ref().scroll + delta_y * self.cell_h()).clamp(0.0, max_scroll);
+            return;
+        }
         if self.view == ViewMode::List && !self.tab_ref().group_headers.is_empty() {
             // Grouped list height includes header bands.
             let max_scroll = (crabby_core::grouped_content_height(
@@ -1389,16 +1507,13 @@ impl App {
                 }
             }
             "sort-name" => {
-                self.sort_spec = crabby_core::SortSpec::single(SortKey::Name, true);
-                self.reload();
+                self.set_sort_spec(crabby_core::SortSpec::single(SortKey::Name, true));
             }
             "sort-size" => {
-                self.sort_spec = crabby_core::SortSpec::single(SortKey::Size, false);
-                self.reload();
+                self.set_sort_spec(crabby_core::SortSpec::single(SortKey::Size, false));
             }
             "sort-date" => {
-                self.sort_spec = crabby_core::SortSpec::single(SortKey::Modified, false);
-                self.reload();
+                self.set_sort_spec(crabby_core::SortSpec::single(SortKey::Modified, false));
             }
             "tags" => self.open_tag_dialog(),
             "toggle-shelf" => self.toggle_shelf(),

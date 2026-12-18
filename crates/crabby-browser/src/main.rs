@@ -4099,7 +4099,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
     );
     let total = app.reading_list.len();
     let unread = app.reading_list.unread_count();
-    let filtered: Vec<(u64, String, String, Vec<String>, bool)> = app
+    let filtered: Vec<(u64, String, String, Vec<String>, bool, String)> = app
         .reading_list
         .search(&app.manager_query.clone())
         .iter()
@@ -4110,6 +4110,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
                 i.url.clone(),
                 i.tags.clone(),
                 i.is_unread(),
+                i.note.clone(),
             )
         })
         .collect();
@@ -4160,12 +4161,12 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         y += 26.0;
     }
     let max_rows = (((content.bottom() - y - 24.0) / 56.0) as usize).clamp(1, 12);
-    let rows: Vec<(u64, String, String, Vec<String>, bool)> =
+    let rows: Vec<(u64, String, String, Vec<String>, bool, String)> =
         filtered.into_iter().take(max_rows).collect();
     let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 56.0 + 12.0);
     card(p, app, list);
     y += 6.0;
-    for (id, title, url, tags, is_unread) in rows {
+    for (id, title, url, tags, is_unread, note) in rows {
         let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 56.0);
         let mut sub = if tags.is_empty() {
             url.clone()
@@ -4177,6 +4178,9 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
                 .join(" ");
             format!("{url}  \u{b7}  {tag_text}")
         };
+        if !note.is_empty() {
+            sub = format!("{sub}  \u{b7}  {note}");
+        }
         if is_unread {
             sub = format!("{sub}  \u{b7}  {}", app.tr("unread"));
         }

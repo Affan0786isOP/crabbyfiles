@@ -22,12 +22,16 @@ Real today:
   localhost/IPs, default-port stripping, dot-segment resolution,
   userinfo dropped), search fallback (DuckDuckGo/Google/Bing),
   `crabby://` internal pages, `javascript:` refused, HTTPS-only
-  upgrade, history/bookmark suggestions model. Absolute local
+  upgrade, bookmark/reading-list/history suggestions model
+  (merged dedupe, unread reading items ranked). Absolute local
   paths become `file://`; user-typed `data:text/html` /
   `data:text/plain` are allowed, page links to `data:` are not.
-- History (dedupe, visit counts, search, prune, top sites),
-  bookmarks (folders, rename/move, star toggle, Netscape HTML
-  import/export), downloads: real transfers end to end
+- History (dedupe, visit counts, token-AND search, prune,
+  top sites, forget-this-host), bookmarks (folders,
+  rename/move, star toggle, Netscape HTML import/export with
+  folder groups and `ADD_DATE` preserved; hostile files are
+  parsed without panics and cannot plant script bookmarks),
+  downloads: real transfers end to end
   (`Content-Disposition` incl. RFC 5987 `filename*`, the
   `download` attribute, and unrenderable types save atomically
   to the Downloads folder with collision-safe names, saved-path
@@ -457,5 +461,18 @@ transport layer.
   `clear_read_reading_items` (confirmation-gated, audited,
   clear-read always confirmed; counts in `health()`). Suite
   catalog wiring in `crabby-agent` is the integration step.
-  Address-bar suggestions do not include reading-list items
-  yet.
+  Leap-6 depth: editor backend (title/tags/note update),
+  token-AND search with tag/unread filters and sort orders,
+  host counts, prune-read-before, Netscape HTML
+  import/export (tags, `<DD>` notes and read state
+  round-trip; Chrome/Firefox bookmark files import as
+  unread items, folders become tags, merges never reset
+  read state), notes shown on the reading-list page, and
+  agent verbs `update_reading_item` / `export_reading_list`
+  (audited bulk read) / `import_reading_list` (always
+  confirmed) / `forget_history_host` (destructive gate,
+  history only). Suggestions now include reading-list
+  items, merged with bookmark/history rows for the same
+  URL. Catalog wiring for the Leap-6 verbs is owed in
+  `crabby-agent`, as is a shell tags/notes editor UI over
+  the backend.
