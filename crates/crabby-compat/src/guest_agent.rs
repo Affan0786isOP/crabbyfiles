@@ -200,8 +200,20 @@ fn check_text(field: &str, value: &str, max_bytes: usize) -> Result<(), String> 
             value.len()
         ));
     }
-    if value.chars().any(|c| c.is_control()) {
-        return Err(format!("{field} contains control characters"));
+    // Control chars smuggle terminal escapes; bidi/format chars
+    // (U+202A..202E, U+2066..2069, marks, BOM) spoof titles
+    // visually without being control characters.
+    if value.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+    }) {
+        return Err(format!(
+            "{field} contains control or bidi/format characters"
+        ));
     }
     Ok(())
 }
@@ -216,7 +228,72 @@ fn check_drag_name(name: &str) -> Result<(), String> {
             "drag-drop file name {name:?} contains a path separator; names only, never paths"
         ));
     }
+    // Windows-hostile forms a host consumer would otherwise have
+    // to sanitize at materialization time: NTFS alternate data
+    // streams (`a.txt:evil`), reserved device names, and
+    // trailing dot/space (silently stripped by Win32).
+    if name.contains(':') {
+        return Err(format!(
+            "drag-drop file name {name:?} contains ':' (alternate data stream form)"
+        ));
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err(format!(
+            "drag-drop file name {name:?} ends with a dot or space"
+        ));
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
+        return Err(format!(
+            "drag-drop file name {name:?} is a reserved device name"
+        ));
+    }
     Ok(())
+}
+
+/// Clipboard payloads are validated by format at the session
+/// boundary, not passed through as opaque bytes: text must be
+/// UTF-8 without terminal escapes, a file list is one base name
+/// per line (same rule as drag-drop), and PNG must carry the PNG
+/// signature. Anything else is refused before a consumer sees it.
+fn check_clipboard_payload(format: ClipboardFormat, data: &[u8]) -> Result<(), String> {
+    match format {
+        ClipboardFormat::Text => {
+            let text = std::str::from_utf8(data)
+                .map_err(|_| "clipboard text is not valid UTF-8".to_string())?;
+            if text
+                .chars()
+                .any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || c == '\u{feff}')
+            {
+                return Err("clipboard text contains control characters".into());
+            }
+            Ok(())
+        }
+        ClipboardFormat::FileList => {
+            let text = std::str::from_utf8(data)
+                .map_err(|_| "clipboard file list is not valid UTF-8".to_string())?;
+            if text.is_empty() {
+                return Err("clipboard file list is empty".into());
+            }
+            for line in text.lines() {
+                check_drag_name(line)?;
+            }
+            Ok(())
+        }
+        ClipboardFormat::Png => {
+            const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+            if data.starts_with(PNG_SIGNATURE) {
+                Ok(())
+            } else {
+                Err("clipboard PNG payload lacks the PNG signature".into())
+            }
+        }
+    }
 }
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
@@ -262,6 +339,7 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
             format,
             data,
         } => {
+            check_clipboard_payload(*format, data)?;
             body.push(u8::from(*guest_to_host));
             body.push(format.code());
             body.extend_from_slice(data);
@@ -403,6 +481,7 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
             let direction = r.u8()?;
             let format = ClipboardFormat::from_code(r.u8()?)?;
             let data = r.take(r.buf.len() - r.pos)?.to_vec();
+            check_clipboard_payload(format, &data)?;
             AgentMessage::Clipboard {
                 guest_to_host: match direction {
                     0 => false,
@@ -543,7 +622,10 @@ impl AgentSession {
                     Ok(Some(AgentMessage::HelloAck {
                         version: PROTOCOL_VERSION,
                         caps: self.negotiated_caps,
-                        clipboard_max_bytes: if policy.enabled {
+                        // Advertise a ceiling only when guest->host
+                        // clipboard can actually flow; otherwise 0
+                        // (disabled), not a misleading promise.
+                        clipboard_max_bytes: if policy.enabled && policy.guest_to_host {
                             policy.max_bytes.min(u32::MAX as usize) as u32
                         } else {
                             0
@@ -587,9 +669,10 @@ impl AgentSession {
                     }
                     AgentMessage::Clipboard {
                         guest_to_host,
+                        format,
                         data,
-                        ..
                     } => {
+                        check_clipboard_payload(*format, data)?;
                         self.require_cap(caps::CLIPBOARD, "clipboard")?;
                         if !guest_to_host {
                             return Err(
@@ -834,5 +917,57 @@ mod tests {
         assert!(session
             .accept(&AgentMessage::WindowClosed { id: 1 }, &policy())
             .is_err()); // double close
+    }
+
+    #[test]
+    fn review_notes_hardening() {
+        // Drag names: ADS, reserved, trailing dot/space refused.
+        for bad in [
+            "a.txt:evil",
+            "CON",
+            "con.txt",
+            "COM1",
+            "lpt9.log",
+            "name.",
+            "name ",
+        ] {
+            assert!(check_drag_name(bad).is_err(), "{bad}");
+        }
+        for good in ["report.pdf", "COM10.txt", "console.log"] {
+            assert!(check_drag_name(good).is_ok(), "{good}");
+        }
+        // Bidi/format chars in titles refused.
+        assert!(check_text("window title", "safe\u{202e}txt.exe", MAX_TITLE_BYTES).is_err());
+        // Clipboard payloads validated by format.
+        assert!(check_clipboard_payload(ClipboardFormat::Text, b"hi\nthere").is_ok());
+        assert!(check_clipboard_payload(ClipboardFormat::Text, b"\x1b[31mred").is_err());
+        assert!(check_clipboard_payload(ClipboardFormat::Text, &[0xff, 0xfe]).is_err());
+        assert!(check_clipboard_payload(ClipboardFormat::FileList, b"a.txt\nb.pdf").is_ok());
+        assert!(check_clipboard_payload(ClipboardFormat::FileList, b"/etc/passwd").is_err());
+        assert!(check_clipboard_payload(ClipboardFormat::FileList, b"").is_err());
+        assert!(check_clipboard_payload(ClipboardFormat::Png, b"\x89PNG\r\n\x1a\nrest").is_ok());
+        assert!(check_clipboard_payload(ClipboardFormat::Png, b"not a png").is_err());
+        // Encode refuses what decode would.
+        let bad = AgentMessage::Clipboard {
+            guest_to_host: true,
+            format: ClipboardFormat::Text,
+            data: b"\x1b]8;;http://evil\x07".to_vec(),
+        };
+        assert!(encode_message(&bad).is_err());
+        // HelloAck advertises 0 when guest->host cannot flow.
+        let mut session = AgentSession::new();
+        let mut pol = policy();
+        pol.guest_to_host = false;
+        let ack = session
+            .accept(&hello(caps::CLIPBOARD), &pol)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ack,
+            AgentMessage::HelloAck {
+                clipboard_max_bytes: 0,
+                ..
+            }
+        ));
     }
 }
