@@ -257,7 +257,11 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), CATALOG.len(), "duplicate i18n keys");
-        assert!(CATALOG.len() >= 80, "chrome catalog shrank: {}", CATALOG.len());
+        assert!(
+            CATALOG.len() >= 80,
+            "chrome catalog shrank: {}",
+            CATALOG.len()
+        );
         for row in CATALOG {
             for (locale, text) in [
                 (Locale::En, row.1),

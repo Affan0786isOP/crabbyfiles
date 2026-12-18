@@ -947,7 +947,11 @@ mod tests {
             },
         );
         assert!(denied.health().is_err());
-        let action = api.actions().into_iter().find(|a| a.name == "health").unwrap();
+        let action = api
+            .actions()
+            .into_iter()
+            .find(|a| a.name == "health")
+            .unwrap();
         assert!(action.allowed);
         assert!(!action.requires_confirmation);
     }

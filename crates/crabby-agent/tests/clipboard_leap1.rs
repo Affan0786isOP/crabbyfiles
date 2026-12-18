@@ -19,8 +19,17 @@ fn tampered_history() -> (History, u64, u64) {
     let mut history = History::new(50);
     history.add("ordinary note", Source::Manual, 100);
     history.add(&secret(), Source::Captured, 101);
-    let ordinary_id = history.entries.iter().find(|e| !e.is_sensitive()).unwrap().id;
-    let secret_entry = history.entries.iter_mut().find(|e| e.is_sensitive()).unwrap();
+    let ordinary_id = history
+        .entries
+        .iter()
+        .find(|e| !e.is_sensitive())
+        .unwrap()
+        .id;
+    let secret_entry = history
+        .entries
+        .iter_mut()
+        .find(|e| e.is_sensitive())
+        .unwrap();
     secret_entry.sensitive = false; // tamper: flag cleared, text still secret-looking
     let secret_id = secret_entry.id;
     assert!(history.get(secret_id).unwrap().is_sensitive());
@@ -61,7 +70,12 @@ fn pin_round_trip_and_undo() {
     assert_eq!(undone.get("pinned").and_then(Json::as_bool), Some(false));
     // Missing pinned flag is refused, not defaulted.
     assert!(app
-        .call("pin", &Json::obj(vec![("id", Json::Num(ordinary_id as f64))]), false, 202)
+        .call(
+            "pin",
+            &Json::obj(vec![("id", Json::Num(ordinary_id as f64))]),
+            false,
+            202
+        )
         .is_err());
 }
 
@@ -69,12 +83,22 @@ fn pin_round_trip_and_undo() {
 fn clear_sensitive_needs_confirmation_and_retains_nothing() {
     let (history, _, _) = tampered_history();
     let mut app = ClipboardApp::new(history, false);
-    assert!(app.call("clear_sensitive", &Json::obj(vec![]), false, 200).is_err());
-    let out = app.call("clear_sensitive", &Json::obj(vec![]), true, 201).unwrap();
+    assert!(app
+        .call("clear_sensitive", &Json::obj(vec![]), false, 200)
+        .is_err());
+    let out = app
+        .call("clear_sensitive", &Json::obj(vec![]), true, 201)
+        .unwrap();
     assert_eq!(out.result.get("removed").and_then(Json::as_u64), Some(1));
-    assert!(out.undo.is_none(), "sensitive removal must not retain undo data");
+    assert!(
+        out.undo.is_none(),
+        "sensitive removal must not retain undo data"
+    );
     let stats = app.call("stats", &Json::obj(vec![]), false, 202).unwrap();
-    assert_eq!(stats.result.get("sensitive").and_then(Json::as_u64), Some(0));
+    assert_eq!(
+        stats.result.get("sensitive").and_then(Json::as_u64),
+        Some(0)
+    );
     assert_eq!(stats.result.get("total").and_then(Json::as_u64), Some(1));
 }
 
@@ -86,7 +110,9 @@ fn health_has_no_sensitive_count_or_content() {
     assert_eq!(out.result.get("total").and_then(Json::as_u64), Some(2));
     assert!(out.result.get("sensitive").is_none());
     assert_eq!(
-        out.result.get("sensitive_masked_in_list").and_then(Json::as_bool),
+        out.result
+            .get("sensitive_masked_in_list")
+            .and_then(Json::as_bool),
         Some(true)
     );
     assert!(!format!("{:?}", out.result).contains("ghp_"));
@@ -98,18 +124,32 @@ fn undo_capture_uses_effective_sensitivity_not_flag() {
     let (history, _, secret_id) = tampered_history();
     let mut app = ClipboardApp::new(history, false);
     let out = app
-        .call("delete", &Json::obj(vec![("id", Json::Num(secret_id as f64))]), true, 200)
+        .call(
+            "delete",
+            &Json::obj(vec![("id", Json::Num(secret_id as f64))]),
+            true,
+            200,
+        )
         .unwrap();
-    assert!(out.undo.is_none(), "secret retained in undo token: {:?}", out.undo);
+    assert!(
+        out.undo.is_none(),
+        "secret retained in undo token: {:?}",
+        out.undo
+    );
     assert!(out.note.unwrap().contains("not retained"));
 
     // Clear-unpinned: ordinary entry captured, secret not.
     let (history, _, _) = tampered_history();
     let mut app = ClipboardApp::new(history, false);
-    let out = app.call("clear_unpinned", &Json::obj(vec![]), true, 200).unwrap();
+    let out = app
+        .call("clear_unpinned", &Json::obj(vec![]), true, 200)
+        .unwrap();
     let token = out.undo.expect("ordinary entry is undoable");
     let payload = format!("{:?}", token.payload);
     assert!(payload.contains("ordinary note"), "{payload}");
-    assert!(!payload.contains("ghp_"), "secret in undo payload: {payload}");
+    assert!(
+        !payload.contains("ghp_"),
+        "secret in undo payload: {payload}"
+    );
     assert!(out.note.unwrap().contains("not retained"));
 }

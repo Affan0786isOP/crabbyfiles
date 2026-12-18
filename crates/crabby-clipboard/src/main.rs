@@ -35,10 +35,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
+use crabby_clipboard::i18n::{self, t, tf, Locale};
 use crabby_clipboard::model::{
     demo_history, looks_sensitive, AddOutcome, Entry, EntryKind, History, RetentionPolicy, Source,
 };
-use crabby_clipboard::i18n::{self, t, tf, Locale};
 use crabby_clipboard::transform::{apply as apply_transform, Transform};
 use crabby_clipboard::{
     encode_png_argb, load_history_for_session, masked_preview, relative_time, save_history,
@@ -1394,21 +1394,22 @@ fn draw_sidebar(
             .checked(app.watch)
             .access_key('w'),
     );
-    text.draw(
-        p,
-        t("watch_hint"),
-        x + 16.0,
-        y + 126.0,
-        11.5,
-        muted,
-    );
+    text.draw(p, t("watch_hint"), x + 16.0, y + 126.0, 11.5, muted);
 
     let mut cy = y + 146.0;
     text.draw_bold(p, t("filter"), x + 16.0, cy, 13.0, muted);
     cy += 18.0;
     let filters: [(String, Filter, usize); 9] = [
-        (t("filter_all").into(), Filter::All, app.history.entries.len()),
-        (t("filter_pinned").into(), Filter::Pinned, app.history.pinned_count()),
+        (
+            t("filter_all").into(),
+            Filter::All,
+            app.history.entries.len(),
+        ),
+        (
+            t("filter_pinned").into(),
+            Filter::Pinned,
+            app.history.pinned_count(),
+        ),
         (
             t("kind_url").into(),
             Filter::Kind(EntryKind::Url),
@@ -1489,7 +1490,11 @@ fn draw_sidebar(
                     ("count", &count.to_string()),
                     (
                         "entries",
-                        t(if count == 1 { "entry_one" } else { "entry_many" }),
+                        t(if count == 1 {
+                            "entry_one"
+                        } else {
+                            "entry_many"
+                        }),
                     ),
                 ],
             ))
@@ -1599,8 +1604,11 @@ fn draw_sidebar(
     app.hits.push_semantic(
         clear_sensitive,
         "clear-sensitive",
-        HitMeta::button(tf("clear_sensitive_a11y", &[("count", &sensitive.to_string())]))
-            .disabled(sensitive == 0),
+        HitMeta::button(tf(
+            "clear_sensitive_a11y",
+            &[("count", &sensitive.to_string())],
+        ))
+        .disabled(sensitive == 0),
     );
     let clear = Rect::new(x + 16.0, y + h - 112.0, w - 32.0, 36.0);
     chrome::button(
@@ -1618,12 +1626,7 @@ fn draw_sidebar(
         "clear-unpinned",
         HitMeta::button(t("clear_unpinned_a11y")),
     );
-    let lines = text.wrap(
-        t("sidebar_note"),
-        11.5,
-        w - 32.0,
-        4,
-    );
+    let lines = text.wrap(t("sidebar_note"), 11.5, w - 32.0, 4);
     for (i, line) in lines.iter().enumerate() {
         text.draw(
             p,
@@ -1778,7 +1781,11 @@ fn draw_list(
             pin_r,
             format!("act-pin:{}", entry.id),
             HitMeta::button(tf(
-                if entry.pinned { "unpin_entry" } else { "pin_entry" },
+                if entry.pinned {
+                    "unpin_entry"
+                } else {
+                    "pin_entry"
+                },
                 &[("preview", &safe_preview(&entry))],
             ))
             .role(ui::Role::ToggleButton)
@@ -1840,14 +1847,7 @@ fn draw_detail(
         chrome::card(p, panel, pal, glass);
     }
     let Some(entry) = app.selected.and_then(|id| app.history.get(id).cloned()) else {
-        text.draw(
-            p,
-            t("select_entry"),
-            x + 20.0,
-            y + 40.0,
-            14.0,
-            pal.muted,
-        );
+        text.draw(p, t("select_entry"), x + 20.0, y + 40.0, 14.0, pal.muted);
         return;
     };
     chrome::heading(text, p, kind_label(entry.kind), x + 18.0, y + 32.0, pal);
@@ -2035,10 +2035,9 @@ fn draw_detail(
             pal.muted,
         );
         let (body, color) = match app.transform_preview() {
-            Some(Ok(result)) if result == entry.text => (
-                t("transform_no_change").to_string(),
-                pal.muted,
-            ),
+            Some(Ok(result)) if result == entry.text => {
+                (t("transform_no_change").to_string(), pal.muted)
+            }
             Some(Ok(result)) => (display_safe(&result), pal.ink),
             Some(Err(e)) => (tf("transform_refused", &[("error", &e)]), pal.danger),
             None => (String::new(), pal.muted),
@@ -2135,7 +2134,11 @@ fn draw_detail(
             text,
             p,
             apply_r,
-            if can { t("apply_as_new") } else { t("sensitive_no") },
+            if can {
+                t("apply_as_new")
+            } else {
+                t("sensitive_no")
+            },
             if can { Btn::Accent } else { Btn::Disabled },
             pal,
             apply_r.contains(app.hover),
@@ -2150,7 +2153,11 @@ fn draw_detail(
                     ("label", tlabel),
                     (
                         "suffix",
-                        if can { "" } else { t("apply_unavailable_suffix") },
+                        if can {
+                            ""
+                        } else {
+                            t("apply_unavailable_suffix")
+                        },
                     ),
                 ],
             ))
@@ -2162,7 +2169,11 @@ fn draw_detail(
     let by = y + h - 58.0;
     let bw = (w - 40.0 - 24.0) / 4.0;
     let actions: [(&str, String, Btn); 4] = [
-        (t("copy"), format!("act-copy-detail:{}", entry.id), Btn::Accent),
+        (
+            t("copy"),
+            format!("act-copy-detail:{}", entry.id),
+            Btn::Accent,
+        ),
         (
             if entry.pinned { t("unpin") } else { t("pin") },
             format!("act-pin-detail:{}", entry.id),
@@ -2200,11 +2211,19 @@ fn draw_detail(
         let name = match i {
             0 => tf("copy_selected", &[("preview", &safe_preview(&entry))]),
             1 => tf(
-                if entry.pinned { "unpin_selected" } else { "pin_selected" },
+                if entry.pinned {
+                    "unpin_selected"
+                } else {
+                    "pin_selected"
+                },
                 &[("preview", &safe_preview(&entry))],
             ),
-            2 if sensitive => t(if revealed { "hide_sensitive" } else { "reveal_sensitive" })
-                .to_string(),
+            2 if sensitive => t(if revealed {
+                "hide_sensitive"
+            } else {
+                "reveal_sensitive"
+            })
+            .to_string(),
             2 => t("reveal_only").to_string(),
             _ => tf("delete_selected", &[("preview", &safe_preview(&entry))]),
         };
@@ -2351,14 +2370,7 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
     y += 14.0;
     let most: Vec<Entry> = app.history.most_copied(4).into_iter().cloned().collect();
     if most.iter().all(|e| e.copy_count == 0) {
-        text.draw(
-            p,
-            t("nothing_copied"),
-            x,
-            y + 16.0,
-            12.5,
-            pal.muted,
-        );
+        text.draw(p, t("nothing_copied"), x, y + 16.0, 12.5, pal.muted);
         y += 30.0;
     } else {
         for entry in &most {
@@ -2431,12 +2443,7 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
     y += 8.0;
     chrome::heading(text, p, t("retention"), x, y, pal);
     y += 14.0;
-    for line in text.wrap(
-        t("retention_text"),
-        12.5,
-        inner,
-        3,
-    ) {
+    for line in text.wrap(t("retention_text"), 12.5, inner, 3) {
         text.draw(p, &line, x, y + 16.0, 12.5, pal.muted);
         y += 18.0;
     }
@@ -2453,11 +2460,8 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
         prune.contains(app.hover),
         13.5,
     );
-    app.hits.push_semantic(
-        prune,
-        "prune-now",
-        HitMeta::button(t("prune_a11y")),
-    );
+    app.hits
+        .push_semantic(prune, "prune-now", HitMeta::button(t("prune_a11y")));
     let clear_all = Rect::new(x + half + 10.0, btn_y, half, 38.0);
     chrome::button(
         text,
@@ -3458,7 +3462,9 @@ mod gui_wiring_tests {
     fn display_safe_neutralises_zero_width_and_bidi() {
         let hostile = "pay\u{200b}load\u{200c}x\u{200d}y\u{2060}z\u{180e}w\u{202e}rev\u{2066}iso";
         let safe = display_safe(hostile);
-        for c in ['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{180e}', '\u{202e}', '\u{2066}'] {
+        for c in [
+            '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{180e}', '\u{202e}', '\u{2066}',
+        ] {
             assert!(!safe.contains(c), "{safe:?} still contains {c:?}");
         }
         assert!(safe.starts_with("pay load"));
