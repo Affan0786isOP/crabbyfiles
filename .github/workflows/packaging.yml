@@ -22,6 +22,9 @@
 # crates/platform/src/shell.rs is here because
 # check-shell-integration.py pins the packaged Linux
 # shell-integration copies to its generated templates.
+# apps/** and tools/app-manifest/** are here because
+# app_manifest.py check pins the 19 standalone manifests,
+# their generated JSON, and the README app table together.
 # android/**, crates/core/src/nearby.rs and
 # crates/crabby-nearby-jni/** are here because
 # android/check-android.py pins the Android companion's
@@ -54,6 +57,8 @@ on:
       - "android/**"
       - "crates/core/src/nearby.rs"
       - "crates/crabby-nearby-jni/**"
+      - "apps/**"
+      - "tools/app-manifest/**"
   pull_request:
     paths:
       - "packaging/**"
@@ -77,6 +82,8 @@ on:
       - "android/**"
       - "crates/core/src/nearby.rs"
       - "crates/crabby-nearby-jni/**"
+      - "apps/**"
+      - "tools/app-manifest/**"
   workflow_dispatch:
     inputs:
       full_installer:
@@ -103,6 +110,8 @@ jobs:
           python3 tools/signing/test_signing_readiness.py
       - name: AUR PKGBUILD static check (not makepkg/namcap)
         run: python3 packaging/aur/check-aur.py
+      - name: App manifests + README table agree
+        run: python3 tools/app-manifest/app_manifest.py check
       - name: Android companion lockstep (static, no SDK)
         run: python3 android/check-android.py
       - name: Distro profile validates against the catalog
