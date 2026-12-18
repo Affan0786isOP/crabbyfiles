@@ -8,12 +8,13 @@ use crabby_compat::exec::{
     decide_route, execute, host_elf_arch, plan_native_launch, plan_qemu_user_launch,
     plan_vm_launch, plan_wine_launch, probe_tools, sniff_file, ExecMode, Route, Sniffed,
 };
+use crabby_compat::gaming::{gaming_import_to_store, parse_gaming_compat};
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::classify_failure;
 use crabby_compat::lifecycle::observed_state;
 use crabby_compat::prefix::{
-    inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix, PrefixArch, PrefixKind,
-    PrefixPlan,
+    execute_delete_prefix, inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix,
+    PrefixArch, PrefixKind, PrefixPlan,
 };
 use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
@@ -30,7 +31,7 @@ use std::time::Duration;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -624,6 +625,60 @@ fn main() -> ExitCode {
                     };
                     return print_prefix_plan(plan_delete_prefix(&entry));
                 }
+                Some("delete") => {
+                    let Some(dir) = args.get(2) else {
+                        return usage();
+                    };
+                    let confirm = match &args[3..] {
+                        [] => None,
+                        [flag, name] if flag == "--confirm" => Some(name.clone()),
+                        _ => return usage(),
+                    };
+                    let path = PathBuf::from(dir);
+                    let got = inspect_prefix(&path);
+                    let entry = ManagedPrefix {
+                        id: "cli".into(),
+                        name: "cli".into(),
+                        path,
+                        kind: got.kind.unwrap_or(PrefixKind::Wine),
+                        arch: got.arch.unwrap_or(PrefixArch::Win64),
+                        runtime_id: None,
+                        created_unix: 0,
+                        last_used_unix: None,
+                    };
+                    let Some(confirm) = confirm else {
+                        // No confirmation: show the plan, delete nothing.
+                        let code = print_prefix_plan(plan_delete_prefix(&entry));
+                        if code == ExitCode::SUCCESS {
+                            let name = entry
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            println!("nothing deleted; re-run with --confirm {name} to delete");
+                        }
+                        return code;
+                    };
+                    return match execute_delete_prefix(&entry, &confirm) {
+                        Ok(r) => {
+                            println!(
+                                "deleted {}: {} files, {} dirs, {} symlinks, {} bytes",
+                                r.path.display(),
+                                r.files_removed,
+                                r.dirs_removed,
+                                r.symlinks_removed,
+                                r.bytes_removed
+                            );
+                            ExitCode::SUCCESS
+                        }
+                        Err(errs) => {
+                            for e in errs {
+                                eprintln!("refused: {e}");
+                            }
+                            ExitCode::from(1)
+                        }
+                    };
+                }
                 Some("inspect") => {}
                 _ => return usage(),
             }
@@ -768,6 +823,105 @@ fn main() -> ExitCode {
             } else {
                 ExitCode::from(1)
             }
+        }
+        Some("gaming") => {
+            if args.get(1).map(String::as_str) != Some("import") {
+                return usage();
+            }
+            let Some(file) = args.get(2) else {
+                return usage();
+            };
+            let mut program: Option<PathBuf> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--program" => {
+                        i += 1;
+                        match args.get(i) {
+                            Some(p) => program = Some(PathBuf::from(p)),
+                            None => return usage(),
+                        }
+                    }
+                    other => {
+                        eprintln!("unknown flag {other}");
+                        return usage();
+                    }
+                }
+                i += 1;
+            }
+            let text = match std::fs::read_to_string(file) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("cannot read {file}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let import = match parse_gaming_compat(&text) {
+                Ok(v) => v,
+                Err(errors) => {
+                    for e in &errors {
+                        eprintln!("refused: {e}");
+                    }
+                    return ExitCode::from(1);
+                }
+            };
+            println!(
+                "gaming compat profiles: {} (default: {}), game assignments: {}",
+                import.profiles.len(),
+                import.default_profile_id.as_deref().unwrap_or("none"),
+                import.games.len()
+            );
+            for p in &import.profiles {
+                println!(
+                    "  {}  {}  runtime={} version={} dxvk={} vkd3d={} prefix={}",
+                    p.id,
+                    p.name,
+                    p.runtime.as_str(),
+                    if p.version.is_empty() {
+                        "-"
+                    } else {
+                        &p.version
+                    },
+                    p.dxvk,
+                    p.vkd3d,
+                    if p.prefix.is_empty() { "-" } else { &p.prefix }
+                );
+            }
+            let (store, notes) = match gaming_import_to_store(&import, &roots.home) {
+                Ok(v) => v,
+                Err(errors) => {
+                    for e in &errors {
+                        eprintln!("refused: {e}");
+                    }
+                    return ExitCode::from(1);
+                }
+            };
+            for n in &notes {
+                println!("note: {n}");
+            }
+            if let Some(program) = &program {
+                let resolved = store.resolve(program);
+                println!("program: {}", program.display());
+                for line in &resolved.provenance {
+                    println!("  {line}");
+                }
+                println!("  runtime: {:?}", resolved.settings.runtime);
+                println!(
+                    "  dxvk={:?} vkd3d={:?} esync={:?} fsync={:?}",
+                    resolved.settings.dxvk,
+                    resolved.settings.vkd3d,
+                    resolved.settings.esync,
+                    resolved.settings.fsync
+                );
+                if !resolved.settings.env.is_empty() {
+                    println!("  env: {:?}", resolved.settings.env);
+                }
+                if !resolved.settings.args.is_empty() {
+                    println!("  args: {:?}", resolved.settings.args);
+                }
+            }
+            println!("dry run: nothing was written or launched");
+            ExitCode::SUCCESS
         }
         Some("profile") => {
             if args.get(1).map(String::as_str) != Some("templates") {

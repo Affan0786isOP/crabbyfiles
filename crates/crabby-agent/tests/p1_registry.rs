@@ -222,7 +222,6 @@ fn every_facade_action_registered_exactly_once() {
         // facade catalog verbs yet.
         "browser.list_reading_list",
         "browser.save_reading_item",
-        "browser.mark_reading_item",
         "browser.remove_reading_item",
         "browser.clear_read_reading_items",
     ]
@@ -253,7 +252,12 @@ fn every_facade_action_registered_exactly_once() {
     // = 166; +2 PDF Leap-3 list_pages/organize_pages = 168;
     // +1 archive.convert (Archive Leap-3, on main) = 169
     // (measured at landing 2026-12-18).
-    assert_eq!(actual.len(), 169);
+    // +5 backup timeline verbs +1 store.schedule_plan
+    // (Backup/Store Leap-5) and the browser reading-list
+    // set is 5 verbs (set_reading_item_read, not a separate
+    // mark_reading_item): measured 179 (Glint repair
+    // 2026-12-18).
+    assert_eq!(actual.len(), 179);
 }
 
 #[test]

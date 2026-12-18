@@ -20,6 +20,7 @@
 //!   parser: fast, predictable, and honest about being lexical.
 
 pub mod agent;
+pub mod analysis;
 pub mod encoding;
 pub mod folding;
 pub mod grapheme;
@@ -37,6 +38,11 @@ pub mod wrap;
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     Health as AgentHealth, SearchMatch as AgentSearchMatch, TabSummary,
+};
+pub use analysis::{
+    align_columns_text, align_on_text, analyze_text, bracket_depth_at, bracket_report,
+    convert_line_endings, count_syllables, enclosing_bracket_pair, hygiene_report, rewrap_text,
+    BracketReport, DocumentStats, HygieneReport, ReplacePreview, ReplacePreviewEntry,
 };
 pub use encoding::{Decoded, Encoding, LineEnding};
 pub use folding::{compute_folds, FoldKind, FoldRange, FoldState};
@@ -1749,7 +1755,7 @@ impl Document {
     /// (`snippet_regex`): no lookahead/backreferences, and
     /// unsupported constructs are an error, never a silent
     /// literal search.
-    fn compile_find_regex(
+    pub(crate) fn compile_find_regex(
         pattern: &str,
         case_sensitive: bool,
     ) -> Result<snippet_regex::Regex, String> {
@@ -1775,7 +1781,7 @@ impl Document {
             .collect())
     }
 
-    fn regex_matches(
+    pub(crate) fn regex_matches(
         &self,
         pattern: &str,
         case_sensitive: bool,
@@ -1822,7 +1828,7 @@ impl Document {
     /// expands to nothing. `chars` is the document as chars,
     /// built once by the caller: rebuilding it per match made
     /// replace-all O(matches x doc).
-    fn expand_replacement(
+    pub(crate) fn expand_replacement(
         &self,
         replacement: &str,
         range: (usize, usize),
