@@ -11,6 +11,9 @@
 //! - [`grouping`]: Explorer group-by buckets (name/type/size/date/extension),
 //!   collapsed-group state, multi-key sort specs, structured filter queries,
 //!   selection summaries
+//! - [`namecheck`]: filename portability audit (Windows reserved
+//!   names, invalid chars, trailing dots/spaces, case collisions,
+//!   component/path length) with safe-rename suggestions
 //! - [`ops`]: copy/move/delete with progress, cancellation, conflicts, undo
 //! - [`permissions`]: Unix mode (chmod) read/write with validation + readback
 //! - [`ntfs_acl`]: Windows NTFS DACL model (allow/deny, inheritance,
@@ -73,6 +76,7 @@ pub mod library;
 pub mod loader;
 pub mod lzma;
 pub mod nearby;
+pub mod namecheck;
 pub mod net;
 pub mod ntfs_acl;
 pub mod opqueue;
@@ -206,6 +210,10 @@ pub use tar::{
     extract_tar, extract_tar_gz, extract_tar_gz_with_report, extract_tar_with_report, gunzip, gzip,
     gzip_filename, gzip_mtime, is_gzip, list_tar, list_tar_gz, looks_like_tar, read_tar_entry,
     write_tar_file, write_tar_gz_file, TarEntry, TarKind, TarWriter,
+};
+pub use namecheck::{
+    audit_name, audit_names, audit_tree, suggest_safe_name, windows_equivalence_key, NameAudit,
+    NameAuditOptions, NameIssue, NameIssueKind, MAX_COMPONENT, MAX_PATH_CHARS,
 };
 pub use xz::{decode_xz, encode_xz, is_xz};
 pub use zstd::{decode_zstd, is_zstd};

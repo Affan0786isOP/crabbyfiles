@@ -3625,6 +3625,7 @@ impl App {
                 item("speed-test", i18n::t("main.menu_speed"), ""),
                 item("duplicates", i18n::t("menu.duplicates"), ""),
                 item("treemap", i18n::t("menu.treemap"), ""),
+                item("name-audit", i18n::t("menu.name_audit"), ""),
                 item("compare", i18n::t("main.menu_compare"), ""),
                 item("organize", i18n::t("main.menu_auto_organize_this"), ""),
                 item("pin", i18n::t("main.menu_pin_this"), ""),
@@ -3827,7 +3828,7 @@ impl App {
                 self.archive_key(Key::Backspace, Modifiers::NONE);
             }
             "arc-close" => self.archive_close(),
-            "quick-look" | "batch-rename" | "nearby" | "duplicates" | "treemap" | "speed-test" => {
+            "quick-look" | "batch-rename" | "nearby" | "duplicates" | "treemap" | "name-audit" | "speed-test" => {
                 self.run_command(id, window)
             }
             _ => {}
