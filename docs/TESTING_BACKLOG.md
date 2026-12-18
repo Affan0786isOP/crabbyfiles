@@ -28,6 +28,18 @@ app, the testing still owed before the app can be called done.
   boxes that are runnable locally. Hard-wall boxes stay listed
   as honest remaining limits in the PR body.
 
+
+## Chief 21:41 EST cycle owed (2026-12-17 night)
+
+- [ ] crabby-shell: pre-existing `settings_registry::dispatch_targets_are_real_writable_core_rows`
+  failure (expects `display.resolution` writable with no monitor; row is an honest
+  Info stub) — decide test vs row behavior, then re-run `cargo test -p crabby-shell`.
+- [ ] crabby-agent: re-run full `cargo test -p crabby-agent` after union fix `2ba1eb04`
+  (catalog 426, P1 143, mail 22 pins bumped from measured counts; suite was
+  124 passed / 8 stale-pin failures before the bump, union run showed only pin failures).
+- [ ] crabby-agent Windows IPC: malformed-frame auditing parity with Unix ipc.rs.
+- [ ] Search/Shell Leap-2: Light/Dark/Glass screenshot evidence if UI-visible states changed.
+
 ## Standard end gate (every app, once, at completion)
 
 - [ ] `cargo fmt --check` clean
