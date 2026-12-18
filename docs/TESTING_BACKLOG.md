@@ -1501,6 +1501,18 @@ app, the testing still owed before the app can be called done.
       remote/speech/phone/storage/optimize explicitly
       state-only in the apply status. Fixture tests incl.
       symlink victim-intact
+- [x] Complete-OS applet consumers round 5 (2026-12-18,
+      glint): `idle_actuators` per-session argv plans +
+      batch coalescing (lock-before-suspend fail-closed,
+      Wayland display-off refused) + timeout-bounded
+      executor seam (fake/true/false/missing/sleep tests,
+      no real systemctl/loginctl/xset run); `family_session`
+      watcher (whole-minute accrual cadence, warn/block
+      transitions, corrupt-state accrual retained,
+      symlink victim-intact); `policy_audit` guarded
+      bounded 0600 decision log (rotation, corrupt/symlink
+      refusal, sanitization). crabby-shell 834 lib + 16 bin
+      offline; model/fixture evidence only
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade
@@ -1508,8 +1520,10 @@ app, the testing still owed before the app can be called done.
       `family_decision_now` (usage accounting landed round 3,
       `family_usage`), shell file views consuming
       `explorer_view_defaults`, session loop driving the
-      `idle_watcher` model with real blank/lock/suspend
-      actuators,
+      `idle_watcher` + `idle_actuators` models with real
+      blank/lock/suspend on a live session, family session
+      watcher observing a real login, policy audit written
+      by the real agent facade,
       per-module rendered proof that backend state shows
       in the page
 
