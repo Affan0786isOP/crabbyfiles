@@ -23,7 +23,11 @@
 //! foreign-toplevel, Win32 and macOS Accessibility paths that
 //! would apply placements; until one is wired, windows here
 //! are model windows and the UI labels them as such. There is
-//! no kill/force-close anywhere in the API.
+//! no kill/force-close anywhere in the API. `rules` adds
+//! per-app placement rules (plan/apply, priority+specificity)
+//! and `restore_match` reconciles a restored session against
+//! a live snapshot (matched/ambiguous-dropped/dropped/new);
+//! both act on the model only, never on real windows.
 
 pub mod agent;
 pub mod ewmh;
@@ -32,6 +36,8 @@ pub mod model;
 pub mod persist;
 pub use crabby_suite_ui::png;
 pub mod probe;
+pub mod restore_match;
+pub mod rules;
 pub mod shell;
 pub mod shortcuts;
 
@@ -57,6 +63,13 @@ pub use persist::{
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use probe::{probe_host, SessionKind, SessionProbe};
+pub use restore_match::{
+    apply_restore_match, plan_restore_match, AmbiguousMatch, MatchKind, RestoreMatch,
+    RestoreMatchPlan, RestoreMatchReport,
+};
+pub use rules::{
+    rule_placement, RulePlan, RuleReport, RuleSet, WindowRule, MAX_RULES, RULES_HEADER,
+};
 pub use shell::{
     accessibility_tree, diagnose, initial_focus, is_clean_label, is_healthy, next_focus,
     sanitize_display_text, task_switcher_tree, AccessNode, AccessRole, Diagnostic,

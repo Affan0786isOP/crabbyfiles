@@ -134,6 +134,18 @@ pub enum WmAction {
     CloseWindow,
     WorkspaceOverview,
     NewWorkspace,
+    SwapDirection(Direction),
+    PromoteToMaster,
+    RotateTiles(bool),
+    CycleLayout(bool),
+    /// Delta per-mille for the master-column share.
+    AdjustMasterRatio(i32),
+    AdjustMasterCount(i32),
+    /// Delta pixels for inner+outer gaps.
+    AdjustGaps(i32),
+    /// Keyboard nudge of the focused window (dx, dy).
+    MoveWindowBy(i32, i32),
+    ResizeWindowBy(i32, i32),
 }
 
 impl WmAction {
@@ -155,6 +167,27 @@ impl WmAction {
             WmAction::CloseWindow => "Close window (asks first)".into(),
             WmAction::WorkspaceOverview => "Workspace overview".into(),
             WmAction::NewWorkspace => "New workspace".into(),
+            WmAction::SwapDirection(d) => format!("Swap window {d:?}"),
+            WmAction::PromoteToMaster => "Promote to master".into(),
+            WmAction::RotateTiles(f) => {
+                if *f {
+                    "Rotate tiles forward".into()
+                } else {
+                    "Rotate tiles back".into()
+                }
+            }
+            WmAction::CycleLayout(f) => {
+                if *f {
+                    "Cycle layout".into()
+                } else {
+                    "Cycle layout back".into()
+                }
+            }
+            WmAction::AdjustMasterRatio(d) => format!("Master ratio {d:+} per-mille"),
+            WmAction::AdjustMasterCount(d) => format!("Master count {d:+}"),
+            WmAction::AdjustGaps(d) => format!("Gaps {d:+}px"),
+            WmAction::MoveWindowBy(dx, dy) => format!("Move window ({dx:+},{dy:+})"),
+            WmAction::ResizeWindowBy(dw, dh) => format!("Resize window ({dw:+},{dh:+})"),
         }
     }
 }
@@ -235,6 +268,63 @@ impl ShortcutRegistry {
         add(Chord::sup("L"), WmAction::FocusDirection(Direction::Right));
         add(Chord::sup("K"), WmAction::FocusDirection(Direction::Up));
         add(Chord::sup("J"), WmAction::FocusDirection(Direction::Down));
+        add(
+            Chord::sup_shift("H"),
+            WmAction::SwapDirection(Direction::Left),
+        );
+        add(
+            Chord::sup_shift("L"),
+            WmAction::SwapDirection(Direction::Right),
+        );
+        add(
+            Chord::sup_shift("K"),
+            WmAction::SwapDirection(Direction::Up),
+        );
+        add(
+            Chord::sup_shift("J"),
+            WmAction::SwapDirection(Direction::Down),
+        );
+        add(Chord::sup("Enter"), WmAction::PromoteToMaster);
+        add(
+            Chord {
+                sup: true,
+                ctrl: true,
+                ..Chord::new("Space")
+            },
+            WmAction::CycleLayout(true),
+        );
+        add(
+            Chord {
+                sup: true,
+                ctrl: true,
+                ..Chord::new("H")
+            },
+            WmAction::AdjustMasterRatio(-25),
+        );
+        add(
+            Chord {
+                sup: true,
+                ctrl: true,
+                ..Chord::new("L")
+            },
+            WmAction::AdjustMasterRatio(25),
+        );
+        add(
+            Chord {
+                sup: true,
+                ctrl: true,
+                ..Chord::new("J")
+            },
+            WmAction::AdjustGaps(-2),
+        );
+        add(
+            Chord {
+                sup: true,
+                ctrl: true,
+                ..Chord::new("K")
+            },
+            WmAction::AdjustGaps(2),
+        );
         add(Chord::sup("Left"), WmAction::Snap(SnapZone::LeftHalf));
         add(Chord::sup("Right"), WmAction::Snap(SnapZone::RightHalf));
         add(Chord::sup("Up"), WmAction::ToggleMaximize);

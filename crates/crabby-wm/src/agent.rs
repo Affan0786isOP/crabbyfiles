@@ -22,7 +22,8 @@
 //! so refusal-spam cannot grow it without limit, and audit
 //! entries never contain window titles.
 
-use crate::model::{Geo, LayoutKind, SnapZone, WindowState, Wm};
+use crate::model::{Direction, Geo, LayoutKind, SnapZone, WindowState, Wm};
+use crate::rules::{RuleReport, RuleSet};
 use crate::shell::{
     self, sanitize_display_text, AccessNode, Diagnostic, MAX_APP_CHARS, MAX_MONITOR_NAME_CHARS,
     MAX_TITLE_CHARS, MAX_WORKSPACE_NAME_CHARS,
@@ -393,6 +394,72 @@ impl AgentApi {
                 },
             ),
             mk(
+                "swap_direction",
+                "Swap a window with its neighbour in a direction",
+                control,
+                false,
+                if control {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_control"
+                },
+            ),
+            mk(
+                "promote_to_master",
+                "Promote a window to the master tile slot",
+                control,
+                false,
+                if control {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_control"
+                },
+            ),
+            mk(
+                "move_window_by",
+                "Keyboard-move a window (floats it, edge magnetism)",
+                control,
+                false,
+                if control {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_control"
+                },
+            ),
+            mk(
+                "resize_window_by",
+                "Resize a floating window within min-size/work area",
+                control,
+                false,
+                if control {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_control"
+                },
+            ),
+            mk(
+                "apply_rules",
+                "Apply per-app window rules to a window",
+                control,
+                false,
+                if control {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_control"
+                },
+            ),
+            mk(
+                "explain_rule",
+                "Explain which window rule wins for an app/title",
+                read,
+                false,
+                if read {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_read"
+                },
+            ),
+            mk(
                 "close",
                 "Close a window (polite request; no kill exists)",
                 close,
@@ -599,6 +666,154 @@ impl AgentApi {
                 Err(e)
             }
         }
+    }
+
+    pub fn swap_direction(&mut self, id: u64, dir: Direction, now: i64) -> Result<u64, String> {
+        self.require_control(now, "swap_direction", &format!("window {id} {dir:?}"))?;
+        match self.wm.swap_direction(id, dir) {
+            Some(other) => {
+                self.log(
+                    now,
+                    "swap_direction",
+                    format!("window {id} swapped with {other}"),
+                    true,
+                    "swap back",
+                );
+                Ok(other)
+            }
+            None => {
+                self.log(
+                    now,
+                    "swap_direction",
+                    format!("window {id} has no {dir:?} neighbour"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("window {id} has no {dir:?} neighbour"))
+            }
+        }
+    }
+
+    pub fn promote_to_master(&mut self, id: u64, now: i64) -> Result<bool, String> {
+        self.require_control(now, "promote_to_master", &format!("window {id}"))?;
+        match self.wm.promote_to_master(id) {
+            Ok(changed) => {
+                self.log(
+                    now,
+                    "promote_to_master",
+                    format!("window {id} promoted={changed}"),
+                    true,
+                    "rotate tiles",
+                );
+                Ok(changed)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "promote_to_master",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    pub fn move_window_by(&mut self, id: u64, dx: i32, dy: i32, now: i64) -> Result<Geo, String> {
+        self.require_control(
+            now,
+            "move_window_by",
+            &format!("window {id} ({dx:+},{dy:+})"),
+        )?;
+        match self.wm.move_window_by(id, dx, dy, 12) {
+            Ok(rect) => {
+                self.log(
+                    now,
+                    "move_window_by",
+                    format!("window {id} at {},{}", rect.x, rect.y),
+                    true,
+                    "move it back",
+                );
+                Ok(rect)
+            }
+            Err(e) => {
+                self.log(now, "move_window_by", e.clone(), false, "no state changed");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn resize_window_by(&mut self, id: u64, dw: i32, dh: i32, now: i64) -> Result<Geo, String> {
+        self.require_control(
+            now,
+            "resize_window_by",
+            &format!("window {id} ({dw:+},{dh:+})"),
+        )?;
+        match self.wm.resize_window_by(id, dw, dh) {
+            Ok(rect) => {
+                self.log(
+                    now,
+                    "resize_window_by",
+                    format!("window {id} {}x{}", rect.w, rect.h),
+                    true,
+                    "resize it back",
+                );
+                Ok(rect)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "resize_window_by",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Apply per-app rules to one window. The rule set is
+    /// caller-supplied and validated on construction; the
+    /// report names applied changes and warnings (rule names
+    /// only in the audit, never titles).
+    pub fn apply_rules(
+        &mut self,
+        rules: &RuleSet,
+        id: u64,
+        now: i64,
+    ) -> Result<RuleReport, String> {
+        self.require_control(now, "apply_rules", &format!("window {id}"))?;
+        match rules.apply(&mut self.wm, id) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "apply_rules",
+                    format!(
+                        "window {id} rule {:?}: {} applied, {} warning(s)",
+                        report.rule_name,
+                        report.applied.len(),
+                        report.warnings.len()
+                    ),
+                    true,
+                    "re-apply previous placement",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(now, "apply_rules", e.clone(), false, "no state changed");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn explain_rule(&self, rules: &RuleSet, app: &str, title: &str) -> Result<String, String> {
+        self.require_read()?;
+        Ok(rules.explain(
+            &sanitize_display_text(app, MAX_APP_CHARS),
+            &sanitize_display_text(title, MAX_TITLE_CHARS),
+        ))
     }
 
     /// Read-gated accessibility/focus-order tree over

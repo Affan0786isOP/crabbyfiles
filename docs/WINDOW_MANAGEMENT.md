@@ -66,9 +66,36 @@ compositor/shell.
   Super+arrows snap/maximize/minimize, Super+F fullscreen,
   Super+Space float, Super+Q close-asks-first, Super+Tab
   overview, Super+Ctrl+1..4 layouts).
+- **Keyboard verbs + layout tuning** (model): swap with the
+  neighbour in a direction (Super+Shift+H/J/K/L), promote to
+  master (Super+Enter), rotate tile order, cycle layout
+  (Super+Ctrl+Space), live master-ratio/gap tuning
+  (Super+Ctrl+H/L/J/K), and keyboard move/resize of floating
+  windows with work-area clamping, minimum-size honouring and
+  edge magnetism. Tiled resize refuses (size belongs to the
+  layout); maximized/fullscreen/minimized refuse move/resize
+  rather than corrupting restore rects.
+- **Window rules** (`rules` module): per-app placement rules
+  (app/title exact-or-substring matchers; workspace/monitor by
+  name, float/tile, snap zone, state, sticky, always-on-top,
+  focus/no-focus, minimum size). Winner by priority, then
+  matcher specificity, then declaration order, with an
+  `explain` string. Plan/apply are separate; unknown
+  workspace/monitor names warn instead of half-applying.
+  Tolerant tab-separated text format (`--rules-check` CLI).
+- **Session-restore re-matching** (`restore_match` module):
+  reconciles a restored session model against a live EWMH
+  snapshot — matched (same id with compatible app, app+title,
+  partial title, unique app), ambiguous identical windows
+  dropped rather than guessed, missing apps dropped, new
+  live windows imported. Saved placement survives; live id/
+  title/state are adopted; focus/MRU/z-order remapped and
+  repaired. `--restore-match SESSION` prints the dry-run
+  plan. Model only: no real window is moved/focused/closed.
 - **Semantic agent API**: list windows/workspaces/monitors,
   focus, switch/move workspace, move to monitor, tile, snap,
-  set state, close. **Deny by default** — every permission
+  set state, swap/promote/move-by/resize-by, apply/explain
+  window rules, close. **Deny by default** — every permission
   starts false. Close is triple-gated (separate `can_close`
   permission, explicit per-call confirmation, audit entry
   either way). There is no kill/force-close action at all.

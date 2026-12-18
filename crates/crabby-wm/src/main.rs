@@ -1510,6 +1510,8 @@ struct Args {
     render: Option<String>,
     list_windows: bool,
     control: Option<String>,
+    restore_match: Option<String>,
+    rules_check: Option<String>,
     yes: bool,
     display: Option<String>,
     help: bool,
@@ -1523,6 +1525,8 @@ fn parse_args() -> Result<Args, String> {
         render: None,
         list_windows: false,
         control: None,
+        restore_match: None,
+        rules_check: None,
         yes: false,
         display: None,
         help: false,
@@ -1563,6 +1567,8 @@ fn parse_args() -> Result<Args, String> {
             "--render" => a.render = Some(value(&mut it, "--render")?),
             "--list-windows" => a.list_windows = true,
             "--control" => a.control = Some(value(&mut it, "--control")?),
+            "--restore-match" => a.restore_match = Some(value(&mut it, "--restore-match")?),
+            "--rules-check" => a.rules_check = Some(value(&mut it, "--rules-check")?),
             "--yes" => a.yes = true,
             "--display" => a.display = Some(value(&mut it, "--display")?),
             other => return Err(format!("unknown argument {other:?} (try --help)")),
@@ -1579,6 +1585,8 @@ Usage: crabby-wm [--theme light|dark|glass]
                  [--render out.png]
                  [--list-windows [--display :0]]
                  [--control SPEC [--yes] [--display :0]]
+                 [--restore-match SESSION [--display :0]]
+                 [--rules-check RULES]
 
   --theme <name>   Light, Dark or Glass (default: light;
                    env CRABBY_WM_THEME works too)
@@ -1600,6 +1608,14 @@ Usage: crabby-wm [--theme light|dark|glass]
                    workspace,close (deny by default; 'all'
                    never includes close). Close is a polite
                    request, never a kill.
+  --restore-match <path>
+                   Dry-run plan reconciling a saved WM session
+                   against the live EWMH window list (matched /
+                   ambiguous-dropped / dropped / new). Model
+                   only: nothing is moved, focused or closed.
+  --rules-check <path>
+                   Validate a window-rules file and print each
+                   rule; exits non-zero on any problem line.
   --yes            Actually send --control (and confirm close)
   --help           This text
 
@@ -1659,6 +1675,69 @@ fn run_control(spec: &str, yes: bool, display: Option<&str>) -> i32 {
             }
         }
     }
+}
+
+/// `--rules-check`: parse + validate a rules file, print the
+/// rules, non-zero exit on any problem. Read-only.
+fn run_rules_check(path: &str) -> i32 {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("crabby-wm: cannot read rules file {path}: {e}");
+            return 2;
+        }
+    };
+    let (set, problems) = crabby_wm::RuleSet::deserialize(&text);
+    for rule in &set.rules {
+        println!(
+            "rule {:?} priority={} specificity={}",
+            rule.name,
+            rule.priority,
+            rule.specificity()
+        );
+    }
+    for problem in &problems {
+        eprintln!("crabby-wm: {problem}");
+    }
+    println!("{} rule(s), {} problem(s)", set.rules.len(), problems.len());
+    if problems.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+/// `--restore-match`: dry-run reconciliation plan between a
+/// saved session and the live EWMH list. Never mutates the
+/// session file and never touches a real window.
+fn run_restore_match(path: &str, display: Option<&str>) -> i32 {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("crabby-wm: cannot read session file {path}: {e}");
+            return 2;
+        }
+    };
+    let (restored, report) = crabby_wm::deserialize_wm(&text);
+    println!("session: {}", report.summary());
+    let snap = match crabby_wm::ewmh_list_windows(display) {
+        Ok(snap) => snap,
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            return 1;
+        }
+    };
+    println!("{}", snap.summary());
+    if !snap.supported {
+        eprintln!("crabby-wm: no EWMH window manager answered; cannot re-match");
+        return 1;
+    }
+    let plan = crabby_wm::plan_restore_match(&restored, &snap);
+    for line in plan.summary_lines() {
+        println!("{line}");
+    }
+    println!("DRY RUN: model only, nothing moved/focused/closed");
+    0
 }
 
 fn main() {
@@ -1733,6 +1812,12 @@ fn main() {
             }
         }
         return;
+    }
+    if let Some(path) = &args.rules_check {
+        std::process::exit(run_rules_check(path));
+    }
+    if let Some(path) = &args.restore_match {
+        std::process::exit(run_restore_match(path, args.display.as_deref()));
     }
     if let Some(spec) = &args.control {
         let code = run_control(spec, args.yes, args.display.as_deref());

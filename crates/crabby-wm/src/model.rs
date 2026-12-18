@@ -1496,6 +1496,288 @@ impl Wm {
         Some(id)
     }
 
+    // ----- keyboard move / resize / swap / layout tuning -----
+    //
+    // The tiling-WM verbs every keyboard user expects next to
+    // directional focus: swap with the neighbour in a
+    // direction, promote to master, rotate the tile order,
+    // nudge/resize a floating window with edge magnetism, and
+    // tune gaps / master ratio / master count live. All of
+    // them operate on tile order (the `windows` vec order
+    // retile consumes) so BSP/grid/master-stack all honour
+    // them identically.
+
+    /// Nearest visible neighbour of `id` in `dir`, using the
+    /// same aligned-centre scoring as directional focus.
+    pub fn neighbour_in_direction(&self, id: u64, dir: Direction) -> Option<u64> {
+        let cur = self.window(id)?;
+        let (cx, cy) = cur.rect.center();
+        let mut best: Option<(i64, u64)> = None;
+        for w in self.visible_windows() {
+            if w.id == id || w.workspace != cur.workspace {
+                continue;
+            }
+            let (x, y) = w.rect.center();
+            let (dx, dy) = (x as i64 - cx as i64, y as i64 - cy as i64);
+            let primary = match dir {
+                Direction::Left => -dx,
+                Direction::Right => dx,
+                Direction::Up => -dy,
+                Direction::Down => dy,
+            };
+            if primary <= 0 {
+                continue;
+            }
+            let secondary = match dir {
+                Direction::Left | Direction::Right => dy.abs(),
+                Direction::Up | Direction::Down => dx.abs(),
+            };
+            let score = primary.saturating_add(2i64.saturating_mul(secondary));
+            if best.is_none_or(|(s, _)| score < s) {
+                best = Some((score, w.id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Swap `id` with its neighbour in `dir` (Super+Shift+H/J/
+    /// K/L). Tiled windows swap tile slots and reflow;
+    /// floating/snapped windows swap rects. Focus stays on
+    /// `id`. Returns the neighbour swapped with.
+    pub fn swap_direction(&mut self, id: u64, dir: Direction) -> Option<u64> {
+        let other = self.neighbour_in_direction(id, dir)?;
+        let a = self.windows.iter().position(|w| w.id == id)?;
+        let b = self.windows.iter().position(|w| w.id == other)?;
+        let both_tiled = self.windows[a].placement == Placement::Tiled
+            && self.windows[b].placement == Placement::Tiled;
+        if both_tiled {
+            self.windows.swap(a, b);
+        } else {
+            let (ra, rb) = (self.windows[a].rect, self.windows[b].rect);
+            self.windows[a].rect = rb;
+            self.windows[b].rect = ra;
+            let (pa, pb) = (self.windows[a].placement, self.windows[b].placement);
+            self.windows[a].placement = pb;
+            self.windows[b].placement = pa;
+        }
+        let ws = self.windows[a].workspace;
+        self.retile(ws);
+        Some(other)
+    }
+
+    /// Promote `id` to the master/first tile slot of its
+    /// workspace (the dwm "zoom" verb). No-op if already first
+    /// among its workspace's tiled windows.
+    pub fn promote_to_master(&mut self, id: u64) -> Result<bool, String> {
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or_else(|| format!("no window {id}"))?;
+        let ws = self.windows[pos].workspace;
+        if self.windows[pos].placement != Placement::Tiled {
+            self.set_floating(id, false)?;
+        }
+        let first = self
+            .windows
+            .iter()
+            .position(|w| w.workspace == ws && w.placement == Placement::Tiled)
+            .unwrap_or(pos);
+        if first == pos {
+            return Ok(false);
+        }
+        let win = self.windows.remove(pos);
+        self.windows.insert(first, win);
+        self.retile(ws);
+        Ok(true)
+    }
+
+    /// Rotate the tiled order of a workspace by one (forward =
+    /// first tile goes last). Returns windows rotated.
+    pub fn rotate_tiles(&mut self, workspace: u64, forward: bool) -> usize {
+        let positions: Vec<usize> = self
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                w.workspace == workspace
+                    && w.placement == Placement::Tiled
+                    && w.state == WindowState::Normal
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if positions.len() < 2 {
+            return positions.len();
+        }
+        let ids: Vec<u64> = positions.iter().map(|&i| self.windows[i].id).collect();
+        let mut rotated = ids.clone();
+        if forward {
+            rotated.rotate_left(1);
+        } else {
+            rotated.rotate_right(1);
+        }
+        // Reorder the window records at those slots to match.
+        let records: Vec<Window> = rotated
+            .iter()
+            .map(|id| {
+                self.windows
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .expect("rotated id exists")
+                    .clone()
+            })
+            .collect();
+        for (slot, rec) in positions.iter().zip(records) {
+            self.windows[*slot] = rec;
+        }
+        self.retile(workspace);
+        positions.len()
+    }
+
+    /// Nudge a window by (dx, dy). Tiled windows float first
+    /// (keyboard move implies floating, the Windows/ i3
+    /// convention); the result is clamped into the work area
+    /// and magnetised to work-area edges within `edge_snap`
+    /// pixels (0 disables magnetism). Maximized/fullscreen/
+    /// minimized windows refuse rather than corrupting their
+    /// restore rect.
+    pub fn move_window_by(
+        &mut self,
+        id: u64,
+        dx: i32,
+        dy: i32,
+        edge_snap: i32,
+    ) -> Result<Geo, String> {
+        let (state, placement, area) = {
+            let w = self.window(id).ok_or_else(|| format!("no window {id}"))?;
+            let area = self
+                .monitor(w.monitor)
+                .map(|m| m.work_area)
+                .ok_or("window has no monitor")?;
+            (w.state, w.placement, area)
+        };
+        if state != WindowState::Normal {
+            return Err(format!("cannot move a {} window", state.label()));
+        }
+        if placement == Placement::Tiled {
+            self.set_floating(id, true)?;
+        }
+        let snap = edge_snap.clamp(0, 128);
+        let w = self.window_mut(id).expect("checked above");
+        w.placement = Placement::Floating;
+        let mut rect = Geo::new(
+            w.rect.x.saturating_add(dx.clamp(-8192, 8192)),
+            w.rect.y.saturating_add(dy.clamp(-8192, 8192)),
+            w.rect.w,
+            w.rect.h,
+        )
+        .clamped_inside(area);
+        if snap > 0 {
+            if (rect.x - area.x).abs() <= snap {
+                rect.x = area.x;
+            }
+            if (rect.right() - area.right()).abs() <= snap {
+                rect.x = area.right().saturating_sub(rect.w);
+            }
+            if (rect.y - area.y).abs() <= snap {
+                rect.y = area.y;
+            }
+            if (rect.bottom() - area.bottom()).abs() <= snap {
+                rect.y = area.bottom().saturating_sub(rect.h);
+            }
+        }
+        w.rect = rect;
+        w.restore_rect = rect;
+        Ok(rect)
+    }
+
+    /// Resize a floating/snapped window by (dw, dh), honouring
+    /// its minimum size and the work area. Tiled windows
+    /// refuse: their size belongs to the layout (tune the
+    /// master ratio instead).
+    pub fn resize_window_by(&mut self, id: u64, dw: i32, dh: i32) -> Result<Geo, String> {
+        let (state, placement, area, min_w, min_h) = {
+            let w = self.window(id).ok_or_else(|| format!("no window {id}"))?;
+            let area = self
+                .monitor(w.monitor)
+                .map(|m| m.work_area)
+                .ok_or("window has no monitor")?;
+            (w.state, w.placement, area, w.min_w, w.min_h)
+        };
+        if state != WindowState::Normal {
+            return Err(format!("cannot resize a {} window", state.label()));
+        }
+        if placement == Placement::Tiled {
+            return Err("tiled window size belongs to the layout".into());
+        }
+        let w = self.window_mut(id).expect("checked above");
+        let max_w = area.right().saturating_sub(w.rect.x).max(1);
+        let max_h = area.bottom().saturating_sub(w.rect.y).max(1);
+        let rect = Geo::new(
+            w.rect.x,
+            w.rect.y,
+            w.rect
+                .w
+                .saturating_add(dw.clamp(-8192, 8192))
+                .clamp(min_w.max(1).min(max_w), max_w),
+            w.rect
+                .h
+                .saturating_add(dh.clamp(-8192, 8192))
+                .clamp(min_h.max(1).min(max_h), max_h),
+        );
+        w.placement = Placement::Floating;
+        w.rect = rect;
+        w.restore_rect = rect;
+        Ok(rect)
+    }
+
+    /// Cycle a workspace's layout (Super+Ctrl+Space in many
+    /// WMs). Returns the new layout.
+    pub fn cycle_layout(&mut self, workspace: u64, forward: bool) -> Result<LayoutKind, String> {
+        let cur = self
+            .workspace(workspace)
+            .map(|w| w.layout)
+            .ok_or_else(|| format!("no workspace {workspace}"))?;
+        let idx = LayoutKind::ALL.iter().position(|l| *l == cur).unwrap_or(0);
+        let n = LayoutKind::ALL.len();
+        let next = LayoutKind::ALL[if forward {
+            (idx + 1) % n
+        } else {
+            (idx + n - 1) % n
+        }];
+        self.set_layout(workspace, next)?;
+        Ok(next)
+    }
+
+    /// Tune the master-column share live; clamped by
+    /// `LayoutConfig::sanitized`, reflows everything.
+    pub fn adjust_master_ratio(&mut self, delta_milli: i32) -> LayoutConfig {
+        self.layout_cfg.master_ratio_milli = (self.layout_cfg.master_ratio_milli as i64
+            + delta_milli.clamp(-900, 900) as i64)
+            .clamp(0, 1000) as u32;
+        self.layout_cfg = self.layout_cfg.sanitized();
+        self.retile_all();
+        self.layout_cfg
+    }
+
+    pub fn adjust_master_count(&mut self, delta: i32) -> LayoutConfig {
+        self.layout_cfg.master_count =
+            (self.layout_cfg.master_count as i64 + delta.clamp(-8, 8) as i64).clamp(0, 16) as usize;
+        self.layout_cfg = self.layout_cfg.sanitized();
+        self.retile_all();
+        self.layout_cfg
+    }
+
+    /// Tune inner+outer gaps together (the usual single knob).
+    pub fn adjust_gaps(&mut self, delta: i32) -> LayoutConfig {
+        let d = delta.clamp(-256, 256);
+        self.layout_cfg.gap = self.layout_cfg.gap.saturating_add(d);
+        self.layout_cfg.outer_gap = self.layout_cfg.outer_gap.saturating_add(d);
+        self.layout_cfg = self.layout_cfg.sanitized();
+        self.retile_all();
+        self.layout_cfg
+    }
+
     // ----- Alt-Tab -----
     /// Begin a switcher session over MRU order. With
     /// `current_workspace_only`, windows on hidden workspaces are
@@ -1994,5 +2276,81 @@ mod tests {
             .map(|w| w.rect)
             .collect();
         assert!(!overlaps(&tiled), "demo tiles overlap: {tiled:?}");
+    }
+
+    #[test]
+    fn swap_promote_rotate_and_tuning() {
+        let mut wm = Wm::new();
+        let ws = wm.workspaces[0].id;
+        let mon = wm.primary_monitor().unwrap().id;
+        wm.set_layout(ws, LayoutKind::MasterStack).unwrap();
+        let a = wm.add_window("a", "app", ws, mon).unwrap();
+        let b = wm.add_window("b", "app", ws, mon).unwrap();
+        let c = wm.add_window("c", "app", ws, mon).unwrap();
+        // Master is left, stack right: swapping master right
+        // exchanges tile slots.
+        let master_rect = wm.window(a).unwrap().rect;
+        let other = wm.swap_direction(a, Direction::Right).unwrap();
+        assert!(other == b || other == c);
+        assert_eq!(wm.window(other).unwrap().rect, master_rect);
+        // Promote a back to master.
+        assert!(wm.promote_to_master(a).unwrap());
+        assert_eq!(wm.window(a).unwrap().rect, master_rect);
+        assert!(!wm.promote_to_master(a).unwrap(), "already master");
+        // Rotate moves master away and back.
+        assert_eq!(wm.rotate_tiles(ws, true), 3);
+        assert_ne!(wm.window(a).unwrap().rect, master_rect);
+        assert_eq!(wm.rotate_tiles(ws, false), 3);
+        assert_eq!(wm.window(a).unwrap().rect, master_rect);
+        // Tuning clamps and reflows without overlap.
+        let cfg = wm.adjust_master_ratio(10_000);
+        assert_eq!(cfg.master_ratio_milli, 900);
+        let cfg = wm.adjust_master_count(-10);
+        assert_eq!(cfg.master_count, 1);
+        let cfg = wm.adjust_gaps(-10_000);
+        assert_eq!(cfg.gap, 0);
+        let rects: Vec<Geo> = [a, b, c]
+            .iter()
+            .map(|id| wm.window(*id).unwrap().rect)
+            .collect();
+        assert!(!overlaps(&rects), "{rects:?}");
+        // Cycle layout wraps through all four.
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(wm.cycle_layout(ws, true).unwrap());
+        }
+        assert_eq!(seen.len(), 4);
+        assert_eq!(wm.workspace(ws).unwrap().layout, LayoutKind::MasterStack);
+    }
+
+    #[test]
+    fn keyboard_move_resize_clamps_and_magnetises() {
+        let mut wm = Wm::new();
+        let ws = wm.workspaces[0].id;
+        let mon = wm.primary_monitor().unwrap().id;
+        wm.set_layout(ws, LayoutKind::Floating).unwrap();
+        let id = wm.add_window("f", "app", ws, mon).unwrap();
+        // Huge nudge clamps inside the work area.
+        let r = wm.move_window_by(id, 100_000, 100_000, 0).unwrap();
+        let area = wm.monitor(mon).unwrap().work_area;
+        assert!(r.right() <= area.right() && r.bottom() <= area.bottom());
+        // Edge magnetism: land 5px from the left edge, snap to it.
+        let cur = wm.window(id).unwrap().rect;
+        let r = wm.move_window_by(id, area.x + 5 - cur.x, 0, 12).unwrap();
+        assert_eq!(r.x, area.x);
+        // Resize honours minimum size.
+        let r = wm.resize_window_by(id, -100_000, -100_000).unwrap();
+        assert_eq!((r.w, r.h), (320, 200));
+        // Maximized refuses move/resize.
+        wm.set_state(id, WindowState::Maximized).unwrap();
+        assert!(wm.move_window_by(id, 10, 0, 0).is_err());
+        assert!(wm.resize_window_by(id, 10, 0).is_err());
+        // Tiled refuses resize but move floats it.
+        wm.set_state(id, WindowState::Normal).unwrap();
+        wm.set_floating(id, false).unwrap();
+        wm.set_layout(ws, LayoutKind::Bsp).unwrap();
+        assert!(wm.resize_window_by(id, 10, 0).is_err());
+        wm.move_window_by(id, 10, 0, 0).unwrap();
+        assert_eq!(wm.window(id).unwrap().placement, Placement::Floating);
     }
 }
