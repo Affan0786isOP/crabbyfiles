@@ -16,6 +16,16 @@ cat > /etc/issue <<'ISSUE'
 Crabby Linux (prototype, based on Debian) \n \l
 
 ISSUE
+# Console/network login banners + hostname file, so branding holds
+# even where the live boot parameters are not applied (installed
+# system, recovery shell, ssh). Honest prototype wording throughout.
+cp /etc/issue /etc/issue.net
+cat > /etc/motd <<'MOTD'
+Welcome to Crabby Linux (prototype, based on Debian trixie).
+First-boot setup runs once per home; re-run it by removing
+~/.config/crabby/first-boot-done and logging in again.
+MOTD
+echo crabby > /etc/hostname
 mkdir -p /etc/lightdm/lightdm.conf.d
 cat > /etc/lightdm/lightdm.conf.d/10-crabby-autologin.conf <<'LDM'
 [Seat:*]

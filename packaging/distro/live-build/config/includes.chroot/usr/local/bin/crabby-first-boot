@@ -7,27 +7,44 @@
 # CrabbyFiles migration wizard (CRABBY_WIZARD=1) if the
 # installer binary is absent.
 # Idempotent: the openbox autostart and the xdg autostart entry both
-# call this; an atomic lock dir + done marker make it run once.
+# call this; an atomic lock dir held for the whole wizard run plus a
+# done marker make it run once. The done marker is written only
+# after the wizard exits successfully: a crash or kill retries on
+# the next login instead of silently skipping setup forever.
+# Callers background/delay this hook, so running the wizard in the
+# foreground here does not block session startup.
+# Skipped entirely on recovery (crabby.recovery=1) and boot-smoke
+# (crabby.smoke=1) boots: recovery must land on a plain desktop,
+# and smoke boots must not consume the once-per-home marker.
 # Opt out with CRABBY_FIRST_BOOT=0. In the non-persistent live
 # session every boot is a first boot, so the wizard shows each time;
 # that is intentional for the try-it live demo. With home-only
 # persistence the marker persists, so it runs once (PERSISTENCE.md).
 set -u
 [ "${CRABBY_FIRST_BOOT:-1}" = "0" ] && exit 0
+CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
+if [ -r "$CMDLINE_FILE" ]; then
+  case " $(cat "$CMDLINE_FILE" 2>/dev/null) " in
+    *" crabby.recovery=1 "*|*" crabby.smoke=1 "*) exit 0 ;;
+  esac
+fi
 command -v crabby-installer >/dev/null 2>&1 || command -v crabbyfiles >/dev/null 2>&1 || exit 0
 STATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/crabby"
 DONE="$STATE_DIR/first-boot-done"
 [ -e "$DONE" ] && exit 0
 mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
-# Atomic claim: only the caller that creates the lock proceeds.
+# Atomic claim: only the caller that creates the lock proceeds, and
+# it keeps the lock until the wizard exits so the second autostart
+# caller cannot launch a duplicate wizard mid-run.
 mkdir "$STATE_DIR/.first-boot-lock" 2>/dev/null || exit 0
-# Mark done before launching: closing the wizard must not retrigger
-# it on the next login. (Re-run manually: rm the marker, run this.)
-: > "$DONE"
-rmdir "$STATE_DIR/.first-boot-lock" 2>/dev/null || true
+trap 'rmdir "$STATE_DIR/.first-boot-lock" 2>/dev/null || true' EXIT INT TERM
 if command -v crabby-installer >/dev/null 2>&1; then
-  crabby-installer --first-boot >/dev/null 2>&1 &
+  crabby-installer --first-boot >/dev/null 2>&1
 else
-  CRABBY_WIZARD=1 crabbyfiles >/dev/null 2>&1 &
+  CRABBY_WIZARD=1 crabbyfiles >/dev/null 2>&1
 fi
-exit 0
+STATUS=$?
+if [ "$STATUS" -eq 0 ]; then
+  : > "$DONE"
+fi
+exit "$STATUS"
