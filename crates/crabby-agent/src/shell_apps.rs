@@ -88,7 +88,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             // personal metadata, never a readonly freebie. The
             // verb is `query`; a stale `search` entry here left
             // it readable under the readonly grant.
-            | ("search", "query")
+            | ("search", "query" | "facets" | "query_grouped")
             | (
                 "eventviewer",
                 "load" | "query" | "export" | "describe" | "apply_view" | "list_views"
@@ -1405,6 +1405,75 @@ impl SearchApp {
     }
 }
 
+/// One masked result view as JSON (same fields as
+/// `search.query`, plus the ranking score grouping needs).
+fn search_result_json(r: &crabby_search::ResultView) -> Json {
+    Json::obj(vec![
+        ("id", Json::s(&r.id)),
+        ("title", Json::s(&r.title)),
+        ("subtitle", Json::s(&r.subtitle)),
+        ("category", Json::s(&r.category)),
+        ("provider", Json::s(&r.provider)),
+        ("status", Json::s(&r.status)),
+        ("score", Json::Num(r.score as f64)),
+        ("verb", Json::s(&r.verb)),
+        ("wired", Json::Bool(r.wired)),
+        ("destructive", Json::Bool(r.destructive)),
+    ])
+}
+
+/// Facet counts over fetched result views: every category in
+/// `Category::ALL` order, zeros included (the explain model's
+/// `facet_counts` over the same masked views `query` returned,
+/// so facets can never count a result the caller may not see).
+fn search_facets_json(results: &[crabby_search::ResultView]) -> Json {
+    Json::Arr(
+        crabby_search::model::Category::ALL
+            .iter()
+            .map(|cat| {
+                let count = results
+                    .iter()
+                    .filter(|r| r.category == cat.singular())
+                    .count();
+                Json::obj(vec![
+                    ("category", Json::s(cat.singular())),
+                    ("label", Json::s(cat.label())),
+                    ("count", Json::Num(count as f64)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn search_explanation_json(text: &str) -> Json {
+    let e = crabby_search::explain_query(text);
+    Json::obj(vec![
+        (
+            "scope",
+            e.scope.map(|c| Json::s(c.singular())).unwrap_or(Json::Null),
+        ),
+        (
+            "scope_label",
+            e.scope.map(|c| Json::s(c.label())).unwrap_or(Json::Null),
+        ),
+        ("text", Json::s(&e.text)),
+        ("terms", strings(&e.terms)),
+        ("phrases", strings(&e.phrases)),
+        ("exclusions", strings(&e.exclusions)),
+        (
+            "operators",
+            Json::Arr(
+                e.operators
+                    .iter()
+                    .map(|(k, v)| Json::obj(vec![("key", Json::s(k)), ("value", Json::s(v))]))
+                    .collect(),
+            ),
+        ),
+        ("is_browse", Json::Bool(e.is_browse)),
+        ("summary", Json::s(e.summary())),
+    ])
+}
+
 impl SemanticApp for SearchApp {
     fn app_id(&self) -> &'static str {
         "search"
@@ -1435,6 +1504,41 @@ impl SemanticApp for SearchApp {
                 )
             })
             .collect();
+        // Leap-3 explain/facets/grouping/pagination/suggestions
+        // (crabby_search::explain) wired as agent verbs.
+        // `explain` only echoes how the caller's own text parses
+        // (no result data), so it is a plain read; `facets` and
+        // `query_grouped` run the same masked, quota-charged
+        // query as `search.query` and are sensitive like it.
+        out.push(desc(
+            "search",
+            "explain",
+            "Explain how a query will be interpreted (scope, terms, phrases, exclusions, key:value operators) without running it; echoes only the caller's own text",
+            false,
+            false,
+            schema(&[("text", "string", true)]),
+        ));
+        out.push(desc(
+            "search",
+            "facets",
+            "Run a query (same masking/host scope as search.query) and return per-category facet counts, zeros included, over the fetched ranked set",
+            false,
+            false,
+            schema(&[("text", "string", true), ("limit", "integer", false)]),
+        ));
+        out.push(desc(
+            "search",
+            "query_grouped",
+            "Run a query (same masking/host scope as search.query) grouped into category sections with facet counts, a bounded page of the flat ranked list, and typo suggestions drawn from catalog titles when nothing matched",
+            false,
+            false,
+            schema(&[
+                ("text", "string", true),
+                ("limit", "integer", false),
+                ("offset", "integer", false),
+                ("page_size", "integer", false),
+            ]),
+        ));
         out.push(desc(
             "search",
             "providers",
@@ -1501,6 +1605,146 @@ impl SemanticApp for SearchApp {
                         .collect(),
                 ),
             )])),
+            "explain" => {
+                let text = arg_str(args, "text")?;
+                if text.chars().count() > crabby_search::agent::MAX_QUERY_CHARS {
+                    return Err(BusError::InvalidInput {
+                        reason: format!(
+                            "query exceeds {} characters",
+                            crabby_search::agent::MAX_QUERY_CHARS
+                        ),
+                    });
+                }
+                read(Json::obj(vec![(
+                    "explanation",
+                    search_explanation_json(text),
+                )]))
+            }
+            "facets" => {
+                let text = arg_str(args, "text")?.to_string();
+                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
+                let results = self.api.query(&text, limit, now).map_err(err)?;
+                read(Json::obj(vec![
+                    ("explanation", search_explanation_json(&text)),
+                    ("facets", search_facets_json(&results)),
+                    ("total", Json::Num(results.len() as f64)),
+                    // The facade caps a query at MAX_QUERY_LIMIT;
+                    // a full page may hide more matches, say so.
+                    (
+                        "truncated",
+                        Json::Bool(
+                            results.len() >= limit.clamp(1, crabby_search::agent::MAX_QUERY_LIMIT),
+                        ),
+                    ),
+                ]))
+            }
+            "query_grouped" => {
+                let text = arg_str(args, "text")?.to_string();
+                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
+                let offset = opt_u64(args, "offset").unwrap_or(0) as usize;
+                let page_size = opt_u64(args, "page_size").unwrap_or(20) as usize;
+                let results = self.api.query(&text, limit, now).map_err(err)?;
+                // Group by category, sections ordered by their
+                // best score (explain::group_results semantics
+                // over the masked views), rank kept inside.
+                let mut groups: Vec<(&str, Vec<&crabby_search::ResultView>)> = Vec::new();
+                for r in &results {
+                    match groups.iter_mut().find(|(cat, _)| *cat == r.category) {
+                        Some((_, items)) => items.push(r),
+                        None => groups.push((r.category.as_str(), vec![r])),
+                    }
+                }
+                groups.sort_by(|a, b| {
+                    let top = |items: &[&crabby_search::ResultView]| {
+                        items.first().map(|r| r.score).unwrap_or(i32::MIN)
+                    };
+                    top(&b.1).cmp(&top(&a.1))
+                });
+                let groups_json = Json::Arr(
+                    groups
+                        .iter()
+                        .map(|(cat, items)| {
+                            Json::obj(vec![
+                                ("category", Json::s(*cat)),
+                                ("count", Json::Num(items.len() as f64)),
+                                (
+                                    "results",
+                                    Json::Arr(
+                                        items.iter().map(|r| search_result_json(r)).collect(),
+                                    ),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                );
+                // Bounded page of the flat ranked list
+                // (explain::page_results bounds: size clamped
+                // 1..=200, offset past end = empty + true total).
+                let total = results.len();
+                let size = page_size.clamp(1, crabby_search::explain::MAX_PAGE_SIZE);
+                let start = offset.min(total);
+                let end = start.saturating_add(size).min(total);
+                // Typo suggestions only when nothing matched,
+                // drawn from titles a browse query already
+                // discloses to this caller (masked titles
+                // excluded); never invented words.
+                let suggestions = if results.is_empty() {
+                    let browse = self
+                        .api
+                        .query("", crabby_search::agent::MAX_QUERY_LIMIT, now)
+                        .map_err(err)?;
+                    let titles: Vec<&str> = browse
+                        .iter()
+                        .map(|r| r.title.as_str())
+                        .filter(|t| *t != "Sensitive entry (hidden)")
+                        .collect();
+                    crabby_search::suggest_corrections(&text, &titles)
+                        .iter()
+                        .map(|sug| {
+                            Json::obj(vec![
+                                ("query", Json::s(&sug.query)),
+                                ("mistyped", Json::s(&sug.mistyped)),
+                                ("correction", Json::s(&sug.correction)),
+                                ("distance", Json::Num(sug.distance as f64)),
+                            ])
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                read(Json::obj(vec![
+                    ("explanation", search_explanation_json(&text)),
+                    ("groups", groups_json),
+                    ("facets", search_facets_json(&results)),
+                    ("total", Json::Num(total as f64)),
+                    (
+                        "truncated",
+                        Json::Bool(total >= limit.clamp(1, crabby_search::agent::MAX_QUERY_LIMIT)),
+                    ),
+                    (
+                        "page",
+                        Json::obj(vec![
+                            (
+                                "results",
+                                Json::Arr(
+                                    results[start..end].iter().map(search_result_json).collect(),
+                                ),
+                            ),
+                            ("offset", Json::Num(start as f64)),
+                            ("page_size", Json::Num(size as f64)),
+                            (
+                                "next_offset",
+                                if end < total {
+                                    Json::Num(end as f64)
+                                } else {
+                                    Json::Null
+                                },
+                            ),
+                        ]),
+                    ),
+                    ("suggestions", Json::Arr(suggestions)),
+                ]))
+            }
             "execute" => {
                 let exec = self
                     .api
@@ -4885,5 +5129,112 @@ mod tests {
             )
             .unwrap();
         assert!(added.to_string_compact().contains("\"id\":1"));
+    }
+
+    #[test]
+    fn search_explain_facets_grouped_wiring() {
+        let mut registry = Registry::new();
+        registry.register(Box::new(SearchApp::host_scoped(
+            &[],
+            &[],
+            false,
+            1_797_372_330,
+        )));
+        // explain echoes only caller text: readonly covers it.
+        // facets/query_grouped disclose results like query:
+        // sensitive, readonly must refuse.
+        registry.grant("readonly");
+        let explained = registry
+            .call(
+                "agent",
+                "search.explain",
+                &Json::obj(vec![("text", Json::s("file:report -draft ext:pdf"))]),
+                CallOptions::default(),
+                1_797_372_330,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(explained.contains("\"scope\":\"File\""), "{explained}");
+        assert!(explained.contains("draft"), "{explained}");
+        assert!(explained.contains("\"key\":\"ext\""), "{explained}");
+        for action in ["search.facets", "search.query_grouped"] {
+            let err = registry
+                .call(
+                    "agent",
+                    action,
+                    &Json::obj(vec![("text", Json::s("terminal"))]),
+                    CallOptions::default(),
+                    1_797_372_330,
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), "permission_denied", "{action}");
+        }
+        registry.grant("search.facets");
+        registry.grant("search.query_grouped");
+        let facets = registry
+            .call(
+                "agent",
+                "search.facets",
+                &Json::obj(vec![("text", Json::s("terminal"))]),
+                CallOptions::default(),
+                1_797_372_330,
+            )
+            .unwrap()
+            .to_string_compact();
+        // All six categories present, zeros included.
+        for cat in [
+            "App",
+            "File",
+            "Setting",
+            "Action",
+            "Calculator",
+            "Clipboard",
+        ] {
+            assert!(
+                facets.contains(&format!("\"category\":\"{cat}\"")),
+                "{facets}"
+            );
+        }
+        let grouped = registry
+            .call(
+                "agent",
+                "search.query_grouped",
+                &Json::obj(vec![
+                    ("text", Json::s("terminal")),
+                    ("page_size", Json::Num(1.0)),
+                ]),
+                CallOptions::default(),
+                1_797_372_330,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(grouped.contains("Crabby Terminal"), "{grouped}");
+        assert!(grouped.contains("\"groups\""), "{grouped}");
+        assert!(grouped.contains("\"next_offset\""), "{grouped}");
+        // Typo with no matches (file scope, no granted roots)
+        // suggests corrections from catalog titles.
+        let typo = registry
+            .call(
+                "agent",
+                "search.query_grouped",
+                &Json::obj(vec![("text", Json::s("file:terminl"))]),
+                CallOptions::default(),
+                1_797_372_330,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(typo.contains("\"correction\":\"Terminal\""), "{typo}");
+        // Over-long explain text refuses instead of echoing.
+        let long = "x".repeat(crabby_search::agent::MAX_QUERY_CHARS + 1);
+        let err = registry
+            .call(
+                "agent",
+                "search.explain",
+                &Json::obj(vec![("text", Json::s(long))]),
+                CallOptions::default(),
+                1_797_372_330,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
     }
 }

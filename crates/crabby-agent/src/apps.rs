@@ -3019,3 +3019,57 @@ mod calculator_tests {
         assert_eq!(out.get("sum").and_then(Json::as_f64), Some(5.0));
     }
 }
+
+#[cfg(test)]
+mod catalog_pin_tests {
+    use super::*;
+
+    /// Catalog size pin: adding/removing a verb anywhere in the
+    /// suite must update this count in the same change, so the
+    /// advertised catalog number can never drift silently.
+    /// (Search explain/facets/query_grouped + browser
+    /// reading-list verbs landed with this pin.)
+    #[test]
+    fn full_suite_catalog_count_is_pinned() {
+        let mut registry = crate::bus::Registry::new();
+        register_suite(
+            &mut registry,
+            SuiteHostOptions {
+                actor: "catalog-pin-test".into(),
+                policy: AgentPolicy::default(),
+                trash_dir: std::env::temp_dir().join("crabby-agent-catalog-pin-trash"),
+                export_root: None,
+                ttev: crate::ttev::SuiteCapabilities::default(),
+                p1: crate::apps_p1::P1Options::new(),
+                auth_status: None,
+                allow_search_installed_apps: false,
+                now_unix: 1_797_372_330,
+            },
+        )
+        .unwrap();
+        let descriptors = registry.descriptors();
+        let mut ids: Vec<&str> = descriptors.iter().map(|(d, _, _)| d.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            descriptors.len(),
+            "duplicate verb ids in catalog"
+        );
+        for verb in [
+            "search.explain",
+            "search.facets",
+            "search.query_grouped",
+            "browser.list_reading_list",
+            "browser.save_reading_item",
+            "browser.mark_reading_item",
+            "browser.remove_reading_item",
+            "browser.clear_read_reading_items",
+        ] {
+            assert!(ids.contains(&verb), "missing {verb}");
+        }
+        assert_eq!(descriptors.len(), CATALOG_PIN);
+    }
+
+    const CATALOG_PIN: usize = 458;
+}

@@ -218,6 +218,13 @@ fn every_facade_action_registered_exactly_once() {
         "pdf.add_highlight",
         "backup.list_snapshots",
         "backup.history",
+        // Browser Leap-4 reading list: adapter-held model, no
+        // facade catalog verbs yet.
+        "browser.list_reading_list",
+        "browser.save_reading_item",
+        "browser.mark_reading_item",
+        "browser.remove_reading_item",
+        "browser.clear_read_reading_items",
     ]
     .into_iter()
     .collect();
@@ -235,7 +242,10 @@ fn every_facade_action_registered_exactly_once() {
     // the real check; this pins the total.
     // +1 browser.retry_download (Browser Leap-3, chief
     // recount 2026-12-17): 152 -> 153.
-    assert_eq!(actual.len(), 153);
+    // +5 browser reading-list extras and +1 store.history
+    // (catalogued by the facade, previously missing from the
+    // adapter table): 153 -> 159.
+    assert_eq!(actual.len(), 159);
 }
 
 #[test]
