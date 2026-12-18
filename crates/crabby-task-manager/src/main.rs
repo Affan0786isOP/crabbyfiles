@@ -239,6 +239,12 @@ struct App {
     hover: Point,
     status: String,
     confirm: Option<(u32, ConfirmAction)>,
+    /// Identity (pid+name+start) captured when the
+    /// confirmation was armed. If the pid is reused before
+    /// the second click, the identities differ and the
+    /// action is refused and disarmed instead of signalling
+    /// the new process that inherited the pid.
+    confirm_identity: Option<ProcessIdentity>,
     last_refresh: Instant,
     tab: TabChoice,
     hits: suite::Hits,
@@ -306,6 +312,7 @@ impl App {
             hover: Point::new(-100.0, -100.0),
             status: String::new(),
             confirm: None,
+            confirm_identity: None,
             last_refresh: Instant::now(),
             tab,
             hits: suite::Hits::default(),
@@ -797,6 +804,31 @@ impl App {
         }
     }
 
+    /// Capture the selected row's identity at arm time.
+    fn arm_identity(&mut self) {
+        self.confirm_identity = self.selected_row().map(|r| ProcessIdentity::of(&r.proc));
+    }
+
+    /// At execute time: the armed identity must still be the
+    /// selected row's identity. On mismatch (pid reused, or
+    /// the row vanished) disarm, explain, and refuse.
+    fn confirm_identity_ok(&mut self) -> bool {
+        let Some(armed) = self.confirm_identity.clone() else {
+            return true; // armed before identity capture existed (tests)
+        };
+        let current = self.selected_row().map(|r| ProcessIdentity::of(&r.proc));
+        if current.as_ref() == Some(&armed) {
+            return true;
+        }
+        self.confirm = None;
+        self.confirm_identity = None;
+        self.status = format!(
+            "Refusing: pid {} is no longer {} (the process changed since the              confirmation was armed; a reused pid is never signalled).",
+            armed.pid, armed.name
+        );
+        false
+    }
+
     /// Two-step kill: first call arms confirmation, second executes.
     fn request_kill(&mut self, signal: KillSignal) {
         let Some(pid) = self.selected else {
@@ -809,16 +841,22 @@ impl App {
             return;
         }
         if self.confirm == Some((pid, ConfirmAction::Kill(signal))) {
+            if !self.confirm_identity_ok() {
+                return;
+            }
             self.confirm = None;
-            self.status = match kill_process(pid, signal) {
-                Ok(m) => m,
-                Err(e) => e,
-            };
+            let identity = self.confirm_identity.take();
+            self.status = match &identity {
+                Some(id) => kill_process_verified(id, signal),
+                None => kill_process(pid, signal),
+            }
+            .map_or_else(|e| e, |m| m);
             // Give the process a moment, then show the result honestly.
             std::thread::sleep(Duration::from_millis(150));
             self.refresh();
         } else {
             self.confirm = Some((pid, ConfirmAction::Kill(signal)));
+            self.arm_identity();
             let name = self
                 .selected_row()
                 .map(|r| r.proc.name.clone())
@@ -854,7 +892,11 @@ impl App {
             }
         };
         if self.confirm == Some((pid, ConfirmAction::EndTree(signal))) {
+            if !self.confirm_identity_ok() {
+                return false;
+            }
             self.confirm = None;
+            self.confirm_identity = None;
             self.status =
                 match end_process_tree_with(&self.rows, pid, std::process::id(), signal, kill) {
                     Ok(report) => report.summary(),
@@ -863,6 +905,7 @@ impl App {
             true
         } else {
             self.confirm = Some((pid, ConfirmAction::EndTree(signal)));
+            self.arm_identity();
             let n = plan.descendant_count();
             let (verb, button, warning) = if signal == KillSignal::Kill {
                 (
@@ -924,13 +967,20 @@ impl App {
         }
         let action = ConfirmAction::SuspendToggle { stopped };
         if self.confirm == Some((pid, action)) {
+            if !self.confirm_identity_ok() {
+                return;
+            }
             self.confirm = None;
+            let identity = self.confirm_identity.take();
             let signal = if stopped {
                 KillSignal::Cont
             } else {
                 KillSignal::Stop
             };
-            self.status = match kill_process(pid, signal) {
+            self.status = match match &identity {
+                Some(id) => kill_process_verified(id, signal),
+                None => kill_process(pid, signal),
+            } {
                 Ok(_) => format!(
                     "{} {name} (pid {pid}).",
                     if stopped { "Resumed" } else { "Suspended" }
@@ -940,6 +990,7 @@ impl App {
             self.refresh();
         } else {
             self.confirm = Some((pid, action));
+            self.arm_identity();
             self.status = if stopped {
                 format!("Resume {name} (pid {pid})? Click Resume again to confirm.")
             } else {
@@ -966,8 +1017,16 @@ impl App {
         }
         let action = ConfirmAction::PriorityStep { raise };
         if self.confirm == Some((pid, action)) {
+            if !self.confirm_identity_ok() {
+                return;
+            }
             self.confirm = None;
-            self.status = match step_process_priority(pid, raise) {
+            let identity = self.confirm_identity.take();
+            self.status = match identity
+                .as_ref()
+                .map_or(Ok(()), verify_process_identity)
+                .and_then(|()| step_process_priority(pid, raise))
+            {
                 Ok(m) => m,
                 Err(e) => e,
             };
@@ -977,6 +1036,7 @@ impl App {
         match priority_step_preview(pid, raise) {
             Ok((current, target)) => {
                 self.confirm = Some((pid, action));
+                self.arm_identity();
                 self.status = format!(
                     "{name} priority {current} -> {target}? Click {} again to confirm.",
                     if raise {

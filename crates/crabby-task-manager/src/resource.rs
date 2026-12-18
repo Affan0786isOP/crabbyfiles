@@ -111,15 +111,22 @@ impl NetDev {
 /// first row (the kernel reports each interface once).
 pub fn parse_net_dev(text: &str) -> Vec<NetDev> {
     let mut out: Vec<NetDev> = Vec::new();
-    for line in text.lines() {
+    for line in text.lines().take(8_192) {
+        if out.len() >= 1_024 {
+            break;
+        }
         let Some((name, rest)) = line.split_once(':') else {
             continue;
         };
         let name = name.trim();
-        if name.is_empty() || name.contains('|') || name.contains(char::is_whitespace) {
+        if name.is_empty()
+            || name.chars().count() > crate::bounded::MAX_NAME_CHARS
+            || name.contains('|')
+            || name.contains(char::is_whitespace)
+        {
             continue;
         }
-        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let fields: Vec<&str> = rest.split_whitespace().take(32).collect();
         if fields.len() < 16 {
             continue;
         }
@@ -250,9 +257,13 @@ pub fn is_whole_disk_name(n: &str) -> bool {
 /// names keep the first row.
 pub fn parse_diskstats(text: &str) -> Vec<DiskStat> {
     let mut out: Vec<DiskStat> = Vec::new();
-    for line in text.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
+    for line in text.lines().take(8_192) {
+        if out.len() >= 1_024 {
+            break;
+        }
+        let f: Vec<&str> = line.split_whitespace().take(32).collect();
         if f.len() < 14
+            || f[2].chars().count() > crate::bounded::MAX_NAME_CHARS
             || f[0].parse::<u64>().is_err()
             || f[1].parse::<u64>().is_err()
             || out.iter().any(|d: &DiskStat| d.name == f[2])
@@ -306,8 +317,8 @@ pub struct Pressure {
 pub fn parse_pressure(text: &str) -> Option<Pressure> {
     let mut p = Pressure::default();
     let mut seen = false;
-    for line in text.lines() {
-        let mut it = line.split_whitespace();
+    for line in text.lines().take(64) {
+        let mut it = line.split_whitespace().take(16);
         let kind = it.next().unwrap_or("");
         for tok in it {
             if let Some((k, v)) = tok.split_once('=') {
@@ -416,7 +427,10 @@ pub fn sample_resources() -> ResourceSnapshot {
             path: &str,
             parse: fn(&str) -> Vec<T>,
         ) -> (Vec<T>, CounterSource, Option<String>) {
-            match std::fs::read_to_string(path) {
+            match crate::bounded::read_capped_text(
+                std::path::Path::new(path),
+                crate::bounded::MAX_PROC_SYSTEM_BYTES,
+            ) {
                 Ok(text) => {
                     let rows = parse(&text);
                     if rows.is_empty() {
@@ -439,9 +453,12 @@ pub fn sample_resources() -> ResourceSnapshot {
         let (net, net_source, net_reason) = read_rows("/proc/net/dev", parse_net_dev);
         let (disks, disk_source, disk_reason) = read_rows("/proc/diskstats", parse_diskstats);
         let psi = |n: &str| {
-            std::fs::read_to_string(format!("/proc/pressure/{n}"))
-                .ok()
-                .and_then(|s| parse_pressure(&s))
+            crate::bounded::read_capped_text(
+                std::path::Path::new(&format!("/proc/pressure/{n}")),
+                crate::bounded::MAX_PROC_ENTRY_BYTES,
+            )
+            .ok()
+            .and_then(|s| parse_pressure(&s))
         };
         ResourceSnapshot {
             available: net_source.is_available() || disk_source.is_available(),

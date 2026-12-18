@@ -307,7 +307,7 @@ pub fn parse_desktop_entry(text: &str) -> Option<ParsedDesktop> {
     let mut in_group = false;
     let mut saw_group = false;
     let mut type_ok = true;
-    for raw in text.lines() {
+    for raw in text.lines().take(8_192) {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -342,6 +342,22 @@ pub fn parse_desktop_entry(text: &str) -> Option<ParsedDesktop> {
     if !saw_group || !type_ok || (parsed.name.is_empty() && parsed.exec.is_empty()) {
         return None;
     }
+    // Field bounds: the file is size-capped, but one field
+    // could still be the whole 256 KiB. Exec is redacted as
+    // well as truncated — it is a command line, and this
+    // parsed form feeds display and the agent surface. (The
+    // toggle rewrite re-reads the file itself, so redaction
+    // here cannot corrupt a written override.)
+    parsed.name = crate::bounded::truncate_chars(&parsed.name, crate::bounded::MAX_NAME_CHARS);
+    parsed.comment =
+        crate::bounded::truncate_chars(&parsed.comment, crate::bounded::MAX_NAME_CHARS);
+    parsed.icon = crate::bounded::truncate_chars(&parsed.icon, crate::bounded::MAX_NAME_CHARS);
+    parsed.exec = crate::bounded::truncate_chars(
+        &crate::bounded::redact_cmdline(&parsed.exec),
+        crate::bounded::MAX_CMDLINE_CHARS,
+    );
+    parsed.only_show_in.truncate(64);
+    parsed.not_show_in.truncate(64);
     Some(parsed)
 }
 
@@ -426,6 +442,7 @@ pub fn autostart_dirs_from_env(get: impl Fn(&str) -> Option<String>) -> (PathBuf
     let system_dirs = match get("XDG_CONFIG_DIRS") {
         Some(dirs) if !dirs.trim().is_empty() => dirs
             .split(':')
+            .take(32)
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .map(|p| p.join("autostart"))
@@ -457,32 +474,12 @@ pub const MAX_PLIST_BYTES: u64 = 1024 * 1024;
 /// check, and oversize is an error, never a silent truncation
 /// that a later rewrite would bake in.
 fn read_bounded_bytes(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let meta =
-        std::fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    if meta.len() > cap {
-        return Err(format!(
-            "{} is {} bytes, over the {cap}-byte limit for a startup entry",
-            path.display(),
-            meta.len()
-        ));
-    }
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(cap + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if bytes.len() as u64 > cap {
-        return Err(format!(
-            "{} grew past the {cap}-byte limit for a startup entry",
-            path.display()
-        ));
-    }
-    Ok(bytes)
+    // Race-safe capped read (crate::bounded): O_NONBLOCK +
+    // fstat on the opened handle, so a FIFO/device swapped
+    // in after the directory scan cannot block or be
+    // materialised, and oversize is an error, never a silent
+    // truncation a later rewrite would bake in.
+    crate::bounded::read_capped(path, cap)
 }
 
 fn read_bounded_text(path: &Path, cap: u64) -> Result<String, String> {
