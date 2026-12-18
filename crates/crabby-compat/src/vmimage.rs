@@ -10,14 +10,21 @@
 //! cycles, children) before any plan is built.
 //!
 //! Plans, honestly: creating/reverting/deleting snapshots,
-//! cloning, resizing, and converting produce `qemu-img` argv for
-//! a future confirmed backend. Nothing here runs `qemu-img` or
-//! QEMU, and a snapshot of a running VM is refused in-plan
-//! because `qemu-img` on a live image can corrupt it.
+//! cloning, and resizing produce `qemu-img` argv. Execution is
+//! guarded and opt-in ([`execute_image_plan`]): dry-run by
+//! default, subcommand allowlist, destination/image existence
+//! re-checked when the command plan is built for execution, and
+//! overlay file-operation plans are refused rather than faked.
+//! A snapshot of a running VM is refused in-plan because
+//! `qemu-img` on a live image can corrupt it.
 
+use crate::exec::{
+    execute, CommandPlan, ExecError, ExecMode, ExecOutcome, PlanKind, DEFAULT_CAPTURE_CAP,
+};
 use crate::textfmt::{esc, unesc};
 use crate::vm::{GuestOs, VmState};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageFormat {
@@ -384,6 +391,25 @@ impl VmImageRegistry {
 
     /// Structural check over the whole registry (used after
     /// parsing text that may have been hand-edited).
+    /// Remove a snapshot from the registry (after a confirmed
+    /// qemu-img delete). Children are reparented to the removed
+    /// snapshot's parent so the tree stays valid; the image file
+    /// itself is untouched here.
+    pub fn remove_snapshot(&mut self, id: &str) -> Result<Snapshot, String> {
+        let pos = self
+            .snapshots
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or_else(|| format!("snapshot {id:?} not found"))?;
+        let removed = self.snapshots.remove(pos);
+        for child in &mut self.snapshots {
+            if child.parent.as_deref() == Some(id) {
+                child.parent = removed.parent.clone();
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn validate_tree(&self) -> Vec<String> {
         let mut errors = Vec::new();
         for snap in &self.snapshots {
@@ -570,7 +596,7 @@ pub fn plan_snapshot_create(
                 image.path.to_string_lossy().into_owned(),
             ]),
             steps: vec![
-                "Dry run: argv below is not executed by Crabby".into(),
+                "qemu-img argv plan; runs only on explicit confirmation".into(),
                 "Internal snapshot grows the qcow2 file; guest RAM state is not saved".into(),
             ],
             warnings: Vec::new(),
@@ -599,7 +625,7 @@ pub fn plan_snapshot_create(
                     overlay.to_string_lossy().into_owned(),
                 ]),
                 steps: vec![
-                    "Dry run: argv below is not executed by Crabby".into(),
+                    "qemu-img argv plan; runs only on explicit confirmation".into(),
                     "Future writes go to the overlay; the base image becomes read-only in practice"
                         .into(),
                 ],
@@ -639,7 +665,7 @@ pub fn plan_snapshot_revert(
                 snapshot.name.clone(),
                 image.path.to_string_lossy().into_owned(),
             ]),
-            steps: vec!["Dry run: argv below is not executed by Crabby".into()],
+            steps: vec!["qemu-img argv plan; runs only on explicit confirmation".into()],
             warnings,
         }),
         SnapshotKind::ExternalOverlay => Ok(ImagePlan {
@@ -685,7 +711,7 @@ pub fn plan_snapshot_delete(
                 snapshot.name.clone(),
                 image.path.to_string_lossy().into_owned(),
             ]),
-            steps: vec!["Dry run: argv below is not executed by Crabby".into()],
+            steps: vec!["qemu-img argv plan; runs only on explicit confirmation".into()],
             warnings: vec!["deleting a snapshot does not shrink the qcow2 file".into()],
         }),
         SnapshotKind::ExternalOverlay => Ok(ImagePlan {
@@ -728,7 +754,7 @@ pub fn plan_clone_image(
             dest.to_string_lossy().into_owned(),
         ]),
         steps: vec![
-            "Dry run: argv below is not executed by Crabby".into(),
+            "qemu-img argv plan; runs only on explicit confirmation".into(),
             "Convert flattens the backing chain into a standalone image".into(),
         ],
         warnings: Vec::new(),
@@ -765,7 +791,7 @@ pub fn plan_resize_image(
             format!("{new_size_gib}G"),
         ]),
         steps: vec![
-            "Dry run: argv below is not executed by Crabby".into(),
+            "qemu-img argv plan; runs only on explicit confirmation".into(),
             "After resizing, extend the partition inside the guest".into(),
         ],
         warnings: if current_gib.is_none() {
@@ -920,6 +946,143 @@ pub fn plan_create_image(
         ],
         warnings,
     })
+}
+
+// ------------------------------------------------------- execution
+
+/// Convert an [`ImagePlan`] into a validated [`CommandPlan`].
+///
+/// This is the spawn-time gate, so call it when executing, not
+/// when planning: the filesystem checks below are then-current.
+/// Only the exact argv shapes the `plan_*` builders produce are
+/// accepted — program basename must be `qemu-img`, the subcommand
+/// must be allowlisted, a create/convert destination must still
+/// not exist, and the image being operated on must still exist.
+/// Overlay revert/delete plans carry no argv (they are file
+/// operations); they are refused here rather than approximated.
+pub fn image_command_plan(plan: &ImagePlan) -> Result<CommandPlan, ExecError> {
+    let argv = plan.argv.clone().ok_or_else(|| {
+        ExecError::InvalidPlan(
+            "plan is a file operation (overlay revert/delete), not a qemu-img              command; it is not executed by this backend"
+                .into(),
+        )
+    })?;
+    let program = PathBuf::from(argv.first().cloned().unwrap_or_default());
+    let basename = program
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if basename != "qemu-img" && basename != "qemu-img.exe" {
+        return Err(ExecError::InvalidPlan(format!(
+            "image plan program {basename:?} is not qemu-img; refusing to run it"
+        )));
+    }
+    let bad_shape = |want: &str| {
+        ExecError::InvalidPlan(format!(
+            "qemu-img argv does not match the planned {want} shape: {argv:?}"
+        ))
+    };
+    let require_image = |path: &str| -> Result<(), ExecError> {
+        if Path::new(path).is_file() {
+            Ok(())
+        } else {
+            Err(ExecError::Unavailable(format!(
+                "image {path} does not exist; not running qemu-img against a guess"
+            )))
+        }
+    };
+    let require_fresh_dest = |path: &str| -> Result<(), ExecError> {
+        let dest = Path::new(path);
+        if dest.symlink_metadata().is_ok() {
+            return Err(ExecError::InvalidPlan(format!(
+                "destination {path} now exists; refusing to overwrite it"
+            )));
+        }
+        match dest.parent() {
+            Some(parent) if parent.is_dir() => Ok(()),
+            _ => Err(ExecError::Unavailable(format!(
+                "destination directory for {path} does not exist"
+            ))),
+        }
+    };
+    match argv.get(1).map(String::as_str) {
+        Some("snapshot") => {
+            if argv.len() != 5 || !matches!(argv[2].as_str(), "-c" | "-a" | "-d") {
+                return Err(bad_shape("snapshot -c/-a/-d <name> <image>"));
+            }
+            if !valid_snapshot_name(&argv[3]) {
+                return Err(ExecError::InvalidPlan(format!(
+                    "invalid snapshot name {:?}",
+                    argv[3]
+                )));
+            }
+            require_image(&argv[4])?;
+        }
+        Some("create") => {
+            if argv.len() != 9
+                || argv[2] != "-f"
+                || argv[3] != "qcow2"
+                || argv[4] != "-b"
+                || argv[6] != "-F"
+                || argv[7] != "qcow2"
+            {
+                return Err(bad_shape("create -f qcow2 -b <backing> -F qcow2 <overlay>"));
+            }
+            require_image(&argv[5])?;
+            require_fresh_dest(&argv[8])?;
+        }
+        Some("convert") => {
+            if argv.len() != 6 || argv[2] != "-O" || argv[3] != "qcow2" {
+                return Err(bad_shape("convert -O qcow2 <src> <dest>"));
+            }
+            require_image(&argv[4])?;
+            require_fresh_dest(&argv[5])?;
+        }
+        Some("resize") => {
+            if argv.len() != 4 {
+                return Err(bad_shape("resize <image> <n>G"));
+            }
+            let gib = argv[3]
+                .strip_suffix('G')
+                .and_then(|n| n.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| bad_shape("resize <image> <n>G"))?;
+            let _ = gib;
+            require_image(&argv[2])?;
+        }
+        other => {
+            return Err(ExecError::InvalidPlan(format!(
+                "qemu-img subcommand {other:?} is not allowlisted                  (snapshot/create/convert/resize only)"
+            )));
+        }
+    }
+    let mut notes = plan.steps.clone();
+    notes.extend(plan.warnings.iter().map(|w| format!("warning: {w}")));
+    let command = CommandPlan {
+        kind: PlanKind::QemuImg,
+        program,
+        argv,
+        env: Vec::new(),
+        cwd: None,
+        // Clone/convert of a large image is legitimately slow;
+        // still bounded so a hung qemu-img cannot hang Crabby.
+        timeout: Some(Duration::from_secs(2 * 60 * 60)),
+        capture_cap_bytes: DEFAULT_CAPTURE_CAP,
+        prefix: None,
+        create_prefix_dir: false,
+        disk_image: None,
+        notes,
+    };
+    command.validate()?;
+    Ok(command)
+}
+
+/// Execute (or dry-run) an image plan through the shared exec
+/// harness: no shell, filtered inherited env, capped capture,
+/// timeout kill. Dry-run is the default everywhere; callers pass
+/// [`ExecMode::Execute`] only on explicit user confirmation.
+pub fn execute_image_plan(plan: &ImagePlan, mode: ExecMode) -> Result<ExecOutcome, ExecError> {
+    execute(&image_command_plan(plan)?, mode)
 }
 
 // ------------------------------------------- qemu-img snapshot -l parse
@@ -1397,6 +1560,109 @@ mod tests {
         assert_eq!(listing_date_unix("2026-13-40 25:00:00"), None);
         assert_eq!(listing_date_unix("1970-01-01 00:00:00"), Some(0));
         assert_eq!(listing_date_unix("2000-02-29 12:00:00"), Some(951_825_600));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_plan_execution_is_guarded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture_dir("vmimage-exec");
+        std::fs::write(dir.join("win.qcow2"), qcow2_bytes(64, None)).unwrap();
+        // Fake qemu-img: records argv, creates the dest for
+        // create/convert so the test can see it really ran.
+        let fake = dir.join("qemu-img");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho \"fake qemu-img: $*\"\ncase \"$1\" in create|convert) : > \"$(eval echo \\$$#)\";; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake = fake.to_string_lossy().into_owned();
+        let reg = registry_with_image(&dir);
+        let image = reg.image("win").unwrap().clone();
+        let snap = Snapshot {
+            id: "s1".into(),
+            image_id: "win".into(),
+            name: "clean-install".into(),
+            parent: None,
+            kind: SnapshotKind::Internal,
+            overlay_path: None,
+            created_unix: 1_700_000_100,
+            description: String::new(),
+        };
+        // Dry-run validates and spawns nothing.
+        let plan = plan_snapshot_create(&image, &snap, VmState::Stopped, &fake).unwrap();
+        match execute_image_plan(&plan, ExecMode::DryRun).unwrap() {
+            ExecOutcome::NotRun { rendered_posix, .. } => {
+                assert!(
+                    rendered_posix.contains("snapshot -c clean-install"),
+                    "{rendered_posix}"
+                );
+            }
+            other => panic!("expected dry run, got {other:?}"),
+        }
+        // Execute runs the fake and reports its real exit/output.
+        match execute_image_plan(&plan, ExecMode::Execute).unwrap() {
+            ExecOutcome::Completed {
+                exit_code, stdout, ..
+            } => {
+                assert_eq!(exit_code, Some(0));
+                assert!(
+                    stdout.contains("fake qemu-img: snapshot -c clean-install"),
+                    "{stdout}"
+                );
+            }
+            other => panic!("expected completion, got {other:?}"),
+        }
+        // Clone executes and the destination appears; a second
+        // run refuses because the destination now exists.
+        let dest = dir.join("clone.qcow2");
+        let clone = plan_clone_image(&image, &dest, VmState::Stopped, &fake).unwrap();
+        assert!(matches!(
+            execute_image_plan(&clone, ExecMode::Execute).unwrap(),
+            ExecOutcome::Completed {
+                exit_code: Some(0),
+                ..
+            }
+        ));
+        assert!(dest.is_file());
+        let err = execute_image_plan(&clone, ExecMode::Execute).unwrap_err();
+        assert!(err.to_string().contains("refusing to overwrite"), "{err}");
+        // Hand-built hostile plans are refused before any spawn:
+        // wrong program, unallowlisted subcommand, missing image,
+        // overlay file-op plan (no argv).
+        let hostile = |argv: Option<Vec<String>>| ImagePlan {
+            argv,
+            steps: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let err = image_command_plan(&hostile(Some(vec![
+            "/bin/sh".into(),
+            "snapshot".into(),
+            "-c".into(),
+            "x".into(),
+            image.path.to_string_lossy().into_owned(),
+        ])))
+        .unwrap_err();
+        assert!(err.to_string().contains("is not qemu-img"), "{err}");
+        let err = image_command_plan(&hostile(Some(vec![
+            fake.clone(),
+            "commit".into(),
+            image.path.to_string_lossy().into_owned(),
+        ])))
+        .unwrap_err();
+        assert!(err.to_string().contains("not allowlisted"), "{err}");
+        let err = image_command_plan(&hostile(Some(vec![
+            fake.clone(),
+            "resize".into(),
+            dir.join("gone.qcow2").to_string_lossy().into_owned(),
+            "128G".into(),
+        ])))
+        .unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        let err = image_command_plan(&hostile(None)).unwrap_err();
+        assert!(err.to_string().contains("file operation"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
