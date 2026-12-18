@@ -1151,8 +1151,28 @@ sh "$DISTRO/build-iso.sh" /etc >/dev/null 2>&1
 [ "$?" = "2" ] || err "build-iso.sh accepted a system dir as workdir"
 SKIP_CARGO=yes sh "$DISTRO/build-iso.sh" >/dev/null 2>&1
 [ "$?" = "2" ] || err "build-iso.sh accepted SKIP_CARGO=yes"
+# Workdir spelling/symlink guard: the system-dir check must not
+# be spelled or linked past — mkdir/cp/lb run inside the
+# workdir as root in CI, so a symlinked component would stage
+# the profile into the link target. All refusals are rc2 before
+# any mkdir; victims must stay untouched.
+ISO_TMP=$(mktemp -d)
+mkdir -p "$ISO_TMP/victim" "$ISO_TMP/real"
+ln -s "$ISO_TMP/victim" "$ISO_TMP/linkwork"
+ln -s "$ISO_TMP/victim" "$ISO_TMP/real/linkparent"
+mkdir -p "$ISO_TMP/cfgwork"
+ln -s "$ISO_TMP/victim" "$ISO_TMP/cfgwork/config"
+for bad_work in "//etc/crabby-build" "/tmp/../etc/crabby-build" \
+    "$ISO_TMP/./work" "$ISO_TMP/linkwork" \
+    "$ISO_TMP/real/linkparent/work" "$ISO_TMP/cfgwork"; do
+  sh "$DISTRO/build-iso.sh" "$bad_work" >/dev/null 2>&1
+  [ "$?" = "2" ] || err "build-iso.sh accepted workdir: $bad_work"
+done
+[ ! -e "$ISO_TMP/victim/config" ] \
+  || err "build-iso.sh staged the profile through a symlinked workdir"
+rm -rf "$ISO_TMP"
 set -e
-echo "build-iso strict: extra args/system workdir/bad SKIP_CARGO refused rc2"
+echo "build-iso strict: extra args/system workdir/bad SKIP_CARGO/spelled+symlinked workdir refused rc2"
 
 # --- prose drift (current-state docs vs tree) ---
 python3 "$DISTRO/check-doc-drift.py" || FAIL=1
