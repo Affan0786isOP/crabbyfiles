@@ -42,13 +42,17 @@ use crate::breadcrumbs::{breadcrumb_trail, Crumb};
 use crate::column::ColumnSelection;
 use crate::conflicts::{conflict_report, ConflictReport};
 use crate::diff::{diff_texts, DiffStats};
+use crate::emmet::{expand as expand_emmet, Expansion};
 use crate::fuzzy::fuzzy_rank;
 use crate::guides::{indent_guides, whitespace_marks, LineGuides, WhitespaceMark, WhitespaceMode};
 use crate::largefile::{index_stats, IndexStats, LargeFilePolicy};
 use crate::patch::{apply_patch, parse_patch, ApplyOptions};
+use crate::quickfix::{parse_output as parse_quickfix_output, ParseReport as QuickfixParseReport};
+use crate::references::{find_references, rename_preview, ReferenceReport, RenamePreview};
 use crate::save::write_atomic;
 use crate::sorting::SortMode;
 use crate::spell::{check_text, Dictionary, SpellReport};
+use crate::textobjects::{expand_selection, text_object, Scope, TextObjectKind};
 use crate::unicode_audit::{audit_unicode, UnicodeAudit};
 use crate::{Document, Editor};
 use std::path::{Path, PathBuf};
@@ -770,6 +774,48 @@ impl AgentApi {
             info(
                 "large_file_report_tab",
                 "Large-file stats and feature-degradation policy for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "emmet_expand",
+                "Expand an Emmet abbreviation to HTML (caller-supplied text; audited sizes only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "quickfix_parse",
+                "Parse compiler/linter output into quickfix items (caller-supplied text; audited counts only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "references_tab",
+                "Lexical references to an identifier in a tab, classified code/string/comment (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "rename_preview_tab",
+                "Preview renaming an identifier in a tab without applying it (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "text_object_tab",
+                "Byte range of a text object (word/sentence/quote/bracket/tag) at an offset in a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "expand_selection_tab",
+                "Next larger selection range around a range in a tab (body grant; audited counts only)",
                 p.can_read_body,
                 false,
                 body_reason.clone(),
@@ -2005,6 +2051,223 @@ impl AgentApi {
         Ok((stats, policy))
     }
 
+    /// Expand an Emmet abbreviation (Leap-7). The input is
+    /// caller-supplied, so this needs only `can_read`; the
+    /// abbreviation itself is never audited, only sizes.
+    pub fn emmet_expand(&mut self, abbr: &str, now: i64) -> Result<Expansion, String> {
+        self.read_gate()?;
+        match expand_emmet(abbr) {
+            Ok(expansion) => {
+                self.log(
+                    now,
+                    "emmet_expand",
+                    format!(
+                        "expanded {}-byte abbreviation to {} bytes",
+                        abbr.len(),
+                        expansion.text.len()
+                    ),
+                    true,
+                    "no state changed",
+                );
+                Ok(expansion)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "emmet_expand",
+                    format!("refused {}-byte abbreviation: invalid", abbr.len()),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Parse compiler/linter output into quickfix items
+    /// (Leap-7). Caller-supplied text, `can_read` only;
+    /// audit carries counts, never paths or messages.
+    pub fn quickfix_parse(
+        &mut self,
+        output: &str,
+        now: i64,
+    ) -> Result<QuickfixParseReport, String> {
+        self.read_gate()?;
+        const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+        if output.len() > MAX_OUTPUT_BYTES {
+            self.log(
+                now,
+                "quickfix_parse",
+                format!("refused {}-byte output: too large", output.len()),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "output too large to parse (max {MAX_OUTPUT_BYTES} bytes)"
+            ));
+        }
+        let report = parse_quickfix_output(output);
+        self.log(
+            now,
+            "quickfix_parse",
+            format!(
+                "parsed {} bytes: {} items, {} unparsed lines{}",
+                output.len(),
+                report.items.len(),
+                report.unparsed_lines,
+                if report.truncated { " (truncated)" } else { "" }
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Lexical references to `name` in a tab, classified
+    /// code/string/comment (Leap-7). Needs the body grant
+    /// (positions are content-derived); the name itself is
+    /// never audited.
+    pub fn references_tab(
+        &mut self,
+        tab: usize,
+        name: &str,
+        now: i64,
+    ) -> Result<ReferenceReport, String> {
+        self.body_gate("references_tab", tab, now)?;
+        self.doc_or_err("references_tab", tab, now)?;
+        let doc = &self.editor.tabs[tab];
+        let report = find_references(&doc.text, name, doc.language());
+        self.log(
+            now,
+            "references_tab",
+            format!(
+                "references in tab {tab}: {} code, {} string, {} comment{}",
+                report.code_count(),
+                report.string_count(),
+                report.comment_count(),
+                if report.truncated { " (truncated)" } else { "" }
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Preview renaming `old` to `new` in a tab without
+    /// applying it (Leap-7). Needs the body grant (the
+    /// preview contains the new body); names never audited.
+    pub fn rename_preview_tab(
+        &mut self,
+        tab: usize,
+        old: &str,
+        new: &str,
+        now: i64,
+    ) -> Result<RenamePreview, String> {
+        self.body_gate("rename_preview_tab", tab, now)?;
+        self.doc_or_err("rename_preview_tab", tab, now)?;
+        let doc = &self.editor.tabs[tab];
+        match rename_preview(&doc.text, old, new, doc.language()) {
+            Ok(preview) => {
+                self.log(
+                    now,
+                    "rename_preview_tab",
+                    format!(
+                        "rename preview in tab {tab}: {} edits, {} skipped in strings, {} in comments",
+                        preview.edits.len(),
+                        preview.skipped_in_strings,
+                        preview.skipped_in_comments
+                    ),
+                    true,
+                    "no state changed",
+                );
+                Ok(preview)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "rename_preview_tab",
+                    format!("refused rename preview in tab {tab}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Byte range of the named text object at `offset` in a
+    /// tab (Leap-7): kind is a `TextObjectKind` name
+    /// (`word`, `sentence`, `double_quote`, `paren`, `tag`,
+    /// …), scope is `inner` or `around`. Body grant; audit
+    /// carries the range size only.
+    pub fn text_object_tab(
+        &mut self,
+        tab: usize,
+        offset: usize,
+        kind: &str,
+        scope: &str,
+        now: i64,
+    ) -> Result<Option<(usize, usize)>, String> {
+        self.body_gate("text_object_tab", tab, now)?;
+        let (Some(kind), Some(scope)) = (
+            TextObjectKind::from_name(kind),
+            match scope {
+                "inner" => Some(Scope::Inner),
+                "around" => Some(Scope::Around),
+                _ => None,
+            },
+        ) else {
+            self.log(
+                now,
+                "text_object_tab",
+                "refused: unknown text object kind or scope".into(),
+                false,
+                "no state changed",
+            );
+            return Err("unknown text object kind or scope (inner/around)".into());
+        };
+        self.doc_or_err("text_object_tab", tab, now)?;
+        let range = text_object(&self.editor.tabs[tab].text, offset, kind, scope);
+        self.log(
+            now,
+            "text_object_tab",
+            format!(
+                "text object {} in tab {tab}: {}",
+                kind.name(),
+                range.map_or("none".to_string(), |(s, e)| format!("{} bytes", e - s))
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(range)
+    }
+
+    /// Next larger selection range around `(start, end)` in
+    /// a tab (Leap-7 expand-selection ladder). Body grant;
+    /// audit carries sizes only.
+    pub fn expand_selection_tab(
+        &mut self,
+        tab: usize,
+        start: usize,
+        end: usize,
+        now: i64,
+    ) -> Result<Option<(usize, usize)>, String> {
+        self.body_gate("expand_selection_tab", tab, now)?;
+        self.doc_or_err("expand_selection_tab", tab, now)?;
+        let range = expand_selection(&self.editor.tabs[tab].text, (start, end));
+        self.log(
+            now,
+            "expand_selection_tab",
+            format!(
+                "expand selection in tab {tab}: {}",
+                range.map_or("none".to_string(), |(s, e)| format!("{} bytes", e - s))
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(range)
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -2905,6 +3168,77 @@ mod tests {
             "breadcrumbs_tab",
             "guides_tab",
             "large_file_report_tab",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn leap7_verbs_gates_and_audit() {
+        let now = 1_700_000_100;
+        // Default grants: caller-supplied-text verbs work,
+        // body verbs refuse.
+        let mut api = AgentApi::new(
+            editor_with("let zebra_count = 0; // zebra_count\n"),
+            AgentPermissions::default(),
+        );
+        assert_eq!(
+            api.emmet_expand("ul>li*2", now)
+                .unwrap()
+                .text
+                .matches("<li>")
+                .count(),
+            2
+        );
+        assert!(api.emmet_expand("div>", now).is_err());
+        let report = api
+            .quickfix_parse("src/a.rs:1:1: error: zebra boom\n", now)
+            .unwrap();
+        assert_eq!(report.items.len(), 1);
+        assert!(api.references_tab(0, "zebra_count", now).is_err());
+        assert!(api
+            .rename_preview_tab(0, "zebra_count", "total", now)
+            .is_err());
+        assert!(api.text_object_tab(0, 5, "word", "inner", now).is_err());
+        assert!(api.expand_selection_tab(0, 5, 5, now).is_err());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("zebra")));
+
+        // Body grant: references/rename/text-object work and
+        // the audit still carries counts only.
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut editor = Editor::new();
+        editor.tabs[0] = Document::from_path(
+            PathBuf::from("/tmp/zebra.rs"),
+            "let zebra_count = 0; // zebra_count\nzebra_count += 1;\n".to_string(),
+        );
+        let mut api = AgentApi::new(editor, perms);
+        let refs = api.references_tab(0, "zebra_count", now).unwrap();
+        assert_eq!(refs.code_count(), 2);
+        assert_eq!(refs.comment_count(), 1);
+        let preview = api
+            .rename_preview_tab(0, "zebra_count", "total", now)
+            .unwrap();
+        assert_eq!(preview.edits.len(), 2);
+        assert!(preview.new_text.contains("// zebra_count"));
+        assert!(api.rename_preview_tab(0, "zebra_count", "fn", now).is_err());
+        assert_eq!(
+            api.text_object_tab(0, 5, "word", "inner", now).unwrap(),
+            Some((4, 15))
+        );
+        assert!(api.text_object_tab(0, 5, "bogus", "inner", now).is_err());
+        assert!(api.expand_selection_tab(0, 5, 5, now).unwrap().is_some());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("zebra")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "emmet_expand",
+            "quickfix_parse",
+            "references_tab",
+            "rename_preview_tab",
+            "text_object_tab",
+            "expand_selection_tab",
         ] {
             assert!(names.contains(&name), "{name}");
         }

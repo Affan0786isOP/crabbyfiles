@@ -21,11 +21,13 @@
 
 pub mod agent;
 pub mod analysis;
+pub mod autopair;
 pub mod breadcrumbs;
 pub mod column;
 pub mod conflicts;
 pub mod diff;
 pub mod editorconfig;
+pub mod emmet;
 pub mod encoding;
 pub mod folding;
 pub mod fuzzy;
@@ -38,6 +40,8 @@ pub mod multicursor;
 pub mod outline;
 pub mod patch;
 pub mod piecetable;
+pub mod quickfix;
+pub mod references;
 pub mod save;
 pub mod session;
 pub mod snippet_regex;
@@ -45,6 +49,7 @@ pub mod snippets;
 pub mod sorting;
 pub mod spell;
 pub mod strings;
+pub mod textobjects;
 pub mod transforms;
 pub mod unicode_audit;
 pub mod wrap;
@@ -103,6 +108,23 @@ pub use spell::{
 pub use unicode_audit::{
     are_confusable, audit_unicode, skeleton as confusable_skeleton, strip_dangerous, Finding,
     FindingKind, Severity, UnicodeAudit,
+};
+
+pub use autopair::{
+    apply_plan as apply_typing_plan, closing_for, is_bracket_open, is_quote, opening_for,
+    plan_backspace, plan_enter, plan_remove_surround, plan_typing, PlanKind, TypingPlan,
+};
+pub use emmet::{expand as expand_emmet, is_void as is_void_element, EmmetError, Expansion};
+pub use quickfix::{
+    parse_output as parse_quickfix_output, ParseReport as QuickfixParseReport, QuickfixCounts,
+    QuickfixItem, QuickfixList, Severity as QuickfixSeverity,
+};
+pub use references::{
+    find_references, identifier_at, is_valid_identifier, next_reference, prev_reference,
+    rename_preview, Reference, ReferenceKind, ReferenceReport, RenameError, RenamePreview,
+};
+pub use textobjects::{
+    expand_selection, text_object, Scope as TextObjectScope, SelectionHistory, TextObjectKind,
 };
 
 use std::path::{Path, PathBuf};
@@ -266,7 +288,7 @@ impl Language {
         }
     }
 
-    fn keywords(self) -> &'static [&'static str] {
+    pub(crate) fn keywords(self) -> &'static [&'static str] {
         match self {
             Language::Rust => &[
                 "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else",
