@@ -78,6 +78,23 @@
 //!     history [n] | reset-all [--confirm] | applets [query] |
 //!     profile list|capture <name>|apply <name> [--confirm]|
 //!     delete <name> [--confirm]
+//!
+//! Session-services loop (idle watcher + actuators, family
+//! watcher, policy audit; strict args, usage + exit 2 on any
+//! unknown/repeated/conflicting flag):
+//!   crabby-shell session-services [--once | --max-ticks N]
+//!     [--wake-cap-secs N] [--tz-offset-secs N]
+//!     [--lock-idle-secs N] [--dry-run] [--family-child NAME]
+//!     [--activity-file PATH] [--power-root PATH]
+//!     [--session-kind x11|wayland|unknown]
+//! Honest limits: user activity is only the --activity-file
+//! mtime seam (no input events are read); the family date/hour
+//! use the fixed --tz-offset-secs (no DST/tz database); a
+//! family block is surfaced and audited, not enforced; and
+//! --dry-run is OFF by default — without it, idle deadlines
+//! run real systemctl/loginctl/xset commands. Backend roots
+//! follow the Settings applets, so CRABBY_SETTINGS_FILE
+//! isolates preferences, family usage, and the audit log.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10374,6 +10391,398 @@ fn settings_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Usage for `crabby-shell session-services`, printed to
+/// stderr on any argument error (exit 2).
+const SESSION_SERVICES_USAGE: &str = "\
+usage: crabby-shell session-services [--once | --max-ticks N]
+         [--wake-cap-secs N] [--tz-offset-secs N]
+         [--lock-idle-secs N] [--dry-run] [--family-child NAME]
+         [--activity-file PATH] [--power-root PATH]
+         [--session-kind x11|wayland|unknown]
+  --once               run exactly one tick (conflicts with --max-ticks)
+  --max-ticks N        stop after N ticks (N >= 1; default: run on)
+  --wake-cap-secs N    cap the sleep between ticks (1..=3600, default 60)
+  --tz-offset-secs N   fixed local offset from UTC for the family
+                       date/hour (-86400..=86400, default 0; no DST)
+  --lock-idle-secs N   lock after N idle seconds (N >= 0, default 0 = never)
+  --dry-run            plan idle actions but execute none of them
+  --family-child NAME  follow this family profile (block is surfaced
+                       and audited, not enforced)
+  --activity-file PATH activity seam: a file whose mtime advancing
+                       counts as user activity (no input events read)
+  --power-root PATH    power-supply sysfs root
+                       (default /sys/class/power_supply)
+  --session-kind KIND  x11|wayland|unknown (default: detect from
+                       XDG_SESSION_TYPE, then WAYLAND_DISPLAY, then DISPLAY)
+WARNING: --dry-run is OFF by default. Without it, idle deadlines
+run real commands (systemctl suspend/hibernate, loginctl
+lock-session, xset dpms) through the command executor.";
+
+/// Parsed `session-services` arguments; defaults already
+/// applied except where `None` itself is meaningful
+/// (`max_ticks`: run on; `session_kind`: detect from env).
+struct SessionServicesArgs {
+    max_ticks: Option<u64>,
+    wake_cap_secs: i64,
+    tz_offset_secs: i64,
+    lock_idle_secs: i64,
+    dry_run: bool,
+    family_child: Option<String>,
+    activity_file: Option<std::path::PathBuf>,
+    power_root: std::path::PathBuf,
+    session_kind: Option<crabby_shell::idle_actuators::SessionKind>,
+}
+
+/// Take the value following a flag, advancing `i` past it. A
+/// missing value, or a next token that is itself a `--flag`,
+/// is an error; single-dash values (negative numbers, paths)
+/// are accepted.
+fn session_services_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    match args.get(*i + 1) {
+        Some(value) if !value.starts_with("--") => {
+            *i += 1;
+            Ok(value.clone())
+        }
+        _ => Err(format!("{flag} needs a value")),
+    }
+}
+
+fn session_services_number<T: std::str::FromStr>(flag: &str, value: &str) -> Result<T, String> {
+    value
+        .parse::<T>()
+        .map_err(|_| format!("{flag}: {value:?} is not a valid number"))
+}
+
+/// Strict parse: every argument is optional, but unknown,
+/// repeated, conflicting, out-of-range, or value-less flags
+/// are all errors (the caller prints usage and exits 2).
+fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, String> {
+    use crabby_shell::idle_actuators::SessionKind;
+    let mut once = false;
+    let mut max_ticks: Option<u64> = None;
+    let mut wake_cap_secs: Option<i64> = None;
+    let mut tz_offset_secs: Option<i64> = None;
+    let mut lock_idle_secs: Option<i64> = None;
+    let mut dry_run = false;
+    let mut family_child: Option<String> = None;
+    let mut activity_file: Option<std::path::PathBuf> = None;
+    let mut power_root: Option<std::path::PathBuf> = None;
+    let mut session_kind: Option<SessionKind> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--once" => {
+                if once {
+                    return Err("--once given more than once".into());
+                }
+                once = true;
+            }
+            "--dry-run" => {
+                if dry_run {
+                    return Err("--dry-run given more than once".into());
+                }
+                dry_run = true;
+            }
+            "--max-ticks" => {
+                if max_ticks.is_some() {
+                    return Err("--max-ticks given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--max-ticks")?;
+                let n: u64 = session_services_number("--max-ticks", &value)?;
+                if n < 1 {
+                    return Err("--max-ticks must be at least 1".into());
+                }
+                max_ticks = Some(n);
+            }
+            "--wake-cap-secs" => {
+                if wake_cap_secs.is_some() {
+                    return Err("--wake-cap-secs given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--wake-cap-secs")?;
+                let n: i64 = session_services_number("--wake-cap-secs", &value)?;
+                if !(1..=3600).contains(&n) {
+                    return Err("--wake-cap-secs must be in 1..=3600".into());
+                }
+                wake_cap_secs = Some(n);
+            }
+            "--tz-offset-secs" => {
+                if tz_offset_secs.is_some() {
+                    return Err("--tz-offset-secs given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--tz-offset-secs")?;
+                let n: i64 = session_services_number("--tz-offset-secs", &value)?;
+                if !(-86400..=86400).contains(&n) {
+                    return Err("--tz-offset-secs must be in -86400..=86400".into());
+                }
+                tz_offset_secs = Some(n);
+            }
+            "--lock-idle-secs" => {
+                if lock_idle_secs.is_some() {
+                    return Err("--lock-idle-secs given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--lock-idle-secs")?;
+                let n: i64 = session_services_number("--lock-idle-secs", &value)?;
+                if n < 0 {
+                    return Err("--lock-idle-secs must be at least 0".into());
+                }
+                lock_idle_secs = Some(n);
+            }
+            "--family-child" => {
+                if family_child.is_some() {
+                    return Err("--family-child given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--family-child")?;
+                if value.is_empty() || value.chars().any(char::is_control) {
+                    return Err("--family-child must be non-empty with no control \
+                         characters"
+                        .into());
+                }
+                family_child = Some(value);
+            }
+            "--activity-file" => {
+                if activity_file.is_some() {
+                    return Err("--activity-file given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--activity-file")?;
+                if value.is_empty() {
+                    return Err("--activity-file must be non-empty".into());
+                }
+                activity_file = Some(std::path::PathBuf::from(value));
+            }
+            "--power-root" => {
+                if power_root.is_some() {
+                    return Err("--power-root given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--power-root")?;
+                if value.is_empty() {
+                    return Err("--power-root must be non-empty".into());
+                }
+                power_root = Some(std::path::PathBuf::from(value));
+            }
+            "--session-kind" => {
+                if session_kind.is_some() {
+                    return Err("--session-kind given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--session-kind")?;
+                session_kind = Some(match value.as_str() {
+                    "x11" => SessionKind::X11,
+                    "wayland" => SessionKind::Wayland,
+                    "unknown" => SessionKind::Unknown,
+                    _ => {
+                        return Err(format!(
+                            "--session-kind must be x11|wayland|unknown, \
+                             got {value:?}"
+                        ))
+                    }
+                });
+            }
+            other => {
+                return Err(format!("unknown argument: {other}"));
+            }
+        }
+        i += 1;
+    }
+    if once && max_ticks.is_some() {
+        return Err("--once conflicts with --max-ticks".into());
+    }
+    Ok(SessionServicesArgs {
+        max_ticks: if once { Some(1) } else { max_ticks },
+        wake_cap_secs: wake_cap_secs.unwrap_or(60),
+        tz_offset_secs: tz_offset_secs.unwrap_or(0),
+        lock_idle_secs: lock_idle_secs.unwrap_or(0),
+        dry_run,
+        family_child,
+        activity_file,
+        power_root: power_root
+            .unwrap_or_else(|| std::path::PathBuf::from("/sys/class/power_supply")),
+        session_kind,
+    })
+}
+
+/// One-token label for a family decision (no spaces, so the
+/// tick line stays machine-parseable).
+fn family_decision_label(
+    decision: &crabby_shell::settings_applet_consumers::FamilyDecision,
+) -> String {
+    use crabby_shell::settings_applet_consumers::FamilyDecision;
+    match decision {
+        FamilyDecision::NoProfile => "no-profile".into(),
+        FamilyDecision::Allowed {
+            remaining_mins: Some(mins),
+        } => format!("allowed(remaining_mins={mins})"),
+        FamilyDecision::Allowed {
+            remaining_mins: None,
+        } => "allowed".into(),
+        FamilyDecision::Bedtime => "bedtime".into(),
+        FamilyDecision::ScreenTimeExhausted => "screen-time-exhausted".into(),
+        FamilyDecision::CategoryBlocked(category) => {
+            let token: String = category
+                .chars()
+                .map(|c| {
+                    if c.is_control() || c.is_whitespace() {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            format!("category-blocked({token})")
+        }
+    }
+}
+
+/// Keep a free-form message on one line: control characters
+/// (newlines, escapes) become spaces.
+fn session_services_one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Per-tick report: one summary line, plus a line per family
+/// event, family error, and audit error when present.
+fn print_session_services_tick(report: &crabby_shell::session_services::SessionTickReport) {
+    use crabby_shell::family_session::SessionEvent;
+    let family = report
+        .family_decision
+        .as_ref()
+        .map(family_decision_label)
+        .unwrap_or_else(|| "none".into());
+    let next_wake = report
+        .next_wake_delay_secs
+        .map(|secs| secs.to_string())
+        .unwrap_or_else(|| "none".into());
+    println!(
+        "session-services tick executed={} refusals={} failures={} \
+         family={family} next_wake={next_wake}",
+        report.executed.len(),
+        report.refusals.len(),
+        report.execution_failures.len(),
+    );
+    for event in &report.family_events {
+        let label = match event {
+            SessionEvent::DecisionChanged { from, to } => format!(
+                "decision-changed {}->{}",
+                family_decision_label(from),
+                family_decision_label(to)
+            ),
+            SessionEvent::Warning { remaining_mins } => {
+                format!("warning remaining_mins={remaining_mins}")
+            }
+            SessionEvent::Blocked(decision) => {
+                format!("blocked {}", family_decision_label(decision))
+            }
+        };
+        println!("session-services family-event {label}");
+    }
+    if let Some(error) = &report.family_error {
+        println!(
+            "session-services family-error {}",
+            session_services_one_line(error)
+        );
+    }
+    for error in &report.audit_errors {
+        println!(
+            "session-services audit-error {}",
+            session_services_one_line(error)
+        );
+    }
+}
+
+/// `crabby-shell session-services` — run the session-services
+/// loop (idle watcher + actuators, family watcher, policy
+/// audit) headlessly. Backend roots come from
+/// `settings_applet_backends::default_roots`, the same roots
+/// the Settings applets use: the state dir sits beside the
+/// settings file, so `CRABBY_SETTINGS_FILE` isolates the
+/// preferences, family usage record, and audit log together,
+/// and `XDG_CONFIG_HOME` is honoured for the config home.
+/// Honest limits: user activity is only the `--activity-file`
+/// mtime seam (no input events are read), the family
+/// date/hour use the fixed `--tz-offset-secs` (no DST or tz
+/// database), a family block is surfaced and audited but not
+/// enforced, and without `--dry-run` idle deadlines execute
+/// real `systemctl`/`loginctl`/`xset` commands.
+fn session_services_cli(args: &[String]) -> i32 {
+    use crabby_shell::idle_actuators::{
+        detect_session_kind_from_env, ActuatorOptions, CommandExecutor,
+    };
+    use crabby_shell::session_services::{FamilyConfig, SessionServices};
+    use crabby_shell::session_services_loop::{
+        on_ac_from_sysfs, run_loop, DryRunExecutor, LoopOptions, SysfsProbe, SystemClock,
+    };
+    let parsed = match parse_session_services_args(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("crabby-shell session-services: {error}");
+            eprintln!("{SESSION_SERVICES_USAGE}");
+            return 2;
+        }
+    };
+    let roots = crabby_shell::settings_applet_backends::default_roots();
+    let on_ac = on_ac_from_sysfs(&parsed.power_root);
+    let session_kind = parsed
+        .session_kind
+        .unwrap_or_else(detect_session_kind_from_env);
+    let family = parsed
+        .family_child
+        .as_deref()
+        .map(|child| FamilyConfig::new(child, None));
+    let mut services = SessionServices::load(
+        roots,
+        parsed.lock_idle_secs,
+        on_ac,
+        session_kind,
+        ActuatorOptions::default(),
+        family,
+    );
+    let options = LoopOptions {
+        max_ticks: parsed.max_ticks,
+        wake_cap_secs: parsed.wake_cap_secs,
+        tz_offset_secs: parsed.tz_offset_secs,
+    };
+    let clock = SystemClock;
+    let mut probe = SysfsProbe::new(parsed.power_root, parsed.activity_file);
+    let mut on_tick = |report: &crabby_shell::session_services::SessionTickReport| {
+        print_session_services_tick(report);
+    };
+    let summary = if parsed.dry_run {
+        let mut executor = DryRunExecutor { plans: Vec::new() };
+        run_loop(
+            &mut services,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options,
+            &mut on_tick,
+        )
+    } else {
+        // Real executor (15s timeout): idle deadlines may run
+        // systemctl/loginctl/xset. See the usage warning.
+        let mut executor = CommandExecutor::default();
+        run_loop(
+            &mut services,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options,
+            &mut on_tick,
+        )
+    };
+    println!(
+        "session-services done ticks={} executed={} refusals={} \
+         failures={} family_blocks={} audit_errors={} dry_run={}",
+        summary.ticks,
+        summary.executed,
+        summary.refusals,
+        summary.failures,
+        summary.family_blocks,
+        summary.audit_errors,
+        parsed.dry_run,
+    );
+    0
+}
+
 #[cfg(unix)]
 fn start_notification_server(shell: &mut Shell) {
     use crabby_shell::services::{spawn_notification_server, NotificationService};
@@ -10448,6 +10857,9 @@ fn print_help() {
          Usage:\n  crabby-shell                     run the shell\n\
          \x20 crabby-shell --screenshot [full|window]\n\
          \x20 crabby-shell --serve-notifications   headless notification server\n\
+         \x20 crabby-shell session-services [--once] [--dry-run] ...\n\
+         \x20    session-services loop; WARNING: without --dry-run, idle\n\
+         \x20    deadlines run real systemctl/loginctl/xset commands\n\
          Env: CRABBY_SHELL_VIEW, CRABBY_SHELL_THEME=light|dark|glass,\n\
          \x20    CRABBY_SHELL_LAYER_TASKBAR=1 (Wayland layer-shell taskbar,\n\
          \x20    opt-in, needs CRABBY_BACKEND=wayland),\n\
@@ -10476,6 +10888,11 @@ fn view_from_name(name: &str) -> Option<View> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Before the global --help check: session-services parses
+    // strictly, so even --help there is a usage error (exit 2).
+    if args.first().map(String::as_str) == Some("session-services") {
+        std::process::exit(session_services_cli(&args[1..]));
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return;
