@@ -42,7 +42,7 @@ use crabby_compat::vfio::{plan_passthrough, probe_iommu_groups, PassthroughReque
 use crabby_compat::virtio_serial::{plan_virtio_serial, VirtioSerialRequest};
 use crabby_compat::vm::{
     build_vm_plan, detect_qemu, detect_virtiofsd, ClipboardPolicy, GuestOs, HostCaps,
-    SeamlessVmSpec, SharedFolder, SharedFolderBackend, VmState,
+    LookingGlassVm, SeamlessVmSpec, SharedFolder, SharedFolderBackend, VmState,
 };
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, load_image_registry_file, parse_image_size,
@@ -77,10 +77,17 @@ fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<Option<Vec<u
 /// refused, matching the other subcommands.
 fn parse_vm_share_options(
     args: &[String],
-) -> Option<(GuestOs, bool, Vec<SharedFolder>, Vec<String>)> {
+) -> Option<(
+    GuestOs,
+    bool,
+    Vec<SharedFolder>,
+    Option<LookingGlassVm>,
+    Vec<String>,
+)> {
     let mut guest = GuestOs::Windows;
     let mut guest_seen = false;
     let mut folders: Vec<SharedFolder> = Vec::new();
+    let mut looking_glass: Option<LookingGlassVm> = None;
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -126,17 +133,49 @@ fn parse_vm_share_options(
                     backend: SharedFolderBackend::Virtiofs,
                 });
             }
+            "--looking-glass" => {
+                if looking_glass.is_some() {
+                    eprintln!("--looking-glass given twice");
+                    return None;
+                }
+                i += 1;
+                let Some(value) = args.get(i).filter(|v| !v.starts_with("--")) else {
+                    eprintln!("--looking-glass needs WxH:/abs/shm-path");
+                    return None;
+                };
+                let Some((dims, path)) = value.split_once(':') else {
+                    eprintln!("--looking-glass needs WxH:/abs/shm-path, got {value:?}");
+                    return None;
+                };
+                let Some((w, h)) = dims.split_once('x') else {
+                    eprintln!("--looking-glass needs WxH:/abs/shm-path, got {value:?}");
+                    return None;
+                };
+                let (Ok(width), Ok(height)) = (w.parse(), h.parse()) else {
+                    eprintln!("--looking-glass needs numeric WxH, got {value:?}");
+                    return None;
+                };
+                if path.is_empty() {
+                    eprintln!("--looking-glass needs WxH:/abs/shm-path, got {value:?}");
+                    return None;
+                }
+                looking_glass = Some(LookingGlassVm {
+                    shm_path: PathBuf::from(path),
+                    width,
+                    height,
+                });
+            }
             other => rest.push(other.to_string()),
         }
         i += 1;
     }
-    Some((guest, guest_seen, folders, rest))
+    Some((guest, guest_seen, folders, looking_glass, rest))
 }
 
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]   (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N|--no-spice] [--execute]  (write client.ini + tmpfiles conf into explicit dirs; dry run unless --execute, differing files refused)\n  crabby-compat classify <exit-code> <stderr text...>"    );
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--looking-glass WxH:/abs/shm-path]  (dry-run plan; Looking Glass plans the IVSHMEM device only)\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--looking-glass WxH:/abs/shm-path] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--looking-glass WxH:/abs/shm-path] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N|--no-spice] [--execute]  (write client.ini + tmpfiles conf into explicit dirs; dry run unless --execute, differing files refused)\n  crabby-compat classify <exit-code> <stderr text...>"    );
     ExitCode::from(2)
 }
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
@@ -790,6 +829,14 @@ fn vm_registry_cli(args: &[String]) -> ExitCode {
                 vm.drag_and_drop,
                 vm.want_kvm
             );
+            if let Some(lg) = &vm.looking_glass {
+                println!(
+                    "looking-glass: {}x{} {}",
+                    lg.width,
+                    lg.height,
+                    lg.shm_path.display()
+                );
+            }
             for folder in &vm.shared_folders {
                 println!(
                     "share: {} {} {} {}",
@@ -837,7 +884,8 @@ fn vm_registry_cli(args: &[String]) -> ExitCode {
                 let flag = args[i].as_str();
                 let value = |i: usize| args.get(i + 1).filter(|v| !v.starts_with("--"));
                 match flag {
-                    "--disk" | "--guest" | "--vcpus" | "--ram-mib" | "--disk-gib" | "--network" => {
+                    "--disk" | "--guest" | "--vcpus" | "--ram-mib" | "--disk-gib" | "--network"
+                    | "--looking-glass" => {
                         if seen.contains(&flag) {
                             return usage();
                         }
@@ -871,6 +919,25 @@ fn vm_registry_cli(args: &[String]) -> ExitCode {
                                 Ok(n) => spec.ram_mib = n,
                                 Err(_) => return usage(),
                             },
+                            "--looking-glass" => {
+                                let Some((dims, path)) = v.split_once(':') else {
+                                    return usage();
+                                };
+                                let Some((w, h)) = dims.split_once('x') else {
+                                    return usage();
+                                };
+                                let (Ok(width), Ok(height)) = (w.parse(), h.parse()) else {
+                                    return usage();
+                                };
+                                if path.is_empty() {
+                                    return usage();
+                                }
+                                spec.looking_glass = Some(LookingGlassVm {
+                                    shm_path: PathBuf::from(path),
+                                    width,
+                                    height,
+                                });
+                            }
                             _ => match v.parse() {
                                 Ok(n) => spec.disk_gib = n,
                                 Err(_) => return usage(),
@@ -1078,7 +1145,8 @@ fn main() -> ExitCode {
         }
         Some("vm") if args.get(1).map(String::as_str) == Some("registry") => vm_registry_cli(&args),
         Some("vm-plan") => {
-            let Some((guest, guest_seen, folders, rest)) = parse_vm_share_options(&args[1..])
+            let Some((guest, guest_seen, folders, looking_glass, rest)) =
+                parse_vm_share_options(&args[1..])
             else {
                 return usage();
             };
@@ -1108,10 +1176,14 @@ fn main() -> ExitCode {
                 .map(|s| s.as_str())
                 .unwrap_or("windows-apps");
             let spec = if let Some(file) = &registry_file {
-                if guest_seen || !folders.is_empty() || positional.is_empty() {
+                if guest_seen
+                    || !folders.is_empty()
+                    || looking_glass.is_some()
+                    || positional.is_empty()
+                {
                     eprintln!(
                         "--registry plans the saved spec as-is: give a VM name, \
-                         no --guest/--share-virtiofs overrides"
+                         no --guest/--share-virtiofs/--looking-glass overrides"
                     );
                     return usage();
                 }
@@ -1140,6 +1212,7 @@ fn main() -> ExitCode {
                 let mut spec = SeamlessVmSpec::windows_default(name, disk);
                 spec.guest = guest;
                 spec.shared_folders = folders;
+                spec.looking_glass = looking_glass;
                 spec
             };
             let host = HostCaps::probe(&roots.path_dirs);
@@ -1308,7 +1381,8 @@ fn main() -> ExitCode {
             }
         }
         Some("vm-run") => {
-            let Some((guest, guest_seen, folders, rest)) = parse_vm_share_options(&args[1..])
+            let Some((guest, guest_seen, folders, looking_glass, rest)) =
+                parse_vm_share_options(&args[1..])
             else {
                 return usage();
             };
@@ -1385,10 +1459,10 @@ fn main() -> ExitCode {
             // guest/share/disk overrides are refused rather
             // than silently diverging from the stored spec.
             let (spec, disk) = if let Some(file) = &registry_file {
-                if guest_seen || !folders.is_empty() || disk.is_some() {
+                if guest_seen || !folders.is_empty() || looking_glass.is_some() || disk.is_some() {
                     eprintln!(
                         "--registry runs the saved spec as-is: no \
-                         --guest/--share-virtiofs/--disk overrides"
+                         --guest/--share-virtiofs/--looking-glass/--disk overrides"
                     );
                     return usage();
                 }
@@ -1429,6 +1503,7 @@ fn main() -> ExitCode {
                 let mut spec = SeamlessVmSpec::windows_default(&name, disk.clone());
                 spec.guest = guest;
                 spec.shared_folders = folders;
+                spec.looking_glass = looking_glass;
                 (spec, disk)
             };
             let host = HostCaps::probe(&roots.path_dirs);

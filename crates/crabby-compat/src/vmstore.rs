@@ -18,7 +18,7 @@
 
 use crate::textfmt::{esc, unesc};
 use crate::vm::{
-    validate_vm_spec, GuestOs, HostCaps, NetworkMode, SeamlessVmSpec, SharedFolder,
+    validate_vm_spec, GuestOs, HostCaps, LookingGlassVm, NetworkMode, SeamlessVmSpec, SharedFolder,
     SharedFolderBackend,
 };
 use std::path::{Path, PathBuf};
@@ -151,6 +151,15 @@ impl VmRegistry {
                 flag(vm.want_kvm),
                 esc(&vm.disk_path.to_string_lossy()),
             ));
+            if let Some(lg) = &vm.looking_glass {
+                out.push_str(&format!(
+                    "looking-glass\t{}\t{}\t{}\t{}\n",
+                    esc(&vm.name),
+                    lg.width,
+                    lg.height,
+                    esc(&lg.shm_path.to_string_lossy()),
+                ));
+            }
             for folder in &vm.shared_folders {
                 out.push_str(&format!(
                     "share\t{}\t{}\t{}\t{}\t{}\n",
@@ -187,6 +196,11 @@ impl VmRegistry {
                     }
                     _ => skipped += 1,
                 },
+                Some("looking-glass") => {
+                    if !parse_looking_glass_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
                 Some("share") => {
                     if !parse_share_line(&fields, &mut registry) {
                         skipped += 1;
@@ -240,7 +254,33 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         network,
         want_kvm: flag_at(3)?,
         disk_path: PathBuf::from(unesc(fields[8])),
+        looking_glass: None,
     })
+}
+
+fn parse_looking_glass_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 5 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    // One IVSHMEM surface per VM; a second line is corruption,
+    // not an override. Bounds/path rules are re-checked by the
+    // structural validation pass after parsing.
+    if vm.looking_glass.is_some() {
+        return false;
+    }
+    let (Ok(width), Ok(height)) = (fields[2].parse(), fields[3].parse()) else {
+        return false;
+    };
+    vm.looking_glass = Some(LookingGlassVm {
+        shm_path: PathBuf::from(unesc(fields[4])),
+        width,
+        height,
+    });
+    true
 }
 
 fn parse_share_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
@@ -400,6 +440,56 @@ mod tests {
         assert!(registry.remove("windows-apps").is_ok());
         assert!(registry.remove("windows-apps").is_err());
         assert_eq!(registry.vms.len(), 1);
+    }
+
+    #[test]
+    fn looking_glass_line_round_trips_and_hostile_lines_skip() {
+        let mut registry = VmRegistry::new();
+        let mut vm = spec("lg-win");
+        vm.looking_glass = Some(LookingGlassVm {
+            shm_path: PathBuf::from("/dev/shm/looking-glass"),
+            width: 2560,
+            height: 1440,
+        });
+        registry.add(vm).unwrap();
+        registry.add(spec("plain")).unwrap();
+        let (loaded, skipped) = VmRegistry::parse(&registry.to_text());
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            loaded.get("lg-win").unwrap().looking_glass,
+            Some(LookingGlassVm {
+                shm_path: PathBuf::from("/dev/shm/looking-glass"),
+                width: 2560,
+                height: 1440,
+            })
+        );
+        assert!(loaded.get("plain").unwrap().looking_glass.is_none());
+
+        // Duplicate line, ghost VM, and a relative-path line: the
+        // first two skip as lines; the relative path makes its
+        // spec structurally invalid, so that VM drops on load.
+        let text = format!(
+            "{}looking-glass\tlg-win\t1920\t1080\t/dev/shm/other\n\
+             looking-glass\tghost\t1920\t1080\t/dev/shm/looking-glass\n\
+             vm\tbad\twindows\t4\t8192\t64\tnat\t1111\t/vm/bad.qcow2\n\
+             looking-glass\tbad\t1920\t1080\trelative/shm\n",
+            registry.to_text()
+        );
+        let (loaded, skipped) = VmRegistry::parse(&text);
+        assert_eq!(loaded.vms.len(), 2);
+        assert!(loaded.get("bad").is_none());
+        assert_eq!(skipped, 3);
+        // The first (valid) surface wins; duplicate never overrides.
+        assert_eq!(
+            loaded
+                .get("lg-win")
+                .unwrap()
+                .looking_glass
+                .as_ref()
+                .unwrap()
+                .width,
+            2560
+        );
     }
 
     #[test]

@@ -335,7 +335,15 @@ refuse to launch, and `assoc decide` stays decision-only.
   identical files left untouched, atomic 0644 writes. But
   nothing reloads tmpfiles, installs the guest host service,
   or spawns the client, and no real Looking Glass run is
-  verified. It only pays off with a passed-through GPU.
+  verified. It only pays off with a passed-through GPU. The
+  IVSHMEM device is wired into the VM spec/plan
+  (`--looking-glass WxH:/abs/shm-path` on `vm-plan`/`vm-run`/
+  `vm registry add`, persisted as a registry `looking-glass`
+  line; unset plans no surface): the plan emits the
+  memory-backend-file + ivshmem-plain fragments sized from the
+  spec resolution and names the prepare step, but the file
+  must still be prepared at that exact size before QEMU
+  starts.
 - QMP planning/validation (`qmp.rs`, CLI `qmp plan` /
   `qmp check`) plus a Unix-socket client transport
   (`qmp_transport.rs`, CLI `qmp exec <socket> <command>
