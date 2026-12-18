@@ -377,11 +377,28 @@ refuse to launch, and `assoc decide` stays decision-only.
   `guest-agent-socket` registry line) plans the chardev + virtserialport on the same single
   virtio-serial bus as the vdagent port, with the same
   absolute/argv-safe/sun_path validation; unset (the default)
-  plans no guest-agent surface at all. What remains owed: the guest-side agent
-  binary enumerating real guest windows/clipboard and wiring
-  this session loop to a real virtio-serial/vdagent chardev;
-  no live guest channel has been verified, and client
-  evidence is fixture socket servers only. Snapshot reconciliation against a
+  plans no guest-agent surface at all. The guest-side agent
+  binary now exists (`crabby-guest-agent`, a second bin target
+  of the compat crate; `guest_agent_daemon.rs`): handshake,
+  heartbeat, window/clipboard change announcements, and
+  inbound host clipboard/shutdown handling over a Unix socket
+  or the virtio-serial device
+  (`/dev/virtio-ports/org.crabbyfiles.guest-agent.0`, char
+  device required), dry-run unless `--execute`, `--probe`
+  reports the guest environment, optional bounded reconnect.
+  Honest capability model: heartbeat is always real; windows
+  and clipboard caps are offered only with their operator
+  seams configured (`--windows-feed` file an external
+  enumerator maintains, `--clipboard-file` a guest clipboard
+  bridge syncs) because this pure-std build has no display
+  protocol — the agent never invents windows or clipboard
+  contents, drag-and-drop is not offered, and inbound
+  drag-drop offers are recorded, never materialized. What
+  remains owed: a native display-protocol enumerator/clipboard
+  inside the guest (replacing the seams) and live verification
+  — no live guest channel has been verified; evidence is the
+  daemon against fixture hosts and the real host-side
+  `guest-agent serve` over a Unix socket. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing
