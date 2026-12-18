@@ -18,6 +18,17 @@
 //! the outcome the GUI renders. The GUI cannot steer the
 //! helper beyond the one sealed request.
 //!
+//! Hardening (security review): pkexec and the helper are
+//! pinned to absolute paths, the helper file is verified
+//! root-owned and not group/world-writable before a pkexec
+//! launch, the socket peer's kernel credentials must match
+//! the expected uid (root under pkexec, our euid otherwise)
+//! before any request byte is sent, the verdict is bound to
+//! the mode, the approved digest and the typed device, one
+//! total deadline covers connect/write/read/reap, and every
+//! post-spawn error path kills and reaps the child so no
+//! orphan or zombie helper is left behind.
+//!
 //! Honest limit: `--execute` still ends in the helper's gate
 //! refusals (gates 3/5 unmet, prototype build); this client
 //! changes nothing about that. It exists so the invocation
@@ -32,6 +43,18 @@ use crate::manifest::Refusal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Absolute pkexec path: `PATH` must never choose the
+/// privileged launcher.
+pub const PKEXEC_PATH: &str = "/usr/bin/pkexec";
+
+/// Helper path pinned by the polkit policy
+/// (`org.freedesktop.policykit.exec.path` in
+/// `packaging/distro/live-build/.../org.crabbyfiles.installer.policy`)
+/// and staged there by `packaging/distro/stage-suite.sh`
+/// (`$INC/usr/local/bin/crabby-installer-helper`). The client
+/// fallback must name the same file the policy authorises.
+pub const POLICY_HELPER_PATH: &str = "/usr/local/bin/crabby-installer-helper";
+
 /// Which helper mode to invoke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelperMode {
@@ -44,6 +67,20 @@ impl HelperMode {
         match self {
             HelperMode::Validate => "--validate",
             HelperMode::Execute => "--execute",
+        }
+    }
+
+    /// Verdicts that mean success in this mode. `refused` is
+    /// always a possible (non-success) verdict. Note the
+    /// current helper binary would report `validated` for a
+    /// hypothetical gate-passing `--execute`; that is
+    /// unreachable while the execution gates refuse, and this
+    /// allowlist deliberately rejects it so the helper must
+    /// say `executed` before the GUI renders an install.
+    fn success_verdicts(self) -> &'static [&'static str] {
+        match self {
+            HelperMode::Validate => &["validated"],
+            HelperMode::Execute => &["executed", "sandbox-executed"],
         }
     }
 }
@@ -141,7 +178,7 @@ pub fn preflight(
 pub fn plan_argv(inv: &HelperInvocation, socket_path: &Path) -> Vec<String> {
     let mut argv: Vec<String> = Vec::new();
     if inv.use_pkexec {
-        argv.push("pkexec".to_string());
+        argv.push(PKEXEC_PATH.to_string());
     }
     argv.push(inv.helper_path.display().to_string());
     argv.push(inv.mode.flag().to_string());
@@ -159,9 +196,13 @@ pub fn plan_argv(inv: &HelperInvocation, socket_path: &Path) -> Vec<String> {
 }
 
 /// Strict parser for the helper's event stream
-/// (`event=<kind> key=value ...`, one per line, values drawn
-/// from the helper's sanitised alphabet). Anything else is a
-/// protocol error, not something to render.
+/// (`event=<kind> key=value ...`, one per line). Values are
+/// restricted to `[A-Za-z0-9._/:+-]` — the helper's own
+/// sanitised alphabet (codes, job names, digest hex, device
+/// paths like `/dev/nvme0n1`, percents) — duplicate fields
+/// refuse, and parse errors never echo the raw line back
+/// (it is helper-controlled text headed for logs/UI).
+/// Anything else is a protocol error, not something to render.
 pub fn parse_events(text: &str) -> Result<Vec<HelperEvent>, String> {
     const MAX_EVENTS: usize = 4096;
     let mut events = Vec::new();
@@ -181,19 +222,24 @@ pub fn parse_events(text: &str) -> Result<Vec<HelperEvent>, String> {
                     && k.bytes()
                         .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit())
             })
-            .ok_or_else(|| format!("malformed helper event line {line:?}"))?;
-        let mut fields = Vec::new();
+            .ok_or("malformed helper event line")?;
+        let mut fields: Vec<(String, String)> = Vec::new();
         for part in parts {
-            let (k, v) = part
-                .split_once('=')
-                .ok_or_else(|| format!("malformed helper event field {part:?}"))?;
+            let (k, v) = part.split_once('=').ok_or("malformed helper event field")?;
             if k.is_empty()
                 || !k
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit())
-                || v.bytes().any(|b| b <= b' ' || b == b'=')
+                || v.is_empty()
+                || !v.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b'_' | b'/' | b':' | b'+' | b'-')
+                })
             {
-                return Err(format!("malformed helper event field {part:?}"));
+                return Err("malformed helper event field".into());
+            }
+            if fields.iter().any(|(existing, _)| existing == k) {
+                return Err("duplicate field in helper event".into());
             }
             fields.push((k.to_string(), v.to_string()));
         }
@@ -205,25 +251,112 @@ pub fn parse_events(text: &str) -> Result<Vec<HelperEvent>, String> {
     Ok(events)
 }
 
-/// Verdict + refusal codes from a parsed event stream. A
-/// stream without a `finished` verdict is a protocol error:
-/// the GUI must not guess whether an install ran.
+/// Structural verdict extraction: exactly one `finished`
+/// event and it must be last (events after `finished`, or a
+/// second verdict, are a protocol error — the GUI must not
+/// guess which verdict stands), the verdict must be a known
+/// one, a success verdict requires exit code 0 and no
+/// refusal events. Prefer [`outcome_from_events_bound`],
+/// which additionally binds the verdict to the mode and the
+/// approved plan; this unbound form remains for callers that
+/// only have an event stream.
 pub fn outcome_from_events(
     events: Vec<HelperEvent>,
     exit_code: Option<i32>,
 ) -> Result<HelperOutcome, String> {
-    let verdict = events
-        .iter()
-        .rev()
-        .find(|e| e.kind == "finished")
-        .and_then(|e| e.field("verdict"))
-        .ok_or("helper event stream has no finished verdict")?
+    outcome_inner(events, exit_code, None)
+}
+
+/// Verdict bound to what the user approved: the mode's
+/// success-verdict allowlist, exit code 0 on success, and a
+/// `validated` event whose digest and target equal the
+/// approved digest and typed device before any success in
+/// either mode. The helper emits `validated digest=...
+/// target=...` in both modes whenever the plan passes its
+/// checks (before the execute gates refuse), so a success
+/// without it — or with a different digest/target — is a
+/// protocol error, never rendered as our plan succeeding.
+/// A `validated` event naming a different plan also refuses
+/// a `refused` verdict: something validated the wrong plan.
+pub fn outcome_from_events_bound(
+    events: Vec<HelperEvent>,
+    exit_code: Option<i32>,
+    mode: HelperMode,
+    approved_digest: &str,
+    typed_device: &str,
+) -> Result<HelperOutcome, String> {
+    outcome_inner(
+        events,
+        exit_code,
+        Some((mode, approved_digest, typed_device)),
+    )
+}
+
+fn outcome_inner(
+    events: Vec<HelperEvent>,
+    exit_code: Option<i32>,
+    bound: Option<(HelperMode, &str, &str)>,
+) -> Result<HelperOutcome, String> {
+    let finished: Vec<&HelperEvent> = events.iter().filter(|e| e.kind == "finished").collect();
+    if finished.is_empty() {
+        return Err("helper event stream has no finished verdict".into());
+    }
+    if finished.len() > 1 || events.last().map(|e| e.kind.as_str()) != Some("finished") {
+        return Err("helper event stream has events after finished or multiple verdicts".into());
+    }
+    let verdict = finished[0]
+        .field("verdict")
+        .ok_or("helper finished event has no verdict")?
         .to_string();
-    let refusal_codes = events
+    let refusal_codes: Vec<String> = events
         .iter()
         .filter(|e| e.kind == "refused")
         .filter_map(|e| e.field("code").map(str::to_string))
         .collect();
+    let validated: Vec<&HelperEvent> = events.iter().filter(|e| e.kind == "validated").collect();
+    if let Some((mode, approved_digest, typed_device)) = bound {
+        for event in &validated {
+            if event.field("digest") != Some(approved_digest)
+                || event.field("target") != Some(typed_device)
+            {
+                return Err(
+                    "helper validated a different digest/target than approved; refusing verdict"
+                        .into(),
+                );
+            }
+        }
+        if verdict != "refused" {
+            if !mode.success_verdicts().contains(&verdict.as_str()) {
+                return Err(format!(
+                    "helper verdict {verdict} is not a success verdict for this mode"
+                ));
+            }
+            if validated.is_empty() {
+                return Err(
+                    "helper reported success without validating the approved digest/target".into(),
+                );
+            }
+        } else if refusal_codes.is_empty() {
+            return Err("helper refused without any refusal code".into());
+        }
+    } else if verdict != "refused"
+        && !["validated", "executed", "sandbox-executed"].contains(&verdict.as_str())
+    {
+        return Err(format!("unknown helper verdict {verdict}"));
+    }
+    if verdict == "refused" {
+        // Refusal exit codes are the helper's business (gate
+        // refusals exit 1); the verdict itself is the outcome.
+    } else {
+        if exit_code != Some(0) {
+            return Err(format!(
+                "helper verdict {verdict} but exit code {exit_code:?}; outcome unknown"
+            ));
+        }
+        if !refusal_codes.is_empty() {
+            return Err("helper reported success alongside refusal codes".into());
+        }
+    }
     Ok(HelperOutcome {
         verdict,
         refusal_codes,
@@ -234,8 +367,12 @@ pub fn outcome_from_events(
 
 /// Where the helper binary lives when the caller does not say:
 /// `$CRABBY_INSTALLER_HELPER`, else beside the current
-/// executable (suite staging puts it there), else the live
-/// image's libexec path.
+/// executable (suite staging puts it there), else the policy
+/// path the live image stages it at
+/// ([`POLICY_HELPER_PATH`]). In pkexec mode the chosen file
+/// is verified root-owned and not group/world-writable
+/// before launch, env override included, so the override
+/// cannot smuggle an unprivileged binary into polkit.
 pub fn default_helper_path() -> PathBuf {
     if let Some(p) = std::env::var_os("CRABBY_INSTALLER_HELPER") {
         if !p.is_empty() {
@@ -250,17 +387,25 @@ pub fn default_helper_path() -> PathBuf {
             }
         }
     }
-    PathBuf::from("/usr/libexec/crabbyfiles/crabby-installer-helper")
+    PathBuf::from(POLICY_HELPER_PATH)
 }
 
 /// Run one invocation end to end. Preflight refusals return
 /// as `Err` with every refusal code, before anything spawns.
-pub fn invoke(request: &HelperRequest, inv: HelperInvocation) -> Result<HelperOutcome, String> {
+pub fn invoke(request: &HelperRequest, mut inv: HelperInvocation) -> Result<HelperOutcome, String> {
     if !inv.helper_path.is_absolute() {
         return Err(format!(
             "helper path {} is not absolute; refusing to let PATH choose a privileged binary",
             inv.helper_path.display()
         ));
+    }
+    if let Some(log) = &inv.audit_log {
+        if !log.is_absolute() {
+            return Err(format!(
+                "audit log path {} is not absolute; refusing a cwd-relative privileged log",
+                log.display()
+            ));
+        }
     }
     preflight(request, inv.mode, inv.secret.is_some()).map_err(|rs| {
         rs.iter()
@@ -270,6 +415,13 @@ pub fn invoke(request: &HelperRequest, inv: HelperInvocation) -> Result<HelperOu
     })?;
     #[cfg(unix)]
     {
+        // Pin the exact file pkexec will run: canonical path,
+        // root-owned, not group/world-writable. Direct
+        // (non-pkexec) launches keep dev/test behaviour.
+        if inv.use_pkexec {
+            inv.helper_path = unix::verify_privileged_binary(&inv.helper_path, "helper")?;
+            unix::verify_privileged_binary(Path::new(PKEXEC_PATH), "pkexec")?;
+        }
         unix::invoke(request, inv)
     }
     #[cfg(not(unix))]
@@ -283,14 +435,78 @@ pub fn invoke(request: &HelperRequest, inv: HelperInvocation) -> Result<HelperOu
 mod unix {
     use super::*;
     use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::time::Instant;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-    const MAX_EVENT_BYTES: u64 = 1_048_576;
+    const MAX_EVENT_BYTES: usize = 1_048_576;
+    const MAX_STDERR_BYTES: usize = 64 * 1024;
+    const O_CLOEXEC: i32 = 0o2000000;
+    const O_NONBLOCK: i32 = 0o4000;
+
+    extern "C" {
+        #[link_name = "pipe2"]
+        fn libc_pipe2(fds: *mut i32, flags: i32) -> i32;
+        #[link_name = "dup2"]
+        fn libc_dup2(old: i32, new: i32) -> i32;
+        #[link_name = "close"]
+        fn libc_close(fd: i32) -> i32;
+        #[link_name = "fcntl"]
+        fn libc_fcntl(fd: i32, cmd: i32, ...) -> i32;
+        #[link_name = "poll"]
+        fn libc_poll(fds: *mut PollFd, nfds: u64, timeout_ms: i32) -> i32;
+        #[link_name = "geteuid"]
+        fn libc_geteuid() -> u32;
+    }
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    /// Verify a binary pkexec will run as root: canonicalise
+    /// it (the returned path is what gets executed, so a
+    /// symlink swap after the check cannot redirect pkexec
+    /// to a different name — the canonical target itself is
+    /// checked), require a regular executable file owned by
+    /// uid 0 and not group/world-writable.
+    pub fn verify_privileged_binary(path: &Path, what: &str) -> Result<PathBuf, String> {
+        let canonical =
+            std::fs::canonicalize(path).map_err(|e| format!("{what} {}: {e}", path.display()))?;
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("{what} {}: {e}", canonical.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "{what} {} is not a regular file",
+                canonical.display()
+            ));
+        }
+        if meta.uid() != 0 {
+            return Err(format!(
+                "{what} {} is owned by uid {}, not root; refusing pkexec launch",
+                canonical.display(),
+                meta.uid()
+            ));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "{what} {} is group/world-writable (mode {:o}); refusing pkexec launch",
+                canonical.display(),
+                meta.mode() & 0o7777
+            ));
+        }
+        if meta.mode() & 0o111 == 0 {
+            return Err(format!("{what} {} is not executable", canonical.display()));
+        }
+        Ok(canonical)
+    }
 
     struct PrivateDir(PathBuf);
     impl Drop for PrivateDir {
@@ -299,9 +515,49 @@ mod unix {
         }
     }
 
-    fn private_socket_dir(parent: &Path) -> Result<PrivateDir, String> {
-        // The parent must be a plain directory: a symlinked
-        // runtime dir would let someone else plant the socket.
+    fn random_suffix() -> String {
+        let mut buf = [0u8; 8];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                return buf.iter().map(|b| format!("{b:02x}")).collect();
+            }
+        }
+        // Fallback only if urandom is unavailable: pid + time
+        // still feeds the create-exclusive retry below.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{:x}{:x}", std::process::id(), nanos)
+    }
+
+    /// Validate the socket parent and create the private
+    /// 0700 directory inside it.
+    ///
+    /// The parent must be absolute, a plain directory (no
+    /// symlink), and owned by our euid — except the shared
+    /// `/tmp` fallback, which is root-owned and sticky
+    /// (1777): there the create-exclusive 0700 directory with
+    /// a random suffix is the protection, and the sticky bit
+    /// stops other users deleting or renaming it. A
+    /// group/world-writable parent without the sticky bit is
+    /// always refused (someone else could plant/replace the
+    /// directory). For the default-derived parent
+    /// (`$XDG_RUNTIME_DIR`, normally 0700) the stricter
+    /// `mode & 0o077 == 0` is required; an explicitly supplied
+    /// parent (tests, already-private dirs — production never
+    /// sets one) must at least be euid-owned and not
+    /// world-writable, since the 0700 random child is what
+    /// guards the socket itself. (Group-writable explicit
+    /// parents are tolerated: a 0770 test/temp dir under a
+    /// restrictive umask is not plantable by other users.)
+    fn private_socket_dir(parent: &Path, strict_mode: bool) -> Result<PrivateDir, String> {
+        if !parent.is_absolute() {
+            return Err(format!(
+                "socket parent {} is not absolute",
+                parent.display()
+            ));
+        }
         let meta = std::fs::symlink_metadata(parent)
             .map_err(|e| format!("socket parent {}: {e}", parent.display()))?;
         if !meta.is_dir() {
@@ -310,8 +566,34 @@ mod unix {
                 parent.display()
             ));
         }
-        for attempt in 0..64u32 {
-            let dir = parent.join(format!("crabby-helper-{}-{attempt}", std::process::id()));
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc_geteuid() };
+        let mode = meta.mode();
+        let sticky = mode & 0o1000 != 0;
+        let shared_tmp = parent == Path::new("/tmp") && sticky;
+        if meta.uid() != euid && !shared_tmp {
+            return Err(format!(
+                "socket parent {} is owned by uid {}, not our euid {euid}",
+                parent.display(),
+                meta.uid()
+            ));
+        }
+        if mode & 0o002 != 0 && !sticky {
+            return Err(format!(
+                "socket parent {} is world-writable without the sticky bit (mode {:o})",
+                parent.display(),
+                mode & 0o7777
+            ));
+        }
+        if strict_mode && !shared_tmp && mode & 0o077 != 0 {
+            return Err(format!(
+                "socket parent {} must be private (mode & 0o077 == 0, got {:o})",
+                parent.display(),
+                mode & 0o7777
+            ));
+        }
+        for _ in 0..64 {
+            let dir = parent.join(format!("crabby-helper-{}", random_suffix()));
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => return Ok(PrivateDir(dir)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -321,35 +603,97 @@ mod unix {
         Err("could not create a private socket directory".into())
     }
 
-    fn make_pipe() -> Result<(i32, i32), String> {
+    /// Secret pipe with single ownership: both ends are
+    /// `OwnedFd`s from `pipe2(O_CLOEXEC)`, so each end is
+    /// closed exactly once on every path (spawn failure
+    /// included) by dropping its owner. The child dup2s the
+    /// read end onto fd 3, which clears CLOEXEC on the
+    /// target; if the read end already *is* fd 3, dup2 is a
+    /// no-op, so CLOEXEC is cleared explicitly there.
+    fn make_secret_pipe() -> Result<(OwnedFd, OwnedFd), String> {
         let mut fds = [0i32; 2];
-        // SAFETY: pipe(2) writes two fds into the array.
-        let rc = unsafe { libc_pipe(fds.as_mut_ptr()) };
+        // SAFETY: pipe2 writes two fds into the array.
+        let rc = unsafe { libc_pipe2(fds.as_mut_ptr(), O_CLOEXEC) };
         if rc != 0 {
             return Err(format!(
                 "pipe for secret fd: {}",
                 std::io::Error::last_os_error()
             ));
         }
-        Ok((fds[0], fds[1]))
+        // SAFETY: pipe2 just created both fds; each OwnedFd
+        // takes sole ownership of one end.
+        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
     }
 
-    extern "C" {
-        #[link_name = "pipe"]
-        fn libc_pipe(fds: *mut i32) -> i32;
-        #[link_name = "dup2"]
-        fn libc_dup2(old: i32, new: i32) -> i32;
-        #[link_name = "close"]
-        fn libc_close(fd: i32) -> i32;
+    fn remaining(deadline: Instant) -> Duration {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1))
     }
 
-    pub fn invoke(request: &HelperRequest, inv: HelperInvocation) -> Result<HelperOutcome, String> {
-        let parent = inv
-            .socket_parent
-            .clone()
-            .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from))
-            .unwrap_or_else(std::env::temp_dir);
-        let dir = private_socket_dir(&parent)?;
+    fn deadline_passed(deadline: Instant) -> bool {
+        Instant::now() >= deadline
+    }
+
+    /// Sanitised tail of the helper's stderr for error
+    /// messages: printable ASCII only, bounded. The helper
+    /// never logs secret material (contract), and this keeps
+    /// control/escape sequences out of logs and the UI.
+    fn stderr_tail(buf: &Arc<Mutex<Vec<u8>>>) -> String {
+        let bytes = buf.lock().map(|b| b.clone()).unwrap_or_default();
+        let tail = &bytes[bytes.len().saturating_sub(512)..];
+        tail.iter()
+            .map(|&b| {
+                if b == b'\n' || b == b'\t' || (0x20..0x7f).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect::<String>()
+            .trim()
+            .to_string()
+    }
+
+    fn with_stderr(message: String, buf: &Arc<Mutex<Vec<u8>>>) -> String {
+        let tail = stderr_tail(buf);
+        if tail.is_empty() {
+            message
+        } else {
+            format!("{message} (helper stderr: {tail})")
+        }
+    }
+
+    /// Kill (if still running) and reap the child. Called on
+    /// every post-spawn path so no orphan helper keeps
+    /// running and no zombie is left; the private socket
+    /// directory is removed only after this returns.
+    fn kill_and_reap(child: &mut Child) -> Option<i32> {
+        match child.try_wait() {
+            Ok(Some(status)) => status.code(),
+            _ => {
+                let _ = child.kill();
+                child.wait().ok().and_then(|s| s.code())
+            }
+        }
+    }
+
+    pub fn invoke(
+        request: &HelperRequest,
+        mut inv: HelperInvocation,
+    ) -> Result<HelperOutcome, String> {
+        // Socket parent: explicit, else $XDG_RUNTIME_DIR when
+        // it is a non-empty absolute path (per spec; a
+        // relative value is ignored, never trusted), else
+        // the system temp dir (/tmp sticky fallback).
+        let (parent, strict_mode) = match &inv.socket_parent {
+            Some(p) => (p.clone(), false),
+            None => match std::env::var_os("XDG_RUNTIME_DIR") {
+                Some(p) if !p.is_empty() && Path::new(&p).is_absolute() => (PathBuf::from(p), true),
+                _ => (std::env::temp_dir(), true),
+            },
+        };
+        let dir = private_socket_dir(&parent, strict_mode)?;
         let socket_path = dir.0.join("helper.sock");
         if socket_path.as_os_str().as_bytes().len() >= 100 {
             return Err(format!(
@@ -357,184 +701,406 @@ mod unix {
                 socket_path.display()
             ));
         }
-        let argv = plan_argv(&inv, &socket_path);
+        // Take the secret out of the invocation now: it is
+        // dropped right after the pipe write, not held for
+        // the whole exchange.
+        let mut secret = inv.secret.take();
+        let mut argv = plan_argv(&inv, &socket_path);
+        if secret.is_some() && !argv.iter().any(|a| a == "--secret-fd") {
+            argv.push("--secret-fd".to_string());
+            argv.push("3".to_string());
+        }
         let deadline = Instant::now() + inv.timeout;
 
-        let secret_pipe = if inv.secret.is_some() {
-            Some(make_pipe()?)
+        let secret_pipe = if secret.is_some() {
+            Some(make_secret_pipe()?)
         } else {
             None
         };
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some((read_end, write_end)) = secret_pipe {
+            // Events arrive on the socket; stdout is nulled
+            // so a chatty helper can never block on a full
+            // stdout pipe nobody drains.
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            // Minimal environment: nothing from the GUI
+            // session (tokens, loader vars) reaches pkexec
+            // or the helper. HOME is not needed by either.
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin");
+        if let Some((read_end, write_end)) = &secret_pipe {
+            let read_fd = read_end.as_raw_fd();
+            let write_fd = write_end.as_raw_fd();
             // SAFETY: pre_exec runs in the forked child before
             // exec; only async-signal-safe fd calls are made.
             // The secret read end becomes fd 3 (what
-            // --secret-fd names); both pipe originals close so
-            // EOF arrives when the parent closes its write end.
+            // --secret-fd names; dup2 clears CLOEXEC there);
+            // both pipe originals close so EOF arrives when
+            // the parent closes its write end.
             unsafe {
                 cmd.pre_exec(move || {
-                    if libc_dup2(read_end, 3) < 0 {
+                    if read_fd == 3 {
+                        // dup2(3,3) would keep CLOEXEC: clear
+                        // it explicitly (F_GETFD=1, F_SETFD=2,
+                        // FD_CLOEXEC=1).
+                        let flags = libc_fcntl(3, 1);
+                        if flags < 0 || libc_fcntl(3, 2, flags & !1) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    } else if libc_dup2(read_fd, 3) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    if read_end != 3 {
-                        libc_close(read_end);
+                    if read_fd != 3 {
+                        libc_close(read_fd);
                     }
-                    if write_end != 3 {
-                        libc_close(write_end);
+                    if write_fd != 3 {
+                        libc_close(write_fd);
                     }
                     Ok(())
                 });
             }
         }
+        // On spawn failure the OwnedFd pipe ends drop here:
+        // exactly one close each, no leak, no double-close.
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("launch {}: {e}", argv.join(" ")))?;
-        let secret_write = secret_pipe.map(|(read_end, write_end)| {
-            // SAFETY: parent's copy of the read end; the child
-            // owns its dup. Closing ours is required for EOF.
-            unsafe { libc_close(read_end) };
-            write_end
+        // Parent keeps only the write end; dropping the read
+        // end is required for the helper to see EOF.
+        let secret_write: Option<std::fs::File> = secret_pipe.map(|(read_end, write_end)| {
+            drop(read_end);
+            std::fs::File::from(write_end)
+        });
+
+        // Drain stderr on a thread into a bounded tail
+        // buffer so the helper can never block on a full
+        // stderr pipe.
+        let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+        let stderr_thread = child.stderr.take().map(|mut stderr| {
+            let buf = Arc::clone(&stderr_buf);
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match stderr.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut b) = buf.lock() {
+                                b.extend_from_slice(&chunk[..n]);
+                                if b.len() > MAX_STDERR_BYTES {
+                                    let excess = b.len() - MAX_STDERR_BYTES;
+                                    b.drain(..excess);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
         });
 
         let result = exchange(
             &mut child,
             &socket_path,
             request,
-            &inv,
+            inv.use_pkexec,
             secret_write,
+            &mut secret,
             deadline,
         );
-        if let Some(fd) = secret_write {
-            // SAFETY: our write end, closed exactly once here
-            // (exchange writes the secret before returning).
-            unsafe { libc_close(fd) };
+        // Whatever happened, the secret does not outlive the
+        // exchange attempt.
+        drop(secret);
+        let exit_code = match &result {
+            Ok(_) => {
+                // Helper answered; reap within the same total
+                // deadline. A helper that will not exit is
+                // killed and its verdict is then judged with
+                // the resulting exit code (success requires 0).
+                let code;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            code = status.code();
+                            break;
+                        }
+                        Ok(None) => {
+                            if deadline_passed(deadline) {
+                                code = kill_and_reap(&mut child);
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => {
+                            code = kill_and_reap(&mut child);
+                            break;
+                        }
+                    }
+                }
+                code
+            }
+            Err(_) => kill_and_reap(&mut child),
+        };
+        // Give the stderr drain a brief moment to observe EOF
+        // after reap; never block on a grandchild holding the
+        // pipe open.
+        if let Some(handle) = stderr_thread {
+            for _ in 0..20 {
+                if handle.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
-        let outcome = result?;
-        Ok(outcome)
+        // PrivateDir cleanup happens after reap (drop order:
+        // explicit here, once the child is gone).
+        drop(dir);
+        let text = result.map_err(|e| with_stderr(e, &stderr_buf))?;
+        let events = parse_events(&text).map_err(|e| with_stderr(e, &stderr_buf))?;
+        outcome_from_events_bound(
+            events,
+            exit_code,
+            inv.mode,
+            &request.approved_digest,
+            &request.typed_device,
+        )
+        .map_err(|e| with_stderr(e, &stderr_buf))
     }
 
+    /// Connect, authenticate the peer, send request + secret,
+    /// read the event stream. Returns the raw event text;
+    /// reaping and verdict binding are the caller's job. On
+    /// error the socket is dropped (closed) here and the
+    /// caller kills/reaps the child.
     fn exchange(
-        child: &mut std::process::Child,
+        child: &mut Child,
         socket_path: &Path,
         request: &HelperRequest,
-        inv: &HelperInvocation,
-        secret_write: Option<i32>,
+        use_pkexec: bool,
+        secret_write: Option<std::fs::File>,
+        secret: &mut Option<Secret>,
         deadline: Instant,
-    ) -> Result<HelperOutcome, String> {
+    ) -> Result<String, String> {
         // Wait for the helper to bind its socket (pkexec may
         // sit on an auth prompt first; the deadline covers it).
         let mut stream = loop {
             match UnixStream::connect(socket_path) {
                 Ok(s) => break s,
                 Err(_) => {
-                    if let Some(status) = child
-                        .try_wait()
-                        .map_err(|e| format!("wait for helper: {e}"))?
-                    {
-                        let mut err = String::new();
-                        if let Some(mut stderr) = child.stderr.take() {
-                            let _ = stderr.by_ref().take(8192).read_to_string(&mut err);
-                        }
-                        return Err(format!(
-                            "helper exited ({status}) before accepting: {}",
-                            err.trim()
-                        ));
+                    if let Ok(Some(status)) = child.try_wait() {
+                        return Err(format!("helper exited ({status}) before accepting"));
                     }
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                    if deadline_passed(deadline) {
                         return Err("timed out waiting for helper socket".into());
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        stream
-            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
-            .map_err(|e| format!("socket timeout: {e}"))?;
-        stream
-            .write_all(render_request(request).as_bytes())
-            .map_err(|e| format!("send request to helper: {e}"))?;
-        stream
-            .shutdown(std::net::Shutdown::Write)
-            .map_err(|e| format!("close request side: {e}"))?;
-        // Secret next, mirroring the helper's read order. It
-        // fits the pipe buffer, so this cannot block on the
-        // helper still validating.
-        if let Some(secret) = &inv.secret {
-            let fd = secret_write.ok_or("secret pipe missing")?;
-            let written = write_secret(fd, secret);
-            // SAFETY: our write end, closed exactly once;
-            // EOF is how the helper knows the secret is whole.
-            unsafe { libc_close(fd) };
-            written?;
-        } else if let Some(fd) = secret_write {
-            // SAFETY: pipe created only when a secret exists,
-            // so this is unreachable in practice; close anyway.
-            unsafe { libc_close(fd) };
-        }
-        let mut text = String::new();
-        Read::by_ref(&mut stream)
-            .take(MAX_EVENT_BYTES + 1)
-            .read_to_string(&mut text)
-            .map_err(|e| format!("read helper events: {e}"))?;
-        if text.len() as u64 > MAX_EVENT_BYTES {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("helper event stream exceeds bound".into());
-        }
-        // Reap with the same deadline; a helper that answered
-        // but will not exit is killed, and its verdict stands.
-        let exit_code = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.code(),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        break child.wait().ok().and_then(|s| s.code());
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => return Err(format!("wait for helper: {e}")),
-            }
+        // Peer authentication before a single request byte:
+        // under pkexec the helper runs as root; direct mode
+        // must be our own euid. Anything else squatting on
+        // the socket gets nothing.
+        let expected_uid = if use_pkexec {
+            0
+        } else {
+            // SAFETY: geteuid has no preconditions.
+            unsafe { libc_geteuid() }
         };
-        outcome_from_events(parse_events(&text)?, exit_code)
+        let peer_uid = peer_uid(&stream)?;
+        if peer_uid != expected_uid {
+            return Err(format!(
+                "socket peer uid {peer_uid} is not the expected helper uid {expected_uid}; refusing to send request"
+            ));
+        }
+        // Request write, bounded by the total deadline. EPIPE
+        // means the helper refused early and closed: proceed
+        // to read its events rather than failing blind.
+        stream
+            .set_write_timeout(Some(remaining(deadline)))
+            .map_err(|e| format!("socket timeout: {e}"))?;
+        let request_text = render_request(request);
+        match stream.write_all(request_text.as_bytes()) {
+            Ok(()) => match stream.shutdown(std::net::Shutdown::Write) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(e) => return Err(format!("close request side: {e}")),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => return Err(format!("send request to helper: {e}")),
+        }
+        // Secret next, mirroring the helper's read order.
+        // Taken and dropped immediately after the write; the
+        // write-end File drops (single close) for EOF. EPIPE
+        // (helper already refused/exited) proceeds to events.
+        if let Some(secret_value) = secret.take() {
+            let write_end = secret_write.ok_or("secret pipe missing")?;
+            let result = write_secret(&write_end, &secret_value, deadline);
+            drop(write_end);
+            drop(secret_value);
+            match result {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(e) => return Err(format!("write secret to helper: {e}")),
+            }
+        } else {
+            drop(secret_write);
+        }
+        // Read events to EOF, recomputing the remaining
+        // deadline before every read so the total bound
+        // holds however the helper dribbles bytes.
+        let mut text = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            if deadline_passed(deadline) {
+                return Err("timed out reading helper events".into());
+            }
+            stream
+                .set_read_timeout(Some(remaining(deadline)))
+                .map_err(|e| format!("socket timeout: {e}"))?;
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    text.extend_from_slice(&chunk[..n]);
+                    if text.len() > MAX_EVENT_BYTES {
+                        return Err("helper event stream exceeds bound".into());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("read helper events: {e}")),
+            }
+        }
+        String::from_utf8(text).map_err(|_| "helper event stream is not valid UTF-8".into())
     }
 
-    fn write_secret(fd: i32, secret: &Secret) -> Result<(), String> {
+    /// SO_PEERCRED uid of the connected peer (Linux/Android;
+    /// fail closed elsewhere, mirroring the helper).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn peer_uid(stream: &UnixStream) -> Result<u32, String> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct UCred {
+            pid: i32,
+            uid: u32,
+            gid: u32,
+        }
+        extern "C" {
+            fn getsockopt(
+                fd: i32,
+                level: i32,
+                optname: i32,
+                optval: *mut std::ffi::c_void,
+                optlen: *mut u32,
+            ) -> i32;
+        }
+        const SOL_SOCKET: i32 = 1;
+        const SO_PEERCRED: i32 = 17;
+        let mut cred = UCred::default();
+        let mut len = std::mem::size_of::<UCred>() as u32;
+        // SAFETY: cred/len are valid out-params; the fd is
+        // the connected stream's own descriptor.
+        let rc = unsafe {
+            getsockopt(
+                stream.as_raw_fd(),
+                SOL_SOCKET,
+                SO_PEERCRED,
+                &mut cred as *mut UCred as *mut std::ffi::c_void,
+                &mut len,
+            )
+        };
+        if rc != 0 || len as usize != std::mem::size_of::<UCred>() {
+            return Err(format!(
+                "reading peer credentials: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(cred.uid)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn peer_uid(_stream: &UnixStream) -> Result<u32, String> {
+        Err("peer credentials (SO_PEERCRED) unavailable on this platform; refusing".into())
+    }
+
+    /// Write the secret + newline to the pipe, bounded by
+    /// the deadline via poll on a non-blocking write end.
+    /// The write copy is zeroed (and black-boxed so the
+    /// zeroing is not optimised away) on every path.
+    fn write_secret(
+        write_end: &std::fs::File,
+        secret: &Secret,
+        deadline: Instant,
+    ) -> std::io::Result<()> {
+        let fd = write_end.as_raw_fd();
+        // SAFETY: fcntl F_GETFL/F_SETFL on our own pipe fd.
+        // O_NONBLOCK is per open-file-description, so the
+        // child's read end is unaffected.
+        unsafe {
+            let flags = libc_fcntl(fd, 3); // F_GETFL
+            if flags >= 0 {
+                libc_fcntl(fd, 4, flags | O_NONBLOCK); // F_SETFL
+            }
+        }
         let mut bytes = secret.expose().to_vec();
         bytes.push(b'\n');
-        // SAFETY: fd is our pipe write end; write(2) on it
-        // with a bounded buffer. Loop over partial writes.
-        let mut written = 0;
+        let mut written = 0usize;
+        let mut result = Ok(());
         while written < bytes.len() {
-            let n = unsafe { libc_write(fd, bytes[written..].as_ptr(), bytes.len() - written) };
-            if n <= 0 {
-                for b in &mut bytes {
-                    *b = 0;
-                }
-                return Err(format!(
-                    "write secret to helper: {}",
-                    std::io::Error::last_os_error()
+            if deadline_passed(deadline) {
+                result = Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out writing secret to helper",
                 ));
+                break;
             }
-            written += n as usize;
+            let mut pfd = PollFd {
+                fd,
+                events: 0x4, // POLLOUT
+                revents: 0,
+            };
+            let timeout_ms = remaining(deadline).as_millis().min(i32::MAX as u128) as i32;
+            // SAFETY: pfd is a valid pollfd for our pipe fd.
+            let rc = unsafe { libc_poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                result = Err(e);
+                break;
+            }
+            if rc == 0 {
+                result = Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out writing secret to helper",
+                ));
+                break;
+            }
+            match (&*write_end).write(&bytes[written..]) {
+                Ok(0) => {
+                    result = Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "secret pipe write returned zero",
+                    ));
+                    break;
+                }
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
         }
         for b in &mut bytes {
             *b = 0;
         }
-        Ok(())
-    }
-
-    extern "C" {
-        #[link_name = "write"]
-        fn libc_write(fd: i32, buf: *const u8, count: usize) -> isize;
+        std::hint::black_box(&bytes);
+        result
     }
 }
 
@@ -577,10 +1143,7 @@ mod tests {
 
     #[test]
     fn plan_argv_never_carries_secret_material() {
-        let mut inv = HelperInvocation::new(
-            HelperMode::Execute,
-            PathBuf::from("/usr/libexec/crabbyfiles/crabby-installer-helper"),
-        );
+        let mut inv = HelperInvocation::new(HelperMode::Execute, PathBuf::from(POLICY_HELPER_PATH));
         inv.audit_log = Some(PathBuf::from("/var/log/crabby-helper.log"));
         inv.secret = Some(Secret::from_bytes(b"hunter2".to_vec()).unwrap());
         let argv = plan_argv(
@@ -590,8 +1153,8 @@ mod tests {
         assert_eq!(
             argv,
             vec![
-                "pkexec",
-                "/usr/libexec/crabbyfiles/crabby-installer-helper",
+                "/usr/bin/pkexec",
+                "/usr/local/bin/crabby-installer-helper",
                 "--execute",
                 "--socket",
                 "/run/user/1000/crabby-helper-1-0/helper.sock",
@@ -605,7 +1168,7 @@ mod tests {
         inv.use_pkexec = false;
         inv.secret = None;
         let argv = plan_argv(&inv, Path::new("/tmp/x/helper.sock"));
-        assert_eq!(argv[0], "/usr/libexec/crabbyfiles/crabby-installer-helper");
+        assert_eq!(argv[0], "/usr/local/bin/crabby-installer-helper");
         assert!(!argv.iter().any(|a| a == "--secret-fd"));
     }
 
@@ -626,6 +1189,104 @@ mod tests {
     }
 
     #[test]
+    fn event_values_restricted_and_errors_do_not_echo() {
+        // Legit alphabet: device path, digest, percent, code.
+        assert!(parse_events(
+            "event=validated digest=abc123 target=/dev/nvme0n1\nevent=job_done job=mount percent=40\n"
+        )
+        .is_ok());
+        for bad in [
+            "event=refused code=a;b\n",
+            "event=refused code=a|b\n",
+            "event=refused code=$(id)\n",
+            "event=refused code=a'b\n",
+            "event=refused code=\n",
+            "event=refused code=a code=b\n",
+        ] {
+            let err = parse_events(bad).unwrap_err();
+            assert!(!err.contains("code="), "error echoes raw line: {err}");
+            assert!(!err.contains("$(id)"), "error echoes raw line: {err}");
+        }
+    }
+
+    #[test]
+    fn verdict_binding_mode_digest_target_exit() {
+        let req = request(false);
+        let digest = &req.approved_digest;
+        let device = &req.typed_device;
+        let bound = |text: &str, exit: Option<i32>, mode: HelperMode| {
+            outcome_from_events_bound(parse_events(text).unwrap(), exit, mode, digest, device)
+        };
+        // Validate success with matching validated event.
+        let ok = format!(
+            "event=validated digest={digest} target={device}\nevent=finished verdict=validated\n"
+        );
+        assert!(bound(&ok, Some(0), HelperMode::Validate).is_ok());
+        // Same stream is not an execute success.
+        assert!(bound(&ok, Some(0), HelperMode::Execute).is_err());
+        // Execute success verdicts, bound to digest/target.
+        for verdict in ["executed", "sandbox-executed"] {
+            let text = format!(
+                "event=validated digest={digest} target={device}\nevent=finished verdict={verdict}\n"
+            );
+            assert!(
+                bound(&text, Some(0), HelperMode::Execute).is_ok(),
+                "{verdict}"
+            );
+            // Success requires exit 0.
+            assert!(bound(&text, Some(1), HelperMode::Execute).is_err());
+            assert!(bound(&text, None, HelperMode::Execute).is_err());
+        }
+        // Success without a validated event refuses.
+        assert!(bound(
+            "event=finished verdict=validated\n",
+            Some(0),
+            HelperMode::Validate
+        )
+        .is_err());
+        // Validated a different digest/target refuses, even
+        // under a refused verdict.
+        let wrong = format!(
+            "event=validated digest={} target={device}\nevent=finished verdict=validated\n",
+            "a".repeat(64)
+        );
+        assert!(bound(&wrong, Some(0), HelperMode::Validate).is_err());
+        let wrong_target = format!(
+            "event=validated digest={digest} target=/dev/sdz\nevent=refused code=qemu-gate\nevent=finished verdict=refused\n"
+        );
+        assert!(bound(&wrong_target, Some(1), HelperMode::Execute).is_err());
+        // Gate refusal after validating our plan is honest.
+        let refused = format!(
+            "event=validated digest={digest} target={device}\nevent=refused code=qemu-gate\nevent=finished verdict=refused\n"
+        );
+        let outcome = bound(&refused, Some(1), HelperMode::Execute).unwrap();
+        assert!(outcome.refused());
+        // Refused without codes, unknown verdict, events
+        // after finished, and double verdicts all refuse.
+        assert!(bound(
+            "event=finished verdict=refused\n",
+            Some(1),
+            HelperMode::Execute
+        )
+        .is_err());
+        assert!(bound(
+            "event=finished verdict=banana\n",
+            Some(0),
+            HelperMode::Validate
+        )
+        .is_err());
+        let trailing = format!("{ok}event=job_started job=mount\n");
+        assert!(bound(&trailing, Some(0), HelperMode::Validate).is_err());
+        let double = format!("{ok}event=finished verdict=validated\n");
+        assert!(bound(&double, Some(0), HelperMode::Validate).is_err());
+        // Success alongside refusal codes refuses.
+        let mixed = format!(
+            "event=validated digest={digest} target={device}\nevent=refused code=qemu-gate\nevent=finished verdict=validated\n"
+        );
+        assert!(bound(&mixed, Some(0), HelperMode::Validate).is_err());
+    }
+
+    #[test]
     fn relative_helper_path_refused() {
         let inv = HelperInvocation::new(
             HelperMode::Validate,
@@ -633,5 +1294,168 @@ mod tests {
         );
         let err = invoke(&request(false), inv).unwrap_err();
         assert!(err.contains("not absolute"), "{err}");
+    }
+
+    #[test]
+    fn relative_audit_log_refused() {
+        let mut inv =
+            HelperInvocation::new(HelperMode::Validate, PathBuf::from(POLICY_HELPER_PATH));
+        inv.audit_log = Some(PathBuf::from("helper.log"));
+        let err = invoke(&request(false), inv).unwrap_err();
+        assert!(err.contains("audit log"), "{err}");
+    }
+
+    #[cfg(unix)]
+    mod unix_tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn temp_parent(tag: &str, mode: u32) -> PathBuf {
+            let dir = std::env::temp_dir()
+                .join(format!("crabby-client-unit-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            dir
+        }
+
+        fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        fn direct_inv(helper: PathBuf, parent: &Path) -> HelperInvocation {
+            let mut inv = HelperInvocation::new(HelperMode::Validate, helper);
+            inv.use_pkexec = false;
+            inv.socket_parent = Some(parent.to_path_buf());
+            inv.timeout = Duration::from_secs(10);
+            inv
+        }
+
+        #[test]
+        fn pkexec_mode_refuses_writable_helper() {
+            // Group/world-writable helper must never reach
+            // pkexec, env-override style paths included.
+            let dir = temp_parent("writable-helper", 0o700);
+            let helper = write_script(&dir, "helper", "#!/bin/sh\nexit 0\n");
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let mut inv = HelperInvocation::new(HelperMode::Validate, helper);
+            inv.socket_parent = Some(dir.clone());
+            let err = invoke(&request(false), inv).unwrap_err();
+            assert!(err.contains("writable"), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn socket_parent_must_be_absolute_and_not_writable() {
+            let dir = temp_parent("parent", 0o700);
+            let helper = write_script(&dir, "helper", "#!/bin/sh\nexit 0\n");
+            let mut inv = direct_inv(helper.clone(), Path::new("relative/parent"));
+            inv.timeout = Duration::from_secs(2);
+            let err = invoke(&request(false), inv).unwrap_err();
+            assert!(err.contains("not absolute"), "{err}");
+
+            let open = temp_parent("parent-open", 0o777);
+            let inv = direct_inv(helper, &open);
+            let err = invoke(&request(false), inv).unwrap_err();
+            assert!(err.contains("writable"), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&open);
+        }
+
+        #[test]
+        fn hung_helper_is_killed_reaped_and_dir_cleaned() {
+            if !Path::new("/usr/bin/python3").exists() {
+                return;
+            }
+            let dir = temp_parent("hung", 0o700);
+            let pid_file = dir.join("pid");
+            let script = format!(
+                "#!/usr/bin/python3\nimport os, time\nopen({pid:?}, 'w').write(str(os.getpid()))\ntime.sleep(30)\n",
+                pid = pid_file.display().to_string()
+            );
+            let helper = write_script(&dir, "helper", &script);
+            let mut inv = direct_inv(helper, &dir);
+            inv.timeout = Duration::from_millis(400);
+            let err = invoke(&request(false), inv).unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+            let pid: i32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // Reaped: no live process, no zombie entry.
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "helper {pid} still exists after timeout"
+            );
+            // Only our own files remain; private dir removed.
+            let names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                !names.iter().any(|n| n.starts_with("crabby-helper-")),
+                "{names:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn early_refusal_and_stderr_flood_still_yield_verdict() {
+            if !Path::new("/usr/bin/python3").exists() {
+                return;
+            }
+            let dir = temp_parent("flood", 0o700);
+            let req = request(true);
+            // Fake helper: accept, flood stderr well past a
+            // pipe buffer, refuse without reading the secret
+            // (client secret write hits EPIPE or the buffer;
+            // either way the verdict must surface).
+            let script = format!(
+                "#!/usr/bin/python3\n\
+                 import socket, sys\n\
+                 path = sys.argv[sys.argv.index('--socket') + 1]\n\
+                 srv = socket.socket(socket.AF_UNIX)\n\
+                 srv.bind(path)\n\
+                 srv.listen(1)\n\
+                 conn, _ = srv.accept()\n\
+                 conn.recv(65536)\n\
+                 sys.stderr.write('x' * 200000)\n\
+                 sys.stderr.flush()\n\
+                 conn.sendall(b'event=request_received\\n"
+            ) + &format!(
+                "event=validated digest={} target={}\\n",
+                req.approved_digest, req.typed_device
+            ) + "event=refused code=qemu-gate\\n\
+                 event=finished verdict=refused\\n')\n\
+                 conn.close()\n";
+            let helper = write_script(&dir, "helper", &script);
+            let mut inv = direct_inv(helper, &dir);
+            inv.mode = HelperMode::Execute;
+            inv.secret = Some(Secret::from_bytes(b"correct horse battery".to_vec()).unwrap());
+            let outcome = invoke(&req, inv).unwrap();
+            assert!(outcome.refused(), "{outcome:?}");
+            assert_eq!(outcome.refusal_codes, vec!["qemu-gate"]);
+            assert!(!format!("{outcome:?}").contains("correct horse"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn helper_exiting_before_socket_errors_with_stderr_tail() {
+            let dir = temp_parent("early-exit", 0o700);
+            let helper = write_script(
+                &dir,
+                "helper",
+                "#!/bin/sh\necho 'boom detail' >&2\nexit 3\n",
+            );
+            let inv = direct_inv(helper, &dir);
+            let err = invoke(&request(false), inv).unwrap_err();
+            assert!(err.contains("before accepting"), "{err}");
+            assert!(err.contains("boom detail"), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

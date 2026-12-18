@@ -42,7 +42,17 @@ real records + detail-panel drill row in the GUI; unsigned
 local evidence, bus registration still owed),
 confirmation-gated agent
 verbs (`backup.*`, 17 on the bus) with separate overwrite /
-prune / job-management grants.
+prune / job-management grants. Leap-16: repair execution
+(`integrity::execute_repair`, CLI `--repair-plan` /
+`--repair-execute <job>:<snapshot>`): lock-held, fresh-plan
+intersection only (stale/fabricated actions skipped), donor
+bytes re-hashed at copy time, legacy files rewritten
+atomically, damaged chunked files healed by restoring
+missing/corrupt chunks into the job chunk store from verified
+donor bytes (healing every snapshot sharing the chunk),
+empty dirs/symlinks recreated (Unix), unlisted content never
+deleted, post-repair verify in the report; exit 1 when not
+fully repaired. GUI/agent wiring still owed.
 
 Honest limits / not yet:
 

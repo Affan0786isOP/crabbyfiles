@@ -5385,6 +5385,15 @@ pub struct Args {
     pub drill_sample_failed: Option<u64>,
     pub drill_duration_secs: Option<u64>,
     pub drill_finished: Option<u64>,
+    /// `--repair-plan <job-id>:<snapshot-id>`: print the
+    /// snapshot repair plan (Leap-16); writes nothing, exit 1
+    /// when damage is unrecoverable.
+    pub repair_plan: Option<String>,
+    /// `--repair-execute <job-id>:<snapshot-id>`: execute the
+    /// repair plan (lock-held, fresh-plan intersection, donor
+    /// bytes re-hashed, post-repair verify); exit 1 when the
+    /// snapshot is still not fully repaired.
+    pub repair_execute: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5599,6 +5608,16 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 }
                 a.restore_policy = Some(v);
             }
+            "--repair-plan" => {
+                a.repair_plan = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--repair-plan needs <job-id>:<snapshot-id>".into())
+                })?);
+            }
+            "--repair-execute" => {
+                a.repair_execute = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--repair-execute needs <job-id>:<snapshot-id>".into())
+                })?);
+            }
             "--drill-plan" => {
                 a.drill_plan =
                     Some(it.next().ok_or_else(|| {
@@ -5809,6 +5828,17 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    file history, point-in-time state with a
                    restore-to-time plan vs the latest snapshot, and
                    a quota forecast. Read-only; restores nothing
+  --repair-plan <job-id>:<snapshot-id>
+                   Print the snapshot repair plan: files repairable
+                   from hash-verified sibling donors, unrecoverable
+                   files, unlisted content (never deleted). Writes
+                   nothing; exit 1 when damage is unrecoverable
+  --repair-execute <job-id>:<snapshot-id>
+                   Execute the repair: lock-held, re-planned fresh,
+                   donor bytes re-hashed at copy time, chunk-store
+                   healing for chunked files, empty dirs/symlinks
+                   recreated, post-repair verify; exit 1 when not
+                   fully repaired
   --drill-plan <id> [--drill-policy <file>]
                    Print the job's restore-drill plan: cadence
                    from recorded drill history, the rotation-
