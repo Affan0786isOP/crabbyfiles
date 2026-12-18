@@ -441,6 +441,24 @@ impl PrefixRegistry {
         Some(self.prefixes.remove(pos))
     }
 
+    /// The entry owning `path`, matched by exact spelling or by
+    /// canonical path when both sides resolve — a prefix deleted
+    /// via a differently-spelled path (`.`/`..` components, a
+    /// symlinked ancestor spelling) must still find its registry
+    /// entry so the entry does not orphan. Resolve this *before*
+    /// deleting: afterwards the path no longer canonicalizes.
+    pub fn get_by_path(&self, path: &Path) -> Option<&ManagedPrefix> {
+        if let Some(p) = self.prefixes.iter().find(|p| p.path == path) {
+            return Some(p);
+        }
+        let canonical = std::fs::canonicalize(path).ok()?;
+        self.prefixes.iter().find(|p| {
+            std::fs::canonicalize(&p.path)
+                .map(|c| c == canonical)
+                .unwrap_or(false)
+        })
+    }
+
     pub fn mark_used(&mut self, id: &str, at_unix: i64) -> bool {
         match self.prefixes.iter_mut().find(|p| p.id == id) {
             Some(p) => {
@@ -1793,6 +1811,44 @@ mod tests {
             assert!(errs.iter().any(|e| e.contains("symlink")), "{errs:?}");
             assert!(real.join("drive_c").exists());
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn registry_get_by_path_matches_spelling_and_canonical() {
+        let home = fixture_dir("prefix-registry-by-path");
+        let pfx = home.join("game-pfx");
+        make_wine_prefix(&pfx, true);
+        let mut registry = PrefixRegistry::new();
+        registry
+            .add(ManagedPrefix {
+                id: "game".into(),
+                name: "Game".into(),
+                path: pfx.clone(),
+                kind: PrefixKind::Wine,
+                arch: PrefixArch::Win64,
+                runtime_id: None,
+                created_unix: 0,
+                last_used_unix: None,
+            })
+            .unwrap();
+        // Exact spelling.
+        assert_eq!(
+            registry.get_by_path(&pfx).map(|p| p.id.as_str()),
+            Some("game")
+        );
+        // Differently-spelled path to the same directory resolves
+        // through canonicalization.
+        let dotted = home.join(".").join("game-pfx");
+        assert_eq!(
+            registry.get_by_path(&dotted).map(|p| p.id.as_str()),
+            Some("game")
+        );
+        // A different directory and a missing path match nothing.
+        let other = home.join("other-pfx");
+        make_wine_prefix(&other, true);
+        assert!(registry.get_by_path(&other).is_none());
+        assert!(registry.get_by_path(&home.join("gone")).is_none());
         let _ = std::fs::remove_dir_all(&home);
     }
 
