@@ -824,7 +824,11 @@ def test_workflow_wiring():
                 "crates/ui/src/plugin.rs",
                 "crates/ui/src/plugin_wasm.rs",
                 # check-brand.py pins brand size/inventory claims.
-                "brand/**"]
+                "brand/**",
+                # smoke pin: scripts + ci.yml invocation vs
+                # settings.rs keys/env; all sides trigger.
+                ".github/scripts/**", ".github/workflows/ci.yml",
+                "crates/app/src/settings.rs"]
     for path in required:
         check(f'"{path}"' in wf, f"packaging path filter covers {path}")
     check("validate-iss.py" in wf and
@@ -1086,6 +1090,83 @@ def test_gitattributes(tmp):
           "gitattributes pin passes marked binary type")
 
 
+def smoke_problems(scripts, settings_text, app_cargo_text, ci_text):
+    """CI GUI smoke scripts hardcode a contract with the app: the
+    settings env var, the settings keys they seed (skip the
+    migration wizard, hide nearby), and the binary name. A rename
+    on either side silently breaks smoke -- the wizard modal eats
+    synthetic clicks, nearby stays visible, pgrep counts nothing.
+    Pin scripts + ci.yml invocation to settings.rs/Cargo."""
+    problems = []
+    m = re.search(r'\[package\][^\[]*?^name\s*=\s*"([^"]+)"',
+                  app_cargo_text, re.M | re.S)
+    pkg = m.group(1) if m else None
+    if not pkg:
+        return ["crates/app/Cargo.toml package name not found"]
+    for name, text in sorted(scripts.items()):
+        if f".github/scripts/{name}" not in ci_text:
+            problems.append(f"ci.yml does not invoke {name}")
+        for var in sorted(set(re.findall(r"CRABBY_[A-Z_]+", text))):
+            if f'"{var}"' not in settings_text:
+                problems.append(
+                    f"{name}: env {var} not read in settings.rs")
+        # Seeded settings: [section] then key = value, in printf /
+        # Set-Content literals (escapes differ per shell).
+        for sec, key, val in re.findall(
+                r"\[(\w+)\](?:\\n|`n|\n)\s*(\w+)\s*=\s*"
+                r"(true|false|\"[^\"]*\")", text):
+            if f'"{sec}.{key}"' not in settings_text:
+                problems.append(
+                    f"{name}: settings key {sec}.{key} "
+                    "not in settings.rs")
+            elif val.startswith('"') and val not in settings_text:
+                problems.append(
+                    f"{name}: {sec}.{key} value {val} "
+                    "not a settings.rs id")
+        for exe in re.findall(r"target/release/([\w-]+)(?:\.exe)?",
+                              text):
+            if exe != pkg:
+                problems.append(
+                    f"{name}: exe {exe} != package {pkg}")
+        for proc in re.findall(
+                r"(?:pgrep -x|Get-Process) ([\w-]+)", text):
+            if proc != pkg:
+                problems.append(
+                    f"{name}: process {proc} != package {pkg}")
+    for exe in re.findall(
+            r"\.github/scripts/[\w.-]+ (?:-Exe )?"
+            r"target/release/([\w-]+)(?:\.exe)?", ci_text):
+        if exe != pkg:
+            problems.append(f"ci.yml: smoke exe {exe} != {pkg}")
+    return problems
+
+
+def test_smoke_scripts():
+    scripts = {p.name: p.read_text() for p in
+               sorted((ROOT / ".github/scripts").glob("*smoke*"))}
+    check(len(scripts) == 2,
+          f"two GUI smoke scripts (got {sorted(scripts)})")
+    settings = (ROOT / "crates/app/src/settings.rs").read_text()
+    cargo = (ROOT / "crates/app/Cargo.toml").read_text()
+    ci = (ROOT / ".github/workflows/ci.yml").read_text()
+    problems = smoke_problems(scripts, settings, cargo, ci)
+    check(not problems,
+          "smoke scripts pinned to settings.rs/Cargo/ci.yml"
+          + (f" ({'; '.join(problems)})" if problems else ""))
+    # The guard itself: renamed key/env/exe on the app side fails.
+    drifted = settings.replace('"migration.wizard_done"',
+                               '"migration.wizard_complete"') \
+                      .replace('"CRABBY_SETTINGS_FILE"',
+                               '"CRABBY_PROFILE_FILE"')
+    fixture = smoke_problems(
+        scripts, drifted,
+        cargo.replace('name = "crabbyfiles"',
+                      'name = "crabby-files"', 1), ci)
+    check(len(fixture) >= 5,
+          "smoke pin catches renamed key/env/package "
+          f"(got {len(fixture)} problems)")
+
+
 def main():
     rows = catalog()
     check(len(rows) == 40, f"catalog has 40 rows (got {len(rows)})")
@@ -1097,6 +1178,7 @@ def main():
         test_workflow_actions()
         test_gitignore_secrets()
         test_gitattributes(tmp)
+        test_smoke_scripts()
         test_linux(rows, tmp)
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)
