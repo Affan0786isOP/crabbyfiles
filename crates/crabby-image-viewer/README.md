@@ -4,10 +4,14 @@ Standalone photo viewer on the Crabby UI engine (own
 platform/render/text/theme crates, pure Rust, no frameworks,
 no webview). Gallery/filmstrip, recent-photos reopening from the empty state
 (persisted, pruned when files vanish; `--recent` lists them),
-zoom/pan/rotate, animated GIF/WebP
+zoom/pan/rotate, A/B compare (`C` pins a photo, canvas
+splits pinned|current), animated GIF/WebP
 playback (authored delays and loop counts honoured, `P`
-pauses/replays, canvas chip + Info rows), EXIF info
-panel, slideshow, an Albums surface (folder/month/favorites/
+pauses/replays, `;`/`'` step frames, canvas chip + Info
+rows), EXIF + XMP (title/description/keywords/rating/label
+from JPEG APP1, PNG iTXt, WebP) info panel with aggregate
+analysis (dominant palette + swatches, sharpness, exposure,
+dHash/aHash duplicate hashes — `src/analysis.rs`), slideshow, an Albums surface (folder/month/favorites/
 top-rated/user groupings over a ratings/tags/favorites library
 model, with a search/filter/sort control bar — text, favorites,
 minimum stars, tag, five sort orders — and Info-panel curation:
@@ -17,7 +21,7 @@ photo folder (atomic write, planted symlinks refused,
 bounded read; demo curation is in-memory and labelled),
 and a non-destructive editor (crop aspect presets, rotate/flip,
 straighten, exposure/brightness/contrast/highlights/shadows/
-saturation/temperature/tint/vignette sliders, histogram with
+saturation/temperature/tint/vignette/blacks/whites sliders, histogram with
 clipping readout, auto-enhance, labeled undo/redo, before/after
 compare). EXIF orientation (all 8 values, incl. mirrored) is
 applied to the displayed image and thumbnails — portrait phone
@@ -33,8 +37,13 @@ samples), RGB, palette and CMYK, alpha from extra samples.
 QOI and TGA photos open too (own decoders, `src/formats.rs`:
 QOI full op stream; TGA colormapped/truecolor/grayscale + RLE,
 all origins; SVG joins the gallery scan since the engine
-decodes it), and QOI joins PNG/JPEG/PPM/BMP as a lossless
-export format. Embedded ICC profiles (PNG iCCP, JPEG APP2,
+decodes it), as do ICO/CUR icons (largest entry, PNG or
+DIB 1/4/8/24/32bpp + AND mask), Netpbm PAM (P7, up to
+16-bit), PFM float maps (clamped to 0..=1, no tone mapping)
+and farbfeld. QOI joins PNG/JPEG/PPM/BMP as a lossless
+export format. Theme/sort/export defaults and the Info
+panel state persist in `image-viewer-prefs.txt`
+(`--theme`/env still win). Embedded ICC profiles (PNG iCCP, JPEG APP2,
 WebP ICCP, TIFF 34675) are colour-managed: matrix/TRC profiles
 convert to sRGB for display (canvas, thumbnails, animation
 frames and exports agree), sRGB passes through, A2B0 LUT
@@ -44,8 +53,10 @@ mAB/mBA/non-RGB profiles are named in Info and left
 unconverted; QOI-linear converts too. AVIF/HEIC are not
 decoded (no AV1/HEVC decoder): the gallery never lists them
 and an explicit open is a named refusal. Chrome labels are
-localized en/fr/de/es (`--locale`, `CRABBY_VIEWER_LOCALE`);
-status/panel prose remains English. Multi-page files page through every IFD with `[` / `]`
+localized en/fr/de/es, 48 keys (`--locale`,
+`CRABBY_VIEWER_LOCALE`): toolbar, panels, status hints,
+empty/error and compare labels; long status prose with
+embedded counts remains English. Multi-page files page through every IFD with `[` / `]`
 (clamped, canvas chip + Pages row in Info, `--info` lists
 every page); thumbnails and edit sidecars stay on page 0, and
 EXIF orientation is honoured on page 0 only. BigTIFF,
@@ -74,10 +85,14 @@ MCP/network transport). Default grant is read-only gallery
 metadata and view state. EXIF needs the separate
 `can_read_exif` grant (audited, field values never in audit
 details), and GPS coordinates additionally need
-`can_read_location`. Control is navigation/view state only;
-rotation never writes the file. No delete/rename/edit/
-clipboard/wallpaper/pixel-read verbs — see `actions()` for
-the full catalog.
+`can_read_location`. `health` (counts/flags only) and `search_images` (metadata
+tokens) are plain reads; `read_metadata` (XMP) and
+`analyze_image` (aggregate palette/sharpness/hashes, never
+pixels) share the EXIF grant and audit trail, as does
+`read_color_profile` on the bus. Control is navigation/view
+state plus the always-confirm rename/edit/copy verbs;
+rotation never writes the file. No delete/wallpaper/
+pixel-read verbs — see `actions()` for the full catalog.
 
 ## Listing long description (apps/viewer/app.toml)
 
@@ -85,6 +100,8 @@ Crabby Viewer opens photos fast and keeps them honest: gallery
 and albums over your folders, zoom/pan/rotate, EXIF and ICC
 colour management (matrix/TRC and A2B0 LUT profiles converted
 to sRGB), animated GIF/WebP/APNG, multi-page TIFF,
-QOI/TGA/SVG, non-destructive edits with sidecar undo,
-slideshow, recents, and Light/Dark/Glass themes. Pure Rust on
+QOI/TGA/SVG/ICO/PAM/PFM/farbfeld, XMP metadata, palette/
+sharpness analysis, A/B compare, non-destructive edits with
+sidecar undo, slideshow, recents, remembered preferences,
+and Light/Dark/Glass themes. Pure Rust on
 the Crabby engine — no frameworks, no webview, no telemetry.
