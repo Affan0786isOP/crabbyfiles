@@ -1740,3 +1740,19 @@ app, the testing still owed before the app can be called done.
       inbox, suffix-only resend, stale/active-state
       operator clearing); socket/socketpair evidence only
       so far
+- [x] Guest protocol malformed-frame + hostile-sequence
+      audit (2026-12-18, glint): deterministic mutation corpus
+      over the frame codec (~68k cases: every truncation,
+      byte flips, length lies incl. oversize refused from the
+      header, unknown kinds 0/19-255, inner field lies,
+      stream cap boundary 65536/65537; canonical re-encode
+      invariant) + session-validator hostile sequences and
+      48k-step seeded fuzz (caps escalation, transfer verb
+      abuse both directions, concurrency/window caps,
+      post-shutdown refusals). Holes fixed: `accept` re-runs
+      codec structural validation for constructed messages,
+      empty drag-drop offer refused on the wire,
+      `note_file_offer_sent` requires Ready,
+      double `note_file_complete_sent` refused; compat 281
+      lib + 12 + 12 audit tests. Fixture evidence only; live
+      guest proof stays owed above
