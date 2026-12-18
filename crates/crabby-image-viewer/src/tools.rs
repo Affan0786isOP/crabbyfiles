@@ -43,6 +43,25 @@ pub const MAX_AHASH_DISTANCE: u32 = 12;
 /// Cap on photos one scan/export touches (gallery cap is the
 /// same order; this bounds decode work per action).
 pub const MAX_TOOL_PHOTOS: usize = 2000;
+/// Aggregate input-byte budget for one duplicate scan: the
+/// per-file cap alone would let 2000 crafted 512 MiB files be
+/// read and hashed in one agent/GUI action. Past the budget the
+/// remaining photos are skipped and reported, never silently.
+pub const MAX_SCAN_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Aggregate decoded-pixel budget for one duplicate scan
+/// (analysis is per-pixel work; 2000 photos at the 100 Mpx
+/// decoder cap would be 200 Gpx of it).
+pub const MAX_SCAN_TOTAL_PIXELS: u64 = 2_000_000_000;
+/// Aggregate written-byte budget for one batch export, so a
+/// confirmed export cannot fill the disk with 2000 full-size
+/// re-encodes. Past it, remaining photos fail by name.
+pub const MAX_EXPORT_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Contact-sheet pixel cap: at the fixed cell size, 2000
+/// entries in 2 columns would compose a ~190 Mpx (760 MB)
+/// sheet. Entries past the cap are truncated from the sheet.
+pub const MAX_SHEET_PIXELS: u64 = 64 * 1024 * 1024;
+/// Dismissed-group signature cap (matches the sidecar parser).
+pub const MAX_DISMISSED_GROUPS: usize = 10_000;
 
 /// FNV-1a 64-bit. Grouping aid only, not cryptographic.
 pub fn fnv1a64(data: &[u8]) -> u64 {
@@ -178,6 +197,9 @@ fn near_match(a: &PhotoFacts, b: &PhotoFacts, max_distance: u32) -> bool {
 /// Group duplicate photos (union-find over exact + near
 /// matches). Only groups of 2+ return, ordered by first member.
 pub fn find_duplicate_groups(facts: &[PhotoFacts], max_distance: u32) -> Vec<DuplicateGroup> {
+    // Pairwise grouping is O(n^2); bound it at the tool cap even
+    // for direct callers (scan_paths already caps its input).
+    let facts = &facts[..facts.len().min(MAX_TOOL_PHOTOS)];
     let n = facts.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -291,7 +313,7 @@ impl DismissedGroups {
                     signatures.insert(sig.to_ascii_lowercase());
                 }
             }
-            if signatures.len() >= 10_000 {
+            if signatures.len() >= MAX_DISMISSED_GROUPS {
                 break;
             }
         }
@@ -299,9 +321,13 @@ impl DismissedGroups {
     }
 
     pub fn load(path: &Path) -> Self {
-        safeio::read_text_bounded(path, safeio::MAX_PREFS_BYTES, "duplicates sidecar")
-            .map(|t| Self::from_text(&t))
-            .unwrap_or_default()
+        safeio::read_text_bounded_nofollow(
+            path,
+            safeio::MAX_LIBRARY_SIDECAR_BYTES,
+            "duplicates sidecar",
+        )
+        .map(|t| Self::from_text(&t))
+        .unwrap_or_default()
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -309,7 +335,11 @@ impl DismissedGroups {
     }
 
     pub fn dismiss(&mut self, names: &[String]) {
-        self.signatures.insert(group_signature(names));
+        // Bounded so the serialized sidecar stays loadable; at
+        // the cap new dismissals simply do not persist.
+        if self.signatures.len() < MAX_DISMISSED_GROUPS {
+            self.signatures.insert(group_signature(names));
+        }
     }
 
     pub fn is_dismissed(&self, names: &[String]) -> bool {
@@ -439,7 +469,7 @@ pub fn load_for_export(path: &Path) -> Result<Image, String> {
         _ => img,
     };
     let sidecar = format!("{}.crabbyedit", path.display());
-    if let Ok(text) = safeio::read_text_bounded(
+    if let Ok(text) = safeio::read_text_bounded_nofollow(
         Path::new(&sidecar),
         safeio::MAX_EDIT_SIDECAR_BYTES,
         "edit sidecar",
@@ -504,9 +534,31 @@ impl DuplicateScan {
 
 pub fn scan_paths(paths: &[PathBuf], max_distance: u32) -> DuplicateScan {
     let mut scan = DuplicateScan::default();
+    let total = paths.len().min(MAX_TOOL_PHOTOS);
+    let (mut bytes_seen, mut pixels_seen) = (0u64, 0u64);
     for (index, path) in paths.iter().take(MAX_TOOL_PHOTOS).enumerate() {
+        // Pre-check the aggregate byte budget from metadata so
+        // an over-budget file is not even read; the pixel budget
+        // is checked on the decoded facts (one photo of overshoot
+        // at most, itself decoder-capped).
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if bytes_seen.saturating_add(size) > MAX_SCAN_TOTAL_BYTES
+            || pixels_seen > MAX_SCAN_TOTAL_PIXELS
+        {
+            scan.failures.push(format!(
+                "scan budget exceeded: {} photo(s) skipped (aggregate {} GiB / {} Gpx cap)",
+                total - index,
+                MAX_SCAN_TOTAL_BYTES / (1024 * 1024 * 1024),
+                MAX_SCAN_TOTAL_PIXELS / 1_000_000_000
+            ));
+            break;
+        }
         match facts_for_path(index, path) {
-            Ok(f) => scan.facts.push(f),
+            Ok(f) => {
+                bytes_seen = bytes_seen.saturating_add(f.bytes);
+                pixels_seen = pixels_seen.saturating_add(f.pixels());
+                scan.facts.push(f);
+            }
             Err(e) => scan.failures.push(e),
         }
     }
@@ -518,7 +570,8 @@ pub fn scan_paths(paths: &[PathBuf], max_distance: u32) -> DuplicateScan {
 /// A planted symlink at that name is refused, never followed.
 pub fn ensure_export_dir(base: &Path) -> std::io::Result<PathBuf> {
     let dir = base.join("crabby-export");
-    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+    let verify = |dir: &Path| -> std::io::Result<PathBuf> {
+        let meta = std::fs::symlink_metadata(dir)?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -528,10 +581,22 @@ pub fn ensure_export_dir(base: &Path) -> std::io::Result<PathBuf> {
                 ),
             ));
         }
-        return Ok(dir);
+        Ok(dir.to_path_buf())
+    };
+    // create_dir (not _all) so a symlink planted between the
+    // check and the create surfaces as AlreadyExists and is
+    // then refused by verify, never followed.
+    match std::fs::create_dir(&dir) {
+        Ok(()) => verify(&dir),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => verify(&dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Base itself is missing (demo/CLI path): create the
+            // chain, then verify the final component is real.
+            std::fs::create_dir_all(&dir)?;
+            verify(&dir)
+        }
+        Err(e) => Err(e),
     }
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
 }
 
 fn sanitize_stem(name: &str) -> String {
@@ -566,6 +631,16 @@ pub fn export_batch(
     out_dir: &Path,
     settings: &BatchSettings,
 ) -> BatchReport {
+    let mut written_total = 0u64;
+    export_batch_budgeted(entries, out_dir, settings, &mut written_total)
+}
+
+fn export_batch_budgeted(
+    entries: &[(String, Image)],
+    out_dir: &Path,
+    settings: &BatchSettings,
+    written_total: &mut u64,
+) -> BatchReport {
     let settings = settings.clamped();
     let mut report = BatchReport::default();
     for (name, img) in entries.iter().take(MAX_TOOL_PHOTOS) {
@@ -586,13 +661,23 @@ pub fn export_batch(
         let bytes = settings
             .format
             .encode_with_quality(&resized, settings.jpeg_quality);
+        if written_total.saturating_add(bytes.len() as u64) > MAX_EXPORT_TOTAL_BYTES {
+            report.failures.push(format!(
+                "{name}: export budget exceeded (aggregate {} GiB cap); remaining photos skipped",
+                MAX_EXPORT_TOTAL_BYTES / (1024 * 1024 * 1024)
+            ));
+            break;
+        }
         let desired = out_dir.join(format!(
             "{}-export.{}",
             sanitize_stem(name),
             settings.format.extension()
         ));
         match write_export_new(&desired, &bytes) {
-            Ok(path) => report.written.push(path),
+            Ok(path) => {
+                *written_total = written_total.saturating_add(bytes.len() as u64);
+                report.written.push(path);
+            }
             Err(e) => report.failures.push(format!("{name}: {e}")),
         }
     }
@@ -608,6 +693,7 @@ pub fn export_batch_paths(
     settings: &BatchSettings,
 ) -> BatchReport {
     let mut report = BatchReport::default();
+    let mut written_total = 0u64;
     for path in paths.iter().take(MAX_TOOL_PHOTOS) {
         match load_for_export(path) {
             Ok(img) => {
@@ -615,7 +701,8 @@ pub fn export_batch_paths(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let mut one = export_batch(&[(name, img)], out_dir, settings);
+                let mut one =
+                    export_batch_budgeted(&[(name, img)], out_dir, settings, &mut written_total);
                 report.written.append(&mut one.written);
                 report.failures.append(&mut one.failures);
             }
@@ -709,10 +796,16 @@ pub fn contact_sheet(entries: &[(String, Image)], cols: u32) -> Image {
     if entries.is_empty() {
         return Image::new(1, 1, vec![0xff10_1013]);
     }
-    let entries = &entries[..entries.len().min(MAX_TOOL_PHOTOS)];
-    let rows = (entries.len() as u32).div_ceil(cols);
     let (cell_w, cell_h, pad, label_h) = (320u32, 240u32, 12u32, 28u32);
     let sheet_w = pad + cols * (cell_w + pad);
+    // Truncate entries so the composed sheet stays within the
+    // pixel cap regardless of caller-supplied entry count.
+    let max_rows = ((MAX_SHEET_PIXELS / sheet_w as u64).saturating_sub(pad as u64)
+        / (cell_h + label_h + pad) as u64)
+        .max(1) as usize;
+    let max_entries = (max_rows * cols as usize).min(MAX_TOOL_PHOTOS);
+    let entries = &entries[..entries.len().min(max_entries)];
+    let rows = (entries.len() as u32).div_ceil(cols);
     let sheet_h = pad + rows * (cell_h + label_h + pad);
     let mut pixels = vec![0xff18_181c; (sheet_w * sheet_h) as usize];
     for (i, (name, img)) in entries.iter().enumerate() {
@@ -865,5 +958,40 @@ mod tests {
             assert!(ensure_export_dir(&base).is_err());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn contact_sheet_pixel_cap_truncates_entries() {
+        // 2000 entries at 2 columns would be ~190 Mpx uncapped.
+        let entries: Vec<(String, Image)> = (0..2000)
+            .map(|i| (format!("p{i}.jpg"), Image::new(4, 4, vec![0xff00_0000; 16])))
+            .collect();
+        let sheet = contact_sheet(&entries, 2);
+        assert!(
+            sheet.width as u64 * sheet.height as u64 <= MAX_SHEET_PIXELS,
+            "{}x{}",
+            sheet.width,
+            sheet.height
+        );
+        // Small sheets are untouched.
+        let small = contact_sheet(&entries[..4], 2);
+        assert_eq!(small.height, 12 + 2 * 280);
+    }
+
+    #[test]
+    fn grouping_and_dismissed_caps() {
+        let img = scene(1, 32, 24);
+        let many: Vec<PhotoFacts> = (0..(MAX_TOOL_PHOTOS + 50))
+            .map(|i| facts(i, "a.jpg", &img, 100, 7))
+            .collect();
+        let groups = find_duplicate_groups(&many, DEFAULT_MAX_DISTANCE);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members.len(), MAX_TOOL_PHOTOS);
+        let mut d = DismissedGroups::default();
+        for i in 0..(MAX_DISMISSED_GROUPS + 5) {
+            d.dismiss(&[format!("p{i}.jpg")]);
+        }
+        assert_eq!(d.signatures.len(), MAX_DISMISSED_GROUPS);
+        // Serialized form stays within the sidecar load cap.
+        assert!(d.to_text().len() as u64 <= safeio::MAX_LIBRARY_SIDECAR_BYTES);
     }
 }

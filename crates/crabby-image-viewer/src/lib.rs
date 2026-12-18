@@ -278,4 +278,60 @@ mod tests {
         assert_ne!(a.pixels, c.pixels);
         assert_eq!(a.pixels.len(), 64 * 48);
     }
+    #[test]
+    fn hostile_input_sweep_never_panics() {
+        // Deterministic pseudo-random mutations/truncations of
+        // container headers fed to every parser the viewer runs
+        // on untrusted bytes. Any Ok/Err/None is fine; a panic
+        // (or unbounded alloc, which would abort) is not.
+        let seeds: Vec<Vec<u8>> = vec![
+            b"II*\0\x08\0\0\0".to_vec(),
+            b"MM\0*\0\0\0\x08".to_vec(),
+            vec![0xFF, 0xD8, 0xFF, 0xE1, 0xFF, 0xFF],
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            b"GIF89a".to_vec(),
+            b"RIFF\xff\xff\xff\xffWEBP".to_vec(),
+            b"qoif".to_vec(),
+            b"P7\nWIDTH 999999999\n".to_vec(),
+            b"PF\n999999999 999999999\n-1.0\n".to_vec(),
+            b"farbfeld".to_vec(),
+            vec![0, 0, 1, 0, 0xFF, 0xFF],
+        ];
+        let mut state = 0x9E37_79B9u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for seed in &seeds {
+            for _ in 0..300 {
+                let mut data = seed.clone();
+                let extra = (next() % 512) as usize;
+                data.extend((0..extra).map(|_| next() as u8));
+                for _ in 0..8 {
+                    if !data.is_empty() {
+                        let at = (next() as usize) % data.len();
+                        data[at] = next() as u8;
+                    }
+                }
+                let _ = decode_still(&data);
+                let _ = decode_animation(&data);
+                let _ = parse_exif_fields(&data);
+                let _ = parse_orientation(&data);
+                let _ = xmp_metadata(&data);
+                let _ = color_info(&data);
+                let _ = tiff_info(&data);
+            }
+            for cut in 0..seed.len() {
+                let _ = decode_still(&seed[..cut]);
+                let _ = parse_exif_fields(&seed[..cut]);
+            }
+        }
+        // Entity-dense XMP with no semicolons (quadratic before
+        // the windowed search) and a huge single field.
+        let packet = format!("<dc:title>{}</dc:title>", "&".repeat(200_000));
+        let m = parse_xmp(&packet);
+        assert!(m.title.is_none_or(|t| t.chars().count() <= 512));
+    }
 }

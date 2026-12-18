@@ -142,8 +142,12 @@ impl PhotoQuery {
         }
         let haystack = format!("{} {} {}", photo.name, photo.folder(), photo.tags.join(" "))
             .to_ascii_lowercase();
+        // Token cap: each token scans the haystack per photo, so
+        // an unbounded query is a complexity knob (GUI search box
+        // included). Extra tokens past 16 are ignored.
         self.text
             .split_whitespace()
+            .take(16)
             .all(|token| haystack.contains(&token.to_ascii_lowercase()))
     }
 }
@@ -228,14 +232,16 @@ impl PhotoLibrary {
     }
 
     /// Add a tag (trimmed, case-insensitively deduplicated).
+    /// Count/length capped to what the sidecar round-trips, so
+    /// curation can never serialize into an unloadable sidecar.
     pub fn add_tag(&mut self, id: u64, tag: &str) -> bool {
         let tag = tag.trim();
-        if tag.is_empty() {
+        if tag.is_empty() || tag.chars().count() > 128 {
             return false;
         }
         match self.get_mut(id) {
             Some(p) => {
-                if p.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                if p.tags.len() >= 64 || p.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
                     return false;
                 }
                 p.tags.push(tag.to_string());
@@ -340,6 +346,15 @@ impl PhotoLibrary {
         const MAX_TAGS: usize = 64;
         const MAX_ALBUM_MEMBERS: usize = 5_000;
         const MAX_FIELD_BYTES: usize = 4096;
+        // Index paths once: a linear find per record/member is
+        // quadratic (20k lines x gallery size) on a planted
+        // sidecar. Album membership likewise via a seen-set.
+        let by_path: std::collections::HashMap<PathBuf, usize> = self
+            .photos
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.path.clone(), i))
+            .collect();
         let mut applied = 0;
         for line in lines.take(MAX_SIDECAR_LINES) {
             if line.len() > MAX_FIELD_BYTES * 4 {
@@ -359,7 +374,8 @@ impl PhotoLibrary {
             match fields.first().map(String::as_str) {
                 Some("photo") if fields.len() >= 4 => {
                     let path = PathBuf::from(&fields[1]);
-                    if let Some(photo) = self.photos.iter_mut().find(|p| p.path == path) {
+                    if let Some(&idx) = by_path.get(&path) {
+                        let photo = &mut self.photos[idx];
                         photo.favorite = fields[2] == "1";
                         photo.rating = fields[3].parse::<u8>().unwrap_or(0).min(5);
                         photo.tags = fields[4..]
@@ -377,11 +393,33 @@ impl PhotoLibrary {
                         continue;
                     }
                     self.create_album(&name);
-                    for member in fields[2..].iter().take(MAX_ALBUM_MEMBERS) {
-                        let path = PathBuf::from(member);
-                        if let Some(id) = self.photos.iter().find(|p| p.path == path).map(|p| p.id)
-                        {
-                            self.add_to_album(&name, id);
+                    // Resolve members through the index and add
+                    // directly (add_to_album rescans albums and
+                    // members per call: quadratic on a planted
+                    // sidecar with many album lines).
+                    let member_ids: Vec<u64> = fields[2..]
+                        .iter()
+                        .take(MAX_ALBUM_MEMBERS)
+                        .filter_map(|member| {
+                            by_path
+                                .get(&PathBuf::from(member))
+                                .map(|&idx| self.photos[idx].id)
+                        })
+                        .collect();
+                    if let Some(album) = self
+                        .user_albums
+                        .iter_mut()
+                        .find(|a| a.name.eq_ignore_ascii_case(&name))
+                    {
+                        let mut seen: std::collections::HashSet<u64> =
+                            album.photo_ids.iter().copied().collect();
+                        for id in member_ids {
+                            if album.photo_ids.len() >= MAX_ALBUM_MEMBERS {
+                                break;
+                            }
+                            if seen.insert(id) {
+                                album.photo_ids.push(id);
+                            }
                         }
                     }
                 }
@@ -510,6 +548,8 @@ impl PhotoLibrary {
     pub fn create_album(&mut self, name: &str) -> bool {
         let name = name.trim();
         if name.is_empty()
+            || name.chars().count() > 128
+            || self.user_albums.len() >= 1024
             || self
                 .user_albums
                 .iter()

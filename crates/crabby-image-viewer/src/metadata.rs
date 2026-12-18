@@ -195,7 +195,14 @@ pub fn xmp_metadata(data: &[u8]) -> XmpMetadata {
 }
 
 fn clean(raw: &str) -> Option<String> {
-    let decoded = decode_entities(raw);
+    // Bound the work: fields cap at MAX_FIELD_CHARS, so only a
+    // bounded prefix (entities are <=10 bytes/char) can matter.
+    let raw = raw.trim_start();
+    let mut cap = raw.len().min(MAX_FIELD_CHARS * 16);
+    while cap > 0 && !raw.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    let decoded = decode_entities(&raw[..cap]);
     let text = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
     let text: String = text.chars().take(MAX_FIELD_CHARS).collect();
     if text.is_empty() {
@@ -211,7 +218,11 @@ fn decode_entities(s: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
-        let Some(semi) = tail.find(';').filter(|&i| i <= 10) else {
+        // Search only the entity window: find(';') over the whole
+        // tail is quadratic on '&'-dense hostile packets with no
+        // semicolons.
+        let window = &tail[..tail.len().min(11)];
+        let Some(semi) = window.find(';') else {
             out.push('&');
             rest = &tail[1..];
             continue;
