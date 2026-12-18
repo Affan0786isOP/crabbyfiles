@@ -42,6 +42,17 @@ PUBLISHER = "Roshan Kumar Singh"
 MANIFEST_VERSION = "1.6.0"
 
 
+class _Once(argparse.Action):
+    """Refuse a repeated flag instead of silently last-winning."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest + "_seen", False):
+            parser.error(f"{option_string} given more than once")
+        setattr(namespace, self.dest + "_seen", True)
+        setattr(namespace, self.dest, values)
+
+
+
 def fail(message):
     print(f"generate-winget-manifest: error: {message}", file=sys.stderr)
     return 1
@@ -157,13 +168,14 @@ ManifestVersion: {MANIFEST_VERSION}
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--version", required=True, help="e.g. 0.1.4 (no leading v)")
-    parser.add_argument("--installer-file", required=True, help="real local setup.exe")
-    parser.add_argument("--installer-url", required=True, help="published https URL of that exact file")
-    parser.add_argument("--sha256sums", help="release SHA256SUMS.txt to cross-check")
-    parser.add_argument("--repo-root", help="if given, version must match Cargo.toml + .iss")
-    parser.add_argument("--out", required=True, help="output root directory")
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0], allow_abbrev=False)
+    parser.add_argument("--version", action=_Once, required=True, help="e.g. 0.1.4 (no leading v)")
+    parser.add_argument("--installer-file", action=_Once, required=True, help="real local setup.exe")
+    parser.add_argument("--installer-url", action=_Once, required=True, help="published https URL of that exact file")
+    parser.add_argument("--sha256sums", action=_Once, help="release SHA256SUMS.txt to cross-check")
+    parser.add_argument("--repo-root", action=_Once, help="if given, version must match Cargo.toml + .iss")
+    parser.add_argument("--out", action=_Once, required=True, help="output root directory")
     args = parser.parse_args(argv)
 
     version = args.version.strip()

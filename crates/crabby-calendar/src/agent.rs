@@ -45,6 +45,9 @@ use crate::datetime::DateTime;
 use crate::ics::{parse_ics, write_ics, write_invitation_ics};
 use crate::journal::{search_journal, sorted_journal, JournalEntry, JournalStatus};
 use crate::model::{Calendar, CalendarStore, Event, EventStatus, Occurrence};
+use crate::scheduling::{
+    AttendeeAvailability, FbType, HoldBook, SchedulingRequest, SlotCandidate, TentativeHold,
+};
 
 /// Cap on rows returned by one read.
 pub const MAX_RESULTS: usize = 500;
@@ -240,8 +243,26 @@ pub struct TaskDependencySummary {
     pub ready: bool,
 }
 
+/// One VFREEBUSY component from `parse_freebusy` (Leap-9):
+/// owner, range, and period counts by FBTYPE. No period-level
+/// detail beyond counts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FreeBusySummary {
+    pub method: Option<String>,
+    pub owner: Option<String>,
+    pub range_start: Option<DateTime>,
+    pub range_end: Option<DateTime>,
+    pub busy_periods: usize,
+    pub tentative_periods: usize,
+    pub free_periods: usize,
+}
+
 pub struct AgentApi {
     pub store: CalendarStore,
+    /// Tentative scheduling holds (Leap-9) held by the host;
+    /// the store file does not persist them yet, so the facade
+    /// owns the book explicitly (like `journal`).
+    pub holds: HoldBook,
     /// Journal entries (VJOURNAL) held by the host; the event
     /// store does not carry them yet, so the facade owns the
     /// list explicitly rather than pretending they are events.
@@ -255,6 +276,7 @@ impl AgentApi {
     pub fn new(store: CalendarStore, permissions: AgentPermissions) -> Self {
         Self {
             store,
+            holds: HoldBook::new(),
             journal: Vec::new(),
             permissions,
             next_id: 1,
@@ -919,6 +941,232 @@ impl AgentApi {
         Ok((out, cycles))
     }
 
+    /// Find meeting slots across attendees (Leap-9): each
+    /// attendee carries their own busy periods, timezone, and
+    /// working hours; active/confirmed tentative holds in this
+    /// facade are merged into matching attendees first, so a
+    /// pencilled-in time discourages double-booking. Read-only
+    /// and audited; attendee addresses are caller-supplied, so
+    /// no details grant is needed and none is leaked back
+    /// beyond the verdicts for those same addresses.
+    pub fn find_meeting_slots(
+        &mut self,
+        mut attendees: Vec<AttendeeAvailability>,
+        request: SchedulingRequest,
+        now: i64,
+    ) -> Result<Vec<SlotCandidate>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "find_meeting_slots",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the calendar".into());
+        }
+        for attendee in &mut attendees {
+            attendee
+                .busy
+                .extend(self.holds.busy_periods_for(&attendee.address));
+        }
+        match crate::scheduling::find_meeting_slots(&attendees, &request) {
+            Ok(slots) => {
+                self.log(
+                    now,
+                    "find_meeting_slots",
+                    format!(
+                        "{} slot(s) for {} attendee(s); nothing booked",
+                        slots.len(),
+                        attendees.len()
+                    ),
+                    true,
+                    "read-only search",
+                );
+                Ok(slots)
+            }
+            Err(problems) => {
+                let message = problems.join("; ");
+                self.log(
+                    now,
+                    "find_meeting_slots",
+                    format!("refused: {message}"),
+                    false,
+                    "no state changed",
+                );
+                Err(message)
+            }
+        }
+    }
+
+    /// Parse VFREEBUSY text strictly (Leap-9) and summarise
+    /// each component. Stateless preview like
+    /// `task_occurrences`: nothing is imported or stored.
+    pub fn parse_freebusy(
+        &mut self,
+        ics_text: &str,
+        now: i64,
+    ) -> Result<Vec<FreeBusySummary>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "parse_freebusy",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the calendar".into());
+        }
+        if ics_text.len() > MAX_IMPORT_BYTES {
+            return Err(format!(
+                "VFREEBUSY text too large (max {MAX_IMPORT_BYTES} bytes)"
+            ));
+        }
+        match crate::scheduling::parse_freebusy(ics_text) {
+            Ok(docs) => {
+                let out: Vec<FreeBusySummary> = docs
+                    .iter()
+                    .map(|doc| FreeBusySummary {
+                        method: doc.method.clone(),
+                        owner: doc.owner_address().map(str::to_string),
+                        range_start: doc.range_start,
+                        range_end: doc.range_end,
+                        busy_periods: doc
+                            .periods
+                            .iter()
+                            .filter(|p| p.fbtype.is_hard_busy())
+                            .count(),
+                        tentative_periods: doc
+                            .periods
+                            .iter()
+                            .filter(|p| p.fbtype == FbType::BusyTentative)
+                            .count(),
+                        free_periods: doc
+                            .periods
+                            .iter()
+                            .filter(|p| p.fbtype == FbType::Free)
+                            .count(),
+                    })
+                    .collect();
+                self.log(
+                    now,
+                    "parse_freebusy",
+                    format!(
+                        "{} VFREEBUSY component(s) previewed; nothing imported",
+                        out.len()
+                    ),
+                    true,
+                    "read-only preview",
+                );
+                Ok(out)
+            }
+            Err(message) => {
+                self.log(
+                    now,
+                    "parse_freebusy",
+                    format!("refused: {message}"),
+                    false,
+                    "no state changed",
+                );
+                Err(message)
+            }
+        }
+    }
+
+    /// Place a tentative hold (Leap-9): pencilled-in time that
+    /// reads as BUSY-TENTATIVE for its attendees until it is
+    /// confirmed, released, or expires. Confirmation-gated
+    /// control action, audited; overlapping holds for the same
+    /// person are refused by the hold book.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_tentative_hold(
+        &mut self,
+        title: &str,
+        organizer: &str,
+        attendees: Vec<String>,
+        start: DateTime,
+        end: DateTime,
+        created: DateTime,
+        expires: DateTime,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TentativeHold, String> {
+        self.gate("place_tentative_hold", confirmed, now)?;
+        match self
+            .holds
+            .place(title, organizer, attendees, start, end, created, expires)
+        {
+            Ok(hold) => {
+                self.log(
+                    now,
+                    "place_tentative_hold",
+                    format!(
+                        "hold {} placed: {} {}..{}",
+                        hold.id, hold.title, hold.start, hold.end
+                    ),
+                    true,
+                    "release_tentative_hold undoes this",
+                );
+                Ok(hold)
+            }
+            Err(message) => {
+                self.log(
+                    now,
+                    "place_tentative_hold",
+                    format!("refused: {message}"),
+                    false,
+                    "no state changed",
+                );
+                Err(message)
+            }
+        }
+    }
+
+    /// Release a tentative/confirmed hold (Leap-9).
+    /// Confirmation-gated, audited.
+    pub fn release_tentative_hold(
+        &mut self,
+        id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TentativeHold, String> {
+        self.gate("release_tentative_hold", confirmed, now)?;
+        match self.holds.release(id) {
+            Ok(hold) => {
+                self.log(
+                    now,
+                    "release_tentative_hold",
+                    format!("hold {} released: {}", hold.id, hold.title),
+                    true,
+                    "place a new hold to restore",
+                );
+                Ok(hold)
+            }
+            Err(message) => {
+                self.log(
+                    now,
+                    "release_tentative_hold",
+                    format!("refused: {message}"),
+                    false,
+                    "no state changed",
+                );
+                Err(message)
+            }
+        }
+    }
+
+    /// List tentative holds (Leap-9), expiring due ones first
+    /// against `now_utc`. Read-only; expiry is bookkeeping the
+    /// hold contract already promised, not a new decision.
+    pub fn list_tentative_holds(
+        &mut self,
+        now_utc: DateTime,
+    ) -> Result<Vec<TentativeHold>, String> {
+        self.read_gate()?;
+        self.holds.expire_due(now_utc);
+        Ok(self.holds.holds().to_vec())
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1006,6 +1254,41 @@ impl AgentApi {
                 p.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            info(
+                "find_meeting_slots",
+                "Find scored meeting slots across attendees (own timezone/working hours each; tentative holds merged in; nothing booked)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "parse_freebusy",
+                "Parse VFREEBUSY text strictly and summarise components (stateless, nothing imported)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "list_tentative_holds",
+                "List tentative scheduling holds (due holds expire first)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "place_tentative_hold",
+                "Place a tentative hold (BUSY-TENTATIVE until confirmed, released, or expired)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "release_tentative_hold",
+                "Release a tentative or confirmed hold",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
             ),
             info(
                 "upcoming_reminders",
@@ -1752,7 +2035,7 @@ mod tests {
         assert!(find("health").allowed && !find("health").requires_confirmation);
         assert!(find("upcoming_reminders").allowed);
         assert!(!find("create_calendar").allowed && find("create_calendar").requires_confirmation);
-        assert_eq!(actions.len(), 17); // +Leap-7 task_dependencies
+        assert_eq!(actions.len(), 22); // +Leap-9 scheduling verbs
     }
 
     #[test]
@@ -2179,5 +2462,86 @@ mod tests {
             .actions()
             .iter()
             .any(|a| a.name == "task_dependencies" && a.allowed));
+    }
+
+    #[test]
+    fn leap9_scheduling_verbs_and_holds() {
+        use crate::datetime::TimeZone;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        let now = 1_700_000_100;
+        // Place a hold (confirmation required by default grant).
+        assert!(api
+            .place_tentative_hold(
+                "Planning",
+                "organizer@example.com",
+                vec!["alice@example.com".into()],
+                at(2026, 12, 21, 10, 0),
+                at(2026, 12, 21, 11, 0),
+                at(2026, 12, 20, 9, 0),
+                at(2026, 12, 21, 9, 0),
+                false,
+                now,
+            )
+            .is_err());
+        let hold = api
+            .place_tentative_hold(
+                "Planning",
+                "organizer@example.com",
+                vec!["alice@example.com".into()],
+                at(2026, 12, 21, 10, 0),
+                at(2026, 12, 21, 11, 0),
+                at(2026, 12, 20, 9, 0),
+                at(2026, 12, 21, 9, 0),
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            api.list_tentative_holds(at(2026, 12, 20, 10, 0))
+                .unwrap()
+                .len(),
+            1
+        );
+        // The hold discourages the 10:00 slot for Alice.
+        let alice = AttendeeAvailability::new("alice@example.com", TimeZone::utc());
+        let request = SchedulingRequest::new(at(2026, 12, 21, 0, 0), at(2026, 12, 22, 0, 0), 60);
+        let slots = api.find_meeting_slots(vec![alice], request, now).unwrap();
+        assert!(!slots.is_empty());
+        assert_ne!(slots[0].start, at(2026, 12, 21, 10, 0));
+        // VFREEBUSY preview is strict and stateless.
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VFREEBUSY\r\nDTSTAMP:20261220T120000Z\r\nATTENDEE:mailto:alice@example.com\r\nFREEBUSY;FBTYPE=BUSY:20261221T140000Z/20261221T150000Z\r\nFREEBUSY;FBTYPE=BUSY-TENTATIVE:20261221T160000Z/PT30M\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+        let summaries = api.parse_freebusy(text, now).unwrap();
+        assert_eq!(summaries[0].owner.as_deref(), Some("alice@example.com"));
+        assert_eq!(summaries[0].busy_periods, 1);
+        assert_eq!(summaries[0].tentative_periods, 1);
+        assert!(api
+            .parse_freebusy("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", now)
+            .is_err());
+        // Release frees it; read-only callers are refused.
+        api.release_tentative_hold(&hold.id, true, now).unwrap();
+        let mut denied = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied.parse_freebusy(text, now).is_err());
+        assert!(denied
+            .list_tentative_holds(at(2026, 12, 20, 10, 0))
+            .is_err());
+        for name in [
+            "find_meeting_slots",
+            "parse_freebusy",
+            "list_tentative_holds",
+            "place_tentative_hold",
+            "release_tentative_hold",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from actions"
+            );
+        }
     }
 }

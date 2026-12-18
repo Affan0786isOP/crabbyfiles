@@ -317,6 +317,36 @@ def test_checker(rows, tmp):
     check(proc.returncode == 1 and fails == known,
           "store listing live failures are exactly the 4 known "
           f"undersized screenshots (got {fails})")
+    for argv, label in [
+            (["packaging/windows/msix/test-msix.py", "--bogus"],
+             "test-msix.py refuses unknown args"),
+            (["packaging/linux/check-shell-integration.py",
+              "--bogus"],
+             "check-shell-integration.py refuses unknown args"),
+            (["packaging/linux/check-shell-integration.py",
+              "--root"],
+             "check-shell-integration.py refuses bare --root"),
+            (["packaging/linux/check-shell-integration.py",
+              "--root", str(ROOT), "--root", str(ROOT)],
+             "check-shell-integration.py refuses repeated --root"),
+            (["packaging/windows/store-listing/"
+              "validate-store-listing.py", "--bogus"],
+             "validate-store-listing.py refuses flag-shaped path"),
+            (["packaging/windows/store-listing/"
+              "validate-store-listing.py", "a.json", "b.json"],
+             "validate-store-listing.py refuses extra args")]:
+        proc = run([sys.executable] + argv)
+        check(proc.returncode == 2
+              and "Traceback" not in proc.stderr,
+              f"{label} (rc={proc.returncode})")
+    proc = run([sys.executable,
+                "packaging/windows/store-listing/"
+                "validate-store-listing.py",
+                str(tmp / "no-such-listing.json")])
+    check(proc.returncode == 1
+          and "Traceback" not in proc.stderr,
+          "validate-store-listing.py missing file is a clean "
+          f"rc1 (rc={proc.returncode})")
     proc = run([sys.executable, "examples/check-examples.py"])
     check(proc.returncode == 0,
           f"example plugin lockstep check passes ({proc.stdout.strip()})")
@@ -681,6 +711,22 @@ def test_macos(rows, tmp):
     check(proc.returncode != 0 and not list(out2.glob("*.app")),
           "macos: missing shell binary fails preflight, no bundles")
 
+    # Strict args: repeated/empty/conflicting flags refuse rc2
+    # before any bundle work, never silently last-win.
+    for args, label in (
+            (["--suite=all", "--suite=apps"], "repeated --suite"),
+            (["--apps=terminal", "--apps=paint"], "repeated --apps"),
+            (["--apps="], "empty --apps"),
+            (["--bin-dir="], "empty --bin-dir"),
+            (["--out=/tmp/a", "--out=/tmp/b"], "repeated --out"),
+            ([str(bins / "crabbyfiles"), "/tmp/a", "--out=/tmp/b"],
+             "positional out conflicts with --out"),
+            (["--suite=all", "--help"], "--help with other args"),
+            (["--bogus"], "unknown option")):
+        proc = run(["sh", "packaging/macos/make-app.sh", *args])
+        check(proc.returncode == 2,
+              f"macos: {label} refused rc2")
+
 
 
 def test_portable_zips(rows, tmp):
@@ -751,12 +797,17 @@ def test_portable_zips(rows, tmp):
                           for n in entries),
               "macos zip: --apps=terminal stages core + terminal only")
 
-    # Refusals write no zip.
-    for args, label in ((["--bogus"], "unknown option"),
+    # Refusals write no zip. Strict-args refusals are rc2.
+    for args, label, rc in ((["--bogus"], "unknown option", 2),
+                        (["--suite=all", "--apps=terminal"],
+                         "repeated suite/apps selection", 2),
+                        (["--apps="], "empty --apps", 2),
+                        (["--suite=all", "--help"],
+                         "--help with other args", 2),
                         ([str(bins / "crabbyfiles"), "ppc64"],
-                         "unsupported arch")):
+                         "unsupported arch", None)):
         proc = run(["sh", mac, *args])
-        check(proc.returncode != 0,
+        check(proc.returncode == rc if rc else proc.returncode != 0,
               f"macos zip: {label} refused")
 
     # Windows zip (cross script, SKIP_BUILD): exe + DLL side by
@@ -803,6 +854,21 @@ def test_portable_zips(rows, tmp):
           and (fix / "dist/crabbyfiles-9.9.9-test-windows-x64.zip")
           .is_file(),
           "windows zip: VERSION override names the zip")
+
+    # Strict args/env: extra args, a typoed SKIP_BUILD, and a
+    # path-shaped VERSION (it names the rm -rf'd stage dir) are
+    # refused rc2 before anything is built or removed.
+    for label, argv, extra in (
+            ("extra arg", ["bash", win, "--bogus"], {}),
+            ("SKIP_BUILD typo", ["bash", win],
+             {"SKIP_BUILD": "yes"}),
+            ("path VERSION", ["bash", win],
+             {"VERSION": "../../etc"}),
+            ("slash VERSION", ["bash", win],
+             {"VERSION": "1/2"})):
+        proc = run(argv, env=dict(env, **extra))
+        check(proc.returncode == 2,
+              f"windows zip: {label} refused rc2")
 
     # The .ps1 twin cannot run here; pin it to the same staged
     # set, version source, and SHA line as the .sh.
@@ -1320,14 +1386,55 @@ def test_app_manifest_args():
     proc = run(script + ["check"])
     check(proc.returncode == 0,
           f"app_manifest check still passes (got {proc.returncode})")
+def test_checker_strict_args(tmp):
+    # Bogus/repeated flags are usage errors (rc2), never silently
+    # ignored -- a typoed flag must not run the default check,
+    # and make-icon must not treat --bogus as an output dir.
+    for cmd in (
+        ["packaging/check-release-facts.py", "--bogus"],
+        ["packaging/check-release-facts.py", "--self-test", "extra"],
+        ["packaging/check-release-facts.py",
+         "--self-test", "--self-test"],
+        ["tools/check-i18n-parity.py", "--bogus"],
+        ["tools/check-i18n-parity.py", "--strict", "--strict"],
+        ["tools/make-icon.py", "--bogus"],
+        ["tools/make-icon.py", str(tmp / "icons"), "16", "16"],
+        ["tools/make-icon.py", str(tmp / "icons"), "99999"],
+        ["tools/make-icon.py", str(tmp / "icons"), "1_6"],
+    ):
+        proc = run([sys.executable] + cmd)
+        check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+              f"strict args rc2: {' '.join(cmd)}")
+    check(not (ROOT / "--bogus").exists(),
+          "make-icon created no --bogus output directory")
+    proc = run([sys.executable, "tools/make-icon.py",
+                str(tmp / "icons"), "16"])
+    check(proc.returncode == 0
+          and (tmp / "icons/crabbyfiles-16.png").is_file(),
+          "make-icon valid invocation still writes the icon")
 
 
 def main():
+    if len(sys.argv) != 1:
+        print("usage: test-packaging.py (no arguments; a typoed "
+              "flag must not silently run the whole suite)",
+              file=sys.stderr)
+        return 2
+    # Pin own strict args: any argument refuses rc2 instead of
+    # silently running the whole suite (refusal precedes the suite,
+    # so this subprocess returns immediately).
+    proc = subprocess.run(
+        [sys.executable, str(pathlib.Path(__file__).resolve()),
+         "--bogus"], text=True, capture_output=True)
+    check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+          f"test-packaging.py --bogus refused rc2 "
+          f"(got {proc.returncode})")
     rows = catalog()
     check(len(rows) == 40, f"catalog has 40 rows (got {len(rows)})")
     with tempfile.TemporaryDirectory(prefix="crabby-packaging-") as td:
         tmp = pathlib.Path(td)
         test_checker(rows, tmp)
+        test_checker_strict_args(tmp)
         test_workflow_wiring()
         test_workflow_paths()
         test_qa_matrix()
