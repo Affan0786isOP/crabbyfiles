@@ -991,6 +991,16 @@ app, the testing still owed before the app can be called done.
       explanations, cancel only before dispatch, secret
       never stored/rendered); installer 133 tests + 2
       wizard e2e vs real helper binary, offline
+- [x] Rendered Install step consumes WizardRun (2026-12-18,
+      glint): pure InstallStepView per phase (headline/detail,
+      job rows, refusals, log tail, cancel only pre-dispatch),
+      typed-device confirmation field, validate/execute via
+      pkexec transport, LUKS execute blocked until passphrase
+      field lands; installer 136 tests, install-step
+      Light/Dark/Glass shots indexed, offline
+- [ ] LUKS passphrase field on Install step (secret consumed
+      by transport, never stored/rendered) + real polkit
+      daemon run in live session
 - [ ] Helper real execution backend + security review;
       `execute_real` stays refused until gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,

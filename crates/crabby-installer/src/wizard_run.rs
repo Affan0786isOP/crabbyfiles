@@ -588,6 +588,158 @@ impl WizardRun {
         }
         lines
     }
+
+    /// Pure view-model for the rendered Install step: the GUI
+    /// draws exactly this, so what a screenshot shows is what
+    /// the state machine decided. Actions are `(hit id, label)`
+    /// pairs the GUI wires back to `confirm` / `run_validate` /
+    /// `run_execute` / `cancel`; a terminal phase offers only
+    /// returning to Summary (a new run must be prepared).
+    pub fn install_step_view(&self) -> InstallStepView {
+        let completed = self.progress.completed_jobs();
+        let jobs = self
+            .progress
+            .plan
+            .jobs
+            .iter()
+            .enumerate()
+            .map(|(i, job)| {
+                let state = if i < completed {
+                    JobRowState::Done
+                } else if matches!(self.phase, RunPhase::Executing)
+                    && (self.current_job.as_deref() == Some(job.module.as_str())
+                        || (self.current_job.is_none() && i == completed))
+                {
+                    JobRowState::Running
+                } else {
+                    JobRowState::Waiting
+                };
+                InstallJobRow {
+                    module: job.module.clone(),
+                    title: job.title.clone(),
+                    state,
+                }
+            })
+            .collect();
+        let (headline, detail, primary, secondary) = match &self.phase {
+            RunPhase::AwaitingConfirmation => (
+                "Confirm the install target".to_string(),
+                format!(
+                    "Plan sealed for {} ({} GiB), digest {}... Type the target device to bind this confirmation; nothing has been written.",
+                    self.manifest.disk_device,
+                    self.manifest.disk_size_gib,
+                    self.manifest.short_digest()
+                ),
+                Some(("run:confirm", "Confirm target")),
+                None,
+            ),
+            RunPhase::Ready { validated: false } => (
+                "Ready to ask the helper".to_string(),
+                "Confirmation is bound to the sealed plan. Validate asks the privileged helper to check it; execute dispatches it. This prototype helper refuses real execution at its gates.".to_string(),
+                Some(("run:validate", "Validate with helper")),
+                Some(("run:execute", "Execute")),
+            ),
+            RunPhase::Ready { validated: true } => (
+                "Helper validated the plan".to_string(),
+                "The helper checked the sealed plan and digest. Execute dispatches it; this prototype helper still refuses real execution at its gates.".to_string(),
+                Some(("run:execute", "Execute")),
+                None,
+            ),
+            RunPhase::Executing => (
+                "Installing".to_string(),
+                "Execute was dispatched to the one-shot helper; it cannot be cancelled now.".to_string(),
+                None,
+                None,
+            ),
+            RunPhase::Finished { verdict } => (
+                "Helper finished".to_string(),
+                format!("Helper verdict: {verdict}. No verdict is upgraded here; a real install still needs the hardware gates."),
+                Some(("run:back", "Back to Summary")),
+                None,
+            ),
+            RunPhase::Refused => (
+                "Install refused".to_string(),
+                "The plan was refused before any disk write. Fix the gates below, then review Summary and prepare a new run.".to_string(),
+                Some(("run:back", "Back to Summary")),
+                None,
+            ),
+            RunPhase::Failed { message } => (
+                "Helper invocation failed".to_string(),
+                format!("{message} Nothing was decided and no disk was written."),
+                Some(("run:back", "Back to Summary")),
+                None,
+            ),
+            RunPhase::Cancelled => (
+                "Cancelled before dispatch".to_string(),
+                "The run was cancelled before the helper was invoked; nothing was written.".to_string(),
+                Some(("run:back", "Back to Summary")),
+                None,
+            ),
+        };
+        InstallStepView {
+            headline,
+            detail,
+            fraction: self.progress.fraction(),
+            jobs,
+            refusals: self
+                .refusals
+                .iter()
+                .map(|r| (r.code.to_string(), r.message.clone()))
+                .collect(),
+            log_tail: self.log.iter().rev().take(4).rev().cloned().collect(),
+            cancel_available: matches!(
+                self.phase,
+                RunPhase::AwaitingConfirmation | RunPhase::Ready { .. }
+            ),
+            secret_required: self.secret_required(),
+            primary_action: primary,
+            secondary_action: secondary,
+        }
+    }
+}
+
+/// State of one job row on the rendered Install step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobRowState {
+    Done,
+    Running,
+    Waiting,
+}
+
+impl JobRowState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            JobRowState::Done => "done",
+            JobRowState::Running => "running",
+            JobRowState::Waiting => "waiting",
+        }
+    }
+}
+
+/// One job row on the rendered Install step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallJobRow {
+    pub module: String,
+    pub title: String,
+    pub state: JobRowState,
+}
+
+/// Everything the rendered Install step draws for a run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstallStepView {
+    pub headline: String,
+    pub detail: String,
+    pub fraction: f32,
+    pub jobs: Vec<InstallJobRow>,
+    /// `(code, explanation)` per refusal, in order.
+    pub refusals: Vec<(String, String)>,
+    /// Last few log lines, oldest first.
+    pub log_tail: Vec<String>,
+    /// True only before dispatch (the helper is one-shot).
+    pub cancel_available: bool,
+    pub secret_required: bool,
+    pub primary_action: Option<(&'static str, &'static str)>,
+    pub secondary_action: Option<(&'static str, &'static str)>,
 }
 
 #[cfg(test)]
@@ -814,5 +966,70 @@ mod tests {
             .refusals()
             .iter()
             .any(|r| r.message.contains("some-future-gate")));
+    }
+
+    #[test]
+    fn install_step_view_awaiting_and_ready() {
+        let mut run = prepared();
+        let view = run.install_step_view();
+        assert_eq!(view.headline, "Confirm the install target");
+        assert!(view.detail.contains("nothing has been written"));
+        assert_eq!(view.primary_action, Some(("run:confirm", "Confirm target")));
+        assert_eq!(view.secondary_action, None);
+        assert!(view.cancel_available);
+        assert_eq!(view.fraction, 0.0);
+        assert!(!view.jobs.is_empty());
+        assert!(view.jobs.iter().all(|j| j.state == JobRowState::Waiting));
+        assert!(view.refusals.is_empty());
+        assert!(view.log_tail.len() <= 4);
+
+        let device = run.manifest().disk_device.clone();
+        let digest = run.manifest().digest_hex.clone();
+        run.confirm(&device, &digest).unwrap();
+        let view = run.install_step_view();
+        assert_eq!(view.headline, "Ready to ask the helper");
+        assert_eq!(
+            view.primary_action,
+            Some(("run:validate", "Validate with helper"))
+        );
+        assert_eq!(view.secondary_action, Some(("run:execute", "Execute")));
+        assert!(view.cancel_available);
+    }
+
+    #[test]
+    fn install_step_view_refused_and_cancelled_are_terminal() {
+        let mut run = confirmed();
+        let events = "event=refused code=qemu-gate\nevent=refused code=prototype-build\nevent=finished verdict=refused\n";
+        let mut transport = FixtureTransport::new(events);
+        run.run_execute(&mut transport, None).unwrap();
+        let view = run.install_step_view();
+        assert_eq!(view.headline, "Install refused");
+        assert_eq!(view.primary_action, Some(("run:back", "Back to Summary")));
+        assert!(!view.cancel_available);
+        assert_eq!(view.refusals.len(), 2);
+        assert_eq!(view.refusals[0].0, "qemu-gate");
+        assert!(view.jobs.iter().all(|j| j.state != JobRowState::Running));
+
+        let mut run = confirmed();
+        assert_eq!(run.cancel(), CancelOutcome::Cancelled);
+        let view = run.install_step_view();
+        assert_eq!(view.headline, "Cancelled before dispatch");
+        assert!(!view.cancel_available);
+        assert_eq!(view.primary_action, Some(("run:back", "Back to Summary")));
+    }
+
+    #[test]
+    fn install_step_view_finished_jobs_done() {
+        let mut run = confirmed();
+        let events =
+            "event=job_done job=umount percent=100\nevent=finished verdict=sandbox-executed\n";
+        let mut transport = FixtureTransport::new(events);
+        run.run_execute(&mut transport, None).unwrap();
+        let view = run.install_step_view();
+        assert_eq!(view.headline, "Helper finished");
+        assert!(view.detail.contains("sandbox-executed"));
+        assert_eq!(view.fraction, 1.0);
+        assert!(view.jobs.iter().all(|j| j.state == JobRowState::Done));
+        assert!(!view.cancel_available);
     }
 }
