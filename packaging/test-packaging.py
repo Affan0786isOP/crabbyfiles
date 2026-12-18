@@ -1761,6 +1761,30 @@ def test_checker_strict_args(tmp):
               f"strict args rc2: macos-smoke.sh {args}")
     check(not (tmp / "out").exists() and not (tmp / "smoke-out").exists(),
           "macos-smoke refusals created no output directory")
+    # macos-smoke output guard: a symlinked OUT dir or symlinked
+    # log destination was appended/written through into its target.
+    smoke = str(ROOT / ".github/scripts/macos-smoke.sh")
+    victim = tmp / "smoke-victim"
+    victim.mkdir()
+    (victim / "keep.log").write_text("VICTIM\n")
+    link_out = tmp / "smoke-link-out"
+    link_out.symlink_to(victim, target_is_directory=True)
+    proc = run(["bash", smoke, "exe", str(link_out)], cwd=tmp)
+    check(proc.returncode == 2
+          and (victim / "keep.log").read_text() == "VICTIM\n"
+          and not (victim / "macos-smoke.log").exists(),
+          "macos-smoke refuses symlinked OUT dir, victim intact")
+    real_out = tmp / "smoke-real-out"
+    real_out.mkdir()
+    (real_out / "macos-smoke.log").symlink_to(victim / "keep.log")
+    proc = run(["bash", smoke, "exe", str(real_out)], cwd=tmp)
+    check(proc.returncode == 2
+          and (victim / "keep.log").read_text() == "VICTIM\n",
+          "macos-smoke refuses symlinked log, victim intact")
+    for bad_out in ("//etc/smoke", "/etc/smoke"):
+        proc = run(["bash", smoke, "exe", bad_out], cwd=tmp)
+        check(proc.returncode == 2,
+              f"macos-smoke refuses unsafe OUT dir: {bad_out}")
     proc = run([sys.executable, "tools/make-icon.py",
                 str(tmp / "icons"), "16"])
     check(proc.returncode == 0
