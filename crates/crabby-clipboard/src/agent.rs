@@ -33,6 +33,12 @@
 //! candidates are refused, as with `add`. Library facade
 //! only, not a network service.
 
+use crate::analytics::{
+    classify_entry, privacy_audit, usage_analytics, Classification, PrivacyAudit, UsageAnalytics,
+};
+use crate::bundle::{
+    pack_bundle, serialize_bundle, validate_recipe, Recipe, RecipeReport, Representation,
+};
 use crate::collections::{diff_entries, ranked_search, DiffLine, RankedHit};
 use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
 use crate::insights::{
@@ -480,7 +486,42 @@ impl AgentApi {
                 description: "Negotiate a MIME format from an Accept header and offered list (read-only; no entry content involved)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
-                reason: read_reason,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "usage_analytics",
+                description: "Usage analytics and 7-day forecast (non-sensitive entries only; sensitive count withheld)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "privacy_audit",
+                description: "Personal-data shape audit and posture score (non-sensitive entries only; shapes and ids, never content)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "classify_entry",
+                description: "Deep content classification for one entry (read-only; sensitive entries refused)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "bundle_pack",
+                description: "Pack entries into a checksummed multi-format bundle (sensitive entries refused; audited like export)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "recipe_validate",
+                description: "Validate a transformation recipe pipeline without running it (read-only; no entry content involved)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
             },
             ActionInfo {
                 name: "clear_unpinned",
@@ -1338,6 +1379,138 @@ impl AgentApi {
         plan_import_conflicts(&self.history, candidates, policy)
     }
 
+    /// Leap-7 usage analytics + forecast. Read-gated, computed
+    /// over a non-sensitive-only view like `insights`, so no
+    /// total, histogram or forecast can leak the sensitive
+    /// count, size or timing.
+    pub fn usage_analytics(&self, now: i64) -> Result<UsageAnalytics, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let mut view = self.history.clone();
+        view.entries.retain(|e| !Self::effective_sensitive(e));
+        Ok(usage_analytics(&view, now))
+    }
+
+    /// Leap-7 privacy audit over the non-sensitive view only:
+    /// findings name shapes and non-sensitive ids, never
+    /// content, and the sensitive count is withheld.
+    pub fn privacy_audit(&self, now: i64) -> Result<PrivacyAudit, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let mut view = self.history.clone();
+        view.entries.retain(|e| !Self::effective_sensitive(e));
+        Ok(privacy_audit(&view, now))
+    }
+
+    /// Deep classification for one entry. Read-gated;
+    /// sensitive entries are refused even for
+    /// `can_read_sensitive` callers, refusals audited by id.
+    pub fn classify_entry(&mut self, id: u64, now: i64) -> Result<Classification, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "classify_entry",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "classify_entry",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        classify_entry(&entry).map_err(|e| {
+            self.log(
+                now,
+                "classify_entry",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Pack the named entries into a serialised multi-format
+    /// bundle. Read-gated and always audited like `export`
+    /// (bulk disclosure); sensitive entries are refused whole,
+    /// never silently dropped, so a caller cannot probe
+    /// sensitivity by omission.
+    pub fn bundle_pack(&mut self, ids: &[u64], now: i64) -> Result<String, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "bundle_pack",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let mut entries = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.history.get(*id) {
+                Some(entry) => entries.push(entry.clone()),
+                None => {
+                    self.log(
+                        now,
+                        "bundle_pack",
+                        format!("no entry {id}"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(format!("no entry with id {id}"));
+                }
+            }
+        }
+        let bundle = pack_bundle(&entries, &Representation::ALL, now).map_err(|e| {
+            self.log(
+                now,
+                "bundle_pack",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        self.log(
+            now,
+            "bundle_pack",
+            format!(
+                "packed {} entries into a bundle (sensitive entries refused)",
+                entries.len()
+            ),
+            true,
+            "content was disclosed to the caller; nothing changed",
+        );
+        Ok(serialize_bundle(&bundle))
+    }
+
+    /// Validate a transformation recipe spec without running
+    /// it on any entry. Read-gated for consistency; involves
+    /// no entry content.
+    pub fn recipe_validate(&self, name: &str, spec: &str) -> Result<RecipeReport, String> {
+        if spec.len() > MAX_QUERY_BYTES {
+            return Err(format!(
+                "spec is {} bytes; the limit is {MAX_QUERY_BYTES}",
+                spec.len()
+            ));
+        }
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        Ok(validate_recipe(&Recipe::new(name, spec)))
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -2109,5 +2282,66 @@ mod tests {
         assert!(blind.text_metrics(plain, 100).is_err());
         assert!(blind.ranked_search("", 100, 5).is_err());
         assert!(blind.negotiate_mime("*/*", &["text/plain"], 100).is_err());
+    }
+
+    #[test]
+    fn leap7_verbs_are_read_gated_and_sensitive_safe() {
+        let mut api = AgentApi::new(demo_history(1_797_372_330), AgentPermissions::default());
+        let list = api.list("").unwrap();
+        let plain = list.iter().find(|e| !e.sensitive).unwrap().id;
+        let secret = list.iter().find(|e| e.sensitive).unwrap().id;
+
+        // Aggregates run over the non-sensitive view: the
+        // withheld count reads 0, never the true count.
+        let analytics = api.usage_analytics(1_797_372_330).unwrap();
+        assert_eq!(analytics.withheld, 0);
+        assert_eq!(analytics.analysed, list.len() - 1);
+        let audit = api.privacy_audit(1_797_372_330).unwrap();
+        assert_eq!(audit.withheld, 0);
+        assert!(audit
+            .findings
+            .iter()
+            .all(|f| !f.example_ids.contains(&secret)));
+
+        assert!(api.classify_entry(plain, 100).is_ok());
+        assert!(api.classify_entry(secret, 100).is_err());
+
+        let bundle = api.bundle_pack(&[plain], 100).unwrap();
+        assert!(bundle.starts_with("crabby-clipboard-bundle 1"));
+        assert!(!bundle.contains("ghp_"));
+        // Sensitive id in the set refuses the whole pack.
+        assert!(api.bundle_pack(&[plain, secret], 100).is_err());
+        assert!(api.bundle_pack(&[999_999], 100).is_err());
+
+        let report = api.recipe_validate("tidy", "trim | sort-lines").unwrap();
+        assert!(report.ok());
+        assert!(!api.recipe_validate("bad", "trim | nope").unwrap().ok());
+
+        for name in [
+            "usage_analytics",
+            "privacy_audit",
+            "classify_entry",
+            "bundle_pack",
+            "recipe_validate",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+
+        // No read permission: every Leap-7 verb refused.
+        let mut blind = AgentApi::new(
+            demo_history(1_797_372_330),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind.usage_analytics(100).is_err());
+        assert!(blind.privacy_audit(100).is_err());
+        assert!(blind.classify_entry(plain, 100).is_err());
+        assert!(blind.bundle_pack(&[plain], 100).is_err());
+        assert!(blind.recipe_validate("tidy", "trim").is_err());
     }
 }
