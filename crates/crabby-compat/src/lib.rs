@@ -29,6 +29,7 @@
 pub mod association;
 pub mod detection;
 pub mod exec;
+pub mod gaming;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
@@ -52,6 +53,10 @@ pub use exec::{
     probe_tools, render_posix_command_line, render_windows_command_line, shell_escape_posix,
     sniff_bytes, sniff_file, windows_escape_arg, CommandPlan, ElfArch, ExecError, ExecMode,
     ExecOutcome, PlanKind, Route, RouteDecision, Sniffed, ToolAvailability, ToolKind, ToolProbe,
+};
+pub use gaming::{
+    expand_prefix_path, gaming_import_to_store, gaming_profile_to_settings, parse_gaming_compat,
+    GamingCompatImport, GamingCompatProfile, GamingGameAssignment, GamingRuntime, GamingSync,
 };
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
