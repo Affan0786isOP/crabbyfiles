@@ -16,6 +16,14 @@ typed-confirmation-gated but DISABLED — they never execute, including
 via the agent API. Mount/unmount go through `udisksctl` (polkit
 decides) and refuse system mounts.
 
-Limits: no SMART attribute reading, no LVM/RAID/ZFS pool model, GPT
-probe assumes 512-byte sectors unless caller supplies otherwise,
-i18n label model only (GUI wiring owed), screen-reader proof owed.
+Health/layout depth (`src/health.rs`): pure parsers for NVMe
+SMART/Health log pages and ATA SMART attribute/threshold tables
+with counter-driven assessments, GPT primary-vs-backup assessment
+(512- and 4096-byte sectors, hybrid-MBR flag, plan-only recovery
+verdict, never writes), and free-gap/1 MiB-alignment analysis.
+
+Limits: no privileged SMART/NVMe ioctl is issued, so assessments
+cover caller-supplied log bytes only, not a live drive verdict; no
+LVM/RAID/ZFS pool model; GPT probe assumes 512-byte sectors unless
+caller supplies otherwise; i18n label model only (GUI wiring owed);
+screen-reader proof owed.

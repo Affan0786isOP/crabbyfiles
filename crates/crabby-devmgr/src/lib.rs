@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 
 pub mod bundle;
 pub mod diagnosis;
+pub mod inventory;
 pub use bundle::{
     accessibility_tree, announcement, export_csv, export_text, is_problem, problem_devices,
     A11yNode, Locale, Prefs,
@@ -34,6 +35,20 @@ pub use bundle::{
 mod winmac;
 pub use diagnosis::{
     diagnose, health_summary, Diagnosis, DriverUpdateState, HealthSummary, Severity,
+};
+pub mod problem;
+pub use inventory::{
+    compare_driver_versions, diff_inventories, export_inventory_csv, export_inventory_json,
+    parse_driver_date, problem_code, problem_code_devices, stale_drivers, status_counts,
+    DeviceChange, DriverAge, InventoryDiff, ProblemCode,
+};
+pub use problem::{
+    assess_device, assess_devices, find_duplicates, known_problem_codes, lookup_problem_code,
+    plan_driver_change, remediation_plan, reported_problem_code, AssessmentSource,
+    DriverChangeKind, DriverChangeOptions, DriverChangePlan, DriverDate, DriverSnapshot,
+    DriverVersion, DuplicateGroup, DuplicateReason, PlanStep, PlanVerdict, ProblemAssessment,
+    ProblemCodeInfo, ProblemCodeLookup, RemediationCounts, RemediationGroup, RemediationKind,
+    RemediationPlan, UsualFix,
 };
 use std::path::Path;
 #[cfg(target_os = "linux")]
