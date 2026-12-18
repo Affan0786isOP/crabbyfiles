@@ -13,6 +13,10 @@ where:
 - packaging/aur/check-aur.py passes, and fails on a desynced
   .SRCINFO fixture (static PKGBUILD check only -- makepkg/namcap
   still owed on real Arch, issue #7);
+- packaging/macos/check-macos.py passes, and fails when the
+  core Info.plist version is hardcoded instead of the
+  __VERSION__ token (static check only -- Gatekeeper/real-Mac
+  smoke still owed);
 - Linux install.sh --suite=all into a temp CRABBY_PREFIX:
   every catalog binary + .desktop, shell surfaces and the
   headless agent tools NoDisplay,
@@ -101,6 +105,26 @@ def test_checker(rows, tmp):
     proc = aur_on_fixture()
     check(proc.returncode == 1 and "desync" in proc.stdout,
           "AUR check fails on desynced .SRCINFO (drift guard)")
+    proc = run([sys.executable, "packaging/macos/check-macos.py"])
+    check(proc.returncode == 0,
+          f"macOS static check passes ({proc.stdout.strip()})")
+    mac = tmp / "macos-fixture"
+    shutil.copytree(ROOT / "packaging/macos", mac / "packaging/macos")
+    (mac / "crates/app").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/app/Cargo.toml",
+                mac / "crates/app/Cargo.toml")
+    def macos_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "packaging/macos/check-macos.py"),
+                    "--root", str(mac)])
+    check(macos_on_fixture().returncode == 0,
+          "macOS check passes on unmutated fixture")
+    plist = mac / "packaging/macos/Info.plist"
+    plist.write_text(plist.read_text().replace(
+        "__VERSION__", "0.1.0"))
+    proc = macos_on_fixture()
+    check(proc.returncode == 1 and "__VERSION__" in proc.stdout,
+          "macOS check fails on hardcoded plist version (drift guard)")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
 
