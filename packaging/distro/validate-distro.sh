@@ -934,8 +934,34 @@ case "$(probe_in "$PROBE_TMP/linkhome4" "$BASE crabby.persistprobe=absent crabby
   CRABBY_PERSIST_FAIL:*) ;;
   *) err "probe absent missed a dangling marker symlink" ;;
 esac
+# Non-regular/huge marker: a fifo in the user-controlled home
+# must fail the probe, never hang the root service; a huge
+# marker is read bounded and mismatches.
+mkdir -p "$PROBE_TMP/fifohome/.config/crabby"
+mkfifo "$PROBE_TMP/fifohome/.crabby-persistence-probe"
+touch "$PROBE_TMP/fifohome/.config/crabby/first-boot-done"
+for mode in check write; do
+  printf '%s\n' "$BASE crabby.persistprobe=$mode crabby.persisttoken=tok-1 persistence" \
+    > "$PROBE_TMP/cmdline"
+  OUT=$(timeout 10 env CRABBY_SMOKE_CMDLINE_FILE="$PROBE_TMP/cmdline" \
+    CRABBY_PERSIST_HOME="$PROBE_TMP/fifohome" \
+    CRABBY_SMOKE_SERIAL="$PROBE_TMP/serial" CRABBY_SMOKE_NO_POWEROFF=1 \
+    sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null)
+  case "$OUT" in
+    CRABBY_PERSIST_FAIL:*non-regular-probe-path*) ;;
+    *) err "probe $mode did not refuse a fifo marker: $OUT" ;;
+  esac
+done
+mkdir -p "$PROBE_TMP/hugehome/.config/crabby"
+{ printf 'tok-1\n'; head -c 65536 /dev/zero | tr '\0' 'x'; } \
+  > "$PROBE_TMP/hugehome/.crabby-persistence-probe"
+touch "$PROBE_TMP/hugehome/.config/crabby/first-boot-done"
+case "$(probe_in "$PROBE_TMP/hugehome" "$BASE crabby.persistprobe=check crabby.persisttoken=tok-1 persistence")" in
+  CRABBY_PERSIST_FAIL:*) ;;
+  *) err "probe check accepted a huge padded marker" ;;
+esac
 rm -rf "$PROBE_TMP"
-echo "persistence probe: absent/write/check ok, wrong-token and param misuse refused, symlinked probe paths refused"
+echo "persistence probe: absent/write/check ok, wrong-token and param misuse refused, symlinked/non-regular probe paths refused"
 
 # --- QEMU persistence harness: dry-run image construction ---
 # Proves the labelled ext4 fixture image builds and reads back
@@ -1243,6 +1269,19 @@ esac
 case "$(iprobe "ro crabby.smoke=1 crabby.installprobe=verify crabby.installtoken=tok-9")" in
   CRABBY_INSTALL_FAIL:*bad-or-missing-root-uuid*) ;;
   *) err "install probe accepted a boot without root=UUID" ;;
+esac
+# A fifo install-token marker must fail, never hang.
+rm "$IP_TMP/root/var/lib/crabby/install-probe-token"
+mkfifo "$IP_TMP/root/var/lib/crabby/install-probe-token"
+printf '%s\n' "$IBASE" > "$IP_TMP/cmdline"
+OUT=$(timeout 10 env CRABBY_SMOKE_CMDLINE_FILE="$IP_TMP/cmdline" \
+  CRABBY_INSTALL_ROOT="$IP_TMP/root" \
+  CRABBY_SMOKE_MOUNTS_FILE="$IP_TMP/mounts" \
+  CRABBY_SMOKE_SERIAL="$IP_TMP/serial" CRABBY_SMOKE_NO_POWEROFF=1 \
+  sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null)
+case "$OUT" in
+  CRABBY_INSTALL_FAIL:*install-token-marker-mismatch*) ;;
+  *) err "install probe did not refuse a fifo token marker: $OUT" ;;
 esac
 rm -rf "$IP_TMP"
 echo "install probe: good fixture ok, live/persistence/overlay/uuid/token refusals fail closed"
