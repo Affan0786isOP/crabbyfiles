@@ -590,7 +590,8 @@ def test_workflow_wiring():
     check("validate-iss.py" in wf and
           "test_validate_iss.py" in wf and
           "test_generate_sha256sums.py" in wf and
-          "test_verify_release.py" in wf,
+          "test_verify_release.py" in wf and
+          "test_signing_readiness.py" in wf,
           "packaging.yml Linux job runs static .iss validation "
           "+ SHA256SUMS generator tests (not ISCC)")
     check("check-android.py" in wf,
