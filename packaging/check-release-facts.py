@@ -17,6 +17,10 @@ Guards the counts that silently stale between releases:
   and every relative markdown link in them resolves, so a
   renamed script/doc cannot leave public docs pointing at
   nothing.
+- GitHub templates (.github/ISSUE_TEMPLATE, PR template)
+  point at the current crabbyfiles/crabbyfiles owner, their
+  contact-link/doc targets exist, and issue-form field ids
+  are unique (a stale pre-transfer owner link shipped once).
 
 Read-only. Exit 1 with one line per drift.
 """
@@ -93,6 +97,7 @@ def check(root):
     if "no `v0.2.0` tag" not in draft:
         problems.append("draft notes no longer state no v0.2.0 tag exists")
     problems.extend(doc_path_problems(root))
+    problems.extend(github_template_problems(root))
     return problems
 
 
@@ -160,6 +165,58 @@ def doc_path_problems(root):
     return problems
 
 
+# The repo moved owners once; issue-template contact links kept
+# pointing at the old owner because nothing pinned them. Any
+# github.com/<owner>/crabbyfiles URL in a template must use the
+# current owner, blob/main targets must exist in the tree, issue
+# forms need name+description and unique field ids (GitHub
+# silently drops/misrenders forms that break these), and doc
+# paths named in the PR template must exist.
+_REPO_URL_RE = re.compile(r"github\.com/([A-Za-z0-9-]+)/crabbyfiles\b")
+_BLOB_RE = re.compile(
+    r"github\.com/crabbyfiles/crabbyfiles/blob/main/([A-Za-z0-9_./-]+)"
+)
+
+
+def github_template_problems(root):
+    problems = []
+    templates = sorted((root / ".github/ISSUE_TEMPLATE").glob("*.yml"))
+    pr_template = root / ".github/pull_request_template.md"
+    if not templates:
+        problems.append(".github/ISSUE_TEMPLATE has no templates")
+    if not pr_template.exists():
+        problems.append(".github/pull_request_template.md is missing")
+    for path in templates + ([pr_template] if pr_template.exists() else []):
+        rel = path.relative_to(root)
+        text = path.read_text()
+        for owner in _REPO_URL_RE.findall(text):
+            if owner != "crabbyfiles":
+                problems.append(
+                    f"{rel} links to stale owner {owner}/crabbyfiles"
+                )
+        for target in _BLOB_RE.findall(text):
+            if not (root / target).exists():
+                problems.append(f"{rel} links to missing {target}")
+        if path.name == "config.yml":
+            if "contact_links:" not in text:
+                problems.append(f"{rel} has no contact_links")
+            continue
+        if path.suffix == ".yml":
+            for key in ("name:", "description:", "body:"):
+                if not re.search(rf"^{key}", text, re.M):
+                    problems.append(f"{rel} issue form missing {key}")
+            ids = re.findall(r"^\s+id:\s*(\S+)\s*$", text, re.M)
+            if len(ids) != len(set(ids)):
+                problems.append(f"{rel} issue form has duplicate ids {ids}")
+        if path == pr_template:
+            for token in re.findall(r"docs/[A-Za-z0-9_./-]+\.md", text):
+                if not (root / token).exists():
+                    problems.append(
+                        f"{rel} references missing doc {token}"
+                    )
+    return problems
+
+
 def self_test():
     # Wrong-count detection on synthetic text via check() pieces.
     assert re.findall(r"\*\*(\d+) typed actions\*\*", "**1 typed actions**") == ["1"]
@@ -184,6 +241,41 @@ def self_test():
             " [gone](docs/GONE.md)\n"
         )
         problems = doc_path_problems(root)
+        assert len(problems) == 3, problems
+        # GitHub template pin: current owner + existing targets
+        # pass; stale owner, missing blob target, duplicate form
+        # ids, and a missing PR-template doc each fail.
+        tpl = root / ".github/ISSUE_TEMPLATE"
+        tpl.mkdir(parents=True)
+        (root / "docs/GUIDE.md").write_text("")
+        (tpl / "config.yml").write_text(
+            "contact_links:\n  - name: Guide\n    url: https://"
+            "github.com/crabbyfiles/crabbyfiles/blob/main/"
+            "docs/GUIDE.md\n"
+        )
+        (tpl / "bug.yml").write_text(
+            "name: Bug\ndescription: Broken\nbody:\n"
+            "  - type: input\n    id: version\n"
+            "  - type: textarea\n    id: what\n"
+        )
+        (root / ".github/pull_request_template.md").write_text(
+            "Update docs/GUIDE.md\n"
+        )
+        assert github_template_problems(root) == []
+        (tpl / "config.yml").write_text(
+            "contact_links:\n  - name: Guide\n    url: https://"
+            "github.com/oldowner/crabbyfiles/blob/main/"
+            "docs/GONE.md\n"
+        )
+        (tpl / "bug.yml").write_text(
+            "name: Bug\ndescription: Broken\nbody:\n"
+            "  - type: input\n    id: version\n"
+            "  - type: textarea\n    id: version\n"
+        )
+        (root / ".github/pull_request_template.md").write_text(
+            "Update docs/GONE.md\n"
+        )
+        problems = github_template_problems(root)
         assert len(problems) == 3, problems
     return True
 
