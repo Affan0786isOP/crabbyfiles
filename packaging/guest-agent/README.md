@@ -46,9 +46,15 @@ invented.
   applies natively title-matched via the agent
   (`window-control --apply wayland --request focus:ID
   --title TITLE`, exact unique title match, since handle
-  ids are connection-local), the wmctrl feed via
-  `wmctrl`, and the sway feed via `swaymsg`, where the
-  feed id maps directly to the control tool.
+  ids are connection-local), the hyprland feed applies
+  title-matched via the agent
+  (`window-control --apply hyprland --request focus:ID
+  --title TITLE --hyprctl-bin PATH`, exact unique title
+  match against a fresh `hyprctl clients -j`, dispatched
+  by address, since feed ids are folded 64-bit
+  addresses), the wmctrl feed via `wmctrl`, and the sway
+  feed via `swaymsg`, where the feed id maps directly to
+  the control tool.
 - `systemd/crabby-guest-agent.service`,
   `systemd/crabby-guest-sync.service` — **user** units
   (never run these as root; the clipboard and window list
@@ -115,17 +121,18 @@ mode tracks and restarts its serve process if it dies.
   never materialized through this seam and no real
   file-manager drag events are captured.
 - Window control is best effort: native Wayland handle
-  ids are connection-local, so wayland-feed requests apply
-  title-matched only (exact unique title; zero/duplicate
-  matches and ids absent from the feed are refused or
-  counted unapplied, never guessed at), and Hyprland feed
-  ids are folded address hashes, so requests on that feed
-  are counted unapplied. The host confirms via the
-  focus/close announcements that follow an applied
-  request. The native X11 and Wayland applies have
-  fixture/fake-agent evidence only; no live QEMU guest,
-  real window manager, or real compositor run has been
-  verified yet.
+  ids are connection-local and Hyprland feed ids are
+  folded 64-bit addresses, so wayland- and hyprland-feed
+  requests apply title-matched only (exact unique title;
+  zero/duplicate matches are refused inside the agent,
+  still exit 0, and ids absent from the feed or with an
+  empty title are counted unapplied, never guessed at).
+  The host confirms via the focus/close announcements
+  that follow an applied request. The native X11 and
+  Wayland applies and the Hyprland title-matched apply
+  have fixture/fake-agent evidence only; no live QEMU
+  guest, real window manager, real compositor, or live
+  Hyprland guest run has been verified yet.
 - File transfer evidence is fixture files and socket hosts
   only; no live guest channel has carried a file yet.
 - The native enumerators cover X11/EWMH and wlroots
