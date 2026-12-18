@@ -97,9 +97,16 @@ into the CLI (`--plan-updates [--policy-file <f>] --pending
 [--battery-pct] [--charging] [--user-active]
 [--free-disk-bytes] [--throughput-bps]`, plan only) and the
 agent facade (`schedule_plan`, read-only, audited, oversized
-inputs refused). GUI wiring and bus registration are still
-owed; no host yet feeds it real conditions or executes a
-plan automatically.
+inputs refused). Leap-7 added the real host-conditions probe
+(`probe_host_conditions` over Linux sysfs
+`class/power_supply` + `class/net`, bounded/read-only;
+`--host-conditions` CLI, `--plan-updates --probe-host` seeds
+conditions with explicit flags overriding, agent
+`host_conditions` verb): battery/AC/link facts are observed,
+metered/user-active/free-disk have no sysfs source and are
+reported unknown, never guessed. GUI wiring and bus
+registration are still owed; nothing executes a plan
+automatically, and non-Linux hosts report all-unknown.
 
 ## Agent API
 

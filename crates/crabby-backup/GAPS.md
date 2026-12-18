@@ -21,7 +21,11 @@ Leap-5 as read-only audited verbs `file_history` /
 Leap-6 with `churn` / `chain_health` (exact totals, bounded
 lists) / `point_in_time` / `restore_to_time_plan` (plan only,
 bounded actions, exact counts); GUI wiring and bus
-registration are still owed), scheduling due
+registration are still owed; Leap-7 added the read-only
+`--timeline <id>` CLI report — chain health, growth, churn,
+most-changed, deleted/recoverable, optional `--timeline-file`
+history, `--timeline-at` point-in-time + restore-to-time plan
+vs latest, `--timeline-quota` forecast, bounded rows), scheduling due
 assessment, daemon tick, per-job inter-process lock with
 plan/confirm break, encrypted `.crabenc` exports, in-window job
 editor, progress/cancel, en/es/fr/de chrome (185 labels),

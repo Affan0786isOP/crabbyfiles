@@ -219,8 +219,8 @@ pub use planning::{
 };
 pub use timeline::{
     ChainHealth, Churn, ChurnEntry, ChurnKind, DeletedFile, FileVersion, QuotaForecast,
-    SnapshotGrowth, Timeline, TimelineRestoreAction, TimelineRestoreKind, TimelineRestorePlan,
-    MAX_TIMELINE_RESULTS, MAX_TIMELINE_SNAPSHOTS,
+    SnapshotGrowth, Timeline, TimelineReportOptions, TimelineRestoreAction, TimelineRestoreKind,
+    TimelineRestorePlan, MAX_TIMELINE_RESULTS, MAX_TIMELINE_SNAPSHOTS,
 };
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -5257,6 +5257,17 @@ pub struct Args {
     pub import_bundle: Option<String>,
     /// `--bundle-file <path>`: bundle output for `--export-bundle`.
     pub bundle_file: Option<String>,
+    /// `--timeline <id>`: print the job's cross-snapshot
+    /// timeline report (Leap-7) and exit; read-only.
+    pub timeline: Option<String>,
+    /// `--timeline-file <rel-path>`: version history in the report.
+    pub timeline_file: Option<String>,
+    /// `--timeline-at <epoch>`: point-in-time section.
+    pub timeline_at: Option<u64>,
+    /// `--timeline-quota <bytes>`: quota forecast section.
+    pub timeline_quota: Option<u64>,
+    /// `--timeline-limit <n>`: bound listed rows (default 20).
+    pub timeline_limit: Option<usize>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5386,6 +5397,41 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     Some(it.next().ok_or_else(|| {
                         BackupError::Invalid("--bundle-file needs a path".into())
                     })?);
+            }
+            "--timeline" => {
+                a.timeline = Some(
+                    it.next()
+                        .ok_or_else(|| BackupError::Invalid("--timeline needs a job id".into()))?,
+                );
+            }
+            "--timeline-file" => {
+                a.timeline_file = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--timeline-file needs a relative path".into())
+                })?);
+            }
+            "--timeline-at" => {
+                let v = it.next().ok_or_else(|| {
+                    BackupError::Invalid("--timeline-at needs epoch seconds".into())
+                })?;
+                a.timeline_at = Some(v.parse().map_err(|_| {
+                    BackupError::Invalid(format!("--timeline-at needs epoch seconds, got {v:?}"))
+                })?);
+            }
+            "--timeline-quota" => {
+                let v = it.next().ok_or_else(|| {
+                    BackupError::Invalid("--timeline-quota needs a byte count".into())
+                })?;
+                a.timeline_quota = Some(v.parse().map_err(|_| {
+                    BackupError::Invalid(format!("--timeline-quota needs a byte count, got {v:?}"))
+                })?);
+            }
+            "--timeline-limit" => {
+                let v = it.next().ok_or_else(|| {
+                    BackupError::Invalid("--timeline-limit needs a row count".into())
+                })?;
+                a.timeline_limit = Some(v.parse().map_err(|_| {
+                    BackupError::Invalid(format!("--timeline-limit needs a row count, got {v:?}"))
+                })?);
             }
             "--destination" => {
                 a.destination =
@@ -5526,6 +5572,15 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
   --inspect-bundle <path>
                    Fully verify a bundle (payloads re-hashed,
                    record set cross-checked); writes nothing
+  --timeline <id> [--timeline-file <rel-path>]
+                   [--timeline-at <epoch>] [--timeline-quota <bytes>]
+                   [--timeline-limit <n>]
+                   Print the job's cross-snapshot timeline: chain
+                   health, per-snapshot growth, churn, most-changed
+                   and deleted (recoverable) paths, plus optional
+                   file history, point-in-time state with a
+                   restore-to-time plan vs the latest snapshot, and
+                   a quota forecast. Read-only; restores nothing
   --import-bundle <path> --destination <dir>
                    Import a verified bundle under
                    <dir>/<job-id>/ (plan printed first; an
