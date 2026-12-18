@@ -131,8 +131,15 @@ not an image or emoji.
 - `attachments` — SHA-256 integrity verify/backfill, dedupe
   groups, body-reference scanning, orphan + missing-reference
   audit, storage accounting, quota check, safe file naming.
-- `search` — inverted index with field-weighted ranking and
-  snippets; trashed notes excluded, archived flagged.
+- `search` — inverted index (ordered postings, so term/prefix
+  and exclusion lookups are range scans, not vocabulary scans;
+  build/upsert/remove touch only the note's own tokens) with
+  field-weighted ranking and token-centred snippets; trashed
+  notes excluded, archived flagged. Case folding is Unicode
+  lowercase plus `ß` -> `ss` and `ς` -> `σ`; accents are not
+  stripped (`cafe` does not find `café`), and phrases match
+  adjacent tokens within the title or within the body (a phrase
+  spanning the title/body boundary does not match).
 - `persist` — strict line-oriented store format (v2, with
   revision records, exact per-tag records, validated
   revision-attachment records and optional validated
@@ -175,9 +182,16 @@ not an image or emoji.
   exact inverse exists.
 - `png` — dependency-free PNG writer for headless screenshot QA.
 - `links` — `[[Title]]`/`[[Title|alias]]`/`[[Title#Heading]]` wiki
-  links (code spans/fences excluded), backlinks, broken/ambiguous
-  link report, orphans, tag co-occurrence, related notes; editor
-  footer strip shows the link summary. Renaming a note rewrites
+  links (run-length-aware code spans/fences excluded, escaped
+  `\[[...]]` is literal, table-escaped `[[Title\|alias]]`
+  parses), backlinks, broken/ambiguous link report, orphans,
+  tag co-occurrence, related notes — graph queries resolve
+  through a one-pass title index, so they stay linear-ish in
+  vault size; editor footer strip shows the link summary.
+  Renaming onto an existing title still rewrites inbound links
+  to that title, after which resolution is honestly ambiguous
+  (duplicate titles are allowed; backlinks are then
+  unattributable). Renaming a note rewrites
   inbound link targets in live (incl. archived) notes, preserving
   alias/heading/whitespace and leaving code untouched; each
   rewritten note is snapshotted first and `updated_at` is not
@@ -232,9 +246,15 @@ a network service or MCP endpoint.
 - Hostile markdown/search complexity: inline delimiter lookup
   is position-indexed, inline nesting is depth-capped (32),
   table width is capped (64 columns, wider degrades to
-  paragraph text), wiki-link parsing is indexed, and search
-  queries are bounded (8 KiB / 128 clauses / 32-token
-  phrases; input past the bounds is ignored).
+  paragraph text), wiki-link parsing is a single linear scan
+  (hostile opener runs included), phrase matching is KMP over
+  the token stream, and search queries are bounded (8 KiB /
+  128 clauses / 32-token phrases; input past the bounds is
+  ignored). Search/link scale is proof-tested on deterministic
+  synthetic fixtures (4,000-note corpus phrase/exclusion/prefix;
+  3,000-note vault rename + restore rewrite); a real imported
+  vault at the 200,000-note store cap is not yet measured, and
+  the index keeps per-note token streams in memory.
 - Agent facade: control-verb inputs are capped at the store
   format's field caps (refused + audited, so an agent cannot
   create an unloadable store), audit retention is capped
