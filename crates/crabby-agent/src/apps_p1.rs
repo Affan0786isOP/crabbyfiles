@@ -10,6 +10,7 @@
 //! exactly once (plus the documented extras below).
 //!
 //! Catalog verbs with no facade method (`browser.set_privacy_settings`, `browser.set_default_permission`,
+//! `browser.enable_memory_saver`, `browser.remove_discard_exception`,
 //! `mail.delete_permanently`, `notes.purge_note`, …) are still
 //! registered, listed `available: false`, and are never
 //! grantable (not even by `*`); calling one returns
@@ -209,12 +210,19 @@ fn unavailable(app: &str, name: &str, reason: &str) -> BusError {
 fn is_unavailable(app: &str, name: &str) -> bool {
     matches!(
         (app, name),
-        ("browser", "set_privacy_settings" | "set_default_permission")
-            | (
-                "mail",
-                "send_message" | "delete_permanently" | "sync_account"
-            )
-            | ("notes", "purge_note")
+        (
+            "browser",
+            "set_privacy_settings"
+                | "set_default_permission"
+                // Leap-11 memory saver: enabling / removing a
+                // protection is never delegable (tightening-only
+                // policy, mirroring site permissions).
+                | "enable_memory_saver"
+                | "remove_discard_exception"
+        ) | (
+            "mail",
+            "send_message" | "delete_permanently" | "sync_account"
+        ) | ("notes", "purge_note")
     )
 }
 
@@ -254,6 +262,11 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // visited/configured: history-class metadata.
                 | "list_site_permissions"
                 | "site_permission"
+                // Discard-exception rows name sites the user
+                // protected: origin metadata like site
+                // permissions. (memory_saver_status /
+                // plan_tab_discards are counts/indices only.)
+                | "list_discard_exceptions"
         ) | (
             "mail",
             "read_message"
@@ -278,6 +291,11 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "filter_rules_validate"
                 | "filter_rules_dry_run"
                 | "filter_rules_export"
+                // Deferral rows name message/draft ids and due
+                // instants: queue metadata, not a readonly
+                // freebie. (plan_deferral returns only the
+                // caller's own planned instant.)
+                | "list_deferrals"
         ) | (
             "calendar",
             "get_event"
@@ -327,6 +345,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Path lists / bundle identity + landing paths.
                 | "churn" | "point_in_time" | "restore_to_time_plan" | "inspect_bundle"
                 | "plan_bundle_import" | "diff_snapshots" | "restore_dry_run"
+                // Snapshot ids + prune decisions, like
+                // restore_dry_run path lists.
+                | "retention_dry_run"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -552,6 +573,35 @@ fn snapshot_json(v: &crabby_browser::SnapshotView) -> Json {
         ("windows", Json::Num(v.windows as f64)),
         ("tabs", Json::Num(v.tabs as f64)),
         ("tab_groups", Json::Num(v.tab_groups as f64)),
+    ])
+}
+
+fn discard_plan_json(v: &crabby_browser::DiscardPlanView) -> Json {
+    Json::obj(vec![
+        (
+            "discard_indices",
+            Json::Arr(
+                v.discard_indices
+                    .iter()
+                    .map(|i| Json::Num(*i as f64))
+                    .collect(),
+            ),
+        ),
+        ("discarded", Json::Num(v.discarded as f64)),
+        ("est_saved_bytes", Json::Num(v.est_saved_bytes as f64)),
+        (
+            "projected_est_bytes",
+            Json::Num(v.projected_est_bytes as f64),
+        ),
+        ("shortfall_bytes", Json::Num(v.shortfall_bytes as f64)),
+        ("protected_tabs", Json::Num(v.protected_tabs as f64)),
+        ("not_idle_tabs", Json::Num(v.not_idle_tabs as f64)),
+        (
+            "note",
+            Json::s(
+                "estimates only; facade signals are session state (active/pinned/internal/exceptions/activity), no audible/form/capture signals",
+            ),
+        ),
     ])
 }
 
@@ -786,6 +836,31 @@ impl SemanticApp for BrowserApp {
                     "discard_session_snapshot",
                     &[("snapshot_id", "integer", true)],
                 ),
+                // Leap-11 memory saver: status/plan/exceptions
+                // are reads (exceptions sensitive: site names);
+                // discard/restore/sweep and the tightening-only
+                // policy verbs are control + confirmation;
+                // enable/remove-exception have no facade method
+                // and are listed unavailable, never grantable.
+                verb("memory_saver_status", false, &[]),
+                verb("plan_tab_discards", false, &[]),
+                verb("list_discard_exceptions", false, &[]),
+                verb("discard_tab", true, &[("index", "integer", true)]),
+                verb("restore_discarded_tab", true, &[("index", "integer", true)]),
+                verb("discard_idle_tabs", true, &[]),
+                verb(
+                    "protect_site_from_discard",
+                    true,
+                    &[("site", "string", true)],
+                ),
+                verb(
+                    "set_memory_saver_idle_threshold",
+                    true,
+                    &[("secs", "integer", true)],
+                ),
+                verb("disable_memory_saver", true, &[]),
+                destructive("enable_memory_saver", &[]),
+                destructive("remove_discard_exception", &[("site", "string", true)]),
                 destructive("set_default_permission", &[]),
                 destructive("set_privacy_settings", &[]),
             ],
@@ -1828,6 +1903,143 @@ impl SemanticApp for BrowserApp {
                     "discarded snapshot cannot be restored",
                 )
             }
+            "memory_saver_status" => {
+                let v = self.api.memory_saver_status().map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("mode", Json::s(v.mode)),
+                    (
+                        "idle_threshold_secs",
+                        Json::Num(v.idle_threshold_secs as f64),
+                    ),
+                    (
+                        "effective_idle_threshold_secs",
+                        Json::Num(v.effective_idle_threshold_secs as f64),
+                    ),
+                    (
+                        "memory_budget_bytes",
+                        v.memory_budget_bytes
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("tracked_tabs", Json::Num(v.tracked_tabs as f64)),
+                    ("discarded_tabs", Json::Num(v.discarded_tabs as f64)),
+                    (
+                        "est_saved_bytes_now",
+                        Json::Num(v.est_saved_bytes_now as f64),
+                    ),
+                    ("site_exceptions", Json::Num(v.site_exceptions as f64)),
+                    ("discards_total", Json::Num(v.discards_total as f64)),
+                    ("restores_total", Json::Num(v.restores_total as f64)),
+                    (
+                        "note",
+                        Json::s("counts and estimates only; no URLs or titles"),
+                    ),
+                ]))
+            }
+            "plan_tab_discards" => {
+                let v = self.api.plan_tab_discards(now).map_err(classify)?;
+                ok_read(discard_plan_json(&v))
+            }
+            "list_discard_exceptions" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_discard_exceptions()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("pattern", Json::s(&e.pattern)),
+                            ("kind", Json::s(e.kind)),
+                            (
+                                "custom_idle_secs",
+                                e.custom_idle_secs
+                                    .map(|n| Json::Num(n as f64))
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("exceptions", Json::Arr(items))]))
+            }
+            "discard_tab" => {
+                let index = arg_u64(args, "index")? as usize;
+                let tab = self
+                    .api
+                    .discard_tab(index, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("tab", tab_json(&tab))]),
+                    format!("Restore discarded tab {index}"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_discarded_tab")),
+                        ("index", Json::Num(index as f64)),
+                    ]),
+                )
+            }
+            "restore_discarded_tab" => {
+                let index = arg_u64(args, "index")? as usize;
+                let tab = self
+                    .api
+                    .restore_discarded_tab(index, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("tab", tab_json(&tab))]),
+                    format!("Discard tab {index} again"),
+                    Json::obj(vec![
+                        ("op", Json::s("discard_tab")),
+                        ("index", Json::Num(index as f64)),
+                    ]),
+                )
+            }
+            "discard_idle_tabs" => {
+                let v = self
+                    .api
+                    .discard_idle_tabs(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    discard_plan_json(&v),
+                    "restore_discarded_tab per discarded index to undo",
+                )
+            }
+            "protect_site_from_discard" => {
+                let pattern = self
+                    .api
+                    .protect_site_from_discard(arg_str(args, "site")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("pattern", Json::s(&pattern))]),
+                    "removing the protection is user-only in the browser, no agent undo",
+                )
+            }
+            "set_memory_saver_idle_threshold" => {
+                let applied = self
+                    .api
+                    .set_memory_saver_idle_threshold(arg_i64(args, "secs")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("idle_threshold_secs", Json::Num(applied as f64))]),
+                    "lowering the threshold again is user-only, no agent undo",
+                )
+            }
+            "disable_memory_saver" => {
+                self.api
+                    .disable_memory_saver(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("mode", Json::s("off"))]),
+                    "re-enabling the memory saver is user-only, no agent undo",
+                )
+            }
+            "enable_memory_saver" => Err(unavailable(
+                "browser",
+                action,
+                "never delegable: discarding policy that can lose page state is user-only",
+            )),
+            "remove_discard_exception" => Err(unavailable(
+                "browser",
+                action,
+                "never delegable: removing a protection is user-only",
+            )),
             "set_default_permission" => Err(unavailable(
                 "browser",
                 action,
@@ -2216,6 +2428,19 @@ impl SemanticApp for BrowserApp {
                     .map_err(classify)?;
                 Ok(Json::obj(vec![("removed", Json::Bool(removed))]))
             }
+            Some("restore_discarded_tab") => {
+                let index = arg_u64(payload, "index")? as usize;
+                let tab = self
+                    .api
+                    .restore_discarded_tab(index, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("tab", tab_json(&tab))]))
+            }
+            Some("discard_tab") => {
+                let index = arg_u64(payload, "index")? as usize;
+                let tab = self.api.discard_tab(index, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("tab", tab_json(&tab))]))
+            }
             Some("discard_session_snapshot") => {
                 let id = arg_u64(payload, "id")?;
                 self.api
@@ -2311,6 +2536,135 @@ fn filter_evaluation_json(e: &crabby_mail::FilterEvaluation) -> Json {
                     .collect(),
             ),
         ),
+    ])
+}
+
+/// Parse the Leap-11 deferral JSON arguments shared by
+/// plan/schedule: kind, preset (+ params), caller-supplied
+/// zone table, policy preset. The host owns the real timezone
+/// table; a fixed offset is the honest default here.
+fn defer_kind(args: &Json) -> Result<crabby_mail::DeferKind, BusError> {
+    match arg_str(args, "kind")? {
+        "snooze" => Ok(crabby_mail::DeferKind::Snooze),
+        "send-later" | "send_later" => Ok(crabby_mail::DeferKind::SendLater),
+        other => Err(BusError::InvalidInput {
+            reason: format!("unknown deferral kind {other:?} (snooze|send-later)"),
+        }),
+    }
+}
+
+fn deferral_args(
+    args: &Json,
+) -> Result<
+    (
+        crabby_mail::DeferKind,
+        crabby_mail::DeferPreset,
+        crabby_mail::ZoneClock,
+        crabby_mail::DeferPolicy,
+    ),
+    BusError,
+> {
+    use crabby_mail::{DeferPolicy, DeferPreset, OffsetTransition, ZoneClock};
+    let bad = |reason: String| BusError::InvalidInput { reason };
+    let kind = defer_kind(args)?;
+    let secs_of_day = || -> Result<u32, BusError> {
+        u32::try_from(arg_i64(args, "secs_of_day")?)
+            .map_err(|_| bad("secs_of_day out of range".into()))
+    };
+    let preset = match arg_str(args, "preset")? {
+        "after_secs" => DeferPreset::AfterSecs(arg_i64(args, "secs")?),
+        "later_today" => DeferPreset::LaterTodayAt {
+            secs_of_day: secs_of_day()?,
+        },
+        "tomorrow" => DeferPreset::TomorrowAt {
+            secs_of_day: secs_of_day()?,
+        },
+        "next_weekday" => DeferPreset::NextWeekdayAt {
+            weekday: u8::try_from(arg_i64(args, "weekday")?)
+                .map_err(|_| bad("weekday out of range (0=Mon..6=Sun)".into()))?,
+            secs_of_day: secs_of_day()?,
+            strict: opt_bool(args, "strict", false),
+        },
+        "in_days" => DeferPreset::InDaysAt {
+            days: arg_i64(args, "days")?,
+            secs_of_day: secs_of_day()?,
+        },
+        "at_unix" => DeferPreset::AtUnix(arg_i64(args, "unix")?),
+        other => {
+            return Err(bad(format!(
+                "unknown deferral preset {other:?} (after_secs|later_today|tomorrow|next_weekday|in_days|at_unix)"
+            )))
+        }
+    };
+    let transitions = match args.get("transitions") {
+        Some(Json::Arr(rows)) => rows
+            .iter()
+            .map(|row| {
+                let get = |key: &str| {
+                    row.get(key)
+                        .and_then(Json::as_i64)
+                        .ok_or_else(|| bad(format!("each transition needs integer {key}")))
+                };
+                Ok(OffsetTransition {
+                    at_unix: get("at_unix")?,
+                    offset_before_secs: get("offset_before_secs")?,
+                    offset_after_secs: get("offset_after_secs")?,
+                })
+            })
+            .collect::<Result<Vec<_>, BusError>>()?,
+        _ => Vec::new(),
+    };
+    let clock = ZoneClock::new(opt_i64(args, "offset_secs").unwrap_or(0), transitions)
+        .map_err(|e| bad(e.to_string()))?;
+    let mut policy = match opt_str(args, "policy").unwrap_or("default") {
+        "default" => DeferPolicy::default(),
+        "workday" => DeferPolicy::workday(),
+        other => {
+            return Err(bad(format!(
+                "unknown deferral policy {other:?} (default|workday)"
+            )))
+        }
+    };
+    if let Some(n) = opt_i64(args, "min_lead_secs") {
+        policy.min_lead_secs = n;
+    }
+    if let Some(n) = opt_i64(args, "max_ahead_secs") {
+        policy.max_ahead_secs = n;
+    }
+    Ok((kind, preset, clock, policy))
+}
+
+fn planned_deferral_json(plan: &crabby_mail::PlannedDeferral) -> Json {
+    Json::obj(vec![
+        ("kind", Json::s(plan.kind.label())),
+        ("preset", Json::s(plan.preset_label)),
+        ("due_unix", Json::Num(plan.due_unix as f64)),
+        ("due_wall", Json::s(plan.due_wall.label())),
+        ("due_offset_secs", Json::Num(plan.due_offset_secs as f64)),
+        (
+            "requested_wall",
+            plan.requested_wall
+                .map(|w| Json::s(w.label()))
+                .unwrap_or(Json::Null),
+        ),
+        ("resolution", Json::s(format!("{:?}", plan.resolution))),
+        (
+            "adjustments",
+            Json::Arr(
+                plan.adjustments
+                    .iter()
+                    .map(|a| {
+                        Json::obj(vec![
+                            ("kind", Json::s(format!("{:?}", a.kind))),
+                            ("from_unix", Json::Num(a.from_unix as f64)),
+                            ("to_unix", Json::Num(a.to_unix as f64)),
+                            ("reason", Json::s(&a.reason)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("summary", Json::s(plan.summary())),
     ])
 }
 
@@ -2514,6 +2868,52 @@ impl SemanticApp for MailApp {
                 // queue_vacation_reply (confirmation; facade
                 // also gates on can_send = host allow_queue).
                 destructive("run_vacation_trigger", &[]),
+                // Leap-11 deferrals: plan/list are reads (list
+                // sensitive: target ids); schedule/cancel are
+                // control + confirmation. Zone is caller-supplied
+                // (offset_secs + optional transitions table);
+                // policy default|workday.
+                verb(
+                    "plan_deferral",
+                    false,
+                    &[
+                        ("kind", "string", true),
+                        ("preset", "string", true),
+                        ("secs", "integer", false),
+                        ("secs_of_day", "integer", false),
+                        ("weekday", "integer", false),
+                        ("days", "integer", false),
+                        ("strict", "boolean", false),
+                        ("unix", "integer", false),
+                        ("offset_secs", "integer", false),
+                        ("transitions", "array", false),
+                        ("policy", "string", false),
+                    ],
+                ),
+                verb("list_deferrals", false, &[]),
+                verb(
+                    "schedule_deferral",
+                    true,
+                    &[
+                        ("kind", "string", true),
+                        ("target_id", "string", true),
+                        ("preset", "string", true),
+                        ("secs", "integer", false),
+                        ("secs_of_day", "integer", false),
+                        ("weekday", "integer", false),
+                        ("days", "integer", false),
+                        ("strict", "boolean", false),
+                        ("unix", "integer", false),
+                        ("offset_secs", "integer", false),
+                        ("transitions", "array", false),
+                        ("policy", "string", false),
+                    ],
+                ),
+                verb(
+                    "cancel_deferral",
+                    true,
+                    &[("kind", "string", true), ("target_id", "string", true)],
+                ),
                 destructive("send_message", &[("draft_id", "string", true)]),
                 destructive("delete_permanently", &[("id", "string", true)]),
                 destructive("sync_account", &[("account_id", "string", false)]),
@@ -3315,6 +3715,69 @@ impl SemanticApp for MailApp {
                     )
                 }
             }
+            "plan_deferral" => {
+                let (kind, preset, clock, policy) = deferral_args(args)?;
+                let plan = self
+                    .api
+                    .plan_deferral(kind, preset, &clock, &policy, now)
+                    .map_err(classify)?;
+                let mut out = planned_deferral_json(&plan);
+                if let Json::Obj(fields) = &mut out {
+                    fields.insert(
+                        "note".into(),
+                        Json::s("read-only plan; nothing queued, woken, or sent"),
+                    );
+                }
+                ok_read(out)
+            }
+            "list_deferrals" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_deferrals()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("id", Json::s(&e.id)),
+                            ("target_id", Json::s(&e.target_id)),
+                            ("kind", Json::s(e.kind.label())),
+                            ("due_unix", Json::Num(e.due_unix as f64)),
+                            ("priority", Json::s(format!("{:?}", e.priority))),
+                            ("created_unix", Json::Num(e.created_unix as f64)),
+                            ("state", Json::s(format!("{:?}", e.state))),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("deferrals", Json::Arr(items))]))
+            }
+            "schedule_deferral" => {
+                let (kind, preset, clock, policy) = deferral_args(args)?;
+                let target_id = arg_str(args, "target_id")?.to_string();
+                let plan = self
+                    .api
+                    .schedule_deferral(kind, &target_id, preset, &clock, &policy, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    planned_deferral_json(&plan),
+                    format!("Cancel {} deferral for {target_id}", kind.label()),
+                    Json::obj(vec![
+                        ("op", Json::s("cancel_deferral")),
+                        ("kind", Json::s(kind.label())),
+                        ("target_id", Json::s(target_id)),
+                    ]),
+                )
+            }
+            "cancel_deferral" => {
+                let kind = defer_kind(args)?;
+                let cancelled = self
+                    .api
+                    .cancel_deferral(kind, arg_str(args, "target_id")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("cancelled", Json::Bool(cancelled))]),
+                    "schedule_deferral re-creates it",
+                )
+            }
             // Always refuses in the facade (no SMTP transport);
             // dispatch anyway so the refusal is facade-audited.
             "send_message" => {
@@ -3494,6 +3957,19 @@ impl SemanticApp for MailApp {
                 }
                 Ok(Json::obj(vec![("unqueued", Json::Arr(unqueued))]))
             }
+            Some("cancel_deferral") => {
+                let kind = defer_kind(&token.payload)?;
+                let target_id = token
+                    .payload
+                    .get("target_id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let cancelled = self
+                    .api
+                    .cancel_deferral(kind, target_id, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("cancelled", Json::Bool(cancelled))]))
+            }
             _ => Err(BusError::Failed {
                 reason: "unknown mail undo token".into(),
             }),
@@ -3570,6 +4046,32 @@ fn dt_json(dt: crabby_calendar::DateTime) -> Json {
         ("unix", Json::Num(dt.epoch_seconds_as_utc() as f64)),
         ("display", Json::s(dt.to_string())),
     ])
+}
+
+/// Leap-11 conflict-planner config: planner defaults plus the
+/// optional JSON overrides. Invalid values are reported by the
+/// planner itself (audit warnings / suggestion refusal).
+fn conflict_config(args: &Json) -> crabby_calendar::ConflictPlannerConfig {
+    let mut config = crabby_calendar::ConflictPlannerConfig::default();
+    if let Some(v) = args.get("include_all_day").and_then(Json::as_bool) {
+        config.include_all_day = v;
+    }
+    if let Some(v) = args.get("include_tentative").and_then(Json::as_bool) {
+        config.include_tentative = v;
+    }
+    let set_u32 = |key: &str, slot: &mut u32| {
+        if let Some(n) = opt_u64(args, key) {
+            *slot = n.min(u64::from(u32::MAX)) as u32;
+        }
+    };
+    set_u32("buffer_minutes", &mut config.buffer_minutes);
+    set_u32("granularity_minutes", &mut config.granularity_minutes);
+    set_u32("search_days", &mut config.search_days);
+    set_u32("min_duration_minutes", &mut config.min_duration_minutes);
+    if let Some(n) = opt_u64(args, "max_alternatives") {
+        config.max_alternatives = n as usize;
+    }
+    config
 }
 
 fn dt_arg(args: &Json, key: &str) -> Result<crabby_calendar::DateTime, BusError> {
@@ -3742,6 +4244,46 @@ impl SemanticApp for CalendarApp {
                     ],
                 ),
                 verb("release_tentative_hold", true, &[("id", "string", true)]),
+                // Leap-11 conflict planner: read-only, ids/times
+                // and counts only (no titles), so plain readonly.
+                // Config overrides ride on the planner defaults;
+                // working hours stay the facade default.
+                verb(
+                    "audit_conflicts",
+                    false,
+                    &[
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                        ("include_all_day", "boolean", false),
+                        ("include_tentative", "boolean", false),
+                    ],
+                ),
+                verb(
+                    "calendar_day_loads",
+                    false,
+                    &[
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                        ("include_all_day", "boolean", false),
+                        ("include_tentative", "boolean", false),
+                    ],
+                ),
+                verb(
+                    "suggest_conflict_resolutions",
+                    false,
+                    &[
+                        ("event_id", "string", true),
+                        ("occurrence_start_unix", "integer", true),
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                        ("not_before_unix", "integer", false),
+                        ("buffer_minutes", "integer", false),
+                        ("granularity_minutes", "integer", false),
+                        ("search_days", "integer", false),
+                        ("max_alternatives", "integer", false),
+                        ("min_duration_minutes", "integer", false),
+                    ],
+                ),
                 verb(
                     "upcoming_reminders",
                     false,
@@ -4214,6 +4756,247 @@ impl SemanticApp for CalendarApp {
                     Json::obj(vec![("hold", hold_json(&hold))]),
                     "place a new hold to restore (it gets a fresh id)",
                 )
+            }
+            "audit_conflicts" => {
+                let audit = self
+                    .api
+                    .audit_conflicts(
+                        dt_arg(args, "start_unix")?,
+                        dt_arg(args, "end_unix")?,
+                        &conflict_config(args),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(audit.summary())),
+                    ("clean", Json::Bool(audit.is_clean())),
+                    (
+                        "pairs",
+                        Json::Arr(
+                            audit
+                                .pairs
+                                .iter()
+                                .map(|pair| {
+                                    Json::obj(vec![
+                                        ("a_event_id", Json::s(&pair.a_event_id)),
+                                        (
+                                            "a_start_unix",
+                                            Json::Num(pair.a_start.epoch_seconds_as_utc() as f64),
+                                        ),
+                                        ("b_event_id", Json::s(&pair.b_event_id)),
+                                        (
+                                            "b_start_unix",
+                                            Json::Num(pair.b_start.epoch_seconds_as_utc() as f64),
+                                        ),
+                                        ("overlap_minutes", Json::Num(pair.overlap_minutes as f64)),
+                                        ("cross_calendar", Json::Bool(pair.cross_calendar)),
+                                        ("containment", Json::Bool(pair.containment)),
+                                        ("severity", Json::s(pair.severity.label())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "clusters",
+                        Json::Arr(
+                            audit
+                                .clusters
+                                .iter()
+                                .map(|cluster| {
+                                    Json::obj(vec![
+                                        (
+                                            "members",
+                                            Json::Arr(
+                                                cluster
+                                                    .members
+                                                    .iter()
+                                                    .map(|(id, start)| {
+                                                        Json::obj(vec![
+                                                            ("event_id", Json::s(id)),
+                                                            (
+                                                                "start_unix",
+                                                                Json::Num(
+                                                                    start.epoch_seconds_as_utc()
+                                                                        as f64,
+                                                                ),
+                                                            ),
+                                                        ])
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        ),
+                                        (
+                                            "span_start_unix",
+                                            Json::Num(
+                                                cluster.span_start.epoch_seconds_as_utc() as f64
+                                            ),
+                                        ),
+                                        (
+                                            "span_end_unix",
+                                            Json::Num(
+                                                cluster.span_end.epoch_seconds_as_utc() as f64
+                                            ),
+                                        ),
+                                        (
+                                            "peak_concurrency",
+                                            Json::Num(cluster.peak_concurrency as f64),
+                                        ),
+                                        (
+                                            "total_overlap_minutes",
+                                            Json::Num(cluster.total_overlap_minutes as f64),
+                                        ),
+                                        ("cross_calendar", Json::Bool(cluster.cross_calendar)),
+                                        ("severity", Json::s(cluster.severity.label())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "double_booked_minutes",
+                        Json::Num(audit.double_booked_minutes as f64),
+                    ),
+                    ("busy_minutes", Json::Num(audit.busy_minutes as f64)),
+                    (
+                        "outside_working_hours",
+                        Json::Arr(
+                            audit
+                                .outside_working_hours
+                                .iter()
+                                .map(|(id, start, minutes)| {
+                                    Json::obj(vec![
+                                        ("event_id", Json::s(id)),
+                                        (
+                                            "start_unix",
+                                            Json::Num(start.epoch_seconds_as_utc() as f64),
+                                        ),
+                                        ("outside_minutes", Json::Num(*minutes as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "per_calendar",
+                        Json::Arr(
+                            audit
+                                .per_calendar
+                                .iter()
+                                .map(|load| {
+                                    Json::obj(vec![
+                                        ("calendar_id", Json::s(&load.calendar_id)),
+                                        ("event_count", Json::Num(load.event_count as f64)),
+                                        ("busy_minutes", Json::Num(load.busy_minutes as f64)),
+                                        (
+                                            "conflict_minutes",
+                                            Json::Num(load.conflict_minutes as f64),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("considered", Json::Num(audit.considered as f64)),
+                    ("skipped", Json::Num(audit.skipped as f64)),
+                    ("warnings", strs_json(&audit.warnings)),
+                    (
+                        "note",
+                        Json::s("read-only audit; ids and times only, no titles"),
+                    ),
+                ]))
+            }
+            "calendar_day_loads" => {
+                let loads = self
+                    .api
+                    .calendar_day_loads(
+                        dt_arg(args, "start_unix")?,
+                        dt_arg(args, "end_unix")?,
+                        &conflict_config(args),
+                        now,
+                    )
+                    .map_err(classify)?;
+                let items: Vec<Json> = loads
+                    .iter()
+                    .map(|load| {
+                        Json::obj(vec![
+                            (
+                                "date",
+                                Json::s(format!(
+                                    "{:04}-{:02}-{:02}",
+                                    load.date.year, load.date.month, load.date.day
+                                )),
+                            ),
+                            ("working_minutes", Json::Num(load.working_minutes as f64)),
+                            ("busy_minutes", Json::Num(load.busy_minutes as f64)),
+                            ("free_minutes", Json::Num(load.free_minutes as f64)),
+                            (
+                                "longest_free_block_minutes",
+                                Json::Num(load.longest_free_block_minutes as f64),
+                            ),
+                            ("small_gaps", Json::Num(load.small_gaps as f64)),
+                            (
+                                "utilization_permille",
+                                Json::Num(load.utilization_permille as f64),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("days", Json::Arr(items))]))
+            }
+            "suggest_conflict_resolutions" => {
+                let not_before = match opt_i64(args, "not_before_unix") {
+                    Some(secs) => crabby_calendar::DateTime::from_epoch_seconds_utc(secs),
+                    None => crabby_calendar::DateTime::from_epoch_seconds_utc(now),
+                };
+                let suggestions = self
+                    .api
+                    .suggest_conflict_resolutions(
+                        arg_str(args, "event_id")?,
+                        dt_arg(args, "occurrence_start_unix")?,
+                        dt_arg(args, "start_unix")?,
+                        dt_arg(args, "end_unix")?,
+                        not_before,
+                        &conflict_config(args),
+                        now,
+                    )
+                    .map_err(classify)?;
+                let items: Vec<Json> = suggestions
+                    .iter()
+                    .map(|sug| {
+                        Json::obj(vec![
+                            ("kind", Json::s(sug.kind.label())),
+                            ("event_id", Json::s(&sug.event_id)),
+                            (
+                                "occurrence_start_unix",
+                                Json::Num(sug.occurrence_start.epoch_seconds_as_utc() as f64),
+                            ),
+                            (
+                                "new_start_unix",
+                                Json::Num(sug.new_start.epoch_seconds_as_utc() as f64),
+                            ),
+                            (
+                                "new_end_unix",
+                                Json::Num(sug.new_end.epoch_seconds_as_utc() as f64),
+                            ),
+                            (
+                                "displacement_minutes",
+                                Json::Num(sug.displacement_minutes as f64),
+                            ),
+                            ("same_day", Json::Bool(sug.same_day)),
+                            ("score", Json::Num(sug.score as f64)),
+                            ("rationale", strs_json(&sug.rationale)),
+                            ("summary", Json::s(sug.summary())),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("suggestions", Json::Arr(items)),
+                    (
+                        "note",
+                        Json::s("planning only; applying a move is update_event"),
+                    ),
+                ]))
             }
             "upcoming_reminders" => {
                 let from = match opt_i64(args, "from_unix") {
@@ -7413,6 +8196,18 @@ impl SemanticApp for BackupApp {
                 ),
                 verb("gc_plan", false, &[("job_id", "string", true)]),
                 verb("retention_plan", false, &[("job_id", "string", true)]),
+                // Leap-11 GFS prune dry run: read-only, sensitive
+                // (snapshot ids/decisions); a blocked verdict
+                // must not be applied by any caller.
+                verb(
+                    "retention_dry_run",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("policy_text", "string", false),
+                        ("pinned_ids", "array", false),
+                    ],
+                ),
                 verb(
                     "file_history",
                     false,
@@ -7953,6 +8748,123 @@ impl SemanticApp for BackupApp {
                         "note",
                         Json::s(
                             "GFS default plan only, nothing deleted; apply_retention prunes behind its grant",
+                        ),
+                    ),
+                ]))
+            }
+            "retention_dry_run" => {
+                let pinned_ids = match args.get("pinned_ids") {
+                    Some(_) => str_arr(args, "pinned_ids")?,
+                    None => Vec::new(),
+                };
+                let plan = self
+                    .api
+                    .retention_dry_run(
+                        arg_str(args, "job_id")?,
+                        opt_str(args, "policy_text"),
+                        &pinned_ids,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("verdict", Json::s(plan.verdict.label())),
+                    ("safe_to_apply", Json::Bool(plan.is_safe_to_apply())),
+                    ("summary", Json::s(plan.summary())),
+                    (
+                        "decisions",
+                        Json::Arr(
+                            plan.decisions
+                                .iter()
+                                .map(|d| {
+                                    Json::obj(vec![
+                                        ("snapshot_id", Json::s(&d.snapshot_id)),
+                                        ("created_unix", Json::Num(d.created_unix as f64)),
+                                        ("action", Json::s(d.action.label())),
+                                        (
+                                            "keep_reasons",
+                                            Json::Arr(
+                                                d.keep_reasons
+                                                    .iter()
+                                                    .map(|r| Json::s(r.label()))
+                                                    .collect(),
+                                            ),
+                                        ),
+                                        ("logical_bytes", Json::Num(d.logical_bytes as f64)),
+                                        (
+                                            "unique_bytes",
+                                            d.unique_bytes
+                                                .map(|n| Json::Num(n as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        ("pinned", Json::Bool(d.pinned)),
+                                        ("locked", Json::Bool(d.locked)),
+                                        ("explanation", Json::s(&d.explanation)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "gates",
+                        Json::Arr(
+                            plan.gates
+                                .iter()
+                                .map(|g| {
+                                    Json::obj(vec![
+                                        (
+                                            "severity",
+                                            Json::s(match g.severity {
+                                                crabby_backup::GateSeverity::Block => "block",
+                                                crabby_backup::GateSeverity::Warn => "warn",
+                                            }),
+                                        ),
+                                        ("code", Json::s(g.code)),
+                                        ("message", Json::s(&g.message)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("anomalies", strs_json(&plan.anomalies)),
+                    ("kept_count", Json::Num(plan.kept_count as f64)),
+                    ("prune_count", Json::Num(plan.prune_count as f64)),
+                    ("deferred_count", Json::Num(plan.deferred_count as f64)),
+                    (
+                        "reclaim_unique_bytes",
+                        Json::Num(plan.reclaim_unique_bytes as f64),
+                    ),
+                    (
+                        "reclaim_unknown_count",
+                        Json::Num(plan.reclaim_unknown_count as f64),
+                    ),
+                    (
+                        "prune_logical_bytes",
+                        Json::Num(plan.prune_logical_bytes as f64),
+                    ),
+                    (
+                        "kept_logical_bytes",
+                        Json::Num(plan.kept_logical_bytes as f64),
+                    ),
+                    (
+                        "oldest_kept_unix",
+                        plan.oldest_kept_unix
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "newest_kept_unix",
+                        plan.newest_kept_unix
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "largest_kept_gap_days",
+                        Json::Num(plan.largest_kept_gap_days as f64),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "dry run only, nothing deleted; a blocked verdict must not be applied",
                         ),
                     ),
                 ]))

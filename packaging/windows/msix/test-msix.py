@@ -85,6 +85,16 @@ check(script.index("IdentityName '$IdentityName' invalid")
 check(script.index("MSIX version '$Version' invalid")
       < script.index("Remove-Item $stage"),
       "version validation runs before stage deletion")
+# A junction/symlink OutDir or stage dir would redirect the
+# recursive stage delete (and the pack output) into its target.
+for needle in ("Assert-PlainDirectory $OutDir",
+               "Assert-PlainDirectory $stage",
+               "is a junction/symlink", "is not a directory",
+               "[System.IO.FileAttributes]::ReparsePoint"):
+    check(needle in script, f"build-msix.ps1 contains {needle!r}")
+check(script.index("Assert-PlainDirectory $stage")
+      < script.index("Remove-Item $stage"),
+      "build-msix.ps1 guards stage before recursive remove")
 ident = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-]{2,49}$")
 for good in ("CrabbyFiles.Placeholder", "12345Publisher.CrabbyFiles"):
     check(ident.match(good) is not None, f"identity {good!r} accepted")

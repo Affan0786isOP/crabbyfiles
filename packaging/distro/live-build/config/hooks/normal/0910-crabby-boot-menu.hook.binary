@@ -37,9 +37,16 @@ strip_tokens() {
 has_boot_live() {
   printf '%s' "$1" | grep -Eq '(^|[[:space:]])boot=live([[:space:]]|$)'
 }
+# A symlinked bootloader config is never edited: sed -i would
+# replace the link, >> appends would write into the link target,
+# and mv of the theme tmp over it would swap the config for a
+# link. Skip it (no-op, like a missing config).
+cfg_ok() {
+  [ -f "$1" ] && [ ! -L "$1" ]
+}
 
 for f in isolinux/*.cfg boot/grub/grub.cfg grub/grub.cfg; do
-  [ -f "$f" ] || continue
+  cfg_ok "$f" || continue
   # "Debian GNU/Linux" -> honest Crabby branding; keep "live" wording.
   sed -i 's/Debian GNU\/Linux/Crabby Linux (prototype, based on Debian)/g' "$f" 2>/dev/null || true
   sed -i 's/menu title.*/menu title Crabby Linux (prototype, based on Debian)/' "$f" 2>/dev/null || true
@@ -49,7 +56,7 @@ done
 # on the ISO; try the layouts live-build generates and only wire
 # the one whose theme file actually exists.
 for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
-  [ -f "$grub_cfg" ] || continue
+  cfg_ok "$grub_cfg" || continue
   case "$grub_cfg" in
     boot/grub/grub.cfg) theme_dir="boot/grub/themes/crabby" ;;
     *) theme_dir="grub/themes/crabby" ;;
@@ -61,6 +68,9 @@ for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
   # or built into the GRUB image); a failed insmod must not stop
   # boot, so each line is independent.
   tmp="$grub_cfg.crabby-tmp"
+  # A pre-existing tmp (above all a symlink) is never written
+  # through or mv-ed over the config: skip theme wiring.
+  if [ -e "$tmp" ] || [ -L "$tmp" ]; then continue; fi
   {
     echo "# Crabby theme (0910-crabby-boot-menu hook)"
     echo "insmod png"
@@ -79,7 +89,7 @@ done
 # and idempotent, a no-op when no live entry is found. It never
 # adds crabby.smoke, and the default entry is never modified.
 for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
-  [ -f "$grub_cfg" ] || continue
+  cfg_ok "$grub_cfg" || continue
   grep -q 'Crabby Linux (persistent' "$grub_cfg" 2>/dev/null && continue
   linux_line=$(grep -m1 -E '^[[:space:]]*linux[[:space:]]' "$grub_cfg" 2>/dev/null) || continue
   [ -n "$linux_line" ] || continue
@@ -99,7 +109,7 @@ done
 # isolinux (BIOS) equivalent: a persistent label derived from the
 # first live label's kernel/append lines.
 for cfg in isolinux/live.cfg isolinux/isolinux.cfg; do
-  [ -f "$cfg" ] || continue
+  cfg_ok "$cfg" || continue
   grep -q 'label crabby-persistent' "$cfg" 2>/dev/null && continue
   kernel_line=$(grep -m1 -E '^[[:space:]]*kernel[[:space:]]' "$cfg" 2>/dev/null) || continue
   append_line=$(grep -m1 -E '^[[:space:]]*append[[:space:]]' "$cfg" 2>/dev/null) || continue
@@ -125,7 +135,7 @@ done
 # that consumes crabby.recovery=1 is still owed, and the entry
 # is labelled prototype accordingly.
 for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
-  [ -f "$grub_cfg" ] || continue
+  cfg_ok "$grub_cfg" || continue
   grep -q 'Crabby Linux (recovery' "$grub_cfg" 2>/dev/null && continue
   linux_line=$(grep -m1 -E '^[[:space:]]*linux[[:space:]]' "$grub_cfg" 2>/dev/null) || continue
   [ -n "$linux_line" ] || continue
@@ -143,7 +153,7 @@ for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
 done
 
 for cfg in isolinux/live.cfg isolinux/isolinux.cfg; do
-  [ -f "$cfg" ] || continue
+  cfg_ok "$cfg" || continue
   grep -q 'label crabby-recovery' "$cfg" 2>/dev/null && continue
   kernel_line=$(grep -m1 -E '^[[:space:]]*kernel[[:space:]]' "$cfg" 2>/dev/null) || continue
   append_line=$(grep -m1 -E '^[[:space:]]*append[[:space:]]' "$cfg" 2>/dev/null) || continue

@@ -99,6 +99,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "list_workspace_layouts"
                 | "diff_workspace_layouts"
                 | "export_workspace_layouts"
+                // Settings bundle export carries values (sensitive
+                // keys excluded by the exporter); import/profile
+                // plans name keys and profiles. Same class as
+                // settings.export / settings.plan_import.
+                | "export_settings_bundle"
+                | "plan_settings_import"
+                | "plan_profile_migration"
         ) | ("notifications", "list" | "search")
             | ("wm", "list_windows")
             // search.query returns file names/paths and (when
@@ -349,6 +356,149 @@ fn geo_arg(row: &Json, key: &str) -> crabby_wm::model::Geo {
     crabby_wm::model::Geo::new(get("x", 0), get("y", 0), get("w", 1920), get("h", 1080))
 }
 
+/// Leap-11 migration plan as JSON: keys/pages/kinds/reasons and
+/// counts only, never old/new values (the bundle text itself is
+/// the export verb's job, behind its sensitive grant).
+fn migration_plan_json(plan: &crabby_shell::settings_migration::MigrationPlan) -> Json {
+    use crabby_shell::settings_migration::ActionKind;
+    Json::obj(vec![
+        ("summary", Json::s(plan.summary())),
+        ("blocked", Json::Bool(plan.blocked)),
+        (
+            "requires_confirmation",
+            Json::Bool(plan.requires_confirmation),
+        ),
+        ("sets", Json::Num(plan.sets() as f64)),
+        ("deletes", Json::Num(plan.deletes() as f64)),
+        ("skips", Json::Num(plan.skips() as f64)),
+        ("unchanged", Json::Num(plan.unchanged as f64)),
+        (
+            "actions",
+            Json::Arr(
+                plan.actions
+                    .iter()
+                    .map(|a| {
+                        Json::obj(vec![
+                            ("key", Json::s(&a.key)),
+                            ("page", Json::s(a.page.id())),
+                            (
+                                "kind",
+                                Json::s(match a.kind {
+                                    ActionKind::Set => "set",
+                                    ActionKind::Delete => "delete",
+                                    ActionKind::Skip => "skip",
+                                }),
+                            ),
+                            ("reason", Json::s(&a.reason)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "conflicts",
+            Json::Arr(
+                plan.conflicts
+                    .iter()
+                    .map(|c| {
+                        Json::obj(vec![
+                            ("key", Json::s(&c.key)),
+                            ("page", Json::s(c.page.id())),
+                            ("type_change", Json::Bool(c.type_change)),
+                            ("resolution", Json::s(&c.resolution)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "refused",
+            Json::Arr(
+                plan.refused
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("subject", Json::s(&r.subject)),
+                            ("reason", Json::s(&r.reason)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("warnings", strings(&plan.warnings)),
+        (
+            "per_page",
+            Json::Arr(
+                plan.per_page
+                    .iter()
+                    .map(|(page, summary)| {
+                        Json::obj(vec![
+                            ("page", Json::s(page.id())),
+                            ("set", Json::Num(summary.set as f64)),
+                            ("delete", Json::Num(summary.delete as f64)),
+                            ("skip", Json::Num(summary.skip as f64)),
+                            ("unchanged", Json::Num(summary.unchanged as f64)),
+                            ("conflicts", Json::Num(summary.conflicts as f64)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "note",
+            Json::s("dry-run plan; nothing changed, values not returned"),
+        ),
+    ])
+}
+
+fn profile_plan_json(plan: &crabby_shell::settings_migration::ProfileMigrationPlan) -> Json {
+    use crabby_shell::settings_migration::ProfileActionKind;
+    Json::obj(vec![
+        ("summary", Json::s(plan.summary())),
+        (
+            "actions",
+            Json::Arr(
+                plan.actions
+                    .iter()
+                    .map(|a| {
+                        Json::obj(vec![
+                            ("incoming_name", Json::s(&a.incoming_name)),
+                            ("final_name", Json::s(&a.final_name)),
+                            (
+                                "kind",
+                                Json::s(match a.kind {
+                                    ProfileActionKind::Create => "create",
+                                    ProfileActionKind::Replace => "replace",
+                                    ProfileActionKind::Merge => "merge",
+                                    ProfileActionKind::RenameCreate => "rename_create",
+                                    ProfileActionKind::Skip => "skip",
+                                }),
+                            ),
+                            ("keys", Json::Num(a.keys as f64)),
+                            ("reason", Json::s(&a.reason)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "refused",
+            Json::Arr(
+                plan.refused
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("subject", Json::s(&r.subject)),
+                            ("reason", Json::s(&r.reason)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("note", Json::s("dry-run plan; nothing changed")),
+    ])
+}
+
 pub struct ShellApp {
     api: crabby_shell::agent::AgentApi,
     undo_notifications: Vec<(u64, Vec<crabby_shell::Notification>)>,
@@ -483,6 +633,42 @@ impl SemanticApp for ShellApp {
                             ("snap_gap", "integer", false),
                             ("workspace_count", "integer", false),
                         ]),
+                    ),
+                    // Leap-11 settings bundle migration: export/
+                    // plans are reads (sensitive, see
+                    // is_sensitive); apply/rollback are control +
+                    // confirmation from the facade.
+                    "export_settings_bundle" => (
+                        false,
+                        schema(&[
+                            ("pages", "array", false),
+                            ("include_profiles", "boolean", false),
+                        ]),
+                    ),
+                    "plan_settings_import" => (
+                        false,
+                        schema(&[
+                            ("text", "string", true),
+                            ("policy", "string", false),
+                            ("allow_deletions", "boolean", false),
+                        ]),
+                    ),
+                    "plan_profile_migration" => (
+                        false,
+                        schema(&[("text", "string", true), ("policy", "string", false)]),
+                    ),
+                    "apply_settings_import" => (
+                        true,
+                        schema(&[
+                            ("text", "string", true),
+                            ("policy", "string", false),
+                            ("allow_deletions", "boolean", false),
+                        ]),
+                    ),
+                    "rollback_settings_import" => (true, schema(&[])),
+                    "apply_profile_migration" => (
+                        true,
+                        schema(&[("text", "string", true), ("policy", "string", false)]),
                     ),
                     _ => (true, schema(&[])),
                 };
@@ -1156,6 +1342,100 @@ impl SemanticApp for ShellApp {
                     "plan only in the facade; the host executes steps, nothing moved or launched yet",
                 )
             }
+            "export_settings_bundle" => {
+                let pages: Vec<String> = match args.get("pages") {
+                    Some(Json::Arr(items)) => items
+                        .iter()
+                        .map(|i| {
+                            i.as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| BusError::InvalidInput {
+                                    reason: "pages must be an array of strings".into(),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    _ => Vec::new(),
+                };
+                let page_refs: Vec<&str> = pages.iter().map(String::as_str).collect();
+                let text = self
+                    .api
+                    .export_settings_bundle(
+                        &page_refs,
+                        opt_bool(args, "include_profiles", false),
+                        now,
+                    )
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("text", Json::s(text)),
+                    (
+                        "note",
+                        Json::s("sensitive keys are excluded and never returned"),
+                    ),
+                ]))
+            }
+            "plan_settings_import" => {
+                let plan = self
+                    .api
+                    .plan_settings_import(
+                        arg_str(args, "text")?,
+                        opt_str(args, "policy").unwrap_or("prefer-incoming"),
+                        opt_bool(args, "allow_deletions", false),
+                    )
+                    .map_err(err)?;
+                read(migration_plan_json(&plan))
+            }
+            "plan_profile_migration" => {
+                let plan = self
+                    .api
+                    .plan_profile_migration(
+                        arg_str(args, "text")?,
+                        opt_str(args, "policy").unwrap_or("skip-existing"),
+                    )
+                    .map_err(err)?;
+                read(profile_plan_json(&plan))
+            }
+            "apply_settings_import" => {
+                let summary = self
+                    .api
+                    .apply_settings_import(
+                        arg_str(args, "text")?,
+                        opt_str(args, "policy").unwrap_or("prefer-incoming"),
+                        opt_bool(args, "allow_deletions", false),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(err)?;
+                undoable(
+                    Json::obj(vec![("summary", Json::s(summary))]),
+                    "Roll back the settings import".into(),
+                    Json::obj(vec![("op", Json::s("rollback_settings_import"))]),
+                )
+            }
+            "rollback_settings_import" => {
+                let summary = self
+                    .api
+                    .rollback_settings_import(confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("summary", Json::s(summary))]),
+                    "import again to redo",
+                )
+            }
+            "apply_profile_migration" => {
+                let summary = self
+                    .api
+                    .apply_profile_migration(
+                        arg_str(args, "text")?,
+                        opt_str(args, "policy").unwrap_or("skip-existing"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("summary", Json::s(summary))]),
+                    "delete imported profiles to undo",
+                )
+            }
             "request_screenshot" => {
                 let grant = self.api.request_screenshot(confirmed, now).map_err(err)?;
                 mutated(
@@ -1204,6 +1484,10 @@ impl SemanticApp for ShellApp {
                     .rename_workspace_layout(&name, &new_name, true, now)
                     .map_err(err)?;
                 Ok(Json::obj(vec![("name", Json::s(new_name))]))
+            }
+            Some("rollback_settings_import") => {
+                let summary = self.api.rollback_settings_import(true, now).map_err(err)?;
+                Ok(Json::obj(vec![("summary", Json::s(summary))]))
             }
             Some("set_workspace_layout_hotkey") => {
                 let name = arg_str(&token.payload, "name")?.to_string();
@@ -3086,6 +3370,32 @@ impl WidgetsApp {
     }
 }
 
+fn layout_report_json(report: &crabby_widgets::shell::LayoutReport) -> Json {
+    Json::obj(vec![
+        ("columns", Json::Num(report.columns as f64)),
+        ("rows", Json::Num(report.rows as f64)),
+        ("widget_count", Json::Num(report.widget_count as f64)),
+        ("occupied_cells", Json::Num(report.occupied_cells as f64)),
+        ("total_cells", Json::Num(report.total_cells as f64)),
+        (
+            "holes",
+            Json::Arr(
+                report
+                    .holes
+                    .iter()
+                    .map(|(col, row)| {
+                        Json::obj(vec![
+                            ("col", Json::Num(*col as f64)),
+                            ("row", Json::Num(*row as f64)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("overflow_rows", Json::Num(report.overflow_rows as f64)),
+    ])
+}
+
 fn widget_json(w: &crabby_widgets::model::WidgetInstance) -> Json {
     Json::obj(vec![
         ("id", Json::Num(w.id as f64)),
@@ -3131,6 +3441,21 @@ impl SemanticApp for WidgetsApp {
                             ("show_seconds", "boolean", false),
                             ("units_celsius", "boolean", false),
                         ]),
+                    ),
+                    // Remy #446 widgets depth: summary/layout/
+                    // accessibility are reads; duplicate/todo
+                    // edits are control + confirmation.
+                    "board_summary" | "get_layout" | "get_accessibility" => (false, schema(&[])),
+                    "duplicate_widget" | "clear_done_todos" => {
+                        (true, schema(&[("id", "integer", true)]))
+                    }
+                    "add_todo" => (
+                        true,
+                        schema(&[("id", "integer", true), ("text", "string", true)]),
+                    ),
+                    "toggle_todo" => (
+                        true,
+                        schema(&[("id", "integer", true), ("index", "integer", true)]),
                     ),
                     _ => (true, schema(&[])),
                 };
@@ -3333,6 +3658,200 @@ impl SemanticApp for WidgetsApp {
                     ),
                 }
             }
+            "board_summary" => {
+                let (health, layout) = self.api.board_summary(now).map_err(err)?;
+                read(Json::obj(vec![
+                    ("widget_count", Json::Num(health.widget_count as f64)),
+                    ("capacity", Json::Num(health.capacity as f64)),
+                    ("is_full", Json::Bool(health.is_full)),
+                    (
+                        "providerless_ids",
+                        Json::Arr(
+                            health
+                                .providerless_ids
+                                .iter()
+                                .map(|id| Json::Num(*id as f64))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "empty_notes_ids",
+                        Json::Arr(
+                            health
+                                .empty_notes_ids
+                                .iter()
+                                .map(|id| Json::Num(*id as f64))
+                                .collect(),
+                        ),
+                    ),
+                    ("duplicate_titles", strings(&health.duplicate_titles)),
+                    (
+                        "kinds_present",
+                        Json::Arr(
+                            health
+                                .kinds_present
+                                .iter()
+                                .map(|k| Json::s(k.id()))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "kinds_missing",
+                        Json::Arr(
+                            health
+                                .kinds_missing
+                                .iter()
+                                .map(|k| Json::s(k.id()))
+                                .collect(),
+                        ),
+                    ),
+                    ("todo_done", Json::Num(health.todo_progress.0 as f64)),
+                    ("todo_total", Json::Num(health.todo_progress.1 as f64)),
+                    ("layout", layout_report_json(&layout)),
+                ]))
+            }
+            "get_layout" => {
+                let (placements, focus_order) = self.api.get_layout(now).map_err(err)?;
+                read(Json::obj(vec![
+                    (
+                        "placements",
+                        Json::Arr(
+                            placements
+                                .iter()
+                                .map(|pl| {
+                                    Json::obj(vec![
+                                        ("id", Json::Num(pl.id as f64)),
+                                        ("col", Json::Num(pl.col as f64)),
+                                        ("row", Json::Num(pl.row as f64)),
+                                        ("col_span", Json::Num(pl.col_span as f64)),
+                                        ("row_span", Json::Num(pl.row_span as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "focus_order",
+                        Json::Arr(focus_order.iter().map(|id| Json::Num(*id as f64)).collect()),
+                    ),
+                ]))
+            }
+            "get_accessibility" => {
+                let nodes = self.api.get_accessibility(now).map_err(err)?;
+                read(Json::obj(vec![(
+                    "nodes",
+                    Json::Arr(
+                        nodes
+                            .iter()
+                            .map(|n| {
+                                Json::obj(vec![
+                                    ("id", Json::Num(n.id as f64)),
+                                    ("role", Json::s(n.role)),
+                                    ("label", Json::s(&n.label)),
+                                    ("description", Json::s(&n.description)),
+                                    ("position", Json::Num(n.position as f64)),
+                                    ("set_size", Json::Num(n.set_size as f64)),
+                                    ("grid_col", Json::Num(n.grid_col as f64)),
+                                    ("grid_row", Json::Num(n.grid_row as f64)),
+                                    ("col_span", Json::Num(n.col_span as f64)),
+                                    ("row_span", Json::Num(n.row_span as f64)),
+                                    ("size_label", Json::s(n.size_label)),
+                                    ("data_source", Json::s(n.data_source)),
+                                    ("refresh_label", Json::s(&n.refresh_label)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "duplicate_widget" => {
+                let id = arg_u64(args, "id")?;
+                let new_id = self.api.duplicate_widget(id, confirmed, now).map_err(err)?;
+                undoable(
+                    Json::obj(vec![("id", Json::Num(new_id as f64))]),
+                    format!("Remove duplicated widget {new_id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("remove_widget")),
+                        ("id", Json::Num(new_id as f64)),
+                    ]),
+                )
+            }
+            "add_todo" => {
+                let id = arg_u64(args, "id")?;
+                let snapshot = self
+                    .api
+                    .board
+                    .widgets
+                    .iter()
+                    .position(|w| w.id == id)
+                    .map(|i| (i, self.api.board.widgets[i].clone()));
+                let index = self
+                    .api
+                    .add_todo(id, arg_str(args, "text")?, confirmed, now)
+                    .map_err(err)?;
+                match snapshot {
+                    Some((pos, widget)) => {
+                        let key = self.stash_widget(pos, widget);
+                        undoable(
+                            Json::obj(vec![("index", Json::Num(index as f64))]),
+                            format!("Remove the added to-do from widget {id}"),
+                            Json::obj(vec![
+                                ("op", Json::s("restore_widget_config")),
+                                ("key", Json::Num(key as f64)),
+                            ]),
+                        )
+                    }
+                    None => mutated(
+                        Json::obj(vec![("index", Json::Num(index as f64))]),
+                        "widget was not found to snapshot",
+                    ),
+                }
+            }
+            "toggle_todo" => {
+                let id = arg_u64(args, "id")?;
+                let index = opt_u64(args, "index").unwrap_or(0) as usize;
+                let done = self
+                    .api
+                    .toggle_todo(id, index, confirmed, now)
+                    .map_err(err)?;
+                undoable(
+                    Json::obj(vec![("done", Json::Bool(done))]),
+                    format!("Toggle to-do {index} on widget {id} back"),
+                    Json::obj(vec![
+                        ("op", Json::s("toggle_todo")),
+                        ("id", Json::Num(id as f64)),
+                        ("index", Json::Num(index as f64)),
+                    ]),
+                )
+            }
+            "clear_done_todos" => {
+                let id = arg_u64(args, "id")?;
+                let snapshot = self
+                    .api
+                    .board
+                    .widgets
+                    .iter()
+                    .position(|w| w.id == id)
+                    .map(|i| (i, self.api.board.widgets[i].clone()));
+                let removed = self.api.clear_done_todos(id, confirmed, now).map_err(err)?;
+                match snapshot {
+                    Some((pos, widget)) if removed > 0 => {
+                        let key = self.stash_widget(pos, widget);
+                        undoable(
+                            Json::obj(vec![("removed", Json::Num(removed as f64))]),
+                            format!("Restore cleared to-dos on widget {id}"),
+                            Json::obj(vec![
+                                ("op", Json::s("restore_widget_config")),
+                                ("key", Json::Num(key as f64)),
+                            ]),
+                        )
+                    }
+                    _ => mutated(
+                        Json::obj(vec![("removed", Json::Num(removed as f64))]),
+                        "nothing cleared",
+                    ),
+                }
+            }
             other => Err(unknown("widgets", other)),
         }
     }
@@ -3396,6 +3915,12 @@ impl SemanticApp for WidgetsApp {
                     self.api.board.widgets.insert(at, widget);
                 }
                 Ok(Json::obj(vec![("restored", Json::Bool(true))]))
+            }
+            Some("toggle_todo") => {
+                let id = arg_u64(&token.payload, "id")?;
+                let index = opt_u64(&token.payload, "index").unwrap_or(0) as usize;
+                let done = self.api.toggle_todo(id, index, true, now).map_err(err)?;
+                Ok(Json::obj(vec![("done", Json::Bool(done))]))
             }
             _ => Err(BusError::Failed {
                 reason: "unknown widgets undo token".into(),

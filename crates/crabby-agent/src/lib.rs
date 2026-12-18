@@ -39,10 +39,10 @@ pub use audit_export::{
     AuditFilter, AuditSummary, ExportFormat, ExportOptions, TimelineBucket,
 };
 pub use auth_status::{
-    register_auth_status, register_auth_status_unavailable, AuthApp, AuthBackendState,
-    AuthCredentialKind, AuthStatus, AuthStatusProvider, LockApp, LockNetworkKind, LockStatus,
-    LockoutPolicySnapshot, LoginApp, LoginSessionKind, LoginStatus, SharedAuthStatusProvider,
-    UnavailableAuthStatusProvider,
+    register_auth_status, register_auth_status_unavailable, AuthAccessNode, AuthApp,
+    AuthBackendState, AuthCredentialKind, AuthDiagnostic, AuthStatus, AuthStatusProvider, LockApp,
+    LockNetworkKind, LockStatus, LockoutPolicySnapshot, LoginApp, LoginSessionKind, LoginStatus,
+    SharedAuthStatusProvider, UnavailableAuthStatusProvider,
 };
 pub use bus::{
     ActionDescriptor, AuditEntry, AuditOutcome, BusError, CallOptions, PlannedAction, Prompt,

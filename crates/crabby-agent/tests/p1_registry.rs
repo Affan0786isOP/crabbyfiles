@@ -264,7 +264,15 @@ fn every_facade_action_registered_exactly_once() {
     // store.host_conditions): measured 199.
     // +11 Leap-8 facade verbs (browser tab groups x10,
     // mail.sender_authentication): measured 210.
-    assert_eq!(actual.len(), 210);
+    // +12 Leap-9 facade verbs (browser site permissions x5,
+    // calendar scheduling x5, backup diff/dry-run x2) and
+    // +11 Leap-10 facade verbs (browser snapshots x4, mail
+    // filter rules x4, store update x3), wired 2026-12-18
+    // without updating this pin: measured 233.
+    // +19 Leap-11 facade verbs (browser memory saver x11,
+    // mail deferrals x4, calendar conflict planner x3,
+    // backup retention_dry_run): measured 252.
+    assert_eq!(actual.len(), 252);
 }
 
 #[test]

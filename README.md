@@ -33,7 +33,7 @@ Pre-release **0.2.0** in development; latest published release is **0.1.3**
 are merged on `main`, each with a standalone-app manifest
 (`apps/<slug>/app.toml`) — **standalone downloads and signing are still
 pending**, so today you get the published CrabbyFiles release or build the
-suite from source. The agent API catalog carries **574 typed actions**;
+suite from source. The agent API catalog carries **612 typed actions**;
 the workspace has **51 crates** and **1,900+ screenshots** in
 [`screenshots/`](screenshots/README.md), organized by OS function and
 verified in Light, Dark and Glass. Real-Mac, Wayland-compositor and
@@ -414,7 +414,7 @@ development (ISO boot-tested); compatibility via Proton/Wine and seamless
 VM fallback is planned; an own Rust kernel is long-term research, sequenced
 last and never blocking launch.
 
-Agents operate Crabby through **574 typed actions** — semantic operations
+Agents operate Crabby through **612 typed actions** — semantic operations
 with verification, not screenshot-clicking — behind deny-by-default
 permissions, host-owned sessions, confirmation tokens bound to plans,
 audit logs and undo. See [docs/AGENT_API.md](docs/AGENT_API.md) and

@@ -55,19 +55,64 @@ case "$PREFIX" in
     *//*|*/./*|*/.|*/../*|*/..)
         echo "error: CRABBY_PREFIX must be a plain absolute path (got '$PREFIX')" >&2; exit 1 ;;
 esac
-case "$PREFIX" in
-    ""|/|/home|/var|/usr|/usr/*|/etc|/etc/*|/bin|/bin/*|/sbin|/sbin/*|\
+refuse_system_prefix() { # path
+    case "$1" in
+        ""|/|/home|/var|/usr|/usr/*|/etc|/etc/*|/bin|/bin/*|/sbin|/sbin/*|\
 /boot|/boot/*|/sys|/sys/*|/proc|/proc/*|/dev|/dev/*|/root|/root/*)
-        echo "error: refusing system prefix '$PREFIX' (per-user install; use ~/.local)" >&2; exit 1 ;;
-esac
+            echo "error: refusing system prefix '$PREFIX' (per-user install; use ~/.local)" >&2; exit 1 ;;
+    esac
+}
+refuse_system_prefix "$PREFIX"
 if [[ "$PREFIX" == *[$'\001'-$'\037'$'\177']* ]]; then
     echo "error: CRABBY_PREFIX contains control characters" >&2; exit 1
 fi
+# A symlinked prefix (or symlinked ancestor of a not-yet-created
+# prefix) spells past the check above: a link to /usr/local is
+# accepted as spelled, and uninstall then rm's through it into
+# the target. Resolve the nearest existing ancestor physically,
+# re-check the system list on the resolved path, and refuse an
+# existing prefix component that is not a directory.
+probe="$PREFIX" suffix=""
+while [[ ! -d "$probe" ]]; do
+    if [[ -e "$probe" || -L "$probe" ]]; then
+        echo "error: CRABBY_PREFIX '$PREFIX' is not a directory" >&2; exit 1
+    fi
+    suffix="/${probe##*/}$suffix"
+    probe="${probe%/*}"
+    [[ -n "$probe" ]] || probe="/"
+done
+resolved="$(cd "$probe" && pwd -P)"
+[[ "$resolved" == / ]] && resolved=""
+refuse_system_prefix "$resolved$suffix"
 BIN_DIR="$PREFIX/bin"
 APP_DIR="$PREFIX/share/applications"
 ICON_BASE="$PREFIX/share/icons/hicolor"
 MANIFEST="$PREFIX/share/crabbyfiles/installed-apps.txt"
 SIZES="16 24 32 48 64 128 256 512"
+# The same write/remove-through-a-link aim one level down: a
+# symlinked bin/share/... component redirects installs and
+# uninstall rm's outside the prefix the user named. Refuse any
+# existing symlinked component this script writes or removes
+# under (the manifest and its .tmp are truncated/moved over).
+for sub in bin share share/applications share/icons \
+        share/icons/hicolor share/icons/hicolor/scalable \
+        share/icons/hicolor/scalable/apps share/crabbyfiles \
+        share/nautilus share/nautilus/scripts share/kio \
+        share/kio/servicemenus share/nemo share/nemo/actions \
+        share/crabbyfiles/installed-apps.txt \
+        share/crabbyfiles/installed-apps.txt.tmp; do
+    if [[ -L "$PREFIX/$sub" ]]; then
+        echo "error: refusing symlinked prefix component '$PREFIX/$sub'" >&2; exit 1
+    fi
+done
+for size in $SIZES; do
+    for sub in "share/icons/hicolor/${size}x${size}" \
+            "share/icons/hicolor/${size}x${size}/apps"; do
+        if [[ -L "$PREFIX/$sub" ]]; then
+            echo "error: refusing symlinked prefix component '$PREFIX/$sub'" >&2; exit 1
+        fi
+    done
+done
 
 refresh_caches() {
     command -v update-desktop-database >/dev/null 2>&1 &&

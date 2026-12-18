@@ -15,8 +15,39 @@ foreach ($pair in @(@("-Exe", $Exe), @("-OutDir", $OutDir))) {
   if ([string]::IsNullOrWhiteSpace($pair[1])) { throw "$($pair[0]) must not be empty" }
 }
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "-Exe not found: $Exe" }
-New-Item -ItemType Directory -Force $OutDir | Out-Null
+# Destination guard, mirroring package-zip.ps1: the log is appended
+# and screenshots written under -OutDir, and fixture/settings files
+# under the crabby-smoke temp root, so none of those directories or
+# files may be a junction/symlink redirecting the writes into its
+# target. Checked before anything is created or launched.
+function Assert-PlainDirectory([string]$Path, [string]$What) {
+  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if ($null -eq $item) { return }
+  if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+    throw "$What is a junction/symlink: $Path (refusing)"
+  }
+  if (-not $item.PSIsContainer) {
+    throw "$What is not a directory: $Path (refusing)"
+  }
+}
+function Assert-PlainFile([string]$Path, [string]$What) {
+  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if ($null -eq $item) { return }
+  if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+    throw "$What is a junction/symlink: $Path (refusing)"
+  }
+  if ($item.PSIsContainer) {
+    throw "$What is not a file: $Path (refusing)"
+  }
+}
 $log = Join-Path $OutDir "windows-smoke.log"
+Assert-PlainDirectory $OutDir 'output directory'
+Assert-PlainFile $log 'smoke log'
+foreach ($shot in @("01-launch.png", "02-after-double-click.png",
+                    "03-after-tab-plus.png", "04-single-instance.png")) {
+  Assert-PlainFile (Join-Path $OutDir $shot) 'screenshot'
+}
+New-Item -ItemType Directory -Force $OutDir | Out-Null
 function Log($m) { $line = "[{0}] {1}" -f (Get-Date -Format "HH:mm:ss"), $m; Write-Host $line; Add-Content $log $line }
 $failures = @()
 function Check($name, $ok, $detail) {
@@ -53,10 +84,17 @@ if ([string]::IsNullOrWhiteSpace($tempBase)) { $tempBase = $env:TEMP }
 if ([string]::IsNullOrWhiteSpace($tempBase)) { throw "neither RUNNER_TEMP nor TEMP is set" }
 $root = Join-Path $tempBase "crabby-smoke"
 $fixture = Join-Path $root "Fixture"
+$env:CRABBY_SETTINGS_FILE = Join-Path $root "profile\settings.toml"
+Assert-PlainDirectory $root 'smoke temp root'
+Assert-PlainDirectory $fixture 'fixture directory'
+Assert-PlainDirectory (Join-Path $fixture "AlphaFolder") 'fixture folder'
+Assert-PlainDirectory (Join-Path $fixture "BetaFolder") 'fixture folder'
+Assert-PlainFile (Join-Path $fixture "AlphaFolder\note.txt") 'fixture note'
+Assert-PlainDirectory (Split-Path $env:CRABBY_SETTINGS_FILE) 'profile directory'
+Assert-PlainFile $env:CRABBY_SETTINGS_FILE 'settings file'
 New-Item -ItemType Directory -Force (Join-Path $fixture "AlphaFolder") | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $fixture "BetaFolder") | Out-Null
 "hello" | Set-Content (Join-Path $fixture "AlphaFolder\note.txt")
-$env:CRABBY_SETTINGS_FILE = Join-Path $root "profile\settings.toml"
 New-Item -ItemType Directory -Force (Split-Path $env:CRABBY_SETTINGS_FILE) | Out-Null
 # Skip first-run migration wizard (modal; would eat synthetic clicks)
 "[migration]`nwizard_done = true" | Set-Content $env:CRABBY_SETTINGS_FILE

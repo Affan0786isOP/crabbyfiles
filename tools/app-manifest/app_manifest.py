@@ -20,7 +20,9 @@ Manifest fields feed installer/listing/website generators later, so a
 value that is merely plausible must not validate.
 """
 import json
+import os
 import re
+import stat
 import sys
 import tomllib
 from pathlib import Path
@@ -374,6 +376,43 @@ def generated_files(m):
     }
 
 
+def check_generate_destination(slug, filenames):
+    """Refuse a generate destination that would write through a link.
+
+    `generate` writes into apps/<slug>/generated/ inside the repo;
+    a symlinked apps/, app, or generated/ component (or a symlinked
+    generated file) would silently overwrite files outside that
+    directory, the same class guarded in the winget/make-icon/
+    sha256sums generators. Returns an error string, or None when
+    every existing component is a real directory and every existing
+    destination is a regular file. Checked before any mkdir/write,
+    so a refusal writes no partial pair.
+    """
+    out = APPS_DIR / slug / "generated"
+    for component in (APPS_DIR, APPS_DIR / slug, out):
+        try:
+            mode = component.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return f"{component}: cannot stat: {exc}"
+        if stat.S_ISLNK(mode):
+            return f"{component}: symlinked path component; refusing to generate through it"
+        if not stat.S_ISDIR(mode):
+            return f"{component}: not a directory; refusing to generate into it"
+    for filename in filenames:
+        dest = out / filename
+        try:
+            mode = dest.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return f"{dest}: cannot stat: {exc}"
+        if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+            return f"{dest}: symlinked or non-regular destination; refusing to overwrite it"
+    return None
+
+
 def check_generated(manifests):
     """Committed generated JSON must match the generator byte for byte.
 
@@ -506,10 +545,22 @@ def main(argv):
                   file=sys.stderr)
             return 2
         slug = argv[2]
+        files = generated_files(manifests[slug][1])
+        problem = check_generate_destination(slug, files)
+        if problem:
+            print(f"error: {problem}", file=sys.stderr)
+            return 2
         out = APPS_DIR / slug / "generated"
         out.mkdir(exist_ok=True)
-        for filename, content in generated_files(manifests[slug][1]).items():
-            (out / filename).write_text(content)
+        for filename, content in files.items():
+            # O_NOFOLLOW closes the race between the preflight above
+            # and the write: a destination swapped for a symlink in
+            # between fails instead of writing through it.
+            fd = os.open(out / filename,
+                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                         | getattr(os, "O_NOFOLLOW", 0), 0o644)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(content)
             print(f"wrote apps/{slug}/generated/{filename}")
         return 0
     print(__doc__, file=sys.stderr)

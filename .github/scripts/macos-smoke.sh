@@ -18,6 +18,65 @@ for arg in "$@"; do
 done
 EXE="${1:-target/release/crabbyfiles}"
 OUT="${2:-smoke-out}"
+# Output guard: logs/screenshots were appended/written through a
+# symlinked OUT dir or symlinked log destination into its target.
+# Refuse rc2 before any mkdir or launch, mirroring the packaging
+# output guards. macOS's own /tmp, /var, /etc links to private/*
+# are exempt so runner temp dirs keep working; the resolved path
+# is re-checked against the system list.
+check_system_out() { # $1 = absolute output dir
+  case "$1" in
+    /|/bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|\
+    /home|/lib|/lib/*|/lib64|/lib64/*|/opt|/opt/*|/private|\
+    /private/etc|/private/etc/*|/private/root|/private/root/*|\
+    /private/tmp|/private/var|/proc|/proc/*|/root|/root/*|\
+    /sbin|/sbin/*|/sys|/sys/*|/tmp|/usr|/usr/*|/Users|/var|\
+    /System|/System/*|/Library|/Library/*)
+      echo "error: refusing system directory as output dir: $1" >&2
+      exit 2 ;;
+  esac
+}
+case "$OUT" in
+  ''|-*|*//*|.|..|./*|../*|*/.|*/..|*/./*|*/../*)
+    echo "error: refusing unsafe output dir: '$OUT'" >&2; exit 2 ;;
+esac
+[ "$OUT" = / ] || OUT=${OUT%/}
+case "$OUT" in
+  /*) ;;
+  *) OUT="$(pwd -P)/$OUT" ;;
+esac
+check_system_out "$OUT"
+_p=
+_rest=${OUT#/}
+while [ -n "$_rest" ]; do
+  case "$_rest" in
+    */*) _comp=${_rest%%/*}; _rest=${_rest#*/} ;;
+    *) _comp=$_rest; _rest= ;;
+  esac
+  _p="$_p/$_comp"
+  if [ -L "$_p" ]; then
+    case "$_p" in
+      /tmp|/var|/etc) ;;
+      *) echo "error: refusing symlinked output dir component: $_p" >&2
+         exit 2 ;;
+    esac
+  elif [ -e "$_p" ] && [ ! -d "$_p" ]; then
+    echo "error: output dir component is not a directory: $_p" >&2
+    exit 2
+  fi
+done
+_exist=$OUT
+while [ ! -d "$_exist" ]; do _exist=$(dirname "$_exist"); done
+_resolved=$(cd "$_exist" 2>/dev/null && pwd -P) || {
+  echo "error: cannot resolve output dir: $OUT" >&2; exit 2; }
+check_system_out "$_resolved${OUT#"$_exist"}"
+for _dest in macos-smoke.log app-stdout.log app-stderr.log lldb.log \
+             01-launch.png 02-single-instance.png; do
+  if [ -L "$OUT/$_dest" ] || { [ -e "$OUT/$_dest" ] && [ ! -f "$OUT/$_dest" ]; }; then
+    echo "error: refusing symlinked/non-regular output file: $OUT/$_dest" >&2
+    exit 2
+  fi
+done
 mkdir -p "$OUT"
 LOG="$OUT/macos-smoke.log"
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG"; }

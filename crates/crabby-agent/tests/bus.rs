@@ -294,7 +294,7 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 574-action catalog stays host-side (registry.descriptors;
+    // 612-action catalog stays host-side (registry.descriptors;
     // +4 Viewer Leap-2 verbs health/search_images/read_metadata/
     // analyze_image (read_color_profile was already counted,
     // now bus-reachable), +4 PDF Leap-2 verbs properties/list_links/follow_link/
@@ -327,11 +327,13 @@ fn suite_actions_and_registry_listing() {
     // +18 Leap-9 facade verbs (files duplicates_find, browser
     // site permissions x5 incl. unavailable set_default_permission,
     // calendar scheduling x5, backup diff/dry-run x2, shell
-    // privacy x5) = 574), and
+    // privacy x5) = 536, +38 text/clock Leap-4 + Leap-10 +
+    // quicksettings depth = 574, +27 Leap-11 +7 widgets #446
+    // +4 login/lock #457 = 612), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 574);
-    assert!(list.len() < 574);
+    assert_eq!(reg.descriptors().len(), 612);
+    assert!(list.len() < 612);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -355,7 +357,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (574): auth/login/lock control verbs
+    // Host-side catalog (612): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {
@@ -364,12 +366,15 @@ fn suite_actions_and_registry_listing() {
             || desc.id.starts_with("lock.")
         {
             let verb = desc.id.rsplit('.').next().unwrap_or("");
-            if matches!(verb, "status" | "actions" | "policy") {
+            if matches!(
+                verb,
+                "status" | "actions" | "policy" | "accessibility_tree" | "diagnostics"
+            ) {
                 assert!(desc.available, "{}", desc.id);
             } else {
                 assert!(!desc.available && !allowed, "{}", desc.id);
             }
-            if verb == "status" {
+            if matches!(verb, "status" | "accessibility_tree" | "diagnostics") {
                 assert!(desc.sensitive && !allowed, "{}", desc.id);
             }
         }
