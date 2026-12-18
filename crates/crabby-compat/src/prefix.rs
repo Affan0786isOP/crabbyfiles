@@ -648,8 +648,8 @@ pub fn plan_create_prefix(
     })
 }
 
-/// Deletion plan with hard refusals. Execution (a recursive delete)
-/// is deliberately not implemented in this crate.
+/// Deletion plan with hard refusals. Execution is separate
+/// (`execute_delete_prefix`) and re-runs this plan at delete time.
 pub fn plan_delete_prefix(prefix: &ManagedPrefix) -> Result<PrefixPlan, Vec<String>> {
     let inspection = inspect_prefix(&prefix.path);
     let mut errors = Vec::new();
@@ -706,6 +706,154 @@ pub fn plan_delete_prefix(prefix: &ManagedPrefix) -> Result<PrefixPlan, Vec<Stri
         ],
         warnings,
     })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixDeleteReport {
+    /// Canonical path that was deleted.
+    pub path: PathBuf,
+    pub files_removed: u64,
+    pub dirs_removed: u64,
+    pub symlinks_removed: u64,
+    /// Sum of regular-file lengths removed (symlink targets are
+    /// never followed, so their bytes are not counted or deleted).
+    pub bytes_removed: u64,
+}
+
+/// Execute a prefix deletion behind explicit confirmation.
+///
+/// `confirm_name` must equal the target directory's final path
+/// component — typing the prefix's own name, not a bare yes. The
+/// delete plan is re-run against the live filesystem first, so a
+/// directory that turned foreign/missing since planning is
+/// refused. A symlinked root is refused outright; symlinks inside
+/// the tree are unlinked, never followed, so drive mappings like
+/// `dosdevices/z: -> /` cannot drag host files into the delete.
+/// Deletion proceeds bottom-up and stops at the first error,
+/// reporting that the tree may be partially deleted.
+pub fn execute_delete_prefix(
+    prefix: &ManagedPrefix,
+    confirm_name: &str,
+) -> Result<PrefixDeleteReport, Vec<String>> {
+    let mut errors = Vec::new();
+    let name = prefix
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned());
+    match &name {
+        Some(n) if n == confirm_name && !confirm_name.is_empty() => {}
+        Some(n) => errors.push(format!(
+            "confirmation {confirm_name:?} does not match prefix directory name {n:?}; nothing deleted"
+        )),
+        None => errors.push(format!(
+            "{} has no final directory name to confirm; nothing deleted",
+            prefix.path.display()
+        )),
+    }
+    match std::fs::symlink_metadata(&prefix.path) {
+        Ok(md) if md.file_type().is_symlink() => errors.push(format!(
+            "{} is a symlink; refusing to delete through it",
+            prefix.path.display()
+        )),
+        Ok(md) if !md.is_dir() => errors.push(format!(
+            "{} is not a directory; refusing to delete it as a prefix",
+            prefix.path.display()
+        )),
+        Ok(_) => {}
+        Err(e) => errors.push(format!("cannot stat {}: {e}", prefix.path.display())),
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    // Re-plan against live state: health may have changed since
+    // the caller planned (foreign/missing/not-a-directory refuse).
+    let plan = plan_delete_prefix(prefix)?;
+    if plan.path != prefix.path {
+        return Err(vec![format!(
+            "delete plan path {} does not match requested {}; nothing deleted",
+            plan.path.display(),
+            prefix.path.display()
+        )]);
+    }
+    let canonical = match std::fs::canonicalize(&prefix.path) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(vec![format!(
+                "cannot canonicalize {}: {e}",
+                prefix.path.display()
+            )])
+        }
+    };
+    if shallow_or_root(&canonical) {
+        return Err(vec![format!(
+            "refusing to delete shallow path {}",
+            canonical.display()
+        )]);
+    }
+    if canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        != name
+    {
+        return Err(vec![format!(
+            "{} resolves to {}, whose name does not match the confirmation; nothing deleted",
+            prefix.path.display(),
+            canonical.display()
+        )]);
+    }
+    let mut report = PrefixDeleteReport {
+        path: canonical.clone(),
+        files_removed: 0,
+        dirs_removed: 0,
+        symlinks_removed: 0,
+        bytes_removed: 0,
+    };
+    remove_tree(&canonical, &mut report).map_err(|e| {
+        vec![format!(
+            "deletion of {} stopped partway ({} files, {} dirs removed so far): {e}",
+            canonical.display(),
+            report.files_removed,
+            report.dirs_removed
+        )]
+    })?;
+    Ok(report)
+}
+
+/// Iterative post-order removal: explicit stack, so a pathologically
+/// deep prefix cannot overflow the call stack. Every node is checked
+/// with `symlink_metadata` immediately before removal, so interior
+/// symlinks are unlinked, never followed — including one swapped in
+/// mid-delete. (The root itself was canonicalized and name-checked by
+/// the caller; a hostile local actor swapping the root between that
+/// check and here, keeping the name, is out of scope for a
+/// user-invoked CLI — there is no fd-relative unlink in std.)
+fn remove_tree(root: &Path, report: &mut PrefixDeleteReport) -> std::io::Result<()> {
+    // (path, children_expanded)
+    let mut stack: Vec<(std::path::PathBuf, bool)> = vec![(root.to_path_buf(), false)];
+    while let Some((path, expanded)) = stack.pop() {
+        let md = std::fs::symlink_metadata(&path)?;
+        let ft = md.file_type();
+        if ft.is_symlink() {
+            std::fs::remove_file(&path)?;
+            report.symlinks_removed = report.symlinks_removed.saturating_add(1);
+        } else if ft.is_dir() {
+            if expanded {
+                std::fs::remove_dir(&path)?;
+                report.dirs_removed = report.dirs_removed.saturating_add(1);
+            } else {
+                stack.push((path.clone(), true));
+                for entry in std::fs::read_dir(&path)? {
+                    stack.push((entry?.path(), false));
+                }
+            }
+        } else {
+            let len = md.len();
+            std::fs::remove_file(&path)?;
+            report.files_removed = report.files_removed.saturating_add(1);
+            report.bytes_removed = report.bytes_removed.saturating_add(len);
+        }
+    }
+    Ok(())
 }
 
 /// Plan a `dosdevices/<letter>:` symlink. Validates against the
@@ -946,6 +1094,99 @@ mod tests {
         std::fs::create_dir_all(&empty.path).unwrap();
         assert!(plan_delete_prefix(&empty).is_ok());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn execute_delete_prefix_is_guarded() {
+        let home = fixture_dir("prefix-delete-exec");
+        let pfx = home.join("game-pfx");
+        make_wine_prefix(&pfx, true);
+        std::fs::write(pfx.join("drive_c/save.dat"), b"12345").unwrap();
+        // A symlink inside pointing outside must be unlinked, not
+        // followed: the outside file survives the delete.
+        let outside = home.join("outside.txt");
+        std::fs::write(&outside, "keep me").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, pfx.join("drive_c/outside-link")).unwrap();
+        let entry = ManagedPrefix {
+            id: "game".into(),
+            name: "Game".into(),
+            path: pfx.clone(),
+            kind: PrefixKind::Wine,
+            arch: PrefixArch::Win64,
+            runtime_id: None,
+            created_unix: 0,
+            last_used_unix: None,
+        };
+        // Wrong confirmation deletes nothing.
+        let errs = execute_delete_prefix(&entry, "yes").unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("does not match")),
+            "{errs:?}"
+        );
+        assert!(pfx.join("drive_c/save.dat").exists());
+        // Correct confirmation deletes the tree, counts honestly,
+        // and leaves the symlink target alone.
+        let report = execute_delete_prefix(&entry, "game-pfx").unwrap();
+        assert!(!pfx.exists());
+        assert!(outside.exists());
+        assert!(report.files_removed >= 3, "{report:?}");
+        assert!(report.dirs_removed >= 3, "{report:?}");
+        assert!(report.bytes_removed >= 5, "{report:?}");
+        #[cfg(unix)]
+        assert!(report.symlinks_removed >= 1, "{report:?}");
+        // Now missing: refused, not a vacuous success.
+        assert!(execute_delete_prefix(&entry, "game-pfx").is_err());
+        // Foreign directory: refused even with matching name.
+        let foreign = home.join("docs");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("a.txt"), "x").unwrap();
+        let mut fentry = entry.clone();
+        fentry.path = foreign.clone();
+        assert!(execute_delete_prefix(&fentry, "docs").is_err());
+        assert!(foreign.join("a.txt").exists());
+        // Symlinked root: refused even when it points at a real
+        // prefix and the link name is confirmed.
+        #[cfg(unix)]
+        {
+            let real = home.join("real-pfx");
+            make_wine_prefix(&real, true);
+            let link = home.join("link-pfx");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let mut lentry = entry.clone();
+            lentry.path = link;
+            let errs = execute_delete_prefix(&lentry, "link-pfx").unwrap_err();
+            assert!(errs.iter().any(|e| e.contains("symlink")), "{errs:?}");
+            assert!(real.join("drive_c").exists());
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn remove_tree_handles_deep_nesting_iteratively() {
+        // 300 levels: recursion depth would track tree depth; the
+        // explicit stack must not. (PATH_MAX keeps this finite on
+        // real filesystems; the point is no call-stack growth.)
+        let home = fixture_dir("prefix-delete-deep");
+        let mut deep = home.clone();
+        for _ in 0..300 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.txt"), b"1234567").unwrap();
+        let mut report = PrefixDeleteReport {
+            path: home.clone(),
+            files_removed: 0,
+            dirs_removed: 0,
+            symlinks_removed: 0,
+            bytes_removed: u64::MAX - 3,
+        };
+        remove_tree(&home, &mut report).unwrap();
+        assert!(!home.exists());
+        assert_eq!(report.files_removed, 1);
+        assert_eq!(report.dirs_removed, 301);
+        // Saturating: 7 more bytes would overflow; clamps, no panic.
+        assert_eq!(report.bytes_removed, u64::MAX);
     }
 
     #[test]

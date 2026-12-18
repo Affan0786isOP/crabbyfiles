@@ -1024,7 +1024,10 @@ impl SemanticApp for CalculatorApp {
                 ])))
             }
             "factor" => {
-                let factors = self.api.factor(arg_u64(args, "n")?, now).map_err(classify)?;
+                let factors = self
+                    .api
+                    .factor(arg_u64(args, "n")?, now)
+                    .map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![(
                     "factors",
                     Json::Arr(
@@ -1082,9 +1085,7 @@ impl SemanticApp for CalculatorApp {
                         ("kind", Json::s("linear")),
                         ("roots", Json::Arr(vec![Json::Num(x)])),
                     ]),
-                    QuadraticRoots::NoSolution => {
-                        Json::obj(vec![("kind", Json::s("no_solution"))])
-                    }
+                    QuadraticRoots::NoSolution => Json::obj(vec![("kind", Json::s("no_solution"))]),
                     QuadraticRoots::Identity => Json::obj(vec![("kind", Json::s("identity"))]),
                 };
                 Ok(CallOutcome::read(body))
@@ -3062,7 +3063,7 @@ mod catalog_pin_tests {
             "search.query_grouped",
             "browser.list_reading_list",
             "browser.save_reading_item",
-            "browser.mark_reading_item",
+            "browser.set_reading_item_read",
             "browser.remove_reading_item",
             "browser.clear_read_reading_items",
         ] {
@@ -3071,5 +3072,5 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 472; // +3 Viewer Leap-3 tools verbs
+    const CATALOG_PIN: usize = 482; // 479 + 3 Viewer Leap-3 tools verbs
 }
