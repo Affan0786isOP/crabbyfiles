@@ -4,7 +4,7 @@ Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> | open <program> |
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 [--win32] | prefix plan-delete <dir> | assoc decide <file> |
-image inspect <disk> |
+image inspect <disk> | media inspect <install.iso> |
 profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 tools | run <program> [--execute] | vm-run [name] [--execute]`.
@@ -141,7 +141,13 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
   Prefix deletion has no implementation at all in this crate
   (recursive delete needs confirmation at execution).
 - No disk-image creation, ISO download, Windows licensing, or
-  guest-agent communication. Snapshot reconciliation against a
+  guest-agent communication. A user-supplied ISO can be checked
+  read-only (`media inspect`): ISO9660 volume label, declared
+  vs actual size (truncation named), El Torito boot record,
+  bounded root listing with Windows install-media markers
+  (`setup.exe`/`sources`/`bootmgr`/`efi`). Nothing is
+  downloaded, mounted, or executed, and structural validity is
+  not an authenticity claim; UDF-only images are refused. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing

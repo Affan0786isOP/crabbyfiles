@@ -32,6 +32,7 @@ pub mod exec;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
+pub mod media;
 pub mod prefix;
 pub mod probe;
 pub mod profile;
@@ -64,6 +65,7 @@ pub use learning::{
 pub use lifecycle::{
     observed_state, LifecycleLedger, LifecycleState, PrefixLifecycle, ReconcileReport,
 };
+pub use media::{inspect_iso, IsoEntry, IsoInspection};
 pub use prefix::{
     inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix, PrefixArch,
     PrefixHealth, PrefixInspection, PrefixKind, PrefixPlan, PrefixRegistry,

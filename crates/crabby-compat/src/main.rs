@@ -11,6 +11,7 @@ use crabby_compat::exec::{
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::classify_failure;
 use crabby_compat::lifecycle::observed_state;
+use crabby_compat::media::inspect_iso;
 use crabby_compat::prefix::{
     inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix, PrefixArch, PrefixKind,
     PrefixPlan,
@@ -29,7 +30,7 @@ use std::time::Duration;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -766,6 +767,52 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
+            }
+        }
+        Some("media") => {
+            if args.get(1).map(String::as_str) != Some("inspect") || args.len() != 3 {
+                return usage();
+            }
+            let path = PathBuf::from(&args[2]);
+            match inspect_iso(&path) {
+                Ok(got) => {
+                    println!("path: {}", got.path.display());
+                    println!("volume label: {}", got.volume_label);
+                    if !got.system_id.is_empty() {
+                        println!("system id: {}", got.system_id);
+                    }
+                    println!(
+                        "size: {} bytes on disk, {} declared by the volume",
+                        got.file_size_bytes, got.declared_size_bytes
+                    );
+                    println!(
+                        "bootable (El Torito): {}",
+                        if got.bootable { "yes" } else { "no" }
+                    );
+                    println!("joliet: {}", if got.joliet { "yes" } else { "no" });
+                    for e in &got.root_entries {
+                        println!(
+                            "  {}{} ({} bytes)",
+                            e.name,
+                            if e.is_dir { "/" } else { "" },
+                            e.size_bytes
+                        );
+                    }
+                    if got.looks_like_windows_install_media() {
+                        println!(
+                            "windows install-media markers: {}",
+                            got.windows_markers.join(", ")
+                        );
+                    }
+                    for w in &got.warnings {
+                        println!("warning: {w}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    ExitCode::from(1)
+                }
             }
         }
         Some("profile") => {
