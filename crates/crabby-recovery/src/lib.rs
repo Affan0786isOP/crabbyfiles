@@ -522,12 +522,27 @@ pub fn root_fstype_from_mounts(mounts: &str) -> Option<String> {
 /// `/proc/mounts` must not fail the whole read and leave the root
 /// filesystem "unreadable"; lossy conversion keeps every parseable
 /// line. No regular-file requirement: kernel files report size 0
-/// and are not all regular. Mirrors the installer helper (#518).
+/// and are not all regular. Mirrors the installer helper (#518),
+/// including fail-closed oversize: a table cut at the cap could
+/// hide the root line, so oversize errors (root fstype then
+/// reports unknown) instead of parsing a truncated prefix.
 fn read_kernel_text(path: &Path, cap: u64) -> std::io::Result<String> {
     use std::io::Read;
+    if cap == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "kernel-text cap must be positive",
+        ));
+    }
     let file = std::fs::File::open(path)?;
     let mut buf = Vec::new();
-    file.take(cap).read_to_end(&mut buf)?;
+    file.take(cap + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds {cap}-byte kernel-text cap", path.display()),
+        ));
+    }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -2753,11 +2768,16 @@ mod tests {
         assert!(std::fs::read_to_string(&mounts).is_err());
         let text = super::read_kernel_text(&mounts, 4 * 1024 * 1024).unwrap();
         assert_eq!(root_fstype_from_mounts(&text).as_deref(), Some("btrfs"));
-        // Oversize is truncated at the cap, never loaded whole.
+        // Oversize errors, never a truncated prefix that could
+        // hide the root line; exactly-at-cap still reads.
         let big = dir.join("big");
         std::fs::write(&big, vec![b'x'; 8192]).unwrap();
-        assert_eq!(super::read_kernel_text(&big, 1024).unwrap().len(), 1024);
+        assert!(super::read_kernel_text(&big, 1024).is_err());
+        let exact = dir.join("exact");
+        std::fs::write(&exact, vec![b'x'; 1024]).unwrap();
+        assert_eq!(super::read_kernel_text(&exact, 1024).unwrap().len(), 1024);
         assert!(super::read_kernel_text(&dir.join("missing"), 1024).is_err());
+        assert!(super::read_kernel_text(&exact, 0).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
