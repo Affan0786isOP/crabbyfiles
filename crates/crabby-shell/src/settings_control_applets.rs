@@ -398,8 +398,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["storage pool", "raid", "mirrored volume"],
         description: "Pooled storage volumes across disks",
         windows_ref: "Storage Spaces (Control Panel)",
-        status: NotImplemented,
-        mapping: gap("no pooled-storage model; single-disk tools live in Disk Management"),
+        status: ModelOnly,
+        mapping: page("storage_spaces", "pools"),
         admin: true,
     },
     Applet {
@@ -491,8 +491,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["gpedit", "policy", "administrative templates"],
         description: "Local group policy settings",
         windows_ref: "gpedit.msc",
-        status: NotImplemented,
-        mapping: gap("no policy engine by design; preferences are plain local config files"),
+        status: ModelOnly,
+        mapping: page("policy", "computer"),
         admin: true,
     },
     Applet {
@@ -502,8 +502,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["regedit", "registry", "hkey"],
         description: "Edit the system registry",
         windows_ref: "regedit.exe",
-        status: NotImplemented,
-        mapping: gap("no registry by design; configuration is documented local files"),
+        status: ModelOnly,
+        mapping: page("config_editor", "tree"),
         admin: true,
     },
     Applet {
@@ -756,8 +756,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["icc profile", "calibrate display", "color profile"],
         description: "Display and printer colour profiles",
         windows_ref: "colorcpl.exe",
-        status: NotImplemented,
-        mapping: gap("no ICC profile model; display basics are in Settings > Display"),
+        status: ModelOnly,
+        mapping: page("color", "profiles"),
         admin: false,
     },
     Applet {
@@ -934,8 +934,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["install font", "font preview", "typefaces"],
         description: "Installed fonts and font installation",
         windows_ref: "Fonts (Control Panel)",
-        status: NotImplemented,
-        mapping: gap("no font catalogue model yet"),
+        status: ModelOnly,
+        mapping: page("fonts", "families"),
         admin: false,
     },
     Applet {
@@ -1072,8 +1072,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["symbols", "special characters", "unicode", "charmap"],
         description: "Browse and copy special characters",
         windows_ref: "charmap.exe",
-        status: NotImplemented,
-        mapping: gap("no character-picker model yet"),
+        status: ModelOnly,
+        mapping: page("charmap", "browse"),
         admin: false,
     },
 ];
@@ -1109,20 +1109,26 @@ pub const ALLOWED_PAGES: &[&str] = &[
     "advanced",
     "accounts",
     "apps",
+    "charmap",
+    "color",
+    "config_editor",
     "control-panel",
     "devices",
     "display",
+    "fonts",
     "gaming",
     "input",
     "multitasking",
     "network",
     "notifications",
     "personalization",
+    "policy",
     "privacy-security",
     "scheduler",
     "search",
     "sound",
     "storage",
+    "storage_spaces",
     "system-update",
     "time-language",
     "troubleshooting",
@@ -2552,9 +2558,15 @@ mod tests {
                 .requires_confirmation
         );
         assert!(matches!(
-            plan_launch("fonts", &[]),
+            plan_launch("speech-recognition", &[]),
             Err(AppletsError::NotImplemented { .. })
         ));
+        match &plan_launch("fonts", &[]).unwrap().kind {
+            LaunchKind::SettingsDeepLink { uri, .. } => {
+                assert_eq!(uri, "crabby://settings/fonts#families")
+            }
+            other => panic!("expected deep link, got {other:?}"),
+        }
         assert!(matches!(
             plan_launch("nope", &[]),
             Err(AppletsError::UnknownApplet(_))

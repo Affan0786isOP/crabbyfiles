@@ -20,12 +20,13 @@ use foundation::{Config, ConfigValue};
 
 use crate::settings::{self, Action, Category, Confirmation, Row, RowKind};
 use crate::{
-    settings_accessibility, settings_accounts, settings_apps, settings_control_applets,
-    settings_devices, settings_display, settings_env, settings_gaming, settings_input,
-    settings_multitasking, settings_network, settings_notifications, settings_optimize,
-    settings_personalization, settings_power, settings_privacy_security, settings_scheduler,
-    settings_search, settings_sound, settings_storage, settings_system_update,
-    settings_time_language, settings_troubleshoot,
+    settings_accessibility, settings_accounts, settings_apps, settings_charmap, settings_color,
+    settings_config_editor, settings_control_applets, settings_devices, settings_display,
+    settings_env, settings_fonts, settings_gaming, settings_input, settings_multitasking,
+    settings_network, settings_notifications, settings_optimize, settings_personalization,
+    settings_policy, settings_power, settings_privacy_security, settings_scheduler,
+    settings_search, settings_sound, settings_storage, settings_storage_spaces,
+    settings_system_update, settings_time_language, settings_troubleshoot,
 };
 
 /// One registered extension page.
@@ -177,6 +178,42 @@ pub const PAGES: &[Page] = &[
         title: "Troubleshooting",
         category: Category::Update,
         keywords: "troubleshooter diagnostics fix problems guided repair",
+    },
+    Page {
+        module: "storage_spaces",
+        title: "Storage Spaces",
+        category: Category::Storage,
+        keywords: "storage pool raid mirror parity pooled volumes resiliency",
+    },
+    Page {
+        module: "policy",
+        title: "Group Policy",
+        category: Category::Update,
+        keywords: "group policy gpedit administrative templates computer user configuration",
+    },
+    Page {
+        module: "config_editor",
+        title: "Configuration Editor",
+        category: Category::Update,
+        keywords: "registry regedit configuration tree keys values export import",
+    },
+    Page {
+        module: "color",
+        title: "Color Management",
+        category: Category::Display,
+        keywords: "icc profile color management calibrate display printer rendering intent",
+    },
+    Page {
+        module: "fonts",
+        title: "Fonts",
+        category: Category::Personalization,
+        keywords: "fonts install font preview typefaces families hide",
+    },
+    Page {
+        module: "charmap",
+        title: "Character Map",
+        category: Category::Accessibility,
+        keywords: "character map charmap unicode symbols special characters copy glyph",
     },
 ];
 
@@ -672,6 +709,24 @@ fn native_rows(module: &str) -> Vec<Row> {
         "troubleshooting" => text_rows(
             module,
             &settings_troubleshoot::TroubleshootSettings::default().to_text(),
+        ),
+        "storage_spaces" => text_rows(
+            module,
+            &settings_storage_spaces::StorageSpacesSettings::default().to_text(),
+        ),
+        "policy" => text_rows(
+            module,
+            &settings_policy::PolicySettings::default().to_text(),
+        ),
+        "config_editor" => text_rows(
+            module,
+            &settings_config_editor::ConfigEditorSettings::default().to_text(),
+        ),
+        "color" => text_rows(module, &settings_color::ColorSettings::default().to_text()),
+        "fonts" => text_rows(module, &settings_fonts::FontsSettings::default().to_text()),
+        "charmap" => text_rows(
+            module,
+            &settings_charmap::CharmapSettings::default().to_text(),
         ),
         _ => Vec::new(),
     }
@@ -1424,7 +1479,7 @@ mod tests {
 
     #[test]
     fn every_page_renders_rows() {
-        assert_eq!(PAGES.len(), 23);
+        assert_eq!(PAGES.len(), 29);
         for page in PAGES {
             let rows = module_rows_with(page, &Config::new());
             assert!(!rows.is_empty(), "{} renders no rows", page.module);

@@ -1,5 +1,5 @@
 //! Settings core page catalog (LEAP 3, 2026-12-17; complete-OS
-//! later pages added 2026-12-18): the 46 core
+//! later pages added 2026-12-18): the 52 core
 //! pages, grouped into the eleven Windows-Settings-familiar
 //! bundles, each mapped to the surface that actually backs it —
 //! a core [`Category`] page (live backend rows), a registered
@@ -180,7 +180,7 @@ impl BackendStatus {
     }
 }
 
-/// One of the 46 core pages.
+/// One of the 52 core pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CorePage {
     /// Stable dotted id, e.g. `system.display`.
@@ -243,10 +243,10 @@ const fn sibling_page(
     }
 }
 
-/// The 46 core pages (42 launch + 4 complete-OS later pages).
+/// The 52 core pages (42 launch + 10 complete-OS later pages).
 /// Order is sidebar order within each bundle.
 pub const CORE_PAGES: &[CorePage] = &[
-    // System (9)
+    // System (12)
     page(
         "system.display",
         B::System,
@@ -328,7 +328,34 @@ pub const CORE_PAGES: &[CorePage] = &[
         Stored,
         "defrag trim ssd hdd fragmentation optimize drives",
     ),
-    // Devices (5)
+    page(
+        "system.storage-spaces",
+        B::System,
+        "Storage Spaces",
+        C::Storage,
+        Some("storage_spaces"),
+        Stored,
+        "storage pool raid mirror parity pooled volumes resiliency",
+    ),
+    page(
+        "system.group-policy",
+        B::System,
+        "Group Policy",
+        C::Update,
+        Some("policy"),
+        Stored,
+        "group policy gpedit administrative templates computer user configuration",
+    ),
+    page(
+        "system.config-editor",
+        B::System,
+        "Configuration Editor",
+        C::Update,
+        Some("config_editor"),
+        Stored,
+        "registry regedit configuration tree keys values export import",
+    ),
+    // Devices (6)
     page(
         "devices.bluetooth",
         B::Devices,
@@ -373,6 +400,15 @@ pub const CORE_PAGES: &[CorePage] = &[
         "crabby-devmgr",
         "drivers hardware devices enable disable uninstall",
     ),
+    page(
+        "devices.color-management",
+        B::Devices,
+        "Color Management",
+        C::Display,
+        Some("color"),
+        Stored,
+        "icc profile color management calibrate display printer rendering intent",
+    ),
     // Network (3)
     page(
         "network.wifi-ethernet",
@@ -401,7 +437,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         Stored,
         "hotspot tethering data usage limit metered",
     ),
-    // Personalization (4)
+    // Personalization (5)
     page(
         "personalization.theme",
         B::Personalization,
@@ -437,6 +473,15 @@ pub const CORE_PAGES: &[CorePage] = &[
         Some("personalization"),
         Stored,
         "font cursor text scale ui scale weight",
+    ),
+    page(
+        "personalization.fonts",
+        B::Personalization,
+        "Fonts",
+        C::Personalization,
+        Some("fonts"),
+        Stored,
+        "fonts install font preview typefaces families hide",
     ),
     // Apps (6)
     page(
@@ -558,7 +603,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         Mixed,
         "capture recording overlay fps screenshots",
     ),
-    // Accessibility (3)
+    // Accessibility (4)
     page(
         "accessibility.vision",
         B::Accessibility,
@@ -585,6 +630,15 @@ pub const CORE_PAGES: &[CorePage] = &[
         Some("accessibility"),
         Mixed,
         "sticky keys on-screen keyboard filter keys",
+    ),
+    page(
+        "accessibility.character-map",
+        B::Accessibility,
+        "Character Map",
+        C::Accessibility,
+        Some("charmap"),
+        Stored,
+        "character map charmap unicode symbols special characters copy glyph",
     ),
     // Privacy & security (5)
     page(
@@ -766,9 +820,9 @@ pub fn search_pages(query: &str) -> Vec<&'static CorePage> {
 /// as a self-audit. Returns every violation found (empty = ok).
 pub fn audit_catalog() -> Vec<String> {
     let mut problems = Vec::new();
-    if CORE_PAGES.len() != 46 {
+    if CORE_PAGES.len() != 52 {
         problems.push(format!(
-            "expected 46 core pages, found {}",
+            "expected 52 core pages, found {}",
             CORE_PAGES.len()
         ));
     }
@@ -1098,7 +1152,7 @@ mod tests {
 
     #[test]
     fn catalog_is_complete_and_consistent() {
-        assert_eq!(CORE_PAGES.len(), 46);
+        assert_eq!(CORE_PAGES.len(), 52);
         assert_eq!(audit_catalog(), Vec::<String>::new());
     }
 
