@@ -13,5 +13,8 @@ Known gap: current repo screenshots are 1180-1280 px wide, below
 the Store 1366 px floor, so the validator fails until explorer
 shots are recaptured at a larger window. Privacy page draft and
 Partner Center declaration sheet: `docs/PRIVACY_STORE.md`.
-MSIX packaging itself lives on the unmerged `packaging/msix-store`
-branch; nothing here submits or signs anything.
+MSIX packaging prep lives in `packaging/windows/msix/`;
+nothing here submits or signs anything. The validator's unit
+tests run in packaging.yml, and test-packaging.py pins the
+live failure set to exactly the 4 known undersized
+screenshots, so new drift (or a recapture) is caught.
