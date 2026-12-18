@@ -72,16 +72,19 @@
 //! - [`properties`]: Explorer Properties service (general-tab
 //!   snapshots + selection aggregates, attributes editor with undo,
 //!   embedded-metadata editors ID3v2/FLAC/PNG/JPEG + privacy strip)
-//! - [`watch`]: inotify filesystem watcher (Linux)
-//! - [`watch`]: inotify filesystem watcher (Linux), with the
-//!   honest per-platform backend gate (`native_backend`)
+//! - [`watch`]: native filesystem watcher per platform (inotify
+//!   on Linux, ReadDirectoryChangesW on Windows, FSEvents on
+//!   macOS; direct OS FFI, recursive index-root watching), with
+//!   the honest per-platform backend gate (`native_backend`)
 //! - [`watch_coalesce`]: debounced watch-event coalescing into
 //!   semantic changes, Explorer/index refresh planning, and the
 //!   polling snapshot differ for platforms without a native watcher
 //! - [`watch_snapshot`]: bounded snapshot collection for the
-//!   polling fallback, with the per-OS stable file-id source
+//!   polling fallback (background worker thread off the UI
+//!   tick), with the per-OS stable file-id source
 //! - [`watch_session`]: per-window watch session wiring watcher
-//!   or polling + coalescer into UI-tick change batches
+//!   or polling + coalescer into UI-tick change batches,
+//!   including recursive index-root watching
 //! - [`trash`]: freedesktop trash spec (files/ + info/.trashinfo)
 //! - [`net`]: HTTP/1.1 + HTTPS (own TLS 1.3) + WebDAV + FTP clients
 //! - [`links`]: Explorer link services (create/inspect symlink +
@@ -347,18 +350,24 @@ pub use transfer_plan::{
     MAX_TRANSFER_CHUNK_BYTES, MIN_TRANSFER_CHUNK_BYTES, TRANSFER_SAMPLE_RANGE_BYTES,
 };
 pub use trash::{Trash, TrashItem};
-pub use watch::{native_backend, WatchBackend, WatchError, WatchEvent, WatchKind, Watcher};
+pub use watch::{
+    native_backend, RecursiveWatch, WatchBackend, WatchError, WatchEvent, WatchKind, Watcher,
+    MAX_RECURSIVE_WATCH_DIRS,
+};
 pub use watch_coalesce::{
     diff_snapshots as watch_diff_snapshots, plan_refresh, Change, CoalesceStats, Coalescer,
     RawEvent, RawKind, RefreshPlan, SnapshotDiff as WatchSnapshotDiff, SnapshotEntry,
 };
 pub use watch_session::{
     merge_changes, WatchMode, WatchSession, WatchSessionOptions, WatchSessionStats,
+    DEFAULT_INDEX_POLL_INTERVAL_MS, DEFAULT_INDEX_TRUNCATION_RESCAN_COOLDOWN_MS,
+    DEFAULT_INDEX_WATCH_DEPTH, DEFAULT_MAX_INDEX_ROOTS,
     DEFAULT_POLL_INTERVAL_MS, DEFAULT_TRUNCATION_RESCAN_COOLDOWN_MS,
 };
 pub use watch_snapshot::{
     collect_snapshot, file_id_for_metadata, file_id_for_path, mix_file_id, snapshot_entry,
-    CollectedSnapshot, SnapshotEntryError, SnapshotOptions,
+    CollectedSnapshot, SnapshotEntryError, SnapshotJob, SnapshotOptions, SnapshotResult,
+    SnapshotWorker, SnapshotWorkerStats,
 };
 
 pub use net::{
