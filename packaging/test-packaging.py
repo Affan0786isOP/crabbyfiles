@@ -961,6 +961,39 @@ def test_portable_zips(rows, tmp):
         check(proc.returncode == 2,
               f"windows zip: {label} refused rc2")
 
+    # A planted dist/ symlink must not redirect the stage
+    # rm -rf into its target (previously deleted the
+    # same-named stage dir inside the victim, rc0); a
+    # symlinked stage dir and a non-directory dist/ refuse
+    # the same way, before anything is removed.
+    win_victim = tmp / "win-zip-victim"
+    (win_victim / stage).mkdir(parents=True)
+    (win_victim / stage / "keep.txt").write_text("keep\n")
+    shutil.rmtree(fix / "dist")
+    (fix / "dist").symlink_to(win_victim, target_is_directory=True)
+    proc = run(["bash", win], env=env)
+    check(proc.returncode == 2,
+          f"windows zip: symlinked dist refused rc2 ({proc.stderr})")
+    check((win_victim / stage / "keep.txt").read_text() == "keep\n",
+          "windows zip: symlinked dist victim stage intact")
+    check(not (win_victim / f"{stage}.zip").exists(),
+          "windows zip: no zip written through symlinked dist")
+    (fix / "dist").unlink()
+    (fix / "dist").mkdir()
+    (fix / "dist" / stage).symlink_to(win_victim / stage,
+                                      target_is_directory=True)
+    proc = run(["bash", win], env=env)
+    check(proc.returncode == 2,
+          "windows zip: symlinked stage dir refused rc2")
+    check((win_victim / stage / "keep.txt").read_text() == "keep\n",
+          "windows zip: symlinked stage victim intact")
+    shutil.rmtree(fix / "dist")
+    (fix / "dist").write_text("not a dir\n")
+    proc = run(["bash", win], env=env)
+    check(proc.returncode == 2,
+          "windows zip: non-directory dist refused rc2")
+    (fix / "dist").unlink()
+
     # The .ps1 twin cannot run here; pin it to the same staged
     # set, version source, and SHA line as the .sh.
     ps1 = (ROOT / "packaging/windows/package-zip.ps1").read_text()

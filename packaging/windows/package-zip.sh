@@ -23,7 +23,7 @@ case "${SKIP_BUILD:-0}" in
     *) echo "SKIP_BUILD must be unset, 0, or 1" >&2; exit 2 ;;
 esac
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 target="x86_64-pc-windows-gnu"
 release_dir="$repo_root/target/$target/release"
 dist_dir="$repo_root/dist"
@@ -36,6 +36,22 @@ version="${VERSION:-$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\
 if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$' \
         || [ "${#version}" -gt 64 ]; then
     echo "invalid version '$version' (want e.g. 0.2.0 or 0.2.0-rc1)" >&2
+    exit 2
+fi
+
+# The stage dir under dist/ is rm -rf-deleted and rewritten:
+# a planted dist/ symlink in a checkout would delete the
+# same-named stage dir inside its target and write the zip
+# there. Refuse a symlinked/non-directory dist/ and a
+# symlinked stage dir before anything is built or removed
+# (same guard as packaging/macos/package-zip.sh).
+stage_name="crabbyfiles-$version-windows-x64"
+if [ -L "$dist_dir" ] || { [ -e "$dist_dir" ] && [ ! -d "$dist_dir" ]; }; then
+    echo "refusing to package into $dist_dir: not a plain directory" >&2
+    exit 2
+fi
+if [ -L "$dist_dir/$stage_name" ]; then
+    echo "refusing to package into $dist_dir/$stage_name: symlink" >&2
     exit 2
 fi
 
@@ -53,7 +69,6 @@ for file in crabbyfiles.exe crabby_shell.dll; do
 done
 command -v zip >/dev/null || { echo "zip not found in PATH" >&2; exit 1; }
 
-stage_name="crabbyfiles-$version-windows-x64"
 stage_dir="$dist_dir/$stage_name"
 rm -rf "$stage_dir"
 mkdir -p "$stage_dir/docs"
