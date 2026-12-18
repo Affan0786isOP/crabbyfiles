@@ -741,6 +741,60 @@ printf 'Types: deb\nURIs: http://example.invalid/debian\nSuites: trixie trixie-u
 if CRABBY_APT_SOURCES="$UC_TMP/foreign.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted non-Debian URI"
 fi
+# An empty Signed-By value is not a signature: the bare field name
+# must not satisfy the check by itself.
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By:\n' > "$UC_TMP/empty-signed.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/empty-signed.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted empty Signed-By"
+fi
+# A disabled stanza configures nothing, however complete it looks.
+printf 'Types: deb\nEnabled: no\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/disabled.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/disabled.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Enabled: no stanza"
+fi
+# Trusted: yes bypasses signature verification; refused by policy
+# even alongside a Signed-By.
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\nTrusted: yes\n' > "$UC_TMP/trusted.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/trusted.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Trusted: yes"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: contrib\nSigned-By: /x.gpg\n' > "$UC_TMP/nomain.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/nomain.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted stanza without main"
+fi
+printf 'Types: deb\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/duplicate.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/duplicate.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted duplicate field"
+fi
+# Extra arguments are refused, never ignored: --status --apply must
+# not silently run as a plain status.
+if sh "$UPDATE_CHECK" --status --apply >/dev/null 2>&1; then
+  err "crabby-update-check accepted extra argument"
+fi
+# deb822 as apt parses it: field names are case-insensitive and a
+# continuation line extends the previous field.
+printf 'types: deb\nuris: http://deb.debian.org/debian\nsuites: trixie\n trixie-updates trixie-security\ncomponents: main\nsigned-by: /x.gpg\n' > "$UC_TMP/lowercase.sources"
+CRABBY_APT_SOURCES="$UC_TMP/lowercase.sources" sh "$UPDATE_CHECK" --status \
+  | grep -q 'debian base channel: configured' \
+  || err "crabby-update-check --status rejected lowercase/continuation deb822"
+# Continuations apply to booleans too, garbage booleans fail
+# closed, and a whitespace-only line separates stanzas.
+printf 'Types: deb\nEnabled:\n no\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/enabled-cont.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/enabled-cont.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Enabled continuation no"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\nTrusted:\n yes\n' > "$UC_TMP/trusted-cont.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/trusted-cont.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Trusted continuation yes"
+fi
+printf 'Types: deb\nEnabled: maybe\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/enabled-maybe.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/enabled-maybe.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted garbage Enabled value"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie\nComponents: main\nSigned-By: /x.gpg\n   \nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/ws-sep.sources"
+CRABBY_APT_SOURCES="$UC_TMP/ws-sep.sources" sh "$UPDATE_CHECK" --status \
+  | grep -q 'debian base channel: configured' \
+  || err "crabby-update-check --status rejected whitespace-separated stanzas"
 rm -rf "$UC_TMP"
 echo "update channel: Debian trixie+updates+security wired, Crabby channel honestly absent, apply refused"
 
