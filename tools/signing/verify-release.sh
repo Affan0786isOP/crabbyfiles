@@ -31,6 +31,18 @@ if [ -L "$sums" ] || [ ! -f "$sums" ]; then
   echo "verify-release: $sums not found or not a regular file" >&2
   exit 2
 fi
+# Bounded read, at parity with generate-sha256sums.py
+# (MAX_SUMS_BYTES): prove the sums file fits the 1 MiB cap by
+# reading cap+1 bytes before the parse loop reads it whole. An
+# oversized sums file (or one huge line) must refuse whole,
+# never parse a truncated prefix that could hide a mismatched
+# or unlisted asset past the cap.
+sums_bytes=$(head -c 1048577 "$sums" 2>/dev/null | wc -c | tr -d ' \t')
+case "$sums_bytes" in ''|*[!0-9]*) sums_bytes=1048577 ;; esac
+if [ "$sums_bytes" -gt 1048576 ]; then
+  echo "verify-release: $sums is larger than 1048576 bytes; refusing" >&2
+  exit 2
+fi
 
 if command -v sha256sum >/dev/null 2>&1; then
   hash_cmd="sha256sum"
@@ -64,10 +76,17 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$name" in ''|.|..|*/*|*\\*|*' '*|*"$(printf '\t')"*)
     echo "MALFORMED $line"; fail=1; continue ;;
   esac
+  # Entry cap before the duplicate scan: a release lists dozens
+  # of assets, and the listed-set scan is quadratic in entries.
+  entries=$((entries + 1))
+  if [ "$entries" -gt 1024 ]; then
+    echo "verify-release: $sums lists more than 1024 assets; refusing" >&2
+    fail=1
+    break
+  fi
   case " $listed " in
     *" $name "*) echo "DUPLICATE $name"; fail=1; continue ;;
   esac
-  entries=$((entries + 1))
   listed="$listed $name"
   # A symlinked (or non-regular) asset is not in the release dir:
   # hashing through the link would pass a dir that ships dangling.
