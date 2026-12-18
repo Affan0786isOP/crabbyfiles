@@ -32,10 +32,12 @@ use std::path::{Path, PathBuf};
 use crate::integrity::verify_chain;
 use crate::planning::{assess_job, last_success_from_history, plan_gfs_retention, GfsPolicy};
 use crate::{
-    apply_retention, compare_snapshots, execute_restore, list_snapshots, load_history, plan_gc,
-    plan_restore, run_backup, verify_snapshot, BackupJob, ConflictPolicy, DeletedFile, FileEntry,
-    FileVersion, GcPlan, GfsDecision, HistoryEntry, JobDraft, QuotaForecast, RestorePlan,
-    RestoreReport, RunReport, SnapshotDiff, SnapshotGrowth, Timeline, VerifyReport,
+    apply_retention, compare_snapshots, execute_bundle_import, execute_restore, export_bundle,
+    inspect_bundle, list_snapshots, load_history, plan_bundle_import, plan_gc, plan_restore,
+    run_backup, verify_snapshot, BackupJob, BundleImportPlan, BundleImportReport, BundleInfo,
+    ChainHealth, Churn, ConflictPolicy, DeletedFile, FileEntry, FileVersion, GcPlan, GfsDecision,
+    HistoryEntry, JobDraft, QuotaForecast, RestorePlan, RestoreReport, RunReport, SnapshotDiff,
+    SnapshotGrowth, Timeline, TimelineRestorePlan, VerifyReport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -151,9 +153,79 @@ pub struct TimelineStorageView {
     pub forecast: QuotaForecast,
 }
 
+/// Bounded chain-health view (Leap-6): totals are exact, each
+/// id list is capped at [`MAX_AGENT_LIST`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainHealthView {
+    pub snapshots: usize,
+    pub healthy: bool,
+    pub missing_parents: Vec<String>,
+    pub missing_parents_total: usize,
+    pub parent_newer_than_child: Vec<String>,
+    pub parent_newer_total: usize,
+    pub unlinked: Vec<String>,
+    pub unlinked_total: usize,
+    pub digest_mismatches: Vec<String>,
+    pub digest_mismatches_total: usize,
+}
+
+impl From<ChainHealth> for ChainHealthView {
+    fn from(h: ChainHealth) -> Self {
+        let healthy = h.is_healthy();
+        let cap = |mut v: Vec<String>| {
+            let total = v.len();
+            v.truncate(MAX_AGENT_LIST);
+            (v, total)
+        };
+        let (missing_parents, missing_parents_total) = cap(h.missing_parents);
+        let (parent_newer_than_child, parent_newer_total) = cap(h.parent_newer_than_child);
+        let (unlinked, unlinked_total) = cap(h.unlinked);
+        let (digest_mismatches, digest_mismatches_total) = cap(h.digest_mismatches);
+        Self {
+            snapshots: h.snapshots,
+            healthy,
+            missing_parents,
+            missing_parents_total,
+            parent_newer_than_child,
+            parent_newer_total,
+            unlinked,
+            unlinked_total,
+            digest_mismatches,
+            digest_mismatches_total,
+        }
+    }
+}
+
+/// Point-in-time listing (Leap-6): the snapshot in effect at a
+/// time, with a bounded file list and the exact total.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointInTimeView {
+    pub snapshot_id: String,
+    pub created_unix: u64,
+    pub files_total: usize,
+    pub files: Vec<FileEntry>,
+}
+
+/// What a pending bundle import will do, for approver display:
+/// the exact bundle file, destination and verified plan that
+/// `execute_bundle_import` will run (it takes no arguments).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingBundleImportView {
+    pub bundle: PathBuf,
+    pub destination: PathBuf,
+    pub plan: BundleImportPlan,
+}
+
+struct PendingBundleImport {
+    bundle: PathBuf,
+    destination: PathBuf,
+    plan: BundleImportPlan,
+}
+
 pub struct AgentApi {
     pub jobs: Vec<BackupJob>,
     pending_restore: Option<RestorePlan>,
+    pending_bundle_import: Option<PendingBundleImport>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
@@ -163,6 +235,7 @@ impl AgentApi {
         Self {
             jobs,
             pending_restore: None,
+            pending_bundle_import: None,
             permissions,
             audit: Vec::new(),
         }
@@ -582,6 +655,270 @@ impl AgentApi {
         })
     }
 
+    /// Churn between two snapshots (either order; the older is
+    /// `from`), largest changes bounded. Read-only; audited.
+    /// Leap-6: completes the timeline agent surface Leap-5
+    /// started (churn / chain health / point-in-time were
+    /// library-only).
+    pub fn churn(
+        &mut self,
+        job_id: &str,
+        a_snapshot_id: &str,
+        b_snapshot_id: &str,
+        largest_limit: usize,
+        now: i64,
+    ) -> Result<Churn, String> {
+        self.read_gate("churn", now)?;
+        let timeline = self.timeline(job_id)?;
+        match timeline.churn(
+            a_snapshot_id,
+            b_snapshot_id,
+            Self::bounded_limit(largest_limit),
+        ) {
+            Ok(churn) => {
+                self.log(
+                    now,
+                    "churn",
+                    format!(
+                        "{job_id}: {} -> {} +{} ~{} -{} ({} unchanged)",
+                        churn.from_snapshot_id,
+                        churn.to_snapshot_id,
+                        churn.added,
+                        churn.changed,
+                        churn.removed,
+                        churn.unchanged
+                    ),
+                    true,
+                    "no state changed",
+                );
+                Ok(churn)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "churn",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Parent-chain integrity over the job's timeline, bounded
+    /// lists with exact totals. Read-only; audited.
+    pub fn chain_health(&mut self, job_id: &str, now: i64) -> Result<ChainHealthView, String> {
+        self.read_gate("chain_health", now)?;
+        let timeline = self.timeline(job_id)?;
+        let view = ChainHealthView::from(timeline.chain_health());
+        self.log(
+            now,
+            "chain_health",
+            format!(
+                "{job_id}: {} snapshot(s), healthy={}, {} missing parent(s), {} digest mismatch(es)",
+                view.snapshots, view.healthy, view.missing_parents_total,
+                view.digest_mismatches_total
+            ),
+            view.healthy,
+            "no state changed",
+        );
+        Ok(view)
+    }
+
+    /// The snapshot in effect at `at_unix` with a bounded file
+    /// listing. `None` when `at_unix` predates the oldest
+    /// snapshot (an honest absence, not an empty listing).
+    /// Read-only; audited.
+    pub fn point_in_time(
+        &mut self,
+        job_id: &str,
+        at_unix: u64,
+        limit: usize,
+        now: i64,
+    ) -> Result<Option<PointInTimeView>, String> {
+        self.read_gate("point_in_time", now)?;
+        let timeline = self.timeline(job_id)?;
+        let view = timeline
+            .point_in_time(at_unix)
+            .map(|(m, files)| PointInTimeView {
+                snapshot_id: m.snapshot_id.clone(),
+                created_unix: m.created_unix,
+                files_total: files.len(),
+                files: files
+                    .iter()
+                    .take(Self::bounded_limit(limit))
+                    .cloned()
+                    .collect(),
+            });
+        self.log(
+            now,
+            "point_in_time",
+            match &view {
+                Some(v) => format!(
+                    "{job_id}: at {at_unix} snapshot {} ({} file(s), {} returned)",
+                    v.snapshot_id,
+                    v.files_total,
+                    v.files.len()
+                ),
+                None => format!("{job_id}: no snapshot at or before {at_unix}"),
+            },
+            true,
+            "no state changed",
+        );
+        Ok(view)
+    }
+
+    /// Plan bringing a caller-stated current listing
+    /// (path -> sha256) back to the state at `at_unix`. Plan
+    /// only: executing is the restore machinery fed the chosen
+    /// snapshot, never this verb. Actions are bounded to
+    /// [`MAX_AGENT_LIST`]; the counts stay exact. Oversized
+    /// current listings are refused, not truncated silently.
+    /// Read-only; audited.
+    pub fn restore_to_time_plan(
+        &mut self,
+        job_id: &str,
+        at_unix: u64,
+        current: &std::collections::BTreeMap<String, String>,
+        now: i64,
+    ) -> Result<TimelineRestorePlan, String> {
+        self.read_gate("restore_to_time_plan", now)?;
+        if current.len() > 100_000 {
+            self.log(
+                now,
+                "restore_to_time_plan",
+                format!(
+                    "{job_id}: refused {} current entries over cap",
+                    current.len()
+                ),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "current listing too large ({} > 100000 entries)",
+                current.len()
+            ));
+        }
+        let timeline = self.timeline(job_id)?;
+        match timeline.plan_restore_to_time(at_unix, current) {
+            Ok(mut plan) => {
+                let total_actions = plan.actions.len();
+                plan.actions.truncate(MAX_AGENT_LIST);
+                self.log(
+                    now,
+                    "restore_to_time_plan",
+                    format!(
+                        "{job_id}: to {} copy {} delete {} unchanged {} ({} action(s), {} returned)",
+                        plan.snapshot_id,
+                        plan.copy_count,
+                        plan.delete_count,
+                        plan.unchanged_count,
+                        total_actions,
+                        plan.actions.len()
+                    ),
+                    true,
+                    "plan only; nothing copied or deleted",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "restore_to_time_plan",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Fully verify a `.crabbundle` file (every payload
+    /// re-hashed, record set cross-checked) without writing
+    /// anything. Leap-6 bundle agent surface: bundles were
+    /// CLI/library only. Read-only; audited.
+    pub fn inspect_bundle(&mut self, bundle: &Path, now: i64) -> Result<BundleInfo, String> {
+        self.read_gate("inspect_bundle", now)?;
+        match inspect_bundle(bundle) {
+            Ok((_manifest, info)) => {
+                self.log(
+                    now,
+                    "inspect_bundle",
+                    format!("{}: {}", bundle.display(), info.summary()),
+                    true,
+                    "no state changed",
+                );
+                Ok(info)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "inspect_bundle",
+                    format!("{}: {e}", bundle.display()),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Plan importing a bundle under `destination` (writes
+    /// nothing) and store the plan for a later confirmed
+    /// `execute_bundle_import`, exactly like restore planning:
+    /// the execute verb takes no arguments, so an agent cannot
+    /// hand the facade a fabricated destination. Planning
+    /// again replaces any pending plan. Read-only; audited.
+    pub fn plan_bundle_import(
+        &mut self,
+        bundle: &Path,
+        destination: &Path,
+        now: i64,
+    ) -> Result<BundleImportPlan, String> {
+        self.read_gate("plan_bundle_import", now)?;
+        match plan_bundle_import(bundle, destination) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "plan_bundle_import",
+                    format!("{}: {}", bundle.display(), plan.summary()),
+                    true,
+                    "planning writes nothing; execute_bundle_import is the writing step",
+                );
+                self.pending_bundle_import = Some(PendingBundleImport {
+                    bundle: bundle.to_path_buf(),
+                    destination: destination.to_path_buf(),
+                    plan: plan.clone(),
+                });
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "plan_bundle_import",
+                    format!("{}: {e}", bundle.display()),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// The pending bundle-import plan, if any, so an approver
+    /// sees exactly what `execute_bundle_import` will run.
+    pub fn pending_bundle_import_summary(&self) -> Option<PendingBundleImportView> {
+        self.pending_bundle_import
+            .as_ref()
+            .map(|p| PendingBundleImportView {
+                bundle: p.bundle.clone(),
+                destination: p.destination.clone(),
+                plan: p.plan.clone(),
+            })
+    }
+
     /// Re-hash a snapshot. Read-only, but touches every backed-up
     /// file, so it is audited.
     pub fn verify(
@@ -828,6 +1165,48 @@ impl AgentApi {
                 "Unique-chunk growth series + linear quota forecast",
                 self.permissions.can_read,
                 false,
+                read_reason.clone(),
+            ),
+            mk(
+                "churn",
+                "Added/changed/removed between two snapshots, largest bounded",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "chain_health",
+                "Parent-chain integrity over the timeline (bounded, exact totals)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "point_in_time",
+                "Snapshot in effect at a time, bounded file listing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "restore_to_time_plan",
+                "Plan only: copy/delete/unchanged to reach a point in time",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "inspect_bundle",
+                "Fully verify a .crabbundle file, writes nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "plan_bundle_import",
+                "Plan a bundle import, writes nothing; stores the plan",
+                self.permissions.can_read,
+                false,
                 read_reason,
             ),
             mk(
@@ -898,6 +1277,20 @@ impl AgentApi {
                 } else {
                     control_reason.clone()
                 },
+            ),
+            mk(
+                "export_bundle",
+                "Export a snapshot as a .crabbundle file (never overwrites)",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "execute_bundle_import",
+                "Execute the pending bundle import plan (re-verified)",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
             ),
             mk(
                 "apply_retention",
@@ -1011,6 +1404,140 @@ impl AgentApi {
             }
             Err(e) => {
                 self.log(now, "execute_restore", format!("{}: {e}", plan.snapshot_id), false, "preflight refusals write nothing; a mid-restore I/O error may leave earlier files restored");
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Export one snapshot as a self-contained `.crabbundle`
+    /// file. Control + confirmation: it writes a new file
+    /// carrying backed-up content (the export itself refuses
+    /// to overwrite an existing file and refuses an incomplete
+    /// snapshot). A bundle is not encrypted or signed.
+    pub fn export_bundle(
+        &mut self,
+        job_id: &str,
+        snapshot_id: &str,
+        out_path: &Path,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<BundleInfo, String> {
+        self.gate("export_bundle", confirmed, now)?;
+        let dir = match self.snapshot_dir(job_id, snapshot_id) {
+            Ok(d) => d,
+            Err(e) => {
+                self.log(now, "export_bundle", e.clone(), false, "no state changed");
+                return Err(e);
+            }
+        };
+        match export_bundle(&dir, out_path) {
+            Ok(info) => {
+                self.log(
+                    now,
+                    "export_bundle",
+                    format!(
+                        "{job_id}/{snapshot_id} -> {}: {}",
+                        out_path.display(),
+                        info.summary()
+                    ),
+                    true,
+                    "delete the bundle file to undo; the snapshot is unchanged",
+                );
+                Ok(info)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "export_bundle",
+                    format!("{job_id}/{snapshot_id} -> {}: {e}", out_path.display()),
+                    false,
+                    "no bundle file was left under the final name",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Execute the bundle import stored by `plan_bundle_import`,
+    /// exactly once. The bundle is re-planned first: if its
+    /// verified identity (job/snapshot/counts) or landing
+    /// directory changed since planning, the approval is stale
+    /// and the import refuses instead of importing whatever
+    /// now sits at that path. The import itself re-verifies
+    /// every payload while streaming and refuses an existing
+    /// snapshot id, never overwriting.
+    pub fn execute_bundle_import(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<BundleImportReport, String> {
+        self.gate("execute_bundle_import", confirmed, now)?;
+        let Some(pending) = self.pending_bundle_import.take() else {
+            self.log(
+                now,
+                "execute_bundle_import",
+                "refused: no pending plan".into(),
+                false,
+                "no state changed",
+            );
+            return Err("no pending bundle import plan; call plan_bundle_import first".into());
+        };
+        match plan_bundle_import(&pending.bundle, &pending.destination) {
+            Ok(fresh)
+                if fresh.info == pending.plan.info
+                    && fresh.snapshot_dir == pending.plan.snapshot_dir => {}
+            Ok(fresh) => {
+                let detail = format!(
+                    "refused: bundle changed since planning (planned {}, now {}); re-plan",
+                    pending.plan.info.snapshot_id, fresh.info.snapshot_id
+                );
+                self.log(
+                    now,
+                    "execute_bundle_import",
+                    detail.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(detail);
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "execute_bundle_import",
+                    format!("{}: {e}", pending.bundle.display()),
+                    false,
+                    "no state changed",
+                );
+                return Err(e.to_string());
+            }
+        }
+        match execute_bundle_import(&pending.bundle, &pending.destination) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "execute_bundle_import",
+                    format!(
+                        "{} -> {}: snapshot {} ({} new chunk(s), {} reused, {} legacy file(s))",
+                        pending.bundle.display(),
+                        pending.destination.display(),
+                        report.snapshot_id,
+                        report.new_chunks,
+                        report.reused_chunks,
+                        report.legacy_files
+                    ),
+                    true,
+                    "the imported snapshot can be pruned by retention; existing snapshots were not overwritten",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "execute_bundle_import",
+                    format!("{}: {e}", pending.bundle.display()),
+                    false,
+                    "refusals write no snapshot; chunks already in the store may have been reused or added",
+                );
                 Err(e.to_string())
             }
         }
@@ -1500,6 +2027,158 @@ mod tests {
         );
         assert!(blind.deleted_files(&id, None, 10, 1).is_err());
         assert!(blind.storage_forecast(&id, 1, 2).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leap6_timeline_completion_and_bundle_verbs() {
+        let (root, job) = setup("leap6-bundle");
+        let id = job.id.clone();
+        std::fs::write(root.join("src/b.txt"), b"beta").unwrap();
+        let mut api = AgentApi::new(
+            vec![job],
+            AgentPermissions {
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        api.run_backup(&id, true, 1_700_000_000).unwrap();
+        std::fs::write(root.join("src/a.txt"), b"alpha changed").unwrap();
+        std::fs::remove_file(root.join("src/b.txt")).unwrap();
+        std::fs::write(root.join("src/c.txt"), b"gamma").unwrap();
+        api.run_backup(&id, true, 1_700_086_400).unwrap();
+        let snaps = api.list_snapshots(&id).unwrap();
+        assert_eq!(snaps.len(), 2);
+        let (first, second) = (snaps[0].id.clone(), snaps[1].id.clone());
+
+        // Timeline completion verbs.
+        let churn = api.churn(&id, &second, &first, 10, 1_700_086_500).unwrap();
+        assert_eq!(churn.from_snapshot_id, first);
+        assert_eq!((churn.added, churn.changed, churn.removed), (1, 1, 1));
+        assert!(api.churn(&id, &first, "nope", 10, 1_700_086_501).is_err());
+        let chain = api.chain_health(&id, 1_700_086_502).unwrap();
+        assert!(chain.healthy && chain.snapshots == 2);
+        assert_eq!(chain.missing_parents_total, 0);
+        let pit = api
+            .point_in_time(&id, 1_700_000_100, 10, 1_700_086_503)
+            .unwrap()
+            .expect("snapshot in effect");
+        assert_eq!(pit.snapshot_id, first);
+        assert_eq!(pit.files_total, 2);
+        assert!(api
+            .point_in_time(&id, 1_600_000_000, 10, 1_700_086_504)
+            .unwrap()
+            .is_none());
+        // Restore-to-time plan against a stated current listing:
+        // a.txt differs (copy), stale.txt absent then (delete).
+        let a_rel = pit
+            .files
+            .iter()
+            .find(|f| f.rel_path.ends_with("a.txt"))
+            .unwrap()
+            .rel_path
+            .clone();
+        let current: std::collections::BTreeMap<String, String> = [
+            (a_rel, "0".repeat(64)),
+            ("stale.txt".to_string(), "1".repeat(64)),
+        ]
+        .into_iter()
+        .collect();
+        let plan = api
+            .restore_to_time_plan(&id, 1_700_000_100, &current, 1_700_086_505)
+            .unwrap();
+        assert_eq!(plan.snapshot_id, first);
+        assert_eq!((plan.copy_count, plan.delete_count), (2, 1));
+        assert!(api
+            .restore_to_time_plan(&id, 1_600_000_000, &current, 1_700_086_506)
+            .is_err());
+
+        // Bundle verbs: export is control + confirmation and
+        // never overwrites; inspect/plan are read-only.
+        let bundle = root.join("snap.crabbundle");
+        assert!(api
+            .export_bundle(&id, &first, &bundle, false, 1_700_086_510)
+            .is_err());
+        assert!(!bundle.exists());
+        let info = api
+            .export_bundle(&id, &first, &bundle, true, 1_700_086_511)
+            .unwrap();
+        assert_eq!(info.snapshot_id, first);
+        assert_eq!(info.files, 2);
+        assert!(api
+            .export_bundle(&id, &first, &bundle, true, 1_700_086_512)
+            .is_err());
+        let inspected = api.inspect_bundle(&bundle, 1_700_086_513).unwrap();
+        assert_eq!(inspected, info);
+
+        // Two-step import: unconfirmed execute refuses and keeps
+        // the plan; confirmed execute imports exactly the plan.
+        let dest = root.join("imported");
+        let plan = api
+            .plan_bundle_import(&bundle, &dest, 1_700_086_514)
+            .unwrap();
+        assert!(!plan.snapshot_exists);
+        let pending = api.pending_bundle_import_summary().unwrap();
+        assert_eq!(pending.bundle, bundle);
+        assert_eq!(pending.plan.snapshot_dir, plan.snapshot_dir);
+        assert!(api.execute_bundle_import(false, 1_700_086_515).is_err());
+        assert!(api.pending_bundle_import_summary().is_some());
+        let report = api.execute_bundle_import(true, 1_700_086_516).unwrap();
+        assert_eq!(report.snapshot_id, first);
+        assert!(plan.snapshot_dir.join("manifest.txt").exists());
+        // Plan consumed; re-import of the same snapshot refuses.
+        assert!(api.execute_bundle_import(true, 1_700_086_517).is_err());
+        let again = api
+            .plan_bundle_import(&bundle, &dest, 1_700_086_518)
+            .unwrap();
+        assert!(again.snapshot_exists);
+        assert!(api.execute_bundle_import(true, 1_700_086_519).is_err());
+
+        // A bundle swapped after planning is a stale approval.
+        let bundle2 = root.join("snap2.crabbundle");
+        api.export_bundle(&id, &second, &bundle2, true, 1_700_086_520)
+            .unwrap();
+        let dest2 = root.join("imported2");
+        api.plan_bundle_import(&bundle, &dest2, 1_700_086_521)
+            .unwrap();
+        std::fs::copy(&bundle2, &bundle).unwrap();
+        let err = api.execute_bundle_import(true, 1_700_086_522).unwrap_err();
+        assert!(err.contains("changed since planning"), "{err}");
+        assert!(!dest2.join(&id).join("snapshots").join(&second).exists());
+
+        for name in [
+            "churn",
+            "chain_health",
+            "point_in_time",
+            "restore_to_time_plan",
+            "inspect_bundle",
+            "plan_bundle_import",
+            "export_bundle",
+            "execute_bundle_import",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+            assert!(api.audit().iter().any(|e| e.action == name), "{name}");
+        }
+        // Read-only default: reads allowed, bundle writes refused.
+        let mut ro = AgentApi::new(api.jobs.clone(), AgentPermissions::default());
+        assert!(ro.inspect_bundle(&bundle2, 1).is_ok());
+        assert!(ro
+            .export_bundle(&id, &first, &root.join("ro.crabbundle"), true, 2)
+            .is_err());
+        assert!(ro.execute_bundle_import(true, 3).is_err());
+        let mut blind = AgentApi::new(
+            api.jobs.clone(),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind.churn(&id, &first, &second, 10, 1).is_err());
+        assert!(blind.inspect_bundle(&bundle2, 2).is_err());
+        assert!(blind.plan_bundle_import(&bundle2, &dest2, 3).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

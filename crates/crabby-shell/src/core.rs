@@ -301,6 +301,34 @@ pub fn taskbar_overflow(
     (visible, overflow)
 }
 
+/// How many taskbar buttons fit between `x0` and `x_limit`
+/// (button width `btn`, `gap` between buttons). When
+/// `reserve_overflow` is set and not everything fits, one slot
+/// is held back for the overflow chevron so the chevron itself
+/// never pushes into the tray. Pure geometry: the GUI passes
+/// its real rects, tests pin the arithmetic.
+pub fn taskbar_capacity(
+    x0: f32,
+    x_limit: f32,
+    btn: f32,
+    gap: f32,
+    total: usize,
+    reserve_overflow: bool,
+) -> usize {
+    if btn <= 0.0 || x_limit <= x0 || total == 0 {
+        return 0;
+    }
+    let step = btn + gap.max(0.0);
+    // n buttons occupy n*btn + (n-1)*gap.
+    let fits = ((x_limit - x0 + gap.max(0.0)) / step).floor().max(0.0) as usize;
+    let fits = fits.min(total);
+    if reserve_overflow && fits < total && fits > 0 {
+        fits - 1
+    } else {
+        fits
+    }
+}
+
 /// Badge text: empty for 0, the number up to 99, then "99+".
 pub fn badge_label(count: u32) -> String {
     match count {
@@ -647,6 +675,101 @@ impl DesktopLayout {
         moved
     }
 
+    /// Resolve display cells for `ids` (in display order)
+    /// against a cols x rows grid without mutating the saved
+    /// layout: saved in-bounds positions win (first id wins a
+    /// contested cell), then unsaved / out-of-bounds ids take
+    /// the first free cell in column-major order. `None` only
+    /// when the grid is completely full. This is what the GUI
+    /// draws and hit-tests, so a saved layout survives a
+    /// smaller screen without stacking icons.
+    pub fn resolve_cells(&self, ids: &[&str], cols: u16, rows: u16) -> Vec<Option<(u16, u16)>> {
+        let mut taken: Vec<(u16, u16)> = Vec::new();
+        let mut out: Vec<Option<(u16, u16)>> = vec![None; ids.len()];
+        if cols == 0 || rows == 0 {
+            return out;
+        }
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(&(col, row)) = self.positions.get(*id) {
+                if col < cols && row < rows && !taken.contains(&(col, row)) {
+                    taken.push((col, row));
+                    out[i] = Some((col, row));
+                }
+            }
+        }
+        for cell in out.iter_mut() {
+            if cell.is_none() {
+                let mut found = None;
+                'scan: for col in 0..cols {
+                    for row in 0..rows {
+                        if !taken.contains(&(col, row)) {
+                            found = Some((col, row));
+                            break 'scan;
+                        }
+                    }
+                }
+                if let Some(c) = found {
+                    taken.push(c);
+                    *cell = Some(c);
+                }
+            }
+        }
+        out
+    }
+
+    /// Drop `id` on (col,row) with desktop drag semantics:
+    /// dropping on another icon swaps the two positions
+    /// (familiar Windows/Linux behaviour) instead of
+    /// displacing it to a random free cell; dropping on a
+    /// free cell just moves. Out-of-bounds drops clamp to
+    /// the grid edge. Returns the final cell.
+    pub fn drop_swap(
+        &mut self,
+        id: &str,
+        col: u16,
+        row: u16,
+        cols: u16,
+        rows: u16,
+    ) -> Option<(u16, u16)> {
+        if cols == 0 || rows == 0 || id.is_empty() {
+            return None;
+        }
+        let target = (col.min(cols - 1), row.min(rows - 1));
+        let origin = self.positions.get(id).copied();
+        if origin == Some(target) {
+            return Some(target);
+        }
+        let occupant = self
+            .positions
+            .iter()
+            .find(|(other, pos)| **pos == target && other.as_str() != id)
+            .map(|(other, _)| other.clone());
+        match (occupant, origin) {
+            (Some(other), Some(origin)) => {
+                self.positions.insert(other, origin);
+                self.positions.insert(id.to_string(), target);
+                Some(target)
+            }
+            (Some(_), None) => self.place(id, target.0, target.1, cols, rows),
+            (None, _) => {
+                self.positions.insert(id.to_string(), target);
+                Some(target)
+            }
+        }
+    }
+
+    /// Reconcile against the live entry set: prune ids that no
+    /// longer exist, then fit saved cells into the current
+    /// grid. Unsaved ids are NOT assigned here (their display
+    /// cell comes from `resolve_cells`, so the saved file only
+    /// ever records positions the user actually chose).
+    /// Returns (pruned, moved).
+    pub fn reconcile(&mut self, existing: &[&str], cols: u16, rows: u16) -> (usize, usize) {
+        let pruned = self.prune(existing);
+        let moved = self.fit_to_grid(cols, rows);
+        (pruned, moved)
+    }
+
     pub fn serialize(&self) -> String {
         let mut out = String::from(DESKTOP_LAYOUT_HEADER);
         out.push('\n');
@@ -703,6 +826,41 @@ impl DesktopLayout {
 
 pub fn desktop_layout_path(data_dir: &Path) -> PathBuf {
     data_dir.join("desktop-layout.tsv")
+}
+
+/// Spatial keyboard navigation over resolved desktop cells:
+/// the nearest cell strictly in direction (dx, dy) from
+/// `current`, preferring alignment on the cross axis (the
+/// way arrow keys move on a real desktop, where index order
+/// no longer matches visual order once icons are dragged).
+/// `None` when nothing lies that way (focus stays put).
+pub fn spatial_next(
+    cells: &[Option<(u16, u16)>],
+    current: usize,
+    dx: i32,
+    dy: i32,
+) -> Option<usize> {
+    let (cx, cy) = cells.get(current).copied().flatten()?;
+    let mut best: Option<(i32, usize)> = None;
+    for (i, cell) in cells.iter().enumerate() {
+        if i == current {
+            continue;
+        }
+        let Some((x, y)) = *cell else { continue };
+        let (vx, vy) = (x as i32 - cx as i32, y as i32 - cy as i32);
+        let along = vx * dx + vy * dy;
+        if along <= 0 {
+            continue;
+        }
+        // Cross-axis drift penalized double so Up/Down stays in
+        // the same column when a same-column icon exists.
+        let cross = (vx * dy - vy * dx).abs();
+        let score = along * 2 + cross * 3;
+        if best.is_none_or(|(b, _)| score < b) {
+            best = Some((score, i));
+        }
+    }
+    best.map(|(_, i)| i)
 }
 
 // ---------- agent approval inbox ----------
@@ -1751,6 +1909,7 @@ impl LaunchHistory {
         self.records.retain(|r| r.exec != exec);
         self.records.len() != before
     }
+
     pub fn clear(&mut self) {
         self.records.clear();
     }
@@ -2019,6 +2178,31 @@ impl ShellAction {
             ShellAction::RefreshDesktop => "refresh-desktop".into(),
         }
     }
+    /// Human label for Settings shortcut rows.
+    pub fn label(self) -> String {
+        match self {
+            ShellAction::ToggleStart => "Open / close Start".into(),
+            ShellAction::AltTab => "Switch windows".into(),
+            ShellAction::AltTabReverse => "Switch windows (reverse)".into(),
+            ShellAction::WorkspacePrev => "Previous workspace".into(),
+            ShellAction::WorkspaceNext => "Next workspace".into(),
+            ShellAction::Workspace(n) => format!("Go to workspace {n}"),
+            ShellAction::RefreshDesktop => "Refresh desktop".into(),
+        }
+    }
+    /// Every bindable action, in Settings display order.
+    pub fn all() -> Vec<ShellAction> {
+        let mut out = vec![
+            ShellAction::ToggleStart,
+            ShellAction::AltTab,
+            ShellAction::AltTabReverse,
+            ShellAction::WorkspacePrev,
+            ShellAction::WorkspaceNext,
+        ];
+        out.extend((1..=9u8).map(ShellAction::Workspace));
+        out.push(ShellAction::RefreshDesktop);
+        out
+    }
     pub fn from_id(id: &str) -> Option<ShellAction> {
         match id {
             "toggle-start" => Some(ShellAction::ToggleStart),
@@ -2147,6 +2331,34 @@ impl ShortcutRegistry {
         self.bindings.len() != before
     }
 
+    /// Restore one action to its default chord (or unbound if
+    /// the action has no default). Refuses, leaving the
+    /// registry unchanged, when another action now owns the
+    /// default chord — the caller surfaces that conflict
+    /// instead of silently stealing the chord back.
+    pub fn reset_action(&mut self, action: ShellAction) -> Result<(), String> {
+        let defaults = ShortcutRegistry::defaults();
+        match defaults.chord_for(action) {
+            Some(chord) => self.rebind(action, chord.clone()),
+            None => {
+                self.unbind(action);
+                Ok(())
+            }
+        }
+    }
+
+    /// Restore every default binding, dropping user overrides.
+    pub fn reset_all(&mut self) {
+        *self = ShortcutRegistry::defaults();
+    }
+
+    /// True when `action` differs from its default (rebound or
+    /// unbound), for Settings "modified" markers.
+    pub fn is_modified(&self, action: ShellAction) -> bool {
+        let defaults = ShortcutRegistry::defaults();
+        self.chord_for(action) != defaults.chord_for(action)
+    }
+
     pub fn serialize(&self) -> String {
         let mut out = String::from(SHORTCUTS_HEADER);
         out.push('\n');
@@ -2199,6 +2411,73 @@ impl ShortcutRegistry {
 
 pub fn shortcuts_path(data_dir: &Path) -> PathBuf {
     data_dir.join("shortcuts.tsv")
+}
+
+/// One Settings shortcut-editing session: the user picks an
+/// action, presses a chord (captured), sees validation /
+/// conflict feedback, then confirms or cancels. Nothing is
+/// written to the registry until `confirm`, so Escape-cancel
+/// and conflict refusal both leave bindings untouched. The
+/// GUI capture surface and the `settings shortcuts` CLI share
+/// this model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutEditSession {
+    pub action: ShellAction,
+    captured: Option<Chord>,
+}
+
+impl ShortcutEditSession {
+    pub fn new(action: ShellAction) -> Self {
+        ShortcutEditSession {
+            action,
+            captured: None,
+        }
+    }
+    pub fn captured(&self) -> Option<&Chord> {
+        self.captured.as_ref()
+    }
+    /// Record a pressed chord. Returns the validation problem
+    /// to show inline (reserved / needs modifier / owned by
+    /// another action), or `None` when confirmable. The chord
+    /// is kept either way so the UI can show what was pressed.
+    pub fn capture(&mut self, registry: &ShortcutRegistry, chord: Chord) -> Option<String> {
+        let problem = if chord.is_reserved() {
+            Some(format!("{} is reserved by the system", chord.display()))
+        } else if !chord.is_bindable() {
+            Some(format!(
+                "{} needs a modifier (Ctrl, Alt, Shift or Super)",
+                chord.display()
+            ))
+        } else if let Some(owner) = registry.action_for(&chord) {
+            (owner != self.action)
+                .then(|| format!("{} is already used by {}", chord.display(), owner.label()))
+        } else {
+            None
+        };
+        self.captured = Some(chord);
+        problem
+    }
+    pub fn can_confirm(&self, registry: &ShortcutRegistry) -> bool {
+        match &self.captured {
+            Some(chord) => {
+                chord.is_bindable()
+                    && registry
+                        .action_for(chord)
+                        .is_none_or(|owner| owner == self.action)
+            }
+            None => false,
+        }
+    }
+    /// Apply the captured chord. On refusal the registry is
+    /// unchanged and the error is the inline problem text.
+    pub fn confirm(&self, registry: &mut ShortcutRegistry) -> Result<Chord, String> {
+        let chord = self
+            .captured
+            .clone()
+            .ok_or_else(|| "press a key combination first".to_string())?;
+        registry.rebind(self.action, chord.clone())?;
+        Ok(chord)
+    }
 }
 
 #[cfg(test)]
@@ -2752,5 +3031,102 @@ mod leap3_tests {
                 assert_ne!(locale.t(key), "?", "{key} missing in {}", locale.tag());
             }
         }
+    }
+    #[test]
+    fn leap6_taskbar_capacity_reserves_overflow_slot() {
+        // 6 buttons of 54 step from x=300: limit 300+6*54-6.
+        assert_eq!(taskbar_capacity(300.0, 618.0, 48.0, 6.0, 6, true), 6);
+        // 10 pins, same space: one slot held for the chevron.
+        assert_eq!(taskbar_capacity(300.0, 618.0, 48.0, 6.0, 10, true), 5);
+        assert_eq!(taskbar_capacity(300.0, 618.0, 48.0, 6.0, 10, false), 6);
+        assert_eq!(taskbar_capacity(300.0, 300.0, 48.0, 6.0, 10, true), 0);
+        assert_eq!(taskbar_capacity(0.0, 1000.0, 48.0, 6.0, 0, true), 0);
+        // Visible+overflow split keeps focused visible.
+        let mut items: Vec<TaskbarItem> = (0..10)
+            .map(|i| TaskbarItem::new(&format!("app{i}"), "App"))
+            .collect();
+        items[9].focused = true;
+        let cap = taskbar_capacity(300.0, 618.0, 48.0, 6.0, items.len(), true);
+        let (visible, overflow) = taskbar_overflow(&items, cap);
+        assert_eq!(visible.len(), 5);
+        assert!(visible.iter().any(|i| i.id == "app9"));
+        assert_eq!(overflow.len(), 5);
+    }
+
+    #[test]
+    fn leap6_desktop_resolve_drop_swap_and_spatial() {
+        let mut layout = DesktopLayout::new();
+        layout.place("b", 2, 1, 4, 3);
+        layout.place("gone", 0, 0, 4, 3);
+        let ids = ["a", "b", "c"];
+        // Saved b keeps (2,1); unsaved fill column-major around it.
+        let cells = layout.resolve_cells(&ids, 4, 3);
+        assert_eq!(cells[1], Some((2, 1)));
+        assert_eq!(cells[0], Some((0, 0)));
+        assert_eq!(cells[2], Some((0, 1)));
+        // Smaller grid: b out of bounds -> first free, no stack.
+        let small = layout.resolve_cells(&ids, 1, 3);
+        assert_eq!(small, vec![Some((0, 0)), Some((0, 1)), Some((0, 2))]);
+        // Full grid -> None, never a panic or stack.
+        assert_eq!(layout.resolve_cells(&ids, 1, 2)[2], None);
+        // Reconcile prunes stale ids.
+        let (pruned, _) = layout.reconcile(&ids, 4, 3);
+        assert_eq!(pruned, 1);
+        // Drop a onto b swaps once both are materialized.
+        layout.place("a", 0, 0, 4, 3);
+        assert_eq!(layout.drop_swap("a", 2, 1, 4, 3), Some((2, 1)));
+        assert_eq!(layout.positions["b"], (0, 0));
+        // Drop on free cell moves; out-of-bounds clamps.
+        assert_eq!(layout.drop_swap("a", 99, 99, 4, 3), Some((3, 2)));
+        // Spatial nav follows visual cells, not index order.
+        let cells = layout.resolve_cells(&ids, 4, 3);
+        let a = cells.iter().position(|c| *c == Some((3, 2))).unwrap();
+        assert_eq!(spatial_next(&cells, a, 1, 0), None);
+        assert!(spatial_next(&cells, a, -1, 0).is_some());
+        assert_eq!(spatial_next(&cells, 99, 0, 1), None);
+    }
+
+    #[test]
+    fn leap6_shortcut_edit_session_and_history_clear() {
+        let mut reg = ShortcutRegistry::defaults();
+        let mut edit = ShortcutEditSession::new(ShellAction::RefreshDesktop);
+        assert!(!edit.can_confirm(&reg));
+        assert!(edit.confirm(&mut reg).is_err());
+        // Conflict: Alt+Tab owned by switch-windows.
+        let problem = edit.capture(&reg, Chord::parse("Alt+Tab").unwrap());
+        assert!(problem.unwrap().contains("Switch windows"));
+        assert!(!edit.can_confirm(&reg));
+        assert!(edit.confirm(&mut reg).is_err());
+        // Reserved + unbindable feedback.
+        assert!(edit
+            .capture(&reg, Chord::parse("Escape").unwrap())
+            .unwrap()
+            .contains("reserved"));
+        assert!(edit
+            .capture(&reg, Chord::parse("R").unwrap())
+            .unwrap()
+            .contains("modifier"));
+        // Valid capture confirms and marks modified; reset restores.
+        assert_eq!(edit.capture(&reg, Chord::parse("Ctrl+R").unwrap()), None);
+        assert!(edit.can_confirm(&reg));
+        edit.confirm(&mut reg).unwrap();
+        assert!(reg.is_modified(ShellAction::RefreshDesktop));
+        reg.reset_action(ShellAction::RefreshDesktop).unwrap();
+        assert!(!reg.is_modified(ShellAction::RefreshDesktop));
+        // Reset refuses when the default chord was taken.
+        reg.rebind(ShellAction::RefreshDesktop, Chord::parse("Ctrl+R").unwrap())
+            .unwrap();
+        reg.rebind(ShellAction::ToggleStart, Chord::parse("F5").unwrap())
+            .unwrap();
+        assert!(reg.reset_action(ShellAction::RefreshDesktop).is_err());
+        reg.reset_all();
+        assert_eq!(reg, ShortcutRegistry::defaults());
+        assert_eq!(ShellAction::all().len(), 15);
+        // Launch history clear.
+        let mut h = LaunchHistory::new();
+        h.record("crabby-browser", 100);
+        h.record("crabby-mail", 200);
+        h.clear();
+        assert!(h.is_empty());
     }
 }
