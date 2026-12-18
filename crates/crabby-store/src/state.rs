@@ -29,6 +29,123 @@ use crate::channels::{Channel, UpdatePolicy, VersionHistory};
 use crate::Version;
 
 pub const STATE_FILE: &str = "store-state.txt";
+
+/// Most journal entries kept (oldest dropped first). The
+/// journal is a local activity record for the user/support,
+/// not an audit chain: bounded, never transmitted.
+pub const MAX_JOURNAL_ENTRIES: usize = 512;
+
+/// One recorded store activity (Leap-3 journal): a real,
+/// persisted mutation only — preview/simulated lifecycle and
+/// policy evaluation never journal. `app_id` is empty for
+/// store-wide events (hold/policy).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalEntry {
+    pub epoch: i64,
+    pub kind: JournalKind,
+    pub app_id: String,
+    pub from_version: Option<Version>,
+    pub to_version: Option<Version>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalKind {
+    Installed,
+    Updated,
+    RolledBack,
+    Uninstalled,
+    Pinned,
+    Unpinned,
+    Skipped,
+    SkipCleared,
+    HoldSet,
+    HoldCleared,
+    PolicyCleared,
+}
+
+impl JournalKind {
+    pub fn code(self) -> &'static str {
+        match self {
+            JournalKind::Installed => "installed",
+            JournalKind::Updated => "updated",
+            JournalKind::RolledBack => "rolled-back",
+            JournalKind::Uninstalled => "uninstalled",
+            JournalKind::Pinned => "pinned",
+            JournalKind::Unpinned => "unpinned",
+            JournalKind::Skipped => "skipped",
+            JournalKind::SkipCleared => "skip-cleared",
+            JournalKind::HoldSet => "hold-set",
+            JournalKind::HoldCleared => "hold-cleared",
+            JournalKind::PolicyCleared => "policy-cleared",
+        }
+    }
+    fn from_code(code: &str) -> Option<Self> {
+        Some(match code {
+            "installed" => JournalKind::Installed,
+            "updated" => JournalKind::Updated,
+            "rolled-back" => JournalKind::RolledBack,
+            "uninstalled" => JournalKind::Uninstalled,
+            "pinned" => JournalKind::Pinned,
+            "unpinned" => JournalKind::Unpinned,
+            "skipped" => JournalKind::Skipped,
+            "skip-cleared" => JournalKind::SkipCleared,
+            "hold-set" => JournalKind::HoldSet,
+            "hold-cleared" => JournalKind::HoldCleared,
+            "policy-cleared" => JournalKind::PolicyCleared,
+            _ => return None,
+        })
+    }
+    /// i18n catalog key for the human label.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            JournalKind::Installed => "journal_installed",
+            JournalKind::Updated => "journal_updated",
+            JournalKind::RolledBack => "journal_rolled_back",
+            JournalKind::Uninstalled => "journal_uninstalled",
+            JournalKind::Pinned => "journal_pinned",
+            JournalKind::Unpinned => "journal_unpinned",
+            JournalKind::Skipped => "journal_skipped",
+            JournalKind::SkipCleared => "journal_skip_cleared",
+            JournalKind::HoldSet => "journal_hold_set",
+            JournalKind::HoldCleared => "journal_hold_cleared",
+            JournalKind::PolicyCleared => "journal_policy_cleared",
+        }
+    }
+}
+
+impl JournalEntry {
+    /// One human line, e.g.
+    /// `2026-12-17T23:00:00Z updated com.crabbyfiles.files 0.1.3 -> 0.1.4`
+    /// (epoch rendered by the caller when a date library-free
+    /// UTC stamp is wanted; here the raw epoch leads so the
+    /// line is unambiguous in any locale).
+    pub fn label(&self) -> String {
+        let mut out = format!("{} {} {}", self.epoch, self.kind.code(), self.app_id);
+        match (&self.from_version, &self.to_version) {
+            (Some(from), Some(to)) => out.push_str(&format!(" {from} -> {to}")),
+            (Some(from), None) => out.push_str(&format!(" {from}")),
+            (None, Some(to)) => out.push_str(&format!(" {to}")),
+            (None, None) => {}
+        }
+        out.trim_end().to_string()
+    }
+    fn encode(&self) -> String {
+        format!(
+            "journal: {}|{}|{}|{}|{}\n",
+            self.epoch,
+            self.kind.code(),
+            self.app_id,
+            self.from_version
+                .as_ref()
+                .map(|v| v.raw.as_str())
+                .unwrap_or("-"),
+            self.to_version
+                .as_ref()
+                .map(|v| v.raw.as_str())
+                .unwrap_or("-")
+        )
+    }
+}
 const HEADER: &str = "crabby-store-state v1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +171,10 @@ pub struct StoreState {
     /// docs). `None` until first needed; old state files load
     /// without it. Not a secret, but also never transmitted.
     pub device_id: Option<String>,
+    /// Local activity journal, oldest first, bounded by
+    /// [`MAX_JOURNAL_ENTRIES`]. Old state files load with an
+    /// empty journal.
+    pub journal: Vec<JournalEntry>,
 }
 
 impl Default for StoreState {
@@ -67,6 +188,7 @@ impl Default for StoreState {
             skipped: BTreeMap::new(),
             hold_until_unix: None,
             device_id: None,
+            journal: Vec::new(),
         }
     }
 }
@@ -168,6 +290,9 @@ impl StoreState {
         if let Some(device_id) = &self.device_id {
             s.push_str(&format!("device-id: {device_id}\n"));
         }
+        for entry in &self.journal {
+            s.push_str(&entry.encode());
+        }
         s
     }
 
@@ -258,6 +383,40 @@ impl StoreState {
                     return Err(bad("bad device-id"));
                 }
                 state.device_id = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("journal: ") {
+                let parts: Vec<&str> = v.split('|').collect();
+                if parts.len() != 5 {
+                    return Err(bad("journal needs epoch|kind|app|from|to"));
+                }
+                let epoch: i64 = parts[0].parse().map_err(|_| bad("bad journal epoch"))?;
+                if epoch < 0 || epoch.to_string() != parts[0] {
+                    return Err(bad("bad journal epoch"));
+                }
+                let kind =
+                    JournalKind::from_code(parts[1]).ok_or_else(|| bad("unknown journal kind"))?;
+                if !parts[2].is_empty() && !valid_app_id(parts[2]) {
+                    return Err(bad("bad journal app id"));
+                }
+                let version = |raw: &str| -> Result<Option<Version>, String> {
+                    if raw == "-" {
+                        return Ok(None);
+                    }
+                    let parsed = Version::parse(raw).ok_or_else(|| bad("bad journal version"))?;
+                    if parsed.raw != raw {
+                        return Err(bad("journal version is not canonical"));
+                    }
+                    Ok(Some(parsed))
+                };
+                state.journal.push(JournalEntry {
+                    epoch,
+                    kind,
+                    app_id: parts[2].to_string(),
+                    from_version: version(parts[3])?,
+                    to_version: version(parts[4])?,
+                });
+                if state.journal.len() > MAX_JOURNAL_ENTRIES {
+                    return Err(bad("too many journal entries"));
+                }
             } else {
                 return Err(bad("unknown record"));
             }
@@ -275,6 +434,65 @@ impl StoreState {
             return Err("store state: missing channel".into());
         }
         Ok(state)
+    }
+
+    fn push_journal(
+        &mut self,
+        epoch: i64,
+        kind: JournalKind,
+        app_id: &str,
+        from_version: Option<Version>,
+        to_version: Option<Version>,
+    ) {
+        // Only real timestamps journal: a caller without a clock
+        // (epoch <= 0) records state, not a fake activity time.
+        if epoch <= 0 {
+            return;
+        }
+        self.journal.push(JournalEntry {
+            epoch,
+            kind,
+            app_id: app_id.to_string(),
+            from_version,
+            to_version,
+        });
+        if self.journal.len() > MAX_JOURNAL_ENTRIES {
+            let excess = self.journal.len() - MAX_JOURNAL_ENTRIES;
+            self.journal.drain(..excess);
+        }
+    }
+
+    /// Journal entries for one app, oldest first.
+    pub fn journal_for(&self, app_id: &str) -> Vec<&JournalEntry> {
+        self.journal.iter().filter(|e| e.app_id == app_id).collect()
+    }
+
+    /// Most recent `limit` journal entries, newest first.
+    pub fn journal_recent(&self, limit: usize) -> Vec<&JournalEntry> {
+        self.journal.iter().rev().take(limit).collect()
+    }
+
+    /// Counts per kind, for a one-line activity summary.
+    pub fn journal_summary(&self) -> String {
+        if self.journal.is_empty() {
+            return "no recorded store activity".into();
+        }
+        let mut counts: Vec<(JournalKind, usize)> = Vec::new();
+        for entry in &self.journal {
+            match counts.iter_mut().find(|(k, _)| *k == entry.kind) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((entry.kind, 1)),
+            }
+        }
+        let parts: Vec<String> = counts
+            .iter()
+            .map(|(k, n)| format!("{} {}", n, k.code()))
+            .collect();
+        format!(
+            "{} recorded action(s): {}",
+            self.journal.len(),
+            parts.join(", ")
+        )
     }
 
     /// Record a verified install. The version being replaced is
@@ -312,6 +530,20 @@ impl StoreState {
         {
             self.skipped.remove(app_id);
         }
+        let previous = self.installed.get(app_id).cloned();
+        if previous.as_ref() != Some(&version) {
+            self.push_journal(
+                now_unix,
+                if previous.is_some() {
+                    JournalKind::Updated
+                } else {
+                    JournalKind::Installed
+                },
+                app_id,
+                previous,
+                Some(version.clone()),
+            );
+        }
         self.installed.insert(app_id.to_string(), version);
     }
 
@@ -344,15 +576,39 @@ impl StoreState {
         {
             self.skipped.remove(app_id);
         }
+        let previous = self.installed.get(app_id).cloned();
+        self.push_journal(
+            now_unix,
+            JournalKind::RolledBack,
+            app_id,
+            previous,
+            Some(version.clone()),
+        );
         self.installed.insert(app_id.to_string(), version);
     }
 
     pub fn record_uninstall(&mut self, app_id: &str) -> Option<Version> {
+        self.record_uninstall_at(app_id, 0)
+    }
+
+    /// [`Self::record_uninstall`] with a real timestamp for the
+    /// journal.
+    pub fn record_uninstall_at(&mut self, app_id: &str, now_unix: i64) -> Option<Version> {
         // Policy for an app that is gone would silently bind a
         // later reinstall; clear it with the install.
         self.pinned.remove(app_id);
         self.skipped.remove(app_id);
-        self.installed.remove(app_id)
+        let removed = self.installed.remove(app_id);
+        if let Some(version) = &removed {
+            self.push_journal(
+                now_unix,
+                JournalKind::Uninstalled,
+                app_id,
+                Some(version.clone()),
+                None,
+            );
+        }
+        removed
     }
 
     /// The persisted device id, generating (but not persisting)
@@ -392,19 +648,73 @@ impl StoreState {
     }
 
     pub fn set_pin(&mut self, app_id: &str, version: Version) {
+        self.set_pin_at(app_id, version, 0);
+    }
+
+    pub fn set_pin_at(&mut self, app_id: &str, version: Version, now_unix: i64) {
+        if self.pinned.get(app_id) != Some(&version) {
+            self.push_journal(
+                now_unix,
+                JournalKind::Pinned,
+                app_id,
+                None,
+                Some(version.clone()),
+            );
+        }
         self.pinned.insert(app_id.to_string(), version);
     }
 
     pub fn clear_pin(&mut self, app_id: &str) -> Option<Version> {
-        self.pinned.remove(app_id)
+        self.clear_pin_at(app_id, 0)
+    }
+
+    pub fn clear_pin_at(&mut self, app_id: &str, now_unix: i64) -> Option<Version> {
+        let removed = self.pinned.remove(app_id);
+        if let Some(version) = &removed {
+            self.push_journal(
+                now_unix,
+                JournalKind::Unpinned,
+                app_id,
+                Some(version.clone()),
+                None,
+            );
+        }
+        removed
     }
 
     pub fn skip_version(&mut self, app_id: &str, version: Version) {
+        self.skip_version_at(app_id, version, 0);
+    }
+
+    pub fn skip_version_at(&mut self, app_id: &str, version: Version, now_unix: i64) {
+        if self.skipped.get(app_id) != Some(&version) {
+            self.push_journal(
+                now_unix,
+                JournalKind::Skipped,
+                app_id,
+                None,
+                Some(version.clone()),
+            );
+        }
         self.skipped.insert(app_id.to_string(), version);
     }
 
     pub fn clear_skip(&mut self, app_id: &str) -> Option<Version> {
-        self.skipped.remove(app_id)
+        self.clear_skip_at(app_id, 0)
+    }
+
+    pub fn clear_skip_at(&mut self, app_id: &str, now_unix: i64) -> Option<Version> {
+        let removed = self.skipped.remove(app_id);
+        if let Some(version) = &removed {
+            self.push_journal(
+                now_unix,
+                JournalKind::SkipCleared,
+                app_id,
+                Some(version.clone()),
+                None,
+            );
+        }
+        removed
     }
 
     /// Hold all offers for `days` from `now_unix` (clamped to
@@ -413,11 +723,20 @@ impl StoreState {
     pub fn hold_updates(&mut self, now_unix: i64, days: i64) -> i64 {
         let until = now_unix.saturating_add(days.clamp(1, 90) * 86_400);
         self.hold_until_unix = Some(until);
+        self.push_journal(now_unix, JournalKind::HoldSet, "", None, None);
         until
     }
 
     pub fn clear_hold(&mut self) -> Option<i64> {
-        self.hold_until_unix.take()
+        self.clear_hold_at(0)
+    }
+
+    pub fn clear_hold_at(&mut self, now_unix: i64) -> Option<i64> {
+        let removed = self.hold_until_unix.take();
+        if removed.is_some() {
+            self.push_journal(now_unix, JournalKind::HoldCleared, "", None, None);
+        }
+        removed
     }
 
     /// True while a hold is in force at `now_unix`. An expired
@@ -430,11 +749,18 @@ impl StoreState {
     /// The device id is identity, not policy, and is kept:
     /// clearing it would silently re-bucket the device.
     pub fn clear_update_policy(&mut self) -> usize {
+        self.clear_update_policy_at(0)
+    }
+
+    pub fn clear_update_policy_at(&mut self, now_unix: i64) -> usize {
         let n =
             self.pinned.len() + self.skipped.len() + usize::from(self.hold_until_unix.is_some());
         self.pinned.clear();
         self.skipped.clear();
         self.hold_until_unix = None;
+        if n > 0 {
+            self.push_journal(now_unix, JournalKind::PolicyCleared, "", None, None);
+        }
         n
     }
 
@@ -726,5 +1052,57 @@ mod tests {
         assert!(StoreState::decode(empty_channel).is_err());
         assert!(valid_app_id("com.crabbyfiles.files"));
         assert!(!valid_app_id("com..files"));
+    }
+
+    #[test]
+    fn journal_records_real_mutations_and_round_trips() {
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        state.record_install("com.crabbyfiles.files", v("0.1.4"), 200);
+        state.record_install("com.crabbyfiles.files", v("0.1.4"), 300); // no-op, no entry
+        state.set_pin_at("com.crabbyfiles.files", v("0.1.4"), 400);
+        state.hold_updates(500, 7);
+        state.record_rollback("com.crabbyfiles.files", v("0.1.3"), 600);
+        state.record_uninstall_at("com.crabbyfiles.files", 700);
+        let kinds: Vec<JournalKind> = state.journal.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                JournalKind::Installed,
+                JournalKind::Updated,
+                JournalKind::Pinned,
+                JournalKind::HoldSet,
+                JournalKind::RolledBack,
+                JournalKind::Uninstalled,
+            ]
+        );
+        assert_eq!(state.journal[1].from_version, Some(v("0.1.3")));
+        assert_eq!(state.journal_for("com.crabbyfiles.files").len(), 5);
+        assert_eq!(state.journal_recent(2)[0].kind, JournalKind::Uninstalled);
+        assert!(state.journal_summary().contains("6 recorded"));
+        let back = StoreState::decode(&state.encode()).unwrap();
+        assert_eq!(back.journal, state.journal);
+        // Strict: unknown kind / bad epoch / oversized journal refuse.
+        let bad = state
+            .encode()
+            .replace("journal: 100|installed", "journal: 100|exploded");
+        assert!(StoreState::decode(&bad).is_err());
+        let bad = state.encode().replace("journal: 100|", "journal: -5|");
+        assert!(StoreState::decode(&bad).is_err());
+        // Bounded: oldest dropped past the cap.
+        let mut big = StoreState::default();
+        for i in 0..(MAX_JOURNAL_ENTRIES + 10) {
+            big.set_pin_at(
+                "com.crabbyfiles.files",
+                v(&format!("0.1.{}", i % 50 + 1)),
+                1000 + i as i64,
+            );
+            big.clear_pin_at("com.crabbyfiles.files", 2000 + i as i64);
+        }
+        assert_eq!(big.journal.len(), MAX_JOURNAL_ENTRIES);
+        // No-clock callers do not fabricate journal times.
+        let mut quiet = StoreState::default();
+        quiet.set_pin("com.crabbyfiles.files", v("0.1.3"));
+        assert!(quiet.journal.is_empty());
     }
 }

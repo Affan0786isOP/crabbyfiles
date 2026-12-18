@@ -196,6 +196,10 @@ pub const KEYS: &[&str] = &[
     "encryption.no_recovery_key",
     "compare.identical",
     "compare.manifest_deep",
+    "bundle.export",
+    "bundle.inspect",
+    "bundle.import",
+    "bundle.self_contained",
 ];
 
 fn catalog(language: &str, key: &str) -> Option<&'static str> {
@@ -480,6 +484,10 @@ const EN: &[(&str, &str)] = &[
     ("encryption.no_recovery_key", "No recovery key exists"),
     ("compare.identical", "Snapshots record identical file sets"),
     ("compare.manifest_deep", "Manifest compare; run Verify to re-hash"),
+    ("bundle.export", "Export snapshot bundle"),
+    ("bundle.inspect", "Inspect bundle"),
+    ("bundle.import", "Import bundle"),
+    ("bundle.self_contained", "Self-contained snapshot bundle: manifest plus every referenced chunk, hash-verified on import."),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -679,6 +687,10 @@ const ES: &[(&str, &str)] = &[
     ("encryption.no_recovery_key", "No existe clave de recuperación"),
     ("compare.identical", "Las instantáneas registran conjuntos idénticos"),
     ("compare.manifest_deep", "Comparación de manifiesto; ejecuta Verificar para recalcular hashes"),
+    ("bundle.export", "Exportar paquete de instantánea"),
+    ("bundle.inspect", "Inspeccionar paquete"),
+    ("bundle.import", "Importar paquete"),
+    ("bundle.self_contained", "Paquete de instantánea autónomo: manifiesto más cada fragmento referenciado, verificado por hash al importar."),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -878,6 +890,10 @@ const DE: &[(&str, &str)] = &[
     ("encryption.no_recovery_key", "Es gibt keinen Wiederherstellungsschlüssel"),
     ("compare.identical", "Snapshots enthalten identische Dateimengen"),
     ("compare.manifest_deep", "Manifest-Vergleich; zum erneuten Hashen Prüfen ausführen"),
+    ("bundle.export", "Snapshot-Bundle exportieren"),
+    ("bundle.inspect", "Bundle prüfen"),
+    ("bundle.import", "Bundle importieren"),
+    ("bundle.self_contained", "Eigenständiges Snapshot-Bundle: Manifest plus jeder referenzierte Chunk, beim Import hashgeprüft."),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1077,6 +1093,10 @@ const FR: &[(&str, &str)] = &[
     ("encryption.no_recovery_key", "Il n'existe pas de clé de récupération"),
     ("compare.identical", "Les instantanés contiennent des ensembles identiques"),
     ("compare.manifest_deep", "Comparaison de manifeste ; lancez Vérifier pour recalculer les empreintes"),
+    ("bundle.export", "Exporter le paquet d'instantané"),
+    ("bundle.inspect", "Inspecter le paquet"),
+    ("bundle.import", "Importer le paquet"),
+    ("bundle.self_contained", "Paquet d'instantané autonome : manifeste plus chaque fragment référencé, vérifié par hachage à l'import."),
 ];
 
 #[cfg(test)]

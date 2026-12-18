@@ -21,7 +21,12 @@ external dependencies, no telemetry):
   criteria pairs, numeric-only aggregation; COUNTIF-family
   criteria support comparison strings, `*`/`?` wildcards with
   `~` escapes on text cells, `=` empty and `<>` non-empty),
-  VLOOKUP
+  defined names / named ranges (sheet-scoped, case-insensitive,
+  `=SUM(LineTotals)`, single-cell names in scalar context,
+  INDEX/VLOOKUP/HLOOKUP/COUNTIFS-family resolution, rename
+  rewrites formulas, insert/delete row/column shifts/shrinks,
+  own-format + .xlsx sheet-local `definedNames` export/import,
+  inspector chips select/insert; Leap-3), VLOOKUP
   (exact/approximate), MEDIAN, STDEV/STDEVP, VAR/VARP,
   LARGE/SMALL, HLOOKUP (exact/approximate), MATCH
   (exact with wildcards, approximate largest-<= /
@@ -99,8 +104,7 @@ external dependencies, no telemetry):
   cached values with a warning); slide order, shape geometry/fills/
   strokes/text, backgrounds, speaker notes. Unsupported parts
   (images, charts, SmartArt, headers/footers, footnotes,
-  comments, transitions, embedded objects, defined names,
-  conditional formatting, ...) are listed in the import
+  comments, transitions, embedded objects, conditional formatting, ...) are listed in the import
   report's warnings and the UI status line instead of being
   faked; slide pictures become labelled placeholder shapes.
   `crabby-office --open <file>` (or `CRABBY_OFFICE_OPEN`)
@@ -262,7 +266,7 @@ What does **not** exist — no compatibility is claimed:
   `.ods` / `.pptx` / `.odp` export writes only what the Crabby
   models hold — no images, headers/footers, footnotes,
   comments, hyperlinks, editable chart parts/objects,
-  conditional formatting or defined names; the `.pptx`
+  conditional formatting; the `.pptx`
   master/layouts/theme and the `.odp` master page are
   minimal-but-valid (one master, five layouts, Calibri theme
   fonts / one Default master page, Liberation Sans), with no
@@ -327,7 +331,7 @@ What does **not** exist — no compatibility is claimed:
   charts as
   cell objects (the inspector chart is derived from D2:D7),
   no pivot tables, conditional formatting, data validation,
-  named ranges, array formulas, a date/time cell type
+  array formulas, a date/time cell type
   (imported dates become ISO text).
   Formula range expansion is capped. Range selection exists
   (Shift+click / Shift+arrows, with sum/count/average in the

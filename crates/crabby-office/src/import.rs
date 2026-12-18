@@ -1960,8 +1960,29 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
         .and_then(|pr| pr.attr("date1904"))
         .map(|v| matches!(v, "1" | "true"))
         .unwrap_or(false);
-    if workbook.child("definedNames").is_some() {
-        w.push("defined names not imported");
+    // Defined names (Leap-3): sheet-local and workbook-scope
+    // names whose target is one plain range on one sheet are
+    // imported onto that sheet; anything else (multi-area,
+    // external, formula targets, print titles) is warned about,
+    // never faked. Applied after the sheets are built.
+    let mut defined_names: Vec<(String, Option<usize>, String)> = Vec::new();
+    if let Some(names_el) = workbook.child("definedNames") {
+        for dn in names_el.children_named("definedName") {
+            let Some(name) = dn.attr("name") else {
+                continue;
+            };
+            if name.starts_with("_xlnm.") {
+                w.push(format!("built-in defined name {name:?} not imported"));
+                continue;
+            }
+            let local = dn
+                .attr("localSheetId")
+                .and_then(|v| v.parse::<usize>().ok());
+            defined_names.push((name.to_string(), local, dn.text_all()));
+            if defined_names.len() > 4096 {
+                return Err(ImportError::TooLarge("defined name count".into()));
+            }
+        }
     }
     let active = workbook
         .child("bookViews")
@@ -2019,8 +2040,63 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
             message: "workbook declares no sheets".into(),
         });
     }
+    for (name, local, target) in &defined_names {
+        match parse_defined_name_target(target, &sheets) {
+            Some((sheet_idx, lo, hi)) => {
+                // A sheet-local name belongs to its sheet even if
+                // the target text names another; trust the scope.
+                let idx = local.filter(|i| *i < sheets.len()).unwrap_or(sheet_idx);
+                if !sheets[idx].add_name(name, lo, hi) {
+                    w.push(format!("defined name {name:?} is not a valid name; skipped"));
+                }
+            }
+            None => w.push(format!(
+                "defined name {name:?} target {target:?} not imported (only single plain ranges are)"
+            )),
+        }
+    }
+    for sheet in &mut sheets {
+        sheet.recalc();
+        sheet.dirty = false;
+    }
     let active = active.min(sheets.len() - 1);
     Ok((sheets, active))
+}
+
+/// Parse a defined-name target like `'My Sheet'!$A$1:$B$9` or
+/// `Sheet1!$A$1` into (sheet index, lo, hi). `None` for
+/// multi-area, external, 3-D or formula targets.
+fn parse_defined_name_target(
+    target: &str,
+    sheets: &[Sheet],
+) -> Option<(usize, CellAddr, CellAddr)> {
+    let target = target.trim();
+    if target.contains([',', '[', ']', '(', ')']) {
+        return None;
+    }
+    let (sheet_part, range_part) = target.rsplit_once('!')?;
+    let sheet_name = if let Some(quoted) = sheet_part
+        .strip_prefix('\'')
+        .and_then(|t| t.strip_suffix('\''))
+    {
+        quoted.replace("''", "'")
+    } else {
+        sheet_part.to_string()
+    };
+    if sheet_name.contains(':') {
+        return None; // 3-D reference
+    }
+    let sheet_idx = sheets.iter().position(|s| s.name == sheet_name)?;
+    let mut ends = range_part.split(':');
+    let lo = CellAddr::parse(ends.next()?)?;
+    let hi = match ends.next() {
+        Some(end) => CellAddr::parse(end)?,
+        None => lo,
+    };
+    if ends.next().is_some() {
+        return None;
+    }
+    Some((sheet_idx, lo, hi))
 }
 
 fn xlsx_sheet(

@@ -170,6 +170,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use foundation::crypto::Sha256;
 
 pub mod agent;
+pub mod bundle;
+pub use bundle::{
+    execute_bundle_import, export_bundle, inspect_bundle, plan_bundle_import, BundleImportPlan,
+    BundleImportReport, BundleInfo,
+};
 pub mod dedup;
 pub use dedup::{
     chunk_path, chunk_ranges, chunk_refs, execute_gc, plan_gc, ChunkRef, GcChunk, GcPlan, GcReport,
@@ -5238,6 +5243,14 @@ pub struct Args {
     pub delete_job: Option<String>,
     /// `--verify-job <id>`: re-hash the latest snapshot.
     pub verify_job: Option<String>,
+    /// `--export-bundle <snapshot-dir>` with `--bundle-file`.
+    pub export_bundle: Option<String>,
+    /// `--inspect-bundle <path>`: verify a bundle, write nothing.
+    pub inspect_bundle: Option<String>,
+    /// `--import-bundle <path>` with `--destination <dir>`.
+    pub import_bundle: Option<String>,
+    /// `--bundle-file <path>`: bundle output for `--export-bundle`.
+    pub bundle_file: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5346,6 +5359,27 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 a.lock_break_execute = Some(it.next().ok_or_else(|| {
                     BackupError::Invalid("--lock-break-execute needs <id>:<token>".into())
                 })?);
+            }
+            "--export-bundle" => {
+                a.export_bundle = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--export-bundle needs a snapshot directory".into())
+                })?);
+            }
+            "--inspect-bundle" => {
+                a.inspect_bundle = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--inspect-bundle needs a bundle path".into())
+                })?);
+            }
+            "--import-bundle" => {
+                a.import_bundle = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--import-bundle needs a bundle path".into())
+                })?);
+            }
+            "--bundle-file" => {
+                a.bundle_file =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--bundle-file needs a path".into())
+                    })?);
             }
             "--destination" => {
                 a.destination =
@@ -5478,6 +5512,18 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
   --lock-break-execute <id>:<token>
                    Break exactly the lock the plan token covers
                    (refused if the lock changed since planning)
+  --export-bundle <snapshot-dir> --bundle-file <path>
+                   Write one snapshot (manifest + every chunk /
+                   legacy file it references, hash-verified) as
+                   a self-contained .crabbundle file; refuses to
+                   overwrite an existing file
+  --inspect-bundle <path>
+                   Fully verify a bundle (payloads re-hashed,
+                   record set cross-checked); writes nothing
+  --import-bundle <path> --destination <dir>
+                   Import a verified bundle under
+                   <dir>/<job-id>/ (plan printed first; an
+                   existing snapshot id is refused)
   --help           This text
 
 With a jobs file present the window shows your real jobs and

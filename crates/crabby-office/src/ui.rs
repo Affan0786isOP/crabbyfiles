@@ -1163,6 +1163,29 @@ impl OfficeApp {
             self.status = format!("{name}: finish the formula, Enter commits.");
             return;
         }
+        if let Some(name) = id.strip_prefix("defined-name:") {
+            // Defined-name chip: while editing a formula it
+            // inserts the name; otherwise it selects the range.
+            if let Some(named) = self.sheet.named_range(name).cloned() {
+                if self
+                    .sheet_edit
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with('='))
+                {
+                    if let Some(edit) = &mut self.sheet_edit {
+                        edit.push_str(&named.name);
+                    }
+                    self.status = format!("{}: finish the formula, Enter commits.", named.name);
+                } else {
+                    self.sheet_anchor = Some(named.lo);
+                    self.sheet.selected = named.hi;
+                    self.status = self
+                        .locale
+                        .tf("sheets.name_selected", &[&named.name, &named.reference()]);
+                }
+            }
+            return;
+        }
         if id == "notes" {
             self.notes_focus = true;
             self.selected_shape = None;
@@ -4066,6 +4089,72 @@ fn draw_sheets(
             true,
         );
         fx += w + 7.0;
+    }
+    // Defined names (Leap-3): chips select the range, or
+    // insert the name while a formula edit is in progress.
+    let names_y = fy + 44.0;
+    chrome::heading(
+        text,
+        p,
+        app.locale.t("sheets.defined_names"),
+        insp.x() + 16.0,
+        names_y,
+        pal,
+    );
+    let defined: Vec<(String, String)> = app
+        .sheet
+        .defined_names()
+        .iter()
+        .map(|n| (n.name.clone(), n.reference()))
+        .collect();
+    if defined.is_empty() {
+        text.draw(
+            p,
+            &text.fit(app.locale.t("sheets.no_defined_names"), 11.0, insp_w - 32.0),
+            insp.x() + 16.0,
+            names_y + 22.0,
+            11.0,
+            pal.muted,
+        );
+    }
+    let mut nx = insp.x() + 16.0;
+    let mut ny = names_y + 14.0;
+    for (name, reference) in defined.iter().take(12) {
+        let label = format!("{name} {reference}");
+        let w = text.width(&label, 11.0) + 20.0;
+        if nx + w > insp.right() - 14.0 {
+            nx = insp.x() + 16.0;
+            ny += 32.0;
+        }
+        if ny + 24.0 > insp.bottom() - 8.0 {
+            break;
+        }
+        let r = Rect::new(nx, ny, w, 24.0);
+        p.rounded_rect(
+            r,
+            12.0,
+            if r.contains(app.hover) {
+                pal.hover
+            } else {
+                pal.chip
+            },
+        );
+        p.border(r, 12.0, 1.0, pal.border);
+        app.hits.push_semantic(
+            r,
+            format!("defined-name:{name}"),
+            HitMeta::button(format!("Defined name {name} = {reference}")).group("Defined names"),
+        );
+        text.draw_center(
+            p,
+            &label,
+            r.center().x,
+            r.center().y + 4.0,
+            11.0,
+            pal.ink,
+            true,
+        );
+        nx += w + 7.0;
     }
 }
 
