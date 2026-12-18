@@ -378,6 +378,21 @@ refuse to launch, and `assoc decide` stays decision-only.
   fixture; nothing reloads tmpfiles or installs the guest
   host service, and no real Looking Glass run is verified.
   It only pays off with a passed-through GPU.
+- Emulated TPM has a guarded `swtpm` supervisor (`swtpm.rs`,
+  CLI `tpm plan|serve --socket PATH --state-dir DIR
+  [--swtpm PATH] [--timeout-secs N] [--execute]`, dry-run by
+  default): exact argv shape re-validated at spawn
+  (`socket --tpmstate dir=... --ctrl type=unixio,path=...
+  --tpm2 --log level=0`; extra flags, `--daemon`, and TCP
+  control channels refused), detected absolute binary pinned,
+  existing socket refused, socket-ready wait, kill + socket
+  cleanup on stop. The per-VM state directory holds TPM key
+  material: explicit and absolute, created 0700 when missing,
+  refused when symlinked or group/world accessible, and never
+  deleted on stop. Evidence is a fake-`swtpm` fixture; no real
+  swtpm/QEMU run or guest TPM is proven yet, and wiring the
+  supervisor into `vm-run --execute` for TPM specs is still
+  owed.
 - QMP planning/validation (`qmp.rs`, CLI `qmp plan` /
   `qmp check`) plus a Unix-socket client transport
   (`qmp_transport.rs`, CLI `qmp exec <socket> <command>
