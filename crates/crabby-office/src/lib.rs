@@ -42,6 +42,7 @@ pub mod export;
 pub mod history;
 pub mod i18n;
 pub mod import;
+pub mod lint;
 pub mod sheet;
 pub mod slides;
 pub mod ui;
@@ -60,6 +61,10 @@ pub use history::{
 };
 pub use i18n::Locale;
 pub use import::{import_office, import_path, ImportKind, ImportReport, ImportedOffice};
+pub use lint::{
+    lint_all, lint_deck, lint_sheets, lint_writer, LintFinding, LintKind, LintPolicy, LintReport,
+    LintSeverity, MAX_LINT_BLOCKS, MAX_LINT_CHARS, MAX_LINT_FINDINGS, MAX_LINT_POLICY_TEXT_BYTES,
+};
 pub use sheet::{valid_defined_name, CellAddr, CellValue, NamedRange, Sheet, SheetClipboard};
 pub use slides::{Deck, Shape, ShapeKind, Slide};
 pub use writer::{Block, Document, Paragraph, Run};
