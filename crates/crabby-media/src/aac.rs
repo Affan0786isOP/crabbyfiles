@@ -26,7 +26,8 @@
 //! configuration layer for a future synthesis stage.
 //!
 //! Playback: [`AacDecoder`] synthesizes PCM for AAC-LC
-//! mono/stereo ADTS streams — Huffman spectral/scalefactor
+//! ADTS streams up to 8 channels (channel configurations
+//! 1-7 and PCE layouts resolving to 1..=8) — Huffman spectral/scalefactor
 //! decoding, section/grouping data, element parsing, pulse
 //! data, mid/side stereo, PNS noise generation,
 //! intensity-stereo reconstruction and TNS filtering in
@@ -34,13 +35,13 @@
 //! window/overlap-add filterbank in [`crate::aac_synth`]
 //! (ffmpeg AAC-LC fixtures decode to reference-matching PCM;
 //! see the spectral fixture test for tolerances). Other
-//! profiles (Main/SSR/LTP) and multichannel or
-//! program-config layouts stay indexed-only with the gap
-//! named. Implicit HE-AAC (SBR fill data over an LC
-//! core) decodes at twice the core rate, and mono-core
+//! profiles (Main/SSR/LTP), layouts over 8 channels, and
+//! multichannel HE-AAC stay indexed-only with the gap
+//! named. Implicit HE-AAC (SBR fill data over a mono or
+//! stereo LC core) decodes at twice the core rate, and mono-core
 //! HE-AAC v2 (Parametric Stereo in the SBR extension
 //! container) reconstructs stereo; see [`AacDecoder`].
-//! MP4/M4A AAC-LC mono/stereo plays through
+//! MP4/M4A AAC-LC (up to 8 channels) plays through
 //! [`crate::mp4::Mp4AacDecoder`] over the same raw-data-
 //! block path. ADTS CRC-16
 //! values are
@@ -1039,12 +1040,13 @@ impl AdtsIndex {
 // Streaming decoder
 // ------------------------------------------------------------------
 
-/// ADTS AAC as a [`Decoder`]. AAC-LC mono/stereo streams
-/// synthesize interleaved f32 PCM frame by frame (Huffman
-/// spectral decoding, M/S + PNS + intensity + TNS tools,
-/// IMDCT filterbank with overlap state carried across
-/// frames). Other profiles (Main/SSR/LTP) and channel
-/// configurations (multichannel, program-config-defined)
+/// ADTS AAC as a [`Decoder`]. AAC-LC streams up to
+/// 8 channels synthesize interleaved f32 PCM frame by
+/// frame in element order (SCE/CPE/LFE; Huffman spectral
+/// decoding, M/S + PNS + intensity + TNS tools, IMDCT
+/// filterbank with overlap state carried across frames).
+/// Other profiles (Main/SSR/LTP), layouts over 8 channels,
+/// and multichannel HE-AAC (SBR over a multichannel core)
 /// stay indexed-only: duration/seek are real and
 /// `read_frames` names the missing stage instead of
 /// emitting silence. Implicit HE-AAC (SBR extension data
@@ -1089,6 +1091,11 @@ pub struct AacDecoder {
     /// True when SBR fill data was found probing the
     /// first frames: output is at twice the ADTS rate.
     sbr_mode: bool,
+    /// SBR fill data seen probing, even when the layout is
+    /// multichannel and SBR synthesis is not wired for it
+    /// (named unsupported instead of playing the core at
+    /// half rate).
+    sbr_present: bool,
     /// True when Parametric Stereo extension data was
     /// seen probing the first frames.
     ps_present: bool,
@@ -1118,8 +1125,8 @@ impl AacDecoder {
         // rate from the start. Probing decodes raw data
         // blocks with a throwaway tool state; failures are
         // ignored here and surface properly on read.
-        let (mut sbr_mode, mut ps_present) = (false, false);
-        if index.first_header().profile == AacProfile::Lc && matches!(channels, 1 | 2) {
+        let (mut sbr_present, mut ps_present) = (false, false);
+        if index.first_header().profile == AacProfile::Lc && (1..=8).contains(&channels) {
             let mut probe_state = crate::aac_spectral::AacToolsState::new();
             for entry in index.frames().iter().take(4) {
                 let payload = &data[entry.payload_range()];
@@ -1136,7 +1143,7 @@ impl AacDecoder {
                     ) {
                         Ok(block) => {
                             if block.tools.sbr {
-                                sbr_mode = true;
+                                sbr_present = true;
                             }
                             if block.sbr.iter().any(|d| d.extension_id == Some(2)) {
                                 ps_present = true;
@@ -1148,6 +1155,7 @@ impl AacDecoder {
                 }
             }
         }
+        let sbr_mode = sbr_present && matches!(channels, 1 | 2);
         let ps_mode = ps_present && sbr_mode && channels == 1;
         Ok(Self {
             data,
@@ -1161,6 +1169,7 @@ impl AacDecoder {
                 .collect(),
             tools_state: crate::aac_spectral::AacToolsState::new(),
             sbr_mode,
+            sbr_present,
             ps_present,
             ps_mode,
             ps_synthesizer: crate::aac_ps::PsSynthesizer::new(),
@@ -1216,12 +1225,21 @@ impl AacDecoder {
                 header.profile.label()
             ));
         }
+        if self.sbr_present && !self.sbr_mode {
+            return Some(
+                "multichannel HE-AAC playback is not implemented yet \
+                 (ADTS frames are indexed for duration/seek; SBR \
+                 synthesis is wired for mono/stereo cores, and the \
+                 multichannel core is not played at half rate)"
+                    .into(),
+            );
+        }
         match self.index.resolved_channels() {
-            Some(1) | Some(2) => None,
+            Some(1..=8) => None,
             Some(ch) => Some(format!(
                 "AAC-LC {ch}-channel playback is not implemented yet \
-                 (ADTS frames are indexed for duration/seek; mono/stereo \
-                 synthesis is wired, multichannel is not)"
+                 (ADTS frames are indexed for duration/seek; synthesis \
+                 is wired up to 8 channels)"
             )),
             None => Some(
                 "AAC-LC channel_configuration 0 without a leading \
@@ -1981,9 +1999,10 @@ mod tests {
 
     #[test]
     fn aac_unsupported_subsets_stay_indexed_only() {
-        // AAC Main profile and 5.1-channel LC: indexed for
-        // duration/seek, read_frames names the gap.
-        for (profile, config, needle) in [(0u8, 2u8, "AAC Main"), (1, 6, "6-channel")] {
+        // AAC Main profile: indexed for duration/seek,
+        // read_frames names the gap. (5.1 LC synthesizes;
+        // see the ffmpeg 5.1 fixture test.)
+        for (profile, config, needle) in [(0u8, 2u8, "AAC Main")] {
             let mut data = Vec::new();
             for _ in 0..4 {
                 data.extend(adts_frame(false, profile, 4, config, true, 0x7FF, 0, 50));
@@ -2051,6 +2070,69 @@ mod tests {
         assert_eq!(dec.position_frames(), 88 * 1024);
         let mut out = Vec::new();
         assert_eq!(dec.read_frames(&mut out, 16).unwrap(), 0);
+    }
+
+    #[test]
+    fn aac_lc_5_1_fixture_decodes_all_channels() {
+        // Fixture (ffmpeg 8.1.2 native AAC-LC, fixture-only):
+        //   ffmpeg -f lavfi -i "aevalsrc=0.5*sin(2*PI*220*t)|
+        //     0.5*sin(2*PI*330*t)|0.5*sin(2*PI*440*t)|
+        //     0.5*sin(2*PI*55*t)|0.5*sin(2*PI*550*t)|
+        //     0.5*sin(2*PI*660*t):channel_layout=5.1:
+        //     sample_rate=44100:duration=1" -c:a aac -b:a 192k
+        // 5.1 layout order FL/FR/FC/LFE/BL/BR; AAC element
+        // order is C, FL, FR, BL, BR, LFE, so decoded tones
+        // are 440/220/330/550/660/55 Hz. Reference RMS from
+        // ffmpeg's own decode, remapped to element order.
+        let data = include_bytes!("../tests/fixtures/aac-lc-5_1-ffmpeg.aac").to_vec();
+        let mut dec = AacDecoder::new(data).unwrap();
+        assert!(dec.decodable(), "{:?}", dec.unsupported_reason());
+        assert_eq!(dec.format().channels, 6);
+        assert_eq!(dec.format().sample_rate, 44_100);
+        assert_eq!(dec.total_frames(), Some(45 * 1024));
+        let mut pcm: Vec<f32> = Vec::new();
+        loop {
+            let n = dec.read_frames(&mut pcm, 4096).unwrap();
+            if n == 0 {
+                break;
+            }
+        }
+        assert_eq!(pcm.len(), 45 * 1024 * 6);
+        let expect_rms = [
+            0.346111f64,
+            0.372039,
+            0.373734,
+            0.359204,
+            0.380953,
+            0.345822,
+        ];
+        let expect_hz = [440.0f64, 220.0, 330.0, 550.0, 660.0, 55.0];
+        for c in 0..6 {
+            let ch: Vec<f32> = pcm.iter().skip(c).step_by(6).copied().collect();
+            let rms =
+                (ch.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / ch.len() as f64).sqrt();
+            assert!(
+                (rms - expect_rms[c]).abs() < 0.01,
+                "ch{c} rms {rms} vs {}",
+                expect_rms[c]
+            );
+            let (lo, hi) = (4096, ch.len() - 4096);
+            let crossings = ch[lo..hi]
+                .windows(2)
+                .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+                .count();
+            let freq = crossings as f64 / 2.0 / ((hi - lo) as f64 / 44_100.0);
+            assert!(
+                (freq - expect_hz[c]).abs() < expect_hz[c] * 0.08,
+                "ch{c} tone {freq} Hz vs {}",
+                expect_hz[c]
+            );
+        }
+        dec.seek_frame(20 * 1024).unwrap();
+        let mut buf = Vec::new();
+        assert_eq!(dec.read_frames(&mut buf, 1024).unwrap(), 1024);
+        assert_eq!(buf.len(), 1024 * 6);
+        assert!(buf.iter().any(|x| x.abs() > 0.05));
     }
 
     #[test]

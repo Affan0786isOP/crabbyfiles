@@ -869,17 +869,22 @@ fn rows_top(h: f32) -> f32 {
 }
 
 /// Action chip labels for the current view (see `App::action`).
-fn action_labels(view: View) -> &'static [&'static str] {
+fn action_labels(locale: Locale, view: View) -> Vec<&'static str> {
     if view == View::Playlists {
-        &[
-            "Play",
-            "Play next",
-            "Remove",
-            "New playlist",
-            "Next playlist",
+        vec![
+            locale.tr("play"),
+            locale.tr("play_next"),
+            locale.tr("remove"),
+            locale.tr("new_playlist"),
+            locale.tr("next_playlist"),
         ]
     } else {
-        &["Play", "Play next", "Add to playlist", "New playlist"]
+        vec![
+            locale.tr("play"),
+            locale.tr("play_next"),
+            locale.tr("add_to_playlist"),
+            locale.tr("new_playlist"),
+        ]
     }
 }
 fn action_chip_rect(main: Rect, i: usize) -> Rect {
@@ -1337,7 +1342,7 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     for (i, (label, kind)) in [
         (app.locale.tr("light"), ThemeKind::Light),
         (app.locale.tr("dark"), ThemeKind::Dark),
-        ("Glass", ThemeKind::Glass),
+        (app.locale.tr("glass"), ThemeKind::Glass),
     ]
     .iter()
     .enumerate()
@@ -1597,7 +1602,7 @@ fn draw_main(
     );
 
     // Action chips (Play / Play next / playlist actions).
-    for (i, label) in action_labels(app.view).iter().enumerate() {
+    for (i, label) in action_labels(app.locale, app.view).iter().enumerate() {
         let r = action_chip_rect(main, i);
         if r.right() > main.right() - 16.0 {
             break;
@@ -1625,13 +1630,13 @@ fn draw_main(
     let col_album = main.x() + main.width() * 0.68;
     let col_time = main.right() - 24.0 * v;
     for (label, cx) in [
-        ("Title", col_title),
-        ("Artist", col_artist),
-        ("Album", col_album),
+        (app.locale.tr("title"), col_title),
+        (app.locale.tr("artist"), col_artist),
+        (app.locale.tr("album"), col_album),
     ] {
         text.draw(p, label, cx, head_y, 11.5, muted);
     }
-    text.draw_right(p, "Time", col_time, head_y, 11.5, muted);
+    text.draw_right(p, app.locale.tr("time"), col_time, head_y, 11.5, muted);
     p.line(
         Point::new(x, head_y + 10.0 * v),
         Point::new(main.right() - 24.0 * v, head_y + 10.0 * v),
@@ -1771,15 +1776,22 @@ fn draw_main(
         text.draw_right(p, &track.duration_label(), col_time, base, 13.5, muted);
     }
     if visible.is_empty() {
-        text.draw(p, "Nothing here yet.", x, top + 32.0 * v, 14.0, muted);
+        text.draw(
+            p,
+            app.locale.tr("nothing_here"),
+            x,
+            top + 32.0 * v,
+            14.0,
+            muted,
+        );
         text.draw(
             p,
             if app.view == View::Playlists {
-                "Add tracks with Add to playlist from any view."
+                app.locale.tr("empty_playlists_hint")
             } else if app.query.is_empty() {
-                "Add a folder: crabby-media ~/Music"
+                app.locale.tr("empty_add_folder")
             } else {
-                "No matches - Esc clears the search."
+                app.locale.tr("empty_no_matches")
             },
             x,
             top + 56.0 * v,
@@ -2336,13 +2348,13 @@ fn draw_right(
     let x = right.x() + 20.0 * v;
     let inner_w = right.width() - 40.0 * v;
     let mut y = right.y() + 36.0 * v;
-    text.draw(p, "Up next", x, y, 16.0, ink);
+    text.draw(p, app.locale.tr("up_next"), x, y, 16.0, ink);
     if app.player.shuffle {
         pill(
             p,
             text,
-            "SHUFFLE",
-            right.right() - 20.0 * v - pill_w(text, "SHUFFLE"),
+            app.locale.tr("shuffle"),
+            right.right() - 20.0 * v - pill_w(text, app.locale.tr("shuffle")),
             y - pill_h() + 4.0 * v,
             CRAB,
             Color::WHITE,
@@ -2406,7 +2418,7 @@ fn draw_right(
         line_c,
     );
     y += 32.0 * v;
-    text.draw(p, "Playlists", x, y, 16.0, ink);
+    text.draw(p, app.locale.tr("playlists"), x, y, 16.0, ink);
     y += 14.0 * v;
     for pl in &app.playlists {
         let (secs, _) = pl.total_duration(&app.library);
@@ -2435,7 +2447,7 @@ fn draw_right(
         line_c,
     );
     y += 32.0 * v;
-    text.draw(p, "Subtitles", x, y, 16.0, ink);
+    text.draw(p, app.locale.tr("subtitles"), x, y, 16.0, ink);
     y += 22.0 * v;
     // Show subtitle tracks for the current item when it has any,
     // else for the first video in the library (labeled as such).
@@ -2480,7 +2492,7 @@ fn draw_right(
             y += 36.0 * v;
         }
     } else {
-        text.draw(p, "No subtitle tracks found", x, y, 12.5, muted);
+        text.draw(p, app.locale.tr("no_subtitles"), x, y, 12.5, muted);
     }
 }
 
@@ -2830,7 +2842,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     // Action chips (not drawn in Smart view, which has cards).
     if app.view != View::Smart {
         let main = main_rect(w, h);
-        for i in 0..action_labels(app.view).len() {
+        for i in 0..action_labels(app.locale, app.view).len() {
             let r = action_chip_rect(main, i);
             if r.right() <= main.right() - 16.0 && r.contains(pt) {
                 app.action(i);

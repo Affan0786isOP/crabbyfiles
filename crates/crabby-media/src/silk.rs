@@ -1,7 +1,10 @@
 //! Opus SILK/Hybrid LP-layer parsing, stages 1-2 (RFC 6716
 //! §4.2.2–§4.2.7.7) plus normalized-LSF reconstruction and
 //! stabilization (§4.2.7.5.3–§4.2.7.5.4), LSF interpolation
-//! (§4.2.7.5.5), and first-frame excitation decoding
+//! (§4.2.7.5.5), LSF-to-LPC conversion with range and
+//! prediction-gain limiting (§4.2.7.5.6–§4.2.7.5.8), the
+//! LPC synthesis filter (§4.2.7.9.2), and first-frame
+//! excitation decoding
 //! (§4.2.7.8): config derivation, header bits (VAD + LBRR
 //! flags), per-frame LBRR flags, stereo prediction weights
 //! and mid-only flag, and the first SILK frame's indices
@@ -25,12 +28,20 @@
 //! excitation LSBs, sign decoding, and the §4.2.7.8.6
 //! reconstruction (quantization offset plus LCG dither)
 //! yielding the Q23 excitation signal. That is the
-//! excitation only — no LPC/LTP synthesis is applied to
-//! it, so it is not PCM.
+//! excitation only — by itself it is not PCM.
 //!
-//! What is not here: LSF-to-LPC conversion, LPC/LTP
-//! synthesis, stereo unmixing, resampling, and the Hybrid
-//! CELT high band. Only the first SILK frame is decoded:
+//! [`lsf_to_lpc_q12`] converts a normalized LSF vector to
+//! the Q12 LPC coefficients of §4.2.7.5.6–§4.2.7.5.8, and
+//! [`lpc_synthesize`] is the §4.2.7.9.2 synthesis filter.
+//! [`synthesize_first_frame_lpc`] composes them with the
+//! decoded gains and excitation for an unvoiced/inactive
+//! first frame, where the LPC residual is exactly the
+//! normalized excitation (§4.2.7.9.1). That output is
+//! still not PCM: voiced frames need LTP synthesis and
+//! rewhitening (not here, and refused rather than faked),
+//! and stereo unmixing, the normative delay, resampling,
+//! cross-frame state, and the Hybrid CELT high band are
+//! all still missing. Only the first SILK frame is decoded:
 //! later frames (second/third regular frame, side channel,
 //! regular frame after an LBRR frame) follow it in the
 //! stream and use state-dependent delta coding (gains,
@@ -48,11 +59,13 @@
 //! spacings (Table 25); the excitation stage adds
 //! Tables 44-53 (shell-block counts, rate-level /
 //! pulse-count / shell-split / LSB / sign PDFs,
-//! quantization offsets). The remaining SILK stage
-//! (LSF-to-LPC) needs the cosine/ordering tables (27-28);
-//! whether to transcribe those from the RFC or seek
-//! another provenance is a coordinator decision, flagged
-//! like the AAC Huffman tables.
+//! quantization offsets). The LSF-to-LPC stage uses the
+//! §4.2.7.5.6 mathematical P/Q reconstruction (true
+//! cosine, natural order) rather than transcribing the
+//! Tables 27-28 piecewise-linear approximation, so it is
+//! not bit-exact against `silk_NLSF2A`; the §4.2.7.5.7
+//! range and §4.2.7.5.8 prediction-gain limiting are
+//! exact.
 
 use crate::celt::RangeDecoder;
 use crate::decoder::{DecodeError, DecodeResult};
@@ -1138,6 +1151,368 @@ pub fn silk_lsf_halves(
         second_half_q15: curr_q15.to_vec(),
         effective_w_q2,
     })
+}
+
+/// LPC coefficients converted from normalized LSFs
+/// (RFC §4.2.7.5.6–§4.2.7.5.8), ready for the synthesis
+/// filter of §4.2.7.9.2: `A(z) = 1 - sum_k a[k] z^-(k+1)`
+/// with `a[k] = a_q12[k] / 4096`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SilkLpcCoefficients {
+    /// Final LPC coefficients in Q12, one per LPC order
+    /// (10 for NB/MB, 16 for WB/Hybrid), each in the
+    /// signed 16-bit range the range limiting guarantees.
+    pub a_q12: Vec<i32>,
+    /// Bandwidth-expansion rounds the §4.2.7.5.7 range
+    /// limiting needed (0 for ordinary decoded LSFs;
+    /// clustered LSFs can need several, up to 10).
+    pub range_expansion_rounds: usize,
+    /// Bandwidth-expansion rounds the §4.2.7.5.8
+    /// prediction-gain limiting needed (0 when the filter
+    /// already passes the stability checks, up to 16).
+    pub prediction_gain_expansion_rounds: usize,
+}
+
+/// One step of the §4.2.7.5.6 polynomial recurrence:
+/// given the first `k` coefficients `prev` (Q16) of the
+/// product of the first `k` root pairs, return the first
+/// `k + 1` coefficients after multiplying by the next
+/// pair `(1 - 2*cos(pi*n) z^-1 + z^-2)`, where `c_q17`
+/// is `cos(pi*n)` in Q17 (the Q17-in-Q16 scaling supplies
+/// the factor of 2). Coefficients past the stored prefix
+/// follow from the product's symmetry, as the RFC notes.
+fn lsf_poly_step(prev_q16: &[i64], c_q17: i64, k: usize) -> Vec<i64> {
+    debug_assert_eq!(prev_q16.len(), k + 1);
+    let at = |j: i64| -> i64 {
+        if j < 0 {
+            0
+        } else if (j as usize) <= k {
+            prev_q16[j as usize]
+        } else {
+            // prev[k + 1] = prev[k - 1] by symmetry.
+            prev_q16[k - 1]
+        }
+    };
+    (0..=k + 1)
+        .map(|j| {
+            let j = j as i64;
+            at(j) + at(j - 2) - ((c_q17 * at(j - 1) + 32_768) >> 16)
+        })
+        .collect()
+}
+
+/// Bandwidth expansion (`silk_bwexpander_32`, RFC
+/// §4.2.7.5.7): scale `a32_q17[k]` by `sc0^(k+1)` in Q16
+/// fixed point, moving every pole toward the origin by
+/// the chirp factor `sc0 / 65536`.
+fn bandwidth_expand(a32_q17: &mut [i64], sc_q16_0: i64) {
+    let mut sc_q16 = sc_q16_0;
+    for coeff in a32_q17.iter_mut() {
+        *coeff = (*coeff * sc_q16) >> 16;
+        sc_q16 = (sc_q16_0 * sc_q16 + 32_768) >> 16;
+    }
+}
+
+/// Stability check of §4.2.7.5.8
+/// (`silk_LPC_inverse_pred_gain_QA`): DC response plus
+/// the fixed-point Levinson recurrence over the Q12
+/// coefficients that synthesis will actually use. True
+/// only when every reflection coefficient is bounded
+/// away from 1 and the inverse prediction gain stays
+/// above roughly 1/10000.
+fn lpc_filter_stable(a32_q17: &[i64]) -> bool {
+    let a_q12: Vec<i64> = a32_q17.iter().map(|a| (a + 16) >> 5).collect();
+    if a_q12.iter().sum::<i64>() > 4096 {
+        return false;
+    }
+    let order = a_q12.len();
+    let mut inv_gain_q30: i64 = 1 << 30;
+    let mut row_q24: Vec<i64> = a_q12.iter().map(|a| a << 12).collect();
+    for k in (0..order).rev() {
+        if row_q24[k].abs() > 16_773_022 {
+            return false;
+        }
+        let rc_q31 = (-row_q24[k]) << 7;
+        let div_q30 = (1i64 << 30) - ((rc_q31 * rc_q31) >> 32);
+        inv_gain_q30 = ((inv_gain_q30 * div_q30) >> 32) << 2;
+        if inv_gain_q30 < 107_374 {
+            return false;
+        }
+        if k == 0 {
+            break;
+        }
+        // Multiplicative inverse of div_q30, computed the
+        // RFC's fixed-point way (b1 = ilog(div), the bit
+        // length, ranging 20..=31 for a filter that got
+        // this far; div_q30 is positive because the
+        // reflection bound above keeps rc^2 below 2^62).
+        if div_q30 <= 0 {
+            return false;
+        }
+        let b1 = 64 - div_q30.leading_zeros() as i64;
+        let b2 = b1 - 16;
+        let inv_qb2 = ((1i64 << 29) - 1) / (div_q30 >> (b2 + 1));
+        let err_q29 = (1i64 << 29) - (((div_q30 << (15 - b2)) * inv_qb2) >> 16);
+        let gain_qb1 = (inv_qb2 << 16) + ((err_q29 * inv_qb2) >> 13);
+        row_q24 = (0..k)
+            .map(|n| {
+                let num_q24 = row_q24[n] - ((row_q24[k - n - 1] * rc_q31 + (1i64 << 30)) >> 31);
+                (num_q24 * gain_qb1 + (1i64 << (b1 - 1))) >> b1
+            })
+            .collect();
+    }
+    true
+}
+
+/// Range limiting (§4.2.7.5.7, up to 10 bandwidth-
+/// expansion rounds plus the 10th-round saturation)
+/// followed by prediction-gain limiting (§4.2.7.5.8, up
+/// to 16 further rounds; the last zeroes the filter).
+/// Both operate on the Q17 coefficients exactly as the
+/// RFC formulas specify; only the final Q12 values are
+/// returned.
+fn limit_lpc_coefficients(mut a32_q17: Vec<i64>) -> SilkLpcCoefficients {
+    let mut range_expansion_rounds = 0;
+    for _ in 0..10 {
+        // Largest-magnitude coefficient, ties to the
+        // lowest index.
+        let (k, maxabs_q17) =
+            a32_q17
+                .iter()
+                .enumerate()
+                .map(|(k, a)| (k, a.abs()))
+                .fold(
+                    (0, -1i64),
+                    |best, cur| if cur.1 > best.1 { cur } else { best },
+                );
+        let maxabs_q12 = ((maxabs_q17 + 16) >> 5).min(163_838);
+        if maxabs_q12 <= 32_767 {
+            break;
+        }
+        let sc_q16_0 =
+            65_470 - (((maxabs_q12 - 32_767) << 14) / ((maxabs_q12 * (k as i64 + 1)) >> 2));
+        bandwidth_expand(&mut a32_q17, sc_q16_0);
+        range_expansion_rounds += 1;
+        if range_expansion_rounds == 10 {
+            // Saturation after the 10th round, in the Q12
+            // domain, converted back to Q17 for the
+            // prediction-gain stage.
+            for coeff in a32_q17.iter_mut() {
+                *coeff = ((*coeff + 16) >> 5).clamp(-32_768, 32_767) << 5;
+            }
+        }
+    }
+    let mut prediction_gain_expansion_rounds = 0;
+    for i in 0..16 {
+        if lpc_filter_stable(&a32_q17) {
+            break;
+        }
+        bandwidth_expand(&mut a32_q17, 65_536 - (2i64 << i));
+        prediction_gain_expansion_rounds += 1;
+    }
+    SilkLpcCoefficients {
+        a_q12: a32_q17
+            .iter()
+            .map(|a| (((a + 16) >> 5).clamp(-32_768, 32_767)) as i32)
+            .collect(),
+        range_expansion_rounds,
+        prediction_gain_expansion_rounds,
+    }
+}
+
+/// Convert normalized LSF coefficients (Q15, as
+/// reconstructed by [`reconstruct_lsf_q15`] and
+/// interpolated by [`silk_lsf_halves`]) to LPC
+/// coefficients (RFC §4.2.7.5.6–§4.2.7.5.8).
+///
+/// The even LSFs are the conjugate root pairs of the
+/// symmetric polynomial `P(z) = (1 + z^-1) * prod
+/// (1 - 2cos(pi*n[2k]) z^-1 + z^-2)`, the odd LSFs those
+/// of the anti-symmetric `Q(z)` with `(1 - z^-1)`, and
+/// `A(z) = (P(z) + Q(z)) / 2 = 1 - sum_k a[k] z^-(k+1)`.
+/// This evaluates that mathematical reconstruction
+/// directly — true cosine rounded to Q17, LSFs in
+/// natural order, the RFC's Q16 polynomial recurrence —
+/// rather than transcribing the ordering/cosine tables
+/// (Tables 27-28) `silk_NLSF2A()` uses for its
+/// piecewise-linear approximation. The coefficients are
+/// therefore mathematically correct but not bit-exact
+/// against the reference fixed-point approximation (see
+/// the module docs); the §4.2.7.5.7 range limiting and
+/// §4.2.7.5.8 prediction-gain limiting that follow are
+/// the RFC's exact fixed-point formulas, so the result
+/// always fits Q12 in 16 bits and passes the RFC
+/// stability checks.
+pub fn lsf_to_lpc_q12(lsf_q15: &[i32]) -> DecodeResult<SilkLpcCoefficients> {
+    validate_lsf_q15("input", lsf_q15)?;
+    let order = lsf_q15.len();
+    let half = order / 2;
+    let c_q17: Vec<i64> = lsf_q15
+        .iter()
+        .map(|n| {
+            ((std::f64::consts::PI * f64::from(*n) / 32_768.0).cos() * 131_072.0).round() as i64
+        })
+        .collect();
+    let mut p_q16 = vec![1i64 << 16, -c_q17[0]];
+    let mut q_q16 = vec![1i64 << 16, -c_q17[1]];
+    for k in 1..half {
+        p_q16 = lsf_poly_step(&p_q16, c_q17[2 * k], k);
+        q_q16 = lsf_poly_step(&q_q16, c_q17[2 * k + 1], k);
+    }
+    // The (1 + z^-1) / (1 - z^-1) factors and the 1/2:
+    // sums and differences of adjacent P/Q coefficients,
+    // promoted from Q16 to Q17.
+    let mut a32_q17 = vec![0i64; order];
+    for k in 0..half {
+        let q_diff = q_q16[k + 1] - q_q16[k];
+        let p_sum = p_q16[k + 1] + p_q16[k];
+        a32_q17[k] = -q_diff - p_sum;
+        a32_q17[order - k - 1] = q_diff - p_sum;
+    }
+    Ok(limit_lpc_coefficients(a32_q17))
+}
+
+/// LPC synthesis filter (RFC §4.2.7.9.2), floating point
+/// as that section describes it (reconstruction need not
+/// be bit-exact):
+///
+/// `lpc[i] = (gain_q16 / 65536) * res[i]
+///           + sum_k (a_q12[k] / 4096) * lpc[i - k - 1]`
+///
+/// `history` holds the last `a_q12.len()` unclamped
+/// synthesis outputs in chronological order (oldest
+/// first, so `history[order - 1]` is `lpc[i - 1]`; zeros
+/// after a reset) and is updated in place to the final
+/// `order` outputs, so subframes and frames chain
+/// exactly as the RFC's saved state does. The returned
+/// samples are unclamped `lpc[i]`; the caller clamps to
+/// `[-1.0, 1.0]` for the nominal output while the
+/// history keeps the unclamped values, per §4.2.7.9.2.
+pub fn lpc_synthesize(
+    a_q12: &[i32],
+    gain_q16: i32,
+    residual: &[f64],
+    history: &mut [f64],
+) -> DecodeResult<Vec<f64>> {
+    let order = a_q12.len();
+    if !matches!(order, 10 | 16) {
+        return Err(DecodeError::Invalid(format!(
+            "LPC order {order} is not 10 or 16"
+        )));
+    }
+    if a_q12.iter().any(|a| !(-32_768..=32_767).contains(a)) {
+        return Err(DecodeError::Invalid(
+            "LPC coefficients must fit Q12 in 16 bits".into(),
+        ));
+    }
+    if gain_q16 < 0 {
+        return Err(DecodeError::Invalid(format!(
+            "subframe gain {gain_q16} Q16 is negative"
+        )));
+    }
+    if history.len() != order {
+        return Err(DecodeError::Invalid(format!(
+            "LPC history length {} does not match order {order}",
+            history.len()
+        )));
+    }
+    if residual
+        .iter()
+        .chain(history.iter())
+        .any(|v| !v.is_finite())
+    {
+        return Err(DecodeError::Invalid(
+            "LPC residual/history must be finite".into(),
+        ));
+    }
+    let gain = f64::from(gain_q16) / 65_536.0;
+    let mut state: Vec<f64> = history.to_vec();
+    let mut out = Vec::with_capacity(residual.len());
+    for &res in residual {
+        let mut sample = gain * res;
+        for (k, a) in a_q12.iter().enumerate() {
+            sample += f64::from(*a) / 4096.0 * state[order - 1 - k];
+        }
+        out.push(sample);
+        state.remove(0);
+        state.push(sample);
+    }
+    history.copy_from_slice(&state);
+    Ok(out)
+}
+
+/// Compose the LPC stage for the first SILK frame of a
+/// packet: LSF halves (§4.2.7.5.5, against the caller's
+/// previous-frame LSFs) to LPC coefficients, then LPC
+/// synthesis (§4.2.7.9.2) driven by the decoded
+/// excitation and per-subframe gains, from zero history
+/// (first frame after a reset), clamped to the nominal
+/// `[-1.0, 1.0]` output range.
+///
+/// Only unvoiced/inactive frames are composed: there the
+/// LPC residual is exactly `e_Q23 / 2^23` (§4.2.7.9.1).
+/// A voiced frame's residual additionally passes through
+/// LTP synthesis with rewhitening, which is not
+/// implemented yet, so voiced frames are an honest
+/// `Unsupported` error rather than excitation passed off
+/// as a residual. Even for unvoiced frames this is not
+/// PCM playback: it is one frame at the internal SILK
+/// rate, with no stereo unmixing, normative delay,
+/// resampling, Hybrid CELT band, or cross-frame state
+/// (including the previous-frame gain clamp), and the
+/// LPC coefficients carry the non-bit-exact cosine
+/// caveat of [`lsf_to_lpc_q12`]. Opus stays indexed-only.
+pub fn synthesize_first_frame_lpc(
+    frame: &SilkFrame,
+    prev_lsf_q15: Option<&[i32]>,
+) -> DecodeResult<Vec<f64>> {
+    let first = &frame.first_frame;
+    if first.signal_type == SilkSignalType::Voiced {
+        return Err(DecodeError::Unsupported(
+            "voiced SILK frame needs LTP synthesis/rewhitening \
+             (RFC 6716 4.2.7.9.1), not yet implemented; the \
+             excitation is not the LPC residual"
+                .into(),
+        ));
+    }
+    if first.lsf_q15.len() != frame.config.lpc_order {
+        return Err(DecodeError::Invalid(format!(
+            "LSF order {} does not match config LPC order {}",
+            first.lsf_q15.len(),
+            frame.config.lpc_order
+        )));
+    }
+    let subframes = frame.config.subframes;
+    let excitation = &first.excitation.excitation_q23;
+    if first.gains_q16.len() != subframes || excitation.len() % subframes != 0 {
+        return Err(DecodeError::Invalid(
+            "gains/excitation do not divide into subframes".into(),
+        ));
+    }
+    let halves = silk_lsf_halves(prev_lsf_q15, &first.lsf_q15, first.lsf_interp_q2, subframes)?;
+    let first_half = lsf_to_lpc_q12(&halves.first_half_q15)?;
+    let second_half = lsf_to_lpc_q12(&halves.second_half_q15)?;
+    let per_subframe = excitation.len() / subframes;
+    let mut history = vec![0.0f64; frame.config.lpc_order];
+    let mut out = Vec::with_capacity(excitation.len());
+    for sub in 0..subframes {
+        // Subframes 0-1 use the (possibly interpolated)
+        // first-half coefficients, 2-3 the current
+        // frame's; a 10 ms frame has only subframes 0-1
+        // and both halves are the current LSFs anyway.
+        let a_q12 = if sub < 2 {
+            &first_half.a_q12
+        } else {
+            &second_half.a_q12
+        };
+        let residual: Vec<f64> = excitation[sub * per_subframe..(sub + 1) * per_subframe]
+            .iter()
+            .map(|e| f64::from(*e) / 8_388_608.0)
+            .collect();
+        let synthesized = lpc_synthesize(a_q12, first.gains_q16[sub], &residual, &mut history)?;
+        out.extend(synthesized.iter().map(|v| v.clamp(-1.0, 1.0)));
+    }
+    Ok(out)
 }
 
 /// Cross-frame normalized-LSF state for one channel
@@ -2644,5 +3019,272 @@ mod tests {
                 assert_lsf_spacing(&parsed.first_frame.lsf_q15);
             }
         }
+    }
+    #[test]
+    fn lsf_to_lpc_uniform_lsf_is_white() {
+        // Uniformly spaced LSFs are the flat-spectrum
+        // filter A(z) = 1: every LPC coefficient vanishes
+        // (to Q12 rounding), no limiting rounds needed.
+        for order in [10usize, 16] {
+            let lsf: Vec<i32> = (0..order)
+                .map(|k| ((k + 1) * 32_768 / (order + 1)) as i32)
+                .collect();
+            let lpc = lsf_to_lpc_q12(&lsf).unwrap();
+            assert_eq!(lpc.a_q12.len(), order);
+            assert!(
+                lpc.a_q12.iter().all(|a| a.abs() <= 2),
+                "order {order}: {:?}",
+                lpc.a_q12
+            );
+            assert_eq!(lpc.range_expansion_rounds, 0);
+            assert_eq!(lpc.prediction_gain_expansion_rounds, 0);
+        }
+    }
+
+    #[test]
+    fn lsf_to_lpc_matches_direct_pq_product() {
+        // Independent check: build P(z)/Q(z) by direct
+        // f64 polynomial multiplication of the RFC
+        // §4.2.7.5.6 factors and compare A(z) = (P+Q)/2
+        // against the fixed-point recurrence. This LSF
+        // vector needs no limiting, so the only gap is
+        // Q16/Q12 rounding.
+        let lsf = [
+            1500, 4200, 6100, 9800, 12300, 15900, 18400, 22100, 25600, 30100,
+        ];
+        let poly = |parity: usize, sign: f64| -> Vec<f64> {
+            let mut coeff = vec![1.0, sign];
+            for k in (parity..lsf.len()).step_by(2) {
+                let c = (std::f64::consts::PI * f64::from(lsf[k]) / 32_768.0).cos();
+                let factor = [1.0, -2.0 * c, 1.0];
+                let mut next = vec![0.0; coeff.len() + 2];
+                for (i, a) in coeff.iter().enumerate() {
+                    for (j, b) in factor.iter().enumerate() {
+                        next[i + j] += a * b;
+                    }
+                }
+                coeff = next;
+            }
+            coeff
+        };
+        let p = poly(0, 1.0);
+        let q = poly(1, -1.0);
+        let lpc = lsf_to_lpc_q12(&lsf).unwrap();
+        assert_eq!(lpc.range_expansion_rounds, 0);
+        assert_eq!(lpc.prediction_gain_expansion_rounds, 0);
+        for k in 0..lsf.len() {
+            // A(z) = 1 - sum a[k] z^-(k+1), so a[k] is the
+            // negated (k+1)-th coefficient of (P+Q)/2.
+            let direct = -(p[k + 1] + q[k + 1]) / 2.0;
+            let got = f64::from(lpc.a_q12[k]) / 4096.0;
+            assert!(
+                (got - direct).abs() < 0.002,
+                "a[{k}]: got {got}, direct {direct}"
+            );
+        }
+    }
+
+    #[test]
+    fn lsf_to_lpc_clustered_lsf_limiting() {
+        // Tightly clustered LSFs (far tighter than the
+        // Table 25 minima a decoder would produce, but
+        // valid input to the conversion) give huge raw
+        // coefficients: range limiting must engage, the
+        // result must fit Q12 in 16 bits, and it must
+        // pass the §4.2.7.5.8 stability checks.
+        let low_cluster: Vec<i32> = (0..10).map(|k| 100 + 10 * k).collect();
+        let lpc = lsf_to_lpc_q12(&low_cluster).unwrap();
+        assert!(lpc.range_expansion_rounds > 0, "{lpc:?}");
+        assert!(lpc.a_q12.iter().all(|a| (-32_768..=32_767).contains(a)));
+        let a32: Vec<i64> = lpc.a_q12.iter().map(|a| i64::from(*a) << 5).collect();
+        assert!(lpc_filter_stable(&a32));
+
+        // WB cluster: all 10 range rounds plus the
+        // saturation, then prediction-gain rounds.
+        let wb_cluster: Vec<i32> = (0..16).map(|k| 100 + 10 * k).collect();
+        let lpc = lsf_to_lpc_q12(&wb_cluster).unwrap();
+        assert_eq!(lpc.range_expansion_rounds, 10, "{lpc:?}");
+        assert!(lpc.prediction_gain_expansion_rounds > 0, "{lpc:?}");
+        assert!(lpc.a_q12.iter().all(|a| (-32_768..=32_767).contains(a)));
+        let a32: Vec<i64> = lpc.a_q12.iter().map(|a| i64::from(*a) << 5).collect();
+        assert!(lpc_filter_stable(&a32));
+
+        // Mid-band cluster: fits after range limiting but
+        // is prediction-gain unstable until expanded.
+        let mid_cluster: Vec<i32> = (0..10).map(|k| 16_000 + 10 * k).collect();
+        let lpc = lsf_to_lpc_q12(&mid_cluster).unwrap();
+        assert!(lpc.prediction_gain_expansion_rounds > 0, "{lpc:?}");
+        let a32: Vec<i64> = lpc.a_q12.iter().map(|a| i64::from(*a) << 5).collect();
+        assert!(lpc_filter_stable(&a32));
+    }
+
+    #[test]
+    fn lpc_limiting_direct_unstable_and_huge() {
+        // a[0] = 2.0 (Q17 262144): a pole outside the
+        // unit circle. Prediction-gain limiting must
+        // shrink it to a stable filter.
+        let mut a32 = vec![0i64; 10];
+        a32[0] = 262_144;
+        assert!(!lpc_filter_stable(&a32));
+        let limited = limit_lpc_coefficients(a32);
+        assert!(limited.prediction_gain_expansion_rounds > 0);
+        assert!((0..=4096).contains(&limited.a_q12[0]), "{limited:?}");
+        let back: Vec<i64> = limited.a_q12.iter().map(|a| i64::from(*a) << 5).collect();
+        assert!(lpc_filter_stable(&back));
+
+        // A coefficient far past Q12/16-bit range: range
+        // limiting must bring every coefficient into fit.
+        let mut a32 = vec![0i64; 10];
+        a32[4] = 40_000_000;
+        let limited = limit_lpc_coefficients(a32);
+        assert!(limited.range_expansion_rounds > 0);
+        assert!(limited.a_q12.iter().all(|a| (-32_768..=32_767).contains(a)));
+    }
+
+    #[test]
+    fn lsf_to_lpc_rejects_invalid_inputs() {
+        assert!(lsf_to_lpc_q12(&[1000, 2000]).is_err());
+        let mut flat = vec![1000; 10];
+        assert!(lsf_to_lpc_q12(&flat).is_err());
+        flat = (0..10).map(|k| 1000 + 1000 * k).collect();
+        flat[0] = 0;
+        assert!(lsf_to_lpc_q12(&flat).is_err());
+        flat[0] = 500;
+        flat[9] = 32_768;
+        assert!(lsf_to_lpc_q12(&flat).is_err());
+    }
+
+    #[test]
+    fn lpc_synthesis_known_filters_and_chaining() {
+        // Zero coefficients: output is the gained residual.
+        let zero = vec![0; 10];
+        let mut history = vec![0.0; 10];
+        let out = lpc_synthesize(&zero, 65_536, &[0.5, -0.25, 0.125], &mut history).unwrap();
+        assert_eq!(out, vec![0.5, -0.25, 0.125]);
+        assert_eq!(history[7..], [0.5, -0.25, 0.125]);
+
+        // a[0] = 0.5, unit gain, unit impulse: geometric
+        // decay, and splitting the residual across calls
+        // with chained history matches one call exactly.
+        let mut a = vec![0; 10];
+        a[0] = 2048;
+        let residual = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut history = vec![0.0; 10];
+        let whole = lpc_synthesize(&a, 65_536, &residual, &mut history).unwrap();
+        assert_eq!(whole, vec![1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125]);
+        let mut history = vec![0.0; 10];
+        let mut split = lpc_synthesize(&a, 65_536, &residual[..2], &mut history).unwrap();
+        split.extend(lpc_synthesize(&a, 65_536, &residual[2..], &mut history).unwrap());
+        assert_eq!(split, whole);
+
+        // Gain scaling: gain_q16 = 32768 halves the input.
+        let mut history = vec![0.0; 10];
+        let out = lpc_synthesize(&zero, 32_768, &[1.0], &mut history).unwrap();
+        assert_eq!(out, vec![0.5]);
+    }
+
+    #[test]
+    fn lpc_synthesis_rejects_invalid_inputs() {
+        let a = vec![0; 10];
+        let mut short_history = vec![0.0; 9];
+        assert!(lpc_synthesize(&a, 65_536, &[0.0], &mut short_history).is_err());
+        let mut history = vec![0.0; 10];
+        assert!(lpc_synthesize(&a, -1, &[0.0], &mut history).is_err());
+        assert!(lpc_synthesize(&a, 65_536, &[f64::NAN], &mut history).is_err());
+        assert!(lpc_synthesize(&[0; 12], 65_536, &[0.0], &mut vec![0.0; 12]).is_err());
+        let mut huge = vec![0; 10];
+        huge[0] = 40_000;
+        assert!(lpc_synthesize(&huge, 65_536, &[0.0], &mut history).is_err());
+    }
+
+    #[test]
+    fn lpc_conversion_and_synthesis_on_fixtures() {
+        // Real decoded LSFs (NB, WB stereo, Hybrid)
+        // convert to stable Q12 filters, and the synthesis
+        // filter driven by the decoded excitation (unit
+        // stage only: voiced frames would need LTP first)
+        // stays finite with the excitation's length.
+        let mut converted = 0;
+        for data in [
+            &include_bytes!("../tests/fixtures/tone-silk-nb.opus")[..],
+            &include_bytes!("../tests/fixtures/tone-silk-wb-stereo.opus")[..],
+            &include_bytes!("../tests/fixtures/tone-hybrid-swb.opus")[..],
+        ] {
+            for frame in fixture_frames(data) {
+                let halves = silk_lsf_halves(
+                    None,
+                    &frame.first_frame.lsf_q15,
+                    frame.first_frame.lsf_interp_q2,
+                    frame.config.subframes,
+                )
+                .unwrap();
+                for half in [&halves.first_half_q15, &halves.second_half_q15] {
+                    let lpc = lsf_to_lpc_q12(half).unwrap();
+                    assert_eq!(lpc.a_q12.len(), frame.config.lpc_order);
+                    assert!(lpc.a_q12.iter().all(|a| (-32_768..=32_767).contains(a)));
+                    let a32: Vec<i64> = lpc.a_q12.iter().map(|a| i64::from(*a) << 5).collect();
+                    assert!(lpc_filter_stable(&a32), "{lpc:?}");
+                }
+                let lpc = lsf_to_lpc_q12(&frame.first_frame.lsf_q15).unwrap();
+                let residual: Vec<f64> = frame
+                    .first_frame
+                    .excitation
+                    .excitation_q23
+                    .iter()
+                    .map(|e| f64::from(*e) / 8_388_608.0)
+                    .collect();
+                let mut history = vec![0.0; frame.config.lpc_order];
+                let out = lpc_synthesize(
+                    &lpc.a_q12,
+                    frame.first_frame.gains_q16[0],
+                    &residual,
+                    &mut history,
+                )
+                .unwrap();
+                assert_eq!(out.len(), residual.len());
+                assert!(out.iter().all(|v| v.is_finite()));
+                converted += 1;
+            }
+        }
+        assert!(converted >= 30, "converted {converted}");
+    }
+
+    #[test]
+    fn first_frame_lpc_composition_unvoiced_only() {
+        // Pick the NB fixture frame with the most
+        // excitation energy, then compose it as unvoiced
+        // (residual = normalized excitation exactly).
+        let frames = fixture_frames(include_bytes!("../tests/fixtures/tone-silk-nb.opus"));
+        let mut frame = frames
+            .into_iter()
+            .max_by_key(|f| {
+                f.first_frame
+                    .excitation
+                    .raw
+                    .iter()
+                    .map(|v| i64::from(v.abs()))
+                    .sum::<i64>()
+            })
+            .unwrap();
+
+        // Voiced composition is refused: LTP synthesis is
+        // not implemented and excitation is not residual.
+        frame.first_frame.signal_type = SilkSignalType::Voiced;
+        let err = synthesize_first_frame_lpc(&frame, None).unwrap_err();
+        assert!(err.to_string().contains("LTP"), "{err}");
+
+        frame.first_frame.signal_type = SilkSignalType::Unvoiced;
+        let out = synthesize_first_frame_lpc(&frame, None).unwrap();
+        assert_eq!(out.len(), frame.first_frame.excitation.excitation_q23.len());
+        assert!(out
+            .iter()
+            .all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+        assert!(out.iter().any(|v| *v != 0.0), "silent LPC output");
+
+        // Previous LSFs equal to the current ones make
+        // interpolation a no-op, so the output is identical.
+        let prev = frame.first_frame.lsf_q15.clone();
+        let out_prev = synthesize_first_frame_lpc(&frame, Some(&prev)).unwrap();
+        assert_eq!(out, out_prev);
     }
 }
