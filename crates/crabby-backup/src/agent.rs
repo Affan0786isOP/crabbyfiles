@@ -293,7 +293,13 @@ impl AgentApi {
                 Ok(diff)
             }
             Err(e) => {
-                self.log(now, "compare", format!("{job_id}: {e}"), false, "no state changed");
+                self.log(
+                    now,
+                    "compare",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
                 Err(e.to_string())
             }
         }
@@ -316,7 +322,13 @@ impl AgentApi {
                 Ok(plan)
             }
             Err(e) => {
-                self.log(now, "gc_plan", format!("{job_id}: {e}"), false, "no state changed");
+                self.log(
+                    now,
+                    "gc_plan",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
                 Err(e.to_string())
             }
         }
@@ -325,11 +337,7 @@ impl AgentApi {
     /// GFS retention plan (default policy) with a reason per kept
     /// snapshot. Plan only; pruning is `apply_retention` behind
     /// its separate grant + confirmation.
-    pub fn retention_plan(
-        &mut self,
-        job_id: &str,
-        now: i64,
-    ) -> Result<Vec<GfsDecision>, String> {
+    pub fn retention_plan(&mut self, job_id: &str, now: i64) -> Result<Vec<GfsDecision>, String> {
         self.read_gate("retention_plan", now)?;
         let job = self.job(job_id)?.clone();
         let stamps: Vec<(String, u64)> = list_snapshots(&job)
@@ -1000,7 +1008,10 @@ mod tests {
         let second = api.run_backup(&id, true, 1_700_086_400).unwrap();
         let health = api.health(&id, 1_700_086_500).unwrap();
         assert_eq!(health.snapshots, 2);
-        assert_eq!(health.latest_snapshot_id.as_deref(), Some(second.snapshot_id.as_str()));
+        assert_eq!(
+            health.latest_snapshot_id.as_deref(),
+            Some(second.snapshot_id.as_str())
+        );
         assert!(health.chain_sound);
         let diff = api
             .compare(&id, &first.snapshot_id, &second.snapshot_id, 1_700_086_501)
@@ -1027,7 +1038,10 @@ mod tests {
         assert!(blind.health(&id, 1).is_err());
         assert!(blind.gc_plan(&id, 1).is_err());
         assert!(blind.retention_plan(&id, 1).is_err());
-        assert!(api.actions().iter().any(|a| a.name == "health" && a.allowed));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "health" && a.allowed));
         let _ = std::fs::remove_dir_all(&root);
     }
 

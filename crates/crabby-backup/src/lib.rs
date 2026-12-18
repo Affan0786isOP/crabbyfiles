@@ -237,9 +237,7 @@ pub fn read_manifest_text(snapshot_dir: &Path) -> Result<String> {
     let path = snapshot_dir.join(MANIFEST_NAME);
     let mut bytes = Vec::new();
     fs::File::open(&path)
-        .map_err(|e| {
-            BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display()))
-        })?
+        .map_err(|e| BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display())))?
         .take(MAX_MANIFEST_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
@@ -4396,7 +4394,12 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                         && rec.sha256_hex == a.sha256_hex
                         && rec.chunks == a.chunks
                         && rec.mode == a.mode
-                        && rec.hardlink_of == a.hardlink_of => {}
+                        // Planning legitimately clears hardlink_of
+                        // when the primary is not restored (selective
+                        // restore / blocked primary): the secondary
+                        // then copies its own verified bytes. A
+                        // different primary is never legitimate.
+                        && (a.hardlink_of.is_none() || rec.hardlink_of == a.hardlink_of) => {}
                 _ => {
                     return invalid(format!(
                         "restore refused: file {:?} is not recorded in the snapshot manifest as planned",
@@ -5095,9 +5098,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             "--help" | "-h" => a.help = true,
             "--version" | "-V" => a.version = true,
             "--locale" => {
-                let v = it
-                    .next()
-                    .ok_or_else(|| BackupError::Invalid("--locale needs a tag (en|es|fr|de)".into()))?;
+                let v = it.next().ok_or_else(|| {
+                    BackupError::Invalid("--locale needs a tag (en|es|fr|de)".into())
+                })?;
                 a.locale = Some(
                     crate::i18n::parse_locale_tag(&v)
                         .map(|l| l.tag())
@@ -6676,7 +6679,12 @@ mod tests {
         assert_eq!(a.excludes, vec!["target", "!/build/keep.txt"]);
         assert!(parse_args(["--exclude"].into_iter().map(String::from)).is_err());
         assert!(HELP.contains("--exclude"));
-        let a = parse_args(["--locale", "fr-FR", "--version"].into_iter().map(String::from)).unwrap();
+        let a = parse_args(
+            ["--locale", "fr-FR", "--version"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
         assert_eq!(a.locale.as_deref(), Some("fr-FR"));
         assert!(a.version);
         let a = parse_args(["--locale=de_DE.UTF-8", "-V"].into_iter().map(String::from)).unwrap();
@@ -7923,15 +7931,18 @@ mod hardlink_tests {
         // newest entry survives, no unbounded allocation.
         let mut big = String::new();
         for i in 0..200_000u64 {
-            big.push_str(&HistoryEntry {
-                unix: i,
-                job_id: "docs".into(),
-                event: HistoryEvent::BackupCompleted,
-                snapshot_id: format!("snap-{i}"),
-                files: 1,
-                bytes: 1,
-                message: "x".repeat(40),
-            }.to_line());
+            big.push_str(
+                &HistoryEntry {
+                    unix: i,
+                    job_id: "docs".into(),
+                    event: HistoryEvent::BackupCompleted,
+                    snapshot_id: format!("snap-{i}"),
+                    files: 1,
+                    bytes: 1,
+                    message: "x".repeat(40),
+                }
+                .to_line(),
+            );
         }
         assert!(big.len() as u64 > MAX_HISTORY_READ_BYTES);
         fs::write(job_dir.join(HISTORY_NAME), &big).unwrap();
@@ -7969,14 +7980,16 @@ mod hardlink_tests {
         let job = BackupJob::new("Docs", vec![src], tmp.path().join("backups"));
         let report = run_backup(&job, 1_700_000_000).unwrap();
         let target = tmp.path().join("restore");
-        let mut plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::SkipExisting).unwrap();
+        let mut plan =
+            plan_restore(&report.snapshot_dir, &target, ConflictPolicy::SkipExisting).unwrap();
         // Tamper with the planned hash: structurally plausible,
         // but not what the manifest records.
         plan.actions[0].sha256_hex = "0".repeat(64);
         assert!(execute_restore(&plan).is_err());
         assert!(!target.join("0-docs/a.txt").exists());
         // Snapshot-id mismatch also refused.
-        let mut plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::SkipExisting).unwrap();
+        let mut plan =
+            plan_restore(&report.snapshot_dir, &target, ConflictPolicy::SkipExisting).unwrap();
         plan.snapshot_id = "19990101-000000".into();
         assert!(execute_restore(&plan).is_err());
     }

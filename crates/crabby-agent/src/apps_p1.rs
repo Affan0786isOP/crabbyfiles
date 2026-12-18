@@ -4354,7 +4354,9 @@ impl SemanticApp for BackupApp {
                     ("missed_occurrences", Json::Num(h.missed_occurrences as f64)),
                     (
                         "next_run_unix",
-                        h.next_run_unix.map(|v| Json::Num(v as f64)).unwrap_or(Json::Null),
+                        h.next_run_unix
+                            .map(|v| Json::Num(v as f64))
+                            .unwrap_or(Json::Null),
                     ),
                     (
                         "last_success_unix",
@@ -4365,7 +4367,10 @@ impl SemanticApp for BackupApp {
                     ("snapshots", Json::Num(h.snapshots as f64)),
                     (
                         "latest_snapshot_id",
-                        h.latest_snapshot_id.as_deref().map(Json::s).unwrap_or(Json::Null),
+                        h.latest_snapshot_id
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
                     ),
                     ("latest_files", Json::Num(h.latest_files as f64)),
                     ("latest_bytes", Json::Num(h.latest_bytes as f64)),
@@ -4393,8 +4398,14 @@ impl SemanticApp for BackupApp {
                     ("changed", Json::Num(diff.changed.len() as f64)),
                     ("deleted", Json::Num(diff.deleted.len() as f64)),
                     ("unchanged", Json::Num(diff.unchanged as f64)),
-                    ("added_empty_dirs", Json::Num(diff.added_empty_dirs.len() as f64)),
-                    ("deleted_empty_dirs", Json::Num(diff.deleted_empty_dirs.len() as f64)),
+                    (
+                        "added_empty_dirs",
+                        Json::Num(diff.added_empty_dirs.len() as f64),
+                    ),
+                    (
+                        "deleted_empty_dirs",
+                        Json::Num(diff.deleted_empty_dirs.len() as f64),
+                    ),
                     ("added_links", Json::Num(diff.added_links.len() as f64)),
                     ("changed_links", Json::Num(diff.changed_links.len() as f64)),
                     ("deleted_links", Json::Num(diff.deleted_links.len() as f64)),
@@ -4414,12 +4425,30 @@ impl SemanticApp for BackupApp {
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![
                     ("job_id", Json::s(&plan.job_id)),
-                    ("snapshots_scanned", Json::Num(plan.snapshots_scanned as f64)),
-                    ("referenced_chunks", Json::Num(plan.referenced_chunks as f64)),
-                    ("unreferenced_chunks", Json::Num(plan.unreferenced.len() as f64)),
-                    ("reclaimable_bytes", Json::Num(plan.reclaimable_bytes as f64)),
-                    ("missing_referenced", Json::Num(plan.missing_referenced.len() as f64)),
-                    ("invalid_entries", Json::Num(plan.invalid_entries.len() as f64)),
+                    (
+                        "snapshots_scanned",
+                        Json::Num(plan.snapshots_scanned as f64),
+                    ),
+                    (
+                        "referenced_chunks",
+                        Json::Num(plan.referenced_chunks as f64),
+                    ),
+                    (
+                        "unreferenced_chunks",
+                        Json::Num(plan.unreferenced.len() as f64),
+                    ),
+                    (
+                        "reclaimable_bytes",
+                        Json::Num(plan.reclaimable_bytes as f64),
+                    ),
+                    (
+                        "missing_referenced",
+                        Json::Num(plan.missing_referenced.len() as f64),
+                    ),
+                    (
+                        "invalid_entries",
+                        Json::Num(plan.invalid_entries.len() as f64),
+                    ),
                     ("summary", Json::s(plan.summary())),
                     (
                         "note",
