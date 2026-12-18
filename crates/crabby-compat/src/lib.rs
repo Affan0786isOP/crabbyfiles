@@ -39,6 +39,7 @@ pub mod media;
 pub mod prefix;
 pub mod probe;
 pub mod profile;
+pub mod qmp;
 pub mod spice;
 mod textfmt;
 pub mod vfio;
@@ -94,6 +95,10 @@ pub use probe::{
 pub use profile::{
     apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode, DllOverride,
     ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
+};
+pub use qmp::{
+    parse_json, parse_message, parse_outbound, Json, QmpCommand, QmpMessage, QmpSession,
+    MAX_QMP_DEPTH, MAX_QMP_LINE_BYTES, MAX_QMP_PENDING,
 };
 pub use spice::{plan_spice, SpiceDisplay, SpiceListen, SpicePlan, SpiceRequest};
 pub use vfio::{
