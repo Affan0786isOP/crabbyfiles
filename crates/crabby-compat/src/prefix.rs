@@ -234,7 +234,10 @@ fn inspect_wine_tree(
         .and_then(|text| parse_wine_windows_version(&text));
     let mut mappings = Vec::new();
     if let Ok(rd) = std::fs::read_dir(root.join("dosdevices")) {
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        // Only drive letters matter (at most 26 mappings); cap
+        // the listing so a planted dosdevices with millions of
+        // entries is not collected whole.
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).take(4096).collect();
         entries.sort();
         for entry in entries {
             let name = entry
