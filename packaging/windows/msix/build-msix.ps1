@@ -41,6 +41,23 @@ $ErrorActionPreference = "Stop"
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
 
+# A junction/symlink output or stage directory would redirect the
+# recursive deletes and writes below into its target, so existing
+# destinations must be plain directories (same guard as
+# package-zip.ps1). Checked before anything is deleted or written.
+function Assert-PlainDirectory([string]$Path, [string]$What) {
+    $item = Get-Item -LiteralPath $Path -Force `
+        -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return }
+    if ($item.Attributes -band
+        [System.IO.FileAttributes]::ReparsePoint) {
+        throw "$What is a junction/symlink: $Path (refusing)"
+    }
+    if (-not $item.PSIsContainer) {
+        throw "$What is not a directory: $Path (refusing)"
+    }
+}
+
 # --- Validate every parameter BEFORE the stage dir is deleted:
 # identity values are substituted raw into AppxManifest.xml
 # attributes below, so a quote/angle/ampersand value would break
@@ -79,6 +96,8 @@ if ($Version -notmatch '^([1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.0$' -or
 }
 
 $stage = Join-Path $OutDir "stage"
+Assert-PlainDirectory $OutDir "MSIX output directory"
+Assert-PlainDirectory $stage "MSIX stage directory"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "Assets") | Out-Null
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
