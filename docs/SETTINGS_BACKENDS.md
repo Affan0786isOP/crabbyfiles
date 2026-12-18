@@ -181,18 +181,28 @@ config-editor materializes the non-protected tree to
 syncs active-plan timeouts to `crabby/power-plan.txt` for an
 idle watcher (`effective_timeouts_now`; round 3 adds the
 `idle_watcher` model — activity/AC-DC/tick deadlines emitting
-DisplayOff/Lock/Sleep/Hibernate requests once per idle period,
-actuators owed), with lid/button/
+DisplayOff/Lock/Sleep/Hibernate requests once per idle period;
+round 5 adds `idle_actuators` — per-session argv plans
+(xset DPMS on X11, loginctl lock, systemctl suspend/hibernate;
+Wayland display-off honestly refused, compositor protocol owed),
+batch coalescing with lock-before-suspend fail-closed rules, and
+a timeout-bounded command executor seam; shell-loop wiring and
+live proof owed), with lid/button/
 processor settings reported not-applied (privileged helper);
 explorer-options is read through `explorer_view_defaults`
 (toggles + per-folder memory); charmap's copy buffer goes to a
 0600 clipboard seam file (system clipboard not driven); policy
 is read through `policy_gate`/`agent_access_allowed` (computer
-scope wins; agent-facade wiring owed); family through
+scope wins; round 5 adds `policy_audit`, a guarded bounded
+0600 audit log of gate decisions with rotation and corrupt-log
+refusal; agent-facade wiring owed); family through
 `family_decision` (bedtime/screen-time/category for login/lock;
 round 3 adds `family_usage` guarded daily accounting feeding
-`family_decision_now`, fail-closed on corrupt state; session
-watcher + login/lock enforcement owed); troubleshooting runs observe-only host
+`family_decision_now`, fail-closed on corrupt state; round 5
+adds the `family_session` watcher model — tick accrual at
+whole-minute write cadence, warn/block transition events,
+corrupt-state accrual retained; live-session observation +
+login/lock enforcement owed); troubleshooting runs observe-only host
 probes and writes a probe report. Remote, speech, phone/modem,
 storage spaces, and optimize stay state-only and say so in the
 apply status; round 4 adds guarded planning/probe models for
