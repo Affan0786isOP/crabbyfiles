@@ -157,8 +157,10 @@ packaging/linux/install.sh --uninstall --apps=terminal   # just one
 
 Installs the selected binaries, one `.desktop` entry per app
 (generated from the catalog, including GenericName/MimeType/
-Keywords/ExecArgs), and hicolor icons (suite apps share the
-CrabbyFiles icon until per-app icons exist), and records the
+Keywords/ExecArgs), and hicolor icons (per-app suite SVGs from
+`assets/icons/suite/` where one exists, installed under the
+binary name; apps without one share the CrabbyFiles icon), and
+records the
 selection in `~/.local/share/crabbyfiles/installed-apps.txt`.
 The Crabby Shell layer is opt-in only (`--suite=all`,
 `--suite=shell` or `--apps=<id>` per surface), matching the
