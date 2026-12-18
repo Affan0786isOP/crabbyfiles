@@ -113,8 +113,8 @@ use crabby_shell::settings_bundle::{self, AppletActivation, Chrome, Lang};
 use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
 use crabby_shell::switcher::{
-    self, StripLayout, SwitcherGrouping, SwitcherIntent, SwitcherKey, SwitcherPrefs, SwitcherScope,
-    SwitcherSession,
+    self, AltTabPrefs, StripLayout, SwitcherGrouping, SwitcherIntent, SwitcherKey, SwitcherPrefs,
+    SwitcherScope, SwitcherSession,
 };
 use crabby_shell::workspaces::WorkspaceManager;
 use crabby_shell::*;
@@ -292,6 +292,13 @@ struct Shell {
     /// execute through `workspaces`, never directly.
     alt_tab: Option<SwitcherSession>,
     switcher_prefs: SwitcherPrefs,
+    /// Multitasking Alt-Tab preferences from Settings
+    /// (`ext.multitasking.alt_tab.*` overrides), cached at
+    /// startup and refreshed whenever this process applies a
+    /// Settings write that can change them (ext row confirm,
+    /// profile apply). External edits to the
+    /// config file land on restart, like switcher prefs.
+    alt_tab_prefs: AltTabPrefs,
     /// True when the strip was opened by an Alt/Super chord:
     /// only then does modifier release commit (a strip opened
     /// from Search commits on Enter/click, so releasing keys
@@ -467,6 +474,10 @@ impl Shell {
             pending_screenshot: None,
             workspaces: WorkspaceManager::default(),
             alt_tab: None,
+            alt_tab_prefs: {
+                let cfg = settings::load_config_file();
+                AltTabPrefs::from_overrides(|k| cfg.get_string(k))
+            },
             switcher_prefs: {
                 let mut prefs = SwitcherPrefs::load_from(&switcher::prefs_path(&data_dir()));
                 // QA seeds only; not persisted until a chip click.
@@ -928,13 +939,30 @@ impl Shell {
     /// `modifier_held` arms release-to-commit; `scope`
     /// overrides the persisted scope for this session only
     /// (Alt+` same-app cycle).
+    /// Re-read multitasking Alt-Tab preferences from the
+    /// shared settings document (after a Settings write in
+    /// this process may have changed them).
+    fn refresh_alt_tab_prefs(&mut self) {
+        let cfg = settings::load_config_file();
+        self.alt_tab_prefs = AltTabPrefs::from_overrides(|k| cfg.get_string(k));
+    }
+
     fn begin_switcher(&mut self, reverse: bool, modifier_held: bool, scope: Option<SwitcherScope>) {
+        if !self.alt_tab_prefs.enabled {
+            self.status = "Alt-Tab switcher is off in Settings (Multitasking)".into();
+            return;
+        }
+        // Multitasking preferences overlay the persisted
+        // strip prefs for this session; grouping stays
+        // strip-owned. A scope argument (Alt+`) still wins.
+        let mut prefs = self.switcher_prefs;
+        self.alt_tab_prefs.apply_to(&mut prefs);
         let mut session = SwitcherSession::begin(
             self.workspaces.windows(),
             self.workspaces.mru(),
             self.workspaces.current(),
             self.workspaces.focused(),
-            self.switcher_prefs,
+            prefs,
             reverse,
             now_ms(),
         );
@@ -1089,6 +1117,7 @@ impl Shell {
         self.theme = theme_for(&self.settings.theme);
         self.settings.publish_density();
         self.snapshot = settings::snapshot();
+        self.refresh_alt_tab_prefs();
         self.profiles.mark_active(name);
         let _ = self
             .profiles
@@ -1663,6 +1692,9 @@ impl Shell {
                 self.theme = theme_for(&self.settings.theme);
                 self.settings.publish_density();
                 self.snapshot = settings::snapshot();
+            }
+            if row.id.starts_with(switcher::ALT_TAB_EXT_PREFIX) {
+                self.refresh_alt_tab_prefs();
             }
             return;
         }
@@ -4297,7 +4329,10 @@ fn draw_alt_tab(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             if selected { accent(shell) } else { pal.border },
         );
         // Descriptor preview plate: monogram + app, labelled
-        // as details (never a fake live thumbnail).
+        // as details (never a fake live thumbnail). With
+        // thumbnails off in Settings the plate collapses to
+        // icon + title only, matching the preference label.
+        let show_thumbnails = shell.alt_tab_prefs.show_thumbnails;
         let plate = Rect::new(tx + 8.0, ty + 8.0, tw - 16.0, 58.0);
         p.rounded_rect(plate, 8.0, pal.panel);
         p.border(plate, 8.0, 1.0, pal.border);
@@ -4324,18 +4359,24 @@ fn draw_alt_tab(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p,
             &text.fit(&tile.app, 13.0, app_max),
             app_x,
-            plate.center().y - 2.0,
+            if show_thumbnails {
+                plate.center().y - 2.0
+            } else {
+                plate.center().y + 4.5
+            },
             13.0,
             pal.text,
         );
-        text.draw(
-            p,
-            &text.fit("Window details", 10.5, app_max),
-            app_x,
-            plate.center().y + 14.0,
-            10.5,
-            pal.faint,
-        );
+        if show_thumbnails {
+            text.draw(
+                p,
+                &text.fit("Window details", 10.5, app_max),
+                app_x,
+                plate.center().y + 14.0,
+                10.5,
+                pal.faint,
+            );
+        }
         if tile.group_count() > 1 {
             let badge = format!("x{}", tile.group_count());
             let bw = text.width(&badge, 11.0) + 14.0;
@@ -4413,7 +4454,14 @@ fn draw_alt_tab(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             pal.faint,
         );
     }
-    let gate = switcher::thumbnail_availability(false, true);
+    // Honest thumbnail gate: probed channel state plus the
+    // user's multitasking preference, never hardcoded.
+    let channel = switcher::probe_thumbnail_channel(switcher::ThumbnailProbe {
+        wayland_display: std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
+        x11_display: std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()),
+        crabby_compositor: false,
+    });
+    let gate = switcher::thumbnail_availability_for(channel, shell.alt_tab_prefs.show_thumbnails);
     text.draw(
         p,
         &text.fit(gate.label(), 11.0, r.width() - 40.0),
@@ -12002,6 +12050,40 @@ mod layout_tests {
         assert!(session.tiles().iter().all(|t| t.app == "crabbyfiles"));
         shell.switcher_key(SwitcherKey::ModifierReleased);
         assert!(shell.alt_tab.is_none());
+    }
+
+    #[test]
+    fn multitasking_prefs_drive_switcher() {
+        let mut shell = Shell::new(View::Desktop);
+        shell.workspaces.add_window(1, "Zeta", "beta", Some(0));
+        shell.workspaces.add_window(2, "Alpha", "alpha", Some(0));
+        shell.workspaces.focus(1);
+        // Thumbnails off + alphabetical + no wrap, as stored
+        // by Settings overrides.
+        shell.alt_tab_prefs = AltTabPrefs {
+            show_thumbnails: false,
+            order: switcher::SwitcherOrder::Alphabetical,
+            wrap_around: false,
+            ..AltTabPrefs::default()
+        };
+        shell.begin_switcher(false, false, None);
+        let session = shell.alt_tab.as_ref().expect("strip open");
+        assert!(!session.prefs().show_thumbnails);
+        assert_eq!(session.tiles()[0].window_id, 2, "alphabetical first");
+        let gate = switcher::thumbnail_availability_for(
+            switcher::probe_thumbnail_channel(switcher::ThumbnailProbe {
+                wayland_display: true,
+                ..Default::default()
+            }),
+            shell.alt_tab_prefs.show_thumbnails,
+        );
+        assert!(gate.label().contains("off in Settings"));
+        shell.close_switcher();
+        // Disabled in Settings: strip refuses with a status.
+        shell.alt_tab_prefs.enabled = false;
+        shell.begin_switcher(false, false, None);
+        assert!(shell.alt_tab.is_none());
+        assert!(shell.status.contains("off in Settings"));
     }
 
     #[test]

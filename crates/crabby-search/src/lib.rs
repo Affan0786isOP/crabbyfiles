@@ -16,7 +16,7 @@
 //! operator/content search when opted in (`file_search`,
 //! `--index`/`--index-cache`; synchronous at open), index
 //! maintenance executes through `index_executor::IndexHost`
-//! (polling watcher + armed next-run timer, ticked by the
+//! (inotify watcher on Linux, polling fallback elsewhere, + armed next-run timer, ticked by the
 //! overlay loop; `--index-maintain` one-shot), clipboard
 //! reads the real Crabby Clipboard store
 //! when one is supplied (`--clipboard-store`, loaded once
