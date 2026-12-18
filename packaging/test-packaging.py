@@ -1111,6 +1111,24 @@ def test_workflow_wiring():
     check(0 <= script.index("$Iscc = Find-Iscc")
           < script.index("Copy-Item $stubSource"),
           "build-installer.ps1 resolves ISCC before stub copy")
+    # Junction/symlink destinations would redirect the stub copy,
+    # the ISCC dist\ output, and the smoke dir recursive delete
+    # into their targets; all refuse before those writes/deletes.
+    for needle in ["Assert-PlainDirectory $ReleaseDir",
+                   'Assert-PlainDirectory (Join-Path $Root "dist")',
+                   "Assert-PlainDirectory $Dir",
+                   "is a junction/symlink", "is not a directory",
+                   "[System.IO.FileAttributes]::ReparsePoint"]:
+        check(needle in script, f"build-installer.ps1 contains {needle!r}")
+    check(script.index("Assert-PlainDirectory $ReleaseDir")
+          < script.index("Copy-Item $stubSource"),
+          "build-installer.ps1 guards release dir before stub copy")
+    check(script.index('Assert-PlainDirectory (Join-Path $Root "dist")')
+          < script.index("& $Iscc $Iss"),
+          "build-installer.ps1 guards dist before ISCC writes it")
+    check(script.index("Assert-PlainDirectory $Dir")
+          < script.index("Remove-Item $Dir -Recurse"),
+          "build-installer.ps1 guards smoke dir before recursive remove")
     version_re = re.compile(
         r"^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$")
     check(r"'^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'"
