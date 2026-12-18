@@ -39,6 +39,17 @@ external dependencies, no telemetry):
   `COM.MICROSOFT.` in .ods, both stripped back on import;
   LibreOffice recalculation of the ODS spelling is
   unverified, and there is no MODE.MULT/array return),
+  paired-data statistics and linear regression CORREL,
+  COVAR/COVARIANCE.P/COVARIANCE.S, SLOPE, INTERCEPT, RSQ,
+  STEYX, FORECAST/FORECAST.LINEAR (text/bool/empty pairs
+  ignored, errors propagate; length mismatch `#N/A`, except
+  SLOPE/INTERCEPT `#DIV/0!` as in Excel; zero x-variance
+  `#DIV/0!`), SKEW/KURT (Excel sample definitions, n>=3/n>=4),
+  TRIMMEAN (excluded count rounds down to a multiple of two)
+  and the 2010 STDEV.S/STDEV.P/VAR.S/VAR.P spellings (Leap-6;
+  dotted names carry `_xlfn.`/`COM.MICROSOFT.` as above,
+  LibreOffice recalculation unverified; no LINEST/TREND
+  array return, no MODE.MULT),
   HLOOKUP (exact/approximate), MATCH
   (exact with wildcards, approximate largest-<= /
   smallest->=), INDEX (one- and two-dimensional) and

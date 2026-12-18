@@ -1001,6 +1001,13 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "QUARTILE.EXC"
                         | "RANK.EQ"
                         | "RANK.AVG"
+                        | "COVARIANCE.P"
+                        | "COVARIANCE.S"
+                        | "STDEV.S"
+                        | "STDEV.P"
+                        | "VAR.S"
+                        | "VAR.P"
+                        | "FORECAST.LINEAR"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -1294,6 +1301,15 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "QUARTILE.EXC" => "COM.MICROSOFT.QUARTILE.EXC",
                         "RANK.EQ" => "COM.MICROSOFT.RANK.EQ",
                         "RANK.AVG" => "COM.MICROSOFT.RANK.AVG",
+                        // Leap-6 2010 spellings, same rule
+                        // (LibreOffice recalculation unverified).
+                        "COVARIANCE.P" => "COM.MICROSOFT.COVARIANCE.P",
+                        "COVARIANCE.S" => "COM.MICROSOFT.COVARIANCE.S",
+                        "STDEV.S" => "COM.MICROSOFT.STDEV.S",
+                        "STDEV.P" => "COM.MICROSOFT.STDEV.P",
+                        "VAR.S" => "COM.MICROSOFT.VAR.S",
+                        "VAR.P" => "COM.MICROSOFT.VAR.P",
+                        "FORECAST.LINEAR" => "COM.MICROSOFT.FORECAST.LINEAR",
                         _ => &upper,
                     });
                     i = next;
@@ -5105,6 +5121,18 @@ mod tests {
         assert_eq!(
             xlsx_formula_text("PERCENTILE.INC(A1:A5,0.5)+RANK.EQ(A1,A1:A5)+MODE(A1:A5)"),
             "_xlfn.PERCENTILE.INC(A1:A5,0.5)+_xlfn.RANK.EQ(A1,A1:A5)+MODE(A1:A5)"
+        );
+        // Leap-6 paired statistics: 2010 dotted spellings get
+        // _xlfn./COM.MICROSOFT., legacy CORREL/SLOPE/COVAR bare.
+        assert_eq!(
+            xlsx_formula_text(
+                "COVARIANCE.S(A1:A5,B1:B5)+STDEV.P(A1:A5)+FORECAST.LINEAR(6,B1:B5,A1:A5)+CORREL(A1:A5,B1:B5)+SLOPE(B1:B5,A1:A5)"
+            ),
+            "_xlfn.COVARIANCE.S(A1:A5,B1:B5)+_xlfn.STDEV.P(A1:A5)+_xlfn.FORECAST.LINEAR(6,B1:B5,A1:A5)+CORREL(A1:A5,B1:B5)+SLOPE(B1:B5,A1:A5)"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("VAR.S(A1:A5)+COVAR(A1:A5,B1:B5)"),
+            "COM.MICROSOFT.VAR.S([.A1:.A5])+COVAR([.A1:.A5];[.B1:.B5])"
         );
         assert_eq!(
             crabby_formula_to_odf("QUARTILE.EXC(A1:A5,1)+SUMPRODUCT(A1:A5,B1:B5)"),

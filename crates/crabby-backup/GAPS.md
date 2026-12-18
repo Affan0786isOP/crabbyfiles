@@ -17,8 +17,11 @@ planning, churn, unique-chunk growth and quota forecast,
 parent-chain health; Leap-4, wired into the agent facade in
 Leap-5 as read-only audited verbs `file_history` /
 `deleted_files` / `timeline_search` / `most_changed` /
-`storage_forecast`, bounded to 1,000 rows; GUI wiring and
-bus registration are still owed), scheduling due
+`storage_forecast`, bounded to 1,000 rows, and completed in
+Leap-6 with `churn` / `chain_health` (exact totals, bounded
+lists) / `point_in_time` / `restore_to_time_plan` (plan only,
+bounded actions, exact counts); GUI wiring and bus
+registration are still owed), scheduling due
 assessment, daemon tick, per-job inter-process lock with
 plan/confirm break, encrypted `.crabenc` exports, in-window job
 editor, progress/cancel, en/es/fr/de chrome (185 labels),
@@ -33,8 +36,12 @@ Honest limits / not yet:
   self-contained: move the whole `<job-id>/` folder including
   `chunks/`, or export a `.crabbundle` (one snapshot, not
   encrypted/signed/compressed; parent chain link stays a
-  digest reference). Bundle GUI buttons and agent verbs are
-  not wired yet (CLI + library only).
+  digest reference). Bundle GUI buttons are not wired yet;
+  Leap-6 wired the agent verbs (`inspect_bundle` /
+  `plan_bundle_import` read-only, `export_bundle` control +
+  confirmation and never overwriting, two-step
+  `execute_bundle_import` that re-plans and refuses a bundle
+  swapped since planning), bus registration still owed.
 - **No installed scheduler/service.** A host (shell service,
   cron, Task Scheduler) must call `--daemon-once` periodically.
   Schedule times are UTC. No OS scheduler registration.
@@ -64,8 +71,9 @@ Honest limits / not yet:
   only, not a network endpoint; job management is deny-by-
   default on the bus until a host opts in; compare returns
   counts/summary, not full path lists. Leap-2 added the
-  `health_all` facade verb and Leap-5 the five timeline
-  verbs (bounded lists/audit); bus wiring for them is
+  `health_all` facade verb, Leap-5 five timeline verbs and
+  Leap-6 the remaining four timeline verbs plus four bundle
+  verbs (bounded lists/audit); bus wiring for all of them is
   chief-batch shared work, not yet on the bus.
 - **Case collisions (Leap-2).** Paths differing only by case,
   Windows reserved device names, and trailing-dot/space
