@@ -14,6 +14,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstBootStep {
     Welcome,
+    Locale,
     Appearance,
     Defaults,
     Privacy,
@@ -22,8 +23,9 @@ pub enum FirstBootStep {
 }
 
 impl FirstBootStep {
-    pub const ALL: [FirstBootStep; 6] = [
+    pub const ALL: [FirstBootStep; 7] = [
         FirstBootStep::Welcome,
+        FirstBootStep::Locale,
         FirstBootStep::Appearance,
         FirstBootStep::Defaults,
         FirstBootStep::Privacy,
@@ -33,6 +35,7 @@ impl FirstBootStep {
     pub fn title(self) -> &'static str {
         match self {
             FirstBootStep::Welcome => "Welcome",
+            FirstBootStep::Locale => "Language & region",
             FirstBootStep::Appearance => "Appearance",
             FirstBootStep::Defaults => "Default apps",
             FirstBootStep::Privacy => "Privacy",
@@ -133,6 +136,11 @@ pub fn should_run(done_marker_exists: bool, opt_out: bool, force: bool) -> bool 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FirstBootState {
     pub step: FirstBootStep,
+    /// Indices into model::LANGUAGES / KEYBOARDS / TIMEZONES.
+    /// Out-of-range values fall back to entry 0, never panic.
+    pub language: usize,
+    pub keyboard: usize,
+    pub timezone: usize,
     pub theme: ThemeChoice,
     pub accent: usize,
     /// Default-app choices are suite apps; the wizard confirms
@@ -154,6 +162,9 @@ impl Default for FirstBootState {
     fn default() -> Self {
         Self {
             step: FirstBootStep::Welcome,
+            language: 0,
+            keyboard: 0,
+            timezone: 0,
             theme: ThemeChoice::Light,
             accent: 0,
             browser_default: true,
@@ -188,6 +199,34 @@ impl FirstBootState {
             None => false,
         }
     }
+    pub fn language_choice(&self) -> (&'static str, &'static str) {
+        crate::model::LANGUAGES
+            .get(self.language)
+            .copied()
+            .unwrap_or(crate::model::LANGUAGES[0])
+    }
+    pub fn keyboard_choice(&self) -> (&'static str, &'static str) {
+        crate::model::KEYBOARDS
+            .get(self.keyboard)
+            .copied()
+            .unwrap_or(crate::model::KEYBOARDS[0])
+    }
+    pub fn timezone_choice(&self) -> (&'static str, &'static str) {
+        crate::model::TIMEZONES
+            .get(self.timezone)
+            .copied()
+            .unwrap_or(crate::model::TIMEZONES[0])
+    }
+    /// Cycle one locale group to its next entry (GUI rows).
+    pub fn cycle_locale(&mut self, group: &str) {
+        match group {
+            "language" => self.language = (self.language + 1) % crate::model::LANGUAGES.len(),
+            "keyboard" => self.keyboard = (self.keyboard + 1) % crate::model::KEYBOARDS.len(),
+            "timezone" => self.timezone = (self.timezone + 1) % crate::model::TIMEZONES.len(),
+            _ => {}
+        }
+    }
+
     pub fn accent_hex(&self) -> &'static str {
         ACCENTS
             .get(self.accent)
@@ -201,10 +240,14 @@ impl FirstBootState {
     pub fn settings_toml(&self) -> String {
         format!(
             "# Written by the Crabby Linux first-boot wizard.\n\
+             [locale]\nlanguage = \"{}\"\nkeyboard = \"{}\"\ntimezone = \"{}\"\n\n\
              [appearance]\ntheme = \"{}\"\naccent = \"{}\"\n\n\
              [defaults]\nbrowser = {}\nmail = {}\n\n\
              [privacy]\ntelemetry = false # locked off: Crabby collects none\nrecent_files = {}\nclipboard_history = {}\nagent_access = {}\n\n\
              [updates]\nchannel = \"{}\"\n",
+            self.language_choice().1,
+            self.keyboard_choice().1,
+            self.timezone_choice().1,
             self.theme.settings_value(),
             self.accent_hex(),
             self.browser_default,
@@ -219,6 +262,12 @@ impl FirstBootState {
     /// Human-readable apply plan (what finishing would do).
     pub fn apply_plan(&self) -> Vec<String> {
         let mut plan = vec![
+            format!(
+                "language {}, keyboard {}, time zone {} (user settings; system locale/keymap apply is not wired yet)",
+                self.language_choice().0,
+                self.keyboard_choice().0,
+                self.timezone_choice().0
+            ),
             format!(
                 "apply {} theme with {} accent",
                 self.theme.label(),
@@ -277,7 +326,7 @@ mod tests {
     fn steps_walk_and_stop_at_ends() {
         let mut s = FirstBootState::default();
         assert!(!s.back());
-        for _ in 0..5 {
+        for _ in 0..6 {
             assert!(s.advance());
         }
         assert_eq!(s.step, FirstBootStep::Done);
@@ -297,6 +346,42 @@ mod tests {
         assert!(toml.contains("theme = \"light\""));
         assert!(toml.contains("accent = \"#e85d26\""));
         assert!(s.apply_plan().iter().any(|l| l.contains("once")));
+    }
+
+    #[test]
+    fn locale_choices_cycle_fallback_and_flow_into_settings() {
+        let mut s = FirstBootState::default();
+        assert_eq!(s.language_choice().1, "en_US.UTF-8");
+        s.cycle_locale("language");
+        s.cycle_locale("keyboard");
+        s.cycle_locale("timezone");
+        s.cycle_locale("bogus"); // ignored, never panics
+        assert_eq!(s.language_choice().1, "en_GB.UTF-8");
+        assert_eq!(s.keyboard_choice().1, "gb");
+        assert_eq!(s.timezone_choice().1, "America/Chicago");
+        let toml = s.settings_toml();
+        assert!(toml.contains("[locale]"));
+        assert!(toml.contains("language = \"en_GB.UTF-8\""));
+        assert!(toml.contains("keyboard = \"gb\""));
+        assert!(toml.contains("timezone = \"America/Chicago\""));
+        assert!(s
+            .apply_plan()
+            .iter()
+            .any(|l| l.contains("system locale/keymap apply is not wired yet")));
+        // Wrap-around and out-of-range fallback.
+        s.language = crate::model::LANGUAGES.len() - 1;
+        s.cycle_locale("language");
+        assert_eq!(s.language, 0);
+        s.keyboard = 999;
+        assert_eq!(s.keyboard_choice().1, "us");
+        assert_eq!(
+            FirstBootStep::from_name("locale"),
+            Some(FirstBootStep::Locale)
+        );
+        assert_eq!(
+            FirstBootStep::from_name("Language & region"),
+            Some(FirstBootStep::Locale)
+        );
     }
 
     #[test]
