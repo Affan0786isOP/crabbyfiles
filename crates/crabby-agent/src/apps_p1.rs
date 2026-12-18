@@ -3603,6 +3603,21 @@ impl SemanticApp for PdfApp {
                 verb("page_text", false, &[("page", "integer", true)]),
                 verb("goto_page", true, &[("page", "integer", true)]),
                 verb(
+                    "add_highlight",
+                    true,
+                    &[
+                        ("page", "integer", true),
+                        ("x", "number", true),
+                        ("y", "number", true),
+                        ("w", "number", true),
+                        ("h", "number", true),
+                    ],
+                ),
+                verb("properties", false, &[]),
+                verb("list_links", false, &[]),
+                verb("follow_link", true, &[("index", "integer", true)]),
+                verb("goto_label", true, &[("label", "string", true)]),
+                verb(
                     "add_note",
                     true,
                     &[("page", "integer", true), ("text", "string", true)],
@@ -3613,20 +3628,7 @@ impl SemanticApp for PdfApp {
                 verb("extract_attachment", false, &[("index", "integer", true)]),
                 destructive("save_annotations", &[]),
             ],
-            vec![extra(
-                "pdf",
-                "add_highlight",
-                "Add a highlight annotation (facade method omitted from its catalog)",
-                true,
-                false,
-                &[
-                    ("page", "integer", true),
-                    ("x", "number", true),
-                    ("y", "number", true),
-                    ("w", "number", true),
-                    ("h", "number", true),
-                ],
-            )],
+            vec![],
         )
     }
     fn call(
@@ -3650,6 +3652,8 @@ impl SemanticApp for PdfApp {
                     ("summary", Json::s(&info.summary)),
                     ("searchable_pages", Json::Num(info.searchable_pages as f64)),
                     ("annotation_count", Json::Num(info.annotation_count as f64)),
+                    ("current_page_label", Json::s(&info.current_page_label)),
+                    ("link_count", Json::Num(info.link_count as f64)),
                 ]))
             }
             "search" => {
@@ -3810,6 +3814,74 @@ impl SemanticApp for PdfApp {
                     Err(_) => pairs.push(("hex", Json::s(hex_encode(&bytes)))),
                 }
                 ok_read(Json::obj(pairs))
+            }
+            "properties" => {
+                let p = self.api.properties().map_err(classify)?;
+                let opt = |v: &Option<String>| v.as_ref().map(Json::s).unwrap_or(Json::Null);
+                ok_read(Json::obj(vec![
+                    ("title", opt(&p.title)),
+                    ("author", opt(&p.author)),
+                    ("subject", opt(&p.subject)),
+                    ("keywords", opt(&p.keywords)),
+                    ("creator", opt(&p.creator)),
+                    ("producer", opt(&p.producer)),
+                    ("creation_date", opt(&p.creation_date)),
+                    ("modification_date", opt(&p.modification_date)),
+                    ("language", opt(&p.language)),
+                    ("page_mode", opt(&p.page_mode)),
+                    (
+                        "xmp_title",
+                        opt(&p.xmp.as_ref().and_then(|x| x.title.clone())),
+                    ),
+                ]))
+            }
+            "list_links" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_links()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|l| {
+                        Json::obj(vec![
+                            ("index", Json::Num(l.index as f64)),
+                            ("page", Json::Num(l.page as f64)),
+                            ("page_label", Json::s(&l.page_label)),
+                            ("label", Json::s(&l.label)),
+                            ("followable", Json::Bool(l.followable)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("links", Json::Arr(items))]))
+            }
+            "follow_link" => {
+                let previous = self.api.view.page;
+                let page = self
+                    .api
+                    .follow_link(arg_u64(args, "index")? as usize, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("page", Json::Num(page as f64))]),
+                    format!("Return to page {previous}"),
+                    Json::obj(vec![
+                        ("op", Json::s("goto_page")),
+                        ("page", Json::Num(previous as f64)),
+                    ]),
+                )
+            }
+            "goto_label" => {
+                let previous = self.api.view.page;
+                let page = self
+                    .api
+                    .goto_label(arg_str(args, "label")?, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("page", Json::Num(page as f64))]),
+                    format!("Return to page {previous}"),
+                    Json::obj(vec![
+                        ("op", Json::s("goto_page")),
+                        ("page", Json::Num(previous as f64)),
+                    ]),
+                )
             }
             "save_annotations" => {
                 let path = self

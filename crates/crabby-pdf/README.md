@@ -39,10 +39,12 @@ exits, `CRABBY_PDF_DEMO=1` seeds annotations, fills the sample
 form and opens search, `CRABBY_PDF_DIALOG=forms|print|open`,
 `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`,
 `CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|linearized|layers|
-context|attachments` opens the object-stream/xref-stream,
+context|attachments|links` opens the object-stream/xref-stream,
 hybrid-reference, owner-restricted encrypted, linearized,
-layered, context-managed-layers, or embedded-attachments
-sample instead of the plain one;
+layered, context-managed-layers, embedded-attachments, or
+navigation (page labels/links/properties) sample instead
+of the plain one; `CRABBY_PDF_RENDER_STATE=links|properties`
+shows those states;
 `CRABBY_PDF_RENDER_STATE=attachments` opens the Files dialog.
 
 ## What works (P1)
@@ -142,6 +144,24 @@ sample instead of the plain one;
 - Layout extraction (`src/extract.rs`): positioned text runs
   (Tm/Td/Tf/Tc/Tw/Tz/TJ) grouped into lines/words in reading
   order, paragraph gaps, dehyphenation.
+- Navigation depth (Leap-2): `/PageLabels` ranges
+  (decimal/roman/alpha/prefix, e.g. front matter i, ii then
+  1, 2) drive the toolbar, outline, thumbnails, export
+  markers and semantics; named destinations resolve from
+  the `/Names /Dests` name tree and legacy `/Dests` dict
+  (outline items and links written as names work); link
+  annotations are drawn on the page, are Link-role Tab
+  stops, internal targets navigate, and URI/remote/script
+  targets are reported in the status line — never opened
+  or executed automatically.
+- Document properties (Document tools > Properties or
+  Ctrl+I): every Info field, catalog `/Lang`/`/PageMode`,
+  page-label range, link/destination counts, encryption,
+  and the XMP packet shown under its own heading so
+  producer claims keep their provenance.
+- Reading state persistence: recent files restore page,
+  zoom, view rotation and sidebar tab per document
+  (backward-compatible JSON).
 - Light / Dark / Glass themes (navy/crab/paper brand), opaque
   dialogs in every theme.
 
@@ -216,7 +236,12 @@ separate `can_read_text` grant and is audited (never logging
 the query, text, or note contents); annotation control with
 confirmation for delete/clear/save; attachment metadata is
 read-only, attachment bytes need `can_read_text` and are
-audited by index/size only. The PDF itself is never
+audited by index/size only. Leap-2 verbs: `properties`,
+`list_links`, `follow_link` (internal only; external
+refused + audited), `goto_label`; the bus adapter in
+`crates/crabby-agent` mirrors them. A host-reported
+unreadable sidecar is backed up before
+`save_annotations` writes, never clobbered. The PDF itself is never
 written — the only write is the host-configured annotation
 sidecar, saved atomically. Library facade only, not a network
 endpoint/MCP server, until a suite agent bus with caller

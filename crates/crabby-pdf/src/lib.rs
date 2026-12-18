@@ -86,7 +86,7 @@ pub mod search;
 pub mod sign;
 pub mod view;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, LinkInfo};
 pub use annotations::{
     backup_corrupt_sidecar, Annotation, AnnotationKind, AnnotationStore, EditHistory,
     HighlightColor, PageRect, MAX_ANNOTATIONS, MAX_RECTS_PER_ANNOTATION,
@@ -118,7 +118,9 @@ pub use password_prompt::{password_rejected, password_required, scrub_password, 
 pub use print::{booklet_sides, PageRange, PageSubset, PrintLayout, PrintSettings, SheetSide};
 pub use recent::{RecentEntry, RecentFiles};
 pub use scan::{
-    EmbeddedFile, OutlineItem, MAX_EMBEDDED_FILE_BYTES, MAX_EMBEDDED_TOTAL_BYTES, MAX_SCANNED_PAGES,
+    format_pdf_date, page_for_label, page_labels, DocumentProperties, EmbeddedFile, LinkAnnotation,
+    LinkTarget, OutlineItem, PageLabelRange, PageLabelStyle, XmpMetadata, MAX_EMBEDDED_FILE_BYTES,
+    MAX_EMBEDDED_TOTAL_BYTES, MAX_SCANNED_PAGES,
 };
 pub use search::{
     find_all, find_all_capped, match_rects, match_rects_capped, MatchRect, SearchHit,

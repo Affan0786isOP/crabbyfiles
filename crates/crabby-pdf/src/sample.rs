@@ -1389,6 +1389,144 @@ mod tests {
     }
 }
 
+/// Navigation sample (Leap-2): page labels (roman front
+/// matter, then decimal), named destinations (name tree +
+/// legacy `/Dests`), link annotations of every target kind
+/// Crabby distinguishes (internal named, URI, remote,
+/// script action, unresolved named), an outline item whose
+/// destination is a name, full Info metadata and an XMP
+/// packet. Synthetic and labelled as such; used by tests
+/// and `CRABBY_PDF_SAMPLE=links` screenshot QA.
+pub fn links_sample_pdf() -> Vec<u8> {
+    let mk_page = |heading: &str, lines: &[&str]| {
+        let mut blocks: Vec<(f32, f32, f32, &str)> = vec![(56.0, 640.0, 19.0, heading)];
+        for (i, line) in lines.iter().enumerate() {
+            blocks.push((56.0, 600.0 - 24.0 * i as f32, 13.0, line));
+        }
+        format!(
+            "0.07 0.13 0.24 rg 0 700 612 92 re f\n\
+             0.94 0.39 0.14 rg 0 692 612 8 re f\n\
+             BT /F1 24 Tf 1 1 1 rg 56 736 Td (Crabby PDF navigation) Tj ET\n\
+             {}",
+            text_block(&blocks)
+        )
+    };
+    let page1 = mk_page(
+        "Front matter (page i)",
+        &[
+            "Jump to the chapter (internal link below)",
+            "Visit crabbyfiles.com (web link)",
+            "Open the companion file (remote link)",
+            "Run a script (never executed)",
+            "Missing destination (unresolved)",
+        ],
+    );
+    let page2 = mk_page("Preface (page ii)", &["Roman labels for front matter."]);
+    let page3 = mk_page(
+        "Chapter one (page 1)",
+        &[
+            "Decimal numbering restarts here.",
+            "The internal link lands on this page.",
+        ],
+    );
+    let page4 = mk_page("Chapter two (page 2)", &["Last page."]);
+    let xmp = concat!(
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n",
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n",
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n",
+        "<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" ",
+        "xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\n",
+        "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Crabby Navigation Sample</rdf:li></rdf:Alt></dc:title>\n",
+        "<dc:creator><rdf:Seq><rdf:li>Crabby suite</rdf:li><rdf:li>Leap-2 QA</rdf:li></rdf:Seq></dc:creator>\n",
+        "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">Page labels, links and properties sample.</rdf:li></rdf:Alt></dc:description>\n",
+        "<pdf:Keywords>navigation; links; page labels</pdf:Keywords>\n",
+        "<pdf:Producer>crabby-pdf sample generator</pdf:Producer>\n",
+        "<xmp:CreateDate>2026-12-17T21:00:00-05:00</xmp:CreateDate>\n",
+        "<xmp:ModifyDate>2026-12-17T21:30:00-05:00</xmp:ModifyDate>\n",
+        "</rdf:Description></rdf:RDF></x:xmpmeta>\n",
+        "<?xpacket end=\"w\"?>"
+    );
+    // 1 catalog, 2 pages, 3-6 pages, 7-10 contents, 11 font,
+    // 12 info, 13 outlines, 14-15 outline items, 16-20 links,
+    // 21 XMP metadata stream.
+    let objects: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 13 0 R /PageMode /UseOutlines \
+         /Lang (en) /Metadata 21 0 R \
+         /PageLabels << /Nums [0 << /S /r >> 2 << /S /D /St 1 >>] >> \
+         /Names << /Dests << /Names [(chapter-one) [5 0 R /XYZ 0 792 0] \
+         (chapter-two) << /D [6 0 R /Fit] >>] >> >> \
+         /Dests << /preface [4 0 R /Fit] >> >>"
+            .into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F1 11 0 R >> >> /Contents 7 0 R \
+         /Annots [16 0 R 17 0 R 18 0 R 19 0 R 20 0 R] >>"
+            .into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F1 11 0 R >> >> /Contents 8 0 R >>"
+            .into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F1 11 0 R >> >> /Contents 9 0 R >>"
+            .into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F1 11 0 R >> >> /Contents 10 0 R >>"
+            .into(),
+        stream(&page1),
+        stream(&page2),
+        stream(&page3),
+        stream(&page4),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /Title (Crabby Navigation Sample) /Author (Crabby suite) \
+         /Subject (Page labels, links and properties) \
+         /Keywords (navigation, links, page labels) /Creator (crabby-pdf) \
+         /Producer (crabby-pdf sample generator) \
+         /CreationDate (D:20261217210000-05'00') \
+         /ModDate (D:20261217213000-05'00') /Trapped /False >>"
+            .into(),
+        "<< /Type /Outlines /First 14 0 R /Last 15 0 R /Count 2 >>".into(),
+        "<< /Title (Preface) /Parent 13 0 R /Next 15 0 R /Dest /preface >>".into(),
+        "<< /Title (Chapter one) /Parent 13 0 R /Prev 14 0 R /Dest (chapter-one) >>".into(),
+        // Link rects sit over the five lines on page 1
+        // (baseline 600 down by 24; PDF y = baseline).
+        "<< /Type /Annot /Subtype /Link /Rect [56 592 420 612] \
+         /Contents (Jump to chapter one) /Dest (chapter-one) >>"
+            .into(),
+        "<< /Type /Annot /Subtype /Link /Rect [56 568 420 588] \
+         /A << /S /URI /URI (https://crabbyfiles.com) >> >>"
+            .into(),
+        "<< /Type /Annot /Subtype /Link /Rect [56 544 420 564] \
+         /A << /S /GoToR /F (companion.pdf) /D [0 /Fit] >> >>"
+            .into(),
+        "<< /Type /Annot /Subtype /Link /Rect [56 520 420 540] \
+         /A << /S /JavaScript /JS (app.alert\\('hi'\\)) >> >>"
+            .into(),
+        "<< /Type /Annot /Subtype /Link /Rect [56 496 420 516] \
+         /Dest (no-such-place) >>"
+            .into(),
+        format!(
+            "<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{xmp}\nendstream",
+            xmp.len()
+        ),
+    ];
+    let mut pdf = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
+    }
+    let xref = pdf.len();
+    pdf.push_str(&format!("xref\n0 {}\n", objects.len() + 1));
+    pdf.push_str("0000000000 65535 f \n");
+    for off in &offsets {
+        pdf.push_str(&format!("{off:010} 00000 n \n"));
+    }
+    pdf.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R /Info 12 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    pdf.into_bytes()
+}
+
 /// One-page PDF with embedded-file attachments: a
 /// FlateDecode text file and a raw CSV in the catalog
 /// `/Names /EmbeddedFiles` name tree (one entry nested in a

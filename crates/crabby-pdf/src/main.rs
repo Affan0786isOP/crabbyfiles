@@ -11,7 +11,8 @@
 //! Ctrl+plus/minus/0 zoom, Ctrl+P print setup, Ctrl+S save
 //! annotations sidecar, Ctrl+B bake annotations into a copy of
 //! the PDF (<name>.annotated.pdf, original untouched),
-//! Ctrl+Z / Ctrl+Y annotation undo/redo, Ctrl+H/U/K/T
+//! Ctrl+Z / Ctrl+Y annotation undo/redo, Ctrl+I document
+//! properties, Ctrl+H/U/K/T
 //! highlight/underline/strikeout/free-text tools (also in the
 //! Notes tab tool row), R rotate, Ctrl+L
 //! Layers tab (Tab traverses controls incl. sidebar tabs;
@@ -25,8 +26,15 @@
 //! default configuration and any alternate /Configs
 //! configurations). The sidebar
 //! Document tools card wires Forms (fill, save filled copy +
-//! XFDF export), text
-//! and notes export, rotate and undo/redo.
+//! XFDF export), Files, Properties (Info/XMP metadata, page
+//! labels, link counts), text
+//! and notes export, rotate and undo/redo. Link annotations
+//! are drawn on the page and are Tab stops with the Link
+//! role: internal destinations navigate, URI/remote/action
+//! targets are reported in the status line and never opened
+//! or executed. Page numbers honour /PageLabels everywhere
+//! (toolbar, outline, thumbnails, semantics). Recent files
+//! restore page, zoom, rotation and sidebar tab.
 //! Keyboard / assistive tech (issue #9): Tab and Shift+Tab move
 //! through every control (toolbar, sidebar tabs, the visible
 //! outline/page/annotation rows as roving groups, document
@@ -59,14 +67,15 @@
 //! the real prompt shows, with a dummy masked value / a real
 //! rejected attempt, for screenshot QA only);
 //! CRABBY_PDF_RENDER_STATE=demo|forms|print|print-setup|open|
-//! password|password-error|search-no-matches|notes|attachments
+//! password|password-error|search-no-matches|notes|attachments|
+//! links|properties
 //! selects a
 //! screenshot-QA state through `apply_render_state` (unknown
 //! names are inert);
 //! CRABBY_PDF_THEME=light|dark|glass;
 //! CRABBY_PDF_RENDER_STATE=a11y-focus renders the keyboard-
 //! focus state for screenshots;
-//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized|layers|context|outline|attachments
+//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized|layers|context|outline|attachments|links
 //! opens the object-stream/xref-stream, hybrid-reference
 //! (table + /XRefStm stream), owner-restricted encrypted,
 //! password-protected (prompt), linearized, layered
@@ -258,6 +267,7 @@ enum Dialog {
     OpenRecent,
     Forms,
     Attachments,
+    Properties,
 }
 
 /// Sidebar Document-tools actions (backend features that have
@@ -266,6 +276,7 @@ enum Dialog {
 enum ToolAction {
     Forms,
     Files,
+    Properties,
     ExportText,
     ExportNotes,
     Rotate,
@@ -398,6 +409,10 @@ struct App {
     /// to apply once its control registers next frame.
     return_focus: Option<String>,
     pending_focus: Option<String>,
+    /// Reading state captured from the recent entry during
+    /// open, applied once the fresh ViewState exists.
+    restored_zoom: Option<ZoomMode>,
+    restored_rotation: u16,
 }
 
 fn now_unix() -> u64 {
@@ -466,6 +481,8 @@ impl App {
             a11y_shared: ui::A11yShared::new(),
             return_focus: None,
             pending_focus: None,
+            restored_zoom: None,
+            restored_rotation: 0,
         }
     }
 
@@ -493,6 +510,18 @@ impl App {
             }
             if let Some(entry) = self.recent.entries.iter().find(|e| &e.path == path) {
                 start_page = entry.last_page.min(page_count.saturating_sub(1));
+                if let Some(zoom) = entry.zoom {
+                    self.restored_zoom = Some(zoom);
+                }
+                self.restored_rotation = entry.rotation;
+                if let Some(tab) = &entry.tab {
+                    self.tab = match tab.as_str() {
+                        "pages" => SidebarTab::Pages,
+                        "notes" => SidebarTab::Notes,
+                        "layers" => SidebarTab::Layers,
+                        _ => SidebarTab::Outline,
+                    };
+                }
             }
             self.recent
                 .record(path.clone(), doc.title.clone(), start_page, now_unix());
@@ -500,6 +529,11 @@ impl App {
         }
         self.doc = doc;
         self.view = ViewState::new(page_count);
+        if let Some(zoom) = self.restored_zoom.take() {
+            self.view.zoom = zoom;
+        }
+        self.view.rotation = self.restored_rotation % 360;
+        self.restored_rotation = 0;
         self.view.goto(start_page);
         self.thumbs = (0..page_count).map(|_| None).collect();
         self.page_cache = None;
@@ -665,9 +699,65 @@ impl App {
 
     fn goto_page(&mut self, page: usize) {
         if self.view.goto(page) {
-            if let Some(path) = self.doc.path.clone() {
-                self.recent.set_last_page(&path, self.view.page);
-                let _ = self.recent.save(&default_recent_path());
+            self.persist_reading_state();
+        }
+    }
+
+    /// Remember page + zoom + rotation + sidebar tab for
+    /// this file (recent-files JSON), so reopening restores
+    /// the reading state, not just the page.
+    fn persist_reading_state(&mut self) {
+        if let Some(path) = self.doc.path.clone() {
+            self.recent.set_last_page(&path, self.view.page);
+            let tab = match self.tab {
+                SidebarTab::Outline => "outline",
+                SidebarTab::Pages => "pages",
+                SidebarTab::Notes => "notes",
+                SidebarTab::Layers => "layers",
+            };
+            self.recent.set_reading_state(
+                &path,
+                self.view.zoom,
+                self.view.rotation,
+                Some(tab.into()),
+            );
+            let _ = self.recent.save(&default_recent_path());
+        }
+    }
+
+    /// Toolbar/status page text honouring `/PageLabels`:
+    /// "Page iii of 4" (physical count stays visible).
+    fn page_display_label(&self) -> String {
+        if self.doc.page_count() == 0 {
+            return "No pages".into();
+        }
+        format!(
+            "{} {} of {}",
+            crabby_pdf::tr_chrome(self.locale, "page"),
+            self.doc.page_label(self.view.page),
+            self.doc.page_count()
+        )
+    }
+
+    /// Follow a link annotation by index. Internal targets
+    /// navigate; external/action targets are shown in the
+    /// status line and never opened or executed.
+    fn follow_link(&mut self, index: usize) {
+        let labels = self.doc.page_labels();
+        let Some(link) = self.doc.links().get(index).cloned() else {
+            return;
+        };
+        match &link.target {
+            crabby_pdf::LinkTarget::Page(page) => {
+                let page = *page;
+                self.goto_page(page);
+                self.status = format!("Link to {}", link.target.describe(&labels));
+            }
+            crabby_pdf::LinkTarget::Uri(uri) => {
+                self.status = format!("Web link (not opened automatically): {uri}");
+            }
+            other => {
+                self.status = format!("Link: {}", other.describe(&labels));
             }
         }
     }
@@ -2006,7 +2096,7 @@ fn outline_semantics(app: &App) -> Vec<(Rect, String, suite::HitMeta)> {
                 ""
             };
             let dest = match row.page {
-                Some(page) => format!(", page {}", page + 1),
+                Some(page) => format!(", page {}", app.doc.page_label(page)),
                 None => ", no destination".to_string(),
             };
             let meta = suite::HitMeta::button(format!(
@@ -2116,7 +2206,7 @@ fn sidebar_tools(h: f32, app: &App) -> Vec<(Rect, ToolAction, String, bool, bool
     // (rect, action, label, enabled, active)
     let card_y = h - status_h() - 170.0;
     let bw = (SIDEBAR_W - 32.0) / 2.0;
-    let items: [(ToolAction, String, bool, bool); 7] = [
+    let items: [(ToolAction, String, bool, bool); 8] = [
         (
             ToolAction::Forms,
             if app.doc.has_form() {
@@ -2141,7 +2231,18 @@ fn sidebar_tools(h: f32, app: &App) -> Vec<(Rect, ToolAction, String, bool, bool
             true,
             app.dialog == Dialog::Attachments,
         ),
-        (ToolAction::ExportText, "Export text".into(), true, false),
+        (
+            ToolAction::Properties,
+            crabby_pdf::tr_chrome(app.locale, "properties").into(),
+            true,
+            app.dialog == Dialog::Properties,
+        ),
+        (
+            ToolAction::ExportText,
+            crabby_pdf::tr_chrome(app.locale, "export_text").into(),
+            true,
+            false,
+        ),
         (
             ToolAction::ExportNotes,
             "Notes .md".into(),
@@ -2150,19 +2251,23 @@ fn sidebar_tools(h: f32, app: &App) -> Vec<(Rect, ToolAction, String, bool, bool
         ),
         (
             ToolAction::Rotate,
-            format!("Rotate {}°", app.view.rotation),
+            format!(
+                "{} {}°",
+                crabby_pdf::tr_chrome(app.locale, "rotate"),
+                app.view.rotation
+            ),
             true,
             false,
         ),
         (
             ToolAction::Undo,
-            "Undo".into(),
+            crabby_pdf::tr_chrome(app.locale, "undo").into(),
             app.history.can_undo(),
             false,
         ),
         (
             ToolAction::Redo,
-            "Redo".into(),
+            crabby_pdf::tr_chrome(app.locale, "redo").into(),
             app.history.can_redo(),
             false,
         ),
@@ -2291,6 +2396,7 @@ fn tool_action_id(action: ToolAction) -> &'static str {
     match action {
         ToolAction::Forms => "tool:forms",
         ToolAction::Files => "tool:files",
+        ToolAction::Properties => "tool:properties",
         ToolAction::ExportText => "tool:export-text",
         ToolAction::ExportNotes => "tool:export-notes",
         ToolAction::Rotate => "tool:rotate",
@@ -2546,6 +2652,15 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
             );
             return;
         }
+        Dialog::Properties => {
+            let rect = properties_dialog_rect(w, h);
+            app.hits.push_semantic(
+                Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0),
+                "properties:close",
+                HitMeta::button("Close document properties").shortcut("Esc"),
+            );
+            return;
+        }
         Dialog::None => {}
     }
 
@@ -2619,7 +2734,9 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                 let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 32.0);
                 if visible(rect) {
                     let label = match item.page {
-                        Some(page) => format!("{}, page {}", item.title, page + 1),
+                        Some(page) => {
+                            format!("{}, page {}", item.title, app.doc.page_label(page))
+                        }
                         None => item.title.clone(),
                     };
                     app.hits.push_semantic(
@@ -2643,10 +2760,14 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                     app.hits.push_semantic(
                         card,
                         format!("page-thumb:{page}"),
-                        HitMeta::button(format!("Page {} of {}", page + 1, app.doc.page_count()))
-                            .role(ui::Role::ListItem)
-                            .group("Pages")
-                            .selected(page == app.view.page),
+                        HitMeta::button(format!(
+                            "Page {} of {}",
+                            app.doc.page_label(page),
+                            app.doc.page_count()
+                        ))
+                        .role(ui::Role::ListItem)
+                        .group("Pages")
+                        .selected(page == app.view.page),
                     );
                 }
                 y += 144.0;
@@ -2671,7 +2792,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                             "{}: {}, page {}",
                             item.kind.name(),
                             item.label(),
-                            item.page + 1
+                            app.doc.page_label(item.page)
                         ))
                         .role(ui::Role::ListItem)
                         .group("Annotations")
@@ -2706,12 +2827,30 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
         "page",
         HitMeta::button(format!(
             "Page {} of {}: {}",
-            app.view.page + 1,
+            app.doc.page_label(app.view.page),
             app.doc.page_count(),
             app.doc.title
         ))
         .role(ui::Role::Image),
     );
+    // Link annotations on this page: real Link-role stops
+    // after the page, topmost for pointer hit-testing.
+    {
+        let labels = app.doc.page_labels();
+        for (index, link) in app.doc.links().iter().enumerate() {
+            if link.page != app.view.page {
+                continue;
+            }
+            let rect = link_screen_rect(app, link, w, h);
+            app.hits.push_semantic(
+                rect,
+                format!("link:{index}"),
+                HitMeta::button(link.label(&labels))
+                    .role(ui::Role::Link)
+                    .group("Links"),
+            );
+        }
+    }
     // Search bar (after page so Tab reaches it last; opening
     // search moves focus into the field explicitly).
     if app.search_open {
@@ -2785,6 +2924,7 @@ fn modal_first_id(app: &App) -> Option<String> {
                 Some(format!("file:{}", app.attachment_selected))
             }
         }
+        Dialog::Properties => Some("properties:close".into()),
         Dialog::None => None,
     }
 }
@@ -2793,12 +2933,14 @@ fn handle_tool_action(app: &mut App, action: ToolAction) {
     match action {
         ToolAction::Forms => app.dialog = Dialog::Forms,
         ToolAction::Files => app.dialog = Dialog::Attachments,
+        ToolAction::Properties => app.dialog = Dialog::Properties,
         ToolAction::ExportText => app.export_text(),
         ToolAction::ExportNotes => app.export_notes(),
         ToolAction::Rotate => {
             app.view.rotate_clockwise();
             app.page_cache = None;
             app.status = format!("View rotated to {} degrees", app.view.rotation);
+            app.persist_reading_state();
         }
         ToolAction::Undo => app.undo_annotations(),
         ToolAction::Redo => app.redo_annotations(),
@@ -2845,7 +2987,9 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
             app.status.clear();
             app.open_document(Document::sample());
         }
-        "recent:close" | "forms:close" | "files:close" => app.dialog = Dialog::None,
+        "recent:close" | "forms:close" | "files:close" | "properties:close" => {
+            app.dialog = Dialog::None
+        }
         "search:case" => {
             app.search_options.case_sensitive = !app.search_options.case_sensitive;
             app.run_search();
@@ -2887,6 +3031,7 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
             } else if let Some(action) = [
                 ToolAction::Forms,
                 ToolAction::Files,
+                ToolAction::Properties,
                 ToolAction::ExportText,
                 ToolAction::ExportNotes,
                 ToolAction::Rotate,
@@ -2905,6 +3050,7 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
                     _ => SidebarTab::Outline,
                 };
                 app.sidebar_scroll = 0.0;
+                app.persist_reading_state();
             } else if let Some(rest) = id.strip_prefix("outline:") {
                 if let Ok(i) = rest.parse::<usize>() {
                     let mut flat = Vec::new();
@@ -2935,6 +3081,10 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
                         app.dialog = Dialog::None;
                         app.open_path(path);
                     }
+                }
+            } else if let Some(rest) = id.strip_prefix("link:") {
+                if let Ok(index) = rest.parse::<usize>() {
+                    app.follow_link(index);
                 }
             } else if id.starts_with("layer-") {
                 activate_layer_id(app, id);
@@ -3213,7 +3363,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     text.draw_centered(
         &mut p,
-        &app.view.page_label(),
+        &app.page_display_label(),
         page_label_rect(),
         13.0,
         Color::WHITE,
@@ -3286,6 +3436,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Dialog::OpenRecent => draw_recent_dialog(app, text, &mut p, w, h),
         Dialog::Forms => draw_forms_dialog(app, text, &mut p, w, h),
         Dialog::Attachments => draw_attachments_dialog(app, text, &mut p, w, h),
+        Dialog::Properties => draw_properties_dialog(app, text, &mut p, w, h),
         Dialog::None => {}
     }
     if app.prompt.is_some() {
@@ -3626,7 +3777,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                     t.text,
                 );
                 if let Some(page) = item.page {
-                    let num = format!("{}", page + 1);
+                    let num = app.doc.page_label(page);
                     let nw = text.width(&num, 12.0);
                     text.draw(
                         p,
@@ -3668,7 +3819,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                     }
                     text.draw_centered(
                         p,
-                        &format!("Page {}", page + 1),
+                        &format!("Page {}", app.doc.page_label(page)),
                         Rect::new(card.x(), card.bottom() - 26.0, card.width(), 20.0),
                         12.0,
                         t.text_muted,
@@ -3712,7 +3863,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                 text.draw(p, &label, rect.x() + 28.0, rect.y() + 20.0, 13.0, t.text);
                 text.draw(
                     p,
-                    &format!("{kind_label} - page {}", item.page + 1),
+                    &format!("{kind_label} - page {}", app.doc.page_label(item.page)),
                     rect.x() + 28.0,
                     rect.y() + 38.0,
                     11.5,
@@ -4174,6 +4325,27 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark:
                 );
             }
         }
+    }
+
+    // Link annotations: subtle blue underline + border so
+    // clickable areas are discoverable without covering the
+    // producer's own styling; hover strengthens it.
+    for link in app.doc.links_on_page(app.view.page) {
+        let screen = link_screen_rect(app, link, w, h);
+        let hovered = screen.contains(app.hover);
+        if hovered {
+            p.fill_rect(screen, Color::rgba(0x2f, 0x6f, 0xed, 36));
+        }
+        p.border(
+            screen,
+            2.0,
+            if hovered { 1.6 } else { 1.0 },
+            Color::rgba(0x2f, 0x6f, 0xed, if hovered { 230 } else { 150 }),
+        );
+        p.fill_rect(
+            Rect::new(screen.x(), screen.bottom() - 2.0, screen.width(), 2.0),
+            Color::rgba(0x2f, 0x6f, 0xed, 200),
+        );
     }
 
     // Search match rectangles on this page: all matches
@@ -4970,6 +5142,150 @@ fn draw_attachments_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f
     button(p, text, &t, close, "Close", true, false, app.hover);
 }
 
+/// Screen rect for a link annotation on the current page
+/// (PDF bottom-left rect -> top-left page rect -> rotated
+/// display rect). Shared by drawing, pointer and semantics.
+fn link_screen_rect(app: &App, link: &crabby_pdf::LinkAnnotation, w: f32, h: f32) -> Rect {
+    let (disp, scale, (pw, ph)) = page_display(app, w, h);
+    let page_rect = PageRect::new(
+        link.rect[0],
+        ph - link.rect[3],
+        (link.rect[2] - link.rect[0]).max(0.0),
+        (link.rect[3] - link.rect[1]).max(0.0),
+    );
+    let rr = rotate_rect(page_rect, pw, ph, app.view.rotation);
+    Rect::new(
+        disp.x() + rr.x * scale,
+        disp.y() + rr.y * scale,
+        (rr.w * scale).max(6.0),
+        (rr.h * scale).max(6.0),
+    )
+}
+
+fn properties_dialog_rect(w: f32, h: f32) -> Rect {
+    Rect::new(
+        (w - 560.0) / 2.0,
+        ((h - 640.0) / 2.0).max(12.0),
+        560.0,
+        640.0_f32.min(h - 24.0),
+    )
+}
+
+/// Document properties dialog: Info dictionary, catalog
+/// facts and the XMP packet, each labelled with its source
+/// so conflicting producer claims stay visible instead of
+/// being silently merged. Missing values are omitted, never
+/// invented. Opaque in every theme (dialog_frame).
+fn draw_properties_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme.clone();
+    let title = crabby_pdf::tr_chrome(app.locale, "properties");
+    let frame = properties_dialog_rect(w, h);
+    let rect = dialog_frame(app, text, p, w, h, frame.width(), frame.height(), title);
+    let x = rect.x() + 22.0;
+    let label_w = 150.0;
+    let mut y = rect.y() + 66.0;
+    let mut row = |p: &mut Painter, label: &str, value: &str| {
+        if y > rect.bottom() - 84.0 {
+            return;
+        }
+        text.draw(p, label, x, y + 14.0, 12.5, t.text_muted);
+        let shown = text.fit(value, 12.5, rect.width() - 44.0 - label_w);
+        text.draw(p, &shown, x + label_w, y + 14.0, 12.5, t.text);
+        y += 22.0;
+    };
+    let props = app.doc.properties().clone();
+    let tr = |key: &'static str| crabby_pdf::tr_chrome(app.locale, key);
+    row(p, tr("title"), &app.doc.title);
+    if let Some(v) = &props.author {
+        row(p, tr("author"), v);
+    }
+    if let Some(v) = &props.subject {
+        row(p, tr("subject"), v);
+    }
+    if let Some(v) = &props.keywords {
+        row(p, tr("keywords"), v);
+    }
+    if let Some(v) = &props.creator {
+        row(p, tr("creator"), v);
+    }
+    if let Some(v) = &props.producer {
+        row(p, tr("producer"), v);
+    }
+    if let Some(v) = &props.creation_date {
+        row(p, tr("created"), v);
+    }
+    if let Some(v) = &props.modification_date {
+        row(p, tr("modified"), v);
+    }
+    if let Some(v) = &props.language {
+        row(p, tr("language"), v);
+    }
+    row(p, tr("format"), &format!("PDF {}", app.doc.version));
+    row(
+        p,
+        tr("pages"),
+        &format!(
+            "{} ({} .. {})",
+            app.doc.page_count(),
+            app.doc.page_label(0),
+            app.doc.page_label(app.doc.page_count().saturating_sub(1))
+        ),
+    );
+    row(
+        p,
+        tr("file_size"),
+        &crabby_pdf::document::human_size(app.doc.file_size),
+    );
+    row(
+        p,
+        tr("links"),
+        &format!(
+            "{} ({} named destination(s))",
+            app.doc.links().len(),
+            app.doc.named_destinations().len()
+        ),
+    );
+    if let Some(enc) = &app.doc.encryption {
+        row(p, "Encryption", &enc.label());
+    }
+    if let Some(xmp) = &props.xmp {
+        row(p, "", "");
+        row(p, "XMP", "");
+        if let Some(v) = &xmp.title {
+            row(p, tr("title"), v);
+        }
+        if !xmp.creators.is_empty() {
+            row(p, tr("creator"), &xmp.creators.join(", "));
+        }
+        if let Some(v) = &xmp.description {
+            row(p, tr("subject"), v);
+        }
+        if let Some(v) = &xmp.keywords {
+            row(p, tr("keywords"), v);
+        }
+        if let Some(v) = &xmp.producer {
+            row(p, tr("producer"), v);
+        }
+        if let Some(v) = &xmp.create_date {
+            row(p, tr("created"), v);
+        }
+        if let Some(v) = &xmp.modify_date {
+            row(p, tr("modified"), v);
+        }
+    }
+    let close = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
+    button(
+        p,
+        text,
+        &t,
+        close,
+        crabby_pdf::tr_chrome(app.locale, "close"),
+        true,
+        false,
+        app.hover,
+    );
+}
+
 fn attachments_dialog_click(app: &mut App, pt: Point, w: f32, h: f32) {
     let rect = attachments_dialog_rect(app, w, h);
     let close = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
@@ -5035,6 +5351,12 @@ fn handle_action(app: &mut App, action: Action, w: f32, h: f32) {
         Action::Bake => app.bake_annotations(),
         Action::Print => app.dialog = Dialog::Print,
         Action::ThemeCycle => app.cycle_theme(),
+    }
+    if matches!(
+        action,
+        Action::ZoomIn | Action::ZoomOut | Action::FitPage | Action::FitWidth
+    ) {
+        app.persist_reading_state();
     }
     app.sync_layer_zoom(w, h);
 }
@@ -5142,6 +5464,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             attachments_dialog_click(app, pt, w, h);
             return;
         }
+        Dialog::Properties => {
+            let rect = properties_dialog_rect(w, h);
+            let close = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
+            if close.contains(pt) {
+                app.dialog = Dialog::None;
+            }
+            return;
+        }
         Dialog::None => {}
     }
 
@@ -5188,6 +5518,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             match action {
                 ToolAction::Forms => app.dialog = Dialog::Forms,
                 ToolAction::Files => app.dialog = Dialog::Attachments,
+                ToolAction::Properties => app.dialog = Dialog::Properties,
                 ToolAction::ExportText => app.export_text(),
                 ToolAction::ExportNotes => app.export_notes(),
                 ToolAction::Rotate => {
@@ -5603,6 +5934,33 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
             app.dialog = Dialog::None;
             true
         }
+        Some("properties") => {
+            if app.doc.links().is_empty() {
+                app.open_bytes_named(
+                    "links-sample.pdf".into(),
+                    crabby_pdf::sample::links_sample_pdf(),
+                );
+            }
+            app.dialog = Dialog::Properties;
+            app.search_open = false;
+            true
+        }
+        Some("links") => {
+            if app.doc.links().is_empty() {
+                app.open_bytes_named(
+                    "links-sample.pdf".into(),
+                    crabby_pdf::sample::links_sample_pdf(),
+                );
+            }
+            app.dialog = Dialog::None;
+            app.search_open = false;
+            app.goto_page(0);
+            app.status = format!(
+                "{} link(s) on this document - Tab reaches them, Enter follows",
+                app.doc.links().len()
+            );
+            true
+        }
         Some("notes") => {
             app.seed_annotations();
             app.tab = SidebarTab::Notes;
@@ -5690,6 +6048,7 @@ fn main() {
                 "outline-sample.pdf",
                 crabby_pdf::sample::outline_sample_pdf(),
             )),
+            Ok("links") => Some(("links-sample.pdf", crabby_pdf::sample::links_sample_pdf())),
             _ => None,
         };
         if let Some((name, bytes)) = sample {
@@ -6390,7 +6749,7 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
             }
             return;
         }
-        Dialog::Attachments => {
+        Dialog::Attachments | Dialog::Properties => {
             match key {
                 Key::Escape => app.dialog = Dialog::None,
                 Key::Tab
@@ -6422,6 +6781,7 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
                 app.pending_focus = Some("search-field".into());
             }
             Key::Char(c) if c.eq_ignore_ascii_case(&'p') => app.dialog = Dialog::Print,
+            Key::Char(c) if c.eq_ignore_ascii_case(&'i') => app.dialog = Dialog::Properties,
             Key::Char(c) if c.eq_ignore_ascii_case(&'l') => {
                 app.tab = SidebarTab::Layers;
                 app.sidebar_scroll = 0.0;
@@ -7845,6 +8205,84 @@ mod gui_wiring_tests {
             .filter(|p| p.to_string_lossy().contains(".corrupt-"))
             .collect();
         assert_eq!(backups2.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn links_follow_internal_report_external_and_carry_link_role() {
+        let mut app = app();
+        app.open_bytes_named(
+            "links-sample.pdf".into(),
+            crabby_pdf::sample::links_sample_pdf(),
+        );
+        assert_eq!(app.page_display_label(), "Page i of 4");
+        warm(&mut app);
+        let link = meta(&app, "link:0");
+        assert_eq!(link.role, ui::Role::Link);
+        assert!(link.label.contains("Jump to chapter one"), "{}", link.label);
+        // Pointer path: click centre of the internal link.
+        let rect = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "link:0")
+            .map(|(r, _, _)| r)
+            .unwrap();
+        click(&mut app, rect.center().x, rect.center().y, 1280.0, 800.0);
+        assert_eq!(app.view.page, 2, "internal link navigates");
+        assert_eq!(app.page_display_label(), "Page 1 of 4");
+        // External/script links report, never navigate/open.
+        app.goto_page(0);
+        app.follow_link(1);
+        assert_eq!(app.view.page, 0);
+        assert!(
+            app.status.contains("not opened automatically"),
+            "{}",
+            app.status
+        );
+        app.follow_link(3);
+        assert!(app.status.contains("JavaScript"), "{}", app.status);
+        app.follow_link(4);
+        assert!(app.status.contains("no-such-place"), "{}", app.status);
+    }
+
+    #[test]
+    fn properties_dialog_is_modal_and_ctrl_i_opens_it() {
+        let mut app = app();
+        app.open_bytes_named(
+            "links-sample.pdf".into(),
+            crabby_pdf::sample::links_sample_pdf(),
+        );
+        handle_key(&mut app, Key::Char('i'), true, false, false, 1280.0, 800.0);
+        assert!(matches!(app.dialog, Dialog::Properties));
+        warm(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert_eq!(ids, ["properties:close"]);
+        handle_key(&mut app, Key::Escape, false, false, false, 1280.0, 800.0);
+        assert!(matches!(app.dialog, Dialog::None));
+        // Tools card carries Properties too.
+        let labels: Vec<String> = sidebar_tools(800.0, &app)
+            .iter()
+            .map(|(_, _, label, _, _)| label.clone())
+            .collect();
+        assert!(labels.iter().any(|l| l == "Properties"), "{labels:?}");
+    }
+
+    #[test]
+    fn reading_state_restores_on_reopen() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-reading-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("links.pdf");
+        std::fs::write(&pdf, crabby_pdf::sample::links_sample_pdf()).unwrap();
+        let mut app = app();
+        app.recent.record(pdf.clone(), "Links".into(), 1, 10);
+        app.recent
+            .set_reading_state(&pdf, ZoomMode::Custom(1.5), 90, Some("notes".into()));
+        app.open_path(pdf.clone());
+        assert_eq!(app.view.page, 1);
+        assert_eq!(app.view.zoom, ZoomMode::Custom(1.5));
+        assert_eq!(app.view.rotation, 90);
+        assert!(matches!(app.tab, SidebarTab::Notes));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

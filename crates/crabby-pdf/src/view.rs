@@ -13,6 +13,27 @@ pub enum ZoomMode {
 }
 
 impl ZoomMode {
+    /// Stable persistence encoding (recent-files JSON).
+    pub fn encode(&self) -> String {
+        match self {
+            ZoomMode::FitPage => "fit-page".into(),
+            ZoomMode::FitWidth => "fit-width".into(),
+            ZoomMode::ActualSize => "actual".into(),
+            ZoomMode::Custom(s) => format!("custom:{s}"),
+        }
+    }
+    pub fn decode(s: &str) -> Option<ZoomMode> {
+        match s {
+            "fit-page" => Some(ZoomMode::FitPage),
+            "fit-width" => Some(ZoomMode::FitWidth),
+            "actual" => Some(ZoomMode::ActualSize),
+            other => other
+                .strip_prefix("custom:")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| ZoomMode::Custom(v.clamp(MIN_SCALE, MAX_SCALE))),
+        }
+    }
     pub fn label(&self) -> String {
         match self {
             ZoomMode::FitPage => "Fit page".into(),
