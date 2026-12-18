@@ -46,6 +46,7 @@
 //! unverified, however green the unit tests are.
 
 pub mod protocol;
+pub mod sasl;
 pub use protocol::{
     apply_mailbox_events, attachment_refetch_blocker, compact_uid_set, drain_queue,
     format_imap_internal_date, imap_label, is_valid_smtp_address, needs_smtputf8, parse_imap_label,
@@ -61,6 +62,7 @@ pub use protocol::{
     SmtpReceipt, SmtpSendOptions, SyncReport, Transport, IDLE_REISSUE_SECS,
     MAX_REFETCH_ATTACHMENT_BYTES,
 };
+pub use sasl::SaslMechanism;
 
 pub mod keychain;
 pub mod oauth;

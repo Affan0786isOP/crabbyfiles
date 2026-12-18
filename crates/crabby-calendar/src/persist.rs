@@ -148,6 +148,11 @@ pub struct CalDavMeta {
     pub last_error: String,
     /// Serialized `SyncSession` (ETags, dirty flags, token).
     pub sync_session: String,
+    /// Leap-19: HTTP auth mode (`auto`/`basic`/`digest`/
+    /// `bearer`, see `crate::dav_auth::AuthMode`). Empty in
+    /// stores written before it existed = auto. The secret
+    /// itself is still never persisted.
+    pub auth_mode: String,
 }
 
 /// Store-level settings persisted alongside calendars/events:
@@ -263,6 +268,9 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
                 "meta-caldav-session\t{}\n",
                 escape(&c.sync_session)
             ));
+        }
+        if !c.auth_mode.is_empty() && c.auth_mode != "auto" {
+            out.push_str(&format!("meta-caldav-auth\t{}\n", escape(&c.auth_mode)));
         }
     }
     // VTIMEZONE definitions once per TZID (events and absolute
@@ -566,7 +574,15 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     },
                     last_error: unescape(fields[7]).map_err(&at)?,
                     sync_session: String::new(),
+                    auth_mode: String::new(),
                 });
+            }
+            "meta-caldav-auth" if fields.len() == 2 => {
+                let mode = unescape(fields[1]).map_err(&at)?;
+                match &mut meta.caldav {
+                    Some(c) => c.auth_mode = mode,
+                    None => return Err(at(fmt_err("caldav auth record without caldav config"))),
+                }
             }
             "meta-caldav-session" if fields.len() == 2 => {
                 let session = unescape(fields[1]).map_err(&at)?;
@@ -1528,6 +1544,7 @@ mod tests {
                 last_sync_unix: Some(1_797_422_400),
                 last_error: String::new(),
                 sync_session: "crabby-caldav-sync\tv1\nfailures\t0\n".into(),
+                auth_mode: "digest".into(),
             }),
             availability_ics: "BEGIN:VAVAILABILITY\r\nUID:a1\r\nEND:VAVAILABILITY\r\n".into(),
         };

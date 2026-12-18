@@ -76,10 +76,22 @@
 //! the STATUS return option degrades to the SPECIAL-USE /
 //! plain forms above, and `status()` issues the base
 //! RFC 3501 `STATUS` command for one folder on demand. SASL
-//! XOAUTH2 is implemented for IMAP and SMTP and driven by the
-//! OAuth2 flow in `crate::oauth` (docs/CRABBY_MAIL_OAUTH.md),
+//! XOAUTH2 and OAUTHBEARER (RFC 7628, preferred when both are
+//! advertised) are implemented for IMAP and SMTP and driven by
+//! the OAuth2 flow in `crate::oauth` (docs/CRABBY_MAIL_OAUTH.md),
 //! which completes with a configured client id until Crabby
-//! registers its own.
+//! registers its own. Password sign-in negotiates too: LOGIN
+//! normally, but `AUTHENTICATE PLAIN` / `CRAM-MD5` (RFC 2195)
+//! when the server advertises `LOGINDISABLED` with those
+//! mechanisms, and SMTP falls back to CRAM-MD5 when it is the
+//! only mechanism offered. SASL initial responses are sent
+//! inline only when the server advertises SASL-IR (RFC 4959);
+//! otherwise the challenge round-trip is spoken, which strict
+//! servers require. After sign-in, `ENABLE UTF8=ACCEPT`
+//! (RFC 6855) is turned on when advertised, and APPEND of a
+//! non-ASCII message then uses the `UTF8 (~{n} ...)` literal8
+//! form instead of depending on the server accepting raw 8bit
+//! in a plain literal.
 //!
 //! SMTP submission uses PIPELINING (RFC 2920: `MAIL FROM` +
 //! all `RCPT TO` in one flush, replies read in order, a failed
@@ -114,14 +126,14 @@
 //! local-parts are not accepted, internationalized domain
 //! names are sent as U-labels (no IDNA/punycode conversion —
 //! the receiving server must handle them, which is exactly
-//! what SMTPUTF8 negotiation establishes), and a UTF-8
-//! message appended to Sent/Drafts over IMAP still depends on
-//! the server's `UTF8=ACCEPT` (RFC 6855), which is not
-//! negotiated. QRESYNC seq-match-data is never sent (the
+//! what SMTPUTF8 negotiation establishes). QRESYNC
+//! seq-match-data is never sent (the
 //! known-UIDs form is used; omitted when it would exceed the
 //! UID-set cap, in which case the server reports every
-//! expunge since the modseq), no SASL-IR,
-//! no CRAM-MD5, and TLS is the foundation TLS
+//! expunge since the modseq), no GSSAPI/SCRAM (PLAIN and
+//! CRAM-MD5 cover the password servers seen in the wild; SCRAM
+//! needs server-side stored keys few mail servers offer), and
+//! TLS is the foundation TLS
 //! 1.3-only client (servers requiring TLS 1.2 will fail the
 //! handshake). Account setup and the credential source
 //! (session/env/OS-keychain/OAuth) live in `crate::wiring`;
@@ -201,7 +213,8 @@ impl Drop for Secret {
 }
 
 /// How a connect authenticates: a password / app password, or
-/// an OAuth2 access token presented via SASL XOAUTH2. Both are
+/// an OAuth2 access token presented via SASL OAUTHBEARER /
+/// XOAUTH2 (negotiated per connection). Both are
 /// `Secret`s (redacted, zero-on-drop, refused on plaintext by
 /// the protocol methods); the distinction is only which SASL
 /// mechanism is spoken.
@@ -228,23 +241,25 @@ impl AuthCredential {
     pub fn kind_label(&self) -> &'static str {
         match self {
             AuthCredential::Password(_) => "password",
-            AuthCredential::XOAuth2(_) => "OAuth (XOAUTH2)",
+            AuthCredential::XOAuth2(_) => "OAuth token",
         }
     }
-    /// Authenticate an IMAP client (LOGIN or AUTHENTICATE
-    /// XOAUTH2, per credential kind).
+    /// Authenticate an IMAP client, negotiating the mechanism
+    /// the server actually offers (LOGIN / AUTHENTICATE PLAIN /
+    /// CRAM-MD5 for passwords, OAUTHBEARER / XOAUTH2 for
+    /// tokens).
     pub fn authenticate_imap<T: Transport>(
         &self,
         client: &mut ImapClient<T>,
         username: &str,
     ) -> MailResult<()> {
         match self {
-            AuthCredential::Password(secret) => client.login(username, secret),
-            AuthCredential::XOAuth2(token) => client.authenticate_xoauth2(username, token),
+            AuthCredential::Password(secret) => client.authenticate_password(username, secret),
+            AuthCredential::XOAuth2(token) => client.authenticate_token(username, token),
         }
     }
-    /// Authenticate an SMTP client (AUTH PLAIN/LOGIN or AUTH
-    /// XOAUTH2, per credential kind).
+    /// Authenticate an SMTP client, negotiating the mechanism
+    /// the server actually offers.
     pub fn authenticate_smtp<T: Transport>(
         &self,
         client: &mut SmtpClient<T>,
@@ -252,7 +267,7 @@ impl AuthCredential {
     ) -> MailResult<()> {
         match self {
             AuthCredential::Password(secret) => client.authenticate(username, secret),
-            AuthCredential::XOAuth2(token) => client.authenticate_xoauth2(username, token),
+            AuthCredential::XOAuth2(token) => client.authenticate_token(username, token),
         }
     }
 }
@@ -1169,6 +1184,12 @@ pub struct ImapClient<T: Transport> {
     /// do not re-ask for every folder (SELECT (CONDSTORE)
     /// remains the per-folder fallback).
     condstore_enable_refused: bool,
+    /// Mechanism that actually signed this connection in
+    /// (negotiation result, for status/diagnostics).
+    last_auth_mechanism: Option<crate::sasl::SaslMechanism>,
+    /// Endpoint identity for OAUTHBEARER host/port pairs.
+    peer_host: Option<String>,
+    peer_port: Option<u16>,
 }
 
 impl ImapClient<RealTransport> {
@@ -1177,6 +1198,7 @@ impl ImapClient<RealTransport> {
     pub fn connect(config: &ServerConfig) -> MailResult<Self> {
         let transport = connect_transport(config)?;
         let mut client = ImapClient::new(transport)?;
+        client.set_peer(&config.host, config.port);
         if config.tls == TlsMode::StartTls {
             client.start_tls(&config.host)?;
         }
@@ -1199,6 +1221,9 @@ impl<T: Transport> ImapClient<T> {
             condstore_active: false,
             selected_nomodseq: false,
             condstore_enable_refused: false,
+            last_auth_mechanism: None,
+            peer_host: None,
+            peer_port: None,
         };
         let greeting = client.read_line()?;
         let upper = greeting.text.to_ascii_uppercase();
@@ -1562,8 +1587,10 @@ impl<T: Transport> ImapClient<T> {
         match self.command(&cmd, Some(secret)) {
             Ok(_) => {
                 self.state = ConnectionState::Connected;
+                self.last_auth_mechanism = Some(crate::sasl::SaslMechanism::Login);
                 // Capabilities change after login on many servers.
                 let _ = self.capability();
+                self.enable_utf8_accept_best_effort();
                 Ok(())
             }
             Err(MailError::Server(m)) => {
@@ -2273,7 +2300,134 @@ impl<T: Transport> ImapClient<T> {
         Ok(events)
     }
 
-    /// SASL XOAUTH2 (Google/Microsoft OAuth2 bearer tokens).
+    /// Endpoint identity (host/port) for OAUTHBEARER's
+    /// optional host/port key-value pairs. Set by `connect`;
+    /// mock-transport callers may set it explicitly.
+    pub fn set_peer(&mut self, host: &str, port: u16) {
+        self.peer_host = Some(host.to_string());
+        self.peer_port = Some(port);
+    }
+
+    /// The SASL mechanism that signed this connection in, once
+    /// authenticated (negotiation result for status lines).
+    pub fn last_auth_mechanism(&self) -> Option<crate::sasl::SaslMechanism> {
+        self.last_auth_mechanism
+    }
+
+    pub fn supports_sasl_ir(&self) -> bool {
+        self.has_cap("SASL-IR")
+    }
+    pub fn supports_utf8_accept(&self) -> bool {
+        self.has_cap("UTF8=ACCEPT")
+    }
+    pub fn utf8_accept_enabled(&self) -> bool {
+        self.enabled.iter().any(|c| c == "UTF8=ACCEPT")
+    }
+
+    /// `ENABLE UTF8=ACCEPT` (RFC 6855): after this the server
+    /// accepts UTF-8 mailbox names and `UTF8 (~{n} ...)`
+    /// APPEND literal8 payloads. Refused locally when not
+    /// advertised; a server that advertises but does not
+    /// confirm is an honest error (see `enable_extension`).
+    pub fn enable_utf8_accept(&mut self) -> MailResult<()> {
+        self.enable_extension("UTF8=ACCEPT")
+    }
+
+    fn enable_utf8_accept_best_effort(&mut self) {
+        // Post-auth nicety, never a sign-in failure: servers
+        // that advertise UTF8=ACCEPT but refuse ENABLE still
+        // get plain-literal APPENDs, as before.
+        if self.supports_utf8_accept() && self.has_cap("ENABLE") {
+            let _ = self.enable_utf8_accept();
+        }
+    }
+
+    /// Password sign-in with mechanism negotiation: the LOGIN
+    /// command normally, but when the server advertises
+    /// LOGINDISABLED (LOGIN refused) while offering
+    /// AUTH=PLAIN / AUTH=CRAM-MD5, speak SASL instead of
+    /// failing. Encrypted transports only, every mechanism.
+    pub fn authenticate_password(&mut self, username: &str, secret: &Secret) -> MailResult<()> {
+        if self.has_cap("LOGINDISABLED") {
+            let advertised = crate::sasl::imap_advertised_mechanisms(&self.capabilities);
+            return match crate::sasl::choose_password_mechanism(&advertised) {
+                Some(crate::sasl::SaslMechanism::Plain) => {
+                    self.authenticate_plain(username, secret)
+                }
+                Some(crate::sasl::SaslMechanism::CramMd5) => {
+                    self.authenticate_cram_md5(username, secret)
+                }
+                _ => Err(MailError::InsecureTransport(
+                    "server advertises LOGINDISABLED and offers no supported AUTH mechanism (PLAIN/CRAM-MD5)",
+                )),
+            };
+        }
+        self.login(username, secret)
+    }
+
+    /// SASL PLAIN (RFC 4616). Encrypted transports only.
+    pub fn authenticate_plain(&mut self, username: &str, secret: &Secret) -> MailResult<()> {
+        let initial = crate::sasl::plain_initial_response(username, secret.expose());
+        self.authenticate_sasl(
+            crate::sasl::SaslMechanism::Plain,
+            username,
+            secret,
+            Some(initial),
+        )
+    }
+
+    /// SASL CRAM-MD5 (RFC 2195): challenge-response, the
+    /// password itself never crosses the wire. Encrypted
+    /// transports only (the challenge is not a substitute for
+    /// TLS; it only avoids sending the password).
+    pub fn authenticate_cram_md5(&mut self, username: &str, secret: &Secret) -> MailResult<()> {
+        self.authenticate_sasl(crate::sasl::SaslMechanism::CramMd5, username, secret, None)
+    }
+
+    /// OAuth2 token sign-in with mechanism negotiation:
+    /// OAUTHBEARER (RFC 7628) when advertised, else XOAUTH2.
+    /// When the server advertised neither (and capabilities
+    /// are known) that is an honest error naming both, rather
+    /// than a doomed AUTHENTICATE.
+    pub fn authenticate_token(&mut self, username: &str, access_token: &Secret) -> MailResult<()> {
+        let advertised = crate::sasl::imap_advertised_mechanisms(&self.capabilities);
+        match crate::sasl::choose_token_mechanism(&advertised) {
+            Some(crate::sasl::SaslMechanism::OAuthBearer) => {
+                self.authenticate_oauthbearer(username, access_token)
+            }
+            Some(_) => self.authenticate_xoauth2(username, access_token),
+            None if !self.capabilities.is_empty() => Err(MailError::AuthFailed(
+                "server advertises neither AUTH=OAUTHBEARER nor AUTH=XOAUTH2".into(),
+            )),
+            // Unknown capabilities: historical default.
+            None => self.authenticate_xoauth2(username, access_token),
+        }
+    }
+
+    /// SASL OAUTHBEARER (RFC 7628). Encrypted transports only;
+    /// the token is scrubbed from every error, including the
+    /// server's JSON error challenge (only its `status` field
+    /// is surfaced).
+    pub fn authenticate_oauthbearer(
+        &mut self,
+        username: &str,
+        access_token: &Secret,
+    ) -> MailResult<()> {
+        let initial = crate::sasl::oauthbearer_initial_response(
+            username,
+            access_token.expose(),
+            self.peer_host.as_deref(),
+            self.peer_port,
+        );
+        self.authenticate_sasl(
+            crate::sasl::SaslMechanism::OAuthBearer,
+            username,
+            access_token,
+            Some(initial),
+        )
+    }
+
+    /// SASL XOAUTH2 (Google/Microsoft OAuth2 bearer dialect).
     /// Encrypted transports only; the token is scrubbed from
     /// every error, including the server's JSON error challenge.
     pub fn authenticate_xoauth2(
@@ -2281,55 +2435,144 @@ impl<T: Transport> ImapClient<T> {
         username: &str,
         access_token: &Secret,
     ) -> MailResult<()> {
+        let initial = crate::oauth::xoauth2_initial_response(username, access_token.expose());
+        self.authenticate_sasl(
+            crate::sasl::SaslMechanism::XOAuth2,
+            username,
+            access_token,
+            Some(initial),
+        )
+    }
+
+    /// One IMAP `AUTHENTICATE <mech>` exchange.
+    ///
+    /// Wire rules honoured here:
+    /// - encrypted transports only, whatever the mechanism;
+    /// - the initial response rides the AUTHENTICATE line
+    ///   only when SASL-IR (RFC 4959) is advertised; otherwise
+    ///   it answers the server's continuation request (strict
+    ///   servers BAD an unsolicited initial response);
+    /// - CRAM-MD5 has no initial response: the continuation
+    ///   carries the base64 challenge;
+    /// - a token mechanism's error challenge (base64 JSON) is
+    ///   answered with an empty response to collect the tagged
+    ///   NO, and only its `status` field reaches the error;
+    /// - any other unexpected challenge is cancelled with
+    ///   `*` (RFC 3501 SASL cancel) instead of guessing.
+    fn authenticate_sasl(
+        &mut self,
+        mechanism: crate::sasl::SaslMechanism,
+        username: &str,
+        secret: &Secret,
+        initial: Option<String>,
+    ) -> MailResult<()> {
         check_no_injection("username", username)?;
-        if username.is_empty() || access_token.is_empty() {
-            return invalid("username and access token are required");
+        if username.is_empty() || secret.is_empty() {
+            return invalid("username and credential are required");
         }
         if !self.is_encrypted() {
             return Err(MailError::InsecureTransport(
-                "XOAUTH2 requires implicit TLS or STARTTLS",
+                "IMAP AUTHENTICATE requires implicit TLS or STARTTLS",
             ));
         }
-        if !self.capabilities.is_empty()
-            && !self.has_cap("AUTH=XOAUTH2")
-            && !self.has_cap("XOAUTH2")
-        {
-            return Err(MailError::AuthFailed(
-                "server does not advertise AUTH=XOAUTH2".into(),
-            ));
+        if !self.capabilities.is_empty() {
+            let advertised = crate::sasl::imap_advertised_mechanisms(&self.capabilities);
+            if !advertised.is_empty()
+                && !advertised
+                    .iter()
+                    .any(|m| crate::sasl::SaslMechanism::from_name(m) == Some(mechanism))
+            {
+                return Err(MailError::AuthFailed(format!(
+                    "server does not advertise AUTH={}",
+                    mechanism.name()
+                )));
+            }
         }
         self.state = ConnectionState::Authenticating;
-        self.tag += 1;
+        self.tag = self.tag.wrapping_add(1).max(1);
         let tag = format!("a{:03}", self.tag);
-        let initial = crate::oauth::xoauth2_initial_response(username, access_token.expose());
-        self.conn
-            .write_line(&format!("{tag} AUTHENTICATE XOAUTH2 {initial}"))?;
+        let mut pending_initial = initial;
+        let mut initial_sent = false;
+        if self.supports_sasl_ir() {
+            if let Some(initial) = pending_initial.take() {
+                self.conn.write_line(&format!(
+                    "{tag} AUTHENTICATE {} {initial}",
+                    mechanism.name()
+                ))?;
+                initial_sent = true;
+            }
+        }
+        if !initial_sent {
+            self.conn
+                .write_line(&format!("{tag} AUTHENTICATE {}", mechanism.name()))?;
+        }
+        let mut oauth_status: Option<String> = None;
         loop {
             let line = self.read_line()?;
             if line.text.starts_with('+') {
-                // Error challenge (base64 JSON): answer empty to
-                // receive the tagged NO, per the XOAUTH2 spec.
-                self.conn.write_line("")?;
+                let challenge = line.text[1..].trim();
+                if let Some(initial) = pending_initial.take() {
+                    // No SASL-IR: the continuation is where the
+                    // initial response belongs.
+                    self.conn.write_line(&initial)?;
+                    initial_sent = true;
+                    continue;
+                }
+                match mechanism {
+                    crate::sasl::SaslMechanism::CramMd5 if !initial_sent => {
+                        let decoded = crate::base64_decode(challenge).ok_or_else(|| {
+                            MailError::Protocol("CRAM-MD5 challenge is not valid base64".into())
+                        })?;
+                        if decoded.len() > 1024 {
+                            return proto("CRAM-MD5 challenge exceeds 1 KiB cap");
+                        }
+                        let response =
+                            crate::sasl::cram_md5_response(username, secret.expose(), &decoded);
+                        self.conn.write_line(&base64_encode(response.as_bytes()))?;
+                        initial_sent = true;
+                    }
+                    m if m.is_token() => {
+                        // Error challenge: remember only the
+                        // status, answer empty for the tagged NO.
+                        oauth_status = crate::sasl::oauth_error_status(challenge);
+                        self.conn.write_line("")?;
+                    }
+                    _ => {
+                        // Unexpected extra challenge: cancel
+                        // rather than improvise a response.
+                        self.conn.write_line("*")?;
+                    }
+                }
                 continue;
             }
             if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
                 let upper = rest.to_ascii_uppercase();
                 if upper.starts_with("OK") {
                     self.state = ConnectionState::Connected;
+                    self.last_auth_mechanism = Some(mechanism);
                     let caps = parse_capability_bracket(&line.text);
                     if !caps.is_empty() {
                         self.capabilities = caps;
                     }
                     let _ = self.capability();
+                    self.enable_utf8_accept_best_effort();
                     return Ok(());
                 }
                 self.state = ConnectionState::Failed("sign-in refused".into());
-                return Err(MailError::AuthFailed(scrub(rest, Some(access_token))));
+                let detail = match &oauth_status {
+                    Some(status) => format!(
+                        "{} sign-in refused by server (status: {status})",
+                        mechanism.name()
+                    ),
+                    None => scrub(rest, Some(secret)),
+                };
+                return Err(MailError::AuthFailed(detail));
             }
             if line.text.to_ascii_uppercase().starts_with("* BYE") {
                 self.state = ConnectionState::Disconnected;
-                return Err(MailError::AuthFailed(scrub(&line.text, Some(access_token))));
+                return Err(MailError::AuthFailed(scrub(&line.text, Some(secret))));
             }
+            // Untagged chatter during AUTHENTICATE is tolerated.
         }
     }
 
@@ -2539,16 +2782,32 @@ impl<T: Transport> ImapClient<T> {
             None => String::new(),
         };
         let non_synchronizing = use_non_synchronizing_literal(&self.capabilities, payload.len());
+        // RFC 6855: with UTF8=ACCEPT enabled, a non-ASCII
+        // payload goes as a literal8 inside UTF8 (...), the
+        // form servers that reject raw 8bit in plain literals
+        // require. ASCII payloads keep the plain form.
+        let utf8_literal = self.utf8_accept_enabled() && !payload.is_ascii();
         self.tag += 1;
         let tag = format!("a{:03}", self.tag);
-        self.conn.write_line(&format!(
-            "{tag} APPEND {} {}{} {{{}{}}}",
-            imap_quote(folder)?,
-            flags_to_imap(flags),
-            date_part,
-            payload.len(),
-            if non_synchronizing { "+" } else { "" }
-        ))?;
+        if utf8_literal {
+            self.conn.write_line(&format!(
+                "{tag} APPEND {} {}{} UTF8 (~{{{}{}}}",
+                imap_quote(folder)?,
+                flags_to_imap(flags),
+                date_part,
+                payload.len(),
+                if non_synchronizing { "+" } else { "" }
+            ))?;
+        } else {
+            self.conn.write_line(&format!(
+                "{tag} APPEND {} {}{} {{{}{}}}",
+                imap_quote(folder)?,
+                flags_to_imap(flags),
+                date_part,
+                payload.len(),
+                if non_synchronizing { "+" } else { "" }
+            ))?;
+        }
         if !non_synchronizing {
             // Wait for the continuation; untagged updates may
             // precede it, and a tagged NO/BAD means do not send
@@ -2574,7 +2833,11 @@ impl<T: Transport> ImapClient<T> {
             }
         }
         self.conn.write_all(&payload)?;
-        self.conn.write_all(b"\r\n")?;
+        if utf8_literal {
+            self.conn.write_all(b")\r\n")?;
+        } else {
+            self.conn.write_all(b"\r\n")?;
+        }
         loop {
             let line = self.read_line()?;
             // A stray continuation (a server must not send one
@@ -4301,12 +4564,16 @@ pub struct SmtpClient<T: Transport> {
     state: ConnectionState,
     extensions: Vec<String>,
     ehlo_domain: String,
+    last_auth_mechanism: Option<crate::sasl::SaslMechanism>,
+    peer_host: Option<String>,
+    peer_port: Option<u16>,
 }
 
 impl SmtpClient<RealTransport> {
     pub fn connect(config: &ServerConfig, ehlo_domain: &str) -> MailResult<Self> {
         let transport = connect_transport(config)?;
         let mut client = SmtpClient::new(transport, ehlo_domain)?;
+        client.set_peer(&config.host, config.port);
         if config.tls == TlsMode::StartTls {
             client.start_tls(&config.host)?;
         }
@@ -4331,6 +4598,9 @@ impl<T: Transport> SmtpClient<T> {
             state: ConnectionState::Connecting,
             extensions: Vec::new(),
             ehlo_domain: ehlo_domain.to_string(),
+            last_auth_mechanism: None,
+            peer_host: None,
+            peer_port: None,
         };
         let greeting = client.read_reply()?;
         if greeting.code != 220 {
@@ -4538,7 +4808,26 @@ impl<T: Transport> SmtpClient<T> {
         Ok(())
     }
 
-    /// AUTH PLAIN preferred, AUTH LOGIN fallback. Encrypted only.
+    /// Endpoint identity (host/port) for OAUTHBEARER's
+    /// optional host/port key-value pairs.
+    pub fn set_peer(&mut self, host: &str, port: u16) {
+        self.peer_host = Some(host.to_string());
+        self.peer_port = Some(port);
+    }
+
+    /// The SASL mechanism that signed this connection in.
+    pub fn last_auth_mechanism(&self) -> Option<crate::sasl::SaslMechanism> {
+        self.last_auth_mechanism
+    }
+
+    /// AUTH mechanisms from the last EHLO reply.
+    pub fn advertised_auth_mechanisms(&self) -> Vec<String> {
+        self.auth_mechanisms()
+    }
+
+    /// Password AUTH with mechanism negotiation: PLAIN
+    /// preferred, then CRAM-MD5 (RFC 2195, for the servers
+    /// that offer nothing else), then LOGIN. Encrypted only.
     pub fn authenticate(&mut self, username: &str, secret: &Secret) -> MailResult<()> {
         check_no_injection("username", username)?;
         if username.is_empty() || secret.is_empty() {
@@ -4551,41 +4840,126 @@ impl<T: Transport> SmtpClient<T> {
         }
         let mechs = self.auth_mechanisms();
         self.state = ConnectionState::Authenticating;
-        let result = if mechs.iter().any(|m| m == "PLAIN") {
-            let token = base64_encode(format!("\0{}\0{}", username, secret.expose()).as_bytes());
-            self.conn.write_line(&format!("AUTH PLAIN {token}"))?;
-            self.expect(&[235], "AUTH PLAIN", Some(secret))
-        } else if mechs.iter().any(|m| m == "LOGIN") {
-            self.conn.write_line("AUTH LOGIN")?;
-            self.expect(&[334], "AUTH LOGIN", Some(secret))?;
-            self.conn.write_line(&base64_encode(username.as_bytes()))?;
-            self.expect(&[334], "AUTH LOGIN username", Some(secret))?;
-            self.conn
-                .write_line(&base64_encode(secret.expose().as_bytes()))?;
-            self.expect(&[235], "AUTH LOGIN password", Some(secret))
-        } else {
-            Err(MailError::AuthFailed(
-                "server offers no supported AUTH mechanism (PLAIN/LOGIN)".into(),
-            ))
+        let chosen = crate::sasl::choose_password_mechanism(&mechs);
+        let result = match chosen {
+            Some(crate::sasl::SaslMechanism::Plain) => {
+                let token = crate::sasl::plain_initial_response(username, secret.expose());
+                self.conn
+                    .write_line(&format!("AUTH PLAIN {token}"))
+                    .and_then(|()| self.expect(&[235], "AUTH PLAIN", Some(secret)))
+                    .map(|_| crate::sasl::SaslMechanism::Plain)
+            }
+            Some(crate::sasl::SaslMechanism::CramMd5) => {
+                self.authenticate_cram_md5_inner(username, secret)
+            }
+            Some(crate::sasl::SaslMechanism::Login) => (|| {
+                self.conn.write_line("AUTH LOGIN")?;
+                self.expect(&[334], "AUTH LOGIN", Some(secret))?;
+                self.conn.write_line(&base64_encode(username.as_bytes()))?;
+                self.expect(&[334], "AUTH LOGIN username", Some(secret))?;
+                self.conn
+                    .write_line(&base64_encode(secret.expose().as_bytes()))?;
+                self.expect(&[235], "AUTH LOGIN password", Some(secret))?;
+                Ok(crate::sasl::SaslMechanism::Login)
+            })(),
+            _ => Err(MailError::AuthFailed(format!(
+                "server offers no supported AUTH mechanism (PLAIN/CRAM-MD5/LOGIN); advertised: {}",
+                if mechs.is_empty() {
+                    "none".to_string()
+                } else {
+                    mechs.join(" ")
+                }
+            ))),
         };
-        match result {
-            Ok(_) => {
-                self.state = ConnectionState::Connected;
-                Ok(())
+        self.finish_auth(result)
+    }
+
+    fn authenticate_cram_md5_inner(
+        &mut self,
+        username: &str,
+        secret: &Secret,
+    ) -> MailResult<crate::sasl::SaslMechanism> {
+        self.conn.write_line("AUTH CRAM-MD5")?;
+        let reply = self.expect(&[334], "AUTH CRAM-MD5", Some(secret))?;
+        // 334 text is the base64 challenge (possibly after an
+        // enhanced status code).
+        let challenge_b64 = reply
+            .lines
+            .first()
+            .and_then(|l| l.split_whitespace().last())
+            .unwrap_or("");
+        let challenge = crate::base64_decode(challenge_b64)
+            .ok_or_else(|| MailError::Protocol("CRAM-MD5 challenge is not valid base64".into()))?;
+        if challenge.len() > 1024 {
+            return proto("CRAM-MD5 challenge exceeds 1 KiB cap");
+        }
+        let response = crate::sasl::cram_md5_response(username, secret.expose(), &challenge);
+        self.conn.write_line(&base64_encode(response.as_bytes()))?;
+        self.expect(&[235], "AUTH CRAM-MD5 response", Some(secret))?;
+        Ok(crate::sasl::SaslMechanism::CramMd5)
+    }
+
+    /// OAuth2 token AUTH with mechanism negotiation:
+    /// OAUTHBEARER (RFC 7628) when advertised, else XOAUTH2.
+    pub fn authenticate_token(&mut self, username: &str, access_token: &Secret) -> MailResult<()> {
+        let mechs = self.auth_mechanisms();
+        match crate::sasl::choose_token_mechanism(&mechs) {
+            Some(crate::sasl::SaslMechanism::OAuthBearer) => {
+                self.authenticate_oauthbearer(username, access_token)
             }
-            Err(e) => {
-                self.state = ConnectionState::Failed("sign-in refused".into());
-                Err(e)
-            }
+            Some(_) => self.authenticate_xoauth2(username, access_token),
+            None if !mechs.is_empty() => Err(MailError::AuthFailed(format!(
+                "server advertises neither AUTH OAUTHBEARER nor AUTH XOAUTH2 (advertised: {})",
+                mechs.join(" ")
+            ))),
+            None => self.authenticate_xoauth2(username, access_token),
         }
     }
 
-    /// AUTH XOAUTH2 with an OAuth2 access token. Encrypted only;
-    /// a 334 error challenge is answered empty per spec.
+    /// AUTH OAUTHBEARER (RFC 7628) with an OAuth2 access
+    /// token. Encrypted only; a 334 error challenge is
+    /// answered empty and only its JSON `status` is surfaced.
+    pub fn authenticate_oauthbearer(
+        &mut self,
+        username: &str,
+        access_token: &Secret,
+    ) -> MailResult<()> {
+        let initial = crate::sasl::oauthbearer_initial_response(
+            username,
+            access_token.expose(),
+            self.peer_host.as_deref(),
+            self.peer_port,
+        );
+        self.authenticate_token_mechanism(
+            crate::sasl::SaslMechanism::OAuthBearer,
+            username,
+            access_token,
+            initial,
+        )
+    }
+
+    /// AUTH XOAUTH2 with an OAuth2 access token. Encrypted
+    /// only; a 334 error challenge is answered empty per spec.
     pub fn authenticate_xoauth2(
         &mut self,
         username: &str,
         access_token: &Secret,
+    ) -> MailResult<()> {
+        let initial = crate::oauth::xoauth2_initial_response(username, access_token.expose());
+        self.authenticate_token_mechanism(
+            crate::sasl::SaslMechanism::XOAuth2,
+            username,
+            access_token,
+            initial,
+        )
+    }
+
+    fn authenticate_token_mechanism(
+        &mut self,
+        mechanism: crate::sasl::SaslMechanism,
+        username: &str,
+        access_token: &Secret,
+        initial: String,
     ) -> MailResult<()> {
         check_no_injection("username", username)?;
         if username.is_empty() || access_token.is_empty() {
@@ -4593,35 +4967,62 @@ impl<T: Transport> SmtpClient<T> {
         }
         if !self.is_encrypted() {
             return Err(MailError::InsecureTransport(
-                "SMTP XOAUTH2 requires implicit TLS or STARTTLS",
+                "SMTP token AUTH requires implicit TLS or STARTTLS",
             ));
         }
         let mechs = self.auth_mechanisms();
-        if !mechs.is_empty() && !mechs.iter().any(|m| m == "XOAUTH2") {
-            return Err(MailError::AuthFailed(
-                "server does not advertise AUTH XOAUTH2".into(),
-            ));
+        if !mechs.is_empty()
+            && !mechs
+                .iter()
+                .any(|m| crate::sasl::SaslMechanism::from_name(m) == Some(mechanism))
+        {
+            return Err(MailError::AuthFailed(format!(
+                "server does not advertise AUTH {}",
+                mechanism.name()
+            )));
         }
         self.state = ConnectionState::Authenticating;
-        let initial = crate::oauth::xoauth2_initial_response(username, access_token.expose());
-        let result = (|| -> MailResult<SmtpReply> {
-            self.conn.write_line(&format!("AUTH XOAUTH2 {initial}"))?;
+        let result = (|| -> MailResult<crate::sasl::SaslMechanism> {
+            self.conn
+                .write_line(&format!("AUTH {} {initial}", mechanism.name()))?;
             let reply = self.read_reply()?;
             if reply.code == 334 {
+                // Error challenge (base64 JSON): answer empty
+                // to collect the final refusal, surfacing only
+                // the JSON status field.
+                let status = reply
+                    .lines
+                    .first()
+                    .and_then(|l| l.split_whitespace().last())
+                    .and_then(crate::sasl::oauth_error_status);
                 self.conn.write_line("")?;
-                return self.expect(&[235], "AUTH XOAUTH2", Some(access_token));
+                return match self.expect(&[235], "AUTH token", Some(access_token)) {
+                    Ok(_) => Ok(mechanism),
+                    Err(_) => Err(MailError::AuthFailed(match status {
+                        Some(status) => format!(
+                            "{} sign-in refused by server (status: {status})",
+                            mechanism.name()
+                        ),
+                        None => format!("{} sign-in refused by server", mechanism.name()),
+                    })),
+                };
             }
             if reply.code == 235 {
-                return Ok(reply);
+                return Ok(mechanism);
             }
             Err(MailError::AuthFailed(scrub(
                 &format!("{} {}", reply.code, reply.lines.join(" ")),
                 Some(access_token),
             )))
         })();
+        self.finish_auth(result)
+    }
+
+    fn finish_auth(&mut self, result: MailResult<crate::sasl::SaslMechanism>) -> MailResult<()> {
         match result {
-            Ok(_) => {
+            Ok(mechanism) => {
                 self.state = ConnectionState::Connected;
+                self.last_auth_mechanism = Some(mechanism);
                 Ok(())
             }
             Err(e) => {
@@ -5364,8 +5765,8 @@ impl<'a> AuthView<'a> {
         username: &str,
     ) -> MailResult<()> {
         match self {
-            AuthView::Password(s) => client.login(username, s),
-            AuthView::XOAuth2(s) => client.authenticate_xoauth2(username, s),
+            AuthView::Password(s) => client.authenticate_password(username, s),
+            AuthView::XOAuth2(s) => client.authenticate_token(username, s),
         }
     }
     fn authenticate_smtp<T: Transport>(
@@ -5375,7 +5776,7 @@ impl<'a> AuthView<'a> {
     ) -> MailResult<()> {
         match self {
             AuthView::Password(s) => client.authenticate(username, s),
-            AuthView::XOAuth2(s) => client.authenticate_xoauth2(username, s),
+            AuthView::XOAuth2(s) => client.authenticate_token(username, s),
         }
     }
 }
@@ -7349,7 +7750,7 @@ mod tests {
                     if tls {
                         send(
                             w,
-                            "* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2 IDLE UIDPLUS\r\n",
+                            "* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2 SASL-IR IDLE UIDPLUS\r\n",
                         );
                     } else {
                         send(w, "* CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED\r\n");
@@ -7988,6 +8389,251 @@ mod tests {
         );
         assert!(sent.contains("APPEND> From: demo@gmail.com"), "{sent}");
         assert!(sent.contains("DONE"), "{sent}");
+    }
+
+    /// Scripted IMAP server for SASL tests: fixed capability
+    /// string, AUTHENTICATE handled per mechanism, CAPABILITY /
+    /// ENABLE / APPEND / LOGOUT answered minimally.
+    fn sasl_imap_handler(
+        caps: &'static str,
+    ) -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(w, &format!("* OK [CAPABILITY {caps}] mock ready\r\n"));
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, &format!("* CAPABILITY {caps}\r\n"));
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains("AUTHENTICATE PLAIN") {
+                    // No SASL-IR in these caps: expect the bare
+                    // command, then the initial response after
+                    // our continuation.
+                    assert_eq!(
+                        upper,
+                        format!("{tag} AUTHENTICATE PLAIN").to_ascii_uppercase()
+                    );
+                    send(w, "+ \r\n");
+                    let initial = recv(r, t);
+                    let decoded = crate::base64_decode(&initial).unwrap();
+                    assert_eq!(decoded, b"\0ada@example.com\0pw-123");
+                    send(w, &format!("{tag} OK authenticated\r\n"));
+                } else if upper.contains("AUTHENTICATE CRAM-MD5") {
+                    let challenge = crate::base64_encode(b"<12345.678@mock.example>");
+                    send(w, &format!("+ {challenge}\r\n"));
+                    let response = recv(r, t);
+                    let decoded =
+                        String::from_utf8(crate::base64_decode(&response).unwrap()).unwrap();
+                    assert_eq!(
+                        decoded,
+                        crate::sasl::cram_md5_response(
+                            "ada@example.com",
+                            "pw-123",
+                            b"<12345.678@mock.example>"
+                        )
+                    );
+                    send(w, &format!("{tag} OK authenticated\r\n"));
+                } else if upper.contains("AUTHENTICATE OAUTHBEARER") {
+                    let initial = line.rsplit(' ').next().unwrap_or("");
+                    let decoded =
+                        String::from_utf8(crate::base64_decode(initial).unwrap()).unwrap();
+                    assert!(
+                        decoded.starts_with("n,a=ada@example.com,\x01"),
+                        "{decoded:?}"
+                    );
+                    assert!(decoded.contains("auth=Bearer token-abc\x01\x01"));
+                    send(w, &format!("{tag} OK authenticated\r\n"));
+                } else if upper.contains(" ENABLE ") {
+                    send(w, "* ENABLED UTF8=ACCEPT\r\n");
+                    send(w, &format!("{tag} OK enabled\r\n"));
+                } else if upper.contains(" APPEND ") {
+                    let n: usize = line
+                        .rsplit('{')
+                        .next()
+                        .and_then(|x| x.trim_end_matches(['}', '+']).parse().ok())
+                        .unwrap_or(0);
+                    if !line.contains("+") {
+                        send(w, "+ ready for literal\r\n");
+                    }
+                    // literal bytes + closing paren + CRLF
+                    let mut buf = vec![0u8; n + 3];
+                    use std::io::Read as _;
+                    r.read_exact(&mut buf).unwrap();
+                    t.lock()
+                        .unwrap()
+                        .push(format!("APPEND> {}", String::from_utf8_lossy(&buf)));
+                    send(w, &format!("{tag} OK [APPENDUID 777 100] appended\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown command\r\n"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn imap_logindisabled_negotiates_plain_and_cram_md5() {
+        // LOGINDISABLED + AUTH=PLAIN, no SASL-IR: password
+        // sign-in must speak AUTHENTICATE PLAIN with the
+        // challenge round-trip, not LOGIN.
+        let (port, transcript, server) =
+            mock_server(sasl_imap_handler("IMAP4rev1 LOGINDISABLED AUTH=PLAIN"));
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .authenticate_password("ada@example.com", &Secret::new("pw-123"))
+            .unwrap();
+        assert_eq!(
+            client.last_auth_mechanism(),
+            Some(crate::sasl::SaslMechanism::Plain)
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(!sent.contains(" LOGIN"), "{sent}");
+        assert!(!sent.contains("pw-123"), "password only base64: {sent}");
+
+        // CRAM-MD5-only server.
+        let (port, _t, server) =
+            mock_server(sasl_imap_handler("IMAP4rev1 LOGINDISABLED AUTH=CRAM-MD5"));
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .authenticate_password("ada@example.com", &Secret::new("pw-123"))
+            .unwrap();
+        assert_eq!(
+            client.last_auth_mechanism(),
+            Some(crate::sasl::SaslMechanism::CramMd5)
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn imap_oauthbearer_preferred_then_utf8_accept_append() {
+        let (port, transcript, server) = mock_server(sasl_imap_handler(
+            "IMAP4rev1 AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR ENABLE UTF8=ACCEPT LITERAL+",
+        ));
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.set_peer("imap.example.com", 993);
+        client
+            .authenticate_token("ada@example.com", &Secret::new("token-abc"))
+            .unwrap();
+        assert_eq!(
+            client.last_auth_mechanism(),
+            Some(crate::sasl::SaslMechanism::OAuthBearer),
+            "OAUTHBEARER wins over XOAUTH2 when both offered"
+        );
+        assert!(
+            client.utf8_accept_enabled(),
+            "ENABLE UTF8=ACCEPT after auth"
+        );
+        let raw = "From: ada@example.com\r\nSubject: Grüße\r\n\r\nBody ü\r\n";
+        let appended = client
+            .append("Sent", &Flags::default(), None, raw.as_bytes())
+            .unwrap();
+        assert_eq!(appended.uid, Some(100));
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("AUTHENTICATE OAUTHBEARER "), "{sent}");
+        assert!(sent.contains("ENABLE UTF8=ACCEPT"), "{sent}");
+        assert!(sent.contains("UTF8 (~{"), "literal8 APPEND form: {sent}");
+        assert!(sent.contains("Grüße"), "{sent}");
+    }
+
+    #[test]
+    fn smtp_cram_md5_only_and_oauthbearer_negotiation() {
+        // Submission server offering only CRAM-MD5.
+        let (port, transcript, server) = mock_server(|r, w, t| {
+            send(w, "220 mock.example.com ESMTP ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    send(w, "250-mock.example.com greets you\r\n");
+                    send(w, "250 AUTH CRAM-MD5\r\n");
+                } else if upper == "AUTH CRAM-MD5" {
+                    let challenge = crate::base64_encode(b"<999@mock.example>");
+                    send(w, &format!("334 {challenge}\r\n"));
+                    let response = recv(r, t);
+                    let decoded =
+                        String::from_utf8(crate::base64_decode(&response).unwrap()).unwrap();
+                    assert_eq!(
+                        decoded,
+                        crate::sasl::cram_md5_response(
+                            "ada@example.com",
+                            "pw-123",
+                            b"<999@mock.example>"
+                        )
+                    );
+                    send(w, "235 authentication successful\r\n");
+                } else if upper == "QUIT" {
+                    send(w, "221 bye\r\n");
+                    return;
+                } else {
+                    send(w, "502 command not implemented\r\n");
+                }
+            }
+        });
+        let mut smtp = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        smtp.authenticate("ada@example.com", &Secret::new("pw-123"))
+            .unwrap();
+        assert_eq!(
+            smtp.last_auth_mechanism(),
+            Some(crate::sasl::SaslMechanism::CramMd5)
+        );
+        smtp.quit();
+        server.join().unwrap();
+        assert!(!transcript.lock().unwrap().join("\n").contains("pw-123"));
+
+        // Token: OAUTHBEARER preferred; error challenge status
+        // surfaced without the token.
+        let (port, _t, server) = mock_server(|r, w, t| {
+            send(w, "220 mock.example.com ESMTP ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    send(w, "250-mock.example.com greets you\r\n");
+                    send(w, "250 AUTH XOAUTH2 OAUTHBEARER\r\n");
+                } else if upper.starts_with("AUTH OAUTHBEARER") {
+                    let initial = line.rsplit(' ').next().unwrap_or("");
+                    let decoded =
+                        String::from_utf8(crate::base64_decode(initial).unwrap()).unwrap();
+                    assert!(decoded.contains("auth=Bearer bad-token"));
+                    let challenge =
+                        crate::base64_encode(br#"{"status":"invalid_token","schemes":"bearer"}"#);
+                    send(w, &format!("334 {challenge}\r\n"));
+                    let _empty = recv(r, t);
+                    send(w, "535 authentication failed\r\n");
+                } else if upper == "QUIT" {
+                    send(w, "221 bye\r\n");
+                    return;
+                } else {
+                    send(w, "502 command not implemented\r\n");
+                }
+            }
+        });
+        let mut smtp = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        let err = smtp
+            .authenticate_token("ada@example.com", &Secret::new("bad-token"))
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid_token"), "{err}");
+        assert!(!err.to_string().contains("bad-token"), "{err}");
+        drop(smtp);
+        server.join().unwrap();
     }
 
     #[test]
@@ -9646,7 +10292,7 @@ mod tests {
         let auth = AuthCredential::xoauth2("fake-access-token");
         assert_eq!(
             format!("{auth:?}"),
-            "AuthCredential::OAuth (XOAUTH2) (<redacted>)"
+            "AuthCredential::OAuth token (<redacted>)"
         );
         let report =
             sync_with_client_auth(&mut store, &acc, &mut client, &auth, 1_700_000_000, 100)
