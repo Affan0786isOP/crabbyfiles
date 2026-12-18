@@ -31,6 +31,7 @@ pub mod model;
 pub mod persist;
 pub use crabby_suite_ui::png;
 pub mod probe;
+pub mod reconcile;
 pub mod tray;
 
 pub use agent::{
@@ -57,6 +58,13 @@ pub use tray::{
     demo_registry, TrayCategory, TrayItem, TrayRegistry, TrayStatus, ITEM_INTERFACE, MAX_ID_CHARS,
     MAX_MENU_ITEMS, MAX_MENU_ITEM_CHARS, MAX_TITLE_CHARS, MAX_TOOLTIP_CHARS, MENU_INTERFACE,
     WATCHER_PATH, WATCHER_SERVICE,
+};
+
+pub use reconcile::{
+    can_turn_on, desired_observations, desired_slider_observations, project_state, reconcile,
+    DisplayState, ObservedState, ReconcileAction, ReconcileConfig, ReconcilePlan,
+    SliderObservation, TileObservation, TileReconciliation, TileSource, DEFAULT_SLIDER_TOLERANCE,
+    DEFAULT_STALE_AFTER_SECS, MAX_TILE_OBSERVATIONS,
 };
 
 pub fn now_unix() -> i64 {

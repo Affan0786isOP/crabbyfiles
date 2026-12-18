@@ -20,6 +20,7 @@
 pub mod agent;
 pub mod model;
 pub mod persist;
+pub mod presence;
 pub mod shell;
 pub use crabby_auth::time;
 pub use crabby_suite_ui::png;
@@ -45,6 +46,14 @@ pub use shell::{
 pub use time::{
     civil_from_unix, discover_offset_min, format_countdown, format_date_long, format_time, Civil,
     OffsetSource,
+};
+
+pub use presence::{
+    evaluate_presence, plan_notifications, redact_lock_text, sanitize_lock_text, IdlePolicy,
+    NotificationInput, NotificationPlan, PlannedNotification, PresenceDecision, PresencePlan,
+    PresenceSignal, PresenceSignalKind, PrivacyConfig, PrivacyMode, Sensitivity, SignalState,
+    MAX_ALLOWLIST_APPS, MAX_DISPLAY_CHARS, MAX_IDLE_SECS, MAX_PLANNED_NOTIFICATIONS,
+    MAX_PRESENCE_SIGNALS, MAX_SIGNAL_AGE_SECS,
 };
 
 /// Wall-clock Unix seconds.

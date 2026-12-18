@@ -21,6 +21,7 @@ pub mod agent;
 pub mod discover;
 pub mod model;
 pub mod persist;
+pub mod recovery;
 pub mod shell;
 pub use crabby_auth::time;
 pub use crabby_suite_ui::png;
@@ -46,6 +47,13 @@ pub use shell::{
 pub use time::{
     civil_from_unix, discover_offset_min, format_countdown, format_date_long, format_time, Civil,
     OffsetSource,
+};
+
+pub use recovery::{
+    candidates_from_users, normalize_id, order_candidates, plan_account_switch, plan_desktop_known,
+    plan_recovery, sanitize_greeter_text, summarize_sessions, AccountCandidate, PlanStep,
+    RecoveryAction, RecoveryConfig, RecoveryPlan, SessionRecord, SessionState, SessionSummary,
+    DEFAULT_STALE_AFTER_SECS, MAX_ACCOUNT_CANDIDATES, MAX_ID_CHARS, MAX_SESSION_RECORDS,
 };
 
 /// Wall-clock Unix seconds.
