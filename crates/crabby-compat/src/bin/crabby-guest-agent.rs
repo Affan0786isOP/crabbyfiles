@@ -23,6 +23,7 @@ use crabby_compat::guest_agent_daemon::{
     offered_caps, probe_environment, run_guest_agent, EndReason, GuestAgentConfig,
     DEFAULT_DEVICE_PATH,
 };
+use crabby_compat::wayland_enum::enumerate_wayland_windows;
 use crabby_compat::window_feed::{
     format_windows_feed, produce_windows, read_enumerator_input, write_windows_feed, FeedSource,
 };
@@ -41,7 +42,7 @@ usage:
                      [--heartbeat-secs N] [--poll-ms N] [--max-secs N]
                      [--handshake-secs N] [--reconnect-secs N] [--execute]
   crabby-guest-agent --probe
-  crabby-guest-agent feed --from wmctrl|sway|hyprland|x11
+  crabby-guest-agent feed --from wmctrl|sway|hyprland|x11|wayland
                      [--input FILE] [--display DISPLAY]
                      [--out FILE] [--execute]
   crabby-guest-agent clipboard --from xclip|xsel|wl
@@ -75,7 +76,11 @@ feed: turn enumerator output into a --windows-feed file. Pipe
 `wmctrl -l`, `swaymsg -t get_tree`, or `hyprctl clients -j`
 output on stdin (or --input FILE); dry run prints the feed,
 --execute --out FILE writes it atomically (0600). The agent
-never spawns the enumerator itself.
+never spawns the enumerator itself. `--from x11` and
+`--from wayland` enumerate the display natively over its
+socket instead (--display overrides $DISPLAY /
+$WAYLAND_DISPLAY; --input is refused); a compositor without
+zwlr_foreign_toplevel_manager_v1 is an honest error.
 
 clipboard: bridge the --clipboard-file seam. Intake pipes a
 clipboard reader's output (`xclip -selection clipboard -o`,
@@ -311,6 +316,9 @@ enum FeedKind {
     Piped(FeedSource),
     /// Native X11/EWMH enumeration over the display socket.
     X11,
+    /// Native Wayland enumeration (foreign-toplevel) over
+    /// the compositor socket.
+    Wayland,
 }
 
 impl FeedKind {
@@ -318,6 +326,7 @@ impl FeedKind {
         match self {
             FeedKind::Piped(source) => source.command().to_string(),
             FeedKind::X11 => "native X11/EWMH enumeration".to_string(),
+            FeedKind::Wayland => "native Wayland enumeration".to_string(),
         }
     }
 }
@@ -360,9 +369,11 @@ fn parse_feed_args(args: &[String]) -> Result<FeedArgs, String> {
                     "--from" => {
                         source = Some(if v == "x11" {
                             FeedKind::X11
+                        } else if v == "wayland" {
+                            FeedKind::Wayland
                         } else {
                             FeedKind::Piped(FeedSource::parse(&v).ok_or_else(|| {
-                                format!("--from needs wmctrl, sway, hyprland, or x11, got {v:?}")
+                                format!("--from needs wmctrl, sway, hyprland, x11, or wayland, got {v:?}")
                             })?)
                         })
                     }
@@ -381,15 +392,17 @@ fn parse_feed_args(args: &[String]) -> Result<FeedArgs, String> {
         }
         i += 1;
     }
-    let source = source.ok_or("feed needs --from wmctrl|sway|hyprland|x11")?;
+    let source = source.ok_or("feed needs --from wmctrl|sway|hyprland|x11|wayland")?;
     if execute && out.is_none() {
         return Err("feed --execute needs --out FILE".into());
     }
-    if source == FeedKind::X11 && input.is_some() {
-        return Err("feed --from x11 enumerates the display itself; --input is refused".into());
+    if matches!(source, FeedKind::X11 | FeedKind::Wayland) && input.is_some() {
+        return Err(
+            "feed --from x11/wayland enumerates the display itself; --input is refused".into(),
+        );
     }
-    if source != FeedKind::X11 && display.is_some() {
-        return Err("feed --display only applies to --from x11".into());
+    if !matches!(source, FeedKind::X11 | FeedKind::Wayland) && display.is_some() {
+        return Err("feed --display only applies to --from x11/wayland".into());
     }
     Ok(FeedArgs {
         source,
@@ -417,6 +430,7 @@ fn run_feed(args: &[String]) -> ExitCode {
                 .unwrap_or_else(|| ":0".to_string());
             enumerate_x11_windows(&spec)
         }
+        FeedKind::Wayland => enumerate_wayland_windows(feed.display.as_deref()),
         FeedKind::Piped(source) => read_enumerator_input(feed.input.as_deref())
             .and_then(|text| produce_windows(source, &text)),
     };
@@ -1004,11 +1018,26 @@ mod tests {
         .unwrap();
         assert_eq!(ok.source, FeedKind::Piped(FeedSource::Sway));
         assert!(ok.execute);
+        let ok = parse_feed_args(&[
+            "--from".into(),
+            "wayland".into(),
+            "--display".into(),
+            "wayland-1".into(),
+        ])
+        .unwrap();
+        assert_eq!(ok.source, FeedKind::Wayland);
+        assert_eq!(ok.display.as_deref(), Some("wayland-1"));
         for bad in [
             vec!["--out".into(), "/tmp/feed".into()],
             vec![
                 "--from".into(),
                 "x11".into(),
+                "--input".into(),
+                "/tmp/x".into(),
+            ],
+            vec![
+                "--from".into(),
+                "wayland".into(),
                 "--input".into(),
                 "/tmp/x".into(),
             ],

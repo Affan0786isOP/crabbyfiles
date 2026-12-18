@@ -448,10 +448,20 @@ refuse to launch, and `assoc decide` stays decision-only.
   refusal; the consumer prints recorded inbox names and
   creates nothing. The feed
   file itself now has in-tree producers
-  (`window_feed.rs` + `x11_enum.rs`, CLI
+  (`window_feed.rs` + `x11_enum.rs` + `wayland_enum.rs`, CLI
   `crabby-guest-agent feed --from
-  wmctrl|sway|hyprland|x11 [--input FILE] [--display DISPLAY]
-  [--out FILE] [--execute]`): a native X11/EWMH enumerator
+  wmctrl|sway|hyprland|x11|wayland [--input FILE]
+  [--display DISPLAY] [--out FILE] [--execute]`): a native
+  Wayland enumerator speaking the wire protocol over the
+  compositor socket (pure std, no spawn, no libwayland;
+  socket under `$XDG_RUNTIME_DIR`, absolute displays outside
+  it refused; binds `zwlr_foreign_toplevel_manager_v1` —
+  a compositor without that global, e.g. GNOME/KDE, is an
+  error naming the gap, not an empty desktop; title/app_id/
+  state events, activated = focused, minimized and untitled
+  skipped, bounded timed reads; evidence is a fixture
+  compositor in the unit tests, no live guest Wayland
+  session verified), a native X11/EWMH enumerator
   speaking the wire protocol over the display socket (pure
   std, no spawn, no libX11; local displays only, TCP refused
   by name; `MIT-MAGIC-COOKIE-1` from `$XAUTHORITY`, never
@@ -506,9 +516,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   (`graphical-session.target`, never root). Evidence is
   fake-tool fixture cycles in `test-packaging.py`; a live
   guest run stays owed. What
-  remains owed: a native Wayland enumerator and native
-  clipboard inside the guest (the X11 enumerator above
-  replaces the piped seam on X11 guests), and live verification
+  remains owed: native clipboard inside the guest (the X11
+  and Wayland enumerators above replace the piped seam on
+  X11 and wlroots guests), and live verification
   — no live guest channel has been verified; evidence is the
   daemon against fixture hosts and the real host-side
   `guest-agent serve` over a Unix socket. Snapshot reconciliation against a

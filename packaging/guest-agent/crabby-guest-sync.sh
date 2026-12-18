@@ -31,7 +31,7 @@ umask 077
 usage() {
     cat <<'EOF'
 usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
-                            [--feed x11|wmctrl|sway|hyprland|none]
+                            [--feed wayland|x11|wmctrl|sway|hyprland|none]
                             [--clipboard xclip|xsel|wl|none]
                             [--interval-ms N] [--agent-bin PATH]
                             [--execute]
@@ -42,9 +42,10 @@ usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
                    else /tmp/crabby-guest-$USER); created 0700,
                    symlinked state dirs are refused
   --feed SRC       enumerator (default: auto-detect sway/hyprland/
-                   x11 from the session environment; x11 is the
-                   agent's native EWMH enumerator, no wmctrl
-                   needed, and reports real focus)
+                   wayland/x11 from the session environment;
+                   wayland and x11 are the agent's native
+                   enumerators, no swaymsg/wmctrl needed, and
+                   report real focus)
   --clipboard TOOL clipboard tool (default: wl on Wayland,
                    else xclip, else xsel)
   --interval-ms N  loop interval, 100..60000 (default 1000)
@@ -107,8 +108,8 @@ case $interval_ms in
 esac
 [ "$interval_ms" -ge 100 ] && [ "$interval_ms" -le 60000 ] \
     || usage_die "--interval-ms needs an integer 100..60000"
-case $feed_src in ''|x11|wmctrl|sway|hyprland|none) ;; *)
-    usage_die "--feed needs x11, wmctrl, sway, hyprland, or none" ;; esac
+case $feed_src in ''|wayland|x11|wmctrl|sway|hyprland|none) ;; *)
+    usage_die "--feed needs wayland, x11, wmctrl, sway, hyprland, or none" ;; esac
 case $clip_tool in ''|xclip|xsel|wl|none) ;; *)
     usage_die "--clipboard needs xclip, xsel, wl, or none" ;; esac
 
@@ -118,6 +119,7 @@ case $clip_tool in ''|xclip|xsel|wl|none) ;; *)
 if [ -z "$feed_src" ]; then
     if [ -n "${SWAYSOCK:-}" ]; then feed_src=sway
     elif [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then feed_src=hyprland
+    elif [ -n "${WAYLAND_DISPLAY:-}" ]; then feed_src=wayland
     elif [ -n "${DISPLAY:-}" ]; then feed_src=x11
     else feed_src=none; fi
 fi
@@ -210,10 +212,10 @@ wl_copy_bin=$(tool_bin "${CRABBY_GUEST_WL_COPY_BIN:-}" wl-copy)
 
 sync_feed() {
     [ "$feed_src" = none ] && return 0
-    if [ "$feed_src" = x11 ]; then
+    if [ "$feed_src" = x11 ] || [ "$feed_src" = wayland ]; then
         # Native enumeration: the agent reads the display
         # itself; no enumerator output to pipe.
-        "$agent_bin" feed --from x11 --out "$feed_file" --execute \
+        "$agent_bin" feed --from "$feed_src" --out "$feed_file" --execute \
             >/dev/null 2>"$state_dir/.feed.err"
         rc=$?
         if [ $rc -ne 0 ]; then

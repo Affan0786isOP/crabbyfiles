@@ -1478,8 +1478,8 @@ def test_guest_agent(tmp):
         "    seam = pathlib.Path(val('--seam'))\n"
         "    sys.exit(0 if seam.is_file() and seam.stat().st_size else 1)\n"
         "src, out = val('--input'), val('--out')\n"
-        "if val('--from') == 'x11':\n"
-        "    pathlib.Path(out).write_text('513\\tNative X11\\tfocused\\n')\n"
+        "if val('--from') in ('x11', 'wayland'):\n"
+        "    pathlib.Path(out).write_text('513\\tNative ' + val('--from') + '\\tfocused\\n')\n"
         "    sys.exit(0)\n"
         "data = pathlib.Path(src).read_bytes() if src else sys.stdin.buffer.read()\n"
         "pathlib.Path(out).write_bytes(data)\n")
@@ -1550,8 +1550,18 @@ def test_guest_agent(tmp):
                 "--agent-bin", str(fake_agent)], env=env)
     check(proc.returncode == 0
           and (state / "windows.feed").read_text()
-          == "513\tNative X11\tfocused\n",
+          == "513\tNative x11\tfocused\n",
           f"guest sync x11 feed writes native feed rc{proc.returncode} "
+          f"({proc.stderr.strip()})")
+    # Native Wayland feed: same native path as x11.
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(state), "--feed", "wayland",
+                "--clipboard", "none",
+                "--agent-bin", str(fake_agent)], env=env)
+    check(proc.returncode == 0
+          and (state / "windows.feed").read_text()
+          == "513\tNative wayland\tfocused\n",
+          f"guest sync wayland feed writes native feed rc{proc.returncode} "
           f"({proc.stderr.strip()})")
     for bad in (["--bogus"], ["--once", "--once"],
                 ["--interval-ms", "5"], ["--feed", "bogus"]):
