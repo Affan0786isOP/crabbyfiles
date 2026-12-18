@@ -291,6 +291,13 @@ run.
   boot + serial log) and asserts `CRABBY_BOOT_OK` from
   `crabby-boot-smoke.service`, which runs only under
   `crabby.smoke=1`. Menu rendering/LightDM login still manual.
+  The same script carries a fail-closed guest install probe
+  (`crabby.installprobe=verify` + install token: refuses
+  live/persistence boots and overlay/loop roots, checks fstab
+  root UUID, token marker, and suite binaries, emits
+  `CRABBY_INSTALL_OK`/`CRABBY_INSTALL_FAIL`) for the QEMU
+  install harness; fixture-tested in the validator, green
+  install-to-disk run still owed (no real install yet).
 - **GRUB theme**: `includes.binary/boot/grub/themes/crabby/`
   (background + menu colours, no custom fonts), wired by the
   guarded/idempotent 0910 hook only when present in the tree;
