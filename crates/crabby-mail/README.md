@@ -114,8 +114,9 @@ cargo test --manifest-path crates/crabby-mail/Cargo.toml
 - Reading-pane actions include Mark read/unread (Ctrl+U),
   Edit draft in Drafts, Archive/To Inbox, and permanent
   Delete in Trash behind a two-click confirmation.
-- Charset decoding covers UTF-8, ISO-8859-1/-15,
-  Windows-1252 and UTF-16 in bodies and encoded-words.
+- Charset decoding covers UTF-8, ISO-8859-1/-2/-5/-7/-9/-15,
+  Windows-1250/-1251/-1252, KOI8-R/-U, UTF-16 and UTF-32 in
+  bodies, encoded-words, and RFC 2231 parameters (Leap-5).
 
 ## Network: IMAP / SMTP
 
@@ -213,8 +214,9 @@ interop test.
   `foundation::tls_client`).
 - HTML bodies are not rendered as HTML; HTML-only mail shows
   safe extracted text (no remote content, links not actionable).
-- Charsets beyond UTF-8/ASCII, ISO-8859-1/-15, Windows-1252
-  and UTF-16 (e.g. Shift-JIS) fall back to lossy UTF-8.
+- Charsets beyond the set above (multi-byte Shift_JIS,
+  GB18030, EUC-JP/KR, which need full mapping tables) fall
+  back to lossy UTF-8.
 - Attachment bodies over 10 MiB are metadata-only locally
   and re-fetched on demand per click (see above); parts over
   the 64 MiB re-fetch cap stay metadata-only, a fetched
@@ -268,7 +270,7 @@ parked as Failed instead of sent, JSON nesting cap, unique
 atomic-save temp files with directory fsync, agent `health`
 counts-only verb with a bounded audit ring and export caps, and
 a 105-key en/es/fr/de chrome catalog. Local gate: crabby-mail
-165 lib + 5 bin tests. Real-server interop, screenshots, and
+199 lib + 5 bin tests. Real-server interop, screenshots, and
 native-speaker review remain owed (see GAPS.md).
 
 ## Leap-4 continued: Sieve (2026-12-18)
@@ -283,5 +285,27 @@ framing (capabilities, PUTSCRIPT/CHECKSCRIPT literals, SASL
 PLAIN, LISTSCRIPTS/response parsing). Honest limits: no
 ManageSieve transport is wired and nothing has run against a
 real server (port 4190, STARTTLS, server execution owed);
-`:regex` is reported unsupported, never approximated; vacation
-is modelled/reported only, this client sends no replies.
+`:regex` was reported unsupported then; vacation was
+modelled/reported only, this client sends no replies.
+
+## Leap-5: Sieve :regex, vacation planning, charsets (2026-12-18)
+
+`src/regex.rs`: bounded POSIX-ERE-style engine for Sieve
+`:regex` — unanchored search, anchors, bracket expressions
+with POSIX classes, alternation, groups, `* + ? {n,m}`,
+ASCII-casemap folding under the default comparator (exact
+under `i;octet`), compile-checked at validation time
+(`require "regex"` enforced), step-budgeted so pathological
+patterns report instead of hanging. No backreferences or
+collating symbols (compile errors, never approximated);
+`\d \w \s` shorthands are a documented extension a strict
+server may refuse at upload. Vacation replies are still not
+sent by this client, but `plan_vacation_reply` now produces
+the exact draft (Re: subject, In-Reply-To/References,
+`Auto-Submitted: auto-replied`) with RFC 5230 suppression
+(list mail, automated senders, own address, `:days` window)
+applied and testable offline; incoming `Auto-Submitted`
+loop detection is not possible yet (the header is not in
+the message model). Charset decoding gained ISO-8859-2/-5/
+-7/-9, Windows-1250/-1251, and KOI8-R/-U (see above).
+ManageSieve transport and real-server proof remain owed.

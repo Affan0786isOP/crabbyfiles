@@ -12,8 +12,10 @@
 //!   `header`/`address`/`envelope`/`exists`/`size`/`body` tests
 //!   with `:contains`/`:is`/`:matches`, `allof`/`anyof`/`not`);
 //! - a validator that reports missing `require`s, unknown
-//!   capabilities, and unsupported constructs (`:regex` is parsed
-//!   so it can be *reported*, never silently approximated);
+//!   capabilities, and unsupported constructs; `:regex` is
+//!   implemented locally since Leap-5 ([`crate::regex`]:
+//!   POSIX-ERE subset, bounded backtracking, compile-checked
+//!   at validation time, never approximated as a substring);
 //! - a local evaluator against a [`Message`] with RFC implicit-
 //!   keep semantics, so a script can be previewed before upload;
 //! - generation of a Sieve script from local [`Rule`]s, with an
@@ -65,8 +67,8 @@ pub enum MatchType {
     Contains,
     Is,
     Matches,
-    /// Parsed so validation can reject it honestly; the evaluator
-    /// never approximates a regex as a substring match.
+    /// POSIX-ERE-style pattern (Leap-5, [`crate::regex`]);
+    /// unanchored search, never approximated as a substring.
     Regex,
 }
 
@@ -1045,7 +1047,7 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                 names,
                 ..
             } => {
-                check_match(out, *match_type, comparator);
+                check_match(out, script, *match_type, comparator, keys);
                 if names.is_empty() || keys.is_empty() {
                     out.push(diag(SieveSeverity::Error, "test with empty name/key list"));
                 }
@@ -1056,7 +1058,7 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
                 keys,
             } => {
                 need(out, script, "body", "body test");
-                check_match(out, *match_type, comparator);
+                check_match(out, script, *match_type, comparator, keys);
                 if keys.is_empty() {
                     out.push(diag(SieveSeverity::Error, "body test with no keys"));
                 }
@@ -1069,12 +1071,28 @@ pub fn validate_sieve(script: &SieveScript) -> Vec<SieveDiagnostic> {
             _ => {}
         }
     }
-    fn check_match(out: &mut Vec<SieveDiagnostic>, mt: MatchType, comparator: &Comparator) {
+    fn check_match(
+        out: &mut Vec<SieveDiagnostic>,
+        script: &SieveScript,
+        mt: MatchType,
+        comparator: &Comparator,
+        keys: &[String],
+    ) {
         if mt == MatchType::Regex {
-            out.push(diag(
-                SieveSeverity::Error,
-                ":regex is not supported by this client; rewrite with :matches",
-            ));
+            // Leap-5: :regex is implemented locally
+            // (crate::regex); it still needs the capability
+            // declared, and every pattern must compile here so
+            // a broken pattern is caught before upload.
+            need(out, script, "regex", ":regex match type");
+            let case_insensitive = !matches!(comparator, Comparator::Octet);
+            for key in keys {
+                if let Err(e) = crate::regex::Regex::compile(key, case_insensitive) {
+                    out.push(diag(
+                        SieveSeverity::Error,
+                        format!(":regex pattern {key:?} does not compile: {e}"),
+                    ));
+                }
+            }
         }
         if let Comparator::Unknown(name) = comparator {
             out.push(diag(
@@ -1271,8 +1289,31 @@ fn key_matches(
     diagnostics: &mut Vec<String>,
 ) -> bool {
     if mt == MatchType::Regex {
-        diagnostics.push(":regex unsupported locally; test treated as false".into());
-        return false;
+        // Leap-5: real local evaluation via crate::regex.
+        // A pattern that does not compile, a value past the
+        // preview bound, or a step-budget exhaustion is a
+        // diagnostic plus false for that key — never a
+        // substring approximation.
+        let case_insensitive = !matches!(comparator, Comparator::Octet);
+        let mut matched = false;
+        for key in keys {
+            match crate::regex::Regex::compile(key, case_insensitive) {
+                Ok(regex) => {
+                    for value in values {
+                        match regex.is_match(value) {
+                            Ok(true) => matched = true,
+                            Ok(false) => {}
+                            Err(e) => diagnostics
+                                .push(format!(":regex preview limit: {e}; key treated as false")),
+                        }
+                    }
+                }
+                Err(e) => diagnostics.push(format!(
+                    ":regex pattern {key:?} does not compile: {e}; key treated as false"
+                )),
+            }
+        }
+        return matched;
     }
     values.iter().any(|value| {
         keys.iter().any(|key| match mt {
@@ -1490,6 +1531,178 @@ pub fn evaluate_sieve(script: &SieveScript, msg: &Message, ctx: &SieveContext) -
     );
     out.implicit_keep = !cancelled && !explicit_keep;
     out
+}
+
+// ---------------- vacation reply planning (Leap-5) ----------------
+
+/// Why a vacation reply must NOT be sent for a message.
+/// Planning only: this crate still sends no vacation replies;
+/// the planner produces the draft a host/server would send,
+/// with the RFC 5230 suppression rules applied, so the
+/// decision is testable offline instead of folklore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VacationSuppression {
+    /// List mail (`List-Id` / `List-Unsubscribe` present):
+    /// never auto-reply to a list.
+    ListMail,
+    /// Sender looks automated (noreply / mailer-daemon / …).
+    AutomatedSender(String),
+    /// The sender is one of the account's own addresses.
+    OwnAddress,
+    /// A reply already went to this sender inside the
+    /// `:days` window (RFC 5230 default 7 days).
+    AlreadyReplied { days: u32, last_reply_unix: i64 },
+    /// The vacation message text is empty.
+    EmptyMessage,
+    /// No usable sender address.
+    NoSender,
+}
+
+impl std::fmt::Display for VacationSuppression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VacationSuppression::ListMail => write!(f, "list mail; vacation reply suppressed"),
+            VacationSuppression::AutomatedSender(from) => {
+                write!(f, "automated sender {from}; vacation reply suppressed")
+            }
+            VacationSuppression::OwnAddress => {
+                write!(f, "own address; vacation reply suppressed")
+            }
+            VacationSuppression::AlreadyReplied {
+                days,
+                last_reply_unix,
+            } => write!(
+                f,
+                "already replied at {last_reply_unix}, inside the {days}-day window"
+            ),
+            VacationSuppression::EmptyMessage => write!(f, "vacation message is empty"),
+            VacationSuppression::NoSender => write!(f, "message has no sender address"),
+        }
+    }
+}
+
+/// A vacation reply ready to hand to the normal send path.
+/// Nothing here sends: the caller queues it like any draft,
+/// and records the send time per sender for the `:days`
+/// suppression window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VacationReplyDraft {
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+    /// `In-Reply-To` / `References` values (angle brackets
+    /// included), when the original carried a Message-ID.
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    /// Extra headers the send path must include verbatim
+    /// (`Auto-Submitted: auto-replied`, RFC 3834/5230).
+    pub headers: Vec<(String, String)>,
+}
+
+/// Local-parts that mark an automated sender for vacation
+/// suppression (RFC 5230 section 4.5 guidance, conservative
+/// set; matching is on the exact local-part, ASCII-folded,
+/// with `.`/`-`/`_` separators normalised away).
+const AUTOMATED_LOCAL_PARTS: &[&str] = &[
+    "noreply",
+    "no-reply",
+    "donotreply",
+    "do-not-reply",
+    "mailer-daemon",
+    "postmaster",
+    "bounce",
+    "bounces",
+    "notifications",
+    "notification",
+    "automated",
+    "auto-reply",
+    "autoreply",
+];
+
+/// Plan a vacation reply for `msg` from a `vacation` action's
+/// fields. `own_addresses` are the account's addresses;
+/// `last_reply_unix` is when a vacation reply last went to
+/// this sender (caller-owned state, never guessed). Honest
+/// limit: the message model does not carry the incoming
+/// `Auto-Submitted` header, so auto-reply-to-auto-reply loops
+/// through that header cannot be detected here — list and
+/// automated-sender suppression plus the `:days` window are
+/// what this planner can prove.
+pub fn plan_vacation_reply(
+    days: Option<u32>,
+    subject: Option<&str>,
+    message: &str,
+    msg: &Message,
+    own_addresses: &[&str],
+    last_reply_unix: Option<i64>,
+    now_unix: i64,
+) -> Result<VacationReplyDraft, VacationSuppression> {
+    if message.trim().is_empty() {
+        return Err(VacationSuppression::EmptyMessage);
+    }
+    let from = msg.from.email.trim();
+    if from.is_empty() || !from.contains('@') {
+        return Err(VacationSuppression::NoSender);
+    }
+    if msg.list_id.is_some() || msg.list_unsubscribe.is_some() {
+        return Err(VacationSuppression::ListMail);
+    }
+    if own_addresses
+        .iter()
+        .any(|own| own.trim().eq_ignore_ascii_case(from))
+    {
+        return Err(VacationSuppression::OwnAddress);
+    }
+    let local = from.split('@').next().unwrap_or("").to_ascii_lowercase();
+    // Strip a subaddress tag (noreply+tag@) before matching.
+    let local_base = local.split('+').next().unwrap_or("");
+    if AUTOMATED_LOCAL_PARTS.contains(&local_base) {
+        return Err(VacationSuppression::AutomatedSender(from.to_string()));
+    }
+    let days = days.unwrap_or(7).clamp(1, 365);
+    if let Some(last) = last_reply_unix {
+        if now_unix.saturating_sub(last) < i64::from(days) * 86_400 {
+            return Err(VacationSuppression::AlreadyReplied {
+                days,
+                last_reply_unix: last,
+            });
+        }
+    }
+    let subject = match subject {
+        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => {
+            let original = msg.subject.trim();
+            if original.is_empty() {
+                "Re: (no subject)".to_string()
+            } else if original.len() >= 3 && original[..3].eq_ignore_ascii_case("re:") {
+                original.to_string()
+            } else {
+                format!("Re: {original}")
+            }
+        }
+    };
+    let in_reply_to = msg
+        .message_id_header
+        .as_ref()
+        .map(|id| format!("<{}>", id.trim().trim_matches(['<', '>'])));
+    let mut references: Vec<String> = msg
+        .references
+        .iter()
+        .map(|id| format!("<{}>", id.trim().trim_matches(['<', '>'])))
+        .collect();
+    if let Some(id) = &in_reply_to {
+        if !references.contains(id) {
+            references.push(id.clone());
+        }
+    }
+    Ok(VacationReplyDraft {
+        to: from.to_string(),
+        subject,
+        body: message.trim().to_string(),
+        in_reply_to,
+        references,
+        headers: vec![("Auto-Submitted".into(), "auto-replied".into())],
+    })
 }
 
 // ---------------- generation from local rules ----------------
@@ -2151,18 +2364,139 @@ mod tests {
         assert!(validate_sieve(&parsed)
             .iter()
             .any(|d| d.message.contains("require after")));
+        // Leap-5: :regex without require "regex" is a
+        // validation error, but the local evaluator really
+        // evaluates it (no substring approximation).
         let parsed = parse_sieve("if header :regex \"Subject\" \"a.*\" { discard; }").unwrap();
         assert!(validate_sieve(&parsed)
             .iter()
             .any(|d| d.message.contains(":regex")));
         let out = evaluate_sieve(&parsed, &msg("a@b.com", "abc"), &SieveContext::default());
-        assert!(out.actions.is_empty(), "regex never approximated");
+        assert_eq!(out.actions.len(), 1, "regex evaluated for real");
+        let out = evaluate_sieve(&parsed, &msg("a@b.com", "xyz"), &SieveContext::default());
+        assert!(out.actions.is_empty(), "a.* does not match xyz anywhere");
         let parsed = parse_sieve("require \"made-up-cap\"; keep;").unwrap();
         assert!(validate_sieve(&parsed)
             .iter()
             .any(|d| d.severity == SieveSeverity::Warning));
         let parsed = parse_sieve("redirect \"not an address\";").unwrap();
         assert!(!validate_sieve(&parsed).is_empty());
+    }
+
+    #[test]
+    fn regex_match_type_validates_and_evaluates() {
+        // Leap-5: anchored pattern, default ASCII-casemap.
+        let script = "require [\"regex\", \"fileinto\"];\nif header :regex \"Subject\" \"^invoice #[0-9]+$\" { fileinto \"Billing\"; }";
+        let parsed = parse_sieve(script).unwrap();
+        let diags = validate_sieve(&parsed);
+        assert!(
+            diags.iter().all(|d| d.severity != SieveSeverity::Error),
+            "{diags:?}"
+        );
+        let hit = evaluate_sieve(
+            &parsed,
+            &msg("billing@example.com", "Invoice #4242"),
+            &SieveContext::default(),
+        );
+        assert_eq!(hit.actions.len(), 1);
+        let miss = evaluate_sieve(
+            &parsed,
+            &msg("billing@example.com", "Re: Invoice #4242"),
+            &SieveContext::default(),
+        );
+        assert!(miss.actions.is_empty());
+        // A pattern that does not compile is a validation
+        // error and an evaluator diagnostic, never a match.
+        let bad = parse_sieve(
+            "require \"regex\";\nif header :regex \"Subject\" \"(unclosed\" { discard; }",
+        )
+        .unwrap();
+        assert!(validate_sieve(&bad)
+            .iter()
+            .any(|d| d.severity == SieveSeverity::Error && d.message.contains("does not compile")));
+        let out = evaluate_sieve(&bad, &msg("a@b.com", "x"), &SieveContext::default());
+        assert!(out.actions.is_empty());
+        assert!(out
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("does not compile")));
+        // i;octet makes :regex case-sensitive.
+        let octet = parse_sieve(
+            "require [\"regex\", \"comparator-i;octet\"];\nif header :regex :comparator \"i;octet\" \"Subject\" \"^Invoice\" { discard; }",
+        )
+        .unwrap();
+        assert!(
+            evaluate_sieve(&octet, &msg("a@b.com", "invoice"), &SieveContext::default())
+                .actions
+                .is_empty()
+        );
+        assert_eq!(
+            evaluate_sieve(&octet, &msg("a@b.com", "Invoice"), &SieveContext::default())
+                .actions
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn vacation_reply_planning_suppresses_and_drafts() {
+        let now = 1_800_000_000i64;
+        let mut m = msg("alice@example.com", "Lunch tomorrow?");
+        m.list_id = None; // fixture carries one; not list mail here
+        let draft = plan_vacation_reply(
+            Some(7),
+            None,
+            "Away until Monday.",
+            &m,
+            &["me@example.com"],
+            None,
+            now,
+        )
+        .unwrap();
+        assert_eq!(draft.to, "alice@example.com");
+        assert_eq!(draft.subject, "Re: Lunch tomorrow?");
+        assert_eq!(draft.in_reply_to.as_deref(), Some("<id@example.com>"));
+        assert_eq!(draft.references, vec!["<id@example.com>".to_string()]);
+        assert_eq!(
+            draft.headers,
+            vec![("Auto-Submitted".to_string(), "auto-replied".to_string())]
+        );
+        // Explicit subject wins; Re: is not doubled.
+        m.subject = "Re: Lunch tomorrow?".into();
+        let draft = plan_vacation_reply(None, None, "Away.", &m, &[], None, now).unwrap();
+        assert_eq!(draft.subject, "Re: Lunch tomorrow?");
+        // Suppression: list mail, automated sender, own
+        // address, inside the :days window, empty message.
+        m.list_id = Some("News <news.example.com>".into());
+        assert_eq!(
+            plan_vacation_reply(None, None, "Away.", &m, &[], None, now),
+            Err(VacationSuppression::ListMail)
+        );
+        m.list_id = None;
+        m.from = Address::new(None, "no-reply+tag@example.com");
+        assert!(matches!(
+            plan_vacation_reply(None, None, "Away.", &m, &[], None, now),
+            Err(VacationSuppression::AutomatedSender(_))
+        ));
+        m.from = Address::new(None, "me@example.com");
+        assert_eq!(
+            plan_vacation_reply(None, None, "Away.", &m, &["ME@example.com"], None, now),
+            Err(VacationSuppression::OwnAddress)
+        );
+        m.from = Address::new(None, "alice@example.com");
+        assert!(matches!(
+            plan_vacation_reply(Some(7), None, "Away.", &m, &[], Some(now - 86_400), now),
+            Err(VacationSuppression::AlreadyReplied { days: 7, .. })
+        ));
+        // Outside the window it drafts again.
+        assert!(
+            plan_vacation_reply(Some(7), None, "Away.", &m, &[], Some(now - 8 * 86_400), now)
+                .is_ok()
+        );
+        assert_eq!(
+            plan_vacation_reply(None, None, "  ", &m, &[], None, now),
+            Err(VacationSuppression::EmptyMessage)
+        );
     }
 
     #[test]
