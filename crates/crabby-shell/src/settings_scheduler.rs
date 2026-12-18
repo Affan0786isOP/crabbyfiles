@@ -1,0 +1,901 @@
+//! Settings complete-OS depth: Task Scheduler model.
+//!
+//! The classic `taskschd.msc` surface as a pure model: named
+//! tasks, each a program + fixed argv (never a shell string),
+//! a trigger (daily / weekly / monthly / interval / at logon /
+//! at boot), an enabled flag, and a missed-run policy. The
+//! model computes next-run times with its own civil-date math
+//! (proleptic Gregorian, local naive time — timezone/DST
+//! application is the integrator's job and is stated as such),
+//! decides which tasks are due, and serializes to bounded text.
+//! Nothing here executes anything: a due task is a *plan* the
+//! integrator runs through the normal confirmation path.
+
+pub const MAX_TASKS: usize = 256;
+pub const MAX_ARGS: usize = 32;
+pub const MAX_ARG_LEN: usize = 512;
+pub const MAX_TEXT_BYTES: usize = 128 * 1024;
+
+// ------------------------------------------------------------ civil time
+
+/// Naive local date-time, minute resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DateTime {
+    pub year: i32,
+    pub month: u32, // 1..=12
+    pub day: u32,   // 1..=31
+    pub hour: u32,  // 0..=23
+    pub min: u32,   // 0..=59
+}
+
+/// Days from civil date (Howard Hinnant's algorithm), epoch
+/// 1970-01-01 = 0.
+pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y } as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((m + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    ((y + if m <= 2 { 1 } else { 0 }) as i32, m, d)
+}
+
+pub fn is_leap(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Weekday 0 = Sunday .. 6 = Saturday. 1970-01-01 was Thursday.
+pub fn weekday_of_days(days: i64) -> u32 {
+    (days + 4).rem_euclid(7) as u32
+}
+
+impl DateTime {
+    pub fn new(year: i32, month: u32, day: u32, hour: u32, min: u32) -> Option<DateTime> {
+        if !(1..=12).contains(&month)
+            || day < 1
+            || day > days_in_month(year, month)
+            || hour > 23
+            || min > 59
+        {
+            return None;
+        }
+        Some(DateTime {
+            year,
+            month,
+            day,
+            hour,
+            min,
+        })
+    }
+
+    pub fn to_minutes(self) -> i64 {
+        days_from_civil(self.year, self.month, self.day) * 1440
+            + self.hour as i64 * 60
+            + self.min as i64
+    }
+
+    pub fn from_minutes(minutes: i64) -> DateTime {
+        let days = minutes.div_euclid(1440);
+        let rem = minutes.rem_euclid(1440);
+        let (year, month, day) = civil_from_days(days);
+        DateTime {
+            year,
+            month,
+            day,
+            hour: (rem / 60) as u32,
+            min: (rem % 60) as u32,
+        }
+    }
+
+    pub fn add_minutes(self, delta: i64) -> DateTime {
+        DateTime::from_minutes(self.to_minutes() + delta)
+    }
+
+    pub fn weekday(self) -> u32 {
+        weekday_of_days(days_from_civil(self.year, self.month, self.day))
+    }
+
+    fn at(self, hour: u32, min: u32) -> DateTime {
+        DateTime { hour, min, ..self }
+    }
+
+    fn add_days(self, days: i64) -> DateTime {
+        DateTime::from_minutes(self.to_minutes() + days * 1440)
+    }
+}
+
+impl std::fmt::Display for DateTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            self.year, self.month, self.day, self.hour, self.min
+        )
+    }
+}
+
+// ------------------------------------------------------------ triggers
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    Daily {
+        hour: u32,
+        min: u32,
+    },
+    /// Bitmask of weekdays, bit 0 = Sunday.
+    Weekly {
+        days: u8,
+        hour: u32,
+        min: u32,
+    },
+    /// Day-of-month, clamped to the month's last day.
+    Monthly {
+        day: u32,
+        hour: u32,
+        min: u32,
+    },
+    /// Every `minutes` from `anchor` (anchor itself is a run).
+    Interval {
+        minutes: u32,
+        anchor: DateTime,
+    },
+    AtLogon,
+    AtBoot,
+}
+
+impl Trigger {
+    pub fn validate(&self) -> Result<(), SchedulerError> {
+        let bad_time = |h: u32, m: u32| h > 23 || m > 59;
+        match *self {
+            Trigger::Daily { hour, min } if bad_time(hour, min) => Err(
+                SchedulerError::InvalidTrigger("daily time out of range".into()),
+            ),
+            Trigger::Weekly { days, hour, min } => {
+                if days == 0 || days & !0x7f != 0 {
+                    Err(SchedulerError::InvalidTrigger(
+                        "weekly trigger needs at least one weekday".into(),
+                    ))
+                } else if bad_time(hour, min) {
+                    Err(SchedulerError::InvalidTrigger(
+                        "weekly time out of range".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            Trigger::Monthly { day, hour, min } => {
+                if !(1..=31).contains(&day) {
+                    Err(SchedulerError::InvalidTrigger(
+                        "monthly day must be 1..=31".into(),
+                    ))
+                } else if bad_time(hour, min) {
+                    Err(SchedulerError::InvalidTrigger(
+                        "monthly time out of range".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            Trigger::Interval { minutes, .. } => {
+                if minutes == 0 || minutes > 60 * 24 * 366 {
+                    Err(SchedulerError::InvalidTrigger(
+                        "interval must be 1 minute to 1 year".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match *self {
+            Trigger::Daily { hour, min } => format!("Daily at {hour:02}:{min:02}"),
+            Trigger::Weekly { days, hour, min } => {
+                const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+                let list: Vec<&str> = (0..7)
+                    .filter(|d| days & (1 << d) != 0)
+                    .map(|d| NAMES[d])
+                    .collect();
+                format!("Weekly {} at {hour:02}:{min:02}", list.join(", "))
+            }
+            Trigger::Monthly { day, hour, min } => {
+                format!("Monthly on day {day} at {hour:02}:{min:02}")
+            }
+            Trigger::Interval { minutes, anchor } => {
+                format!("Every {minutes} min from {anchor}")
+            }
+            Trigger::AtLogon => "At logon".into(),
+            Trigger::AtBoot => "At boot".into(),
+        }
+    }
+
+    /// First run strictly after `after`. `None` for event
+    /// triggers (logon/boot), which have no clock schedule.
+    pub fn next_run(&self, after: DateTime) -> Option<DateTime> {
+        match *self {
+            Trigger::Daily { hour, min } => {
+                let today = after.at(hour, min);
+                Some(if today > after {
+                    today
+                } else {
+                    today.add_days(1)
+                })
+            }
+            Trigger::Weekly { days, hour, min } => {
+                for offset in 0..8 {
+                    let cand = after.add_days(offset).at(hour, min);
+                    if cand > after && days & (1 << cand.weekday()) != 0 {
+                        return Some(cand);
+                    }
+                }
+                None // unreachable for a validated mask
+            }
+            Trigger::Monthly { day, hour, min } => {
+                let (mut y, mut m) = (after.year, after.month);
+                for _ in 0..14 {
+                    let clamped = day.min(days_in_month(y, m));
+                    let cand = DateTime {
+                        year: y,
+                        month: m,
+                        day: clamped,
+                        hour,
+                        min,
+                    };
+                    if cand > after {
+                        return Some(cand);
+                    }
+                    m += 1;
+                    if m > 12 {
+                        m = 1;
+                        y += 1;
+                    }
+                }
+                None
+            }
+            Trigger::Interval { minutes, anchor } => {
+                let step = minutes as i64;
+                let diff = after.to_minutes() - anchor.to_minutes();
+                let k = if diff < 0 { 0 } else { diff / step + 1 };
+                Some(anchor.add_minutes(k * step))
+            }
+            Trigger::AtLogon | Trigger::AtBoot => None,
+        }
+    }
+
+    /// Most recent scheduled run at or before `now`, if any —
+    /// the basis for missed-run detection.
+    pub fn previous_run(&self, now: DateTime) -> Option<DateTime> {
+        // Step back from just after `now` by searching forward
+        // from a bounded lookback window per trigger kind.
+        let lookback_min: i64 = match *self {
+            Trigger::Daily { .. } => 2 * 1440,
+            Trigger::Weekly { .. } => 8 * 1440,
+            Trigger::Monthly { .. } => 62 * 1440,
+            Trigger::Interval { minutes, .. } => minutes as i64 + 1,
+            Trigger::AtLogon | Trigger::AtBoot => return None,
+        };
+        let mut cursor = now.add_minutes(-lookback_min);
+        let mut last = None;
+        while let Some(next) = self.next_run(cursor) {
+            if next > now {
+                break;
+            }
+            last = Some(next);
+            cursor = next;
+        }
+        last
+    }
+}
+
+// ------------------------------------------------------------ tasks
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissedPolicy {
+    /// A run missed while the machine was off is dropped.
+    Skip,
+    /// Run once as soon as possible after a missed slot.
+    RunOnce,
+}
+
+impl MissedPolicy {
+    pub fn slug(self) -> &'static str {
+        match self {
+            MissedPolicy::Skip => "skip",
+            MissedPolicy::RunOnce => "run-once",
+        }
+    }
+    pub fn from_slug(s: &str) -> Option<MissedPolicy> {
+        match s {
+            "skip" => Some(MissedPolicy::Skip),
+            "run-once" => Some(MissedPolicy::RunOnce),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Task {
+    pub id: String,
+    pub name: String,
+    /// Bare program name or absolute path; never a shell string.
+    pub program: String,
+    pub args: Vec<String>,
+    pub trigger: Trigger,
+    pub enabled: bool,
+    pub missed: MissedPolicy,
+    pub last_run: Option<DateTime>,
+    pub last_result: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchedulerError {
+    InvalidId(String),
+    InvalidName,
+    InvalidProgram(String),
+    TooManyArgs,
+    ArgTooLong,
+    InvalidTrigger(String),
+    DuplicateId(String),
+    NotFound(String),
+    Full,
+}
+
+impl std::fmt::Display for SchedulerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SchedulerError::InvalidId(id) => write!(f, "invalid task id: {id:?}"),
+            SchedulerError::InvalidName => write!(f, "task name must be 1..=80 visible chars"),
+            SchedulerError::InvalidProgram(p) => write!(f, "invalid program: {p:?}"),
+            SchedulerError::TooManyArgs => write!(f, "at most {MAX_ARGS} arguments"),
+            SchedulerError::ArgTooLong => write!(f, "argument over {MAX_ARG_LEN} bytes"),
+            SchedulerError::InvalidTrigger(why) => write!(f, "invalid trigger: {why}"),
+            SchedulerError::DuplicateId(id) => write!(f, "task id already exists: {id}"),
+            SchedulerError::NotFound(id) => write!(f, "no task with id {id}"),
+            SchedulerError::Full => write!(f, "at most {MAX_TASKS} tasks"),
+        }
+    }
+}
+impl std::error::Error for SchedulerError {}
+
+pub fn valid_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !id.starts_with('-')
+        && !id.ends_with('-')
+}
+
+/// Program must be a bare name or absolute path with no shell
+/// metacharacters or whitespace — argv is passed directly.
+pub fn valid_program(program: &str) -> bool {
+    !program.is_empty()
+        && program.len() <= 512
+        && !program
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || ";|&$`\"'<>*?~#(){}".contains(c))
+        && !program.contains("..")
+}
+
+impl Task {
+    pub fn validate(&self) -> Result<(), SchedulerError> {
+        if !valid_task_id(&self.id) {
+            return Err(SchedulerError::InvalidId(self.id.clone()));
+        }
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 80 || name.chars().any(|c| c.is_control()) {
+            return Err(SchedulerError::InvalidName);
+        }
+        if !valid_program(&self.program) {
+            return Err(SchedulerError::InvalidProgram(self.program.clone()));
+        }
+        if self.args.len() > MAX_ARGS {
+            return Err(SchedulerError::TooManyArgs);
+        }
+        if self
+            .args
+            .iter()
+            .any(|a| a.len() > MAX_ARG_LEN || a.chars().any(|c| c.is_control()))
+        {
+            return Err(SchedulerError::ArgTooLong);
+        }
+        self.trigger.validate()
+    }
+
+    pub fn next_run(&self, after: DateTime) -> Option<DateTime> {
+        if self.enabled {
+            self.trigger.next_run(after)
+        } else {
+            None
+        }
+    }
+}
+
+/// Why a task is due at `now`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DueReason {
+    /// A scheduled slot passed since the last recorded run and
+    /// the policy is to catch up once.
+    MissedSlot { slot: DateTime },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scheduler {
+    pub tasks: Vec<Task>,
+    /// Master switch; off = nothing is due.
+    pub enabled: bool,
+}
+
+impl Scheduler {
+    pub fn add(&mut self, task: Task) -> Result<(), SchedulerError> {
+        task.validate()?;
+        if self.tasks.iter().any(|t| t.id == task.id) {
+            return Err(SchedulerError::DuplicateId(task.id.clone()));
+        }
+        if self.tasks.len() >= MAX_TASKS {
+            return Err(SchedulerError::Full);
+        }
+        self.tasks.push(task);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: &str) -> Result<Task, SchedulerError> {
+        match self.tasks.iter().position(|t| t.id == id) {
+            Some(i) => Ok(self.tasks.remove(i)),
+            None => Err(SchedulerError::NotFound(id.to_string())),
+        }
+    }
+
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), SchedulerError> {
+        match self.tasks.iter_mut().find(|t| t.id == id) {
+            Some(t) => {
+                t.enabled = enabled;
+                Ok(())
+            }
+            None => Err(SchedulerError::NotFound(id.to_string())),
+        }
+    }
+
+    /// Record a completed run (integrator reports the result).
+    pub fn record_run(
+        &mut self,
+        id: &str,
+        when: DateTime,
+        result: i32,
+    ) -> Result<(), SchedulerError> {
+        match self.tasks.iter_mut().find(|t| t.id == id) {
+            Some(t) => {
+                t.last_run = Some(when);
+                t.last_result = Some(result);
+                Ok(())
+            }
+            None => Err(SchedulerError::NotFound(id.to_string())),
+        }
+    }
+
+    /// Tasks whose most recent slot is after their last recorded
+    /// run and whose policy catches up. `Skip` tasks are never
+    /// due this way — their next slot is in the future by
+    /// construction. Event triggers are due via
+    /// [`Self::event_tasks`] instead.
+    pub fn due_tasks(&self, now: DateTime) -> Vec<(&Task, DueReason)> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.tasks
+            .iter()
+            .filter(|t| t.enabled && t.missed == MissedPolicy::RunOnce)
+            .filter_map(|t| {
+                let slot = t.trigger.previous_run(now)?;
+                let already_ran = t.last_run.map(|lr| lr >= slot).unwrap_or(false);
+                if already_ran {
+                    None
+                } else {
+                    Some((t, DueReason::MissedSlot { slot }))
+                }
+            })
+            .collect()
+    }
+
+    pub fn event_tasks(&self, trigger: Trigger) -> Vec<&Task> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.tasks
+            .iter()
+            .filter(|t| t.enabled && t.trigger == trigger)
+            .collect()
+    }
+
+    /// Soonest upcoming run across enabled clock tasks.
+    pub fn next_upcoming(&self, after: DateTime) -> Option<(&Task, DateTime)> {
+        if !self.enabled {
+            return None;
+        }
+        self.tasks
+            .iter()
+            .filter_map(|t| t.next_run(after).map(|when| (t, when)))
+            .min_by_key(|(_, when)| when.to_minutes())
+    }
+
+    // -------------------------------------------------- text form
+
+    pub fn to_text(&self) -> String {
+        let mut lines = vec![format!("scheduler.enabled={}", self.enabled)];
+        for t in &self.tasks {
+            lines.push(format!("task.{}.name={}", t.id, esc(&t.name)));
+            lines.push(format!("task.{}.program={}", t.id, esc(&t.program)));
+            for (i, a) in t.args.iter().enumerate() {
+                lines.push(format!("task.{}.arg{i}={}", t.id, esc(a)));
+            }
+            lines.push(format!(
+                "task.{}.trigger={}",
+                t.id,
+                trigger_to_text(t.trigger)
+            ));
+            lines.push(format!("task.{}.enabled={}", t.id, t.enabled));
+            lines.push(format!("task.{}.missed={}", t.id, t.missed.slug()));
+            if let Some(lr) = t.last_run {
+                lines.push(format!("task.{}.last_run={}", t.id, lr.to_minutes()));
+            }
+            if let Some(rc) = t.last_result {
+                lines.push(format!("task.{}.last_result={rc}", t.id));
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// Bounded parse; corrupt/invalid tasks are dropped and
+    /// counted, never half-applied.
+    pub fn from_text(text: &str) -> ParsedScheduler {
+        let mut sched = Scheduler {
+            tasks: Vec::new(),
+            enabled: true,
+        };
+        let mut dropped = 0usize;
+        if text.len() > MAX_TEXT_BYTES {
+            return ParsedScheduler {
+                scheduler: sched,
+                dropped: 1,
+            };
+        }
+        // Group fields by task id, preserving first-seen order.
+        let mut order: Vec<String> = Vec::new();
+        let mut fields: Vec<(String, String, String)> = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                dropped += 1;
+                continue;
+            };
+            if key == "scheduler.enabled" {
+                sched.enabled = value.trim() == "true";
+                continue;
+            }
+            let Some(rest) = key.strip_prefix("task.") else {
+                dropped += 1;
+                continue;
+            };
+            let Some((id, field)) = rest.split_once('.') else {
+                dropped += 1;
+                continue;
+            };
+            if !order.iter().any(|o| o == id) {
+                order.push(id.to_string());
+            }
+            fields.push((id.to_string(), field.to_string(), unesc(value)));
+        }
+        for id in order {
+            let get = |field: &str| {
+                fields
+                    .iter()
+                    .find(|(i, f, _)| *i == id && f == field)
+                    .map(|(_, _, v)| v.clone())
+            };
+            let mut args = Vec::new();
+            for i in 0..MAX_ARGS {
+                match get(&format!("arg{i}")) {
+                    Some(a) => args.push(a),
+                    None => break,
+                }
+            }
+            let task = (|| {
+                Some(Task {
+                    id: id.clone(),
+                    name: get("name")?,
+                    program: get("program")?,
+                    args,
+                    trigger: trigger_from_text(&get("trigger")?)?,
+                    enabled: get("enabled").map(|v| v == "true").unwrap_or(true),
+                    missed: get("missed")
+                        .and_then(|v| MissedPolicy::from_slug(&v))
+                        .unwrap_or(MissedPolicy::Skip),
+                    last_run: get("last_run")
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .map(DateTime::from_minutes),
+                    last_result: get("last_result").and_then(|v| v.parse::<i32>().ok()),
+                })
+            })();
+            match task {
+                Some(t) => {
+                    if sched.add(t).is_err() {
+                        dropped += 1;
+                    }
+                }
+                None => dropped += 1,
+            }
+        }
+        ParsedScheduler {
+            scheduler: sched,
+            dropped,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedScheduler {
+    pub scheduler: Scheduler,
+    pub dropped: usize,
+}
+
+fn trigger_to_text(t: Trigger) -> String {
+    match t {
+        Trigger::Daily { hour, min } => format!("daily:{hour:02}:{min:02}"),
+        Trigger::Weekly { days, hour, min } => format!("weekly:{days}:{hour:02}:{min:02}"),
+        Trigger::Monthly { day, hour, min } => format!("monthly:{day}:{hour:02}:{min:02}"),
+        Trigger::Interval { minutes, anchor } => {
+            format!("interval:{minutes}:{}", anchor.to_minutes())
+        }
+        Trigger::AtLogon => "logon".into(),
+        Trigger::AtBoot => "boot".into(),
+    }
+}
+
+fn trigger_from_text(s: &str) -> Option<Trigger> {
+    let parts: Vec<&str> = s.split(':').collect();
+    let num = |i: usize| parts.get(i).and_then(|p| p.parse::<u32>().ok());
+    let t = match parts.first().copied()? {
+        "daily" => Trigger::Daily {
+            hour: num(1)?,
+            min: num(2)?,
+        },
+        "weekly" => Trigger::Weekly {
+            days: u8::try_from(num(1)?).ok()?,
+            hour: num(2)?,
+            min: num(3)?,
+        },
+        "monthly" => Trigger::Monthly {
+            day: num(1)?,
+            hour: num(2)?,
+            min: num(3)?,
+        },
+        "interval" => Trigger::Interval {
+            minutes: num(1)?,
+            anchor: DateTime::from_minutes(parts.get(2)?.parse::<i64>().ok()?),
+        },
+        "logon" => Trigger::AtLogon,
+        "boot" => Trigger::AtBoot,
+        _ => return None,
+    };
+    t.validate().ok()?;
+    Some(t)
+}
+
+fn esc(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D")
+        .replace('\t', "%09")
+        .replace('=', "%3D")
+}
+
+fn unesc(s: &str) -> String {
+    s.replace("%3D", "=")
+        .replace("%09", "\t")
+        .replace("%0D", "\r")
+        .replace("%0A", "\n")
+        .replace("%25", "%")
+}
+
+/// Page preferences + the task list, rendered as Scheduler rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulerSettings {
+    pub scheduler: Scheduler,
+}
+
+impl Default for SchedulerSettings {
+    fn default() -> Self {
+        SchedulerSettings {
+            scheduler: Scheduler {
+                tasks: Vec::new(),
+                enabled: true,
+            },
+        }
+    }
+}
+
+impl SchedulerSettings {
+    pub fn to_text(&self) -> String {
+        self.scheduler.to_text()
+    }
+    pub fn from_text(text: &str) -> SchedulerSettings {
+        SchedulerSettings {
+            scheduler: Scheduler::from_text(text).scheduler,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime {
+        DateTime::new(y, mo, d, h, mi).unwrap()
+    }
+
+    #[test]
+    fn civil_math_round_trips_and_weekdays() {
+        for (y, m, d) in [(1970, 1, 1), (2026, 12, 18), (2024, 2, 29), (1900, 3, 1)] {
+            assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
+        }
+        assert_eq!(dt(1970, 1, 1, 0, 0).weekday(), 4); // Thursday
+        assert_eq!(dt(2026, 12, 18, 9, 0).weekday(), 5); // Friday
+        assert_eq!(
+            DateTime::from_minutes(dt(2026, 12, 18, 9, 30).to_minutes()),
+            dt(2026, 12, 18, 9, 30)
+        );
+        assert!(DateTime::new(2026, 2, 29, 0, 0).is_none());
+        assert!(DateTime::new(2024, 2, 29, 0, 0).is_some());
+    }
+
+    #[test]
+    fn next_run_daily_weekly_monthly_interval() {
+        let fri = dt(2026, 12, 18, 10, 0);
+        assert_eq!(
+            Trigger::Daily { hour: 9, min: 0 }.next_run(fri),
+            Some(dt(2026, 12, 19, 9, 0))
+        );
+        // Mon+Wed mask: next after Friday is Monday 2026-12-21.
+        let mw = Trigger::Weekly {
+            days: (1 << 1) | (1 << 3),
+            hour: 8,
+            min: 30,
+        };
+        assert_eq!(mw.next_run(fri), Some(dt(2026, 12, 21, 8, 30)));
+        // Monthly day 31 clamps to Feb 28 in 2027.
+        let m31 = Trigger::Monthly {
+            day: 31,
+            hour: 0,
+            min: 0,
+        };
+        assert_eq!(
+            m31.next_run(dt(2027, 2, 1, 0, 0)),
+            Some(dt(2027, 2, 28, 0, 0))
+        );
+        let iv = Trigger::Interval {
+            minutes: 90,
+            anchor: dt(2026, 12, 18, 9, 0),
+        };
+        assert_eq!(
+            iv.next_run(dt(2026, 12, 18, 9, 0)),
+            Some(dt(2026, 12, 18, 10, 30))
+        );
+        assert_eq!(
+            iv.next_run(dt(2026, 12, 18, 8, 0)),
+            Some(dt(2026, 12, 18, 9, 0))
+        );
+        assert_eq!(Trigger::AtLogon.next_run(fri), None);
+    }
+
+    fn task(id: &str, trigger: Trigger, missed: MissedPolicy) -> Task {
+        Task {
+            id: id.into(),
+            name: format!("Task {id}"),
+            program: "crabby-backup".into(),
+            args: vec!["--quiet".into()],
+            trigger,
+            enabled: true,
+            missed,
+            last_run: None,
+            last_result: None,
+        }
+    }
+
+    #[test]
+    fn validation_and_due_policy() {
+        let mut s = Scheduler {
+            tasks: Vec::new(),
+            enabled: true,
+        };
+        let mut bad = task("Bad Id", Trigger::AtLogon, MissedPolicy::Skip);
+        assert!(s.add(bad.clone()).is_err());
+        bad.id = "ok".into();
+        bad.program = "rm -rf /".into();
+        assert!(matches!(s.add(bad), Err(SchedulerError::InvalidProgram(_))));
+
+        s.add(task(
+            "nightly",
+            Trigger::Daily { hour: 2, min: 0 },
+            MissedPolicy::RunOnce,
+        ))
+        .unwrap();
+        s.add(task(
+            "skipped",
+            Trigger::Daily { hour: 2, min: 0 },
+            MissedPolicy::Skip,
+        ))
+        .unwrap();
+        let now = dt(2026, 12, 18, 9, 0);
+        let due = s.due_tasks(now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0.id, "nightly");
+        // After recording the run it is no longer due.
+        s.record_run("nightly", now, 0).unwrap();
+        assert!(s.due_tasks(now).is_empty());
+        // Master switch off: nothing due, nothing upcoming.
+        s.enabled = false;
+        assert!(s.next_upcoming(now).is_none());
+    }
+
+    #[test]
+    fn text_round_trip_and_corrupt_drop() {
+        let mut s = Scheduler {
+            tasks: Vec::new(),
+            enabled: true,
+        };
+        s.add(task(
+            "weekly-backup",
+            Trigger::Weekly {
+                days: 1 << 1,
+                hour: 3,
+                min: 15,
+            },
+            MissedPolicy::RunOnce,
+        ))
+        .unwrap();
+        s.add(task("on-logon", Trigger::AtLogon, MissedPolicy::Skip))
+            .unwrap();
+        let parsed = Scheduler::from_text(&s.to_text());
+        assert_eq!(parsed.scheduler, s);
+        assert_eq!(parsed.dropped, 0);
+        let messy = Scheduler::from_text(
+            "scheduler.enabled=true\ntask.broken.name=X\nnonsense\ntask.also-broken.program=evil;cmd\ntask.also-broken.name=Y\ntask.also-broken.trigger=daily:01:00\n",
+        );
+        assert_eq!(messy.scheduler.tasks.len(), 0);
+        assert!(messy.dropped >= 3);
+    }
+}

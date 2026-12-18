@@ -820,6 +820,8 @@ pub fn category_for_page(page: &str) -> Option<Category> {
         "privacy" | "privacy-security" => Category::Privacy,
         "accessibility" | "input" => Category::Accessibility,
         "control-panel" => Category::DefaultApps,
+        "advanced" | "troubleshooting" => Category::Update,
+        "scheduler" => Category::Startup,
         _ => return None,
     })
 }
