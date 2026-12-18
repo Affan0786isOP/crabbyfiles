@@ -604,31 +604,31 @@ pub fn sync_consumers(
         "remote" => {
             report
                 .notes
-                .push("remote host not enabled; state only (no host service driven)".into());
+                .push("remote host not enabled; state only (plan/session validation in settings_applet_probes; no host service driven)".into());
             Ok(())
         }
         "speech" => {
             report
                 .notes
-                .push("no recognition engine; state only".into());
+                .push("no recognition engine; state only (voice inventory/calibration plan in settings_applet_probes)".into());
             Ok(())
         }
         "phone_modem" => {
             report
                 .notes
-                .push("modem not enumerated or driven; state only".into());
+                .push("modem not enumerated or driven; state only (inventory parser/dial plan in settings_applet_probes)".into());
             Ok(())
         }
         "storage_spaces" => {
             report
                 .notes
-                .push("pool not created (needs privileged helper); state only".into());
+                .push("pool not created (needs privileged helper); state only (pool plan in settings_applet_plans)".into());
             Ok(())
         }
         "optimize" => {
             report
                 .notes
-                .push("trim/defrag not run (needs privileged helper); state only".into());
+                .push("trim/defrag not run (needs privileged helper); state only (eligibility plan in settings_applet_plans)".into());
             Ok(())
         }
         _ => Ok(()),

@@ -25,6 +25,8 @@ pub mod settings_accessibility;
 pub mod settings_accounts;
 pub mod settings_applet_backends;
 pub mod settings_applet_consumers;
+pub mod settings_applet_plans;
+pub mod settings_applet_probes;
 pub mod settings_apply_engine;
 pub mod settings_apps;
 pub mod settings_backends;
