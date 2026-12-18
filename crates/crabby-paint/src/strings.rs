@@ -1,12 +1,122 @@
-//! Paint chrome strings (i18n): toolbar, tool names and
-//! panel headings in English, Spanish, French and German,
-//! selected by `CRABBY_LANG` / `LANG` through the foundation
-//! locale parser (fallback chain ends in English). Status
-//! messages and deeper panel copy remain English for now —
-//! labelled honestly in the README; unknown keys/locales
+//! Paint chrome strings (i18n): toolbar, tool names, panel
+//! headings and the visible panel controls (colour, layers,
+//! mask, adjustments, selection, image resize, brush
+//! dynamics sliders, text controls) in English, Spanish,
+//! French and German. Locale precedence: `--locale`, then
+//! `CRABBY_PAINT_LOCALE`, `CRABBY_LOCALE`, `CRABBY_LANG`
+//! (legacy), `LC_ALL`, `LANG`, else English. An explicit
+//! `--locale` is strict (unsupported/invalid exits 2 in
+//! `main`); environment values are lenient — an unsupported
+//! or malformed value falls through to the next source and
+//! finally to English, matching POSIX locale behaviour.
+//! Regional tags are accepted everywhere (`fr_FR.UTF-8`
+//! resolves to French); only the primary subtag selects
+//! chrome strings. Status messages, blend-mode names (from
+//! the document crate), brush preset names, font-picker
+//! copy and deeper hints remain English for now — labelled
+//! honestly in the README/`--help`; unknown keys/locales
 //! fall back to the English string, never to a key name.
+//! Narrow grid cells (layer actions, selection actions)
+//! use the same kind of abbreviations English already used
+//! there ("Dup"/"Del"), and `small_button` shrinks long
+//! labels to fit instead of truncating them.
 
-use foundation::i18n::Locale;
+/// Languages with a chrome catalog, as primary subtags.
+pub const SUPPORTED_LANGUAGES: [&str; 4] = ["en", "es", "fr", "de"];
+
+/// Strict parse of a locale tag for `--locale`: `Some`
+/// primary subtag only for a well-formed tag whose
+/// language Paint ships (`en`/`es`/`fr`/`de`). Accepts
+/// BCP-47 (`fr-FR`), POSIX (`fr_FR.UTF-8`,
+/// `de_DE@euro`) and bare (`fr`) forms, case-insensitively;
+/// rejects empty/malformed tags and unsupported languages
+/// (`ja`, `C`, `123`, `fr--FR`, `fr!`) so a typo errors
+/// instead of silently falling back to English.
+pub fn parse_supported_locale(tag: &str) -> Option<&'static str> {
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return None;
+    }
+    // Strip a POSIX modifier (`@euro`) and encoding
+    // (`.UTF-8`); what remains must be subtags joined by
+    // `-`/`_`, each 1-8 ASCII alphanumerics, none empty.
+    let core = tag.split('@').next().unwrap_or("");
+    let core = core.split('.').next().unwrap_or("");
+    let mut parts = core.split(['-', '_']);
+    let primary = parts.next().unwrap_or("");
+    if primary.len() != 2 || !primary.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    for part in parts {
+        if part.is_empty() || part.len() > 8 || !part.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+    }
+    // A modifier/encoding suffix, when present, must also
+    // be well-formed (`fr@`, `fr.` are malformed).
+    for suffix in tag[core.len()..].split(['@', '.']).skip(1) {
+        if suffix.is_empty()
+            || !suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return None;
+        }
+    }
+    let primary = primary.to_ascii_lowercase();
+    SUPPORTED_LANGUAGES
+        .iter()
+        .find(|lang| **lang == primary)
+        .copied()
+}
+
+/// Environment sources for the chrome language, highest
+/// precedence first (after an explicit `--locale`).
+const LOCALE_ENV_VARS: [&str; 5] = [
+    "CRABBY_PAINT_LOCALE",
+    "CRABBY_LOCALE",
+    "CRABBY_LANG",
+    "LC_ALL",
+    "LANG",
+];
+
+/// Resolve the chrome language (primary subtag) from an
+/// explicit `--locale` value and an injected environment
+/// lookup (injected so precedence is unit-testable without
+/// mutating process env). `Err` only for an explicit
+/// `--locale` that is unsupported/malformed; environment
+/// values are lenient and fall through, ending in `en`.
+pub fn resolve_language(
+    cli_locale: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    if let Some(tag) = cli_locale {
+        return parse_supported_locale(tag)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                format!(
+                    "unsupported --locale {tag:?} (supported: en, es, fr, de; \
+                 regional tags like fr_FR.UTF-8 are accepted)"
+                )
+            });
+    }
+    for var in LOCALE_ENV_VARS {
+        if let Some(value) = env(var) {
+            if let Some(lang) = parse_supported_locale(&value) {
+                return Ok(lang.to_string());
+            }
+        }
+    }
+    Ok("en".into())
+}
+
+/// Language for this session from the environment (see
+/// module docs for precedence). Kept for existing callers
+/// (`App::new`); `main` layers an explicit `--locale` on
+/// top via [`resolve_language`].
+pub fn session_language() -> String {
+    resolve_language(None, |var| std::env::var(var).ok()).unwrap_or_else(|_| "en".into())
+}
 
 /// (key, en, es, fr, de)
 const STRINGS: &[(&str, &str, &str, &str, &str)] = &[
@@ -54,11 +164,13 @@ const STRINGS: &[(&str, &str, &str, &str, &str)] = &[
         "Transformer",
         "Transformieren",
     ),
+    // Short forms: the size value ("4 px") shares this row
+    // in the 156px tools panel; the long forms overlapped it.
     (
         "brush_size",
         "Brush size",
-        "Tamaño del pincel",
-        "Taille du pinceau",
+        "Tamaño pincel",
+        "Taille pinceau",
         "Pinselgröße",
     ),
     (
@@ -133,18 +245,241 @@ const STRINGS: &[(&str, &str, &str, &str, &str)] = &[
     ),
     ("tool_picker", "Picker", "Cuentagotas", "Pipette", "Pipette"),
     ("tool_text", "Text", "Texto", "Texte", "Text"),
+    // ---- tools panel toggles + selection actions
+    (
+        "fill_shapes",
+        "Fill shapes",
+        "Rellenar",
+        "Remplir",
+        "Füllen",
+    ),
+    (
+        "soft_brush",
+        "Soft brush",
+        "Pincel suave",
+        "Pinceau doux",
+        "Weicher Pinsel",
+    ),
+    ("sel_copy", "Copy", "Copiar", "Copier", "Kopie"),
+    ("sel_cut", "Cut", "Cortar", "Couper", "Schnitt"),
+    ("sel_paste", "Paste", "Pegar", "Coller", "Einfügen"),
+    ("sel_delete", "Delete", "Borrar", "Suppr.", "Löschen"),
+    ("sel_crop", "Crop", "Recorte", "Cadrer", "Zuschn."),
+    ("sel_clear", "Clear", "Limpiar", "Effacer", "Löschen"),
+    // ---- colour panel
+    ("colour", "Colour", "Color", "Couleur", "Farbe"),
+    ("swap", "Swap", "Cambiar", "Échanger", "Tauschen"),
+    (
+        "primary_secondary",
+        "Primary / secondary",
+        "Primario / secundario",
+        "Primaire / secondaire",
+        "Primär / Sekundär",
+    ),
+    (
+        "click_to_type",
+        "click to type",
+        "clic para escribir",
+        "cliquer pour saisir",
+        "klicken zum Tippen",
+    ),
+    (
+        "harmonies",
+        "Harmonies",
+        "Armonías",
+        "Harmonies",
+        "Harmonien",
+    ),
+    ("recent", "Recent", "Recientes", "Récents", "Zuletzt"),
+    (
+        "picked_colours_hint",
+        "picked colours land here",
+        "colores elegidos aquí",
+        "couleurs choisies ici",
+        "gewählte Farben hier",
+    ),
+    // ---- layers panel (abbreviated like English Dup/Del:
+    // six buttons share the 236px panel, ~29px each)
+    ("layer_add", "Add", "Añad.", "Ajout", "Neu"),
+    ("layer_dup", "Dup", "Dupl.", "Dupl.", "Dupl."),
+    ("layer_del", "Del", "Borr.", "Suppr", "Lösch"),
+    ("layer_up", "Up", "Subir", "Haut", "Hoch"),
+    ("layer_down", "Down", "Bajar", "Bas", "Runter"),
+    ("layer_merge", "Merge", "Fus.", "Fus.", "Ver."),
+    ("opacity", "Opacity", "Opacidad", "Opacité", "Deckkraft"),
+    (
+        "no_blend",
+        "No blend",
+        "Sin fusión",
+        "Sans fusion",
+        "Keine Mischung",
+    ),
+    (
+        "mask_on",
+        "Mask: on active layer",
+        "Máscara: en capa activa",
+        "Masque : sur le calque actif",
+        "Maske: auf aktiver Ebene",
+    ),
+    (
+        "mask_none",
+        "Mask: none on active layer",
+        "Máscara: ninguna en la capa",
+        "Masque : aucun sur le calque",
+        "Maske: keine auf aktiver Ebene",
+    ),
+    // Mask-paint cycle button is one third of the panel;
+    // Hide/Reveal use the bare verb outside English so the
+    // label fits without truncation.
+    (
+        "mask_paint_off",
+        "Paint: off",
+        "Pintar: no",
+        "Peindre : non",
+        "Malen: aus",
+    ),
+    (
+        "mask_paint_hide",
+        "Paint: Hide",
+        "Ocultar",
+        "Cacher",
+        "Verstecken",
+    ),
+    (
+        "mask_paint_reveal",
+        "Paint: Reveal",
+        "Mostrar",
+        "Révéler",
+        "Zeigen",
+    ),
+    ("invert", "Invert", "Invertir", "Inverser", "Umkehren"),
+    ("apply", "Apply", "Aplicar", "Appliquer", "Anwenden"),
+    ("remove", "Remove", "Quitar", "Retirer", "Entfernen"),
+    ("linear", "Linear", "Lineal", "Linéaire", "Linear"),
+    ("radial", "Radial", "Radial", "Radial", "Radial"),
+    // ---- adjustments grid + heading-row controls
+    ("hue", "Hue", "Tono", "Teinte", "Farbton"),
+    (
+        "as_layer_on",
+        "As layer: on",
+        "Como capa: sí",
+        "En calque : oui",
+        "Als Ebene: an",
+    ),
+    (
+        "as_layer_off",
+        "As layer: off",
+        "Como capa: no",
+        "En calque : non",
+        "Als Ebene: aus",
+    ),
+    ("gray", "Gray", "Gris", "Gris", "Grau"),
+    ("blur", "Blur", "Desenfoque", "Flou", "Unschärfe"),
+    ("sharpen", "Sharpen", "Nitidez", "Netteté", "Schärfen"),
+    ("bright", "Bright+", "Brillo+", "Clarté+", "Hell+"),
+    (
+        "contrast",
+        "Contrast+",
+        "Contraste+",
+        "Contraste+",
+        "Kontrast+",
+    ),
+    ("saturate", "Saturate+", "Saturar+", "Saturer+", "Sättigen+"),
+    ("flip_h", "Flip H", "Voltear H", "Miroir H", "Spiegeln H"),
+    ("flip_v", "Flip V", "Voltear V", "Miroir V", "Spiegeln V"),
+    ("rotate", "Rotate", "Girar", "Pivoter", "Drehen"),
+    // ---- image panel (resize / rename / canvas line)
+    ("canvas", "Canvas", "Lienzo", "Toile", "Leinwand"),
+    (
+        "unsaved",
+        "unsaved",
+        "sin guardar",
+        "non enregistré",
+        "ungespeichert",
+    ),
+    ("width", "Width", "Ancho", "Largeur", "Breite"),
+    ("height", "Height", "Alto", "Hauteur", "Höhe"),
+    (
+        "anchor_centre",
+        "Anchor: centre",
+        "Ancla: centro",
+        "Ancre : centre",
+        "Anker: Mitte",
+    ),
+    (
+        "anchor_top_left",
+        "Anchor: top-left",
+        "Ancla: sup. izq.",
+        "Ancre : haut-gauche",
+        "Anker: oben links",
+    ),
+    (
+        "apply_resize",
+        "Apply resize",
+        "Aplicar tamaño",
+        "Appliquer taille",
+        "Größe anwenden",
+    ),
+    ("rename", "Rename", "Renombrar", "Renommer", "Umbenennen"),
+    // ---- brush dynamics sliders (opacity reuses `opacity`)
+    (
+        "velocity_thin",
+        "Velocity thin",
+        "Adelgazar vel.",
+        "Affiner vitesse",
+        "Tempo dünner",
+    ),
+    (
+        "taper_in",
+        "Taper in",
+        "Entrada gradual",
+        "Entrée progressive",
+        "Anlauf",
+    ),
+    (
+        "taper_out",
+        "Taper out",
+        "Salida gradual",
+        "Sortie progressive",
+        "Auslauf",
+    ),
+    (
+        "stabilizer",
+        "Stabilizer",
+        "Estabilizador",
+        "Stabilisateur",
+        "Stabilisator",
+    ),
+    ("spacing", "Spacing", "Espaciado", "Espacement", "Abstand"),
+    (
+        "fill_tolerance",
+        "Fill tolerance",
+        "Tolerancia relleno",
+        "Tolérance remplissage",
+        "Fülltoleranz",
+    ),
+    (
+        "gradient_angle",
+        "Gradient angle",
+        "Ángulo degradado",
+        "Angle du dégradé",
+        "Verlaufswinkel",
+    ),
+    // ---- text-tool controls
+    ("bold", "Bold", "Negrita", "Gras", "Fett"),
+    ("commit", "Commit", "Confirmar", "Valider", "Übernehmen"),
+    ("cancel", "Cancel", "Cancelar", "Annuler", "Abbrechen"),
+    ("edit", "Edit", "Editar", "Modifier", "Bearbeiten"),
+    // ---- canvas chrome
+    ("fit", "Fit", "Ajustar", "Ajuster", "Einpassen"),
+    (
+        "demo_artwork",
+        "DEMO ARTWORK",
+        "ARTE DEMO",
+        "ART DÉMO",
+        "DEMO-KUNST",
+    ),
 ];
-
-/// Language for this session: `CRABBY_LANG`, else `LANG`,
-/// else English. Only the primary subtag matters here.
-pub fn session_language() -> String {
-    let tag = std::env::var("CRABBY_LANG")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var("LANG").ok())
-        .unwrap_or_else(|| "en".into());
-    Locale::parse(&tag).language
-}
 
 /// Translated chrome string for `key` in `language`
 /// (primary subtag); English fallback for unknown
@@ -166,20 +501,138 @@ pub fn tr(language: &str, key: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn chrome_strings_translate_with_english_fallback() {
         assert_eq!(tr("es", "open"), "Abrir");
         assert_eq!(tr("fr", "layers"), "Calques");
+        assert_eq!(tr("fr", "colour"), "Couleur");
         assert_eq!(tr("de", "tool_eraser"), "Radierer");
         assert_eq!(tr("ja", "open"), "Open", "unknown language falls back");
         assert_eq!(tr("es", "no-such-key"), "");
-        // Every key has all four languages non-empty.
+    }
+
+    #[test]
+    fn catalog_is_complete_with_no_duplicate_keys() {
+        let mut seen = HashSet::new();
         for (k, en, es, fr, de) in STRINGS {
+            assert!(seen.insert(*k), "duplicate key {k}");
             assert!(
-                !en.is_empty() && !es.is_empty() && !fr.is_empty() && !de.is_empty(),
-                "{k}"
+                !en.trim().is_empty()
+                    && !es.trim().is_empty()
+                    && !fr.trim().is_empty()
+                    && !de.trim().is_empty(),
+                "{k} missing a locale"
             );
+            // Every key resolves in every supported locale.
+            for lang in SUPPORTED_LANGUAGES {
+                assert!(!tr(lang, k).is_empty(), "{k}/{lang}");
+            }
+        }
+        assert!(STRINGS.len() >= 80, "depth catalog, got {}", STRINGS.len());
+    }
+
+    #[test]
+    fn strict_locale_parse_accepts_regional_rejects_typos() {
+        for (tag, want) in [
+            ("en", "en"),
+            ("es", "es"),
+            ("fr", "fr"),
+            ("de", "de"),
+            ("FR", "fr"),
+            ("fr-FR", "fr"),
+            ("fr_FR.UTF-8", "fr"),
+            ("de_DE@euro", "de"),
+            ("es-ES.UTF-8", "es"),
+            (" en_US ", "en"),
+        ] {
+            assert_eq!(parse_supported_locale(tag), Some(want), "{tag}");
+        }
+        for tag in [
+            "",
+            " ",
+            "ja",
+            "ja_JP.UTF-8",
+            "C",
+            "POSIX",
+            "123",
+            "f",
+            "fra",
+            "fr--FR",
+            "fr-",
+            "-fr",
+            "fr!",
+            "fr_FR.UTF-8!",
+            "fr@",
+            "fr.",
+            "en,fr",
+        ] {
+            assert_eq!(parse_supported_locale(tag), None, "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn locale_precedence_cli_then_env_chain_then_english() {
+        let env = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |var: &str| pairs.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone())
+        };
+        // --locale beats every env source.
+        assert_eq!(
+            resolve_language(
+                Some("de"),
+                env(&[("CRABBY_PAINT_LOCALE", "fr"), ("LANG", "es_ES.UTF-8")])
+            )
+            .unwrap(),
+            "de"
+        );
+        // Each env source beats the ones after it.
+        let chain = [
+            ("CRABBY_PAINT_LOCALE", "fr", "fr"),
+            ("CRABBY_LOCALE", "de", "de"),
+            ("CRABBY_LANG", "es", "es"),
+            ("LC_ALL", "en_US.UTF-8", "en"),
+            ("LANG", "fr_FR.UTF-8", "fr"),
+        ];
+        for (i, (var, _, want)) in chain.iter().enumerate() {
+            let pairs: Vec<(&str, &str)> = chain[i..].iter().map(|(k, v, _)| (*k, *v)).collect();
+            assert_eq!(
+                resolve_language(None, env(&pairs)).unwrap(),
+                *want,
+                "{var} should win over later sources"
+            );
+        }
+        // Nothing set: English.
+        assert_eq!(resolve_language(None, env(&[])).unwrap(), "en");
+        // Lenient env: unsupported/malformed/empty values
+        // fall through to the next source, then English.
+        assert_eq!(
+            resolve_language(
+                None,
+                env(&[
+                    ("CRABBY_PAINT_LOCALE", "ja_JP.UTF-8"),
+                    ("CRABBY_LOCALE", ""),
+                    ("LC_ALL", "C.UTF-8"),
+                    ("LANG", "fr_FR.UTF-8"),
+                ])
+            )
+            .unwrap(),
+            "fr"
+        );
+        assert_eq!(
+            resolve_language(None, env(&[("LANG", "ja_JP.UTF-8")])).unwrap(),
+            "en"
+        );
+        // Strict CLI: unsupported/malformed is an error
+        // naming the value and the supported set.
+        for tag in ["ja", "", "fr!"] {
+            let err = resolve_language(Some(tag), env(&[("LANG", "fr")])).unwrap_err();
+            assert!(err.contains("--locale"), "{err}");
+            assert!(err.contains("en, es, fr, de"), "{err}");
         }
     }
 }

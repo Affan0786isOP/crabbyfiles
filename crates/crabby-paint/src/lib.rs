@@ -52,7 +52,7 @@ pub mod strings;
 pub mod text_tool;
 pub use crabby_suite_ui::png;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasInfo};
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasHealth, CanvasInfo};
 pub use canvas::{
     blend_over, decode_to_canvas, demo_artwork, encode_bmp, harmonies, hsv_to_argb, lerp_color,
     rgb_to_hsv, Canvas, History, SelectionTransform, MAX_CANVAS_DIM,

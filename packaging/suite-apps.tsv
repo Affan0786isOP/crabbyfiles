@@ -40,7 +40,7 @@ mail	crabby-mail	Crabby Mail	apps	Network;Email;	Local-first mail client (sync i
 media	crabby-media	Crabby Media	apps	AudioVideo;Player;	Music and video player and library	false	Media Player	audio/mpeg;audio/flac;audio/ogg;audio/wav;video/mp4;video/webm;video/x-matroska;	music;video;player;media;	%F	crabby-media	false
 notes	crabby-notes	Crabby Notes	apps	Office;TextEditor;Utility;	Notebooks, tags and markdown notes	false	Notes		notes;notebook;markdown;		crabby-notes	false
 office	crabby-office	Crabby Office	apps	Office;WordProcessor;Spreadsheet;Presentation;	Writer, Sheets and Slides office suite (early, demo data)	false	Office Suite		office;writer;sheets;slides;documents;spreadsheet;presentation;	%F	crabby-office	false
-paint	crabby-paint	Crabby Paint	apps	Graphics;RasterGraphics;	Lightweight raster drawing	false	Paint Program	image/png;image/jpeg;image/bmp;	paint;draw;sketch;	%F	crabby-paint	false
+paint	crabby-paint	Crabby Paint	apps	Graphics;RasterGraphics;	Lightweight raster drawing	false	Paint Program	image/png;image/jpeg;image/gif;image/webp;image/bmp;	paint;draw;sketch;	%F	crabby-paint	false
 pdf	crabby-pdf	Crabby PDF	apps	Office;Viewer;	PDF reader and editor-lite	false	PDF Reader	application/pdf;	pdf;documents;reader;	%F	crabby-pdf	false
 terminal	crabby-terminal	Crabby Terminal	apps	System;TerminalEmulator;Utility;	Tabbed terminal	false	Terminal		terminal;shell;console;command line;		crabby-terminal	false
 text-editor	crabby-text-editor	Crabby Text Editor	apps	Utility;TextEditor;Development;	Tabbed text editor with syntax highlighting and find/replace	false	Text Editor	text/plain;text/markdown;text/x-rust;text/x-python;text/x-csrc;text/x-shellscript;application/json;	editor;notepad;text;code;	%F	crabby-text-editor	false
