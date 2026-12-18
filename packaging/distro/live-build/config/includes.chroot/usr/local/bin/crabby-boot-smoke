@@ -57,6 +57,10 @@ SERIAL="${CRABBY_SMOKE_SERIAL:-/dev/ttyS0}"
 SMOKE_ON=0; SMOKE_OFF=0; BOOT_LIVE=0; PERSIST=0; NOPERSIST=0
 INSTALL_MODE=""; INSTALL_TOKEN=""; ROOT_UUID=""
 PROBE_MODE=""; PROBE_TOKEN=""
+# Seen flags: an empty first value is still a value, so
+# key= key=real is a conflicting duplicate, not a fresh key.
+INSTALL_MODE_SEEN=0; INSTALL_TOKEN_SEEN=0; ROOT_UUID_SEEN=0
+PROBE_MODE_SEEN=0; PROBE_TOKEN_SEEN=0
 set -f
 # shellcheck disable=SC2086
 set -- $(cat "$CMDLINE_FILE" 2>/dev/null)
@@ -77,40 +81,48 @@ for _word in "$@" ""; do
   _count=$((_count + 1))
   [ "$_count" -gt 512 ] && break
   case "$_tok" in
-    crabby.smoke=1) SMOKE_ON=1 ;;
-    crabby.smoke=0) SMOKE_OFF=1 ;;
+    # One pair of surrounding quotes on the value is stripped,
+    # matching the Rust boot_mode parser (crabby.smoke="1").
+    crabby.smoke=1|'crabby.smoke="1"') SMOKE_ON=1 ;;
+    crabby.smoke=0|'crabby.smoke="0"') SMOKE_OFF=1 ;;
     boot=live) BOOT_LIVE=1 ;;
     persistence) PERSIST=1 ;;
     nopersistence) NOPERSIST=1 ;;
     crabby.installprobe=*)
       _v=${_tok#crabby.installprobe=}
-      if [ -n "$INSTALL_MODE" ] && [ "$INSTALL_MODE" != "$_v" ]; then
+      if [ "$INSTALL_MODE_SEEN" = 1 ] && [ "$INSTALL_MODE" != "$_v" ]; then
         INSTALL_MODE="conflict"
-      else INSTALL_MODE=$_v; fi ;;
+      else INSTALL_MODE=$_v; fi
+      INSTALL_MODE_SEEN=1 ;;
     crabby.installtoken=*)
       _v=${_tok#crabby.installtoken=}
-      if [ -n "$INSTALL_TOKEN" ] && [ "$INSTALL_TOKEN" != "$_v" ]; then
+      if [ "$INSTALL_TOKEN_SEEN" = 1 ] && [ "$INSTALL_TOKEN" != "$_v" ]; then
         INSTALL_TOKEN="!"
-      else INSTALL_TOKEN=$_v; fi ;;
+      else INSTALL_TOKEN=$_v; fi
+      INSTALL_TOKEN_SEEN=1 ;;
     root=UUID=*)
       _v=${_tok#root=UUID=}
-      if [ -n "$ROOT_UUID" ] && [ "$ROOT_UUID" != "$_v" ]; then
+      if [ "$ROOT_UUID_SEEN" = 1 ] && [ "$ROOT_UUID" != "$_v" ]; then
         ROOT_UUID="!"
-      else ROOT_UUID=$_v; fi ;;
+      else ROOT_UUID=$_v; fi
+      ROOT_UUID_SEEN=1 ;;
     crabby.persistprobe=*)
       _v=${_tok#crabby.persistprobe=}
-      if [ -n "$PROBE_MODE" ] && [ "$PROBE_MODE" != "$_v" ]; then
+      if [ "$PROBE_MODE_SEEN" = 1 ] && [ "$PROBE_MODE" != "$_v" ]; then
         PROBE_MODE="conflict"
-      else PROBE_MODE=$_v; fi ;;
+      else PROBE_MODE=$_v; fi
+      PROBE_MODE_SEEN=1 ;;
     crabby.persisttoken=*)
       _v=${_tok#crabby.persisttoken=}
-      if [ -n "$PROBE_TOKEN" ] && [ "$PROBE_TOKEN" != "$_v" ]; then
+      if [ "$PROBE_TOKEN_SEEN" = 1 ] && [ "$PROBE_TOKEN" != "$_v" ]; then
         PROBE_TOKEN="!"
-      else PROBE_TOKEN=$_v; fi ;;
+      else PROBE_TOKEN=$_v; fi
+      PROBE_TOKEN_SEEN=1 ;;
   esac
   _tok=""
 done
 set --
+set +f
 
 emit_and_poweroff() { # marker
   echo "$1"

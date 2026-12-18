@@ -66,11 +66,15 @@ if [ -r "$CMDLINE_FILE" ]; then
     _count=$((_count + 1))
     [ "$_count" -gt 512 ] && break
     case "$_tok" in
-      crabby.recovery=1|crabby.smoke=1) exit 0 ;;
+      # Quoted values strip one pair of quotes, as in the Rust
+      # boot_mode parser: crabby.recovery="1" is a recovery boot.
+      crabby.recovery=1|'crabby.recovery="1"'|\
+      crabby.smoke=1|'crabby.smoke="1"') exit 0 ;;
     esac
     _tok=""
   done
   set --
+  set +f
 fi
 command -v crabby-installer >/dev/null 2>&1 || command -v crabbyfiles >/dev/null 2>&1 || exit 0
 STATE_DIR="${XDG_CONFIG_HOME:-${HOME:-}/.config}/crabby"

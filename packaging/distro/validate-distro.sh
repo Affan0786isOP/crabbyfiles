@@ -349,6 +349,11 @@ HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TM
 grep -qx 'wizard=1' "$STAGE_TMP/home/first-boot-runs" \
   || err "quoted recovery label falsely skipped first-boot wizard"
 rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
+# A quoted value is still the token (Rust parser strips one pair
+# of quotes): crabby.recovery="1" skips OOBE like the bare form.
+printf 'boot=live crabby.recovery="1" quiet\n' > "$STAGE_TMP/cmdline"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE="$STAGE_TMP/cmdline" sh "$FB"
+[ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "quoted-value recovery boot ran first-boot wizard"
 # A failing wizard writes no done marker and retries next login.
 cat > "$STAGE_TMP/stubbin/crabby-installer" <<'EOS'
 #!/bin/sh
@@ -721,6 +726,16 @@ esac
 case "$(probe "$BASE crabby.persistprobe=absent crabby.persisttoken=tok-1 persistence nopersistence")" in
   CRABBY_PERSIST_FAIL:*persistence-param-ambiguous*) ;;
   *) err "persistence+nopersistence did not fail closed" ;;
+esac
+# Quoted value still arms (one quote pair stripped, Rust parity);
+# an empty first value is a value, so empty-then-real duplicates
+# conflict instead of silently taking the real one.
+[ "$(probe 'boot=live crabby.smoke="1" crabby.persistprobe=check crabby.persisttoken=tok-1 persistence')" \
+    = "CRABBY_PERSIST_CHECK_OK" ] \
+  || err "quoted-value crabby.smoke did not arm the probe"
+case "$(probe "$BASE crabby.persistprobe= crabby.persistprobe=check crabby.persisttoken=tok-1 persistence")" in
+  CRABBY_PERSIST_FAIL:*bad-mode:conflict*) ;;
+  *) err "empty-then-real persistprobe duplicate did not fail closed" ;;
 esac
 # Symlink safety: the probe runs as root against a
 # user-controlled persisted home, so a planted symlink at the
