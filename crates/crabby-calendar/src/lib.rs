@@ -43,6 +43,12 @@ pub mod demo;
 pub mod exceptions;
 pub mod i18n;
 pub mod ics;
+pub mod itip;
+pub use itip::{
+    apply_proposal, build_cancel_document, build_refresh_request, event_changes, parse_itip,
+    plan_itip, ItipMessage, ItipMethod, ItipProposal, ProposalKind as ItipProposalKind, MAX_ITIP_BYTES,
+    MAX_ITIP_EVENTS,
+};
 pub mod journal;
 pub use journal::{
     journal_between, journal_category_counts, journal_on, journal_streak_days, parse_journal,

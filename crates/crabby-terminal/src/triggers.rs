@@ -1,0 +1,639 @@
+//! Output triggers: user rules that react to terminal output
+//! lines (Leap-7).
+//!
+//! iTerm2-style triggers — "when a line matches `BUILD
+//! FAILED`, ring the bell / post a notification / bookmark
+//! the line / highlight it" — are how people watch long
+//! builds without staring at them. This crate had the pieces
+//! (regex find, bookmarks, the announcer, the notification
+//! gate) but no rule model joining them, and the obvious
+//! implementation is a footgun collection:
+//!
+//! - a trigger that can *run a command* turns program output
+//!   into code execution (`echo "BUILD FAILED"` in a repo
+//!   README would fire it) — so actions here are deliberately
+//!   limited to highlight / bell / notify / bookmark /
+//!   announce, and a rule asking for execution is refused at
+//!   parse time, by name;
+//! - a rule matching every line (`.*`, or `e`) must not be
+//!   able to spam notifications or pin unbounded bookmarks —
+//!   per-rule cooldown, a global per-batch firing cap, and
+//!   match-count statistics that make a bad rule visible;
+//! - matching runs over *rendered lines* the caller supplies,
+//!   bounded per line and per batch, using the crate's
+//!   linear-time regex (no backtracking blowup on hostile
+//!   output);
+//! - rules are data: a small text format that round-trips,
+//!   validates every line, and reports every bad line instead
+//!   of silently dropping the rule the user thought they had.
+//!
+//! The engine is pure: feed it lines with timestamps, it
+//! returns firings; the window routes them to the bell,
+//! announcer, notification gate and bookmark set.
+
+use crate::regex::Regex;
+
+/// Most rules one set may hold.
+pub const MAX_RULES: usize = 128;
+/// Longest pattern, chars.
+pub const MAX_PATTERN_CHARS: usize = 512;
+/// Longest line examined, chars (longer lines are truncated
+/// for matching and the firing says so).
+pub const MAX_LINE_CHARS: usize = 4096;
+/// Most lines examined in one batch.
+pub const MAX_BATCH_LINES: usize = 4096;
+/// Most firings returned from one batch.
+pub const MAX_FIRINGS_PER_BATCH: usize = 256;
+/// Default per-rule cooldown.
+pub const DEFAULT_COOLDOWN_MS: u64 = 5_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TriggerAction {
+    /// Highlight the matched span (colour name carried by rule).
+    Highlight,
+    Bell,
+    /// Desktop notification (through the host_osc gate).
+    Notify,
+    /// Pin a scrollback bookmark at the line.
+    Bookmark,
+    /// Screen-reader announcement (through announce.rs).
+    Announce,
+}
+
+impl TriggerAction {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Highlight => "highlight",
+            Self::Bell => "bell",
+            Self::Notify => "notify",
+            Self::Bookmark => "bookmark",
+            Self::Announce => "announce",
+        }
+    }
+    fn from_name(name: &str) -> Result<Self, String> {
+        match name {
+            "highlight" => Ok(Self::Highlight),
+            "bell" => Ok(Self::Bell),
+            "notify" => Ok(Self::Notify),
+            "bookmark" => Ok(Self::Bookmark),
+            "announce" => Ok(Self::Announce),
+            // Named refusals: a user porting an iTerm2 rule set
+            // must learn *why* this one did not import.
+            "run" | "exec" | "command" | "shell" | "send" | "type" | "input" => Err(format!(
+                "action '{name}' refused: triggers never execute or type; \
+                 output must not become code execution"
+            )),
+            other => Err(format!("unknown trigger action '{other}'")),
+        }
+    }
+}
+
+pub struct TriggerRule {
+    pub name: String,
+    pub pattern: String,
+    pub insensitive: bool,
+    pub actions: Vec<TriggerAction>,
+    /// Highlight colour name (validated against a small set).
+    pub color: Option<String>,
+    pub cooldown_ms: u64,
+    /// Fire at most once until re-armed.
+    pub once: bool,
+    pub enabled: bool,
+    compiled: Option<Regex>,
+    last_fired_ms: Option<u64>,
+    fired_count: u64,
+    suppressed_count: u64,
+    armed: bool,
+}
+
+impl std::fmt::Debug for TriggerRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TriggerRule")
+            .field("name", &self.name)
+            .field("pattern", &self.pattern)
+            .field("actions", &self.actions)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+// Regex has no Debug/PartialEq; compare rules by their data.
+impl PartialEq for TriggerRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.pattern == other.pattern
+            && self.insensitive == other.insensitive
+            && self.actions == other.actions
+            && self.color == other.color
+            && self.cooldown_ms == other.cooldown_ms
+            && self.once == other.once
+            && self.enabled == other.enabled
+    }
+}
+impl Eq for TriggerRule {}
+
+pub const HIGHLIGHT_COLORS: &[&str] = &[
+    "red", "orange", "yellow", "green", "cyan", "blue", "magenta", "white",
+];
+
+impl TriggerRule {
+    pub fn new(
+        name: &str,
+        pattern: &str,
+        insensitive: bool,
+        actions: Vec<TriggerAction>,
+    ) -> Result<Self, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 64 {
+            return Err("trigger name must be 1..=64 chars".to_string());
+        }
+        if name.chars().any(|c| c.is_control()) {
+            return Err("trigger name contains control characters".to_string());
+        }
+        if pattern.is_empty() || pattern.chars().count() > MAX_PATTERN_CHARS {
+            return Err(format!("pattern must be 1..={MAX_PATTERN_CHARS} chars"));
+        }
+        if actions.is_empty() {
+            return Err("trigger needs at least one action".to_string());
+        }
+        let compiled = Regex::new(pattern, insensitive)
+            .map_err(|e| format!("invalid pattern: {}", e.message))?;
+        // A pattern that matches the empty string fires on
+        // every line; that is never what the user meant.
+        if compiled.search_from(&[], 0).is_some() {
+            return Err("pattern matches the empty string (would fire on every line)".to_string());
+        }
+        Ok(Self {
+            name: name.to_string(),
+            pattern: pattern.to_string(),
+            insensitive,
+            actions,
+            color: None,
+            cooldown_ms: DEFAULT_COOLDOWN_MS,
+            once: false,
+            enabled: true,
+            compiled: Some(compiled),
+            last_fired_ms: None,
+            fired_count: 0,
+            suppressed_count: 0,
+            armed: true,
+        })
+    }
+
+    pub fn with_color(mut self, color: &str) -> Result<Self, String> {
+        if !HIGHLIGHT_COLORS.contains(&color) {
+            return Err(format!(
+                "unknown highlight colour '{color}' (one of {})",
+                HIGHLIGHT_COLORS.join(", ")
+            ));
+        }
+        self.color = Some(color.to_string());
+        Ok(self)
+    }
+    pub fn with_cooldown(mut self, cooldown_ms: u64) -> Self {
+        self.cooldown_ms = cooldown_ms.min(3_600_000);
+        self
+    }
+    pub fn once(mut self) -> Self {
+        self.once = true;
+        self
+    }
+    pub fn fired_count(&self) -> u64 {
+        self.fired_count
+    }
+    pub fn suppressed_count(&self) -> u64 {
+        self.suppressed_count
+    }
+    pub fn rearm(&mut self) {
+        self.armed = true;
+        self.last_fired_ms = None;
+    }
+
+    /// Match one line; returns the (start, end) cell span.
+    pub fn match_line(&self, line: &[char]) -> Option<(usize, usize)> {
+        let compiled = self.compiled.as_ref()?;
+        let (start, end) = compiled.search_from(line, 0)?;
+        if start == end {
+            None // empty match: not a firing
+        } else {
+            Some((start, end))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Firing {
+    pub rule_name: String,
+    pub actions: Vec<TriggerAction>,
+    pub color: Option<String>,
+    /// Absolute line number as supplied by the caller.
+    pub line_no: usize,
+    /// Matched span, cell columns within the line.
+    pub span: (usize, usize),
+    /// The matched text, sanitised and capped — for the
+    /// notification/announcement body.
+    pub matched_text: String,
+    pub line_truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchReport {
+    pub firings: Vec<Firing>,
+    pub lines_examined: usize,
+    /// Firings suppressed by cooldown / once / batch cap.
+    pub suppressed: usize,
+}
+
+#[derive(Default)]
+pub struct TriggerSet {
+    rules: Vec<TriggerRule>,
+}
+
+impl TriggerSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+    pub fn rules(&self) -> &[TriggerRule] {
+        &self.rules
+    }
+
+    pub fn add(&mut self, rule: TriggerRule) -> Result<(), String> {
+        if self.rules.len() >= MAX_RULES {
+            return Err(format!("too many trigger rules (cap {MAX_RULES})"));
+        }
+        if self.rules.iter().any(|r| r.name == rule.name) {
+            return Err(format!("duplicate trigger name '{}'", rule.name));
+        }
+        self.rules.push(rule);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.rules.len();
+        self.rules.retain(|r| r.name != name);
+        self.rules.len() != before
+    }
+
+    pub fn set_enabled(&mut self, name: &str, enabled: bool) -> bool {
+        match self.rules.iter_mut().find(|r| r.name == name) {
+            Some(rule) => {
+                rule.enabled = enabled;
+                if enabled {
+                    rule.rearm();
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn rearm_all(&mut self) {
+        for rule in &mut self.rules {
+            rule.rearm();
+        }
+    }
+
+    /// Examine rendered lines `(absolute_line_no, text)` at
+    /// time `now_ms`. Rules are tried in order; a line may
+    /// fire several rules. Cooldown/`once` suppression and the
+    /// batch cap are counted, never silent.
+    pub fn examine(&mut self, lines: &[(usize, &str)], now_ms: u64) -> BatchReport {
+        let mut report = BatchReport::default();
+        for (line_no, text) in lines.iter().take(MAX_BATCH_LINES) {
+            report.lines_examined += 1;
+            let truncated = text.chars().count() > MAX_LINE_CHARS;
+            let chars: Vec<char> = text.chars().take(MAX_LINE_CHARS).collect();
+            for rule in &mut self.rules {
+                if !rule.enabled {
+                    continue;
+                }
+                let Some(span) = rule.match_line(&chars) else {
+                    continue;
+                };
+                let cooling = rule
+                    .last_fired_ms
+                    .is_some_and(|last| now_ms.saturating_sub(last) < rule.cooldown_ms);
+                if cooling || (rule.once && !rule.armed) {
+                    rule.suppressed_count += 1;
+                    report.suppressed += 1;
+                    continue;
+                }
+                if report.firings.len() >= MAX_FIRINGS_PER_BATCH {
+                    rule.suppressed_count += 1;
+                    report.suppressed += 1;
+                    continue;
+                }
+                rule.last_fired_ms = Some(now_ms);
+                rule.fired_count += 1;
+                if rule.once {
+                    rule.armed = false;
+                }
+                let matched: String = chars[span.0..span.1]
+                    .iter()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect();
+                report.firings.push(Firing {
+                    rule_name: rule.name.clone(),
+                    actions: rule.actions.clone(),
+                    color: rule.color.clone(),
+                    line_no: *line_no,
+                    span,
+                    matched_text: matched,
+                    line_truncated: truncated,
+                });
+            }
+        }
+        report
+    }
+
+    /// Text format, one rule per line:
+    /// `name | pattern | actions | key=value …`
+    /// Keys: `color=`, `cooldown_ms=`, `once=1`, `enabled=0`,
+    /// `insensitive=1`. `#` comments and blank lines allowed.
+    /// A `|` inside a pattern is written `\|`.
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        for rule in &self.rules {
+            let actions: Vec<&str> = rule.actions.iter().map(|a| a.name()).collect();
+            out.push_str(&format!(
+                "{} | {} | {}",
+                rule.name,
+                rule.pattern.replace('|', "\\|"),
+                actions.join(",")
+            ));
+            if let Some(color) = &rule.color {
+                out.push_str(&format!(" | color={color}"));
+            }
+            if rule.cooldown_ms != DEFAULT_COOLDOWN_MS {
+                out.push_str(&format!(" | cooldown_ms={}", rule.cooldown_ms));
+            }
+            if rule.once {
+                out.push_str(" | once=1");
+            }
+            if !rule.enabled {
+                out.push_str(" | enabled=0");
+            }
+            if rule.insensitive {
+                out.push_str(" | insensitive=1");
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn from_text(text: &str) -> (Self, Vec<(usize, String)>) {
+        let mut set = Self::new();
+        let mut errors = Vec::new();
+        if text.len() > 256 * 1024 {
+            errors.push((0, "trigger file too large".to_string()));
+            return (set, errors);
+        }
+        for (idx, raw) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            match parse_rule_line(line) {
+                Ok(rule) => {
+                    if let Err(e) = set.add(rule) {
+                        errors.push((line_no, e));
+                    }
+                }
+                Err(e) => errors.push((line_no, e)),
+            }
+        }
+        (set, errors)
+    }
+
+    pub fn summary(&self) -> String {
+        let enabled = self.rules.iter().filter(|r| r.enabled).count();
+        let fired: u64 = self.rules.iter().map(|r| r.fired_count).sum();
+        let suppressed: u64 = self.rules.iter().map(|r| r.suppressed_count).sum();
+        format!(
+            "{} trigger(s), {enabled} enabled, {fired} firing(s), {suppressed} suppressed",
+            self.rules.len()
+        )
+    }
+}
+
+fn split_unescaped(line: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek() == Some(&'|') {
+            cur.push('|');
+            chars.next();
+        } else if c == '|' {
+            parts.push(cur.trim().to_string());
+            cur = String::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    parts.push(cur.trim().to_string());
+    parts
+}
+
+fn parse_rule_line(line: &str) -> Result<TriggerRule, String> {
+    let parts = split_unescaped(line);
+    if parts.len() < 3 {
+        return Err("expected 'name | pattern | actions'".to_string());
+    }
+    let mut insensitive = false;
+    // Options may appear in any trailing field; scan first so
+    // the pattern compiles with the right case sensitivity.
+    let mut options: Vec<(String, String)> = Vec::new();
+    for part in &parts[3..] {
+        let (k, v) = part
+            .split_once('=')
+            .ok_or_else(|| format!("bad option '{part}' (want key=value)"))?;
+        if k.trim() == "insensitive" {
+            insensitive = v.trim() == "1";
+        }
+        options.push((k.trim().to_string(), v.trim().to_string()));
+    }
+    let mut actions = Vec::new();
+    for name in parts[2].split(',') {
+        let action = TriggerAction::from_name(name.trim())?;
+        if !actions.contains(&action) {
+            actions.push(action);
+        }
+    }
+    let mut rule = TriggerRule::new(&parts[0], &parts[1], insensitive, actions)?;
+    for (k, v) in options {
+        match k.as_str() {
+            "color" => rule = rule.with_color(&v)?,
+            "cooldown_ms" => {
+                let ms: u64 = v.parse().map_err(|_| format!("bad cooldown_ms '{v}'"))?;
+                rule = rule.with_cooldown(ms);
+            }
+            "once" => {
+                if v == "1" {
+                    rule = rule.once();
+                }
+            }
+            "enabled" => rule.enabled = v != "0",
+            "insensitive" => {}
+            other => return Err(format!("unknown option '{other}'")),
+        }
+    }
+    Ok(rule)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_rule() -> TriggerRule {
+        TriggerRule::new(
+            "build-failed",
+            "BUILD FAILED|error\\[E[0-9]+\\]",
+            false,
+            vec![TriggerAction::Bell, TriggerAction::Notify],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fires_with_span_and_text() {
+        let mut set = TriggerSet::new();
+        set.add(build_rule()).unwrap();
+        let report = set.examine(&[(42, "xx BUILD FAILED yy"), (43, "all good")], 1_000);
+        assert_eq!(report.firings.len(), 1);
+        let f = &report.firings[0];
+        assert_eq!(f.line_no, 42);
+        assert_eq!(f.span, (3, 15));
+        assert_eq!(f.matched_text, "BUILD FAILED");
+        assert_eq!(report.lines_examined, 2);
+    }
+
+    #[test]
+    fn cooldown_suppresses_and_counts() {
+        let mut set = TriggerSet::new();
+        set.add(build_rule().with_cooldown(5_000)).unwrap();
+        let lines = [(0, "BUILD FAILED"), (1, "BUILD FAILED")];
+        let first = set.examine(&lines, 1_000);
+        assert_eq!(first.firings.len(), 1);
+        assert_eq!(first.suppressed, 1);
+        // Still cooling at +4s, free at +5s.
+        assert_eq!(set.examine(&lines[..1], 5_000).firings.len(), 0);
+        assert_eq!(set.examine(&lines[..1], 6_000).firings.len(), 1);
+        assert_eq!(set.rules()[0].fired_count(), 2);
+        assert!(set.rules()[0].suppressed_count() >= 2);
+    }
+
+    #[test]
+    fn once_rule_rearms() {
+        let mut set = TriggerSet::new();
+        set.add(build_rule().once().with_cooldown(0)).unwrap();
+        assert_eq!(set.examine(&[(0, "BUILD FAILED")], 0).firings.len(), 1);
+        assert_eq!(set.examine(&[(1, "BUILD FAILED")], 10_000).firings.len(), 0);
+        set.rearm_all();
+        assert_eq!(set.examine(&[(2, "BUILD FAILED")], 20_000).firings.len(), 1);
+    }
+
+    #[test]
+    fn execution_actions_refused_by_name() {
+        let (set, errors) = TriggerSet::from_text("evil | BUILD FAILED | run\n");
+        assert!(set.is_empty());
+        assert!(errors[0].1.contains("never execute"), "{errors:?}");
+        let (set, errors) = TriggerSet::from_text("x | y | send\n");
+        assert!(set.is_empty());
+        assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn empty_matching_pattern_refused() {
+        assert!(TriggerRule::new("bad", ".*", false, vec![TriggerAction::Bell]).is_err());
+        assert!(TriggerRule::new("bad", "a*", false, vec![TriggerAction::Bell]).is_err());
+        assert!(TriggerRule::new("bad", "[", false, vec![TriggerAction::Bell]).is_err());
+        assert!(TriggerRule::new("", "x", false, vec![TriggerAction::Bell]).is_err());
+        assert!(TriggerRule::new("ok", "x", false, vec![]).is_err());
+    }
+
+    #[test]
+    fn text_round_trip() {
+        let mut set = TriggerSet::new();
+        set.add(
+            TriggerRule::new(
+                "errors",
+                "error|warning",
+                true,
+                vec![TriggerAction::Highlight, TriggerAction::Bookmark],
+            )
+            .unwrap()
+            .with_color("red")
+            .unwrap()
+            .with_cooldown(1_000)
+            .once(),
+        )
+        .unwrap();
+        let text = set.to_text();
+        let (back, errors) = TriggerSet::from_text(&text);
+        assert!(errors.is_empty(), "{text} -> {errors:?}");
+        assert_eq!(back.rules(), set.rules());
+    }
+
+    #[test]
+    fn text_errors_reported_per_line() {
+        let (set, errors) = TriggerSet::from_text(
+            "# comment\nok | hello | bell\nbroken line\nok | dup | bell\nbad | x | frobnicate\nbad2 | x | bell | color=plaid\n",
+        );
+        assert_eq!(set.len(), 1);
+        assert_eq!(errors.len(), 4);
+        assert_eq!(errors[0].0, 3);
+    }
+
+    #[test]
+    fn batch_caps_and_truncation() {
+        let mut set = TriggerSet::new();
+        set.add(
+            TriggerRule::new("e", "error", false, vec![TriggerAction::Highlight])
+                .unwrap()
+                .with_cooldown(0),
+        )
+        .unwrap();
+        let long = format!("{}error", "x".repeat(MAX_LINE_CHARS + 100));
+        let report = set.examine(&[(0, long.as_str())], 0);
+        // The match is past the truncation point: no firing,
+        // and no panic on the long line.
+        assert_eq!(report.firings.len(), 0);
+        let many: Vec<(usize, &str)> = (0..1000).map(|i| (i, "error here")).collect();
+        let report = set.examine(&many, 1);
+        assert_eq!(report.firings.len(), MAX_FIRINGS_PER_BATCH);
+        assert!(report.suppressed > 0);
+    }
+
+    #[test]
+    fn disabled_rule_silent_and_summary() {
+        let mut set = TriggerSet::new();
+        set.add(build_rule()).unwrap();
+        assert!(set.set_enabled("build-failed", false));
+        assert_eq!(set.examine(&[(0, "BUILD FAILED")], 0).firings.len(), 0);
+        assert!(set.set_enabled("build-failed", true));
+        assert_eq!(set.examine(&[(0, "BUILD FAILED")], 0).firings.len(), 1);
+        assert!(set.summary().contains("1 trigger"));
+        assert!(set.remove("build-failed"));
+        assert!(!set.remove("build-failed"));
+    }
+
+    #[test]
+    fn hostile_output_is_just_text() {
+        let mut set = TriggerSet::new();
+        set.add(build_rule()).unwrap();
+        // Escape-laden "output" cannot widen the match or the
+        // reported text.
+        let report = set.examine(&[(0, "\x1b[31mBUILD FAILED\x1b[0m")], 0);
+        assert_eq!(report.firings.len(), 1);
+        assert!(!report.firings[0].matched_text.contains('\x1b'));
+    }
+}

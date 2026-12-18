@@ -1,6 +1,10 @@
 //! Filesystem watching. Linux: inotify via direct libc FFI (no crates).
 //! Other platforms return [`WatchError::Unsupported`] until their native
-//! backends (ReadDirectoryChangesW / FSEvents) land.
+//! backends (ReadDirectoryChangesW / FSEvents) land; callers must not
+//! treat that as "no changes ever" — [`native_backend`] names the
+//! honest state per platform and `watch_session` falls back to
+//! bounded polling snapshots there (and whenever inotify itself
+//! fails, e.g. watch-descriptor limits).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -84,6 +88,82 @@ impl From<std::io::Error> for WatchError {
 }
 
 pub type WatchResult<T> = Result<T, WatchError>;
+
+/// Which change-notification mechanism this platform build can
+/// actually use today. This is the honest gate the app surfaces
+/// in its status/diagnostics instead of implying native watching
+/// everywhere: only Linux has a native backend; Windows and
+/// macOS are polling until ReadDirectoryChangesW / FSEvents are
+/// implemented and verified on real hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchBackend {
+    /// Linux inotify (implemented, non-recursive per directory).
+    NativeInotify,
+    /// No native backend yet; bounded polling snapshots are the
+    /// supported path. `native_name` is the owed backend.
+    PollingFallback { native_name: &'static str },
+}
+
+impl WatchBackend {
+    pub fn is_native(self) -> bool {
+        matches!(self, WatchBackend::NativeInotify)
+    }
+
+    /// Short honest label for status lines and diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            WatchBackend::NativeInotify => "inotify",
+            WatchBackend::PollingFallback { .. } => "polling",
+        }
+    }
+
+    /// Why this backend, in one sentence, for diagnostics.
+    pub fn describe(self) -> &'static str {
+        match self {
+            WatchBackend::NativeInotify => {
+                "native inotify watching (per open folder, non-recursive)"
+            }
+            WatchBackend::PollingFallback { native_name } => match native_name {
+                "ReadDirectoryChangesW" => {
+                    "polling snapshots; native ReadDirectoryChangesW watching is not implemented yet"
+                }
+                "FSEvents" => {
+                    "polling snapshots; native FSEvents watching is not implemented yet"
+                }
+                _ => "polling snapshots; no native watcher for this platform yet",
+            },
+        }
+    }
+}
+
+/// The native-watch state of the platform this binary was built
+/// for. Compile-time truth, not a runtime probe: even on Linux,
+/// [`Watcher::new`] can still fail at runtime (descriptor
+/// limits), and the session layer degrades to polling then.
+pub fn native_backend() -> WatchBackend {
+    #[cfg(target_os = "linux")]
+    {
+        WatchBackend::NativeInotify
+    }
+    #[cfg(target_os = "windows")]
+    {
+        WatchBackend::PollingFallback {
+            native_name: "ReadDirectoryChangesW",
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        WatchBackend::PollingFallback {
+            native_name: "FSEvents",
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        WatchBackend::PollingFallback {
+            native_name: "native watcher",
+        }
+    }
+}
 
 // inotify mask bits (linux/inotify.h)
 #[cfg(target_os = "linux")]
@@ -333,6 +413,41 @@ impl Drop for Watcher {
 mod tests {
     #[cfg(target_os = "linux")]
     use super::*;
+
+    #[test]
+    fn backend_gate_is_honest_per_platform() {
+        let backend = super::native_backend();
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(backend, super::WatchBackend::NativeInotify);
+            assert!(backend.is_native());
+            assert_eq!(backend.label(), "inotify");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                backend,
+                super::WatchBackend::PollingFallback {
+                    native_name: "ReadDirectoryChangesW"
+                }
+            );
+            assert!(!backend.is_native());
+            assert!(backend.describe().contains("not implemented yet"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                backend,
+                super::WatchBackend::PollingFallback {
+                    native_name: "FSEvents"
+                }
+            );
+            assert!(!backend.is_native());
+            assert!(backend.describe().contains("not implemented yet"));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        assert!(!backend.is_native());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

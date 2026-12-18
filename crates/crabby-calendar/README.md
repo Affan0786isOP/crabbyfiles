@@ -277,3 +277,22 @@ send), one daily working-hours window per attendee (no lunch
 breaks/per-day exceptions), holds are in-memory only (not yet
 in the store file), and no GUI dialog paints the assistant
 model yet (screenshots owed when it does).
+
+## Leap-10: inbound iTIP processing (2026-12-18)
+
+`src/itip.rs`: incoming `METHOD:REQUEST/REPLY/CANCEL/ADD/
+PUBLISH` documents are planned against the local store
+instead of blindly imported — SEQUENCE comparison (stale and
+duplicate versions ignored, same-sequence-different-content
+flagged for review with a field-level change list), organizer
+authority checks (a sender who is not the organizer, or a
+reply claiming someone else answered, needs review), attendee
+reply recording, and occurrence cancellations. Proposals
+apply only on explicit user confirmation; nothing declines,
+accepts, or sends automatically. `COUNTER`/`DECLINECOUNTER`
+are reported unsupported, not approximated. Outbound
+`METHOD:CANCEL` (SEQUENCE bumped) and `METHOD:REFRESH`
+documents can be built as review drafts. Honest limits: no
+transport (mail/CalDAV scheduling delivery owed), attendee
+PARTSTAT is recorded on the proposal but the store still
+persists addresses only, no GUI review surface yet.

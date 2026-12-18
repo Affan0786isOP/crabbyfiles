@@ -147,7 +147,7 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 ## Current status (honest)
 
 Workspace: **51 crates** (50 workspace + quarantined tls-rustls),
-**2,102 screenshots** in `screenshots/`, agent registry at
+**2,105 screenshots** in `screenshots/`, agent registry at
 **652 typed actions** (re-measured on `main` 2026-12-18,
 `packaging/check-release-facts.py` green; latest published
 release is still v0.1.3, v0.2.0 in development). Earlier

@@ -873,8 +873,14 @@ app, the testing still owed before the app can be called done.
 ## Settings core LEAP 3 (2026-12-17, chief/leap3-settings-core)
 - [ ] End gate at integration: fmt, crabby-shell + crabby-agent
       tests (catalog 414 unchanged), workspace check once
-- [ ] Light/Dark/Glass screenshot trio: Settings search with core
-      page hits (bundle + backend status), dispatched ext row
+- [x] Light/Dark/Glass screenshot trio: Settings search with core
+      page hits (bundle + backend status) (2026-12-18, glint;
+      settings/core-search-{light,dark,glass}.png seeded
+      CRABBY_SETTINGS_QUERY=system via
+      tools/render-settings-screenshots.sh, six System-bundle
+      page hits with backend status, glass visually checked;
+      gallery 2102 -> 2105 exact)
+- [ ] Light/Dark/Glass screenshot trio: dispatched ext row
       confirmation copy, es bundle labels; gallery recount once
 - [ ] Real hardware: dispatched ext writes (bluetooth, night
       light, reduce motion, storage sense) apply via core

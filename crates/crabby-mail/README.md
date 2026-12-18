@@ -375,3 +375,18 @@ bus catalog wiring owed outside this crate). Honest limits:
 no DNS lookups, no DKIM crypto verification, no ARC chain
 validation (recorded as an other-method only), PGP still
 absent, Light/Dark/Glass banner screenshots owed.
+
+## Leap-9: address book (2026-12-18)
+
+`src/contacts.rs`: the local address book Crabby Mail did not
+have — contacts with multiple e-mails/phones, groups with
+recipient expansion (members without e-mail are named, never
+silently dropped), duplicate detection and explicit merge,
+ranked compose autocomplete (name/e-mail/group prefix,
+favorites and local-history frequency), history-derived
+contact suggestions from local mail only, and bounded vCard
+3.0/4.0 + CSV import/export (unmodelled vCard lines preserved
+verbatim; import skips addresses already present and says
+so). Honest limits: local only — no CardDAV/Google/iCloud
+sync, no address verification, vCard photos preserved but not
+decoded, no GUI surface or screenshots yet.

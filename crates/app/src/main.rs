@@ -146,6 +146,7 @@ mod speedtest;
 mod terminal;
 mod update_ui;
 mod views;
+mod watch_ui;
 use a11y::FocusTarget;
 use archive_ui::ArchiveState;
 use explorer_depth::CrumbOverflow;
@@ -889,6 +890,27 @@ struct App {
     /// Last title pushed to the OS window; dedupes `set_title`
     /// so the main loop can sync it every iteration cheaply.
     last_window_title: Option<String>,
+    /// Per-window filesystem watch session (native inotify on
+    /// Linux, bounded polling fallback elsewhere): open folders
+    /// auto-refresh on external changes via the coalescer +
+    /// refresh plan. See `watch_ui.rs`.
+    watch: crabby_core::WatchSession,
+    /// Monotonic clock origin for watch debounce/poll timing.
+    watch_started: Instant,
+    /// Open folders whose listing is stale from watch batches
+    /// but not yet reloaded (inactive tab/pane, or an edit in
+    /// progress); reloaded when visible/editable again.
+    watch_stale_folders: HashSet<PathBuf>,
+    /// Coalesced index work scheduled by watch batches:
+    /// `Some(true)` = full refresh, `Some(false)` = incremental.
+    watch_index_pending: Option<bool>,
+    watch_index_due_ms: u64,
+    watch_index_deadline_ms: u64,
+    watch_index_last_run_ms: Option<u64>,
+    /// Last known index roots, remembered while the index is
+    /// taken out for a background refresh so watch batches
+    /// arriving mid-refresh still schedule follow-up work.
+    watch_index_roots: Vec<PathBuf>,
 }
 
 impl App {
@@ -1044,6 +1066,14 @@ impl App {
             candidates: None,
             ime_anchor: RefCell::new(None),
             last_window_title: None,
+            watch: watch_ui::watch_session_from_env(),
+            watch_started: Instant::now(),
+            watch_stale_folders: HashSet::new(),
+            watch_index_pending: None,
+            watch_index_due_ms: 0,
+            watch_index_deadline_ms: 0,
+            watch_index_last_run_ms: None,
+            watch_index_roots: Vec::new(),
         };
         let start_folder = app.tab_ref().current.clone();
         app.apply_folder_view(&start_folder);
@@ -1251,6 +1281,11 @@ impl App {
     /// never enumerates. A newer reload supersedes any in-flight one
     /// (stale generations are dropped in core and here).
     fn reload(&mut self) {
+        // Watch-before-enumerate: establish/refresh the watch
+        // folder set before the loader enumerates, so a change
+        // landing during the load is coalesced and applied
+        // instead of missed. No-op when the set is unchanged.
+        self.sync_watch_folders();
         let path = self.tab_ref().current.clone();
         self.load_pane_b = self.dual && self.active_pane == 1 && self.pane_b.is_some();
         self.load_tab_id = self.tabs.active_id().unwrap_or(0);
@@ -5492,6 +5527,12 @@ fn main() {
             dirty = true;
         }
         if app.poll_loader() {
+            dirty = true;
+        }
+        // External filesystem changes in open folders: drain the
+        // watch coalescer and apply the refresh plan (reload /
+        // row update / selection follow / index scheduling).
+        if app.poll_watch() {
             dirty = true;
         }
         // Launches forwarded from a second process: open the
