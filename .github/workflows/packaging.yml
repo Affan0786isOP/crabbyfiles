@@ -79,7 +79,6 @@ on:
       - ".github/workflows/ci.yml"
       - "Cargo.lock"
       - "crates/tls-rustls/Cargo.lock"
-      - ".github/workflows/ci.yml"
       - "docs/DEPENDENCY_AUDIT.md"
       - ".gitignore"
   pull_request:
@@ -120,7 +119,6 @@ on:
       - ".github/workflows/ci.yml"
       - "Cargo.lock"
       - "crates/tls-rustls/Cargo.lock"
-      - ".github/workflows/ci.yml"
       - "docs/DEPENDENCY_AUDIT.md"
       - ".gitignore"
   workflow_dispatch:

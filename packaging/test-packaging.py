@@ -890,6 +890,29 @@ def workflow_path_problems(text):
     return problems
 
 
+def workflow_dup_path_problems(text):
+    """Duplicate entries within one paths: filter block. The
+    push/pull_request lists are edited in parallel by every
+    packaging slice, so an entry added to a list that already
+    had it (ci.yml, twice) is easy to miss in review."""
+    problems = []
+    seen, block_indent = set(), None
+    for line in text.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if stripped == "paths:":
+            seen, block_indent = set(), indent
+        elif block_indent is not None and stripped \
+                and indent <= block_indent:
+            block_indent = None
+        elif block_indent is not None and stripped.startswith("- "):
+            entry = stripped[2:].strip().strip('"\'')
+            if entry in seen:
+                problems.append(entry)
+            seen.add(entry)
+    return sorted(set(problems))
+
+
 def test_workflow_paths():
     workflows = sorted((ROOT / ".github/workflows").glob("*.yml"))
     check(bool(workflows), "workflow files present")
@@ -898,6 +921,10 @@ def test_workflow_paths():
         check(not problems,
               f"{wf.name}: every referenced repo path exists"
               + (f" (missing: {', '.join(problems)})" if problems else ""))
+        dups = workflow_dup_path_problems(wf.read_text())
+        check(not dups,
+              f"{wf.name}: no duplicate paths: filter entries"
+              + (f" (dup: {', '.join(dups)})" if dups else ""))
     # Least privilege: every workflow declares top-level
     # permissions with no write scope, and none uses
     # pull_request_target (fork code with a privileged token).
@@ -920,6 +947,16 @@ def test_workflow_paths():
         "paths: ['docs/NO_SUCH_*.md']") ==
         ["docs/NO_SUCH_*.md", "packaging/no-such-checker.py"],
         "workflow path pin catches missing path + dead glob")
+    # Same entry in both trigger lists is fine; twice in one
+    # list is the duplicate this pin exists for.
+    check(workflow_dup_path_problems(
+        "on:\n  push:\n    paths:\n      - \"packaging/**\"\n"
+        "      - \".github/workflows/ci.yml\"\n"
+        "      - \".github/workflows/ci.yml\"\n"
+        "  pull_request:\n    paths:\n      - \"packaging/**\"\n"
+        "      - \".github/workflows/ci.yml\"\n") ==
+        [".github/workflows/ci.yml"],
+        "workflow dup-path pin catches in-list duplicate only")
 
 
 def qa_matrix_problems(ci_text, doc_text):
