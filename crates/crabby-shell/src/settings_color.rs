@@ -1,0 +1,416 @@
+//! Settings complete-OS depth: Color Management — ICC profile
+//! assignment model.
+//!
+//! The classic Color Management applet lists installed ICC
+//! profiles per device class (display / printer / scanner),
+//! assigns a default profile per device, and picks a rendering
+//! intent. This module is the pure model: profile inventory
+//! with validation, per-device assignment with class defaults,
+//! intent descriptions, and bounded text serialization. It
+//! performs no I/O and does not transform pixels — profile
+//! files are read by the display backend, and a profile whose
+//! class does not match the device is refused here so the UI
+//! cannot offer a printer profile for a monitor.
+
+pub const MAX_PROFILES: usize = 256;
+pub const MAX_DEVICES: usize = 64;
+pub const MAX_NAME_LEN: usize = 96;
+pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceClass {
+    Display,
+    Printer,
+    Scanner,
+}
+
+impl DeviceClass {
+    pub fn slug(self) -> &'static str {
+        match self {
+            DeviceClass::Display => "display",
+            DeviceClass::Printer => "printer",
+            DeviceClass::Scanner => "scanner",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            DeviceClass::Display => "Display",
+            DeviceClass::Printer => "Printer",
+            DeviceClass::Scanner => "Scanner",
+        }
+    }
+    pub fn from_slug(s: &str) -> Option<DeviceClass> {
+        match s {
+            "display" => Some(DeviceClass::Display),
+            "printer" => Some(DeviceClass::Printer),
+            "scanner" => Some(DeviceClass::Scanner),
+            _ => None,
+        }
+    }
+}
+
+/// ICC rendering intents, with the user-visible tradeoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderingIntent {
+    Perceptual,
+    RelativeColorimetric,
+    Saturation,
+    AbsoluteColorimetric,
+}
+
+impl RenderingIntent {
+    pub fn slug(self) -> &'static str {
+        match self {
+            RenderingIntent::Perceptual => "perceptual",
+            RenderingIntent::RelativeColorimetric => "relative",
+            RenderingIntent::Saturation => "saturation",
+            RenderingIntent::AbsoluteColorimetric => "absolute",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            RenderingIntent::Perceptual => "Perceptual (photos)",
+            RenderingIntent::RelativeColorimetric => "Relative colorimetric (general)",
+            RenderingIntent::Saturation => "Saturation (charts and graphics)",
+            RenderingIntent::AbsoluteColorimetric => "Absolute colorimetric (proofing)",
+        }
+    }
+    pub fn from_slug(s: &str) -> Option<RenderingIntent> {
+        match s {
+            "perceptual" => Some(RenderingIntent::Perceptual),
+            "relative" => Some(RenderingIntent::RelativeColorimetric),
+            "saturation" => Some(RenderingIntent::Saturation),
+            "absolute" => Some(RenderingIntent::AbsoluteColorimetric),
+            _ => None,
+        }
+    }
+    pub const ALL: [RenderingIntent; 4] = [
+        RenderingIntent::Perceptual,
+        RenderingIntent::RelativeColorimetric,
+        RenderingIntent::Saturation,
+        RenderingIntent::AbsoluteColorimetric,
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IccProfile {
+    /// File name as installed, e.g. `sRGB.icc`.
+    pub file: String,
+    /// Human description from the profile header.
+    pub description: String,
+    pub class: DeviceClass,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColorError {
+    InvalidName(String),
+    DuplicateProfile(String),
+    UnknownProfile(String),
+    ClassMismatch {
+        profile: String,
+        profile_class: DeviceClass,
+        device_class: DeviceClass,
+    },
+    InventoryFull,
+    TextTooLong(usize),
+}
+
+impl std::fmt::Display for ColorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ColorError::InvalidName(n) => write!(f, "invalid profile name: {n:?}"),
+            ColorError::DuplicateProfile(n) => write!(f, "profile {n} is already installed"),
+            ColorError::UnknownProfile(n) => write!(f, "unknown profile: {n}"),
+            ColorError::ClassMismatch {
+                profile,
+                profile_class,
+                device_class,
+            } => write!(
+                f,
+                "profile {profile} is a {} profile and cannot be assigned to a {}",
+                profile_class.label(),
+                device_class.label()
+            ),
+            ColorError::InventoryFull => write!(f, "profile inventory is full"),
+            ColorError::TextTooLong(n) => write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})"),
+        }
+    }
+}
+impl std::error::Error for ColorError {}
+
+fn valid_profile_file(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    (lower.ends_with(".icc") || lower.ends_with(".icm"))
+        && file.len() <= MAX_NAME_LEN
+        && !file.contains(['/', '\\'])
+        && file.chars().all(|c| !c.is_control())
+        && file.len() > 4
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColorSettings {
+    pub profiles: Vec<IccProfile>,
+    /// (device id, device class, assigned profile file).
+    pub assignments: Vec<(String, DeviceClass, String)>,
+    /// Default profile file per class, used for new devices.
+    pub class_defaults: Vec<(DeviceClass, String)>,
+    pub intent: RenderingIntent,
+}
+
+impl Default for RenderingIntent {
+    fn default() -> Self {
+        RenderingIntent::RelativeColorimetric
+    }
+}
+
+impl ColorSettings {
+    pub fn install(&mut self, profile: IccProfile) -> Result<(), ColorError> {
+        if !valid_profile_file(&profile.file)
+            || profile.description.len() > MAX_NAME_LEN
+            || profile.description.chars().any(|c| c.is_control())
+        {
+            return Err(ColorError::InvalidName(profile.file));
+        }
+        if self.profiles.iter().any(|p| p.file == profile.file) {
+            return Err(ColorError::DuplicateProfile(profile.file));
+        }
+        if self.profiles.len() >= MAX_PROFILES {
+            return Err(ColorError::InventoryFull);
+        }
+        self.profiles.push(profile);
+        Ok(())
+    }
+
+    /// Removing a profile also clears assignments and class
+    /// defaults pointing at it, so no device is left assigned
+    /// to a profile that no longer exists.
+    pub fn remove(&mut self, file: &str) -> Result<IccProfile, ColorError> {
+        let idx = self
+            .profiles
+            .iter()
+            .position(|p| p.file == file)
+            .ok_or_else(|| ColorError::UnknownProfile(file.into()))?;
+        let removed = self.profiles.remove(idx);
+        self.assignments.retain(|(_, _, f)| f != file);
+        self.class_defaults.retain(|(_, f)| f != file);
+        Ok(removed)
+    }
+
+    pub fn profiles_for(&self, class: DeviceClass) -> Vec<&IccProfile> {
+        self.profiles.iter().filter(|p| p.class == class).collect()
+    }
+
+    pub fn assign(
+        &mut self,
+        device: &str,
+        class: DeviceClass,
+        file: &str,
+    ) -> Result<(), ColorError> {
+        if device.is_empty()
+            || device.len() > MAX_NAME_LEN
+            || device.chars().any(|c| c.is_control() || c == '=')
+        {
+            return Err(ColorError::InvalidName(device.into()));
+        }
+        let profile = self
+            .profiles
+            .iter()
+            .find(|p| p.file == file)
+            .ok_or_else(|| ColorError::UnknownProfile(file.into()))?;
+        if profile.class != class {
+            return Err(ColorError::ClassMismatch {
+                profile: file.into(),
+                profile_class: profile.class,
+                device_class: class,
+            });
+        }
+        self.assignments.retain(|(d, _, _)| d != device);
+        if self.assignments.len() >= MAX_DEVICES {
+            return Err(ColorError::InventoryFull);
+        }
+        self.assignments
+            .push((device.to_string(), class, file.to_string()));
+        Ok(())
+    }
+
+    pub fn set_class_default(&mut self, class: DeviceClass, file: &str) -> Result<(), ColorError> {
+        let profile = self
+            .profiles
+            .iter()
+            .find(|p| p.file == file)
+            .ok_or_else(|| ColorError::UnknownProfile(file.into()))?;
+        if profile.class != class {
+            return Err(ColorError::ClassMismatch {
+                profile: file.into(),
+                profile_class: profile.class,
+                device_class: class,
+            });
+        }
+        self.class_defaults.retain(|(c, _)| *c != class);
+        self.class_defaults.push((class, file.to_string()));
+        Ok(())
+    }
+
+    /// Effective profile for a device: explicit assignment,
+    /// else the class default, else none (system sRGB assumed
+    /// by the backend and the UI says so).
+    pub fn effective_profile(&self, device: &str, class: DeviceClass) -> Option<&str> {
+        if let Some((_, _, file)) = self.assignments.iter().find(|(d, _, _)| d == device) {
+            return Some(file);
+        }
+        self.class_defaults
+            .iter()
+            .find(|(c, _)| *c == class)
+            .map(|(_, f)| f.as_str())
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut lines = vec![format!("color.intent={}", self.intent.slug())];
+        for p in &self.profiles {
+            lines.push(format!(
+                "color.profile.{}={}:{}",
+                p.file,
+                p.class.slug(),
+                esc(&p.description)
+            ));
+        }
+        for (device, class, file) in &self.assignments {
+            lines.push(format!(
+                "color.assign.{}={}:{}",
+                esc(device),
+                class.slug(),
+                file
+            ));
+        }
+        for (class, file) in &self.class_defaults {
+            lines.push(format!("color.default.{}={file}", class.slug()));
+        }
+        lines.join("\n")
+    }
+
+    pub fn from_text(text: &str) -> Result<(ColorSettings, usize), ColorError> {
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(ColorError::TextTooLong(text.len()));
+        }
+        let mut s = ColorSettings::default();
+        let mut skipped = 0usize;
+        // Profiles first so assignments validate against them.
+        for pass in 0..2 {
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let is_profile = line.starts_with("color.profile.");
+                if (pass == 0) != is_profile {
+                    continue;
+                }
+                let ok = (|| {
+                    let (key, value) = line.split_once('=')?;
+                    if let Some(file) = key.strip_prefix("color.profile.") {
+                        let (class, desc) = value.split_once(':')?;
+                        s.install(IccProfile {
+                            file: file.to_string(),
+                            description: unesc(desc),
+                            class: DeviceClass::from_slug(class)?,
+                        })
+                        .ok()?;
+                    } else if let Some(device) = key.strip_prefix("color.assign.") {
+                        let (class, file) = value.split_once(':')?;
+                        s.assign(&unesc(device), DeviceClass::from_slug(class)?, file)
+                            .ok()?;
+                    } else if let Some(class) = key.strip_prefix("color.default.") {
+                        s.set_class_default(DeviceClass::from_slug(class)?, value)
+                            .ok()?;
+                    } else if key == "color.intent" {
+                        s.intent = RenderingIntent::from_slug(value)?;
+                    } else {
+                        return None;
+                    }
+                    Some(())
+                })();
+                if ok.is_none() {
+                    skipped += 1;
+                }
+            }
+        }
+        Ok((s, skipped))
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('.', "%2E")
+        .replace('=', "%3D")
+        .replace('\n', "%0A")
+}
+
+fn unesc(s: &str) -> String {
+    s.replace("%0A", "\n")
+        .replace("%3D", "=")
+        .replace("%2E", ".")
+        .replace("%25", "%")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(file: &str, class: DeviceClass) -> IccProfile {
+        IccProfile {
+            file: file.into(),
+            description: file.trim_end_matches(".icc").into(),
+            class,
+        }
+    }
+
+    #[test]
+    fn assignment_class_rules_and_defaults() {
+        let mut s = ColorSettings::default();
+        s.install(profile("sRGB.icc", DeviceClass::Display))
+            .unwrap();
+        s.install(profile("CMYK.icc", DeviceClass::Printer))
+            .unwrap();
+        assert!(matches!(
+            s.assign("Monitor 1", DeviceClass::Display, "CMYK.icc"),
+            Err(ColorError::ClassMismatch { .. })
+        ));
+        assert!(matches!(
+            s.assign("Monitor 1", DeviceClass::Display, "nope.icc"),
+            Err(ColorError::UnknownProfile(_))
+        ));
+        s.set_class_default(DeviceClass::Display, "sRGB.icc")
+            .unwrap();
+        assert_eq!(
+            s.effective_profile("Monitor 1", DeviceClass::Display),
+            Some("sRGB.icc")
+        );
+        s.assign("Monitor 1", DeviceClass::Display, "sRGB.icc")
+            .unwrap();
+        // Removing the profile clears assignment and default.
+        s.remove("sRGB.icc").unwrap();
+        assert_eq!(s.effective_profile("Monitor 1", DeviceClass::Display), None);
+        assert!(matches!(
+            s.install(profile("evil.exe", DeviceClass::Display)),
+            Err(ColorError::InvalidName(_))
+        ));
+    }
+
+    #[test]
+    fn text_round_trip_and_bounds() {
+        let mut s = ColorSettings::default();
+        s.install(profile("sRGB.icc", DeviceClass::Display))
+            .unwrap();
+        s.assign("DELL U2723QE", DeviceClass::Display, "sRGB.icc")
+            .unwrap();
+        s.intent = RenderingIntent::Perceptual;
+        let (parsed, skipped) = ColorSettings::from_text(&s.to_text()).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(parsed, s);
+        let (_, skipped) =
+            ColorSettings::from_text("color.intent=wat\ngarbage\ncolor.profile.x.icc=display:X")
+                .unwrap();
+        assert_eq!(skipped, 2);
+        assert!(ColorSettings::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
+    }
+}
