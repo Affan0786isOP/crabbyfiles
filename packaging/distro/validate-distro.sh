@@ -439,7 +439,7 @@ python3 "$DISTRO/check-persistence.py" >/dev/null \
 python3 "$DISTRO/check-persistence.py" \
   "$DISTRO/fixtures/persistence/persistence.conf" >/dev/null \
   || err "persistence checker rejected the fixture home-only conf"
-for bad in root-union bind outside-home duplicate malformed empty traversal; do
+for bad in root-union bind outside-home duplicate malformed empty traversal mixed; do
   if python3 "$DISTRO/check-persistence.py" \
       "$DISTRO/fixtures/persistence/$bad.conf" >/dev/null 2>&1; then
     err "persistence checker accepted fixtures/persistence/$bad.conf"
@@ -453,7 +453,20 @@ sh "$PERSIST_SETUP" --plan | grep -q 'REFUSED' \
 if sh "$PERSIST_SETUP" --yes >/dev/null 2>&1; then
   err "persistence setup wrapper accepted --yes (must not exist)"
 fi
-echo "persistence: fixture conf ok, 7 bad fixtures rejected, setup refused (dry-run)"
+# Full-union scope: explicit flag accepts exactly '/ union',
+# rejects the home-only conf and the mixed conf.
+python3 "$DISTRO/check-persistence.py" --full-union \
+  "$DISTRO/fixtures/persistence/root-union.conf" >/dev/null \
+  || err "full-union checker rejected '/ union'"
+if python3 "$DISTRO/check-persistence.py" --full-union \
+    "$DISTRO/fixtures/persistence/persistence.conf" >/dev/null 2>&1; then
+  err "full-union checker accepted the home-only conf"
+fi
+if python3 "$DISTRO/check-persistence.py" --full-union \
+    "$DISTRO/fixtures/persistence/mixed.conf" >/dev/null 2>&1; then
+  err "full-union checker accepted the mixed conf"
+fi
+echo "persistence: fixture conf ok, 8 bad fixtures rejected, full-union scope gated, setup refused (dry-run)"
 
 # --- guest persistence probe (fixture home, no poweroff) ---
 # Exercises the exact script the QEMU harness drives in-guest:
