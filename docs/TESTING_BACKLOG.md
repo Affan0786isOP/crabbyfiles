@@ -1014,8 +1014,13 @@ app, the testing still owed before the app can be called done.
       installer 139 tests, install-step shots refreshed
 - [ ] Real polkit daemon run in live session (helper
       invocation through an actual auth_admin prompt)
-- [ ] Helper real execution backend + security review;
-      `execute_real` stays refused until gates 3/5 pass
+- [x] Helper security review (2026-12-18, glint): validation
+      core, sandbox executor, GUI client and wizard bridge
+      reviewed; findings fixed with regression tests (see
+      docs/DISTRO_HELPER.md "Security review" — residual
+      TOCTOU/disk-identity items recorded there)
+- [ ] Helper real execution backend; `execute_real` stays
+      refused until gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
       dual-boot alongside shrink vs real Windows partition,
       Secure Boot story, driver/firmware verdicts on real
