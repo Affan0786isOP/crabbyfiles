@@ -9,6 +9,10 @@ Guards the counts that silently stale between releases:
 - README exact screenshot count vs PNGs on disk under
   screenshots/ and the gallery header in screenshots/README.md.
 - README "**N crates**" vs crate directories under crates/.
+- Pre-release version claims (README, CHANGELOG header,
+  RELEASE_CHECKLIST snapshot heading) vs crates/app version,
+  and the checklist snapshot's screenshot/catalog/crate/suite
+  counts vs source, so the snapshot cannot silently stale.
 - Draft notes must stay labelled DRAFT / not published while
   no v0.2.0 tag claim is made (publishing is Roshan-gated;
   this checker never publishes anything).
@@ -17,6 +21,10 @@ Guards the counts that silently stale between releases:
   and every relative markdown link in them resolves, so a
   renamed script/doc cannot leave public docs pointing at
   nothing.
+- GitHub templates (.github/ISSUE_TEMPLATE, PR template)
+  point at the current crabbyfiles/crabbyfiles owner, their
+  contact-link/doc targets exist, and issue-form field ids
+  are unique (a stale pre-transfer owner link shipped once).
 
 Read-only. Exit 1 with one line per drift.
 """
@@ -92,7 +100,62 @@ def check(root):
         problems.append("draft notes lost their DRAFT/not-published label")
     if "no `v0.2.0` tag" not in draft:
         problems.append("draft notes no longer state no v0.2.0 tag exists")
+    problems.extend(version_problems(root, size, shots, crates, rows))
     problems.extend(doc_path_problems(root))
+    problems.extend(github_template_problems(root))
+    return problems
+
+
+def app_version(root):
+    text = (root / "crates/app/Cargo.toml").read_text()
+    m = re.search(r'^version = "([^"]+)"', text, re.M)
+    return m.group(1) if m else None
+
+
+def _num(text):
+    return int(text.replace(",", ""))
+
+
+def version_problems(root, size, shots, crates, rows):
+    problems = []
+    version = app_version(root)
+    if version is None:
+        return ["crates/app/Cargo.toml version not found"]
+    readme = (root / "README.md").read_text()
+    m = re.search(r"Pre-release \*\*([0-9.]+)\*\*", readme)
+    if not m:
+        problems.append("README makes no pre-release version claim")
+    elif m.group(1) != version:
+        problems.append(f"README pre-release {m.group(1)}, crates/app is {version}")
+    changelog = (root / "CHANGELOG.md").read_text()
+    m = re.search(r"\(currently ([0-9.]+),", changelog)
+    if not m:
+        problems.append("CHANGELOG header makes no current-version claim")
+    elif m.group(1) != version:
+        problems.append(f"CHANGELOG currently {m.group(1)}, crates/app is {version}")
+    checklist = (root / "docs/RELEASE_CHECKLIST.md").read_text()
+    m = re.search(r"## v([0-9.]+) status snapshot", checklist)
+    if not m:
+        problems.append("RELEASE_CHECKLIST has no version status snapshot")
+    elif m.group(1) != version:
+        problems.append(
+            f"RELEASE_CHECKLIST snapshot is v{m.group(1)}, crates/app is {version}"
+        )
+    snap = checklist.split("status snapshot", 1)[-1].split("\n## ", 1)[0]
+    for label, pattern, actual in (
+        ("screenshot", r"\(([0-9,]+) PNGs on `main`", shots),
+        ("catalog", r"\(([0-9,]+) typed actions\)", size),
+        ("crate-manifest", r"all ([0-9,]+) crate manifests", crates),
+        ("suite-row", r"suite catalog ([0-9,]+) rows", rows),
+    ):
+        m = re.search(pattern, snap)
+        if not m:
+            problems.append(f"RELEASE_CHECKLIST snapshot makes no {label} count claim")
+        elif actual is not None and _num(m.group(1)) != actual:
+            problems.append(
+                f"RELEASE_CHECKLIST snapshot claims {m.group(1)} {label},"
+                f" source is {actual}"
+            )
     return problems
 
 
@@ -160,6 +223,58 @@ def doc_path_problems(root):
     return problems
 
 
+# The repo moved owners once; issue-template contact links kept
+# pointing at the old owner because nothing pinned them. Any
+# github.com/<owner>/crabbyfiles URL in a template must use the
+# current owner, blob/main targets must exist in the tree, issue
+# forms need name+description and unique field ids (GitHub
+# silently drops/misrenders forms that break these), and doc
+# paths named in the PR template must exist.
+_REPO_URL_RE = re.compile(r"github\.com/([A-Za-z0-9-]+)/crabbyfiles\b")
+_BLOB_RE = re.compile(
+    r"github\.com/crabbyfiles/crabbyfiles/blob/main/([A-Za-z0-9_./-]+)"
+)
+
+
+def github_template_problems(root):
+    problems = []
+    templates = sorted((root / ".github/ISSUE_TEMPLATE").glob("*.yml"))
+    pr_template = root / ".github/pull_request_template.md"
+    if not templates:
+        problems.append(".github/ISSUE_TEMPLATE has no templates")
+    if not pr_template.exists():
+        problems.append(".github/pull_request_template.md is missing")
+    for path in templates + ([pr_template] if pr_template.exists() else []):
+        rel = path.relative_to(root)
+        text = path.read_text()
+        for owner in _REPO_URL_RE.findall(text):
+            if owner != "crabbyfiles":
+                problems.append(
+                    f"{rel} links to stale owner {owner}/crabbyfiles"
+                )
+        for target in _BLOB_RE.findall(text):
+            if not (root / target).exists():
+                problems.append(f"{rel} links to missing {target}")
+        if path.name == "config.yml":
+            if "contact_links:" not in text:
+                problems.append(f"{rel} has no contact_links")
+            continue
+        if path.suffix == ".yml":
+            for key in ("name:", "description:", "body:"):
+                if not re.search(rf"^{key}", text, re.M):
+                    problems.append(f"{rel} issue form missing {key}")
+            ids = re.findall(r"^\s+id:\s*(\S+)\s*$", text, re.M)
+            if len(ids) != len(set(ids)):
+                problems.append(f"{rel} issue form has duplicate ids {ids}")
+        if path == pr_template:
+            for token in re.findall(r"docs/[A-Za-z0-9_./-]+\.md", text):
+                if not (root / token).exists():
+                    problems.append(
+                        f"{rel} references missing doc {token}"
+                    )
+    return problems
+
+
 def self_test():
     # Wrong-count detection on synthetic text via check() pieces.
     assert re.findall(r"\*\*(\d+) typed actions\*\*", "**1 typed actions**") == ["1"]
@@ -185,6 +300,63 @@ def self_test():
         )
         problems = doc_path_problems(root)
         assert len(problems) == 3, problems
+        # GitHub template pin: current owner + existing targets
+        # pass; stale owner, missing blob target, duplicate form
+        # ids, and a missing PR-template doc each fail.
+        tpl = root / ".github/ISSUE_TEMPLATE"
+        tpl.mkdir(parents=True)
+        (root / "docs/GUIDE.md").write_text("")
+        (tpl / "config.yml").write_text(
+            "contact_links:\n  - name: Guide\n    url: https://"
+            "github.com/crabbyfiles/crabbyfiles/blob/main/"
+            "docs/GUIDE.md\n"
+        )
+        (tpl / "bug.yml").write_text(
+            "name: Bug\ndescription: Broken\nbody:\n"
+            "  - type: input\n    id: version\n"
+            "  - type: textarea\n    id: what\n"
+        )
+        (root / ".github/pull_request_template.md").write_text(
+            "Update docs/GUIDE.md\n"
+        )
+        assert github_template_problems(root) == []
+        (tpl / "config.yml").write_text(
+            "contact_links:\n  - name: Guide\n    url: https://"
+            "github.com/oldowner/crabbyfiles/blob/main/"
+            "docs/GONE.md\n"
+        )
+        (tpl / "bug.yml").write_text(
+            "name: Bug\ndescription: Broken\nbody:\n"
+            "  - type: input\n    id: version\n"
+            "  - type: textarea\n    id: version\n"
+        )
+        (root / ".github/pull_request_template.md").write_text(
+            "Update docs/GONE.md\n"
+        )
+        problems = github_template_problems(root)
+        assert len(problems) == 3, problems
+        # Version/snapshot pin: matching claims pass, stale fail.
+        (root / "crates/app").mkdir(parents=True)
+        (root / "crates/app/Cargo.toml").write_text('version = "0.2.0"\n')
+        (root / "README.md").write_text("Pre-release **0.2.0** in development\n")
+        (root / "CHANGELOG.md").write_text("(currently 0.2.0, pre-release)\n")
+        (root / "docs/RELEASE_CHECKLIST.md").write_text(
+            "## v0.2.0 status snapshot\n"
+            "- Version 0.2.0 consistent across all 51 crate manifests\n"
+            "- gallery (1,979 PNGs on `main` at refresh)\n"
+            "- catalog matches source (451 typed actions),"
+            " suite catalog 40 rows\n"
+        )
+        assert version_problems(root, 451, 1979, 51, 40) == []
+        (root / "docs/RELEASE_CHECKLIST.md").write_text(
+            "## v0.2.0 status snapshot\n"
+            "- Version 0.2.0 consistent across all 51 crate manifests\n"
+            "- gallery (1,970 PNGs on `main` at refresh)\n"
+            "- catalog matches source (449 typed actions),"
+            " suite catalog 40 rows\n"
+        )
+        problems = version_problems(root, 451, 1979, 51, 40)
+        assert len(problems) == 2, problems
     return True
 
 
