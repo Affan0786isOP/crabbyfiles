@@ -1,0 +1,361 @@
+//! `crabby-guest-agent` — the guest-side agent binary for the
+//! seamless-VM guest-agent protocol (Leap 8). Runs inside the
+//! guest, connects to the host over the virtio-serial device
+//! (`/dev/virtio-ports/org.crabbyfiles.guest-agent.0`) or a
+//! Unix socket, and serves the session loop in
+//! `crabby_compat::guest_agent_daemon`.
+//!
+//! House style: dry run unless `--execute` — without it the
+//! binary prints its plan (target, honestly offered caps,
+//! seams) and connects nothing. `--probe` prints the probed
+//! guest environment. Caps are offered only for seams that
+//! are configured (`--windows-feed`, `--clipboard-file`);
+//! heartbeat is always real. See the daemon module docs for
+//! the honest capability model.
+
+use crabby_compat::guest_agent::caps;
+use crabby_compat::guest_agent_daemon::{
+    offered_caps, probe_environment, run_guest_agent, EndReason, GuestAgentConfig,
+    DEFAULT_DEVICE_PATH,
+};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+const USAGE: &str = "\
+crabby-guest-agent — guest-side seamless-VM agent (dry run unless --execute)
+
+usage:
+  crabby-guest-agent [--socket PATH | --device PATH] [--name NAME]
+                     [--windows-feed FILE] [--clipboard-file FILE]
+                     [--heartbeat-secs N] [--poll-ms N] [--max-secs N]
+                     [--reconnect-secs N] [--execute]
+  crabby-guest-agent --probe
+  crabby-guest-agent --help
+
+  --socket PATH        connect to an existing Unix socket (host serve end)
+  --device PATH        virtio-serial device (default
+                       /dev/virtio-ports/org.crabbyfiles.guest-agent.0)
+  --windows-feed FILE  windows seam: id<TAB>title[<TAB>focused] per line;
+                       enables the windows cap
+  --clipboard-file F   clipboard seam file synced both ways;
+                       enables the clipboard cap
+  --heartbeat-secs N   heartbeat interval (default 5)
+  --poll-ms N          seam poll interval (default 250)
+  --max-secs N         stop cleanly after N seconds (default: run on)
+  --reconnect-secs N   retry a dropped connection every N seconds
+                       (default 0 = off; host shutdown never reconnects)
+  --probe              print probed guest environment, connect nothing
+  --execute            actually connect and serve the session
+
+Without --windows-feed/--clipboard-file only the heartbeat cap is
+offered: this build has no display protocol, and the agent never
+invents windows or clipboard contents.";
+
+struct Args {
+    socket: Option<PathBuf>,
+    device: Option<PathBuf>,
+    config: GuestAgentConfig,
+    reconnect: Duration,
+    probe: bool,
+    execute: bool,
+}
+
+fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
+}
+
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let mut out = Args {
+        socket: None,
+        device: None,
+        config: GuestAgentConfig::default(),
+        reconnect: Duration::ZERO,
+        probe: false,
+        execute: false,
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let value = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("{arg} needs a value"))
+        };
+        match arg {
+            "--socket" | "--device" | "--name" | "--windows-feed" | "--clipboard-file"
+            | "--heartbeat-secs" | "--poll-ms" | "--max-secs" | "--reconnect-secs" => {
+                if seen.contains(&arg) {
+                    return Err(format!("{arg} given twice"));
+                }
+                seen.push(match arg {
+                    "--socket" => "--socket",
+                    "--device" => "--device",
+                    "--name" => "--name",
+                    "--windows-feed" => "--windows-feed",
+                    "--clipboard-file" => "--clipboard-file",
+                    "--heartbeat-secs" => "--heartbeat-secs",
+                    "--poll-ms" => "--poll-ms",
+                    "--max-secs" => "--max-secs",
+                    _ => "--reconnect-secs",
+                });
+                let v = value(&mut i)?;
+                match arg {
+                    "--socket" => out.socket = Some(PathBuf::from(v)),
+                    "--device" => out.device = Some(PathBuf::from(v)),
+                    "--name" => out.config.agent_name = v,
+                    "--windows-feed" => out.config.windows_feed = Some(PathBuf::from(v)),
+                    "--clipboard-file" => out.config.clipboard_file = Some(PathBuf::from(v)),
+                    "--heartbeat-secs" => {
+                        out.config.heartbeat_interval =
+                            Duration::from_secs(parse_positive(&v, arg)?)
+                    }
+                    "--poll-ms" => {
+                        out.config.poll_interval = Duration::from_millis(parse_positive(&v, arg)?)
+                    }
+                    "--max-secs" => {
+                        out.config.max_runtime = Some(Duration::from_secs(parse_positive(&v, arg)?))
+                    }
+                    _ => out.reconnect = Duration::from_secs(parse_positive(&v, arg)?),
+                }
+            }
+            "--probe" | "--execute" => {
+                if seen.contains(&arg) {
+                    return Err(format!("{arg} given twice"));
+                }
+                seen.push(if arg == "--probe" {
+                    "--probe"
+                } else {
+                    "--execute"
+                });
+                if arg == "--probe" {
+                    out.probe = true;
+                } else {
+                    out.execute = true;
+                }
+            }
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+        i += 1;
+    }
+    if out.socket.is_some() && out.device.is_some() {
+        return Err("--socket and --device are mutually exclusive".into());
+    }
+    if out.probe && out.execute {
+        return Err("--probe and --execute are mutually exclusive".into());
+    }
+    Ok(out)
+}
+
+fn parse_positive(v: &str, arg: &str) -> Result<u64, String> {
+    let n: u64 = v
+        .parse()
+        .map_err(|_| format!("{arg} needs a positive integer, got {v:?}"))?;
+    if n == 0 {
+        return Err(format!("{arg} needs a positive integer, got 0"));
+    }
+    Ok(n)
+}
+
+fn caps_label(caps_bits: u32) -> String {
+    let mut names = Vec::new();
+    if caps_bits & caps::WINDOWS != 0 {
+        names.push("windows");
+    }
+    if caps_bits & caps::CLIPBOARD != 0 {
+        names.push("clipboard");
+    }
+    if caps_bits & caps::DRAG_DROP != 0 {
+        names.push("drag-drop");
+    }
+    if caps_bits & caps::HEARTBEAT != 0 {
+        names.push("heartbeat");
+    }
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(",")
+    }
+}
+
+#[cfg(unix)]
+fn connect(
+    args: &Args,
+) -> Result<(Box<dyn std::io::Read + Send>, Box<dyn std::io::Write>), String> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream;
+    if let Some(socket) = &args.socket {
+        let metadata = std::fs::metadata(socket)
+            .map_err(|e| format!("cannot stat {}: {e}", socket.display()))?;
+        if !metadata.file_type().is_socket() {
+            return Err(format!(
+                "{} exists but is not a socket; refusing to connect",
+                socket.display()
+            ));
+        }
+        let stream = UnixStream::connect(socket)
+            .map_err(|e| format!("cannot connect to {}: {e}", socket.display()))?;
+        let reader = stream
+            .try_clone()
+            .map_err(|e| format!("cannot clone socket: {e}"))?;
+        Ok((Box::new(reader), Box::new(stream)))
+    } else {
+        let device = args
+            .device
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DEVICE_PATH));
+        let metadata = std::fs::metadata(&device).map_err(|e| {
+            format!(
+                "cannot stat {}: {e} (is the virtio-serial guest-agent port present? \
+                 or pass --socket)",
+                device.display()
+            )
+        })?;
+        if !metadata.file_type().is_char_device() {
+            return Err(format!(
+                "{} is not a character device; refusing to open it as the \
+                 virtio-serial port",
+                device.display()
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&device)
+            .map_err(|e| format!("cannot open {}: {e}", device.display()))?;
+        let reader = file
+            .try_clone()
+            .map_err(|e| format!("cannot clone device: {e}"))?;
+        Ok((Box::new(reader), Box::new(file)))
+    }
+}
+
+#[cfg(not(unix))]
+fn connect(
+    _args: &Args,
+) -> Result<(Box<dyn std::io::Read + Send>, Box<dyn std::io::Write>), String> {
+    Err("crabby-guest-agent transport is only available on Unix guests".into())
+}
+
+fn main() -> ExitCode {
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args = match utf8_args(raw.into_iter()) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-guest-agent: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        if args.len() == 1 {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("crabby-guest-agent: --help takes no other arguments");
+        return ExitCode::from(2);
+    }
+    let args = match parse_args(&args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-guest-agent: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let env = probe_environment();
+    if args.probe {
+        println!("display: {}", env.display.label());
+        match &env.virtio_port {
+            Some(p) => println!("virtio-serial port: {}", p.display()),
+            None => println!("virtio-serial port: absent ({DEFAULT_DEVICE_PATH})"),
+        }
+        println!(
+            "offered caps with configured seams: {}",
+            caps_label(offered_caps(&args.config))
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let target = match &args.socket {
+        Some(s) => format!("unix socket {}", s.display()),
+        None => format!(
+            "virtio-serial device {}",
+            args.device
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new(DEFAULT_DEVICE_PATH))
+                .display()
+        ),
+    };
+    if !args.execute {
+        println!("dry run: would connect to {target}");
+        println!("agent name: {}", args.config.agent_name);
+        println!("offered caps: {}", caps_label(offered_caps(&args.config)));
+        println!(
+            "windows feed: {}",
+            args.config
+                .windows_feed
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none (windows cap not offered)".into())
+        );
+        println!(
+            "clipboard file: {}",
+            args.config
+                .clipboard_file
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none (clipboard cap not offered)".into())
+        );
+        println!("re-run with --execute to serve the session");
+        return ExitCode::SUCCESS;
+    }
+
+    let deadline = args.config.max_runtime.map(|max| Instant::now() + max);
+    loop {
+        let mut config = args.config.clone();
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                println!("max runtime reached; stopping");
+                return ExitCode::SUCCESS;
+            }
+            config.max_runtime = Some(remaining);
+        }
+        let session =
+            connect(&args).and_then(|(reader, writer)| run_guest_agent(reader, writer, &config));
+        match session {
+            Ok(report) => {
+                println!(
+                    "session ended: {} (negotiated caps {}, heartbeats {}, \
+                     window messages {}, clipboard sent {}, received {})",
+                    report.end_reason.label(),
+                    caps_label(report.negotiated_caps),
+                    report.heartbeats_sent,
+                    report.window_messages_sent,
+                    report.clipboard_sent,
+                    report.clipboard_received,
+                );
+                if report.end_reason == EndReason::HostShutdown
+                    || report.end_reason == EndReason::MaxRuntime
+                    || args.reconnect.is_zero()
+                {
+                    return ExitCode::SUCCESS;
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-guest-agent: {e}");
+                if args.reconnect.is_zero() {
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        println!("reconnecting in {}s", args.reconnect.as_secs());
+        std::thread::sleep(args.reconnect);
+    }
+}
