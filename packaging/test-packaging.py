@@ -1306,6 +1306,22 @@ def test_smoke_scripts():
           f"(got {len(fixture)} problems)")
 
 
+def test_app_manifest_args():
+    # Exact argv shapes: extra/unknown args refuse rc2 before any
+    # manifest load, and `generate <slug> extra` writes nothing.
+    script = [sys.executable, "tools/app-manifest/app_manifest.py"]
+    for args in (["check", "extra"], ["summary", "extra"],
+                 ["generate", "files", "extra"], ["generate"],
+                 ["--bogus"], ["check", "check"]):
+        proc = run(script + args)
+        check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+              f"app_manifest {' '.join(args)} refuses rc2 "
+              f"(got {proc.returncode})")
+    proc = run(script + ["check"])
+    check(proc.returncode == 0,
+          f"app_manifest check still passes (got {proc.returncode})")
+
+
 def main():
     rows = catalog()
     check(len(rows) == 40, f"catalog has 40 rows (got {len(rows)})")
@@ -1319,6 +1335,7 @@ def main():
         test_gitignore_secrets()
         test_gitattributes(tmp)
         test_smoke_scripts()
+        test_app_manifest_args()
         test_linux(rows, tmp)
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)
