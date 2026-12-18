@@ -61,6 +61,7 @@ pub mod wayland_enum;
 pub mod window_feed;
 pub mod x11_clipboard;
 pub mod x11_enum;
+pub mod x11_window_control;
 
 pub use association::{
     association_status, decide_open, install_association, parse_lnk_target, uninstall_association,

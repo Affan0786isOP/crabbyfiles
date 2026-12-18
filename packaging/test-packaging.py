@@ -1480,6 +1480,16 @@ def test_guest_agent(tmp):
         "def val(flag):\n"
         "    return args[args.index(flag) + 1] if flag in args else None\n"
         "clip = pathlib.Path(os.environ['CRABBY_FAKE_CLIPBOARD'])\n"
+        "if args and args[0] == 'window-control':\n"
+        "    log = os.environ.get('CRABBY_FAKE_WC_LOG')\n"
+        "    if log:\n"
+        "        with open(log, 'a') as fh:\n"
+        "            fh.write(' '.join(args) + '\\n')\n"
+        "    if os.environ.get('CRABBY_FAKE_WC_FAIL'):\n"
+        "        print('fake window-control refusal', file=sys.stderr)\n"
+        "        sys.exit(1)\n"
+        "    print('window-control applied=1 refused=0')\n"
+        "    sys.exit(0)\n"
         "if args and args[0] == 'drag-drop':\n"
         "    log = os.environ.get('CRABBY_FAKE_DRAG_LOG')\n"
         "    if log:\n"
@@ -1719,13 +1729,19 @@ def test_guest_agent(tmp):
     check(proc.returncode == 1 and not any(dvictim.iterdir()),
           "guest sync refuses symlinked drag-drop drop dir")
     # Window control: daemon seam applied via wmctrl in
-    # order, seq state advances, re-run applies nothing new,
-    # malformed seam refused whole with state intact, and
-    # --window-control none skips entirely.
+    # order (wmctrl feed never goes native), seq state
+    # advances, re-run applies nothing new, malformed seam
+    # refused whole with state intact, x11 feed applies
+    # natively via the agent with wmctrl never invoked,
+    # native failure counted, and --window-control none
+    # skips entirely.
     wmctrl_log = tmp / "fake-wmctrl.log"
     wmctrl_log.write_text("")
+    wc_log = tmp / "fake-window-control.log"
+    wc_log.write_text("")
     cenv = dict(env)
     cenv["CRABBY_FAKE_WMCTRL_LOG"] = str(wmctrl_log)
+    cenv["CRABBY_FAKE_WC_LOG"] = str(wc_log)
     cenv["CRABBY_GUEST_WMCTRL_BIN"] = str(fake_wmctrl)
     cstate = tmp / "guest-state-control"
     cstate.mkdir()
@@ -1739,6 +1755,7 @@ def test_guest_agent(tmp):
     check(proc.returncode == 0
           and "-i -a 0x2a" in wmctrl_log.read_text()
           and "-i -c 0x2b" in wmctrl_log.read_text()
+          and wc_log.read_text() == ""
           and (cstate / "window-control.applied").read_text()
           == "sess-1 2\n",
           f"guest sync window-control applies focus+close "
@@ -1760,6 +1777,41 @@ def test_guest_agent(tmp):
     check(proc.returncode == 0
           and "-i -a 0x2d" not in wmctrl_log.read_text(),
           "guest sync --window-control none skips seam entirely")
+    # X11 feed: native apply via the agent in order,
+    # wmctrl never invoked, seq state advances.
+    wc_log.write_text("")
+    wmctrl_log.write_text("")
+    wcstate = tmp / "guest-state-control-x11"
+    wcstate.mkdir()
+    (wcstate / "window-control.seam").write_text(
+        "#session sess-4\n1\tfocus\t47\n2\tclose\t48\n")
+    xbase_wc = [str(script), "--once", "--execute",
+                "--state-dir", str(wcstate), "--feed", "x11",
+                "--clipboard", "none", "--drag-drop", "none",
+                "--agent-bin", str(fake_agent)]
+    proc = run(xbase_wc, env=cenv)
+    check(proc.returncode == 0
+          and "window-control --apply x11 --request focus:47 --execute"
+              in wc_log.read_text()
+          and "window-control --apply x11 --request close:48 --execute"
+              in wc_log.read_text()
+          and wmctrl_log.read_text() == ""
+          and (wcstate / "window-control.applied").read_text()
+          == "sess-4 2\n",
+          f"guest sync window-control x11 applies natively, "
+          f"no wmctrl rc{proc.returncode} ({proc.stderr.strip()})")
+    # Native failure counted: cycle rc1 with the failed
+    # log line, state still advances (best effort).
+    (wcstate / "window-control.seam").write_text(
+        "#session sess-4\n3\tfocus\t49\n")
+    wc_fail_env = dict(cenv)
+    wc_fail_env["CRABBY_FAKE_WC_FAIL"] = "1"
+    proc = run(xbase_wc, env=wc_fail_env)
+    check(proc.returncode == 1
+          and "1 request(s) failed" in proc.stderr
+          and (wcstate / "window-control.applied").read_text()
+          == "sess-4 3\n",
+          "guest sync window-control native failure counted rc1")
     # Hyprland feed ids do not map: counted unapplied,
     # state still advances, nothing guessed at.
     hstate = tmp / "guest-state-control-hypr"
