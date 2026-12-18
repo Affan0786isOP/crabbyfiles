@@ -122,7 +122,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // list_notifications. (validate_digest_policy
                 // is caller-supplied policy only, plain read.)
                 | "plan_notification_digest"
-        ) | ("notifications", "list" | "search")
+        ) | (
+            "notifications",
+            // list/search carry titles/bodies; list_schedules
+            // names/times reveal the user's routine.
+            "list" | "search" | "list_schedules"
+        )
             | ("wm", "list_windows")
             // search.query returns file names/paths and (when
             // the host opted in) the installed-apps inventory:
@@ -2842,6 +2847,18 @@ fn notification_json(n: &crabby_notifications::model::Notification) -> Json {
     ])
 }
 
+fn focus_schedule_json(s: &crabby_notifications::schedule::FocusSchedule) -> Json {
+    Json::obj(vec![
+        ("name", Json::s(&s.name)),
+        ("mode", Json::s(s.mode.tag())),
+        ("days", Json::Num(f64::from(s.days))),
+        ("start_min", Json::Num(f64::from(s.start_min))),
+        ("end_min", Json::Num(f64::from(s.end_min))),
+        ("enabled", Json::Bool(s.enabled)),
+        ("label", Json::s(s.label())),
+    ])
+}
+
 impl SemanticApp for NotificationsApp {
     fn app_id(&self) -> &'static str {
         "notifications"
@@ -2853,10 +2870,15 @@ impl SemanticApp for NotificationsApp {
             .iter()
             // list_redacted facade verb has no adapter
             // dispatch yet: not advertised until wired.
+            // Any other facade verb without an explicit
+            // schema row below is likewise not advertised:
+            // the catalog counts only dispatchable verbs.
             .filter(|a| a.name != "list_redacted")
-            .map(|a| {
+            .filter_map(|a| {
                 let (mutates, input) = match a.name {
-                    "list" | "summary" | "history" | "health" => (false, schema(&[])),
+                    "list" | "summary" | "history" | "health" | "list_schedules" => {
+                        (false, schema(&[]))
+                    }
                     "post" => (
                         true,
                         schema(&[
@@ -2877,6 +2899,18 @@ impl SemanticApp for NotificationsApp {
                     ),
                     "clear_all" => (true, schema(&[("include_critical", "boolean", false)])),
                     "set_focus" => (true, schema(&[("mode", "string", true)])),
+                    "upsert_schedule" => (
+                        true,
+                        schema(&[
+                            ("name", "string", true),
+                            ("mode", "string", true),
+                            ("days", "integer", true),
+                            ("start_min", "integer", true),
+                            ("end_min", "integer", true),
+                            ("enabled", "boolean", false),
+                        ]),
+                    ),
+                    "remove_schedule" => (true, schema(&[("name", "string", true)])),
                     "set_app_permission" => (
                         true,
                         schema(&[
@@ -2886,9 +2920,9 @@ impl SemanticApp for NotificationsApp {
                             ("value", "boolean", true),
                         ]),
                     ),
-                    _ => (true, schema(&[])),
+                    _ => return None,
                 };
-                facade_desc(
+                Some(facade_desc(
                     "notifications",
                     a.name,
                     a.description,
@@ -2897,7 +2931,7 @@ impl SemanticApp for NotificationsApp {
                     a.requires_confirmation,
                     mutates,
                     input,
-                )
+                ))
             })
             .collect();
         out.push(desc(
@@ -3097,6 +3131,104 @@ impl SemanticApp for NotificationsApp {
                     ]),
                 )
             }
+            "list_schedules" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_schedules(now)
+                    .map_err(err)?
+                    .iter()
+                    .map(focus_schedule_json)
+                    .collect();
+                read(Json::obj(vec![("schedules", Json::Arr(items))]))
+            }
+            "upsert_schedule" => {
+                let mode = match arg_str(args, "mode")? {
+                    "do_not_disturb" | "dnd" => {
+                        crabby_notifications::model::FocusMode::DoNotDisturb
+                    }
+                    "focus" => crabby_notifications::model::FocusMode::Focus,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "unknown schedule mode {other:?} (dnd|focus; off is not a schedule)"
+                            ),
+                        })
+                    }
+                };
+                let bounded = |key: &str, max: u64| -> Result<u64, BusError> {
+                    let value = arg_u64(args, key)?;
+                    if value > max {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("argument {key:?} out of range (0..={max})"),
+                        });
+                    }
+                    Ok(value)
+                };
+                let mut schedule = crabby_notifications::schedule::FocusSchedule::new(
+                    arg_str(args, "name")?,
+                    mode,
+                    bounded("days", 0x7F)? as u8,
+                    bounded("start_min", 1439)? as u16,
+                    bounded("end_min", 1439)? as u16,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                schedule.enabled = opt_bool(args, "enabled", true);
+                let previous = self
+                    .api
+                    .center
+                    .schedules
+                    .schedules()
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&schedule.name))
+                    .cloned();
+                let result = focus_schedule_json(&schedule);
+                let name = schedule.name.clone();
+                self.api.upsert_schedule(schedule, now).map_err(err)?;
+                match previous {
+                    Some(previous) => undoable(
+                        result,
+                        format!("Restore focus schedule {}", previous.name),
+                        Json::obj(vec![
+                            ("op", Json::s("upsert_schedule")),
+                            ("schedule", focus_schedule_json(&previous)),
+                        ]),
+                    ),
+                    None => undoable(
+                        result,
+                        format!("Remove focus schedule {name}"),
+                        Json::obj(vec![
+                            ("op", Json::s("remove_schedule")),
+                            ("name", Json::s(name)),
+                        ]),
+                    ),
+                }
+            }
+            "remove_schedule" => {
+                let name = arg_str(args, "name")?.to_string();
+                let previous = self
+                    .api
+                    .center
+                    .schedules
+                    .schedules()
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&name))
+                    .cloned();
+                let removed = self.api.remove_schedule(&name, now).map_err(err)?;
+                match (removed, previous) {
+                    (true, Some(previous)) => undoable(
+                        Json::obj(vec![("removed", Json::Bool(true))]),
+                        format!("Restore focus schedule {}", previous.name),
+                        Json::obj(vec![
+                            ("op", Json::s("upsert_schedule")),
+                            ("schedule", focus_schedule_json(&previous)),
+                        ]),
+                    ),
+                    _ => mutated(
+                        Json::obj(vec![("removed", Json::Bool(removed))]),
+                        "no schedule was removed; nothing to undo",
+                    ),
+                }
+            }
             "set_app_permission" => {
                 let app_id = arg_str(args, "app_id")?.to_string();
                 let field = arg_str(args, "field")?.to_string();
@@ -3192,6 +3324,39 @@ impl SemanticApp for NotificationsApp {
                     .unwrap_or(crabby_notifications::model::FocusMode::Off);
                 self.api.set_focus(mode, now).map_err(err)?;
                 Ok(Json::obj(vec![("focus", Json::s(mode.label()))]))
+            }
+            Some("upsert_schedule") => {
+                let row = token.payload.get("schedule").cloned().unwrap_or(Json::Null);
+                let mode = row
+                    .get("mode")
+                    .and_then(Json::as_str)
+                    .and_then(crabby_notifications::model::FocusMode::parse)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "schedule undo token has no valid mode".into(),
+                    })?;
+                let mut schedule = crabby_notifications::schedule::FocusSchedule::new(
+                    arg_str(&row, "name")?,
+                    mode,
+                    u8::try_from(arg_u64(&row, "days")?).map_err(|_| BusError::Failed {
+                        reason: "schedule undo token days out of range".into(),
+                    })?,
+                    u16::try_from(arg_u64(&row, "start_min")?).map_err(|_| BusError::Failed {
+                        reason: "schedule undo token start_min out of range".into(),
+                    })?,
+                    u16::try_from(arg_u64(&row, "end_min")?).map_err(|_| BusError::Failed {
+                        reason: "schedule undo token end_min out of range".into(),
+                    })?,
+                )
+                .map_err(|reason| BusError::Failed { reason })?;
+                schedule.enabled = opt_bool(&row, "enabled", true);
+                let result = focus_schedule_json(&schedule);
+                self.api.upsert_schedule(schedule, now).map_err(err)?;
+                Ok(result)
+            }
+            Some("remove_schedule") => {
+                let name = arg_str(&token.payload, "name")?;
+                let removed = self.api.remove_schedule(name, now).map_err(err)?;
+                Ok(Json::obj(vec![("removed", Json::Bool(removed))]))
             }
             Some("set_app_permission") => {
                 let app_id = token
@@ -7675,6 +7840,109 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn notifications_schedules_dispatch_and_list_redacted_unadvertised() {
+        // Catalog gate: every advertised notifications verb
+        // dispatches with a real schema; the unwired
+        // list_redacted facade verb is not advertised.
+        let mut registry = registry_with("*");
+        registry.set_trust_client_confirmation(true);
+        let confirmed = CallOptions {
+            dry_run: false,
+            confirmed: true,
+        };
+        let descriptors = registry.descriptors();
+        let ids: Vec<&str> = descriptors.iter().map(|(d, _, _)| d.id.as_str()).collect();
+        assert!(!ids.contains(&"notifications.list_redacted"));
+        for verb in [
+            "notifications.list_schedules",
+            "notifications.upsert_schedule",
+            "notifications.remove_schedule",
+        ] {
+            assert!(ids.contains(&verb), "missing {verb}");
+        }
+        let list = descriptors
+            .iter()
+            .find(|(d, _, _)| d.id == "notifications.list_schedules")
+            .map(|(d, _, _)| d)
+            .unwrap();
+        assert!(!list.mutates && list.sensitive);
+        let upsert = descriptors
+            .iter()
+            .find(|(d, _, _)| d.id == "notifications.upsert_schedule")
+            .map(|(d, _, _)| d)
+            .unwrap();
+        assert!(upsert.mutates);
+        assert!(upsert
+            .input_schema
+            .to_string_compact()
+            .contains("\"start_min\""));
+        registry
+            .call(
+                "agent",
+                "notifications.upsert_schedule",
+                &Json::obj(vec![
+                    ("name", Json::s("Work")),
+                    ("mode", Json::s("focus")),
+                    ("days", Json::Num(31.0)),
+                    ("start_min", Json::Num(540.0)),
+                    ("end_min", Json::Num(1020.0)),
+                ]),
+                confirmed,
+                1,
+            )
+            .unwrap();
+        let listed = registry
+            .call(
+                "agent",
+                "notifications.list_schedules",
+                &Json::obj(vec![]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap();
+        assert!(listed.to_string_compact().contains("\"name\":\"Work\""));
+        // Invalid mode / out-of-range minutes are typed errors,
+        // never a silent schedule.
+        for args in [
+            Json::obj(vec![
+                ("name", Json::s("Bad")),
+                ("mode", Json::s("off")),
+                ("days", Json::Num(31.0)),
+                ("start_min", Json::Num(540.0)),
+                ("end_min", Json::Num(1020.0)),
+            ]),
+            Json::obj(vec![
+                ("name", Json::s("Bad")),
+                ("mode", Json::s("dnd")),
+                ("days", Json::Num(31.0)),
+                ("start_min", Json::Num(1440.0)),
+                ("end_min", Json::Num(1020.0)),
+            ]),
+        ] {
+            let err = registry
+                .call(
+                    "agent",
+                    "notifications.upsert_schedule",
+                    &args,
+                    confirmed,
+                    1,
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), "invalid_input");
+        }
+        let removed = registry
+            .call(
+                "agent",
+                "notifications.remove_schedule",
+                &Json::obj(vec![("name", Json::s("work"))]),
+                confirmed,
+                1,
+            )
+            .unwrap();
+        assert!(removed.to_string_compact().contains("\"removed\":true"));
     }
 
     #[test]

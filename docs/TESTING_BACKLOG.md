@@ -1433,6 +1433,13 @@ app, the testing still owed before the app can be called done.
       unavailable under `*`); real Windows/Mac/hardware/
       network/mailbox proof for every planner surface
       above (VM/headless evidence only so far)
+- [ ] Notifications catalog gate: host wiring proof for
+      list/upsert/remove focus schedules against the live
+      notification center (adapter state only so far;
+      readonly excludes list_schedules); wire
+      notifications.list_redacted dispatch/schema/
+      permissions before advertising it (currently
+      filtered, not counted in the 663 pin)
 - [ ] Pre-existing failure on the Leap-14 base (not
       introduced by catalog wiring):
       suite::packaged_desktop_files_match_registry

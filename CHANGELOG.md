@@ -13,7 +13,9 @@ version (currently 0.2.0, pre-release; packaging prep on
   pre-resolution block/skip/staged overwrite/rename-suffix/
   keep-newer, duplicate destinations blocked, worker-lane
   scheduling with bandwidth ETAs, checkpoint offsets,
-  per-entry verification plan, confirmation token);
+  per-entry verification plan; actionable entries
+  release only against the host confirmation gate, the
+  plan token itself is not exposed to agents);
   read-only, nothing copied, sensitive/denied/hidden
   excluded on both sides and counted.
 - **Browser site-data planner**: per-origin/per-site usage
@@ -76,6 +78,14 @@ version (currently 0.2.0, pre-release; packaging prep on
   evaluation, backup restore-drill, and office lint, so
   `readonly` excludes them; site-data verbs return counts
   only and the asked-about origin is never echoed.
+- **Notifications catalog gate**: the already-counted
+  `notifications.list_schedules` / `upsert_schedule` /
+  `remove_schedule` facade verbs now dispatch with real
+  schemas, facade permission gates, undo, and sensitive
+  classification for the schedule listing (names/times
+  reveal routine); `notifications.list_redacted` has no
+  adapter dispatch yet and is not advertised, so the
+  663 pin counts only dispatchable verbs.
 
 ### Leap-13 planners + agent catalog wiring (2026-12-18)
 - **Explorer organize-by-rules planner**: dry-run move plan
