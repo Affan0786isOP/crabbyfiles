@@ -48,10 +48,17 @@
 //!   VM, or a broken sysfs read does not get battery
 //!   timeouts. USB-C PD sources that do not present as
 //!   `Mains`, and supplies beyond the scan cap, are not seen.
-//! - The timezone is a fixed `tz_offset_secs`; there is no
-//!   DST or timezone database, so across a DST transition
-//!   the family date/hour is off by an hour until the caller
-//!   supplies a new offset.
+//! - The timezone is either a fixed `tz_offset_secs` or,
+//!   when the caller supplies one, a [`TzDatabase`] whose
+//!   offset is resolved per tick at that tick's epoch, so
+//!   the family date/hour follows DST transitions in the
+//!   loaded TZif data. The database is loaded once by the
+//!   caller and never re-read: a tzdata update on disk, or
+//!   a zone change, needs a restart to take effect, and
+//!   nothing here discovers the system zone or reads
+//!   `/etc/localtime` on its own. Evidence so far is
+//!   synthetic TZif fixtures; proof against real system
+//!   tzdata in a live session is still owed.
 //! - A family block is counted and reported, not enforced
 //!   here: ending or locking a blocked session, and warning
 //!   UI, remain the caller's job (the callback sees the
@@ -63,8 +70,10 @@
 use crate::family_session::SessionEvent;
 use crate::idle_actuators::{ActuatorExecutor, ActuatorPlan};
 use crate::session_services::{SessionServices, SessionTickReport, TickInput};
+use crate::tz_database::TzDatabase;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Most power-supply entries scanned per AC check. Real
@@ -80,14 +89,30 @@ const MAX_ATTRIBUTE_BYTES: u64 = 64;
 /// externally; `Some(0)` runs no ticks at all.
 /// `wake_cap_secs` bounds both the wake delay requested from
 /// each tick and the sleep between ticks, and is clamped to
-/// at least 1. `tz_offset_secs` is the fixed offset east of
-/// UTC used for the family date/hour (no DST database; see
-/// the module docs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// at least 1. The family date/hour offset east of UTC is
+/// resolved per tick: when `tz_database` is set, its
+/// [`TzDatabase::offset_at`] for the tick's epoch wins (so
+/// DST transitions in the loaded TZif data are followed);
+/// otherwise the fixed `tz_offset_secs` is used for every
+/// tick. See the module docs for the honest limits.
+#[derive(Clone, Debug)]
 pub struct LoopOptions {
     pub max_ticks: Option<u64>,
     pub wake_cap_secs: i64,
     pub tz_offset_secs: i64,
+    pub tz_database: Option<Arc<TzDatabase>>,
+}
+
+impl LoopOptions {
+    /// Offset east of UTC in effect at `epoch_secs`: the
+    /// timezone database's answer when one is configured,
+    /// else the fixed `tz_offset_secs`.
+    pub fn tz_offset_at(&self, epoch_secs: i64) -> i64 {
+        match &self.tz_database {
+            Some(database) => database.offset_at(epoch_secs),
+            None => self.tz_offset_secs,
+        }
+    }
 }
 
 impl Default for LoopOptions {
@@ -96,6 +121,7 @@ impl Default for LoopOptions {
             max_ticks: None,
             wake_cap_secs: 60,
             tz_offset_secs: 0,
+            tz_database: None,
         }
     }
 }
@@ -316,9 +342,11 @@ pub fn on_ac_from_sysfs(root: &Path) -> bool {
 /// `offset_secs` east of UTC. Leap years follow the
 /// Gregorian rule (2024 and 2000 leap, 1900 not), and
 /// negative epochs (before 1970) are handled with Euclidean
-/// division, so `-1` is `1969-12-31` hour 23. There is no
-/// DST or timezone database: the offset is exactly what the
-/// caller passes, for every date.
+/// division, so `-1` is `1969-12-31` hour 23. The offset is
+/// exactly what the caller passes; resolving which offset
+/// is in effect at an epoch (fixed, or from a
+/// [`TzDatabase`]) is the caller's job — see
+/// [`LoopOptions::tz_offset_at`].
 pub fn civil_date_hour(epoch_secs: i64, offset_secs: i64) -> (String, u8) {
     let shifted = epoch_secs.saturating_add(offset_secs);
     let days = shifted.div_euclid(86_400);
@@ -370,7 +398,10 @@ impl ActuatorExecutor for DryRunExecutor {
 /// tick asks since its own `now`, so pre-startup activity
 /// does not spuriously rebase the idle watcher), reads the
 /// power source, derives the family date/hour from `now`
-/// plus `options.tz_offset_secs`, and caps the requested
+/// plus the offset [`LoopOptions::tz_offset_at`] resolves
+/// for `now` (timezone database when configured, so a DST
+/// transition between ticks moves the family date/hour;
+/// otherwise the fixed offset), and caps the requested
 /// wake delay at `options.wake_cap_secs` clamped to at
 /// least 1. The report goes to `on_report` and into the
 /// returned [`LoopSummary`] — `family_blocks` counts
@@ -401,7 +432,7 @@ pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
         }
         let now_secs = clock.now_secs();
         let activity = probe.activity_since(previous_now.unwrap_or(now_secs));
-        let (date, hour) = civil_date_hour(now_secs, options.tz_offset_secs);
+        let (date, hour) = civil_date_hour(now_secs, options.tz_offset_at(now_secs));
         let input = TickInput {
             now_secs,
             activity,
@@ -762,19 +793,20 @@ mod tests {
             max_ticks,
             wake_cap_secs,
             tz_offset_secs: 0,
+            tz_database: None,
         }
     }
 
     #[test]
     fn loop_defaults_and_zero_ticks() {
-        assert_eq!(
-            LoopOptions::default(),
-            LoopOptions {
-                max_ticks: None,
-                wake_cap_secs: 60,
-                tz_offset_secs: 0,
-            }
-        );
+        let defaults = LoopOptions::default();
+        assert_eq!(defaults.max_ticks, None);
+        assert_eq!(defaults.wake_cap_secs, 60);
+        assert_eq!(defaults.tz_offset_secs, 0);
+        assert!(defaults.tz_database.is_none());
+        // No database: the fixed offset answers for every epoch.
+        assert_eq!(defaults.tz_offset_at(0), 0);
+        assert_eq!(defaults.tz_offset_at(1_772_928_000), 0);
         let mut svc = services(timeouts(0, 0, 0), 0, SessionKind::X11);
         let mut executor = DryRunExecutor::default();
         let clock = FakeClock::new(1_000);
@@ -1013,5 +1045,151 @@ mod tests {
         assert_eq!(summary.audit_errors, 0);
         assert_eq!(clock.sleeps.borrow().len(), 16);
         assert!(clock.sleeps.borrow().iter().all(|delay| *delay == 60));
+    }
+
+    /// Minimal synthetic TZif v1 fixture: standard time
+    /// UTC-5 ("EST") until 2026-03-08T00:00:00Z
+    /// (epoch 1_772_928_000), then daylight UTC-4 ("EDT").
+    /// One transition, two types, no leap seconds.
+    fn tzif_dst_fixture() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"TZif");
+        bytes.push(0); // version 1
+        bytes.extend_from_slice(&[0; 15]); // reserved
+                                           // Header counts: isutcnt, isstdcnt, leapcnt,
+                                           // timecnt, typecnt, charcnt.
+        for count in [0i32, 0, 0, 1, 2, 8] {
+            bytes.extend_from_slice(&count.to_be_bytes());
+        }
+        // The single transition, to type index 1 (daylight).
+        bytes.extend_from_slice(&1_772_928_000i32.to_be_bytes());
+        bytes.push(1);
+        // ttinfo records: gmtoff, isdst, abbreviation index.
+        for (gmtoff, isdst, abbrind) in [(-18_000i32, 0u8, 0u8), (-14_400, 1, 4)] {
+            bytes.extend_from_slice(&gmtoff.to_be_bytes());
+            bytes.push(isdst);
+            bytes.push(abbrind);
+        }
+        bytes.extend_from_slice(b"EST\0EDT\0");
+        bytes
+    }
+
+    #[test]
+    fn loop_tz_database_flips_family_hour_across_dst_transition() {
+        const TRANSITION: i64 = 1_772_928_000; // 2026-03-08T00:00:00Z
+        let database = TzDatabase::parse(&tzif_dst_fixture()).expect("fixture parses");
+        assert_eq!(database.offset_at(TRANSITION - 1), -18_000);
+        assert!(!database.is_dst_at(TRANSITION - 1));
+        assert_eq!(database.abbreviation_at(TRANSITION - 1), "EST");
+        assert_eq!(database.offset_at(TRANSITION), -14_400);
+        assert!(database.is_dst_at(TRANSITION));
+        assert_eq!(database.abbreviation_at(TRANSITION), "EDT");
+
+        // The database wins over the fixed offset (left at 0
+        // here, which would put both ticks on 2026-03-08).
+        let mut opts = options(Some(3), 60);
+        opts.tz_database = Some(Arc::new(database));
+        assert_eq!(opts.tz_offset_at(TRANSITION - 3_600), -18_000);
+        assert_eq!(opts.tz_offset_at(TRANSITION), -14_400);
+        // Spring forward: local 18:00 jumps to 20:00, skipping
+        // 19:00, on the same local date.
+        assert_eq!(
+            civil_date_hour(TRANSITION - 3_600, opts.tz_offset_at(TRANSITION - 3_600)),
+            ("2026-03-07".to_string(), 18)
+        );
+        assert_eq!(
+            civil_date_hour(TRANSITION, opts.tz_offset_at(TRANSITION)),
+            ("2026-03-07".to_string(), 20)
+        );
+
+        // Jo has a 20:00-07:00 bedtime and no screen-time cap,
+        // so the family decision flips to Bedtime exactly when
+        // the database offset springs forward. Ticks run at
+        // TRANSITION-120, -60, and TRANSITION (family cadence
+        // sleeps 60s): local 18:58, 18:59, then 20:00.
+        fn bedtime_services(tag: &str) -> (TempDir, SessionServices) {
+            let temp = TempDir::new(tag);
+            let roots = temp.roots();
+            let mut settings = crate::settings_family::FamilySettings::default();
+            let mut jo = crate::settings_family::ChildProfile::new(
+                "Jo",
+                crate::settings_family::AgeBand::Under13,
+            )
+            .unwrap();
+            jo.bedtime = Some(crate::settings_family::BedtimeWindow::new(20, 7).unwrap());
+            settings.add_child(jo).unwrap();
+            std::fs::create_dir_all(&roots.state_dir).unwrap();
+            std::fs::write(
+                crate::settings_applet_backends::state_file(&roots, "family"),
+                settings.to_text(),
+            )
+            .unwrap();
+            let mut config = SessionServicesConfig::new(
+                timeouts(0, 0, 0),
+                timeouts(0, 0, 0),
+                0,
+                true,
+                SessionKind::X11,
+            );
+            config.family = Some(FamilyConfig::new("Jo", None));
+            config.roots = Some(roots);
+            (temp, SessionServices::new(config))
+        }
+
+        let (_temp, mut svc) = bedtime_services("tz-database-dst");
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(TRANSITION - 120);
+        let mut probe = FakeProbe::new(true, &[]);
+        let mut decisions = Vec::new();
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &opts,
+            &mut |report| decisions.push(report.family_decision.clone()),
+        );
+        assert_eq!(summary.ticks, 3);
+        assert_eq!(decisions.len(), 3);
+        assert_ne!(
+            decisions[0],
+            Some(crate::settings_applet_consumers::FamilyDecision::Bedtime),
+            "18:58 local is before bedtime"
+        );
+        assert_ne!(
+            decisions[1],
+            Some(crate::settings_applet_consumers::FamilyDecision::Bedtime),
+            "18:59 local is before bedtime"
+        );
+        assert_eq!(
+            decisions[2],
+            Some(crate::settings_applet_consumers::FamilyDecision::Bedtime),
+            "the spring-forward tick lands at 20:00 local"
+        );
+        assert_eq!(summary.family_blocks, 1);
+
+        // Control: the fixed standard-time offset alone would
+        // read 19:00 at the transition tick and stay allowed,
+        // so the flip above came from the database.
+        let (_temp, mut svc) = bedtime_services("tz-fixed-control");
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(TRANSITION - 120);
+        let mut probe = FakeProbe::new(true, &[]);
+        let mut fixed = options(Some(3), 60);
+        fixed.tz_offset_secs = -18_000;
+        let mut decisions = Vec::new();
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &fixed,
+            &mut |report| decisions.push(report.family_decision.clone()),
+        );
+        assert_eq!(summary.family_blocks, 0);
+        assert!(decisions
+            .iter()
+            .all(|decision| *decision
+                != Some(crate::settings_applet_consumers::FamilyDecision::Bedtime)));
     }
 }

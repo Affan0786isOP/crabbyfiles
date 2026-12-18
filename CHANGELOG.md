@@ -7,6 +7,22 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Session-services DST timezone database (2026-12-18)
+- **`--tz-file` for `crabby-shell session-services`**: the
+  loop's family date/hour can now resolve its UTC offset
+  per tick from a TZif timezone database
+  (`LoopOptions.tz_database`) instead of only the fixed
+  `--tz-offset-secs`, so DST transitions are followed
+  without a restart or a new offset. `--tz-file PATH`
+  conflicts with `--tz-offset-secs` and with
+  `--touch-activity` (strict rc2 args); the file is loaded
+  once at startup and an unreadable or invalid file exits
+  2 with a named error, never a silent fixed-offset
+  fallback. The database is never re-read and no system
+  zone is discovered. Synthetic TZif fixture evidence
+  (spring-forward flips the family bedtime decision);
+  live proof against real system tzdata owed.
+
 ### Native Wayland window-control apply (2026-12-18)
 - **Guest focus/close on Wayland feeds, title-matched**:
   foreign-toplevel handle ids are connection-local, so new
