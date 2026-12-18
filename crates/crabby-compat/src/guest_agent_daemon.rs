@@ -19,10 +19,13 @@
 //! corresponding cap is offered only when its seam is
 //! configured. With no seams the agent honestly offers
 //! heartbeat only; it never invents windows or clipboard
-//! contents. Drag-and-drop is not offered (no source), and
-//! inbound drag-drop offers are recorded, never materialized
-//! as files. Evidence is fixture hosts over real sockets;
-//! no live guest channel has been verified.
+//! contents. Drag-and-drop follows the same model: with a
+//! seam directory configured (`outbox`/`inbox` name lists,
+//! see [`crate::drag_drop`]) the daemon announces outbox
+//! offers and records inbound host offers to the inbox —
+//! names only, never materialized as files. Evidence is
+//! fixture hosts over real sockets; no live guest channel
+//! has been verified.
 
 use crate::guest_agent::{
     caps, check_clipboard_payload, AgentMessage, ClipboardFormat, MAX_TITLE_BYTES, MAX_WINDOWS,
@@ -71,6 +74,10 @@ pub struct GuestAgentConfig {
     /// Clipboard bridge file. `None` = clipboard cap not
     /// offered.
     pub clipboard_file: Option<PathBuf>,
+    /// Drag-and-drop seam directory holding `outbox` /
+    /// `inbox` name lists (see [`crate::drag_drop`]).
+    /// `None` = drag-drop cap not offered.
+    pub drag_drop_dir: Option<PathBuf>,
     pub heartbeat_interval: Duration,
     pub poll_interval: Duration,
     /// Wait for the host hello-ack. Capped by `max_runtime`
@@ -88,6 +95,7 @@ impl Default for GuestAgentConfig {
             agent_name: "crabby-guest-agent".into(),
             windows_feed: None,
             clipboard_file: None,
+            drag_drop_dir: None,
             heartbeat_interval: Duration::from_secs(5),
             poll_interval: Duration::from_millis(250),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
@@ -104,6 +112,9 @@ pub fn offered_caps(config: &GuestAgentConfig) -> u32 {
     }
     if config.clipboard_file.is_some() {
         offered |= caps::CLIPBOARD;
+    }
+    if config.drag_drop_dir.is_some() {
+        offered |= caps::DRAG_DROP;
     }
     offered
 }
@@ -315,7 +326,12 @@ pub struct GuestAgentReport {
     pub window_messages_sent: u64,
     pub clipboard_sent: u64,
     pub clipboard_received: u64,
+    pub drag_offers_sent: u64,
     pub drag_offers_received: u64,
+    /// Drag-drop seam error transitions (subset of
+    /// `feed_errors`): unreadable/invalid outbox list, or
+    /// an inbox record that could not be written.
+    pub drag_drop_errors: u64,
     /// Total seam error transitions (windows feed +
     /// clipboard). Counts entries into a broken state, not
     /// every poll while broken; recovery re-arms the count.
@@ -578,6 +594,25 @@ where
         }
     }
 
+    let mut drag_state: Vec<String> = Vec::new();
+    let mut drag_stamp: Option<SeamStamp> = None;
+    if let Some(dir) = &config.drag_drop_dir {
+        // The seam directory must already exist as a plain
+        // directory; a symlinked component would let a
+        // planted link redirect inbox records.
+        crate::detection::refuse_symlinked_dir_components(dir, "drag-drop directory")?;
+        let outbox = crate::drag_drop::drag_outbox_path(dir);
+        drag_stamp = seam_stamp(&outbox);
+        // A missing outbox is "no current offer", not an
+        // error: the bridge may create it later. Present
+        // but invalid refuses fast, before the handshake.
+        match crate::drag_drop::read_drag_names(&outbox) {
+            Ok(names) => drag_state = names,
+            Err(_) if !outbox.exists() => drag_state = Vec::new(),
+            Err(e) => return Err(e),
+        }
+    }
+
     let offered = offered_caps(config);
     let mut session = ClientSession::new(offered);
     let hello = session.hello(&config.agent_name)?;
@@ -662,7 +697,9 @@ where
         window_messages_sent: 0,
         clipboard_sent: 0,
         clipboard_received: 0,
+        drag_offers_sent: 0,
         drag_offers_received: 0,
+        drag_drop_errors: 0,
         feed_errors: 0,
         windows_feed_errors: 0,
         clipboard_errors: 0,
@@ -723,6 +760,21 @@ where
         }
     }
 
+    let mut drag_error_tracker = SeamErrorTracker::default();
+    let mut last_drag_sent: Vec<String> = Vec::new();
+    if negotiated & caps::DRAG_DROP != 0 && !drag_state.is_empty() {
+        send(
+            &mut writer,
+            &mut session,
+            &AgentMessage::DragDropOffer {
+                guest_to_host: true,
+                names: drag_state.clone(),
+            },
+        )?;
+        report.drag_offers_sent += 1;
+        last_drag_sent = drag_state.clone();
+    }
+
     let mut heartbeat_seq: u64 = 0;
     let mut next_heartbeat = Instant::now() + config.heartbeat_interval;
     // Send the first heartbeat promptly so the host sees
@@ -766,10 +818,26 @@ where
                             report.clipboard_received += 1;
                         }
                     }
-                    AgentMessage::DragDropOffer { .. } => {
+                    AgentMessage::DragDropOffer { names, .. } => {
                         // Names only; nothing is materialized
-                        // in the guest filesystem.
+                        // in the guest filesystem. With a seam
+                        // directory the offer is recorded to
+                        // the inbox for an operator bridge; a
+                        // failed record is counted, never
+                        // fatal to the session.
                         report.drag_offers_received += 1;
+                        if let Some(dir) = &config.drag_drop_dir {
+                            let inbox = crate::drag_drop::drag_inbox_path(dir);
+                            match crate::drag_drop::write_drag_names(&inbox, names) {
+                                Ok(()) => drag_error_tracker.record_ok(),
+                                Err(_) => {
+                                    if drag_error_tracker.record_error() {
+                                        report.drag_drop_errors += 1;
+                                        report.feed_errors += 1;
+                                    }
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -892,6 +960,59 @@ where
                         Err(_) => {
                             if clipboard_error_tracker.record_error() {
                                 report.clipboard_errors += 1;
+                                report.feed_errors += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if negotiated & caps::DRAG_DROP != 0 {
+            if let Some(dir) = &config.drag_drop_dir {
+                let outbox = crate::drag_drop::drag_outbox_path(dir);
+                let stamp = seam_stamp(&outbox);
+                if !seam_unchanged(drag_stamp, stamp, SystemTime::now()) {
+                    match crate::drag_drop::read_drag_names(&outbox) {
+                        Ok(current) => {
+                            drag_stamp = stamp;
+                            drag_error_tracker.record_ok();
+                            if current != drag_state {
+                                // Empty = offer cleared: the
+                                // protocol has no retract, so
+                                // nothing is sent; a later
+                                // non-empty list announces anew
+                                // even if it repeats an earlier
+                                // offer.
+                                if !current.is_empty() && current != last_drag_sent {
+                                    send(
+                                        &mut writer,
+                                        &mut session,
+                                        &AgentMessage::DragDropOffer {
+                                            guest_to_host: true,
+                                            names: current.clone(),
+                                        },
+                                    )?;
+                                    report.drag_offers_sent += 1;
+                                }
+                                if current.is_empty() {
+                                    last_drag_sent = Vec::new();
+                                } else {
+                                    last_drag_sent = current.clone();
+                                }
+                                drag_state = current;
+                            }
+                        }
+                        Err(_) if !outbox.exists() => {
+                            drag_stamp = None;
+                            drag_state = Vec::new();
+                            last_drag_sent = Vec::new();
+                        }
+                        Err(_) => {
+                            // Torn/invalid outbox: keep last
+                            // good state, count the transition.
+                            if drag_error_tracker.record_error() {
+                                report.drag_drop_errors += 1;
                                 report.feed_errors += 1;
                             }
                         }
@@ -1114,11 +1235,12 @@ mod tests {
         let full = GuestAgentConfig {
             windows_feed: Some(PathBuf::from("/tmp/feed")),
             clipboard_file: Some(PathBuf::from("/tmp/clip")),
+            drag_drop_dir: Some(PathBuf::from("/tmp/drag")),
             ..GuestAgentConfig::default()
         };
         assert_eq!(
             offered_caps(&full),
-            caps::HEARTBEAT | caps::WINDOWS | caps::CLIPBOARD
+            caps::HEARTBEAT | caps::WINDOWS | caps::CLIPBOARD | caps::DRAG_DROP
         );
     }
 
@@ -1281,5 +1403,130 @@ mod tests {
             .unwrap();
         let result = agent.join().unwrap();
         assert!(result.is_err(), "unoffered cap grant must refuse");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drag_drop_seam_session_against_fake_host() {
+        use crate::guest_agent::{decode_frame, encode_message};
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-guest-agent-drag-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("outbox"), "report.pdf\nphoto.png\n").unwrap();
+
+        let (host, guest) = UnixStream::pair().unwrap();
+        let config = GuestAgentConfig {
+            drag_drop_dir: Some(dir.clone()),
+            heartbeat_interval: Duration::from_millis(50),
+            poll_interval: Duration::from_millis(10),
+            max_runtime: Some(Duration::from_secs(10)),
+            ..GuestAgentConfig::default()
+        };
+        let guest_reader = guest.try_clone().unwrap();
+        let agent = std::thread::spawn(move || run_guest_agent(guest_reader, guest, &config));
+
+        let mut host_read = host.try_clone().unwrap();
+        let mut host_write = host;
+        host_read
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let read_msg = |stream: &mut UnixStream| -> AgentMessage {
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).unwrap();
+            let len = u32::from_le_bytes(header) as usize;
+            let mut buf = header.to_vec();
+            buf.resize(4 + len, 0);
+            stream.read_exact(&mut buf[4..]).unwrap();
+            decode_frame(&buf).unwrap().0
+        };
+
+        match read_msg(&mut host_read) {
+            AgentMessage::Hello { caps: offered, .. } => {
+                assert_eq!(offered, caps::HEARTBEAT | caps::DRAG_DROP)
+            }
+            other => panic!("expected hello, got {}", other.describe()),
+        }
+        let ack = AgentMessage::HelloAck {
+            version: PROTOCOL_VERSION,
+            caps: caps::HEARTBEAT | caps::DRAG_DROP,
+            clipboard_max_bytes: 0,
+        };
+        host_write
+            .write_all(&encode_message(&ack).unwrap())
+            .unwrap();
+
+        // Initial outbox offer announced, then first heartbeat.
+        let mut got_offer = false;
+        for _ in 0..4 {
+            if got_offer {
+                break;
+            }
+            match read_msg(&mut host_read) {
+                AgentMessage::DragDropOffer {
+                    guest_to_host: true,
+                    names,
+                } => {
+                    assert_eq!(names, vec!["report.pdf".to_string(), "photo.png".into()]);
+                    got_offer = true;
+                }
+                AgentMessage::Heartbeat { .. } => {}
+                other => panic!("unexpected {}", other.describe()),
+            }
+        }
+        assert!(got_offer, "initial outbox offer announced");
+
+        // Inbound host offer recorded to inbox, never materialized.
+        let inbound = AgentMessage::DragDropOffer {
+            guest_to_host: false,
+            names: vec!["from-host.txt".into()],
+        };
+        host_write
+            .write_all(&encode_message(&inbound).unwrap())
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("inbox")).unwrap(),
+            "from-host.txt\n"
+        );
+        assert!(!dir.join("from-host.txt").exists(), "names only");
+
+        // Invalid outbox (path name) is skipped + counted, not
+        // announced; a later valid list announces anew.
+        std::fs::write(dir.join("outbox"), "dir/evil.txt\n").unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        std::fs::write(dir.join("outbox"), "second.txt\n").unwrap();
+        let mut got_second = false;
+        for _ in 0..40 {
+            if got_second {
+                break;
+            }
+            match read_msg(&mut host_read) {
+                AgentMessage::DragDropOffer { names, .. } => {
+                    assert_eq!(names, vec!["second.txt".to_string()]);
+                    got_second = true;
+                }
+                AgentMessage::Heartbeat { .. } => {}
+                other => panic!("unexpected {}", other.describe()),
+            }
+        }
+        assert!(got_second);
+
+        let shutdown = AgentMessage::Shutdown {
+            reason: "test done".into(),
+        };
+        host_write
+            .write_all(&encode_message(&shutdown).unwrap())
+            .unwrap();
+        let report = agent.join().unwrap().unwrap();
+        assert_eq!(report.end_reason, EndReason::HostShutdown);
+        assert_eq!(report.drag_offers_sent, 2);
+        assert_eq!(report.drag_offers_received, 1);
+        assert_eq!(report.drag_drop_errors, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1417,3 +1417,18 @@ app, the testing still owed before the app can be called done.
       `wl-clipboard` inside a guest (fixture bytes only so
       far); service-unit loop syncing both directions
       without echo loops
+- [x] Drag-drop seam (`drag_drop.rs` + daemon
+      `--drag-drop-dir` + `crabby-guest-agent drag-drop
+      --offer/--clear/--show-inbox`, 2026-12-18, glint):
+      cap offered only with the seam directory; outbox
+      name list validated by the protocol rule
+      (path/duplicate/over-cap refuse, torn list keeps last
+      good + error transition), initial + changed offers
+      announced, inbound host offer recorded atomically
+      0600 to inbox and never materialized; producer/
+      consumer CLI strict args, dry-run default; compat
+      223 lib tests incl. fake-host session
+- [ ] Drag-drop seam against a real guest file manager /
+      host drop target inside a live guest (fixture hosts
+      only so far); service-unit loop bridging real drag
+      start/drop events to the seam
