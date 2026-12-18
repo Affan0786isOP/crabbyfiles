@@ -179,7 +179,16 @@ gaming import <settings.txt> [--program <exe>]`.
   are enforced, and the plan carries `vfio-pci` QEMU fragments
   plus prepare/restore steps — but nothing unbinds a host
   driver or writes sysfs, and no real passthrough run is
-  verified. No Looking Glass.
+  verified.
+  Looking Glass is planning only (`looking_glass.rs`, CLI
+  `looking-glass plan`): IVSHMEM shared-memory sizing from
+  resolution (1920x1080 -> 32 MiB, 2560x1440 -> 64,
+  3840x2160 -> 128), the QEMU `ivshmem-plain` fragment, a
+  tmpfiles.d line for the shared file (0660, kvm group), and
+  the host `client.ini` — but nothing creates the shared
+  file, installs the guest host service, or spawns the
+  client, and no real Looking Glass run is verified. It
+  only pays off with a passed-through GPU.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
 - Settings gaming profiles are importable (`gaming.rs`): the
