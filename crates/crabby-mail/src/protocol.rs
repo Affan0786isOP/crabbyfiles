@@ -144,6 +144,16 @@ use crate::{
 
 pub const MAX_LINE: usize = 64 * 1024;
 pub const MAX_LITERAL: usize = 32 * 1024 * 1024;
+/// Leap-2 wire bounds: one IMAP response record (all its
+/// literals together), one command's untagged flood, SMTP
+/// recipients / raw size accepted locally, and capability
+/// tokens retained from a greeting/EHLO.
+pub const MAX_RESPONSE_LITERALS: usize = 8;
+pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_UNTAGGED_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_SMTP_RECIPIENTS: usize = 256;
+pub const MAX_RAW_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CAPABILITIES: usize = 128;
 /// RFC 7888: a `LITERAL-` server accepts non-synchronizing
 /// literals only up to this many octets; larger APPENDs must
 /// still synchronize. `LITERAL+` has no such limit.
@@ -982,23 +992,52 @@ impl ImapSearch {
         if self.flagged_only {
             parts.push("FLAGGED".into());
         }
+        let needle = |what: &str, v: &str| -> MailResult<String> {
+            if v.trim().is_empty() || v.chars().count() > 512 {
+                return invalid(format!("bad {what} search text"));
+            }
+            imap_quote(v)
+        };
         if let Some(v) = &self.from_contains {
-            parts.push(format!("FROM {}", imap_quote(v)?));
+            parts.push(format!("FROM {}", needle("FROM", v)?));
         }
         if let Some(v) = &self.subject_contains {
-            parts.push(format!("SUBJECT {}", imap_quote(v)?));
+            parts.push(format!("SUBJECT {}", needle("SUBJECT", v)?));
         }
         if let Some(v) = &self.text_contains {
-            parts.push(format!("TEXT {}", imap_quote(v)?));
+            parts.push(format!("TEXT {}", needle("TEXT", v)?));
         }
         if let Some(v) = &self.since {
-            if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            // d-Mon-yyyy with a real month and day range.
+            let fields: Vec<&str> = v.split('-').collect();
+            let valid = fields.len() == 3
+                && fields[0]
+                    .parse::<u32>()
+                    .is_ok_and(|d| (1..=31).contains(&d))
+                && matches!(
+                    fields[1].to_ascii_lowercase().as_str(),
+                    "jan"
+                        | "feb"
+                        | "mar"
+                        | "apr"
+                        | "may"
+                        | "jun"
+                        | "jul"
+                        | "aug"
+                        | "sep"
+                        | "oct"
+                        | "nov"
+                        | "dec"
+                )
+                && fields[2].len() == 4
+                && fields[2].bytes().all(|b| b.is_ascii_digit());
+            if !valid {
                 return invalid(format!("bad SINCE date {v:?}"));
             }
             parts.push(format!("SINCE {v}"));
         }
         if let Some(v) = &self.header_message_id {
-            parts.push(format!("HEADER Message-ID {}", imap_quote(v)?));
+            parts.push(format!("HEADER Message-ID {}", needle("HEADER", v)?));
         }
         if let Some(v) = &self.uid_range {
             validate_uid_set(v)?;
@@ -1032,14 +1071,18 @@ pub fn flags_to_imap(flags: &Flags) -> String {
 }
 
 pub fn parse_imap_flags(list: &str) -> Flags {
-    let lower = list.to_ascii_lowercase();
-    Flags {
-        read: lower.contains("\\seen"),
-        flagged: lower.contains("\\flagged"),
-        answered: lower.contains("\\answered"),
-        draft: lower.contains("\\draft"),
-        deleted: lower.contains("\\deleted"),
+    let mut flags = Flags::default();
+    for token in list.split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+        match token.to_ascii_lowercase().as_str() {
+            "\\seen" => flags.read = true,
+            "\\flagged" => flags.flagged = true,
+            "\\answered" => flags.answered = true,
+            "\\draft" => flags.draft = true,
+            "\\deleted" => flags.deleted = true,
+            _ => {}
+        }
     }
+    flags
 }
 
 struct ImapLine {
@@ -1190,11 +1233,25 @@ impl<T: Transport> ImapClient<T> {
         // so multi-literal responses assemble into one record with
         // \u{1}N\u{1} placeholders marking each literal.
         let mut text = String::new();
-        let mut literals = Vec::new();
+        let mut literals: Vec<Vec<u8>> = Vec::new();
+        let mut literal_bytes = 0usize;
         loop {
             let raw = self.conn.read_line()?;
+            if raw.contains(&0) {
+                return proto("server line contains NUL bytes");
+            }
             let line = String::from_utf8_lossy(&raw).into_owned();
+            if text.len() + line.len() > 256 * 1024 {
+                return proto("IMAP response text exceeds 256 KiB cap");
+            }
             if let Some(n) = trailing_literal_len(&line) {
+                if literals.len() >= MAX_RESPONSE_LITERALS {
+                    return proto("IMAP response carries too many literals");
+                }
+                literal_bytes = literal_bytes.saturating_add(n);
+                if literal_bytes > MAX_RESPONSE_BYTES {
+                    return proto("IMAP response literals exceed 32 MiB total cap");
+                }
                 let head = line[..line.rfind('{').unwrap()].to_string();
                 text.push_str(&head);
                 text.push_str(&format!("\u{1}{}\u{1}", literals.len()));
@@ -1221,10 +1278,11 @@ impl<T: Transport> ImapClient<T> {
         cmd: &str,
         secret: Option<&Secret>,
     ) -> MailResult<(Vec<ImapLine>, String)> {
-        self.tag += 1;
+        self.tag = self.tag.wrapping_add(1).max(1);
         let tag = format!("a{:03}", self.tag);
         self.conn.write_line(&format!("{tag} {cmd}"))?;
         let mut untagged = Vec::new();
+        let mut untagged_bytes = 0usize;
         loop {
             let line = self.read_line()?;
             if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
@@ -1257,6 +1315,12 @@ impl<T: Transport> ImapClient<T> {
                     self.pending_events.push(event);
                 }
             }
+            untagged_bytes = untagged_bytes
+                .saturating_add(line.text.len())
+                .saturating_add(line.literals.iter().map(|l| l.len()).sum::<usize>());
+            if untagged_bytes > MAX_UNTAGGED_BYTES {
+                return proto("untagged responses exceed 128 MiB total cap");
+            }
             untagged.push(line);
             if untagged.len() > 100_000 {
                 return proto("too many untagged responses");
@@ -1269,10 +1333,7 @@ impl<T: Transport> ImapClient<T> {
         for line in &lines {
             let upper = line.text.to_ascii_uppercase();
             if let Some(i) = upper.find("* CAPABILITY") {
-                self.capabilities = line.text[i + 12..]
-                    .split_whitespace()
-                    .map(|c| c.to_ascii_uppercase())
-                    .collect();
+                self.capabilities = sanitize_capabilities(line.text[i + 12..].split_whitespace());
             }
         }
         Ok(self.capabilities.clone())
@@ -2804,6 +2865,27 @@ fn trailing_literal_len(line: &str) -> Option<usize> {
     inner.parse::<usize>().ok()
 }
 
+fn sanitize_capabilities<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for token in tokens {
+        let token = token.trim().to_ascii_uppercase();
+        if token.is_empty()
+            || token.len() > 64
+            || !token
+                .chars()
+                .all(|c| c.is_ascii_graphic() && c != '[' && c != ']')
+            || out.contains(&token)
+        {
+            continue;
+        }
+        out.push(token);
+        if out.len() >= MAX_CAPABILITIES {
+            break;
+        }
+    }
+    out
+}
+
 fn parse_capability_bracket(text: &str) -> Vec<String> {
     let upper = text.to_ascii_uppercase();
     let Some(i) = upper.find("[CAPABILITY") else {
@@ -2811,10 +2893,7 @@ fn parse_capability_bracket(text: &str) -> Vec<String> {
     };
     let rest = &text[i + 11..];
     let end = rest.find(']').unwrap_or(rest.len());
-    rest[..end]
-        .split_whitespace()
-        .map(|c| c.to_ascii_uppercase())
-        .collect()
+    sanitize_capabilities(rest[..end].split_whitespace())
 }
 
 fn nth_number(text: &str) -> Option<u64> {
@@ -3025,7 +3104,7 @@ fn parse_fetch_line(line: ImapLine) -> Option<RemoteMessage> {
 // ---------------------------------------------------------------- mailbox events
 
 fn validate_uid_set(uid_set: &str) -> MailResult<()> {
-    if uid_set.is_empty()
+    let bad = uid_set.is_empty()
         || uid_set.len() > 4096
         || !uid_set
             .chars()
@@ -3034,7 +3113,28 @@ fn validate_uid_set(uid_set: &str) -> MailResult<()> {
         || uid_set.ends_with([',', ':'])
         || uid_set.contains(",,")
         || uid_set.contains("::")
-    {
+        || uid_set.contains("**")
+        || uid_set.split(',').any(|part| {
+            // Each member is `n`, `*`, `n:m`, `n:*` or `*:m`
+            // with non-zero, no-leading-zero numbers; `*:*`
+            // and a bare range of stars are not UID sets.
+            let valid_num = |v: &str| {
+                !v.is_empty()
+                    && v.len() <= 10
+                    && v.bytes().all(|b| b.is_ascii_digit())
+                    && !v.starts_with('0')
+            };
+            let valid = match part.split_once(':') {
+                Some((a, b)) => {
+                    (valid_num(a) || a == "*")
+                        && (valid_num(b) || b == "*")
+                        && !(a == "*" && b == "*")
+                }
+                None => valid_num(part) || part == "*",
+            };
+            !valid
+        });
+    if bad {
         return invalid(format!("bad UID set {uid_set:?}"));
     }
     Ok(())
@@ -3232,9 +3332,13 @@ pub fn parse_uid_set(set: &str) -> Vec<u64> {
         if let Some((a, b)) = part.split_once(':') {
             if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) {
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                if hi - lo <= 100_000 {
-                    out.extend(lo..=hi);
-                }
+                // Expand up to the cap, never past it and never
+                // silently drop the whole range: callers treat
+                // the result as a resync hint, and a truncated
+                // prefix is more honest than an empty set.
+                let room = 100_000usize.saturating_sub(out.len()) as u64;
+                let take = (hi - lo).saturating_add(1).min(room);
+                out.extend(lo..lo.saturating_add(take));
             }
         } else if let Ok(n) = part.parse::<u64>() {
             out.push(n);
@@ -3364,10 +3468,104 @@ pub struct OutgoingMessage {
 }
 
 fn encode_header_text(value: &str) -> String {
-    if value.is_ascii() {
+    if value.is_ascii() && !value.contains("=?") {
         value.to_string()
     } else {
-        format!("=?UTF-8?B?{}?=", base64_encode(value.as_bytes()))
+        // RFC 2047 encoded-words are at most 75 chars; chunk the
+        // UTF-8 on scalar boundaries into <=45-byte payloads
+        // (60 base64 chars + 12 framing = 72) joined by folding
+        // whitespace, which decoders join without a space.
+        let mut words: Vec<String> = Vec::new();
+        let mut chunk = String::new();
+        for c in value.chars() {
+            if chunk.len() + c.len_utf8() > 45 && !chunk.is_empty() {
+                words.push(format!("=?UTF-8?B?{}?=", base64_encode(chunk.as_bytes())));
+                chunk = String::new();
+            }
+            chunk.push(c);
+        }
+        if !chunk.is_empty() || words.is_empty() {
+            words.push(format!("=?UTF-8?B?{}?=", base64_encode(chunk.as_bytes())));
+        }
+        words.join(" ")
+    }
+}
+
+/// Fold a header line to <=78 columns where possible (hard cap
+/// 998 per RFC 5322): break at spaces, continuation lines start
+/// with one space. A single token longer than the limit is left
+/// whole rather than split mid-token (encoded-words are
+/// already chunked above).
+fn fold_header(line: &str) -> String {
+    if line.len() <= 78 {
+        return line.to_string();
+    }
+    let mut out = String::new();
+    let mut col = 0usize;
+    for (i, word) in line.split(' ').enumerate() {
+        if i == 0 {
+            out.push_str(word);
+            col = word.len();
+        } else if col + 1 + word.len() <= 78 {
+            out.push(' ');
+            out.push_str(word);
+            col += 1 + word.len();
+        } else {
+            out.push_str("\r\n ");
+            out.push_str(word);
+            col = 1 + word.len();
+        }
+    }
+    out
+}
+
+fn valid_message_id(value: &str) -> Option<String> {
+    let inner = value.trim().trim_start_matches('<').trim_end_matches('>');
+    if inner.is_empty()
+        || inner.len() > 998
+        || inner
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '<' || c == '>')
+    {
+        None
+    } else {
+        Some(inner.to_string())
+    }
+}
+
+/// RFC 2231 parameter value for a possibly non-ASCII filename:
+/// ASCII stays a quoted string, non-ASCII becomes
+/// `filename*=utf-8''percent-encoded` (never raw UTF-8 in a
+/// parameter, which strict parsers mangle).
+fn filename_param(name: &str, filename: &str) -> String {
+    if filename.is_ascii() {
+        let escaped = filename.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("{name}=\"{escaped}\"")
+    } else {
+        let mut encoded = String::new();
+        for b in filename.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(b as char);
+            } else {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+        format!("{name}*=utf-8''{encoded}")
+    }
+}
+
+fn valid_content_type(value: &str) -> bool {
+    let mut parts = value.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(t), Some(sub), None) => {
+            !t.is_empty()
+                && !sub.is_empty()
+                && value.len() <= 128
+                && value.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '.' | '+' | '_' | '!')
+                })
+        }
+        _ => false,
     }
 }
 
@@ -3457,11 +3655,41 @@ impl OutgoingMessage {
     /// error, not silently stripped.
     pub fn build_raw(&self) -> MailResult<String> {
         check_no_injection("subject", &self.subject)?;
+        if self.subject.chars().count() > 998 {
+            return invalid("subject exceeds 998 characters");
+        }
+        if self.body.len() > crate::MAX_BODY_TEXT_BYTES {
+            return invalid("message body exceeds the local size cap");
+        }
+        if self.body.contains('\0') {
+            return invalid("message body contains NUL bytes");
+        }
+        let recipient_count = self.to.len() + self.cc.len() + self.bcc.len();
+        if recipient_count > MAX_SMTP_RECIPIENTS {
+            return invalid(format!(
+                "too many recipients ({recipient_count}, max {MAX_SMTP_RECIPIENTS})"
+            ));
+        }
+        if self.attachments.len() > crate::MAX_MIME_ATTACHMENTS {
+            return invalid("too many attachments");
+        }
+        let attachment_bytes: u64 = self
+            .attachments
+            .iter()
+            .map(|a| a.data.len() as u64)
+            .fold(0u64, u64::saturating_add);
+        if attachment_bytes > crate::MAX_TOTAL_STORED_ATTACHMENT_BYTES as u64 {
+            return invalid("attachments exceed the total size cap");
+        }
         if self.to.is_empty() && self.cc.is_empty() && self.bcc.is_empty() {
             return invalid("message has no recipients");
         }
         let mut out = String::new();
-        out.push_str(&format!("From: {}\r\n", format_address_header(&self.from)?));
+        out.push_str(&fold_header(&format!(
+            "From: {}",
+            format_address_header(&self.from)?
+        )));
+        out.push_str("\r\n");
         let join = |list: &[Address]| -> MailResult<String> {
             list.iter()
                 .map(format_address_header)
@@ -3469,32 +3697,31 @@ impl OutgoingMessage {
                 .map(|v| v.join(", "))
         };
         if !self.to.is_empty() {
-            out.push_str(&format!("To: {}\r\n", join(&self.to)?));
+            out.push_str(&fold_header(&format!("To: {}", join(&self.to)?)));
+            out.push_str("\r\n");
         }
         if !self.cc.is_empty() {
-            out.push_str(&format!("Cc: {}\r\n", join(&self.cc)?));
+            out.push_str(&fold_header(&format!("Cc: {}", join(&self.cc)?)));
+            out.push_str("\r\n");
         }
-        out.push_str(&format!(
-            "Subject: {}\r\n",
+        out.push_str(&fold_header(&format!(
+            "Subject: {}",
             encode_header_text(self.subject.trim())
-        ));
+        )));
+        out.push_str("\r\n");
         out.push_str(&format!(
             "Date: {}\r\n",
             format_rfc2822_date(self.date_unix)
         ));
         if let Some(mid) = &self.message_id {
-            check_no_injection("Message-ID", mid)?;
-            out.push_str(&format!(
-                "Message-ID: <{}>\r\n",
-                mid.trim_matches(['<', '>'])
-            ));
+            let mid = valid_message_id(mid)
+                .ok_or_else(|| MailError::InvalidInput(format!("bad Message-ID {mid:?}")))?;
+            out.push_str(&format!("Message-ID: <{mid}>\r\n"));
         }
         if let Some(irt) = &self.in_reply_to {
-            check_no_injection("In-Reply-To", irt)?;
-            out.push_str(&format!(
-                "In-Reply-To: <{}>\r\n",
-                irt.trim_matches(['<', '>'])
-            ));
+            let irt = valid_message_id(irt)
+                .ok_or_else(|| MailError::InvalidInput(format!("bad In-Reply-To {irt:?}")))?;
+            out.push_str(&format!("In-Reply-To: <{irt}>\r\n"));
         }
         out.push_str("MIME-Version: 1.0\r\n");
         let body = self.body.replace("\r\n", "\n").replace('\r', "\n");
@@ -3529,17 +3756,26 @@ impl OutgoingMessage {
                     ));
                 }
                 check_no_injection("attachment filename", &att.filename)?;
-                check_no_injection("attachment content type", &att.content_type)?;
+                if !valid_content_type(&att.content_type) {
+                    return invalid(format!(
+                        "invalid attachment content type {:?}",
+                        att.content_type
+                    ));
+                }
                 let filename = crate::sanitize_attachment_filename(&att.filename);
                 out.push_str(&format!("--{boundary}\r\n"));
-                out.push_str(&format!(
-                    "Content-Type: {}; name=\"{filename}\"\r\n",
-                    att.content_type
-                ));
+                out.push_str(&fold_header(&format!(
+                    "Content-Type: {}; {}",
+                    att.content_type,
+                    filename_param("name", &filename)
+                )));
+                out.push_str("\r\n");
                 out.push_str("Content-Transfer-Encoding: base64\r\n");
-                out.push_str(&format!(
-                    "Content-Disposition: attachment; filename=\"{filename}\"\r\n\r\n"
-                ));
+                out.push_str(&fold_header(&format!(
+                    "Content-Disposition: attachment; {}",
+                    filename_param("filename", &filename)
+                )));
+                out.push_str("\r\n\r\n");
                 let encoded = base64_encode(&att.data);
                 for chunk in encoded.as_bytes().chunks(76) {
                     out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
@@ -3550,6 +3786,9 @@ impl OutgoingMessage {
         }
         if !out.ends_with("\r\n") {
             out.push_str("\r\n");
+        }
+        if out.len() > MAX_RAW_MESSAGE_BYTES {
+            return invalid("built message exceeds the 64 MiB raw cap");
         }
         Ok(out)
     }
@@ -3846,7 +4085,13 @@ impl SmtpClient<RealTransport> {
 impl<T: Transport> SmtpClient<T> {
     pub fn new(transport: T, ehlo_domain: &str) -> MailResult<Self> {
         check_no_injection("EHLO domain", ehlo_domain)?;
-        if ehlo_domain.is_empty() || ehlo_domain.contains(char::is_whitespace) {
+        let ehlo_ok = !ehlo_domain.is_empty()
+            && ehlo_domain.len() <= 253
+            && !ehlo_domain.contains(char::is_whitespace)
+            && ehlo_domain
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'));
+        if !ehlo_ok {
             return invalid(format!("bad EHLO domain {ehlo_domain:?}"));
         }
         let mut client = SmtpClient {
@@ -3923,14 +4168,37 @@ impl<T: Transport> SmtpClient<T> {
     }
 
     fn read_reply(&mut self) -> MailResult<SmtpReply> {
-        let mut lines = Vec::new();
+        let mut lines: Vec<String> = Vec::new();
+        let mut reply_code: Option<u16> = None;
+        let mut total_bytes = 0usize;
         loop {
             let raw = self.conn.read_line()?;
+            if raw.contains(&0) {
+                return proto("SMTP reply contains NUL bytes");
+            }
+            total_bytes = total_bytes.saturating_add(raw.len());
+            if total_bytes > 256 * 1024 {
+                return proto("SMTP reply exceeds 256 KiB cap");
+            }
             let line = String::from_utf8_lossy(&raw).into_owned();
             if line.len() < 3 || !line[..3].chars().all(|c| c.is_ascii_digit()) {
                 return proto(format!("malformed SMTP reply: {}", scrub(&line, None)));
             }
             let code: u16 = line[..3].parse().unwrap();
+            if !(100..=599).contains(&code) {
+                return proto(format!("SMTP reply code {code} out of range"));
+            }
+            // A multiline reply keeps one code throughout; a
+            // code change mid-reply is a desync, not a reply.
+            match reply_code {
+                None => reply_code = Some(code),
+                Some(first) if first != code => {
+                    return proto(format!(
+                        "SMTP multiline reply changed code {first} -> {code}"
+                    ));
+                }
+                _ => {}
+            }
             let sep = line.as_bytes().get(3).copied();
             lines.push(line[4.min(line.len())..].to_string());
             if lines.len() > 64 {
@@ -3981,12 +4249,40 @@ impl<T: Transport> SmtpClient<T> {
         }
         // First line is the server greeting/domain; the rest are
         // extensions. Some servers put extensions on every line.
+        // First line is usually the server domain, but some
+        // servers put an extension there; keep a first line
+        // that names a known extension instead of dropping it.
+        const KNOWN: &[&str] = &[
+            "STARTTLS",
+            "AUTH",
+            "PIPELINING",
+            "CHUNKING",
+            "8BITMIME",
+            "DSN",
+            "SMTPUTF8",
+            "SIZE",
+            "ENHANCEDSTATUSCODES",
+            "BINARYMIME",
+        ];
         self.extensions = reply
             .lines
             .iter()
-            .skip(1)
-            .map(|l| l.trim().to_ascii_uppercase())
-            .filter(|l| !l.is_empty())
+            .enumerate()
+            .filter(|(i, l)| {
+                *i > 0
+                    || l.trim()
+                        .to_ascii_uppercase()
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|w| KNOWN.contains(&w))
+            })
+            .map(|(_, l)| l.trim().to_ascii_uppercase())
+            .filter(|l| {
+                !l.is_empty()
+                    && l.len() <= 256
+                    && l.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+            })
+            .take(MAX_CAPABILITIES)
             .collect();
         Ok(())
     }
@@ -4205,6 +4501,18 @@ impl<T: Transport> SmtpClient<T> {
         }
         if recipients.is_empty() {
             return invalid("no envelope recipients");
+        }
+        if recipients.len() > MAX_SMTP_RECIPIENTS {
+            return invalid(format!(
+                "too many recipients ({}, max {MAX_SMTP_RECIPIENTS})",
+                recipients.len()
+            ));
+        }
+        if raw_message.len() > MAX_RAW_MESSAGE_BYTES {
+            return invalid("raw message exceeds the 64 MiB local cap");
+        }
+        if raw_message.contains('\0') {
+            return invalid("raw message contains NUL bytes");
         }
         for rcpt in recipients {
             check_no_injection("recipient", rcpt)?;
@@ -4556,6 +4864,39 @@ impl QueuedMessage {
         })
     }
 
+    /// Structural validity of a persisted queue entry. A
+    /// hand-edited/corrupt store entry that fails this is
+    /// parked as Failed by `drain_queue`, never sent and
+    /// never silently dropped.
+    pub fn validate(&self) -> MailResult<()> {
+        if self.id.is_empty() || self.account_id.is_empty() {
+            return invalid("queued message has no id/account");
+        }
+        check_no_injection("envelope sender", &self.envelope_from)?;
+        if !is_valid_smtp_address(&self.envelope_from) {
+            return invalid(format!(
+                "bad queued envelope sender {:?}",
+                self.envelope_from
+            ));
+        }
+        if self.recipients.is_empty() || self.recipients.len() > MAX_SMTP_RECIPIENTS {
+            return invalid("queued message recipient count out of bounds");
+        }
+        for rcpt in &self.recipients {
+            check_no_injection("recipient", rcpt)?;
+            if !is_valid_smtp_address(rcpt) {
+                return invalid(format!("bad queued recipient {rcpt:?}"));
+            }
+        }
+        if self.raw_message.is_empty() || self.raw_message.len() > MAX_RAW_MESSAGE_BYTES {
+            return invalid("queued raw message size out of bounds");
+        }
+        if self.raw_message.contains('\0') {
+            return invalid("queued raw message contains NUL bytes");
+        }
+        Ok(())
+    }
+
     pub fn is_due(&self, now_unix: i64) -> bool {
         self.state == QueueState::Queued && self.next_attempt_unix <= now_unix
     }
@@ -4573,7 +4914,7 @@ impl QueuedMessage {
             self.state = QueueState::Failed;
         } else {
             self.state = QueueState::Queued;
-            self.next_attempt_unix = now_unix + Self::backoff_secs(self.attempts);
+            self.next_attempt_unix = now_unix.saturating_add(Self::backoff_secs(self.attempts));
         }
     }
 
@@ -4621,6 +4962,15 @@ where
             i += 1;
             continue;
         }
+        if let Err(e) = queue[i].validate() {
+            queue[i].state = QueueState::Failed;
+            queue[i].last_error = Some(scrub(&e.to_string(), None));
+            report.failed_ids.push(queue[i].id.clone());
+            i += 1;
+            continue;
+        }
+        // Clamp a hand-edited attempt count into range.
+        queue[i].attempts = queue[i].attempts.min(MAX_QUEUE_ATTEMPTS);
         queue[i].state = QueueState::Sending;
         match send(&queue[i].clone()) {
             Ok(_) => {
@@ -11320,5 +11670,100 @@ mod tests {
         assert_eq!(parse_status_line("* LIST (\\Sent) \"/\" \"Sent\""), None);
         assert_eq!(parse_status_line("* OK [UIDVALIDITY 777] ok"), None);
         assert_eq!(parse_status_line("* STATUS \"INBOX\""), None);
+    }
+    #[test]
+    fn leap2_uid_set_and_flags_and_search_validation() {
+        assert!(validate_uid_set("1:*").is_ok());
+        assert!(validate_uid_set("4,9:11").is_ok());
+        for bad in ["0", "01", "*:*", "1,,2", "1:", ":2", "1:0", "a", ""] {
+            assert!(validate_uid_set(bad).is_err(), "{bad}");
+        }
+        // Token-exact flags: lookalikes do not set state.
+        let flags = parse_imap_flags(r"\SeenXYZ \Flagged");
+        assert!(!flags.read && flags.flagged);
+        // Huge range truncates at the cap instead of vanishing.
+        let uids = parse_uid_set("1:999999999");
+        assert_eq!(uids.len(), 100_000);
+        assert_eq!(uids[0], 1);
+        let bad_date = ImapSearch {
+            since: Some("99-Foo-2026".into()),
+            ..ImapSearch::default()
+        };
+        assert!(bad_date.to_criteria().is_err());
+        let good_date = ImapSearch {
+            since: Some("1-Dec-2026".into()),
+            ..ImapSearch::default()
+        };
+        assert_eq!(good_date.to_criteria().unwrap(), "SINCE 1-Dec-2026");
+        let caps =
+            sanitize_capabilities(["idle", "IDLE", "x".repeat(100).as_str(), "MOVE"].into_iter());
+        assert_eq!(caps, vec!["IDLE".to_string(), "MOVE".to_string()]);
+    }
+
+    #[test]
+    fn leap2_outgoing_folding_encoded_words_and_params() {
+        let long_subject = "\u{00e9}".repeat(120);
+        let mut msg = OutgoingMessage {
+            from: Address::new(Some("Maya Chen"), "maya@example.com"),
+            to: vec![Address::new(None, "sam@example.com")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: long_subject.clone(),
+            body: "hello".into(),
+            in_reply_to: Some("<abc@example.com>".into()),
+            message_id: Some("xyz@example.com".into()),
+            date_unix: 1_700_000_000,
+            attachments: vec![Attachment::with_data(
+                "\u{20ac} rates.pdf",
+                "application/pdf",
+                b"%PDF".to_vec(),
+            )],
+        };
+        let raw = msg.build_raw().unwrap();
+        for line in raw.lines() {
+            assert!(line.len() <= 998, "line too long: {}", line.len());
+            if line.contains("=?UTF-8?B?") {
+                for word in line.split_whitespace() {
+                    assert!(word.len() <= 75, "encoded-word too long: {word}");
+                }
+            }
+        }
+        assert!(
+            raw.contains("filename*=utf-8''%E2%82%AC%20rates.pdf"),
+            "{raw}"
+        );
+        // Round-trip: our own parser recovers subject + filename.
+        let parsed = crate::parse_mime_message(&raw);
+        assert_eq!(parsed.subject, long_subject);
+        assert_eq!(parsed.attachments[0].filename, "\u{20ac} rates.pdf");
+        // Bad content type / message-id are honest errors.
+        msg.attachments[0].content_type = "text/plain; x=y".into();
+        assert!(msg.build_raw().is_err());
+        msg.attachments.clear();
+        msg.message_id = Some("bad id with spaces".into());
+        assert!(msg.build_raw().is_err());
+    }
+
+    #[test]
+    fn leap2_queue_validation_parks_corrupt_entries() {
+        let mut queue = vec![QueuedMessage {
+            id: "q1".into(),
+            account_id: "acc".into(),
+            draft_id: "d1".into(),
+            envelope_from: "not an address".into(),
+            recipients: vec!["sam@example.com".into()],
+            raw_message: "Subject: x\r\n\r\nbody\r\n".into(),
+            queued_unix: 0,
+            attempts: 999,
+            next_attempt_unix: 0,
+            state: QueueState::Queued,
+            last_error: None,
+        }];
+        let report = drain_queue(&mut queue, "acc", 100, |_| {
+            panic!("corrupt entry must never reach the sender")
+        });
+        assert_eq!(report.failed_ids, vec!["q1".to_string()]);
+        assert_eq!(queue[0].state, QueueState::Failed);
+        assert!(queue[0].last_error.is_some());
     }
 }

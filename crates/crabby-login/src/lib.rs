@@ -29,7 +29,6 @@ pub use discover::{
     discover_sessions, discover_sessions_in, discover_users, parse_desktop_session, parse_passwd,
     session_dirs,
 };
-pub use persist::GreeterPrefs;
 pub use model::{
     caps_lock_hint, sample_sessions, sample_users, shake_offset_ms, AccessibilitySettings,
     AuthOutcome, CredentialEntry, CredentialKind, DemoAuthenticator, DesktopSession, EntryFeedback,
@@ -37,6 +36,7 @@ pub use model::{
     LockoutState, LoginAuthenticator, LoginUser, PowerAction, PowerMenu, PowerPhase, SessionKind,
     SubmitResult, UnavailableAuthenticator, KEYBOARDS, LOCALES,
 };
+pub use persist::GreeterPrefs;
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use time::{
     civil_from_unix, discover_offset_min, format_countdown, format_date_long, format_time, Civil,

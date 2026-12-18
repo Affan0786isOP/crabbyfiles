@@ -838,3 +838,14 @@ app, the testing still owed before the app can be called done.
       folder save, print/PDF
 - [ ] Screen-reader pass over newly localized chrome; mirrored
       RTL (ar) layout proof
+
+## Office Leap-2 (2026-12-17)
+- [x] Targeted `cargo test -p crabby-office leap2` (3 tests:
+      lazy TEXTJOIN/IFS/IFNA, rounding/text/info, DATE
+      serials) green at landing `e2c5626f`; fmt clean
+- [ ] Full office crate test + clippy at next integration
+      batch; TEXTJOIN/IFS/IFNA `_xlfn.` round-trip against
+      LibreOffice/Excel; DATE/WEEKDAY pre-1900-03-01 weekday
+      behaviour cross-checked in LibreOffice
+- [ ] Function-chip inspector lists the new Sheets functions
+      (UI wiring) + Light/Dark/Glass trio if chrome changes

@@ -65,6 +65,25 @@ use crate::vtimezone::{
 use std::collections::HashMap;
 use std::fmt;
 
+/// Import bounds (Leap-2 hardening). A hostile or corrupt `.ics`
+/// must not be able to exhaust memory from a small file: the whole
+/// document, its event count, one unfolded line, the properties /
+/// alarms on one event, and the warning list are all capped.
+/// Caps are generous for real Google/Apple/Outlook exports; over
+/// the document/event caps the import errors, over the per-event
+/// caps it errors naming the line, and warnings are truncated
+/// with an explicit final note rather than growing without bound.
+pub const MAX_ICS_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_ICS_EVENTS: usize = 100_000;
+pub const MAX_ICS_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_PROPS_PER_EVENT: usize = 10_000;
+pub const MAX_ALARMS_PER_EVENT: usize = 256;
+pub const MAX_ICS_WARNINGS: usize = 1_000;
+/// Largest DURATION/TRIGGER magnitude accepted (100 leap years of
+/// seconds); beyond it the value is treated as malformed instead
+/// of overflowing date arithmetic downstream.
+pub const MAX_ICS_DURATION_SECONDS: i64 = 100 * 366 * 86_400;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IcsError {
     pub line: usize, // 1-based, 0 = whole document
@@ -122,14 +141,107 @@ impl Prop {
 }
 
 /// Unfold continuation lines (CRLF/LF followed by space/tab).
-fn unfold(input: &str) -> Vec<(usize, String)> {
+/// A leading UTF-8 BOM (some Windows producers emit one) is
+/// stripped; a document using bare CR line endings (pre-OS X Mac
+/// producers) is split on CR. A continuation line with nothing to
+/// continue, and any unfolded line over [`MAX_ICS_LINE_BYTES`],
+/// is an error rather than silently becoming a property.
+fn unfold(input: &str) -> Result<Vec<(usize, String)>, IcsError> {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let raw_lines: Vec<&str> = if input.contains('\n') {
+        input.lines().collect()
+    } else {
+        input.split('\r').collect()
+    };
     let mut out: Vec<(usize, String)> = Vec::new();
-    for (i, raw) in input.lines().enumerate() {
+    for (i, raw) in raw_lines.iter().enumerate() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if (line.starts_with(' ') || line.starts_with('\t')) && !out.is_empty() {
-            out.last_mut().unwrap().1.push_str(&line[1..]);
+        if line.starts_with(' ') || line.starts_with('\t') {
+            match out.last_mut() {
+                Some(last) => {
+                    last.1.push_str(&line[1..]);
+                    if last.1.len() > MAX_ICS_LINE_BYTES {
+                        return Err(err(
+                            last.0,
+                            format!("unfolded line exceeds {MAX_ICS_LINE_BYTES} bytes"),
+                        ));
+                    }
+                }
+                None => return Err(err(i + 1, "continuation line with no preceding property")),
+            }
         } else if !line.is_empty() {
+            if line.len() > MAX_ICS_LINE_BYTES {
+                return Err(err(
+                    i + 1,
+                    format!("line exceeds {MAX_ICS_LINE_BYTES} bytes"),
+                ));
+            }
             out.push((i + 1, line.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// Split `head` on `sep` occurrences outside double quotes, so a
+/// quoted parameter value may contain `;` / `:` (RFC 5545 §3.1).
+fn split_outside_quotes(head: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0;
+    for (i, c) in head.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            c if c == sep && !in_quotes => {
+                parts.push(&head[start..i]);
+                start = i + sep.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&head[start..]);
+    parts
+}
+
+/// RFC 6868 caret decoding for parameter values: `^^` is a caret,
+/// `^n` a newline, `^'` a double quote. Unknown caret sequences
+/// keep both characters (never silently drop data).
+fn caret_decode(value: &str) -> String {
+    if !value.contains('^') {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '^' {
+            match chars.next() {
+                Some('^') => out.push('^'),
+                Some('n') | Some('N') => out.push('\n'),
+                Some('\'') => out.push('"'),
+                Some(other) => {
+                    out.push('^');
+                    out.push(other);
+                }
+                None => out.push('^'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// RFC 6868 caret encoding, the inverse of [`caret_decode`], for
+/// parameter values we emit (CN, TZID): quotes, newlines and carets
+/// can never break out of the parameter.
+fn caret_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '^' => out.push_str("^^"),
+            '\n' | '\r' => out.push_str("^n"),
+            '"' => out.push_str("^'"),
+            c if c.is_control() => {}
+            c => out.push(c),
         }
     }
     out
@@ -153,17 +265,36 @@ fn parse_prop(line: usize, text: &str) -> Result<Prop, IcsError> {
         return Err(err(line, format!("property without ':' : {text:?}")));
     };
     let (head, value) = (&text[..split], &text[split + 1..]);
-    let mut parts = head.split(';');
+    let mut parts = split_outside_quotes(head, ';').into_iter();
     let name = parts.next().unwrap_or("").trim().to_ascii_uppercase();
-    let params = parts
-        .filter_map(|p| {
-            let (k, v) = p.split_once('=')?;
-            Some((
-                k.trim().to_ascii_uppercase(),
-                v.trim().trim_matches('"').to_string(),
-            ))
-        })
-        .collect();
+    // Property names are iana-token / x-name: letters, digits,
+    // hyphen. Anything else (spaces, controls, punctuation a
+    // smuggled line could carry) is malformed, not a property we
+    // silently ignore.
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(err(line, format!("bad property name {name:?}")));
+    }
+    let mut params: Vec<(String, String)> = Vec::new();
+    for part in parts {
+        let Some((k, v)) = part.split_once('=') else {
+            return Err(err(line, format!("bad property parameter {part:?}")));
+        };
+        let key = k.trim().to_ascii_uppercase();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(err(line, format!("bad parameter name {key:?}")));
+        }
+        // First occurrence wins for a repeated parameter (the
+        // RFC gives parameters no repetition semantics here).
+        if params.iter().any(|(existing, _)| existing == &key) {
+            continue;
+        }
+        let v = v.trim();
+        let v = v
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .unwrap_or(v);
+        params.push((key, caret_decode(v)));
+    }
     Ok(Prop {
         line,
         name,
@@ -211,23 +342,47 @@ fn split_unescaped_commas(value: &str) -> Vec<&str> {
     parts
 }
 
-/// RFC 5545 text escaping.
+/// RFC 5545 text escaping. Control characters other than tab
+/// and newline are stripped: they have no TEXT representation and
+/// a raw CR/LF pair in a stored field must never become a
+/// smuggled extra property line on export.
 pub fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
             '\\' => out.push_str("\\\\"),
             ';' => out.push_str("\\;"),
             ',' => out.push_str("\\,"),
             '\n' => out.push_str("\\n"),
-            '\r' => {}
-            _ => out.push(c),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\\n");
+            }
+            '\t' => out.push('\t'),
+            c if c.is_control() => {}
+            c => out.push(c),
         }
     }
     out
 }
 
+/// A URI-valued property (URL, ORGANIZER/ATTENDEE mailto) with
+/// whitespace and controls removed, so a stored value can never
+/// inject extra ICS lines or a second component on export.
+fn sanitize_uri(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect()
+}
+
 /// Parse `20261215`, `20261215T093000`, `20261215T093000Z`.
+/// Strict: digits only, exact lengths, `Z` only on a date-time
+/// (a date with `Z` is not a DATE), no trailing junk such as a
+/// fractional-seconds suffix we would silently drop.
 fn parse_ics_datetime(value: &str) -> Option<(DateTime, bool, bool)> {
     // returns (datetime, is_date_only, is_utc)
     let v = value.trim();
@@ -235,22 +390,30 @@ fn parse_ics_datetime(value: &str) -> Option<(DateTime, bool, bool)> {
         Some(rest) => (rest, true),
         None => (v, false),
     };
-    let date = parse_ics_date(v.get(..8)?)?;
     if v.len() == 8 {
-        return Some((DateTime::midnight(date), true, is_utc));
+        if is_utc {
+            return None;
+        }
+        return Some((DateTime::midnight(parse_ics_date(v)?), true, false));
     }
-    let time_part = v.get(9..)?;
-    if !v[8..].starts_with('T') || time_part.len() < 6 {
+    if v.len() != 15 || !v.as_bytes().get(8).is_some_and(|b| *b == b'T') {
         return None;
     }
-    let h: u32 = time_part.get(..2)?.parse().ok()?;
-    let m: u32 = time_part.get(2..4)?.parse().ok()?;
-    let s: u32 = time_part.get(4..6)?.parse().ok()?;
-    Some((DateTime::new(date, TimeOfDay::new(h, m, s)?), false, is_utc))
+    let date = parse_ics_date(v.get(..8)?)?;
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        let part = v.get(range)?;
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse().ok()
+        } else {
+            None
+        }
+    };
+    let time = TimeOfDay::new(digits(9..11)?, digits(11..13)?, digits(13..15)?)?;
+    Some((DateTime::new(date, time), false, is_utc))
 }
 
 fn parse_ics_date(v: &str) -> Option<Date> {
-    if v.len() != 8 {
+    if v.len() != 8 || !v.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     Date::new(
@@ -261,7 +424,11 @@ fn parse_ics_date(v: &str) -> Option<Date> {
 }
 
 /// Parse an ICS duration: `P1W`, `P2DT3H4M5S`, `-PT15M`, `PT0S`.
-/// Returns signed seconds.
+/// Returns signed seconds. Strict: at least one component, each
+/// designator at most once and in RFC order, digits only, weeks
+/// never combined with other components, and the magnitude capped
+/// at [`MAX_ICS_DURATION_SECONDS`] so downstream date arithmetic
+/// cannot overflow. `P`, `PT`, `P1D2D`, `PT5S3H` are malformed.
 pub fn parse_ics_duration(value: &str) -> Option<i64> {
     let v = value.trim();
     let (sign, v) = match v.strip_prefix('-') {
@@ -269,47 +436,59 @@ pub fn parse_ics_duration(value: &str) -> Option<i64> {
         None => (1i64, v.strip_prefix('+').unwrap_or(v)),
     };
     let v = v.strip_prefix('P')?;
-    if let Some(weeks) = v.strip_suffix('W') {
-        return weeks
-            .parse::<i64>()
-            .ok()?
-            .checked_mul(7 * 86_400)
-            .map(|secs| sign * secs);
-    }
-    let (date_part, time_part) = match v.split_once('T') {
-        Some((d, t)) => (d, t),
-        None => (v, ""),
-    };
-    let mut total: i64 = 0;
-    let mut num = String::new();
-    for c in date_part.chars() {
-        if c.is_ascii_digit() {
-            num.push(c);
-        } else if c == 'D' {
-            total = total.checked_add(num.parse::<i64>().ok()?.checked_mul(86_400)?)?;
-            num.clear();
-        } else {
-            return None;
-        }
-    }
-    if !num.is_empty() {
+    if v.is_empty() {
         return None;
     }
-    for c in time_part.chars() {
-        if c.is_ascii_digit() {
-            num.push(c);
-        } else {
-            let mult = match c {
-                'H' => 3600,
-                'M' => 60,
-                'S' => 1,
-                _ => return None,
-            };
-            total = total.checked_add(num.parse::<i64>().ok()?.checked_mul(mult)?)?;
-            num.clear();
+    if let Some(weeks) = v.strip_suffix('W') {
+        if weeks.is_empty() || !weeks.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
+        let secs = weeks.parse::<i64>().ok()?.checked_mul(7 * 86_400)?;
+        return (secs <= MAX_ICS_DURATION_SECONDS).then_some(sign * secs);
     }
-    if !num.is_empty() {
+    let (date_part, time_part) = match v.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (v, None),
+    };
+    // (designator, multiplier, order) — order enforces D, then
+    // H, M, S exactly once each.
+    let mut total: i64 = 0;
+    let mut components = 0usize;
+    let mut scan = |part: &str, specs: &[(u8, i64)]| -> Option<()> {
+        let bytes = part.as_bytes();
+        let mut i = 0;
+        let mut last_order: Option<usize> = None;
+        while i < bytes.len() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if start == i || i >= bytes.len() {
+                return None;
+            }
+            let order = specs.iter().position(|(d, _)| *d == bytes[i])?;
+            if last_order.is_some_and(|last| order <= last) {
+                return None;
+            }
+            last_order = Some(order);
+            let n: i64 = part[start..i].parse().ok()?;
+            total = total.checked_add(n.checked_mul(specs[order].1)?)?;
+            if total > MAX_ICS_DURATION_SECONDS {
+                return None;
+            }
+            components += 1;
+            i += 1;
+        }
+        Some(())
+    };
+    scan(date_part, &[(b'D', 86_400)])?;
+    if let Some(time_part) = time_part {
+        if time_part.is_empty() {
+            return None;
+        }
+        scan(time_part, &[(b'H', 3600), (b'M', 60), (b'S', 1)])?;
+    }
+    if components == 0 {
         return None;
     }
     Some(sign * total)
@@ -354,7 +533,20 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
         let Some((k, v)) = part.split_once('=') else {
             return Err(err(line, format!("bad RRULE part {part:?}")));
         };
-        parts.push((k.trim().to_ascii_uppercase(), v.trim().to_string()));
+        let key = k.trim().to_ascii_uppercase();
+        let val = v.trim().to_string();
+        if key.is_empty() || val.is_empty() {
+            return Err(err(line, format!("bad RRULE part {part:?}")));
+        }
+        // A repeated part (two FREQ/COUNT/BYDAY...) has no RFC
+        // semantics; last-wins would silently change the series.
+        if parts.iter().any(|(existing, _)| existing == &key) {
+            return Err(err(line, format!("duplicate RRULE part {key}")));
+        }
+        if parts.len() >= 32 {
+            return Err(err(line, "RRULE has too many parts"));
+        }
+        parts.push((key, val));
     }
     for (k, v) in &parts {
         if k == "FREQ" {
@@ -375,13 +567,15 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
                 r.interval = v
                     .parse::<u32>()
                     .ok()
-                    .filter(|&i| i >= 1)
+                    .filter(|&i| (1..=10_000).contains(&i))
                     .ok_or_else(|| err(line, format!("bad RRULE INTERVAL {v:?}")))?;
             }
             "COUNT" => {
                 r.count = Some(
                     v.parse::<u32>()
-                        .map_err(|_| err(line, format!("bad RRULE COUNT {v:?}")))?,
+                        .ok()
+                        .filter(|&c| (1..=1_000_000).contains(&c))
+                        .ok_or_else(|| err(line, format!("bad RRULE COUNT {v:?}")))?,
                 );
             }
             "UNTIL" => {
@@ -404,20 +598,24 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             }
             "BYMONTHDAY" => {
                 for item in v.split(',') {
-                    r.by_month_day.push(
-                        item.trim()
-                            .parse::<i8>()
-                            .map_err(|_| err(line, format!("bad BYMONTHDAY entry {item:?}")))?,
-                    );
+                    let day = item
+                        .trim()
+                        .parse::<i8>()
+                        .ok()
+                        .filter(|&d| (-31..=-1).contains(&d) || (1..=31).contains(&d))
+                        .ok_or_else(|| err(line, format!("bad BYMONTHDAY entry {item:?}")))?;
+                    r.by_month_day.push(day);
                 }
             }
             "BYMONTH" => {
                 for item in v.split(',') {
-                    r.by_month.push(
-                        item.trim()
-                            .parse::<u8>()
-                            .map_err(|_| err(line, format!("bad BYMONTH entry {item:?}")))?,
-                    );
+                    let month = item
+                        .trim()
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&m| (1..=12).contains(&m))
+                        .ok_or_else(|| err(line, format!("bad BYMONTH entry {item:?}")))?;
+                    r.by_month.push(month);
                 }
             }
             "BYWEEKNO" => {
@@ -518,6 +716,47 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             "BYSETPOS without another BYxxx rule part (BYDAY, BYMONTHDAY, BYMONTH, BYYEARDAY, BYWEEKNO, BYHOUR, BYMINUTE, or BYSECOND)",
         ));
     }
+    // RFC 5545 §3.3.10: COUNT and UNTIL MUST NOT both occur.
+    if r.count.is_some() && r.until.is_some() {
+        return Err(err(line, "RRULE must not carry both COUNT and UNTIL"));
+    }
+    // Bound and dedupe every BY list: a rule naming BYSECOND
+    // 0..59 ten thousand times is the same rule once, and the
+    // expansion cross product is computed from these lengths.
+    fn dedupe<T: PartialEq + Clone>(list: &mut Vec<T>) {
+        let mut seen: Vec<T> = Vec::new();
+        list.retain(|item| {
+            if seen.contains(item) {
+                false
+            } else {
+                seen.push(item.clone());
+                true
+            }
+        });
+    }
+    let list_lens = [
+        r.by_weekday.len(),
+        r.by_month_day.len(),
+        r.by_month.len(),
+        r.by_year_day.len(),
+        r.by_week_no.len(),
+        r.by_set_pos.len(),
+        r.by_hour.len(),
+        r.by_minute.len(),
+        r.by_second.len(),
+    ];
+    if list_lens.iter().any(|&n| n > 512) {
+        return Err(err(line, "RRULE BY list has too many entries (max 512)"));
+    }
+    dedupe(&mut r.by_weekday);
+    dedupe(&mut r.by_month_day);
+    dedupe(&mut r.by_month);
+    dedupe(&mut r.by_year_day);
+    dedupe(&mut r.by_week_no);
+    dedupe(&mut r.by_set_pos);
+    dedupe(&mut r.by_hour);
+    dedupe(&mut r.by_minute);
+    dedupe(&mut r.by_second);
     Ok(r)
 }
 
@@ -832,11 +1071,21 @@ fn scan_vtimezones(
                 stack.push(value.clone());
                 current = Some((kind, Vec::new()));
             }
-            ("BEGIN", other) => stack.push(other.to_string()),
+            ("BEGIN", other) => {
+                if stack.len() >= 16 {
+                    return Err(err(*line_no, "component nesting too deep"));
+                }
+                stack.push(other.to_string());
+            }
             ("END", "STANDARD") | ("END", "DAYLIGHT") => {
                 stack.pop();
                 if let Some((kind, props)) = current.take() {
-                    if let Some(observance) = build_observance(kind, &props, warnings) {
+                    if observances.len() >= 512 {
+                        warnings.push(
+                            "VTIMEZONE with more than 512 observances; extra observances skipped"
+                                .into(),
+                        );
+                    } else if let Some(observance) = build_observance(kind, &props, warnings) {
                         observances.push(observance);
                     }
                 }
@@ -886,7 +1135,16 @@ pub fn parse_ics(
     fallback_name: &str,
     color_hex: &str,
 ) -> Result<IcsImport, IcsError> {
-    let lines = unfold(input);
+    if input.len() > MAX_ICS_BYTES {
+        return Err(err(
+            0,
+            format!(
+                "ICS document is {} bytes, over the {MAX_ICS_BYTES}-byte import limit",
+                input.len()
+            ),
+        ));
+    }
+    let lines = unfold(input)?;
     let mut calendar = Calendar::new(calendar_id, fallback_name, color_hex);
     let mut events = Vec::new();
     let mut warnings = Vec::new();
@@ -897,86 +1155,181 @@ pub fn parse_ics(
         .collect();
 
     // Component stack; we collect VEVENT and nested VALARM props.
+    // Nesting is validated: a mismatched END, a VEVENT outside
+    // VCALENDAR, a VALARM outside VEVENT, content after
+    // END:VCALENDAR, or an unclosed component at EOF is an error
+    // naming the line, never a silently dropped or invented
+    // event (the previous lenient stack could build an event
+    // from a bare END:VEVENT and drop an unclosed one).
     let mut stack: Vec<String> = Vec::new();
     let mut current_event: Vec<Prop> = Vec::new();
     let mut current_alarms: Vec<Vec<Prop>> = Vec::new();
     let mut current_alarm: Option<Vec<Prop>> = None;
     let mut saw_calendar = false;
+    let mut ended_calendar = false;
     let mut uid_counter = 0u32;
 
     for (line_no, text) in &lines {
         let prop = parse_prop(*line_no, text)?;
-        match (
-            prop.name.as_str(),
-            prop.value.trim().to_ascii_uppercase().as_str(),
-        ) {
-            ("BEGIN", "VCALENDAR") => {
-                saw_calendar = true;
-                stack.push("VCALENDAR".into());
-            }
-            ("BEGIN", "VEVENT") => {
-                stack.push("VEVENT".into());
-                current_event = Vec::new();
-                current_alarms = Vec::new();
-            }
-            ("BEGIN", "VALARM") => {
-                stack.push("VALARM".into());
-                current_alarm = Some(Vec::new());
-            }
-            // Already collected by the pre-scan; nested STANDARD /
-            // DAYLIGHT components land in the generic arm below and
-            // their props are ignored here.
-            ("BEGIN", "VTIMEZONE") => {
-                stack.push("VTIMEZONE".into());
-            }
-            ("BEGIN", other) => {
-                warnings.push(format!(
-                    "line {line_no}: skipped unsupported component {other}"
-                ));
-                stack.push(other.to_string());
-            }
-            ("END", "VALARM") => {
-                stack.pop();
-                if let Some(alarm) = current_alarm.take() {
-                    current_alarms.push(alarm);
+        let component = prop.value.trim().to_ascii_uppercase();
+        if ended_calendar {
+            return Err(err(
+                *line_no,
+                "content after END:VCALENDAR; one document per import",
+            ));
+        }
+        match prop.name.as_str() {
+            "BEGIN" => {
+                if stack.len() >= 16 {
+                    return Err(err(*line_no, "component nesting too deep"));
                 }
+                match component.as_str() {
+                    "VCALENDAR" => {
+                        if saw_calendar || !stack.is_empty() {
+                            return Err(err(*line_no, "nested or repeated BEGIN:VCALENDAR"));
+                        }
+                        saw_calendar = true;
+                    }
+                    "VEVENT" | "VTIMEZONE" => {
+                        if stack.last().map(|s| s.as_str()) != Some("VCALENDAR") {
+                            return Err(err(
+                                *line_no,
+                                format!("BEGIN:{component} outside VCALENDAR"),
+                            ));
+                        }
+                        if component == "VEVENT" {
+                            current_event = Vec::new();
+                            current_alarms = Vec::new();
+                        }
+                    }
+                    "VALARM" => {
+                        match stack.last().map(|s| s.as_str()) {
+                            Some("VEVENT") => {
+                                if current_alarms.len() >= MAX_ALARMS_PER_EVENT {
+                                    return Err(err(
+                                        *line_no,
+                                        format!(
+                                            "event has more than {MAX_ALARMS_PER_EVENT} VALARM components"
+                                        ),
+                                    ));
+                                }
+                                current_alarm = Some(Vec::new());
+                            }
+                            // VALARM inside a skipped component
+                            // (VTODO/VJOURNAL from CalDAV) is
+                            // skipped with it, not an error and
+                            // never attached to a neighbouring
+                            // VEVENT: current_alarm stays None.
+                            Some("VCALENDAR") | Some("VTIMEZONE") | Some("VALARM") | None => {
+                                return Err(err(*line_no, "BEGIN:VALARM outside VEVENT"))
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    other => {
+                        if stack.is_empty() {
+                            return Err(err(*line_no, format!("BEGIN:{other} outside VCALENDAR")));
+                        }
+                        // Unsupported components (VTODO, VJOURNAL,
+                        // VFREEBUSY, X-...) are skipped with their
+                        // nested props, not fatal. STANDARD /
+                        // DAYLIGHT inside VTIMEZONE were already
+                        // collected by the pre-scan.
+                        if !matches!(other, "STANDARD" | "DAYLIGHT") {
+                            warnings.push(format!(
+                                "line {line_no}: skipped unsupported component {other}"
+                            ));
+                        }
+                    }
+                }
+                stack.push(component);
             }
-            ("END", "VEVENT") => {
+            "END" => {
+                if stack.last().map(|s| s.as_str()) != Some(component.as_str()) {
+                    return Err(err(
+                        *line_no,
+                        format!(
+                            "END:{component} does not match open component {}",
+                            stack.last().map(|s| s.as_str()).unwrap_or("(none)")
+                        ),
+                    ));
+                }
                 stack.pop();
-                uid_counter += 1;
-                let event = build_event(
-                    &current_event,
-                    &current_alarms,
-                    calendar_id,
-                    uid_counter,
-                    &definitions,
-                    &mut warnings,
-                )?;
-                events.push(event);
-                current_event = Vec::new();
-                current_alarms = Vec::new();
-            }
-            ("END", _) => {
-                stack.pop();
+                match component.as_str() {
+                    "VCALENDAR" => ended_calendar = true,
+                    "VALARM" => {
+                        if let Some(alarm) = current_alarm.take() {
+                            current_alarms.push(alarm);
+                        }
+                    }
+                    "VEVENT" => {
+                        if events.len() >= MAX_ICS_EVENTS {
+                            return Err(err(
+                                *line_no,
+                                format!("ICS document has more than {MAX_ICS_EVENTS} events"),
+                            ));
+                        }
+                        uid_counter += 1;
+                        let event = build_event(
+                            &current_event,
+                            &current_alarms,
+                            calendar_id,
+                            uid_counter,
+                            &definitions,
+                            &mut warnings,
+                        )?;
+                        events.push(event);
+                        current_event = Vec::new();
+                        current_alarms = Vec::new();
+                    }
+                    _ => {}
+                }
             }
             _ => match stack.last().map(|s| s.as_str()) {
                 Some("VALARM") => {
                     if let Some(alarm) = current_alarm.as_mut() {
+                        if alarm.len() >= MAX_PROPS_PER_EVENT {
+                            return Err(err(*line_no, "VALARM has too many properties"));
+                        }
                         alarm.push(prop);
                     }
                 }
-                Some("VEVENT") => current_event.push(prop),
+                Some("VEVENT") => {
+                    if current_event.len() >= MAX_PROPS_PER_EVENT {
+                        return Err(err(
+                            *line_no,
+                            format!("event has more than {MAX_PROPS_PER_EVENT} properties"),
+                        ));
+                    }
+                    current_event.push(prop);
+                }
                 Some("VCALENDAR") => {
                     if prop.name == "X-WR-CALNAME" {
-                        calendar.name = unescape_text(&prop.value);
+                        let name = unescape_text(&prop.value);
+                        calendar.name = name.chars().take(1_000).collect();
                     }
                 }
-                _ => {}
+                Some(_) => {} // inside a skipped/VTIMEZONE component
+                None => {
+                    return Err(err(
+                        *line_no,
+                        format!("property {} outside VCALENDAR", prop.name),
+                    ))
+                }
             },
         }
     }
     if !saw_calendar {
         return Err(err(0, "no BEGIN:VCALENDAR found; not an ICS document"));
+    }
+    if !stack.is_empty() {
+        return Err(err(
+            0,
+            format!(
+                "unclosed component {} at end of document",
+                stack.last().map(|s| s.as_str()).unwrap_or("(none)")
+            ),
+        ));
     }
     // Duplicate override components for one occurrence (same
     // UID + RECURRENCE-ID, hence same internal id) would collide
@@ -1054,6 +1407,13 @@ pub fn parse_ics(
             )),
         }
     }
+    if warnings.len() > MAX_ICS_WARNINGS {
+        let dropped = warnings.len() - MAX_ICS_WARNINGS;
+        warnings.truncate(MAX_ICS_WARNINGS);
+        warnings.push(format!(
+            "and {dropped} further import warnings (truncated at {MAX_ICS_WARNINGS})"
+        ));
+    }
     Ok(IcsImport {
         calendar,
         events,
@@ -1071,6 +1431,39 @@ fn build_event(
     warnings: &mut Vec<String>,
 ) -> Result<Event, IcsError> {
     let get = |name: &str| props.iter().find(|p| p.name == name);
+    // Singleton properties repeated in one VEVENT have no RFC
+    // semantics; keep the first and say so instead of silently
+    // picking one. (ATTENDEE/CATEGORIES/EXDATE/RDATE repeat
+    // legitimately and are not listed.)
+    for name in [
+        "UID",
+        "DTSTART",
+        "DTEND",
+        "DURATION",
+        "SUMMARY",
+        "DESCRIPTION",
+        "LOCATION",
+        "STATUS",
+        "SEQUENCE",
+        "URL",
+        "TRANSP",
+        "ORGANIZER",
+        "RRULE",
+        "RECURRENCE-ID",
+    ] {
+        let mut occurrences = props.iter().filter(|p| p.name == name);
+        if let (Some(_), Some(second)) = (occurrences.next(), occurrences.next()) {
+            warnings.push(format!(
+                "line {}: duplicate {name} in one VEVENT; keeping the first",
+                second.line
+            ));
+        }
+    }
+    if get("DTEND").is_some() && get("DURATION").is_some() {
+        warnings.push(
+            "VEVENT carries both DTEND and DURATION (RFC 5545 forbids this); DTEND wins".into(),
+        );
+    }
     let start_prop = get("DTSTART").ok_or_else(|| err(0, "VEVENT without DTSTART"))?;
     let start = decode_time_prop(start_prop, definitions, warnings)?;
 
@@ -1098,6 +1491,15 @@ fn build_event(
         start.wall,
         end,
     );
+    if event.id.len() > 4_096 {
+        return Err(err(0, "VEVENT UID exceeds 4096 bytes"));
+    }
+    if end < start.wall {
+        warnings.push(format!(
+            "event {:?} ends before it starts; imported as written",
+            event.title
+        ));
+    }
     event.all_day = start.date_only;
     event.timezone = start.zone;
     event.uid = event.id.clone();
@@ -1133,7 +1535,8 @@ fn build_event(
     for p in props.iter().filter(|p| p.name == "CATEGORIES") {
         for item in split_unescaped_commas(&p.value) {
             let item = unescape_text(item.trim());
-            if !item.is_empty() && !event.categories.contains(&item) {
+            if !item.is_empty() && event.categories.len() < 256 && !event.categories.contains(&item)
+            {
                 event.categories.push(item);
             }
         }
@@ -1180,13 +1583,30 @@ fn build_event(
         } else {
             p.param("CN").map(|s| s.to_string()).unwrap_or(addr)
         };
-        if !who.is_empty() {
+        if !who.is_empty() && event.attendees.len() < 5_000 && !event.attendees.contains(&who) {
             event.attendees.push(who);
         }
     }
     if let Some(p) = get("RRULE") {
         match parse_rrule(&p.value, p.line) {
-            Ok(rule) => event.recurrence = Some(rule),
+            Ok(rule) => {
+                // UNTIL value type must match DTSTART (RFC 5545):
+                // a date UNTIL on a date-time series (or the
+                // reverse) is read as written, with a warning,
+                // rather than silently shifting the last day.
+                let until_is_date = p.value.split(';').any(|part| {
+                    let part = part.trim().to_ascii_uppercase();
+                    part.strip_prefix("UNTIL=").is_some_and(|v| v.len() == 8)
+                });
+                let has_until = rule.until.is_some();
+                if has_until && until_is_date != start.date_only {
+                    warnings.push(format!(
+                        "line {}: RRULE UNTIL type does not match DTSTART type; read as written",
+                        p.line
+                    ));
+                }
+                event.recurrence = Some(rule);
+            }
             Err(e) => warnings.push(format!(
                 "{e}; event {:?} imported without recurrence",
                 event.title
@@ -1215,6 +1635,15 @@ fn build_event(
                     event.rdates.push(decoded.wall);
                 }
             }
+        }
+    }
+    for list in [&mut event.exdates, &mut event.rdates] {
+        list.sort();
+        list.dedup();
+        if list.len() > 10_000 {
+            warnings
+                .push("event has more than 10000 EXDATE/RDATE values; extra values dropped".into());
+            list.truncate(10_000);
         }
     }
     for alarm in alarms {
@@ -1383,6 +1812,14 @@ fn parse_trigger(
             } else {
                 -secs / 60
             };
+            if minutes_before.abs() > crate::model::MAX_REMINDER_LEAD_MINUTES {
+                warnings.push(format!(
+                    "line {}: TRIGGER lead of {minutes_before} minutes exceeds the {}-minute bound; reminder skipped",
+                    trigger.line,
+                    crate::model::MAX_REMINDER_LEAD_MINUTES
+                ));
+                return None;
+            }
             return Some(ReminderTrigger::Relative { minutes_before });
         }
         if value_kind.as_deref() == Some("DURATION") {
@@ -1508,11 +1945,27 @@ fn time_prop(name: &str, wall: DateTime, event: &Event) -> String {
 }
 
 /// Param values containing ':' (UTC+05:30) must be quoted.
+/// The id is caret-encoded first (RFC 6868) so a stored TZID
+/// containing a quote, newline or control can never break out
+/// of the parameter and inject ICS lines on export.
 fn quoted_tzid(id: &str) -> String {
-    if id.contains([':', ';', ',']) {
-        format!("\"{id}\"")
+    let encoded = caret_encode(id);
+    if encoded.contains([':', ';', ',']) {
+        format!("\"{encoded}\"")
     } else {
-        id.to_string()
+        encoded
+    }
+}
+
+/// `CN=` parameter value: caret-encoded and quoted when it
+/// carries parameter delimiters, so a display name with `;`,
+/// `:` or a newline round-trips as data, not structure.
+fn cn_param(name: &str) -> String {
+    let encoded = caret_encode(name);
+    if encoded.contains([':', ';', ',']) {
+        format!("\"{encoded}\"")
+    } else {
+        encoded
     }
 }
 
@@ -1609,7 +2062,7 @@ pub fn write_vtimezone(definition: &VTimeZone) -> String {
 /// definitions in this exact text form so the two formats cannot
 /// drift. Warnings from a malformed definition become the error.
 pub fn parse_vtimezone(text: &str) -> Result<VTimeZone, IcsError> {
-    let lines = unfold(text);
+    let lines = unfold(text)?;
     let mut warnings = Vec::new();
     let mut definitions = scan_vtimezones(&lines, &mut warnings)?;
     if definitions.len() != 1 {
@@ -1652,22 +2105,35 @@ pub fn merge_import(store: &mut CalendarStore, import: IcsImport) -> MergeReport
         warnings: import.warnings.clone(),
         ..MergeReport::default()
     };
-    let target_id = if store.calendar(&import.calendar.id).is_some() {
-        import.calendar.id.clone()
+    // Plan first, apply second: decide the target calendar and
+    // every add/update/skip against the store as it stands, so
+    // the merge never half-applies and then discovers a problem,
+    // and a duplicate id inside the import itself is resolved
+    // (highest SEQUENCE wins, as with duplicate overrides in
+    // parse_ics) instead of the second copy silently replacing
+    // the first and being counted as an update.
+    let (target_id, create_calendar) = if store.calendar(&import.calendar.id).is_some() {
+        (import.calendar.id.clone(), false)
     } else if let Some(existing) = store
         .calendars
         .iter()
         .find(|c| c.name.eq_ignore_ascii_case(&import.calendar.name))
     {
-        existing.id.clone()
+        (existing.id.clone(), false)
     } else {
-        report.calendar_created = true;
-        let id = import.calendar.id.clone();
-        store.add_calendar(import.calendar.clone());
-        id
+        (import.calendar.id.clone(), true)
     };
     report.calendar_id = target_id.clone();
+    report.calendar_created = create_calendar;
+
+    let mut planned: Vec<Event> = Vec::new();
+    let mut planned_index: HashMap<String, usize> = HashMap::new();
     for mut event in import.events {
+        for problem in event.validate() {
+            report
+                .warnings
+                .push(format!("imported {:?}: {problem}", event.title));
+        }
         if store
             .events
             .iter()
@@ -1679,22 +2145,34 @@ pub fn merge_import(store: &mut CalendarStore, import: IcsImport) -> MergeReport
             ));
             continue;
         }
-        if let Some(existing) = store.event(&event.id) {
-            if existing.calendar_id != target_id {
+        event.calendar_id = target_id.clone();
+        match planned_index.get(&event.id) {
+            Some(&idx) => {
                 report.warnings.push(format!(
-                    "skipped {:?}: UID already exists in another calendar",
+                    "duplicate event {:?} in one import; kept the highest SEQUENCE revision",
                     event.title
                 ));
-                continue;
+                if event.sequence >= planned[idx].sequence {
+                    planned[idx] = event;
+                }
             }
-            event.calendar_id = target_id.clone();
-            store.add_event(event);
+            None => {
+                planned_index.insert(event.id.clone(), planned.len());
+                planned.push(event);
+            }
+        }
+    }
+
+    if create_calendar {
+        store.add_calendar(import.calendar.clone());
+    }
+    for event in planned {
+        if store.event(&event.id).is_some() {
             report.updated += 1;
         } else {
-            event.calendar_id = target_id.clone();
-            store.add_event(event);
             report.added += 1;
         }
+        store.add_event(event);
     }
     report
 }
@@ -1791,19 +2269,25 @@ fn write_ics_method(
         }
         if !event.organizer.is_empty() {
             if event.organizer.contains('@') {
-                push_prop(&mut out, format!("ORGANIZER:mailto:{}", event.organizer));
+                push_prop(
+                    &mut out,
+                    format!("ORGANIZER:mailto:{}", sanitize_uri(&event.organizer)),
+                );
             } else {
                 push_prop(
                     &mut out,
-                    format!("ORGANIZER;CN={}:", escape_text(&event.organizer)),
+                    format!("ORGANIZER;CN={}:", cn_param(&event.organizer)),
                 );
             }
         }
         for attendee in &event.attendees {
             if attendee.contains('@') {
-                push_prop(&mut out, format!("ATTENDEE:mailto:{attendee}"));
+                push_prop(
+                    &mut out,
+                    format!("ATTENDEE:mailto:{}", sanitize_uri(attendee)),
+                );
             } else {
-                push_prop(&mut out, format!("ATTENDEE;CN={}:", escape_text(attendee)));
+                push_prop(&mut out, format!("ATTENDEE;CN={}:", cn_param(attendee)));
             }
         }
         if !event.categories.is_empty() {
@@ -1821,7 +2305,7 @@ fn write_ics_method(
             );
         }
         if !event.url.is_empty() {
-            push_prop(&mut out, format!("URL:{}", event.url));
+            push_prop(&mut out, format!("URL:{}", sanitize_uri(&event.url)));
         }
         if !event.busy {
             push_prop(&mut out, "TRANSP:TRANSPARENT".into());
@@ -1832,17 +2316,21 @@ fn write_ics_method(
         if let Some(rule) = &event.recurrence {
             push_prop(&mut out, format!("RRULE:{}", format_rrule(rule)));
         }
-        if !event.exdates.is_empty() {
+        // Sorted, deduplicated EXDATE/RDATE on export regardless
+        // of stored order, so re-export is stable.
+        let mut exdates = event.exdates.clone();
+        exdates.sort();
+        exdates.dedup();
+        for ex in &exdates {
             // One EXDATE property per value keeps the zone params
             // simple and unambiguous.
-            for ex in &event.exdates {
-                push_prop(&mut out, time_prop("EXDATE", *ex, event));
-            }
+            push_prop(&mut out, time_prop("EXDATE", *ex, event));
         }
-        if !event.rdates.is_empty() {
-            for rd in &event.rdates {
-                push_prop(&mut out, time_prop("RDATE", *rd, event));
-            }
+        let mut rdates = event.rdates.clone();
+        rdates.sort();
+        rdates.dedup();
+        for rd in &rdates {
+            push_prop(&mut out, time_prop("RDATE", *rd, event));
         }
         for reminder in &event.reminders {
             push_prop(&mut out, "BEGIN:VALARM".into());
@@ -3306,5 +3794,97 @@ END:VCALENDAR\r\n";
             vec!["Work, Ops".to_string(), "Team".to_string()],
             "escaped comma stays inside one category"
         );
+    }
+
+    #[test]
+    fn nesting_is_validated() {
+        // Bare END:VEVENT must not invent an event.
+        let bad = "BEGIN:VCALENDAR\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(parse_ics(bad, "c", "C", "#000000").is_err());
+        // Unclosed VEVENT is an error, not a silent drop.
+        let bad = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART:20261215T090000Z\r\nEND:VCALENDAR\r\n";
+        assert!(parse_ics(bad, "c", "C", "#000000").is_err());
+        // Content after END:VCALENDAR.
+        let bad = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VEVENT\r\n";
+        assert!(parse_ics(bad, "c", "C", "#000000").is_err());
+        // VALARM inside a skipped VTODO is skipped with it.
+        let ok = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:t1\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+        let imp = parse_ics(ok, "c", "C", "#000000").unwrap();
+        assert!(imp.events.is_empty());
+    }
+
+    #[test]
+    fn strict_datetime_and_duration() {
+        assert!(parse_ics_datetime("20261215T093000").is_some());
+        assert!(parse_ics_datetime("20261215T093000.5").is_none());
+        assert!(parse_ics_datetime("20261215Z").is_none());
+        assert!(parse_ics_datetime("2026AB15T093000").is_none());
+        assert!(parse_ics_datetime("20261215T246000").is_none());
+        assert_eq!(parse_ics_duration("P1W"), Some(7 * 86_400));
+        assert_eq!(parse_ics_duration("-PT15M"), Some(-900));
+        assert!(parse_ics_duration("P").is_none());
+        assert!(parse_ics_duration("PT").is_none());
+        assert!(parse_ics_duration("P1D2D").is_none());
+        assert!(parse_ics_duration("PT5S3H").is_none());
+        assert!(parse_ics_duration("P1WT1H").is_none());
+        assert!(parse_ics_duration("P999999999D").is_none());
+    }
+
+    #[test]
+    fn rrule_duplicates_ranges_and_count_until_rejected() {
+        assert!(parse_rrule("FREQ=DAILY;FREQ=WEEKLY", 1).is_err());
+        assert!(parse_rrule("FREQ=DAILY;COUNT=0", 1).is_err());
+        assert!(parse_rrule("FREQ=DAILY;COUNT=3;UNTIL=20270101T000000Z", 1).is_err());
+        assert!(parse_rrule("FREQ=MONTHLY;BYMONTH=13", 1).is_err());
+        assert!(parse_rrule("FREQ=MONTHLY;BYMONTHDAY=0", 1).is_err());
+        assert!(parse_rrule("FREQ=DAILY;INTERVAL=0", 1).is_err());
+        // Duplicated BY entries dedupe to the same rule.
+        let rule = parse_rrule("FREQ=WEEKLY;BYDAY=MO,MO,WE", 1).unwrap();
+        assert_eq!(rule.by_weekday.len(), 2);
+    }
+
+    #[test]
+    fn quoted_params_and_caret_encoding_round_trip() {
+        // CN containing ';' and ':' inside quotes, caret-encoded
+        // quote; export must not let it break structure.
+        let doc = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:q1\r\nDTSTART:20261215T090000Z\r\nSUMMARY:Q\r\nATTENDEE;CN=\"Doe; Jane: ^'JD^'\":mailto:jane@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let imp = parse_ics(doc, "c", "C", "#000000").unwrap();
+        assert_eq!(imp.events[0].attendees, vec!["jane@example.com"]);
+        // A stored display name with delimiters/newline exports
+        // as one ATTENDEE line and re-imports as the same name.
+        let mut event = imp.events[0].clone();
+        event.attendees = vec!["Doe; Jane:\nBoss".into()];
+        event.url = "https://example.com/a b\r\nBEGIN:VEVENT".into();
+        let out = write_ics(&imp.calendar, std::slice::from_ref(&event), event.start);
+        assert_eq!(
+            out.lines().filter(|l| *l == "BEGIN:VEVENT").count(),
+            1,
+            "{out}"
+        );
+        let back = parse_ics(&out, "c", "C", "#000000").unwrap();
+        assert_eq!(back.events.len(), 1);
+        assert_eq!(back.events[0].attendees, vec!["Doe; Jane:\nBoss"]);
+    }
+
+    #[test]
+    fn bom_and_cr_only_documents_parse() {
+        let doc = "\u{feff}BEGIN:VCALENDAR\rBEGIN:VEVENT\rUID:b1\rDTSTART:20261215T090000Z\rSUMMARY:B\rEND:VEVENT\rEND:VCALENDAR\r";
+        let imp = parse_ics(doc, "c", "C", "#000000").unwrap();
+        assert_eq!(imp.events.len(), 1);
+        // Orphan continuation line is an error.
+        let bad = " SUMMARY:orphan\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+        assert!(parse_ics(bad, "c", "C", "#000000").is_err());
+    }
+
+    #[test]
+    fn merge_import_dedupes_within_import() {
+        let doc = "BEGIN:VCALENDAR\r\nX-WR-CALNAME:Work\r\nBEGIN:VEVENT\r\nUID:dup\r\nSEQUENCE:1\r\nDTSTART:20261215T090000Z\r\nSUMMARY:Old\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:dup\r\nSEQUENCE:2\r\nDTSTART:20261215T090000Z\r\nSUMMARY:New\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let imp = parse_ics(doc, "work", "Work", "#000000").unwrap();
+        let mut store = CalendarStore::new();
+        let report = merge_import(&mut store, imp);
+        assert_eq!(report.added, 1);
+        assert_eq!(report.updated, 0);
+        assert_eq!(store.events.len(), 1);
+        assert_eq!(store.events[0].title, "New");
     }
 }

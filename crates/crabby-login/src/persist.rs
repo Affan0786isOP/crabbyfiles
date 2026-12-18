@@ -28,10 +28,14 @@ pub struct GreeterPrefs {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('%', "%25").replace('\t', "%09").replace('\n', "%0A")
+    s.replace('%', "%25")
+        .replace('\t', "%09")
+        .replace('\n', "%0A")
 }
 fn unesc(s: &str) -> String {
-    s.replace("%0A", "\n").replace("%09", "\t").replace("%25", "%")
+    s.replace("%0A", "\n")
+        .replace("%09", "\t")
+        .replace("%25", "%")
 }
 fn flag(b: bool) -> &'static str {
     if b {
@@ -83,15 +87,9 @@ impl GreeterPrefs {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.first().copied() {
                 Some("user") if parts.len() == 2 => prefs.last_user = Some(unesc(parts[1])),
-                Some("session") if parts.len() == 2 => {
-                    prefs.last_session = Some(unesc(parts[1]))
-                }
-                Some("locale") if parts.len() == 2 => {
-                    prefs.locale_code = Some(unesc(parts[1]))
-                }
-                Some("keyboard") if parts.len() == 2 => {
-                    prefs.keyboard_code = Some(unesc(parts[1]))
-                }
+                Some("session") if parts.len() == 2 => prefs.last_session = Some(unesc(parts[1])),
+                Some("locale") if parts.len() == 2 => prefs.locale_code = Some(unesc(parts[1])),
+                Some("keyboard") if parts.len() == 2 => prefs.keyboard_code = Some(unesc(parts[1])),
                 Some("a11y") if parts.len() == 8 => {
                     let b = |i: usize| parts[i] == "1";
                     prefs.accessibility = AccessibilitySettings {
@@ -131,10 +129,7 @@ impl GreeterPrefs {
     /// fallback and `remembered_user_missing` reports it.
     pub fn user_index(&self, users: &[LoginUser]) -> usize {
         match &self.last_user {
-            Some(name) => users
-                .iter()
-                .position(|u| &u.username == name)
-                .unwrap_or(0),
+            Some(name) => users.iter().position(|u| &u.username == name).unwrap_or(0),
             None => 0,
         }
     }

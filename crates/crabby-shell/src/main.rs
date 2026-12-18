@@ -74,8 +74,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
 use crabby_shell::core::{
-    approvals_path, ApprovalDecision, ApprovalInbox, ApprovalRequest, ApprovalRisk,
-    Panel, PanelState, ShellLocale,
+    approvals_path, ApprovalDecision, ApprovalInbox, ApprovalRequest, ApprovalRisk, Panel,
+    PanelState, ShellLocale,
 };
 use crabby_shell::desktop::{self, DesktopEntry, EntryKind, MenuItem, SortMode, SysSnapshot};
 use crabby_shell::layer_taskbar::{
@@ -4896,8 +4896,12 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 15.0,
                 pal.muted,
             );
-            let pending: Vec<ApprovalRequest> =
-                shell.approvals.pending_sorted().into_iter().cloned().collect();
+            let pending: Vec<ApprovalRequest> = shell
+                .approvals
+                .pending_sorted()
+                .into_iter()
+                .cloned()
+                .collect();
             if pending.is_empty() {
                 text.draw(
                     p,
@@ -4917,10 +4921,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 );
             }
             let now = unix_now();
-            for (req, card) in pending
-                .iter()
-                .zip(approval_card_rects(body, pending.len()))
-            {
+            for (req, card) in pending.iter().zip(approval_card_rects(body, pending.len())) {
                 p.rounded_rect(card, 14.0, pal.card);
                 p.border(card, 14.0, 1.0, pal.border);
                 if matches!(req.risk, ApprovalRisk::High | ApprovalRisk::Critical) {
@@ -6408,9 +6409,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     continue;
                 }
                 if let Some(page_id) = row.id.strip_prefix("page.") {
-                    if let Some(page) =
-                        crabby_shell::settings_core::page_by_id(page_id)
-                    {
+                    if let Some(page) = crabby_shell::settings_core::page_by_id(page_id) {
                         let link = crabby_shell::settings_core::deep_link(page);
                         shell.open_settings_link(&link);
                     }
@@ -6678,12 +6677,13 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         View::Approvals => {
-            let pending: Vec<ApprovalRequest> =
-                shell.approvals.pending_sorted().into_iter().cloned().collect();
-            for (req, card) in pending
-                .iter()
-                .zip(approval_card_rects(body, pending.len()))
-            {
+            let pending: Vec<ApprovalRequest> = shell
+                .approvals
+                .pending_sorted()
+                .into_iter()
+                .cloned()
+                .collect();
+            for (req, card) in pending.iter().zip(approval_card_rects(body, pending.len())) {
                 let (approve, deny) = approval_btn_rects(card);
                 let decision = if approve.contains(pt) {
                     Some(true)
@@ -6695,16 +6695,13 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 if let Some(approve) = decision {
                     match shell.approvals.decide(&req.id, approve, unix_now()) {
                         Ok(ApprovalDecision::Approved) => {
-                            shell.status =
-                                format!("Approved {} for {}", req.action, req.actor);
+                            shell.status = format!("Approved {} for {}", req.action, req.actor);
                         }
                         Ok(ApprovalDecision::Denied) => {
-                            shell.status =
-                                format!("Denied {} for {}", req.action, req.actor);
+                            shell.status = format!("Denied {} for {}", req.action, req.actor);
                         }
                         Ok(ApprovalDecision::Expired) => {
-                            shell.status =
-                                "That request had expired; it was denied".into();
+                            shell.status = "That request had expired; it was denied".into();
                         }
                         Err(e) => shell.status = e,
                     }

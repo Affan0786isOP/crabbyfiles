@@ -43,11 +43,11 @@ pub use model::{
     Direction, ExternalWindow, FocusPolicy, Geo, LayoutConfig, LayoutKind, Monitor, Placement,
     SnapLayout, SnapZone, Window, WindowState, Wm, Workspace,
 };
-pub use png::{encode_png_argb, encode_png_rgba};
 pub use persist::{
     alt_tab_filter, deserialize_wm, load_wm, save_wm, serialize_wm, workspace_overview,
     RestoreReport, WorkspaceCard,
 };
+pub use png::{encode_png_argb, encode_png_rgba};
 pub use probe::{probe_host, SessionKind, SessionProbe};
 pub use shortcuts::{Chord, ShortcutRegistry, WmAction};
 

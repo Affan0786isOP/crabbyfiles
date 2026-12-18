@@ -981,8 +981,10 @@ fn xlsx_formula_text(body: &str) -> String {
                 }
                 let ident: String = chars[start..i].iter().collect();
                 let upper = ident.to_ascii_uppercase();
-                if matches!(upper.as_str(), "XLOOKUP" | "XMATCH" | "MAXIFS" | "MINIFS")
-                    && chars.get(i) == Some(&'(')
+                if matches!(
+                    upper.as_str(),
+                    "XLOOKUP" | "XMATCH" | "MAXIFS" | "MINIFS" | "TEXTJOIN" | "IFS" | "IFNA"
+                ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
                     out.push_str(&upper);

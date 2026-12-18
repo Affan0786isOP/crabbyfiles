@@ -68,6 +68,18 @@ pub const MAX_DEFAULT_REMINDER_MINUTES: i64 = 7 * 24 * 60;
 /// and the hard cap on an explicit limit.
 pub const DEFAULT_UPCOMING_REMINDERS: usize = 20;
 pub const MAX_UPCOMING_REMINDERS: usize = 100;
+/// Audit entries retained; older entries are dropped (ring), so
+/// a long-lived facade cannot grow without bound. The cap is
+/// stated in `health` limits so callers do not treat the audit
+/// as a complete history.
+pub const MAX_AUDIT_ENTRIES: usize = 1_000;
+/// Longest search query accepted (chars).
+pub const MAX_SEARCH_QUERY_CHARS: usize = 512;
+/// Field caps for agent create/update, so one call cannot store
+/// unbounded text that every later export/search must carry.
+pub const MAX_EVENT_TITLE_CHARS: usize = 1_000;
+pub const MAX_EVENT_LOCATION_CHARS: usize = 1_000;
+pub const MAX_EVENT_DESCRIPTION_CHARS: usize = 100_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -206,6 +218,10 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            let excess = self.audit.len() + 1 - MAX_AUDIT_ENTRIES;
+            self.audit.drain(..excess);
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -301,6 +317,13 @@ impl AgentApi {
                     .into(),
                 "no calendar deletion verb: a created calendar cannot be removed through this facade"
                     .into(),
+                format!(
+                    "recurrence expansion is capped at {} occurrence starts per event per query; denser rules report their chronologically first starts",
+                    crate::model::MAX_OCCURRENCES_PER_EVENT_QUERY
+                ),
+                format!(
+                    "audit log retains only the most recent {MAX_AUDIT_ENTRIES} entries; it is not a complete history"
+                ),
             ],
         })
     }
@@ -445,6 +468,18 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent may not read the calendar".into());
+        }
+        if query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+            self.log(
+                now,
+                "search_events",
+                "refused: query too long".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "search query too long (max {MAX_SEARCH_QUERY_CHARS} characters)"
+            ));
         }
         let q = query.trim().to_lowercase();
         if q.is_empty() {
@@ -1032,6 +1067,31 @@ impl AgentApi {
         Ok(calendar)
     }
 
+    fn check_event_fields(
+        title: Option<&str>,
+        location: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<(), String> {
+        for (field, value, cap) in [
+            ("title", title, MAX_EVENT_TITLE_CHARS),
+            ("location", location, MAX_EVENT_LOCATION_CHARS),
+            ("description", description, MAX_EVENT_DESCRIPTION_CHARS),
+        ] {
+            if let Some(value) = value {
+                if value.chars().count() > cap {
+                    return Err(format!("{field} too long (max {cap} characters)"));
+                }
+                if value
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t')
+                {
+                    return Err(format!("{field} must not contain control characters"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create_event(
         &mut self,
@@ -1045,6 +1105,16 @@ impl AgentApi {
         now: i64,
     ) -> Result<String, String> {
         self.gate("create_event", confirmed, now)?;
+        if let Err(e) = Self::check_event_fields(Some(title), Some(location), Some(description)) {
+            self.log(
+                now,
+                "create_event",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
         if self.store.calendar(calendar_id).is_none() {
             self.log(
                 now,
@@ -1110,6 +1180,16 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("update_event", confirmed, now)?;
+        if let Err(e) = Self::check_event_fields(title, location, description) {
+            self.log(
+                now,
+                "update_event",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
         let Some(before) = self.store.event(id).cloned() else {
             self.log(
                 now,
@@ -1722,5 +1802,53 @@ mod tests {
         assert!(denied
             .send_invitation(&id, at(2026, 12, 15, 0, 0), true, now)
             .is_err());
+    }
+
+    #[test]
+    fn audit_ring_and_field_caps() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_details: false,
+            can_control: true,
+            require_confirmation: false,
+        };
+        let mut api = demo_api(perms);
+        let now = 1_700_000_100;
+        // Overlong title refused and audited, nothing stored.
+        let before = api.store.events.len();
+        let long_title = "x".repeat(MAX_EVENT_TITLE_CHARS + 1);
+        assert!(api
+            .create_event(
+                "work",
+                &long_title,
+                at(2026, 12, 16, 9, 0),
+                at(2026, 12, 16, 10, 0),
+                "",
+                "",
+                false,
+                now
+            )
+            .is_err());
+        assert_eq!(api.store.events.len(), before);
+        // Overlong search query refused.
+        assert!(api
+            .search_events(
+                &"q".repeat(MAX_SEARCH_QUERY_CHARS + 1),
+                at(2026, 12, 15, 0, 0),
+                now
+            )
+            .is_err());
+        // Audit ring: many refused reads keep only the cap.
+        for _ in 0..(MAX_AUDIT_ENTRIES + 50) {
+            let _ = api.get_event("nope", now);
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        // Health states the expansion and audit bounds honestly.
+        let health = api.health(at(2026, 12, 15, 0, 0)).unwrap();
+        assert!(health.limits.iter().any(|l| l.contains("capped at")));
+        assert!(health
+            .limits
+            .iter()
+            .any(|l| l.contains("audit log retains")));
     }
 }

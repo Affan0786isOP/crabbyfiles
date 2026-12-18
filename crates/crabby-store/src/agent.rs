@@ -127,6 +127,25 @@ pub struct ManifestSummary {
     pub digest_hex: String,
 }
 
+/// Read-only store health for a host dashboard / overnight
+/// check: catalog and install counts, update/revocation state
+/// from the last verified manifest, and the honest blockers
+/// (no pinned key, no verified manifest, expired manifest).
+/// Never carries key material or device id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HealthView {
+    pub catalog_apps: usize,
+    pub installed_apps: usize,
+    pub updates_pending: usize,
+    pub revoked_installed: usize,
+    pub pinned_key_configured: bool,
+    pub expected_channel: String,
+    pub verified_manifest: Option<ManifestSummary>,
+    pub manifest_expired: bool,
+    pub audit_entries: usize,
+    pub blockers: Vec<String>,
+}
+
 pub struct AgentApi {
     pub catalog: Catalog,
     pub store: Store,
@@ -212,10 +231,18 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
-        // Bounded audit: keep the newest 512 entries.
+        // Bounded audit: keep the newest 512 entries, each detail
+        // capped so a hostile app id / reason cannot bloat the
+        // log. Truncation is marked, never silent.
         if self.audit.len() >= 512 {
             self.audit.drain(..self.audit.len() - 511);
         }
+        let detail = if detail.chars().count() > 512 {
+            let kept: String = detail.chars().take(512).collect();
+            format!("{kept}... [truncated]")
+        } else {
+            detail
+        };
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -428,6 +455,48 @@ impl AgentApi {
         Ok(crate::revoked_installed(&installed, manifest))
     }
 
+    /// Aggregate health (see [`HealthView`]). Read-only; counts
+    /// come from the same offer/revocation paths the individual
+    /// verbs use, so health can never disagree with them.
+    pub fn health(&self, now: i64) -> Result<HealthView, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let mut blockers = Vec::new();
+        if self.pinned_key.is_none() {
+            blockers.push(
+                "no pinned signing key configured by host (no production key exists yet); manifest loading and installs are refused"
+                    .into(),
+            );
+        }
+        let manifest_expired = self.verified_manifest.as_ref().is_some_and(|m| {
+            matches!(
+                assess_manifest_freshness(m, now, None, i64::MAX / 2),
+                ManifestFreshness::Expired { .. }
+            )
+        });
+        if self.verified_manifest.is_none() {
+            blockers.push("no verified manifest loaded".into());
+        } else if manifest_expired {
+            blockers.push(
+                "accepted manifest is past its publisher-signed expiry; load a fresh manifest"
+                    .into(),
+            );
+        }
+        Ok(HealthView {
+            catalog_apps: self.catalog.apps.len(),
+            installed_apps: self.store.installed().len(),
+            updates_pending: self.update_offers()?.len(),
+            revoked_installed: self.revoked_installed()?.len(),
+            pinned_key_configured: self.pinned_key.is_some(),
+            expected_channel: self.expected_channel.clone(),
+            verified_manifest: self.verified_manifest_summary(),
+            manifest_expired,
+            audit_entries: self.audit.len(),
+            blockers,
+        })
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -490,6 +559,13 @@ impl AgentApi {
             mk(
                 "install_plan",
                 "Plan-only install preview with refusal blockers (no state change)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "health",
+                "Aggregate store health: counts, manifest state, blockers",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -1412,5 +1488,31 @@ mod tests {
         std::fs::write(&path, signed.to_text()).unwrap();
         api.load_manifest(&path, true, after).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap2_health_reports_honest_blockers_without_key() {
+        let api = AgentApi::new(None, "stable", AgentPermissions::default());
+        let health = api.health(1_700_000_000).unwrap();
+        assert!(health.catalog_apps >= 19);
+        assert_eq!(health.installed_apps, 0);
+        assert_eq!(health.updates_pending, 0);
+        assert!(!health.pinned_key_configured);
+        assert!(health.verified_manifest.is_none());
+        assert!(!health.manifest_expired);
+        assert_eq!(health.blockers.len(), 2);
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "health" && a.allowed));
+        let blind = AgentApi::new(
+            None,
+            "stable",
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind.health(0).is_err());
     }
 }

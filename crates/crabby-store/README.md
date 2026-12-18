@@ -107,6 +107,20 @@ is granted. Installed-version history with known-good marking
 (`VersionHistory`, strict text round-trip) supplies rollback
 targets.
 
+Dependency/conflict resolution planning (`src/deps.rs`,
+Leap-2): pure planner over caller-declared relations (the
+signed manifest carries no dependency lines yet) — deterministic
+dependencies-first order, minimum versions, cycle/conflict/
+missing/revoked blockers, satisfied dependencies not
+force-updated, batch download/peak totals with disk preflight
+(`preflight::assess_batch`). It installs and removes nothing; a
+conflict with an installed app blocks instead of proposing an
+uninstall. Agent `health` verb reports catalog/install counts,
+update/revocation state and honest blockers (no pinned key / no
+verified manifest / expired manifest). Manifest validation caps
+aggregate artifact bytes (32 GiB), artifact URL length, and
+Windows reserved app ids. Chrome i18n is 95 keys en/es/fr/de.
+
 Remote catalog merge, manifest freshness/anti-rollback with an
 offline cache, and signed delta updates (`CRABDLT1` binary
 patches verified end-to-end against the signed manifest, full

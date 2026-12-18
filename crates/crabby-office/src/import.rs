@@ -2316,9 +2316,11 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                 if starts_ci(j, "_xlws.") {
                     j += "_xlws.".len();
                 }
-                let implemented = ["XLOOKUP", "XMATCH", "MAXIFS", "MINIFS"]
-                    .into_iter()
-                    .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
+                let implemented = [
+                    "XLOOKUP", "XMATCH", "MAXIFS", "MINIFS", "TEXTJOIN", "IFS", "IFNA",
+                ]
+                .into_iter()
+                .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
                 if let Some(name) = implemented {
                     out.push_str(name);
                     i = j + name.len();

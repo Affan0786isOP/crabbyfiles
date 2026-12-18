@@ -266,7 +266,8 @@ impl BannerQueue {
     /// User dismissed a banner (click/X): remove and promote.
     pub fn dismiss(&mut self, notification_id: u64, now: i64) -> bool {
         let before = self.visible.len() + self.queue.len();
-        self.visible.retain(|b| b.notification_id != notification_id);
+        self.visible
+            .retain(|b| b.notification_id != notification_id);
         self.queue
             .retain(|q| q.banner.notification_id != notification_id);
         let removed = self.visible.len() + self.queue.len() != before;
@@ -319,9 +320,18 @@ mod tests {
             max_visible: 2,
             ..BannerPolicy::default()
         });
-        assert_eq!(q.offer(&notif(1, "mail", "One", Urgency::Normal), 100), BannerOutcome::Shown);
-        assert_eq!(q.offer(&notif(2, "mail", "Two", Urgency::Normal), 100), BannerOutcome::Shown);
-        assert_eq!(q.offer(&notif(3, "chat", "Three", Urgency::Normal), 100), BannerOutcome::Queued);
+        assert_eq!(
+            q.offer(&notif(1, "mail", "One", Urgency::Normal), 100),
+            BannerOutcome::Shown
+        );
+        assert_eq!(
+            q.offer(&notif(2, "mail", "Two", Urgency::Normal), 100),
+            BannerOutcome::Shown
+        );
+        assert_eq!(
+            q.offer(&notif(3, "chat", "Three", Urgency::Normal), 100),
+            BannerOutcome::Queued
+        );
         assert_eq!(q.visible().len(), 2);
         // Normal TTL 8s: both expire, queued promotes.
         let expired = q.tick(108);

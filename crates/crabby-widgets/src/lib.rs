@@ -34,12 +34,12 @@ pub use model::{
     Board, Placement, RefreshState, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize,
     BOARD_COLUMNS, MAX_WIDGETS,
 };
-pub use scheduler::{Freshness, RefreshScheduler};
 pub use persist::{
     default_store_path, default_store_path_from, deserialize_board, load_board,
     load_board_or_recover, save_board, serialize_board, BoardLoad, MAX_STORE_BYTES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use scheduler::{Freshness, RefreshScheduler};
 pub use suite_data::{
     load_suite_data, parse_calendar_ics, parse_clock_alarms, parse_notes_store, CalendarSummary,
     ClockSummary, NextAlarm, NotesSummary, Source, SuiteData, SuitePaths, UpcomingEvent,

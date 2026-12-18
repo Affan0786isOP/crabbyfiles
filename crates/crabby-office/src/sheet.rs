@@ -1403,6 +1403,83 @@ impl Sheet {
                     other => other,
                 };
             }
+            "IFNA" => {
+                // IFNA(value, value_if_na): lazy fallback only for
+                // #N/A; other errors propagate (unlike IFERROR).
+                if args.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                return match self.eval(&args[0], visiting) {
+                    Ok(CellValue::Error(e)) if e == "#N/A" => self.eval(&args[1], visiting),
+                    Err(e) if e == "#N/A" => self.eval(&args[1], visiting),
+                    other => other,
+                };
+            }
+            "IFS" => {
+                // IFS(cond1, value1, [cond2, value2, ...]): first
+                // true condition wins; values are lazy, so an
+                // error in an untaken branch never surfaces. No
+                // true condition is #N/A, as in Excel.
+                if args.len() < 2 || args.len() % 2 != 0 || args.len() > 254 {
+                    return Err("#VALUE!".into());
+                }
+                for pair in args.chunks(2) {
+                    if self.eval(&pair[0], visiting)?.truthy()? {
+                        return self.eval(&pair[1], visiting);
+                    }
+                }
+                return Err("#N/A".into());
+            }
+            "TEXTJOIN" => {
+                // TEXTJOIN(delimiter, ignore_empty, text1, ...):
+                // ranges flatten row-major; ignore_empty drops
+                // empty cells (and empty strings). Result is
+                // capped at Excel's 32767-char cell limit with an
+                // honest #VALUE! rather than truncation.
+                if args.len() < 3 {
+                    return Err("#VALUE!".into());
+                }
+                let delim = self.eval(&args[0], visiting)?.display();
+                let ignore_empty = self.eval(&args[1], visiting)?.truthy()?;
+                let mut parts: Vec<String> = Vec::new();
+                for a in &args[2..] {
+                    for v in self.arg_values(a, visiting)? {
+                        if let CellValue::Error(e) = &v {
+                            return Err(e.clone());
+                        }
+                        let t = v.display();
+                        if ignore_empty && t.is_empty() {
+                            continue;
+                        }
+                        parts.push(t);
+                    }
+                }
+                let joined = parts.join(&delim);
+                if joined.chars().count() > 32_767 {
+                    return Err("#VALUE!".into());
+                }
+                return Ok(CellValue::Text(joined));
+            }
+            "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" | "ISLOGICAL" => {
+                // Information functions never propagate the
+                // inspected value's error: ISERROR(1/0) is TRUE
+                // and ISNUMBER(1/0) is FALSE, as in Excel.
+                if args.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                let v = match self.eval(&args[0], visiting) {
+                    Ok(v) => v,
+                    Err(e) => CellValue::Error(e),
+                };
+                return Ok(CellValue::Bool(match name {
+                    "ISBLANK" => matches!(v, CellValue::Empty),
+                    "ISNUMBER" => matches!(v, CellValue::Number(_)),
+                    "ISTEXT" => matches!(v, CellValue::Text(_)),
+                    "ISERROR" => matches!(v, CellValue::Error(_)),
+                    "ISNA" => matches!(v, CellValue::Error(e) if e == "#N/A"),
+                    _ => matches!(v, CellValue::Bool(_)),
+                }));
+            }
             "INDEX" => {
                 // INDEX(array, row_num[, column_num[, area_num]]),
                 // 1-based, as in Excel. With one index a single
@@ -2035,6 +2112,304 @@ impl Sheet {
                 }
                 Ok(CellValue::Number(ns[k as usize - 1]))
             }
+            "ROUNDUP" | "ROUNDDOWN" | "TRUNC" => {
+                // Away from / toward zero at `places` digits
+                // (negative places round left of the point).
+                let n = one_num(&values)?;
+                let places = values
+                    .get(1)
+                    .map(|v| v.as_number())
+                    .transpose()?
+                    .unwrap_or(0.0) as i32;
+                let f = 10f64.powi(places.clamp(-300, 300));
+                let scaled = n * f;
+                let r = if name == "ROUNDUP" {
+                    scaled.abs().ceil().copysign(scaled)
+                } else {
+                    scaled.trunc()
+                };
+                Ok(CellValue::Number(r / f))
+            }
+            "INT" => Ok(CellValue::Number(one_num(&values)?.floor())),
+            "SIGN" => {
+                let n = one_num(&values)?;
+                Ok(CellValue::Number(if n > 0.0 {
+                    1.0
+                } else if n < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                }))
+            }
+            "CEILING" | "FLOOR" => {
+                // CEILING/FLOOR(number[, significance]): round to
+                // a multiple of significance (default 1). A zero
+                // significance is 0; mismatched signs are #NUM!,
+                // as in Excel.
+                let n = one_num(&values)?;
+                let sig = values
+                    .get(1)
+                    .map(|v| v.as_number())
+                    .transpose()?
+                    .unwrap_or(1.0);
+                if sig == 0.0 {
+                    Ok(CellValue::Number(0.0))
+                } else if (n > 0.0) != (sig > 0.0) && n != 0.0 {
+                    Err("#NUM!".into())
+                } else {
+                    let q = n / sig;
+                    let r = if name == "CEILING" {
+                        q.ceil()
+                    } else {
+                        q.floor()
+                    };
+                    Ok(CellValue::Number(r * sig))
+                }
+            }
+            "GCD" | "LCM" => {
+                // Integer arguments truncate toward zero; a
+                // negative argument is #NUM!. GCD of no positive
+                // argument is 0, LCM with any zero is 0.
+                let mut acc: i128 = if name == "GCD" { 0 } else { 1 };
+                let mut any = false;
+                for v in &values {
+                    if let CellValue::Error(e) = v {
+                        return Err(e.clone());
+                    }
+                    let n = match v {
+                        CellValue::Number(n) => *n,
+                        _ => continue,
+                    };
+                    any = true;
+                    if n < 0.0 {
+                        return Err("#NUM!".into());
+                    }
+                    let n = n.trunc() as i128;
+                    if name == "GCD" {
+                        acc = gcd_i128(acc, n);
+                    } else if n == 0 || acc == 0 {
+                        acc = 0;
+                    } else {
+                        acc = acc / gcd_i128(acc, n) * n;
+                        if acc > (1i128 << 53) {
+                            return Err("#NUM!".into());
+                        }
+                    }
+                }
+                if !any {
+                    return Err("#VALUE!".into());
+                }
+                Ok(CellValue::Number(acc as f64))
+            }
+            "COUNTBLANK" => Ok(CellValue::Number(
+                values
+                    .iter()
+                    .filter(|v| matches!(v, CellValue::Empty) || v.display().is_empty())
+                    .count() as f64,
+            )),
+            "PROPER" => {
+                let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                let mut out = String::with_capacity(s.len());
+                let mut word_start = true;
+                for c in s.chars() {
+                    if c.is_alphabetic() {
+                        if word_start {
+                            out.extend(c.to_uppercase());
+                        } else {
+                            out.extend(c.to_lowercase());
+                        }
+                        word_start = false;
+                    } else {
+                        out.push(c);
+                        word_start = true;
+                    }
+                }
+                Ok(CellValue::Text(out))
+            }
+            "SUBSTITUTE" => {
+                // SUBSTITUTE(text, old, new[, instance]): empty
+                // old leaves text unchanged; instance picks one
+                // occurrence (1-based), absent instance replaces
+                // all. Result capped like TEXTJOIN.
+                let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                let old = text_of(values.get(1).ok_or("#VALUE!".to_string())?)?;
+                let new = text_of(values.get(2).ok_or("#VALUE!".to_string())?)?;
+                if old.is_empty() {
+                    return Ok(CellValue::Text(s));
+                }
+                let out = match values.get(3) {
+                    None => s.replace(&old, &new),
+                    Some(v) => {
+                        let inst = v.as_number()? as i64;
+                        if inst < 1 {
+                            return Err("#VALUE!".into());
+                        }
+                        let mut seen = 0i64;
+                        let mut out = String::new();
+                        let mut rest = s.as_str();
+                        while let Some(pos) = rest.find(&old) {
+                            seen += 1;
+                            out.push_str(&rest[..pos]);
+                            out.push_str(if seen == inst { &new } else { &old });
+                            rest = &rest[pos + old.len()..];
+                            if seen == inst {
+                                break;
+                            }
+                        }
+                        out.push_str(rest);
+                        out
+                    }
+                };
+                if out.chars().count() > 32_767 {
+                    return Err("#VALUE!".into());
+                }
+                Ok(CellValue::Text(out))
+            }
+            "REPT" => {
+                let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                let n = values.get(1).ok_or("#VALUE!".to_string())?.as_number()?;
+                if n < 0.0 {
+                    return Err("#VALUE!".into());
+                }
+                let n = n.trunc() as usize;
+                if s.chars().count().saturating_mul(n) > 32_767 {
+                    return Err("#VALUE!".into());
+                }
+                Ok(CellValue::Text(s.repeat(n)))
+            }
+            "EXACT" => {
+                let a = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                let b = text_of(values.get(1).ok_or("#VALUE!".to_string())?)?;
+                Ok(CellValue::Bool(a == b))
+            }
+            "FIND" | "SEARCH" => {
+                // FIND is case-sensitive and literal; SEARCH is
+                // case-insensitive and honours * ? wildcards
+                // (~ escapes). Optional start position is
+                // 1-based in characters. Not found is #VALUE!.
+                let needle = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                let hay = text_of(values.get(1).ok_or("#VALUE!".to_string())?)?;
+                let start = values
+                    .get(2)
+                    .map(|v| v.as_number())
+                    .transpose()?
+                    .unwrap_or(1.0);
+                let hay_chars: Vec<char> = hay.chars().collect();
+                if start < 1.0 || start as usize > hay_chars.len() + 1 {
+                    return Err("#VALUE!".into());
+                }
+                let from = start as usize - 1;
+                if needle.is_empty() {
+                    return Ok(CellValue::Number(start));
+                }
+                let found = if name == "FIND" {
+                    let tail: String = hay_chars[from..].iter().collect();
+                    tail.find(&needle)
+                        .map(|byte| from + tail[..byte].chars().count())
+                } else {
+                    (from..=hay_chars.len()).find(|&i| {
+                        let tail: String = hay_chars[i..].iter().collect();
+                        wildcard_prefix_match(&needle, &tail)
+                    })
+                };
+                match found {
+                    Some(i) => Ok(CellValue::Number(i as f64 + 1.0)),
+                    None => Err("#VALUE!".into()),
+                }
+            }
+            "CHAR" => {
+                let n = one_num(&values)?.trunc();
+                if !(1.0..=255.0).contains(&n) {
+                    return Err("#VALUE!".into());
+                }
+                // Excel CHAR is the ANSI set; 128..=255 map to
+                // Latin-1 code points here (documented limit).
+                match char::from_u32(n as u32) {
+                    Some(c) => Ok(CellValue::Text(c.to_string())),
+                    None => Err("#VALUE!".into()),
+                }
+            }
+            "CODE" => {
+                let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                match s.chars().next() {
+                    Some(c) => Ok(CellValue::Number(c as u32 as f64)),
+                    None => Err("#VALUE!".into()),
+                }
+            }
+            "VALUE" => {
+                // VALUE(text): number, percent, or accounting
+                // parentheses; anything else is #VALUE!.
+                let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                let t = s.trim().replace(',', "");
+                let (t, neg) = if t.starts_with('(') && t.ends_with(')') && t.len() > 2 {
+                    (t[1..t.len() - 1].trim().to_string(), true)
+                } else {
+                    (t, false)
+                };
+                let (t, pct) = match t.strip_suffix('%') {
+                    Some(u) => (u.trim().to_string(), true),
+                    None => (t, false),
+                };
+                match t.parse::<f64>() {
+                    Ok(n) if n.is_finite() => Ok(CellValue::Number(
+                        (if neg { -n } else { n }) / if pct { 100.0 } else { 1.0 },
+                    )),
+                    _ => Err("#VALUE!".into()),
+                }
+            }
+            "DATE" => {
+                // DATE(year, month, day) -> Excel 1900-system
+                // serial, with Excel overflow normalisation
+                // (month 13 rolls the year, day 0 is the last
+                // day of the previous month, years 0..=1899 add
+                // 1900). Includes the fictitious 1900-02-29 at
+                // serial 60 so files round-trip.
+                if values.len() < 3 {
+                    return Err("#VALUE!".into());
+                }
+                let y = values[0].as_number()?.trunc() as i64;
+                let m = values[1].as_number()?.trunc() as i64;
+                let d = values[2].as_number()?.trunc() as i64;
+                match excel_date_serial(y, m, d) {
+                    Some(serial) => Ok(CellValue::Number(serial as f64)),
+                    None => Err("#NUM!".into()),
+                }
+            }
+            "YEAR" | "MONTH" | "DAY" | "WEEKDAY" => {
+                let serial = one_num(&values)?;
+                if !serial.is_finite() || serial < 0.0 {
+                    return Err("#NUM!".into());
+                }
+                let (y, m, d) = excel_serial_ymd(serial.floor() as i64);
+                Ok(CellValue::Number(match name {
+                    "YEAR" => y as f64,
+                    "MONTH" => m as f64,
+                    "DAY" => d as f64,
+                    _ => {
+                        // WEEKDAY(serial[, type]): type 1 (default)
+                        // Sunday=1..Saturday=7; type 2 Monday=1..
+                        // Sunday=7; type 3 Monday=0..Sunday=6.
+                        let ty = values
+                            .get(1)
+                            .map(|v| v.as_number())
+                            .transpose()?
+                            .unwrap_or(1.0)
+                            .trunc() as i64;
+                        // Excel weekday is serial arithmetic:
+                        // (serial-1)%7+1 with Sunday=1. Dates
+                        // before 1900-03-01 are off by one in
+                        // Excel itself (the fictitious leap day);
+                        // matching Excel keeps files consistent.
+                        let dow_sun1 = ((serial.floor() as i64 - 1) % 7) + 1;
+                        match ty {
+                            1 => dow_sun1 as f64,
+                            2 => ((dow_sun1 + 5) % 7 + 1) as f64,
+                            3 => ((dow_sun1 + 5) % 7) as f64,
+                            _ => return Err("#NUM!".into()),
+                        }
+                    }
+                }))
+            }
             "PI" => Ok(CellValue::Number(std::f64::consts::PI)),
             _ => Err("#NAME?".into()),
         }
@@ -2571,6 +2946,103 @@ fn lookup_find(
 /// `?` any single character, `~` escapes `*`, `?` and `~`.
 /// Case-insensitive. Greedy scan with star backtracking, so
 /// hostile patterns cannot force exponential work.
+fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.abs()
+}
+
+/// Does `pattern` (Excel wildcards: `*` any run, `?` one char,
+/// `~` escapes the next char) match a prefix of `text`?
+/// Case-insensitive, for SEARCH.
+fn wildcard_prefix_match(pattern: &str, text: &str) -> bool {
+    fn go(p: &[char], t: &[char]) -> bool {
+        if p.is_empty() {
+            return true;
+        }
+        match p[0] {
+            '*' => (0..=t.len()).any(|skip| go(&p[1..], &t[skip..])),
+            '?' => !t.is_empty() && go(&p[1..], &t[1..]),
+            '~' if p.len() > 1 => {
+                !t.is_empty() && t[0].eq_ignore_ascii_case(&p[1]) && go(&p[2..], &t[1..])
+            }
+            c => !t.is_empty() && t[0].eq_ignore_ascii_case(&c) && go(&p[1..], &t[1..]),
+        }
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    go(&p, &t)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date
+/// (Howard Hinnant's days-from-civil).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Excel 1900-system serial for DATE(year, month, day) with
+/// overflow normalisation; `None` outside 1900-01-01..9999-12-31
+/// (after normalisation), matching Excel's #NUM!.
+fn excel_date_serial(year: i64, month: i64, day: i64) -> Option<i64> {
+    let year = if (0..=1899).contains(&year) {
+        year + 1900
+    } else {
+        year
+    };
+    // Normalise month into 1..=12, carrying into the year.
+    let total_months = year.checked_mul(12)?.checked_add(month - 1)?;
+    let y = total_months.div_euclid(12);
+    let m = (total_months.rem_euclid(12) + 1) as u32;
+    // Day may overflow/underflow the month; anchor on the 1st.
+    let epoch_days = days_from_civil(y, m, 1).checked_add(day - 1)?;
+    // 1899-12-31 is 25568 days before the Unix epoch; serials
+    // after 1900-02-28 shift up by one for the fictitious
+    // 1900-02-29 (serial 60), which DATE(1900,2,29) yields.
+    let mut serial = epoch_days + 25_568;
+    if (y, m, day) == (1900, 2, 29) {
+        serial = 60;
+    } else if serial >= 60 {
+        serial += 1;
+    }
+    if (1..=2_958_465).contains(&serial) {
+        Some(serial)
+    } else {
+        None
+    }
+}
+
+/// (year, month, day) for an Excel 1900-system serial day,
+/// inverse of [`excel_date_serial`] incl. serial 60.
+fn excel_serial_ymd(serial: i64) -> (i64, u32, u32) {
+    if serial == 60 {
+        return (1900, 2, 29);
+    }
+    let adjusted = if serial > 60 { serial - 1 } else { serial };
+    civil_from_days_sheet(adjusted - 25_568)
+}
+
+fn civil_from_days_sheet(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     #[derive(Clone, Copy, PartialEq)]
     enum Tok {
@@ -3162,6 +3634,117 @@ mod tests {
         assert_eq!(num(&s, "A5"), -1.0);
         assert_eq!(num(&s, "A6"), 5.0);
         assert_eq!(val(&s, "A7"), CellValue::Text("harorar".into()));
+    }
+
+    #[test]
+    fn leap2_lazy_forms_and_textjoin() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("A1").unwrap(), "alpha");
+        s.set(CellAddr::parse("A2").unwrap(), "");
+        s.set(CellAddr::parse("A3").unwrap(), "gamma");
+        s.set(
+            CellAddr::parse("B1").unwrap(),
+            "=TEXTJOIN(\", \",TRUE,A1:A3,\"delta\")",
+        );
+        s.set(
+            CellAddr::parse("B2").unwrap(),
+            "=TEXTJOIN(\"-\",FALSE,A1:A3)",
+        );
+        // IFS is lazy: the error branch is never evaluated.
+        s.set(
+            CellAddr::parse("B3").unwrap(),
+            "=IFS(1>2,1/0,2>1,\"hit\",TRUE,\"miss\")",
+        );
+        s.set(CellAddr::parse("B4").unwrap(), "=IFS(FALSE,1)");
+        // IFNA catches only #N/A, IFERROR catches everything.
+        s.set(
+            CellAddr::parse("B5").unwrap(),
+            "=IFNA(VLOOKUP(\"zz\",A1:A3,1,FALSE),\"none\")",
+        );
+        s.set(CellAddr::parse("B6").unwrap(), "=IFNA(1/0,\"none\")");
+        assert_eq!(val(&s, "B1"), CellValue::Text("alpha, gamma, delta".into()));
+        assert_eq!(val(&s, "B2"), CellValue::Text("alpha--gamma".into()));
+        assert_eq!(val(&s, "B3"), CellValue::Text("hit".into()));
+        assert_eq!(val(&s, "B4"), CellValue::Error("#N/A".into()));
+        assert_eq!(val(&s, "B5"), CellValue::Text("none".into()));
+        assert_eq!(val(&s, "B6"), CellValue::Error("#DIV/0!".into()));
+    }
+
+    #[test]
+    fn leap2_rounding_text_and_info_functions() {
+        let mut s = Sheet::new("t");
+        let cases: &[(&str, &str)] = &[
+            ("A1", "=ROUNDUP(3.14159,2)"),
+            ("A2", "=ROUNDDOWN(-3.99,0)"),
+            ("A3", "=INT(-3.1)"),
+            ("A4", "=SIGN(-42)+SIGN(0)+SIGN(7)"),
+            ("A5", "=CEILING(4.1,2)+FLOOR(4.9,2)"),
+            ("A6", "=GCD(24,36,60)+LCM(4,6)"),
+            ("A7", "=SUBSTITUTE(\"a-b-a\",\"a\",\"x\",2)"),
+            ("A8", "=REPT(\"ab\",3)&PROPER(\"hELLO world\")"),
+            ("A9", "=FIND(\"b\",\"abcabc\",3)+SEARCH(\"B*\",\"abc\")"),
+            ("B1", "=EXACT(\"Crab\",\"crab\")"),
+            ("B2", "=CHAR(65)&CODE(\"Z\")"),
+            ("B3", "=VALUE(\"(1,234.5)\")+VALUE(\"50%\")"),
+            ("B4", "=COUNTBLANK(A1:A3)"),
+            ("B5", "=ISNUMBER(3)&ISTEXT(\"x\")&ISERROR(1/0)&ISNA(NA())"),
+        ];
+        // NA() is not implemented; use a lookup miss instead.
+        for (addr, f) in cases {
+            let f = f.replace("NA()", "VLOOKUP(\"zz\",A1:A3,1,FALSE)");
+            s.set(CellAddr::parse(addr).unwrap(), &f);
+        }
+        assert!((num(&s, "A1") - 3.15).abs() < 1e-9);
+        assert_eq!(num(&s, "A2"), -3.0);
+        assert_eq!(num(&s, "A3"), -4.0);
+        assert_eq!(num(&s, "A4"), 0.0);
+        assert_eq!(num(&s, "A5"), 10.0);
+        assert_eq!(num(&s, "A6"), 24.0);
+        assert_eq!(val(&s, "A7"), CellValue::Text("a-b-x".into()));
+        assert_eq!(val(&s, "A8"), CellValue::Text("abababHello World".into()));
+        assert_eq!(num(&s, "A9"), 7.0);
+        assert_eq!(val(&s, "B1"), CellValue::Bool(false));
+        assert_eq!(val(&s, "B2"), CellValue::Text("A90".into()));
+        assert!((num(&s, "B3") - -1234.0).abs() < 1e-9);
+        assert_eq!(num(&s, "B4"), 0.0);
+        assert_eq!(val(&s, "B5"), CellValue::Text("TRUETRUETRUETRUE".into()));
+        // Caps and honest errors.
+        s.set(CellAddr::parse("C1").unwrap(), "=REPT(\"x\",40000)");
+        s.set(CellAddr::parse("C2").unwrap(), "=FIND(\"z\",\"abc\")");
+        s.set(CellAddr::parse("C3").unwrap(), "=CEILING(1,-2)");
+        assert_eq!(val(&s, "C1"), CellValue::Error("#VALUE!".into()));
+        assert_eq!(val(&s, "C2"), CellValue::Error("#VALUE!".into()));
+        assert_eq!(val(&s, "C3"), CellValue::Error("#NUM!".into()));
+    }
+
+    #[test]
+    fn leap2_date_serial_functions() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("A1").unwrap(), "=DATE(2023,1,1)");
+        s.set(CellAddr::parse("A2").unwrap(), "=DATE(1900,2,29)");
+        s.set(CellAddr::parse("A3").unwrap(), "=DATE(2023,13,32)");
+        s.set(
+            CellAddr::parse("A4").unwrap(),
+            "=YEAR(A1)&\"-\"&MONTH(A1)&\"-\"&DAY(A1)",
+        );
+        s.set(CellAddr::parse("A5").unwrap(), "=WEEKDAY(A1)");
+        s.set(CellAddr::parse("A6").unwrap(), "=WEEKDAY(A1,2)");
+        s.set(
+            CellAddr::parse("A7").unwrap(),
+            "=YEAR(DATE(2024,2,29))&MONTH(DATE(2024,2,29))&DAY(DATE(2024,2,29))",
+        );
+        s.set(CellAddr::parse("A8").unwrap(), "=DATE(1800,1,1)");
+        assert_eq!(num(&s, "A1"), 44927.0);
+        assert_eq!(num(&s, "A2"), 60.0);
+        // 2023-13-32 normalises to 2024-02-01.
+        assert_eq!(num(&s, "A3"), 45323.0);
+        assert_eq!(val(&s, "A4"), CellValue::Text("2023-1-1".into()));
+        assert_eq!(num(&s, "A5"), 1.0); // Sunday
+        assert_eq!(num(&s, "A6"), 7.0); // Monday=1 form
+        assert_eq!(val(&s, "A7"), CellValue::Text("2024229".into()));
+        // Year 1800 reads as 3800 in Excel (0..=1899 add 1900),
+        // so this is a valid far-future serial, not an error.
+        assert!(num(&s, "A8") > 44927.0);
     }
 
     #[test]

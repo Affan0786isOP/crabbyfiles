@@ -127,6 +127,34 @@ impl SpaceVerdict {
     }
 }
 
+/// Aggregate requirement for a batch (update-all / dependency
+/// resolution): peaks add, because staged+installed copies of
+/// every app in the batch coexist until each install discards
+/// its stage; the margin is per app, as in
+/// [`SpaceRequirement::for_entry`]. Saturating throughout.
+pub fn batch_requirement(requirements: &[SpaceRequirement]) -> SpaceRequirement {
+    requirements.iter().fold(
+        SpaceRequirement {
+            download_bytes: 0,
+            artifact_bytes: 0,
+            peak_bytes: 0,
+        },
+        |acc, r| SpaceRequirement {
+            download_bytes: acc.download_bytes.saturating_add(r.download_bytes),
+            artifact_bytes: acc.artifact_bytes.saturating_add(r.artifact_bytes),
+            peak_bytes: acc.peak_bytes.saturating_add(r.peak_bytes),
+        },
+    )
+}
+
+/// Batch verdict against one volume's free space.
+pub fn assess_batch(
+    requirements: &[SpaceRequirement],
+    available_bytes: Option<u64>,
+) -> SpaceVerdict {
+    assess_space(batch_requirement(requirements).peak_bytes, available_bytes)
+}
+
 /// Pure verdict: exact boundary counts as enough.
 pub fn assess_space(needed: u64, available: Option<u64>) -> SpaceVerdict {
     match available {
@@ -323,5 +351,27 @@ mod tests {
                 SpaceVerdict::Unknown { needed: 1 }
             );
         }
+    }
+
+    #[test]
+    fn leap2_batch_requirement_sums_peaks_and_saturates() {
+        let a = SpaceRequirement::for_entry(&entry(1_000), None);
+        let b = SpaceRequirement::for_entry(&entry(2_000), None);
+        let batch = batch_requirement(&[a, b]);
+        assert_eq!(batch.download_bytes, 3_000);
+        assert_eq!(batch.peak_bytes, a.peak_bytes + b.peak_bytes);
+        assert!(assess_batch(&[a, b], Some(batch.peak_bytes)).blocks() == false);
+        assert!(assess_batch(&[a, b], Some(batch.peak_bytes - 1)).blocks());
+        assert!(matches!(
+            assess_batch(&[a], None),
+            SpaceVerdict::Unknown { .. }
+        ));
+        let huge = SpaceRequirement {
+            download_bytes: u64::MAX,
+            artifact_bytes: u64::MAX,
+            peak_bytes: u64::MAX,
+        };
+        assert_eq!(batch_requirement(&[huge, huge]).peak_bytes, u64::MAX);
+        assert_eq!(batch_requirement(&[]).peak_bytes, 0);
     }
 }

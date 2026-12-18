@@ -85,10 +85,14 @@ pub use plan::{
     build_install_plan, build_install_plan_with_space, InstallPlan, PlanStep, PlanStepStatus,
 };
 pub use preflight::{
-    assess_space, available_space_bytes, check_space_for, SpaceRequirement, SpaceVerdict,
-    SPACE_MARGIN_BYTES,
+    assess_batch, assess_space, available_space_bytes, batch_requirement, check_space_for,
+    SpaceRequirement, SpaceVerdict, SPACE_MARGIN_BYTES,
 };
 pub mod channels;
+pub mod deps;
+pub use deps::{
+    resolve_install, AppRelations, Dependency, ResolutionPlan, ResolveAction, ResolvedApp,
+};
 pub mod delta;
 pub mod library;
 pub mod remote;
@@ -1268,6 +1272,12 @@ impl Store {
 pub const MANIFEST_HEADER: &str = "crabby-store-manifest v1";
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 pub const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+/// Aggregate cap across one manifest: 1,024 entries at the
+/// per-artifact cap would otherwise describe half a terabyte of
+/// downloads inside a 1 MiB signed file. The suite is ~21 apps;
+/// 32 GiB is generous headroom, not a plausible release.
+pub const MAX_MANIFEST_TOTAL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+pub const MAX_ARTIFACT_URL_CHARS: usize = 2_048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestEntry {
@@ -1576,13 +1586,31 @@ impl Manifest {
             if !seen.insert(e.app_id.clone()) {
                 return invalid(format!("duplicate app id {}", e.app_id));
             }
+            // App id becomes a directory name: Windows reserved
+            // device names are not directories there.
+            {
+                let stem = e
+                    .app_id
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                    || (stem.len() == 4
+                        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                        && stem.as_bytes()[3].is_ascii_digit()
+                        && stem.as_bytes()[3] != b'0')
+                {
+                    return invalid(format!("app id {} is a reserved device name", e.app_id));
+                }
+            }
             if e.size_bytes == 0 || e.size_bytes > MAX_ARTIFACT_BYTES {
                 return invalid(format!("implausible size for {}", e.app_id));
             }
             if e.sha256_hex.len() != 64 || !e.sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return invalid(format!("bad sha256 for {}", e.app_id));
             }
-            if !field_ok(&e.url) {
+            if !field_ok(&e.url) || e.url.chars().count() > MAX_ARTIFACT_URL_CHARS {
                 return invalid(format!("bad url for {}", e.app_id));
             }
             // https, loopback http (local fixtures/dev servers
@@ -1686,6 +1714,15 @@ impl Manifest {
                     e.app_id
                 ));
             }
+        }
+        let total: u64 = self
+            .entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+        if total > MAX_MANIFEST_TOTAL_BYTES {
+            return invalid(format!(
+                "manifest artifacts total {total} bytes, over the {MAX_MANIFEST_TOTAL_BYTES} cap"
+            ));
         }
         Ok(())
     }
@@ -3594,5 +3631,35 @@ mod tests {
         );
         assert!(SignedManifest::parse(&dup).is_err());
         let _ = gen;
+    }
+
+    #[test]
+    fn leap2_manifest_aggregate_url_and_reserved_id_caps() {
+        let mut m = demo_manifest();
+        assert!(m.validate().is_ok());
+        // Aggregate: many max-size entries exceed the total cap
+        // even though each entry alone is legal.
+        m.entries = (0..100)
+            .map(|i| ManifestEntry {
+                app_id: format!("com.example.app{i}"),
+                version: v("1.0.0"),
+                size_bytes: MAX_ARTIFACT_BYTES,
+                sha256_hex: "a".repeat(64),
+                url: "https://example.invalid/a.zip".into(),
+                release_notes: String::new(),
+                deltas: Vec::new(),
+                security_floor: None,
+                revoked: Vec::new(),
+            })
+            .collect();
+        assert!(m.validate().is_err());
+        let mut m = demo_manifest();
+        m.entries[0].url = format!("https://example.invalid/{}", "a".repeat(3_000));
+        assert!(m.validate().is_err());
+        let mut m = demo_manifest();
+        m.entries[0].app_id = "con".into();
+        assert!(m.validate().is_err());
+        m.entries[0].app_id = "console".into();
+        assert!(m.validate().is_ok());
     }
 }

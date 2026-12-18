@@ -323,7 +323,8 @@ pub fn plan_gfs_retention(
                 reasons.push("weekly tier");
             }
             if policy.keep_monthly > 0
-                && now_month - month_index(*created) < policy.keep_monthly as i64
+                && now_month - month_index(*created)
+                    < policy.keep_monthly.min(i64::MAX as u64) as i64
                 && now_month >= month_index(*created)
                 && monthly_winners.get(&month_index(*created)) == Some(&i)
             {

@@ -31,8 +31,7 @@ pub mod tray;
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, StateSnapshot};
 pub use backend::{
     argv_for_change, brightness_value, execute_and_apply, execute_plan, find_backlight,
-    write_brightness, BackendOutcome, CommandRunner, RunnerError, SystemRunner,
-    ALLOWED_PROGRAMS,
+    write_brightness, BackendOutcome, CommandRunner, RunnerError, SystemRunner, ALLOWED_PROGRAMS,
 };
 pub use model::{
     add_months, civil_from_unix, days_in_month, month_grid, weekday, Battery, CalCell, Change,
