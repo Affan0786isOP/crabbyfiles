@@ -32,7 +32,9 @@ submit anything; submission is a PR to microsoft/winget-pkgs (or
 
 import argparse
 import hashlib
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
@@ -167,6 +169,89 @@ ManifestVersion: {MANIFEST_VERSION}
     }
 
 
+SYSTEM_OUT_PREFIXES = (
+    "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot",
+    "/proc", "/sys", "/dev", "/root", "/opt", "/System", "/Library",
+    "/private/etc",
+)
+
+
+def check_out_destination(raw_out, out_dir, names):
+    """Refuse an --out tree that would write through a symlink or
+    into a system directory. Returns a problem string or None.
+
+    write_text follows symlinks, so a symlinked manifest file (or any
+    symlinked component of the output path) would be overwritten in
+    its target. All three destinations are preflighted before any
+    directory is created or file written.
+    """
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_out):
+        return f"--out {raw_out!r} contains control characters"
+    parts = raw_out.split("/")
+    if "" in parts[1:-1] or "." in parts or ".." in parts:
+        return (
+            f"--out {raw_out!r} has doubled-slash or dot components; "
+            "spell the output directory plainly"
+        )
+    absolute = out_dir if out_dir.is_absolute() else Path.cwd() / out_dir
+    root = Path(raw_out)
+    root = root if root.is_absolute() else Path.cwd() / root
+    spelled = str(root)
+    if spelled in ("/", "/home", "/var") or any(
+        spelled == prefix or spelled.startswith(prefix + "/")
+        for prefix in SYSTEM_OUT_PREFIXES
+    ):
+        return f"--out {raw_out!r} is inside a system directory"
+    # Walk every existing component of the destination directory.
+    current = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        current = current / part
+        try:
+            mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            return f"cannot stat output path component {current}: {exc}"
+        if stat.S_ISLNK(mode):
+            # macOS ships /tmp and /var as links into /private; those
+            # two, pointing at their canonical targets, are the OS
+            # itself, not a planted redirect.
+            if str(current) in ("/tmp", "/var") and os.readlink(
+                current
+            ) in ("private/tmp", "private/var", "/private/tmp",
+                  "/private/var"):
+                continue
+            return (
+                f"output path component {current} is a symlink; "
+                "refusing to write manifests through it"
+            )
+        if not stat.S_ISDIR(mode):
+            return f"output path component {current} is not a directory"
+    for name in names:
+        dest = absolute / name
+        try:
+            mode = os.lstat(dest).st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return f"cannot stat manifest destination {dest}: {exc}"
+        if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+            return (
+                f"manifest destination {dest} exists and is not a "
+                "regular file; refusing to write through it"
+            )
+    return None
+
+
+def write_manifest(dest, content):
+    """Write one manifest without following a symlink at dest."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(dest, flags, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(content)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__.splitlines()[0], allow_abbrev=False)
@@ -223,9 +308,13 @@ def main(argv=None):
         Path(args.out)
         / "manifests" / "r" / "RoshanKumarSingh" / "CrabbyFiles" / version
     )
+    manifests = render(version, url, digest)
+    problem = check_out_destination(args.out, out_dir, manifests)
+    if problem:
+        return fail(problem)
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name, content in render(version, url, digest).items():
-        (out_dir / name).write_text(content, encoding="utf-8")
+    for name, content in manifests.items():
+        write_manifest(out_dir / name, content)
         print(f"wrote {out_dir / name}")
     print(f"InstallerSha256: {digest.upper()} (computed from {installer})")
     print("Next: winget validate / test-install locally, then PR to microsoft/winget-pkgs.")
