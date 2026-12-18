@@ -240,7 +240,7 @@ def script_of(lang, cell):
     return any(lo <= ord(c) <= hi for c in cell for lo, hi in ranges)
 
 
-def main():
+def run():
     args = sys.argv[1:]
     if (any(a not in ("--strict", "--verbose") for a in args)
             or len(set(args)) != len(args)):
@@ -547,6 +547,14 @@ def main():
         + (" [strict]" if strict else "")
     )
     return 1 if errors or (strict and warnings) else 0
+
+
+def main():
+    try:
+        return run()
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: cannot read catalog/source: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

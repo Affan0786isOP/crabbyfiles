@@ -1812,6 +1812,59 @@ def _app_manifest_guard_cases(mod, names):
         (apps / "files" / "generated" / "website-page.json").write_text("{}\n")
         check(mod.check_generate_destination("files", names) is None,
               "app_manifest generate guard allows regenerating regular files")
+def test_tool_bounded_reads(tmp):
+    # app_manifest + check-i18n-parity read tree files bounded:
+    # a fifo manifest/catalog hung the tool forever, a huge file
+    # loaded whole, non-UTF8 tracebacked. All refuse cleanly now.
+    import importlib.util
+
+    def load(name, rel):
+        spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    am = load("app_manifest_bounded",
+              "tools/app-manifest/app_manifest.py")
+    apps = tmp / "bounded-apps"
+    (apps / "files").mkdir(parents=True)
+    saved = am.APPS_DIR
+    try:
+        am.APPS_DIR = apps
+        os.mkfifo(apps / "files" / "app.toml")
+        _, errors = am.load_manifests()
+        check(len(errors) == 1 and "not a regular file" in errors[0],
+              "app_manifest fifo manifest refused, no hang")
+        (apps / "files" / "app.toml").unlink()
+        (apps / "files" / "app.toml").write_bytes(
+            b"x" * (am.MAX_READ_BYTES + 1))
+        _, errors = am.load_manifests()
+        check(len(errors) == 1 and "exceeds" in errors[0],
+              "app_manifest oversized manifest refused")
+        (apps / "files" / "app.toml").write_bytes(b"\xff\xfe")
+        _, errors = am.load_manifests()
+        check(len(errors) == 1 and "Traceback" not in errors[0],
+              "app_manifest non-UTF8 manifest is a listed error")
+    finally:
+        am.APPS_DIR = saved
+    i18n = load("check_i18n_parity_bounded",
+                "tools/check-i18n-parity.py")
+    fifo = tmp / "bounded-catalog.rs"
+    os.mkfifo(fifo)
+    saved_catalogs = i18n.CATALOG_FILES
+    try:
+        i18n.CATALOG_FILES = [fifo]
+        check(i18n.main() == 1,
+              "check-i18n-parity fifo catalog refused rc1, no hang")
+        huge = tmp / "bounded-huge.rs"
+        huge.write_bytes(b"x" * (i18n.MAX_READ_BYTES + 1))
+        i18n.CATALOG_FILES = [huge]
+        check(i18n.main() == 1,
+              "check-i18n-parity oversized catalog refused rc1")
+    finally:
+        i18n.CATALOG_FILES = saved_catalogs
+
+
 def test_render_tools_strict(tmp):
     # Screenshot render tools take no arguments (suite takes app
     # names); a typoed flag must refuse rc2 before any cargo build
@@ -2039,6 +2092,7 @@ def main():
         test_repeat_root()
         test_checker_bounded_reads(tmp)
         test_app_manifest_args()
+        test_tool_bounded_reads(tmp)
         test_render_tools_strict(tmp)
         test_linux(rows, tmp)
         test_macos(rows, tmp)
