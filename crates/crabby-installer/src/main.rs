@@ -2153,7 +2153,9 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
         }
         let mut value = |it: &mut std::iter::Peekable<I>, name: &str| match it.next() {
             None => Err(format!("{name} needs a value")),
-            Some(v) if v.starts_with("--") => Err(format!("{name} needs a value, got flag {v:?}")),
+            Some(v) if v.is_empty() || v.starts_with('-') => {
+                Err(format!("{name} needs a non-empty value, got {v:?}"))
+            }
             Some(v) => Ok(v),
         };
         match arg.as_str() {
@@ -2330,6 +2332,8 @@ mod cli_tests {
             vec!["--sandbox-image", "--sandbox-digest", "abc"],
             vec!["--theme"],
             vec!["--bogus"],
+            vec!["--sandbox-image", ""],
+            vec!["--render", "-x.png"],
         ] {
             assert!(parse(&v).is_err(), "{v:?}");
         }
@@ -2579,8 +2583,7 @@ fn main() {
         // Never mounts, unlocks or writes anything.
         let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-        let label_present =
-            std::path::Path::new("/dev/disk/by-label/persistence").exists();
+        let label_present = std::path::Path::new("/dev/disk/by-label/persistence").exists();
         println!(
             "{}",
             status_from_facts(&cmdline, &mounts, label_present).render()
