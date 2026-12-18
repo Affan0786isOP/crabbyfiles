@@ -429,7 +429,8 @@ grep -qx 'menuentry "Crabby Linux (persistent, home-only, LUKS)" {' "$GRUB_TMP/b
 grep -q 'linux /live/vmlinuz boot=live components hostname=crabby username=crabby persistence persistence-encryption=luks' \
   "$GRUB_TMP/boot/grub/grub.cfg" \
   || err "persistent GRUB entry lacks persistence LUKS params"
-[ "$(grep -c 'persistence' "$GRUB_TMP/boot/grub/grub.cfg")" = "2" ] \
+[ "$(grep -E '^[[:space:]]*linux[[:space:]]' "$GRUB_TMP/boot/grub/grub.cfg" \
+    | grep -Ec '(^|[[:space:]])persistence([[:space:]]|$)')" = "1" ] \
   || err "persistence leaked onto the default GRUB entry"
 grep -qx 'label crabby-persistent' "$GRUB_TMP/isolinux/live.cfg" \
   || err "boot-menu hook did not add the persistent isolinux label"
@@ -443,14 +444,14 @@ grep -qx 'menuentry "Crabby Linux (recovery, prototype)" {' "$GRUB_TMP/boot/grub
   || err "recovery GRUB entry duplicated (hook not idempotent)"
 grep -q 'crabby.recovery=1' "$GRUB_TMP/boot/grub/grub.cfg" \
   || err "recovery GRUB entry lacks crabby.recovery=1"
-if grep 'crabby.recovery=1' "$GRUB_TMP/boot/grub/grub.cfg" | grep -q 'persistence'; then
+if grep 'crabby.recovery=1' "$GRUB_TMP/boot/grub/grub.cfg" | grep -Eq '(^|[[:space:]])persistence'; then
   err "recovery GRUB entry carries persistence params (rescue must not mount persistent volume)"
 fi
 grep -qx 'label crabby-recovery' "$GRUB_TMP/isolinux/live.cfg" \
   || err "boot-menu hook did not add the recovery isolinux label"
 [ "$(grep -c 'label crabby-recovery' "$GRUB_TMP/isolinux/live.cfg")" = "1" ] \
   || err "recovery isolinux label duplicated (hook not idempotent)"
-if grep 'crabby.recovery=1' "$GRUB_TMP/isolinux/live.cfg" | grep -q 'persistence'; then
+if grep 'crabby.recovery=1' "$GRUB_TMP/isolinux/live.cfg" | grep -Eq '(^|[[:space:]])persistence'; then
   err "recovery isolinux label carries persistence params"
 fi
 # Without the theme file the hook must be a harmless no-op.
@@ -465,6 +466,60 @@ if grep -q 'persistent' "$GRUB_TMP/boot/grub/grub.cfg"; then
 fi
 rm -rf "$GRUB_TMP"
 echo "grub hook: wires theme once, rebrands, opt-in persistent + recovery entries once, no-op without theme/live entry"
+
+# Derived-entry token safety: a default line carrying persistence
+# params must not leak them into recovery (rescue never mounts the
+# persistent volume), and a default nopersistence must not block
+# the opt-in persistent entry. Inherited crabby.recovery=0 /
+# crabby.smoke are stripped whole-token; re-run is idempotent.
+DERIVE_TMP=$(mktemp -d)
+mkdir -p "$DERIVE_TMP/boot/grub" "$DERIVE_TMP/isolinux"
+printf '%s\n' 'menuentry "Debian GNU/Linux live" {' \
+  '  linux /live/vmlinuz boot=live components persistence persistence-encryption=luks crabby.smoke=1' \
+  '  initrd /live/initrd.img' '}' > "$DERIVE_TMP/boot/grub/grub.cfg"
+printf '%s\n' 'label live' '  kernel /live/vmlinuz' \
+  '  append boot=live components persistence persistence-encryption=luks crabby.smoke=1' \
+  > "$DERIVE_TMP/isolinux/live.cfg"
+(cd "$DERIVE_TMP" && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary" \
+  && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary")
+[ "$(grep -c 'Crabby Linux (persistent' "$DERIVE_TMP/boot/grub/grub.cfg")" = "1" ] \
+  || err "persistent entry missing/duplicated when default already persistent"
+if grep 'crabby.recovery=1' "$DERIVE_TMP/boot/grub/grub.cfg" | grep -Eq '(^|[[:space:]])persistence|crabby\.smoke'; then
+  err "recovery GRUB entry inherited persistence/smoke tokens from default"
+fi
+grep 'crabby.recovery=1' "$DERIVE_TMP/boot/grub/grub.cfg" | grep -q ' nopersistence ' \
+  || err "recovery GRUB entry lacks explicit nopersistence"
+if grep 'crabby.recovery=1' "$DERIVE_TMP/isolinux/live.cfg" | grep -Eq '(^|[[:space:]])persistence|crabby\.smoke'; then
+  err "recovery isolinux label inherited persistence/smoke tokens from default"
+fi
+rm -rf "$DERIVE_TMP"
+DERIVE_TMP=$(mktemp -d)
+mkdir -p "$DERIVE_TMP/boot/grub" "$DERIVE_TMP/isolinux"
+printf '%s\n' 'menuentry "Debian GNU/Linux live" {' \
+  '  linux /live/vmlinuz boot=live components nopersistence crabby.recovery=0' \
+  '  initrd /live/initrd.img' '}' > "$DERIVE_TMP/boot/grub/grub.cfg"
+printf '%s\n' 'label live' '  kernel /live/vmlinuz' \
+  '  append boot=live components nopersistence crabby.recovery=0' \
+  > "$DERIVE_TMP/isolinux/live.cfg"
+(cd "$DERIVE_TMP" && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary" \
+  && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary")
+grep -q 'label crabby-persistent' "$DERIVE_TMP/isolinux/live.cfg" \
+  || err "default nopersistence blocked the persistent isolinux label"
+if grep 'persistence persistence-encryption=luks' "$DERIVE_TMP/boot/grub/grub.cfg" \
+    | grep -Eq 'nopersistence|crabby\.recovery'; then
+  err "persistent GRUB entry inherited nopersistence/recovery tokens"
+fi
+if grep 'persistence persistence-encryption=luks' "$DERIVE_TMP/isolinux/live.cfg" \
+    | grep -Eq 'nopersistence|crabby\.recovery'; then
+  err "persistent isolinux label inherited nopersistence/recovery tokens"
+fi
+[ "$(grep -c 'crabby.recovery=1' "$DERIVE_TMP/boot/grub/grub.cfg")" = "1" ] \
+  || err "recovery GRUB entry missing/duplicated over default crabby.recovery=0"
+if grep 'crabby.recovery=1' "$DERIVE_TMP/boot/grub/grub.cfg" | grep -q 'crabby.recovery=0'; then
+  err "recovery GRUB entry kept inherited crabby.recovery=0"
+fi
+rm -rf "$DERIVE_TMP"
+echo "grub hook: derived entries strip inherited mode tokens, nopersistence does not block opt-in"
 
 # --- boot smoke: gated, wired, never on the normal boot line ---
 grep -qx 'ConditionKernelCommandLine=crabby.smoke=1' \
