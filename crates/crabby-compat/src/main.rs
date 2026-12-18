@@ -13,8 +13,8 @@ use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::classify_failure;
 use crabby_compat::lifecycle::observed_state;
 use crabby_compat::prefix::{
-    inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix, PrefixArch, PrefixKind,
-    PrefixPlan,
+    execute_delete_prefix, inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix,
+    PrefixArch, PrefixKind, PrefixPlan,
 };
 use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
@@ -623,6 +623,60 @@ fn main() -> ExitCode {
                         last_used_unix: None,
                     };
                     return print_prefix_plan(plan_delete_prefix(&entry));
+                }
+                Some("delete") => {
+                    let Some(dir) = args.get(2) else {
+                        return usage();
+                    };
+                    let confirm = match &args[3..] {
+                        [] => None,
+                        [flag, name] if flag == "--confirm" => Some(name.clone()),
+                        _ => return usage(),
+                    };
+                    let path = PathBuf::from(dir);
+                    let got = inspect_prefix(&path);
+                    let entry = ManagedPrefix {
+                        id: "cli".into(),
+                        name: "cli".into(),
+                        path,
+                        kind: got.kind.unwrap_or(PrefixKind::Wine),
+                        arch: got.arch.unwrap_or(PrefixArch::Win64),
+                        runtime_id: None,
+                        created_unix: 0,
+                        last_used_unix: None,
+                    };
+                    let Some(confirm) = confirm else {
+                        // No confirmation: show the plan, delete nothing.
+                        let code = print_prefix_plan(plan_delete_prefix(&entry));
+                        if code == ExitCode::SUCCESS {
+                            let name = entry
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            println!("nothing deleted; re-run with --confirm {name} to delete");
+                        }
+                        return code;
+                    };
+                    return match execute_delete_prefix(&entry, &confirm) {
+                        Ok(r) => {
+                            println!(
+                                "deleted {}: {} files, {} dirs, {} symlinks, {} bytes",
+                                r.path.display(),
+                                r.files_removed,
+                                r.dirs_removed,
+                                r.symlinks_removed,
+                                r.bytes_removed
+                            );
+                            ExitCode::SUCCESS
+                        }
+                        Err(errs) => {
+                            for e in errs {
+                                eprintln!("refused: {e}");
+                            }
+                            ExitCode::from(1)
+                        }
+                    };
                 }
                 Some("inspect") => {}
                 _ => return usage(),
