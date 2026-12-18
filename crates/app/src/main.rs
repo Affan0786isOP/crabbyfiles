@@ -96,6 +96,8 @@ fn attach_parent_console_if_cli() {
 fn attach_parent_console_if_cli() {}
 
 use crabby_core::ops;
+use crabby_core::thumb_cache::{PendingThumbs, ThumbCache, ThumbKey};
+use crabby_core::viewport::Viewport;
 use crabby_core::{
     format_size, list_directory, places, sort_entries, spawn_loader, Entry, LoadEvent, Loader,
     Place, SortKey,
@@ -639,7 +641,7 @@ pub(crate) enum ThumbJob {
 }
 
 pub(crate) enum ThumbResult {
-    Film(PathBuf, Option<render::Image>),
+    Film(ThumbKey, Option<render::Image>),
     Gallery(PathBuf, Option<render::Image>),
     Preview(Box<PreviewData>),
 }
@@ -662,8 +664,12 @@ fn spawn_thumb_workers() -> (
             let Ok(job) = job else { return };
             let result = match job {
                 ThumbJob::Film(entry) => {
+                    // Key captures size+mtime at request time: if the
+                    // file is edited mid-decode the result is cached
+                    // under the stale key and never served as current.
+                    let key = ThumbKey::for_entry(&entry, 180, 140);
                     let img = views::load_image_thumb(&entry, 180, 140);
-                    ThumbResult::Film(entry.path, img)
+                    ThumbResult::Film(key, img)
                 }
                 ThumbJob::Gallery(entry) => {
                     let img = views::load_image_thumb(&entry, 1600, 1100);
@@ -694,12 +700,17 @@ struct App {
     show_hidden: bool,
     view: ViewMode,
     columns: Vec<Column>,
-    film_thumbs: RefCell<HashMap<PathBuf, Option<render::Image>>>,
+    /// Byte-bounded LRU thumbnail cache (core thumb_cache), keyed by
+    /// path+size+mtime+target box. Replaces the old path-only map
+    /// that cleared every thumbnail past 256 entries (grid flicker,
+    /// stale thumbs after edits).
+    film_thumbs: RefCell<ThumbCache<render::Image>>,
     gallery_image: RefCell<Option<(PathBuf, Option<render::Image>)>>,
     thumb_tx: std::sync::mpsc::Sender<ThumbJob>,
     thumb_rx: std::sync::mpsc::Receiver<ThumbResult>,
-    /// Filmstrip paths with a decode in flight.
-    thumb_pending: RefCell<HashSet<PathBuf>>,
+    /// Thumbnail keys with a decode in flight, bounded so fast
+    /// scrolling a huge folder cannot enqueue unbounded jobs.
+    thumb_pending: RefCell<PendingThumbs>,
     gallery_pending: RefCell<Option<PathBuf>>,
     preview_pending: RefCell<Option<PathBuf>>,
     terminal: TerminalPane,
@@ -836,11 +847,11 @@ impl App {
             show_hidden: settings.show_hidden,
             view: settings.view,
             columns: Vec::new(),
-            film_thumbs: RefCell::new(HashMap::new()),
+            film_thumbs: RefCell::new(ThumbCache::with_defaults()),
             gallery_image: RefCell::new(None),
             thumb_tx,
             thumb_rx,
-            thumb_pending: RefCell::new(HashSet::new()),
+            thumb_pending: RefCell::new(PendingThumbs::with_defaults()),
             gallery_pending: RefCell::new(None),
             preview_pending: RefCell::new(None),
             terminal: TerminalPane::new(),
@@ -1077,6 +1088,33 @@ impl App {
         }
     }
 
+    /// Thumbnail for `entry` at the grid/filmstrip target box,
+    /// enqueueing a bounded background decode on a cache miss.
+    /// The closure runs with the decoded image (or `None` for
+    /// non-images, undecodable files, and decodes still in
+    /// flight) while the cache borrow is held, so no pixel copy
+    /// is made on the paint path. A hit refreshes LRU order.
+    pub(crate) fn with_thumb<R>(
+        &self,
+        entry: &Entry,
+        f: impl FnOnce(Option<&render::Image>) -> R,
+    ) -> R {
+        if entry.is_dir || !views::is_image_ext(&entry.extension) {
+            return f(None);
+        }
+        let key = ThumbKey::for_entry(entry, 180, 140);
+        {
+            let mut thumbs = self.film_thumbs.borrow_mut();
+            if let Some(hit) = thumbs.get(&key) {
+                return f(hit.as_ref());
+            }
+        }
+        if self.thumb_pending.borrow_mut().try_begin(key) {
+            let _ = self.thumb_tx.send(ThumbJob::Film(entry.clone()));
+        }
+        f(None)
+    }
+
     /// Drain finished thumbnail/preview decodes. Returns true when
     /// anything landed (caller redraws). Stale preview/gallery
     /// results for a selection that has moved on are dropped.
@@ -1084,13 +1122,20 @@ impl App {
         let mut changed = false;
         while let Ok(result) = self.thumb_rx.try_recv() {
             match result {
-                ThumbResult::Film(path, img) => {
-                    self.thumb_pending.borrow_mut().remove(&path);
+                ThumbResult::Film(key, img) => {
+                    self.thumb_pending.borrow_mut().finish(&key);
                     let mut thumbs = self.film_thumbs.borrow_mut();
-                    if thumbs.len() > 256 {
-                        thumbs.clear();
+                    match img {
+                        Some(img) => {
+                            let bytes = img.pixels.len().saturating_mul(4);
+                            thumbs.insert(key, img, bytes);
+                        }
+                        // Negative entry: undecodable files are not
+                        // re-decoded on every frame while scrolling.
+                        None => {
+                            thumbs.insert_negative(key);
+                        }
                     }
-                    thumbs.insert(path, img);
                     changed = true;
                 }
                 ThumbResult::Gallery(path, img) => {
@@ -2618,13 +2663,16 @@ impl App {
         let rtl = i18n::is_rtl();
         let list_x = self.content_left(self.win_w);
         let list_w = w - list_x;
-        let first = (tab.scroll / self.row_h()).floor().max(0.0) as usize;
-        let visible = (content_h / self.row_h()).ceil() as usize + 1;
-        for vi in first..(first + visible).min(tab.visible.len()) {
+        // Huge-folder virtualization (core viewport): paint only
+        // the intersecting rows plus overscan, O(visible) at any
+        // folder size, with the scroll clamped to legal range.
+        let window =
+            Viewport::new(tab.visible.len(), 1, self.row_h(), content_h).visible_window(tab.scroll);
+        for vi in window.items {
             let Some(entry) = self.visible_entry(vi) else {
                 continue;
             };
-            let y = top + vi as f32 * self.row_h() - tab.scroll;
+            let y = top + vi as f32 * self.row_h() - window.scroll;
             let row = Rect::new(list_x + 6.0, y + 2.0, list_w - 12.0, self.row_h() - 4.0);
             if tab.selected.contains(&entry.path) {
                 p.rounded_rect(row, 6.0, t.surface_selected);
@@ -2728,17 +2776,26 @@ impl App {
         }
         let list_x = self.content_left(self.win_w);
         let cols = grid_cols(w - list_x);
-        let first_row = (tab.scroll / self.cell_h()).floor().max(0.0) as usize;
-        let rows = (content_h / self.cell_h()).ceil() as usize + 1;
-        for row in first_row..first_row + rows {
-            for col in 0..cols {
-                let vi = row * cols + col;
+        // Grid content starts 10px below the top edge; fold that
+        // into the viewport height so the window covers every
+        // intersecting cell plus overscan, bounded at 100k items.
+        let window = Viewport::new(
+            tab.visible.len(),
+            cols,
+            self.cell_h(),
+            (content_h - 10.0).max(0.0),
+        )
+        .visible_window(tab.scroll);
+        for vi in window.items {
+            {
+                let row = vi / cols;
+                let col = vi % cols;
                 let Some(entry) = self.visible_entry(vi) else {
                     continue;
                 };
                 let vis_col = if i18n::is_rtl() { cols - 1 - col } else { col };
                 let x = list_x + 12.0 + vis_col as f32 * CELL_W;
-                let y = top + 10.0 + row as f32 * self.cell_h() - tab.scroll;
+                let y = top + 10.0 + row as f32 * self.cell_h() - window.scroll;
                 let cell = Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0);
                 if tab.selected.contains(&entry.path) {
                     p.rounded_rect(cell, 10.0, t.surface_selected);
@@ -2751,7 +2808,8 @@ impl App {
                         cell.contains(self.hover),
                     );
                 }
-                // Real thumbnails in grid view (image/PDF first page),
+                // Real thumbnails in grid view (images; PDF first-page
+                // thumbnails are not decoded here),
                 // decoded on the same worker pool + cache as the
                 // gallery filmstrip; only visible cells enqueue work
                 // and undecodable files keep the negative cache entry
@@ -2759,16 +2817,9 @@ impl App {
                 // else keeps the kind icon, centered in the same area
                 // so rows do not jump as thumbnails land.
                 let thumb_rect = views::grid_thumb_rect(cell, self.cell_h());
-                let mut drew_thumb = false;
-                if !entry.is_dir && views::is_image_ext(&entry.extension) {
-                    if !self.film_thumbs.borrow().contains_key(&entry.path) {
-                        let mut pending = self.thumb_pending.borrow_mut();
-                        if pending.insert(entry.path.clone()) {
-                            let _ = self.thumb_tx.send(ThumbJob::Film(entry.clone()));
-                        }
-                    }
-                    let thumbs = self.film_thumbs.borrow();
-                    if let Some(img) = thumbs.get(&entry.path).and_then(|t| t.as_ref()) {
+                let drew_thumb = {
+                    self.with_thumb(entry, |img| {
+                        let Some(img) = img else { return false };
                         p.rounded_rect(thumb_rect, 6.0, t.surface_hover);
                         let scale = (thumb_rect.width() / img.width as f32)
                             .min(thumb_rect.height() / img.height as f32)
@@ -2784,9 +2835,9 @@ impl App {
                             dh,
                         );
                         p.border(thumb_rect, 6.0, 1.0, t.border);
-                        drew_thumb = true;
-                    }
-                }
+                        true
+                    })
+                };
                 if !drew_thumb {
                     let icon = thumb_rect.height().min(52.0);
                     icons::entry(

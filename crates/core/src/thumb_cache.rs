@@ -21,7 +21,7 @@
 //! Generic over the image type so core stays renderer-agnostic; the
 //! caller supplies each value's decoded byte cost on insert.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::entry::Entry;
@@ -236,6 +236,70 @@ impl<V> ThumbCache<V> {
     }
 }
 
+/// Maximum thumbnail decodes in flight at once. Scrolling fast
+/// through a 100k-image folder must not enqueue 100k jobs on the
+/// worker channel (unbounded memory + minutes of stale decoding);
+/// the paint path retries still-visible cells next frame, so a
+/// refused request is deferred, never lost.
+pub const DEFAULT_THUMB_MAX_PENDING: usize = 64;
+
+/// Bounded set of thumbnail keys with a decode in flight.
+/// Keyed by the full [`ThumbKey`], so an edited file (new
+/// size/mtime) can be queued while its stale decode finishes, and
+/// that stale result lands under the old key where it can never
+/// be served for the new file state.
+#[derive(Debug)]
+pub struct PendingThumbs {
+    keys: HashSet<ThumbKey>,
+    cap: usize,
+}
+
+impl PendingThumbs {
+    pub fn new(cap: usize) -> Self {
+        PendingThumbs {
+            keys: HashSet::new(),
+            cap: cap.max(1),
+        }
+    }
+    pub fn with_defaults() -> Self {
+        Self::new(DEFAULT_THUMB_MAX_PENDING)
+    }
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+    pub fn contains(&self, key: &ThumbKey) -> bool {
+        self.keys.contains(key)
+    }
+    /// Reserve a decode slot. False when already in flight or the
+    /// cap is reached (caller retries on a later frame if the
+    /// cell is still visible).
+    pub fn try_begin(&mut self, key: ThumbKey) -> bool {
+        if self.keys.contains(&key) || self.keys.len() >= self.cap {
+            return false;
+        }
+        self.keys.insert(key)
+    }
+    /// Release the slot when the worker result lands.
+    pub fn finish(&mut self, key: &ThumbKey) -> bool {
+        self.keys.remove(key)
+    }
+    pub fn clear(&mut self) {
+        self.keys.clear();
+    }
+}
+
+impl Default for PendingThumbs {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +406,40 @@ mod tests {
         }
         assert!(c.bytes() <= DEFAULT_THUMB_BUDGET_BYTES);
         assert!(c.len() <= DEFAULT_THUMB_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn pending_is_bounded_deduped_and_frees_slots() {
+        let mut pending = PendingThumbs::new(3);
+        assert!(pending.try_begin(key(1)));
+        assert!(!pending.try_begin(key(1)), "duplicate decode refused");
+        assert!(pending.try_begin(key(2)));
+        assert!(pending.try_begin(key(3)));
+        assert!(
+            !pending.try_begin(key(4)),
+            "cap refuses, paint retries later"
+        );
+        assert_eq!(pending.len(), 3);
+        assert!(pending.finish(&key(2)));
+        assert!(!pending.finish(&key(2)), "double finish is a no-op");
+        assert!(pending.try_begin(key(4)), "freed slot is reusable");
+        // Edited file = different key, may queue beside the stale one.
+        let edited = ThumbKey::new(PathBuf::from("/photos/1.jpg"), 2000, 99, 180, 140);
+        pending.finish(&key(3));
+        assert!(pending.try_begin(edited));
+        assert!(pending.contains(&key(1)));
+    }
+
+    #[test]
+    fn pending_cap_holds_under_huge_folder_churn() {
+        let mut pending = PendingThumbs::with_defaults();
+        let mut accepted = 0usize;
+        for n in 0..100_000u64 {
+            if pending.try_begin(key(n)) {
+                accepted += 1;
+            }
+            assert!(pending.len() <= DEFAULT_THUMB_MAX_PENDING);
+        }
+        assert_eq!(accepted, DEFAULT_THUMB_MAX_PENDING);
     }
 }

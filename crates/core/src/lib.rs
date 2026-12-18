@@ -251,7 +251,7 @@ pub use update::{
 };
 
 pub use thumb_cache::{
-    ThumbCache, ThumbCacheStats, ThumbKey, DEFAULT_THUMB_BUDGET_BYTES, DEFAULT_THUMB_MAX_ENTRIES,
-    NEGATIVE_ENTRY_BYTES,
+    PendingThumbs, ThumbCache, ThumbCacheStats, ThumbKey, DEFAULT_THUMB_BUDGET_BYTES,
+    DEFAULT_THUMB_MAX_ENTRIES, DEFAULT_THUMB_MAX_PENDING, NEGATIVE_ENTRY_BYTES,
 };
 pub use viewport::{Viewport, VisibleWindow};
