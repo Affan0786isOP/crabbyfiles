@@ -21,12 +21,15 @@
 //! hostile guest cannot smuggle terminal escapes into host logs
 //! or window titles. Clipboard payloads are raw bytes bounded by
 //! [`ClipboardPolicy`]; drag-and-drop carries file *names* only,
-//! never host paths. File-content transfer (kinds 12-17) is a
+//! never host paths. File-content transfer (kinds 12-18) is a
 //! separate negotiated capability: an offer names one base name,
-//! its exact size, and its SHA-256; the receiver accepts or
-//! aborts before any content flows, chunks arrive strictly in
-//! order, and the receiver confirms storage only after the size
-//! and digest verify — contents are never printed by
+//! its exact size, and its SHA-256; the receiver accepts (from
+//! offset 0), resumes from a retained prefix offset (kind 18,
+//! only under the separately negotiated `FILE_RESUME`
+//! capability), or aborts before any content flows, chunks
+//! arrive strictly in order from the accepted/resumed offset,
+//! and the receiver confirms storage only after the size and
+//! digest verify — contents are never printed by
 //! [`AgentMessage::describe`].
 
 use crate::vm::ClipboardPolicy;
@@ -61,7 +64,13 @@ pub mod caps {
     pub const DRAG_DROP: u32 = 1 << 2;
     pub const HEARTBEAT: u32 = 1 << 3;
     pub const FILE_TRANSFER: u32 = 1 << 4;
-    pub const KNOWN: u32 = WINDOWS | CLIPBOARD | DRAG_DROP | HEARTBEAT | FILE_TRANSFER;
+    /// Receiver may answer an offer with `FileResume` (kind 18)
+    /// instead of `FileAccept`, continuing from a retained
+    /// prefix. Negotiated separately so a peer that cannot seek
+    /// its sender never has to.
+    pub const FILE_RESUME: u32 = 1 << 5;
+    pub const KNOWN: u32 =
+        WINDOWS | CLIPBOARD | DRAG_DROP | HEARTBEAT | FILE_TRANSFER | FILE_RESUME;
 }
 
 /// Receiver-side file-transfer policy, mirroring
@@ -219,13 +228,29 @@ pub enum AgentMessage {
         size: u64,
         sha256: [u8; 32],
     },
-    /// Receiver -> sender: the offer is accepted, send chunks.
+    /// Receiver -> sender: the offer is accepted, send chunks
+    /// from offset 0.
     FileAccept {
         transfer_id: u32,
     },
+    /// Receiver -> sender: the offer is accepted and the
+    /// receiver already holds the first `offset` bytes as a
+    /// retained partial (see `file_transfer.rs`); send chunks
+    /// starting at `offset`. Only valid when `FILE_RESUME` was
+    /// negotiated, in place of [`AgentMessage::FileAccept`]
+    /// (never after it), with `1 <= offset <= size` — offset 0
+    /// is `FileAccept`'s job, and `offset == size` means the
+    /// sender answers with `FileComplete` and no chunks. The
+    /// retained prefix is still covered by the offer's digest
+    /// check at complete time; resume never skips verification.
+    FileResume {
+        transfer_id: u32,
+        offset: u64,
+    },
     /// Sender -> receiver: the next bytes, strictly in order.
-    /// `offset` must equal the bytes already received; there
-    /// is no seeking or retransmission in this protocol.
+    /// `offset` must equal the bytes already received (the
+    /// resume offset plus chunks since); there is no seeking
+    /// or retransmission beyond the one resume point.
     FileChunk {
         transfer_id: u32,
         offset: u64,
@@ -273,6 +298,7 @@ impl AgentMessage {
             Self::FileComplete { .. } => 15,
             Self::FileAbort { .. } => 16,
             Self::FileStored { .. } => 17,
+            Self::FileResume { .. } => 18,
         }
     }
 
@@ -342,6 +368,10 @@ impl AgentMessage {
                 sha256[3]
             ),
             Self::FileAccept { transfer_id } => format!("file-accept id={transfer_id}"),
+            Self::FileResume {
+                transfer_id,
+                offset,
+            } => format!("file-resume id={transfer_id} offset={offset}"),
             // Chunk contents are never described, only counted.
             Self::FileChunk {
                 transfer_id,
@@ -528,6 +558,20 @@ fn check_chunk(offset: u64, len: usize) -> Result<(), String> {
     }
 }
 
+/// Structural resume rule shared by encode and decode: the
+/// offset is `1..=`[`MAX_FILE_BYTES`]. Offset 0 is refused
+/// (that is `FileAccept`'s job, so a resume frame always
+/// asserts a real retained prefix), and the session validators
+/// additionally require `offset <=` the offered size.
+fn check_resume_offset(offset: u64) -> Result<(), String> {
+    if offset == 0 || offset > MAX_FILE_BYTES {
+        return Err(format!(
+            "file resume offset {offset} outside the 1..={MAX_FILE_BYTES} rule"
+        ));
+    }
+    Ok(())
+}
+
 fn put_str(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(&(value.len() as u16).to_le_bytes());
     out.extend_from_slice(value.as_bytes());
@@ -627,6 +671,14 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
         | AgentMessage::FileComplete { transfer_id }
         | AgentMessage::FileStored { transfer_id } => {
             body.extend_from_slice(&transfer_id.to_le_bytes());
+        }
+        AgentMessage::FileResume {
+            transfer_id,
+            offset,
+        } => {
+            check_resume_offset(*offset)?;
+            body.extend_from_slice(&transfer_id.to_le_bytes());
+            body.extend_from_slice(&offset.to_le_bytes());
         }
         AgentMessage::FileChunk {
             transfer_id,
@@ -848,6 +900,15 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
         17 => AgentMessage::FileStored {
             transfer_id: r.u32()?,
         },
+        18 => {
+            let transfer_id = r.u32()?;
+            let offset = r.u64()?;
+            check_resume_offset(offset)?;
+            AgentMessage::FileResume {
+                transfer_id,
+                offset,
+            }
+        }
         other => return Err(format!("unknown message kind {other}")),
     };
     r.done()?;
@@ -951,6 +1012,35 @@ impl AgentSession {
             }
             Some(_) => Err(format!("file transfer {transfer_id} already accepted")),
             None => Err(format!("accept for unknown file transfer {transfer_id}")),
+        }
+    }
+
+    /// Host decision: resume a guest's file offer from a
+    /// retained prefix of `offset` bytes, instead of
+    /// [`AgentSession::accept_file_transfer`]. Requires the
+    /// negotiated `FILE_RESUME` capability and
+    /// `1 <= offset <=` the offered size; the expected next
+    /// chunk offset and the complete-requires-full-size check
+    /// both continue from `offset`. The driver sends the
+    /// `FileResume` frame itself.
+    pub fn resume_file_transfer(&mut self, transfer_id: u32, offset: u64) -> Result<(), String> {
+        self.require_cap(caps::FILE_TRANSFER, "file-resume")?;
+        self.require_cap(caps::FILE_RESUME, "file-resume")?;
+        check_resume_offset(offset)?;
+        match self.inbound_transfers.get_mut(&transfer_id) {
+            Some(state) if !state.accepted => {
+                if offset > state.size {
+                    return Err(format!(
+                        "file resume offset {offset} past transfer {transfer_id} size {}",
+                        state.size
+                    ));
+                }
+                state.accepted = true;
+                state.received = offset;
+                Ok(())
+            }
+            Some(_) => Err(format!("file transfer {transfer_id} already accepted")),
+            None => Err(format!("resume for unknown file transfer {transfer_id}")),
         }
     }
 
@@ -1086,8 +1176,8 @@ impl AgentSession {
     /// Validate one inbound (guest -> host) message, returning
     /// the ack to send for a hello. Host-originated kinds
     /// (`HelloAck`, host->guest clipboard) are refused inbound.
-    /// File-transfer replies (`FileAccept`/`FileStored`/
-    /// `FileAbort`) are validated against outbound transfers
+    /// File-transfer replies (`FileAccept`/`FileResume`/
+    /// `FileStored`/`FileAbort`) are validated against outbound transfers
     /// recorded with the `note_file_*` methods.
     pub fn accept(
         &mut self,
@@ -1259,6 +1349,42 @@ impl AgentSession {
                             None => {
                                 return Err(format!(
                                     "file-accept for unknown transfer {transfer_id}"
+                                ))
+                            }
+                        }
+                    }
+                    AgentMessage::FileResume {
+                        transfer_id,
+                        offset,
+                    } => {
+                        // Guest is the receiver, host the sender:
+                        // mirrors FileAccept against outbound
+                        // transfers, plus the FILE_RESUME cap and
+                        // the offset bound. `received` becomes the
+                        // bytes the guest already holds, so chunk
+                        // bookkeeping and complete continue from
+                        // there.
+                        self.require_cap(caps::FILE_TRANSFER, "file-resume")?;
+                        self.require_cap(caps::FILE_RESUME, "file-resume")?;
+                        check_resume_offset(*offset)?;
+                        match self.outbound_transfers.get_mut(transfer_id) {
+                            Some(state) if !state.accepted => {
+                                if *offset > state.size {
+                                    return Err(format!(
+                                        "file resume offset {offset} past transfer \
+                                         {transfer_id} size {}",
+                                        state.size
+                                    ));
+                                }
+                                state.accepted = true;
+                                state.received = *offset;
+                            }
+                            Some(_) => {
+                                return Err(format!("file transfer {transfer_id} already accepted"))
+                            }
+                            None => {
+                                return Err(format!(
+                                    "file-resume for unknown transfer {transfer_id}"
                                 ))
                             }
                         }
@@ -1439,6 +1565,10 @@ mod tests {
                 reason: "inbox full".into(),
             },
             AgentMessage::FileStored { transfer_id: 9 },
+            AgentMessage::FileResume {
+                transfer_id: 9,
+                offset: 3,
+            },
         ];
         let mut stream = Vec::new();
         for msg in &messages {
@@ -1996,5 +2126,163 @@ mod tests {
             )
             .unwrap();
         assert_eq!(session.active_transfers(), 0);
+    }
+
+    #[test]
+    fn file_resume_codec_round_trip_and_refusals() {
+        let msg = AgentMessage::FileResume {
+            transfer_id: 9,
+            offset: 3,
+        };
+        let frame = encode_message(&msg).unwrap();
+        assert_eq!(frame[4], 18, "file-resume is kind 18");
+        assert_eq!(msg.describe(), "file-resume id=9 offset=3");
+        assert_eq!(decode_frame(&frame).unwrap().0, msg);
+        // Offset == the protocol cap encodes; 0 and past-cap
+        // refuse on encode (0 is FileAccept's job).
+        assert!(encode_message(&AgentMessage::FileResume {
+            transfer_id: 9,
+            offset: MAX_FILE_BYTES,
+        })
+        .is_ok());
+        for bad in [0, MAX_FILE_BYTES + 1] {
+            assert!(encode_message(&AgentMessage::FileResume {
+                transfer_id: 9,
+                offset: bad,
+            })
+            .is_err());
+            // Hostile wire form refused on decode too.
+            let mut body = vec![18u8];
+            body.extend_from_slice(&9u32.to_le_bytes());
+            body.extend_from_slice(&bad.to_le_bytes());
+            let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+            frame.extend_from_slice(&body);
+            assert!(decode_frame(&frame).is_err(), "offset {bad}");
+        }
+        // Trailing and short bodies refused like siblings.
+        let mut body = vec![18u8];
+        body.extend_from_slice(&9u32.to_le_bytes());
+        body.extend_from_slice(&3u64.to_le_bytes());
+        body.push(0);
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        assert!(decode_frame(&frame).unwrap_err().contains("trailing"));
+        let frame = encode_message(&msg).unwrap();
+        assert!(decode_frame(&frame[..frame.len() - 1]).is_err());
+    }
+
+    fn resume_session(caps: u32) -> AgentSession {
+        let mut session = AgentSession::new();
+        session
+            .accept(&hello(caps), &policy(), &FileTransferPolicy::permissive())
+            .unwrap();
+        session
+    }
+
+    #[test]
+    fn session_file_resume_host_receiver() {
+        let pol = policy();
+        let files = FileTransferPolicy::permissive();
+        // Without FILE_RESUME negotiated, resume is refused and
+        // plain accept still works.
+        let mut session = resume_session(caps::FILE_TRANSFER);
+        session.accept(&offer(1, 5), &pol, &files).unwrap();
+        assert!(session
+            .resume_file_transfer(1, 3)
+            .unwrap_err()
+            .contains("not negotiated"));
+        session.accept_file_transfer(1).unwrap();
+
+        let mut session = resume_session(caps::FILE_TRANSFER | caps::FILE_RESUME);
+        // Unknown id, offset 0, and offset past size refused;
+        // the offer survives each refusal.
+        assert!(session.resume_file_transfer(99, 1).is_err());
+        session.accept(&offer(1, 5), &pol, &files).unwrap();
+        assert!(session.resume_file_transfer(1, 0).is_err());
+        assert!(session.resume_file_transfer(1, 6).is_err());
+        session.resume_file_transfer(1, 3).unwrap();
+        // Duplicate resume / accept after resume refused.
+        assert!(session.resume_file_transfer(1, 3).is_err());
+        assert!(session.accept_file_transfer(1).is_err());
+        let chunk = |offset: u64, data: &[u8]| AgentMessage::FileChunk {
+            transfer_id: 1,
+            offset,
+            data: data.to_vec(),
+        };
+        // Chunks continue from the resume offset, not 0.
+        assert!(session.accept(&chunk(0, b"hel"), &pol, &files).is_err());
+        // Complete short of the full size refused.
+        assert!(session
+            .accept(&AgentMessage::FileComplete { transfer_id: 1 }, &pol, &files)
+            .is_err());
+        session.accept(&chunk(3, b"lo"), &pol, &files).unwrap();
+        session
+            .accept(&AgentMessage::FileComplete { transfer_id: 1 }, &pol, &files)
+            .unwrap();
+        assert_eq!(session.active_transfers(), 0);
+        // Resume at exactly size: complete with no chunks.
+        session.accept(&offer(2, 5), &pol, &files).unwrap();
+        session.resume_file_transfer(2, 5).unwrap();
+        session
+            .accept(&AgentMessage::FileComplete { transfer_id: 2 }, &pol, &files)
+            .unwrap();
+        // Resume after plain accept refused.
+        session.accept(&offer(3, 5), &pol, &files).unwrap();
+        session.accept_file_transfer(3).unwrap();
+        assert!(session.resume_file_transfer(3, 2).is_err());
+    }
+
+    #[test]
+    fn session_file_resume_guest_receiver() {
+        let pol = policy();
+        let files = FileTransferPolicy::permissive();
+        let resume = |id: u32, offset: u64| AgentMessage::FileResume {
+            transfer_id: id,
+            offset,
+        };
+        // Without FILE_RESUME negotiated, an inbound resume is
+        // refused even for a live outbound offer.
+        let mut session = resume_session(caps::FILE_TRANSFER);
+        session.note_file_offer_sent(7, 5, &files).unwrap();
+        assert!(session
+            .accept(&resume(7, 2), &pol, &files)
+            .unwrap_err()
+            .contains("not negotiated"));
+
+        let mut session = resume_session(caps::FILE_TRANSFER | caps::FILE_RESUME);
+        // Unknown id refused; wrong direction (the id is an
+        // inbound offer, guest is the sender) refused and the
+        // inbound transfer is untouched.
+        assert!(session.accept(&resume(99, 1), &pol, &files).is_err());
+        session.accept(&offer(1, 5), &pol, &files).unwrap();
+        assert!(session.accept(&resume(1, 2), &pol, &files).is_err());
+        session.resume_file_transfer(1, 2).unwrap();
+        session.abort_file_transfer(1);
+        // Offset 0 and past size refused; offer survives.
+        session.note_file_offer_sent(7, 5, &files).unwrap();
+        assert!(session.accept(&resume(7, 0), &pol, &files).is_err());
+        assert!(session.accept(&resume(7, 6), &pol, &files).is_err());
+        session.accept(&resume(7, 2), &pol, &files).unwrap();
+        // Duplicate resume / accept after resume refused.
+        assert!(session.accept(&resume(7, 2), &pol, &files).is_err());
+        assert!(session
+            .accept(&AgentMessage::FileAccept { transfer_id: 7 }, &pol, &files)
+            .is_err());
+        // Complete before the suffix is sent refused; chunk
+        // bookkeeping continues from the resume offset.
+        assert!(session.note_file_complete_sent(7).is_err());
+        session.note_file_chunk_sent(7, 3).unwrap();
+        session.note_file_complete_sent(7).unwrap();
+        session
+            .accept(&AgentMessage::FileStored { transfer_id: 7 }, &pol, &files)
+            .unwrap();
+        assert_eq!(session.active_transfers(), 0);
+        // Resume at exactly size: complete with no chunks.
+        session.note_file_offer_sent(8, 5, &files).unwrap();
+        session.accept(&resume(8, 5), &pol, &files).unwrap();
+        session.note_file_complete_sent(8).unwrap();
+        session
+            .accept(&AgentMessage::FileStored { transfer_id: 8 }, &pol, &files)
+            .unwrap();
     }
 }

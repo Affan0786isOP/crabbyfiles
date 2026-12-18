@@ -104,7 +104,7 @@ external dependencies, no telemetry):
   `freeze`/`filter`/`filtercustom`/`filtercrit` records;
   .xlsx `<pane state="frozen">` + `<autoFilter>` incl.
   `<customFilters>` with hidden rows, imported back
-  (top-10/dynamic/colour reported not faked); .ods
+  plus Leap-18 top-10/colour/dynamic, below); .ods
   `table:database-ranges` conditions incl. match/not-match
   text tests exported/imported, and ODS freeze panes via
   `settings.xml` split config exported/imported (movable
@@ -112,8 +112,30 @@ external dependencies, no telemetry):
   Filter/Clear filter/Freeze buttons, criterion prompt,
   frozen-pane grid rendering with hidden rows removed and
   header filter markers. LibreOffice recalculation of the
-  ODS match conditions and split config is unverified;
-  top-10/dynamic/colour filters remain unmodelled).
+  ODS match conditions and split config is unverified).
+  Leap-18 top-10/colour/dynamic filters: top/bottom items
+  (1-500) and percent (1-100, rounds up, threshold ties
+  all shown, numeric only), fill/font colour incl.
+  no-fill/automatic, dynamic above/below-average (live
+  column average) and date kinds (today/yesterday/
+  tomorrow, this/last/next week Sun-Sat, month, quarter,
+  year, year-to-date, Q1-Q4, M1-M12) evaluated against an
+  explicit reference date (`dynamic:today@2026-12-18`;
+  the model has no clock, so nothing guesses "today") or
+  an imported file's Excel `val`/`maxVal` bounds, over
+  numeric serials and ISO text dates; prompt forms
+  `top:10`, `bottom:10%`, `colour:FF0000`,
+  `fontcolour:none`, `above-average`; own-format
+  `filtertop`/`filtercolour`/`filterdynamic` records;
+  .xlsx `<top10>`/`<colorFilter dxfId>` (+ `<dxfs>` in
+  styles)/`<dynamicFilter>` export and import; .ods
+  top/bottom values/percent conditions export/import,
+  while colour/dynamic have no ODF database-range
+  condition and are omitted from .ods (left unfiltered
+  there, never approximated). LibreOffice recalculation
+  of the ODS top conditions is unverified; dynamic
+  filters do not re-anchor to the current date on open
+  (re-apply with a new reference date).
 - **Slides**: decks of slides (Title / Title+Content /
   Two Column / Section / Blank layouts, applied from the
   inspector cards preserving title/body/notes/shapes), ordered shapes

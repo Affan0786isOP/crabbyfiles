@@ -34,14 +34,23 @@
 //! edits that preserve both (same blind spot `file_search`
 //! documents; a full rebuild covers it). The host half
 //! ([`IndexHost`]) arms the planner's `next_run_at` timer and
-//! polls a bounded directory-mtime signature as its watcher
-//! (pure Rust, no inotify/FSEvents dependency; labelled
-//! polling, never claimed as OS notifications). No
-//! telemetry; the manifest contains only paths the user
-//! chose to index.
+//! watches roots with native inotify on Linux (the
+//! `crabby-core` watcher: pure-Rust FFI, no new dependency),
+//! recursively to a bounded depth/dir count, excluded
+//! subtrees unwatched. Where inotify is unavailable, fails
+//! (descriptor limits), or overflows, the host degrades to
+//! the bounded directory-mtime signature poll and the status
+//! line labels which mechanism is actually live, never
+//! claiming OS notifications it does not have. Windows and
+//! macOS stay on the polling path until their native
+//! backends land in `crabby-core`. No telemetry; the
+//! manifest contains only paths the user chose to index.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crabby_core::watch::{native_backend, WatchBackend, WatchEvent, WatchKind, Watcher};
 
 use crate::index_maintenance::{
     exclusion_for, plan_index_maintenance, MaintenanceConditions, MaintenancePlan,
@@ -556,8 +565,17 @@ pub fn query_manifests(roots: &[ManagedRoot], query: &str, limit: usize) -> Vec<
 
 // ---------- host: watcher + next_run_at arming ----------
 
-/// How often the host polls root signatures for changes.
+/// How often the host polls root signatures for changes on
+/// the polling fallback path (inotify hosts drain events on
+/// every tick instead).
 pub const WATCH_POLL_SECS: i64 = 5;
+/// Directory watches armed per host (all roots combined).
+/// Beyond this the host degrades to signature polling
+/// rather than holding unbounded kernel descriptors.
+pub const MAX_WATCH_DIRS: usize = 512;
+/// Watch recursion depth below each root, matching the
+/// signature fallback's reach.
+pub const WATCH_DEPTH: usize = 4;
 /// Quiet period after the last detected change before the
 /// maintenance run fires, so a burst of writes (an unzip, a
 /// build) coalesces into one run.
@@ -630,13 +648,87 @@ pub enum HostTick {
     },
 }
 
+/// Directories to watch under one root: the root plus
+/// subdirectories to [`WATCH_DEPTH`], symlinks never
+/// followed, excluded subtrees pruned (privacy: an excluded
+/// tree is not even watched). Bounded by the caller's
+/// remaining budget; `truncated` says the bound cut the set.
+pub fn collect_watch_dirs(
+    root: &Path,
+    exclusion_patterns: &[String],
+    budget: usize,
+) -> (Vec<PathBuf>, bool) {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut truncated = false;
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    while let Some((dir, rel, depth)) = stack.pop() {
+        if out.len() >= budget {
+            truncated = true;
+            break;
+        }
+        if !dir.is_dir() {
+            continue;
+        }
+        out.push(dir.clone());
+        if depth >= WATCH_DEPTH {
+            continue;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = read.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for child in children {
+            let Ok(ft) = child.file_type() else { continue };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let name = child.file_name().to_string_lossy().into_owned();
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if exclusion_for(exclusion_patterns, &child_rel).is_some() {
+                continue;
+            }
+            stack.push((child.path(), child_rel, depth + 1));
+        }
+    }
+    out.sort();
+    (out, truncated)
+}
+
+/// Which change-notification mechanism is actually live.
+/// The status line renders this verbatim; polling is never
+/// dressed up as OS notifications.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchMode {
+    Inotify { dirs: usize },
+    Polling { reason: String },
+}
+
+impl WatchMode {
+    pub fn is_native(&self) -> bool {
+        matches!(self, WatchMode::Inotify { .. })
+    }
+    pub fn label(&self) -> String {
+        match self {
+            WatchMode::Inotify { dirs } => format!("watching (inotify, {dirs} dirs)"),
+            WatchMode::Polling { reason } => format!("watching (polling: {reason})"),
+        }
+    }
+}
+
 /// The long-lived host the overlay/shell drives: managed
-/// roots + policy + the armed timer + watcher signatures.
+/// roots + policy + the armed timer + the watcher.
 /// `tick(now, conditions)` is the whole contract: call it
-/// on the UI loop's existing timeout, it polls signatures
-/// at most every [`WATCH_POLL_SECS`], runs maintenance when
-/// the armed time passes or a debounced change settles, and
-/// re-arms from the executed plan's `next_run_at`.
+/// on the UI loop's existing timeout; it drains inotify
+/// events (or polls signatures at most every
+/// [`WATCH_POLL_SECS`] on the fallback path), runs
+/// maintenance when the armed time passes or a debounced
+/// change settles, and re-arms from the executed plan's
+/// `next_run_at`.
 pub struct IndexHost {
     pub roots: Vec<ManagedRoot>,
     pub policy: MaintenancePolicy,
@@ -645,12 +737,15 @@ pub struct IndexHost {
     last_poll_at: i64,
     dirty_since: Option<i64>,
     pub last_summary: String,
+    watcher: Option<Watcher>,
+    watched: HashMap<PathBuf, i32>,
+    watch_mode: WatchMode,
 }
 
 impl IndexHost {
     pub fn new(roots: Vec<ManagedRoot>, policy: MaintenancePolicy) -> Self {
         let signatures = roots.iter().map(|r| root_signature(&r.root)).collect();
-        Self {
+        let mut host = Self {
             roots,
             policy,
             // Due immediately: the first tick plans against
@@ -660,7 +755,203 @@ impl IndexHost {
             last_poll_at: i64::MIN / 2,
             dirty_since: None,
             last_summary: "index host not run yet".into(),
+            watcher: None,
+            watched: HashMap::new(),
+            watch_mode: WatchMode::Polling {
+                reason: "not armed yet".into(),
+            },
+        };
+        host.arm_watcher();
+        host
+    }
+
+    pub fn watch_mode(&self) -> &WatchMode {
+        &self.watch_mode
+    }
+
+    /// Arm (or re-arm) native watching over every root.
+    /// All-or-nothing: a partial watch set would silently
+    /// miss changes, so any failure drops the whole host to
+    /// signature polling with the reason kept for the
+    /// status line.
+    fn arm_watcher(&mut self) {
+        self.watcher = None;
+        self.watched.clear();
+        if native_backend() != WatchBackend::NativeInotify {
+            self.watch_mode = WatchMode::Polling {
+                reason: native_backend().describe().into(),
+            };
+            return;
         }
+        let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for root in &self.roots {
+            let budget = MAX_WATCH_DIRS.saturating_sub(dirs.len());
+            let (found, truncated) =
+                collect_watch_dirs(&root.root, &self.policy.exclusion_patterns, budget);
+            if truncated {
+                self.watch_mode = WatchMode::Polling {
+                    reason: format!("more than {MAX_WATCH_DIRS} directories to watch"),
+                };
+                return;
+            }
+            dirs.extend(found);
+        }
+        if dirs.is_empty() {
+            self.watch_mode = WatchMode::Polling {
+                reason: "no root directory available to watch".into(),
+            };
+            return;
+        }
+        let mut watcher = match Watcher::new() {
+            Ok(w) => w,
+            Err(e) => {
+                self.watch_mode = WatchMode::Polling {
+                    reason: format!("inotify unavailable ({e})"),
+                };
+                return;
+            }
+        };
+        let mut watched: HashMap<PathBuf, i32> = HashMap::new();
+        for dir in &dirs {
+            match watcher.watch(dir.clone()) {
+                Ok(wd) => {
+                    watched.insert(dir.clone(), wd);
+                }
+                Err(e) => {
+                    self.watch_mode = WatchMode::Polling {
+                        reason: format!("inotify watch failed ({e})"),
+                    };
+                    return;
+                }
+            }
+        }
+        self.watch_mode = WatchMode::Inotify {
+            dirs: watched.len(),
+        };
+        self.watched = watched;
+        self.watcher = Some(watcher);
+    }
+
+    /// Is this event a change the index cares about?
+    /// Manifest writes (the host's own output, when the
+    /// state dir sits inside a root) and excluded paths
+    /// never dirty the index; opens and unknown kinds are
+    /// noise.
+    fn event_is_relevant(&self, ev: &WatchEvent) -> bool {
+        match ev.kind {
+            WatchKind::Opened | WatchKind::Other => return false,
+            _ => {}
+        }
+        for root in &self.roots {
+            if ev.path == root.manifest_path
+                || ev.path == root.manifest_path.with_extension("manifest.tmp")
+            {
+                return false;
+            }
+            if let Ok(rel) = ev.path.strip_prefix(&root.root) {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if !rel.is_empty() && exclusion_for(&self.policy.exclusion_patterns, &rel).is_some()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Drain pending inotify events. Returns true when a
+    /// relevant change arrived. New directories get watches
+    /// armed recursively so tomorrow's files are seen;
+    /// overflow or a drain error degrades the host to
+    /// polling (and counts as a change: events were lost,
+    /// so the next run must re-diff from disk).
+    fn drain_watcher(&mut self) -> bool {
+        let Some(watcher) = &mut self.watcher else {
+            return false;
+        };
+        let events = match watcher.poll(Duration::ZERO) {
+            Ok(events) => events,
+            Err(e) => {
+                self.watcher = None;
+                self.watched.clear();
+                self.watch_mode = WatchMode::Polling {
+                    reason: format!("inotify drain failed ({e})"),
+                };
+                self.refresh_signatures();
+                return true;
+            }
+        };
+        if events.iter().any(|e| e.kind == WatchKind::Overflow) {
+            self.watcher = None;
+            self.watched.clear();
+            self.watch_mode = WatchMode::Polling {
+                reason: "inotify queue overflowed; re-diffing from disk".into(),
+            };
+            self.refresh_signatures();
+            return true;
+        }
+        let mut changed = false;
+        let mut new_dirs: Vec<PathBuf> = Vec::new();
+        for ev in &events {
+            if !self.event_is_relevant(ev) {
+                continue;
+            }
+            changed = true;
+            if ev.is_dir
+                && matches!(ev.kind, WatchKind::Created | WatchKind::MovedTo)
+                && !self.watched.contains_key(&ev.path)
+            {
+                new_dirs.push(ev.path.clone());
+            }
+            if matches!(ev.kind, WatchKind::Deleted | WatchKind::SelfDeleted) {
+                self.watched.remove(&ev.path);
+            }
+        }
+        if changed {
+            if let WatchMode::Inotify { dirs } = &mut self.watch_mode {
+                *dirs = self.watched.len();
+            }
+        }
+        for dir in new_dirs {
+            let budget = MAX_WATCH_DIRS.saturating_sub(self.watched.len());
+            let (found, truncated) =
+                collect_watch_dirs(&dir, &self.policy.exclusion_patterns, budget);
+            if truncated {
+                self.watcher = None;
+                self.watched.clear();
+                self.watch_mode = WatchMode::Polling {
+                    reason: format!("more than {MAX_WATCH_DIRS} directories to watch"),
+                };
+                self.refresh_signatures();
+                return true;
+            }
+            let Some(watcher) = &mut self.watcher else {
+                break;
+            };
+            for d in found {
+                if self.watched.contains_key(&d) {
+                    continue;
+                }
+                match watcher.watch(d.clone()) {
+                    Ok(wd) => {
+                        self.watched.insert(d, wd);
+                    }
+                    Err(e) => {
+                        self.watcher = None;
+                        self.watched.clear();
+                        self.watch_mode = WatchMode::Polling {
+                            reason: format!("inotify watch failed ({e})"),
+                        };
+                        self.refresh_signatures();
+                        return true;
+                    }
+                }
+            }
+            if let WatchMode::Inotify { dirs } = &mut self.watch_mode {
+                *dirs = self.watched.len();
+            }
+        }
+        changed
     }
 
     pub fn next_run_at(&self) -> Option<i64> {
@@ -683,21 +974,32 @@ impl IndexHost {
     /// battery / disk facts; `now` must match
     /// `conditions.now`.
     pub fn tick(&mut self, now: i64, conditions: MaintenanceConditions) -> HostTick {
-        // Watcher poll (bounded cadence).
-        if now.saturating_sub(self.last_poll_at) >= WATCH_POLL_SECS {
+        // Change detection: drain inotify when armed (every
+        // tick; the UI loop's timeout bounds the rate), else
+        // poll signatures at a bounded cadence.
+        let changed = if self.watcher.is_some() {
+            self.drain_watcher()
+        } else if now.saturating_sub(self.last_poll_at) >= WATCH_POLL_SECS {
             self.last_poll_at = now;
             let fresh: Vec<Vec<(String, i64)>> =
                 self.roots.iter().map(|r| root_signature(&r.root)).collect();
             if fresh != self.signatures {
                 self.signatures = fresh;
-                if self.dirty_since.is_none() {
-                    self.dirty_since = Some(now);
-                    return HostTick::ChangeDetected {
-                        run_at: now + WATCH_DEBOUNCE_SECS,
-                    };
-                }
-                // Still changing: extend the quiet period.
-                self.dirty_since = Some(now);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            let first = self.dirty_since.is_none();
+            // Still changing extends the quiet period.
+            self.dirty_since = Some(now);
+            if first {
+                return HostTick::ChangeDetected {
+                    run_at: now + WATCH_DEBOUNCE_SECS,
+                };
             }
         }
         let change_due = self
@@ -719,6 +1021,13 @@ impl IndexHost {
         self.dirty_since = None;
         self.refresh_signatures();
         self.last_poll_at = now;
+        // Re-arm so directories created since the last run
+        // (or roots that appeared) are watched, and drain
+        // the events our own manifest writes just caused.
+        if self.watcher.is_some() {
+            self.arm_watcher();
+            let _ = self.drain_watcher();
+        }
         // Re-arm: the plan's next stale time when it has one,
         // else the stale cadence from now (floored so a
         // pathological policy cannot busy-loop the host).
@@ -734,8 +1043,9 @@ impl IndexHost {
         }
     }
 
-    /// Status line: armed time + watcher state, honestly
-    /// labelled as polling.
+    /// Status line: armed time + watcher state, labelled
+    /// with the mechanism actually live (inotify vs the
+    /// polling fallback and why).
     pub fn status_line(&self, now: i64) -> String {
         let armed = match self.arm_in_secs(now) {
             Some(0) => "due now".to_string(),
@@ -743,9 +1053,9 @@ impl IndexHost {
             None => "no run armed".to_string(),
         };
         let watch = if self.dirty() {
-            "change detected, debouncing"
+            "change detected, debouncing".to_string()
         } else {
-            "watching (polling)"
+            self.watch_mode.label()
         };
         format!(
             "Index: {} root(s), {armed}, {watch}. {}",
@@ -966,7 +1276,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(host.tick(1_010, cond), HostTick::Armed { .. }));
-        assert!(host.status_line(1_010).contains("polling"));
+        assert!(host.status_line(1_010).contains("watching ("));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1008,6 +1318,94 @@ mod tests {
         assert!(matches!(host.tick(due, cond(due)), HostTick::Ran { .. }));
         assert!(!host.dirty());
         assert!(host.roots[0].manifest.entries.contains_key("sub/b.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_watches_with_inotify_and_catches_edits() {
+        let dir = temp_root("inotify");
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        let state = temp_root("inotify-state");
+        let root = ManagedRoot::open(
+            "docs",
+            RootKind::Documents,
+            dir.clone(),
+            state.join("docs.manifest"),
+        );
+        let mut pol = MaintenancePolicy::default();
+        pol.exclusion_patterns = vec!["node_modules".into()];
+        let mut host = IndexHost::new(vec![root], pol);
+        assert!(
+            host.watch_mode().is_native(),
+            "expected inotify, got {:?}",
+            host.watch_mode()
+        );
+        assert!(host.status_line(0).contains("inotify"));
+        let cond = |now| MaintenanceConditions {
+            now,
+            ..Default::default()
+        };
+        assert!(matches!(
+            host.tick(3_000, cond(3_000)),
+            HostTick::Ran { .. }
+        ));
+        // Excluded subtree is not watched: writes there do
+        // not dirty the index.
+        std::fs::write(dir.join("node_modules/pkg/index.js"), "x").unwrap();
+        assert!(matches!(
+            host.tick(3_001, cond(3_001)),
+            HostTick::Armed { .. }
+        ));
+        assert!(!host.dirty());
+        // In-place content edit (directory mtime unmoved,
+        // the old signature's blind spot) is caught.
+        std::fs::write(dir.join("a.txt"), "one, edited longer").unwrap();
+        match host.tick(3_002, cond(3_002)) {
+            HostTick::ChangeDetected { run_at } => {
+                assert_eq!(run_at, 3_002 + WATCH_DEBOUNCE_SECS)
+            }
+            other => panic!("expected ChangeDetected, got {other:?}"),
+        }
+        let due = 3_002 + WATCH_DEBOUNCE_SECS + 1;
+        assert!(matches!(host.tick(due, cond(due)), HostTick::Ran { .. }));
+        // A brand-new nested directory gets watched, so a
+        // later file inside it is seen without a rescan.
+        std::fs::create_dir_all(dir.join("fresh/deep")).unwrap();
+        std::fs::write(dir.join("fresh/deep/b.txt"), "two").unwrap();
+        assert!(matches!(
+            host.tick(due + 1, cond(due + 1)),
+            HostTick::ChangeDetected { .. }
+        ));
+        let due2 = due + 1 + WATCH_DEBOUNCE_SECS + 1;
+        assert!(matches!(host.tick(due2, cond(due2)), HostTick::Ran { .. }));
+        assert!(host.roots[0]
+            .manifest
+            .entries
+            .contains_key("fresh/deep/b.txt"));
+        std::fs::write(dir.join("fresh/deep/c.txt"), "three").unwrap();
+        assert!(matches!(
+            host.tick(due2 + 1, cond(due2 + 1)),
+            HostTick::ChangeDetected { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_dirs_prune_exclusions_and_bound() {
+        let dir = temp_root("watchdirs");
+        std::fs::create_dir_all(dir.join("keep/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        let (dirs, truncated) = collect_watch_dirs(&dir, &["node_modules".into()], 512);
+        assert!(!truncated);
+        assert!(dirs.iter().any(|d| d.ends_with("keep/sub")));
+        assert!(!dirs
+            .iter()
+            .any(|d| d.to_string_lossy().contains("node_modules")));
+        let (dirs, truncated) = collect_watch_dirs(&dir, &[], 2);
+        assert!(truncated);
+        assert_eq!(dirs.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

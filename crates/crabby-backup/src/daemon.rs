@@ -25,6 +25,20 @@
 //! - One job's failure does not stop the others; every outcome
 //!   is reported per job.
 //! - Retention is never run implicitly, here or anywhere.
+//!
+//! Leap-18 adds the in-process loop ([`run_daemon_loop`]:
+//! reload the jobs file every tick, bounded ticks and/or a
+//! stop file, sleep sliced so the stop file is honoured
+//! promptly) and persisted per-job failure backoff
+//! (`daemon-state.txt` in the job dir): a job that keeps
+//! failing is retried after 5 min, 10 min, 20 min, ... capped
+//! at 6 h (plus a small deterministic per-job jitter), instead
+//! of hammering every tick. Success clears the state; a lock
+//! held by another run is not a failure and does not back
+//! off; a malformed state file fails that job closed rather
+//! than guessing. Manual `--run-job` ignores backoff. The
+//! loop is still not an installed OS service: a host starts
+//! it, and there is no signal handling beyond the stop file.
 
 use crate::planning::{assess_job, last_success_from_history, CatchUpPolicy, DueState};
 use crate::{load_history, run_backup, BackupError, BackupJob, Result, Retention, Schedule};
@@ -37,10 +51,22 @@ pub const DAEMON_GRACE_SECS: u64 = 3600;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobOutcome {
-    Ran { snapshot_id: String },
-    Skipped { state: DueState },
+    Ran {
+        snapshot_id: String,
+    },
+    Skipped {
+        state: DueState,
+    },
+    /// Due, but inside the persisted failure-backoff window
+    /// (Leap-18); `until_unix` is the earliest retry.
+    BackedOff {
+        until_unix: u64,
+        failures: u32,
+    },
     Locked,
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +82,14 @@ impl JobTickReport {
                 format!("{}: ran, snapshot {snapshot_id}", self.job_id)
             }
             JobOutcome::Skipped { state } => format!("{}: skipped ({state:?})", self.job_id),
+            JobOutcome::BackedOff {
+                until_unix,
+                failures,
+            } => format!(
+                "{}: backed off after {failures} failure(s), retry at {}",
+                self.job_id,
+                crate::format_unix(*until_unix)
+            ),
             JobOutcome::Locked => {
                 format!(
                     "{}: skipped (lock held; another run in progress?)",
@@ -65,6 +99,178 @@ impl JobTickReport {
             JobOutcome::Failed { error } => format!("{}: FAILED: {error}", self.job_id),
         }
     }
+}
+
+// ------------------------------------------------------- failure backoff
+
+/// First retry delay after a failure; doubles per
+/// consecutive failure up to [`MAX_BACKOFF_SECS`].
+pub const BASE_BACKOFF_SECS: u64 = 300;
+pub const MAX_BACKOFF_SECS: u64 = 6 * 3600;
+pub const DAEMON_STATE_NAME: &str = "daemon-state.txt";
+
+/// Persisted per-job daemon failure state (Leap-18).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DaemonJobState {
+    pub consecutive_failures: u32,
+    pub last_failure_unix: Option<u64>,
+    pub next_retry_unix: Option<u64>,
+    /// Last error, one line, bounded.
+    pub last_error: String,
+}
+
+/// Retry delay after `failures` consecutive failures of
+/// `job_id`: 300s doubling to a 6h cap, plus a deterministic
+/// 0..59s jitter from the job id so many jobs failing
+/// together do not retry in lockstep.
+pub fn backoff_secs(job_id: &str, failures: u32) -> u64 {
+    if failures == 0 {
+        return 0;
+    }
+    let shift = (failures - 1).min(20);
+    let base = BASE_BACKOFF_SECS
+        .saturating_mul(1u64 << shift)
+        .min(MAX_BACKOFF_SECS);
+    // FNV-1a over the id: stable across runs/processes.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in job_id.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    base + hash % 60
+}
+
+pub fn daemon_state_path(job: &BackupJob) -> PathBuf {
+    job.job_dir().join(DAEMON_STATE_NAME)
+}
+
+/// Load a job's daemon state. Missing file = clean state.
+/// A malformed file is an error (fail closed: the daemon
+/// must not guess whether a failing job may run).
+pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
+    let path = daemon_state_path(job);
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DaemonJobState::default()),
+        Err(e) => return Err(e.into()),
+    };
+    if text.len() > 64 * 1024 {
+        return crate::invalid(format!("{} is implausibly large", path.display()));
+    }
+    let mut state = DaemonJobState::default();
+    let mut seen_header = false;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if !seen_header {
+            if line != "crabby-backup-daemon-state v1" {
+                return crate::invalid(format!("{}: bad header {line:?}", path.display()));
+            }
+            seen_header = true;
+            continue;
+        }
+        let Some((key, value)) = line.split_once(' ') else {
+            return crate::invalid(format!("{}: bad line {line:?}", path.display()));
+        };
+        match key {
+            "failures" => {
+                state.consecutive_failures = value.parse().map_err(|_| {
+                    BackupError::Invalid(format!("{}: bad failures", path.display()))
+                })?
+            }
+            "last-failure" => {
+                state.last_failure_unix = Some(value.parse().map_err(|_| {
+                    BackupError::Invalid(format!("{}: bad last-failure", path.display()))
+                })?)
+            }
+            "next-retry" => {
+                state.next_retry_unix = Some(value.parse().map_err(|_| {
+                    BackupError::Invalid(format!("{}: bad next-retry", path.display()))
+                })?)
+            }
+            "error" => state.last_error = value.chars().take(512).collect(),
+            other => return crate::invalid(format!("{}: unknown key {other:?}", path.display())),
+        }
+    }
+    if !seen_header {
+        return crate::invalid(format!("{}: empty state file", path.display()));
+    }
+    Ok(state)
+}
+
+fn save_daemon_state(job: &BackupJob, state: &DaemonJobState) -> Result<()> {
+    let path = daemon_state_path(job);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let error: String = state
+        .last_error
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect();
+    let mut text = format!(
+        "crabby-backup-daemon-state v1\nfailures {}\n",
+        state.consecutive_failures
+    );
+    if let Some(t) = state.last_failure_unix {
+        text.push_str(&format!("last-failure {t}\n"));
+    }
+    if let Some(t) = state.next_retry_unix {
+        text.push_str(&format!("next-retry {t}\n"));
+    }
+    if !error.is_empty() {
+        text.push_str(&format!("error {error}\n"));
+    }
+    // Atomic replace via a unique sibling temp (same shape
+    // as save_jobs_file: create_new, never follow a planted
+    // symlink at a predictable path).
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..16 {
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp-{}-{n}", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut f) => {
+                let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
+                drop(f);
+                if let Err(e) = written {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+                match fs::rename(&tmp, &path) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        if path.is_file() {
+                            let _ = fs::remove_file(&path);
+                            if fs::rename(&tmp, &path).is_ok() {
+                                return Ok(());
+                            }
+                        }
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e.into());
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    crate::invalid(format!(
+        "could not create a temp file next to {}",
+        path.display()
+    ))
+}
+
+fn clear_daemon_state(job: &BackupJob) {
+    let _ = fs::remove_file(daemon_state_path(job));
 }
 
 /// One daemon tick over `jobs`. Pure decision + `run_backup`;
@@ -87,17 +293,64 @@ pub fn run_due_jobs(
                     },
                 };
             }
+            // Failure backoff (Leap-18): a due job inside its
+            // retry window waits, however overdue it is. A
+            // malformed state file fails closed.
+            let state = match load_daemon_state(job) {
+                Ok(state) => state,
+                Err(e) => {
+                    return JobTickReport {
+                        job_id: job.id.clone(),
+                        outcome: JobOutcome::Failed {
+                            error: format!("daemon state: {e}"),
+                        },
+                    }
+                }
+            };
+            if let Some(until) = state.next_retry_unix {
+                if now_unix < until && state.consecutive_failures > 0 {
+                    return JobTickReport {
+                        job_id: job.id.clone(),
+                        outcome: JobOutcome::BackedOff {
+                            until_unix: until,
+                            failures: state.consecutive_failures,
+                        },
+                    };
+                }
+            }
             // run_backup takes the shared per-job lock itself;
             // contention (another tick/host, or GC/restore/
             // retention of this job) is reported, not queued.
             let outcome = match run_backup(job, now_unix) {
-                Ok(report) => JobOutcome::Ran {
-                    snapshot_id: report.snapshot_id,
-                },
+                Ok(report) => {
+                    clear_daemon_state(job);
+                    JobOutcome::Ran {
+                        snapshot_id: report.snapshot_id,
+                    }
+                }
+                // Another run in progress is not a failure:
+                // no backoff is recorded.
                 Err(BackupError::Locked(_)) => JobOutcome::Locked,
-                Err(e) => JobOutcome::Failed {
-                    error: e.to_string(),
-                },
+                Err(e) => {
+                    let failures = state.consecutive_failures.saturating_add(1);
+                    let next = DaemonJobState {
+                        consecutive_failures: failures,
+                        last_failure_unix: Some(now_unix),
+                        next_retry_unix: Some(
+                            now_unix.saturating_add(backoff_secs(&job.id, failures)),
+                        ),
+                        last_error: e.to_string(),
+                    };
+                    // Persisting backoff must not mask the
+                    // original failure; note it in the error.
+                    let error = match save_daemon_state(job, &next) {
+                        Ok(()) => e.to_string(),
+                        Err(save_err) => {
+                            format!("{e} (also could not save daemon backoff state: {save_err})")
+                        }
+                    };
+                    JobOutcome::Failed { error }
+                }
             };
             JobTickReport {
                 job_id: job.id.clone(),
@@ -105,6 +358,125 @@ pub fn run_due_jobs(
             }
         })
         .collect()
+}
+
+// ------------------------------------------------------------ daemon loop
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonLoopConfig {
+    pub interval_secs: u64,
+    /// `None` = until the stop file appears (the CLI
+    /// requires one bound or the other).
+    pub max_ticks: Option<u64>,
+    pub stop_file: Option<PathBuf>,
+}
+
+impl Default for DaemonLoopConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: 60,
+            max_ticks: None,
+            stop_file: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DaemonLoopReport {
+    pub ticks: u64,
+    /// Ticks whose jobs file failed to load (the loop keeps
+    /// going: the operator may fix the file; no job ran on
+    /// those ticks, fail-closed per tick).
+    pub load_errors: u64,
+    pub jobs_ran: u64,
+    pub jobs_failed: u64,
+    pub jobs_backed_off: u64,
+    pub stopped_by_file: bool,
+}
+
+impl DaemonLoopReport {
+    pub fn label(&self) -> String {
+        format!(
+            "daemon loop: {} tick(s), {} ran, {} failed, {} backed off, {} load error(s){}",
+            self.ticks,
+            self.jobs_ran,
+            self.jobs_failed,
+            self.jobs_backed_off,
+            self.load_errors,
+            if self.stopped_by_file {
+                ", stopped by stop file"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// In-process daemon loop (Leap-18). Each tick reloads the
+/// jobs file (edits take effect without a restart; a
+/// malformed file runs nothing that tick), runs due jobs
+/// under the catch-up + backoff rules, then sleeps in
+/// 1-second slices so a stop file is honoured promptly.
+/// Clock and sleep are injected so tests run instantly with
+/// a fake clock; the CLI passes the real ones. This is
+/// still not an installed OS service and installs no signal
+/// handlers: a host starts it and stops it via the stop
+/// file (or by killing the process, which the per-job lock
+/// + backoff state already tolerate).
+pub fn run_daemon_loop(
+    jobs_path: &Path,
+    policy: CatchUpPolicy,
+    config: &DaemonLoopConfig,
+    clock: &mut dyn FnMut() -> u64,
+    sleep: &mut dyn FnMut(std::time::Duration),
+    on_tick: &mut dyn FnMut(u64, &std::result::Result<Vec<JobTickReport>, String>),
+) -> DaemonLoopReport {
+    let mut report = DaemonLoopReport::default();
+    let stop_present =
+        |config: &DaemonLoopConfig| config.stop_file.as_ref().is_some_and(|p| p.exists());
+    loop {
+        if stop_present(config) {
+            report.stopped_by_file = true;
+            break;
+        }
+        if config.max_ticks.is_some_and(|max| report.ticks >= max) {
+            break;
+        }
+        let now = clock();
+        let tick_result = match load_jobs_file(jobs_path) {
+            Ok(jobs) => Ok(run_due_jobs(&jobs, now, policy)),
+            Err(e) => Err(e.to_string()),
+        };
+        report.ticks += 1;
+        match &tick_result {
+            Ok(reports) => {
+                for r in reports {
+                    match r.outcome {
+                        JobOutcome::Ran { .. } => report.jobs_ran += 1,
+                        JobOutcome::Failed { .. } => report.jobs_failed += 1,
+                        JobOutcome::BackedOff { .. } => report.jobs_backed_off += 1,
+                        _ => {}
+                    }
+                }
+            }
+            Err(_) => report.load_errors += 1,
+        }
+        on_tick(report.ticks, &tick_result);
+        if config.max_ticks.is_some_and(|max| report.ticks >= max) {
+            break;
+        }
+        // Sleep until the next tick, sliced for the stop file.
+        let mut remaining = config.interval_secs.max(1);
+        while remaining > 0 {
+            if stop_present(config) {
+                report.stopped_by_file = true;
+                return report;
+            }
+            sleep(std::time::Duration::from_secs(1));
+            remaining -= 1;
+        }
+    }
+    report
 }
 
 // ------------------------------------------------------------ jobs file
@@ -115,7 +487,8 @@ pub fn run_due_jobs(
 //   name <free text>
 //   source <path>          (repeatable, at least one)
 //   destination <path>
-//   schedule manual|hourly|daily HH:MM|weekly <0-6> HH:MM
+//   schedule manual|hourly|daily HH:MM|weekly <0-6> HH:MM|
+//            monthly <1-31> HH:MM (clamped to month end)
 //   enabled true|false
 //   retention <keep_last> [keep_days]
 //   exclude <pattern>      (repeatable; path-aware glob, see
@@ -255,6 +628,14 @@ fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
                 minute,
             }
         }
+        ["monthly", d, t] => {
+            let (hour, minute) = hm(t)?;
+            Schedule::Monthly {
+                day: d.parse().map_err(|_| ())?,
+                hour,
+                minute,
+            }
+        }
         _ => return Err(()),
     };
     schedule.validate().map_err(|_| ())?;
@@ -325,6 +706,9 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
                 minute,
             } => {
                 format!("weekly {weekday} {hour:02}:{minute:02}")
+            }
+            Schedule::Monthly { day, hour, minute } => {
+                format!("monthly {day} {hour:02}:{minute:02}")
             }
         };
         out.push_str(&format!("schedule {schedule}\n"));
@@ -649,6 +1033,227 @@ enabled false
         save_jobs_file(&path, &jobs).unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
         assert_eq!(load_jobs_file(&path).unwrap(), jobs);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monthly_schedule_jobs_file_round_trip() {
+        let jobs = parse_jobs_file("job m\nsource /x\ndestination /y\nschedule monthly 31 02:30\n")
+            .unwrap();
+        assert_eq!(
+            jobs[0].schedule,
+            Schedule::Monthly {
+                day: 31,
+                hour: 2,
+                minute: 30
+            }
+        );
+        assert_eq!(
+            parse_jobs_file(&serialize_jobs_file(&jobs).unwrap()).unwrap(),
+            jobs
+        );
+        assert!(
+            parse_jobs_file("job m\nsource /x\ndestination /y\nschedule monthly 32 02:30\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn failure_backoff_persists_and_clears_on_success() {
+        let dir = temp_dir("backoff");
+        let missing = dir.join("no-such-source");
+        let dest = dir.join("dest");
+        let now = 1_797_379_200u64;
+        let job = BackupJob {
+            id: "flaky".into(),
+            name: "flaky".into(),
+            sources: vec![missing.clone()],
+            destination: dest.clone(),
+            schedule: Schedule::Hourly,
+            retention: Retention::default(),
+            enabled: true,
+            excludes: Vec::new(),
+        };
+        // Backoff shape: 5m doubling, capped, jitter < 60s.
+        assert_eq!(backoff_secs("flaky", 0), 0);
+        let b1 = backoff_secs("flaky", 1);
+        assert!((300..360).contains(&b1), "{b1}");
+        assert!(backoff_secs("flaky", 2) >= 600);
+        assert!(backoff_secs("flaky", 30) <= MAX_BACKOFF_SECS + 59);
+        assert_eq!(b1, backoff_secs("flaky", 1), "deterministic");
+        // First tick fails and persists state.
+        let reports = run_due_jobs(std::slice::from_ref(&job), now, CatchUpPolicy::RunOnceNow);
+        assert!(
+            matches!(reports[0].outcome, JobOutcome::Failed { .. }),
+            "{reports:?}"
+        );
+        let state = load_daemon_state(&job).unwrap();
+        assert_eq!(state.consecutive_failures, 1);
+        assert_eq!(state.next_retry_unix, Some(now + b1));
+        assert!(!state.last_error.is_empty());
+        // Inside the window: backed off, no run attempted
+        // even though the source now exists.
+        fs::create_dir_all(&missing).unwrap();
+        fs::write(missing.join("a.txt"), b"hello").unwrap();
+        let reports = run_due_jobs(
+            std::slice::from_ref(&job),
+            now + 60,
+            CatchUpPolicy::RunOnceNow,
+        );
+        assert_eq!(
+            reports[0].outcome,
+            JobOutcome::BackedOff {
+                until_unix: now + b1,
+                failures: 1
+            }
+        );
+        // After the window the job runs and state clears.
+        let reports = run_due_jobs(
+            std::slice::from_ref(&job),
+            now + b1 + 1,
+            CatchUpPolicy::RunOnceNow,
+        );
+        assert!(
+            matches!(reports[0].outcome, JobOutcome::Ran { .. }),
+            "{reports:?}"
+        );
+        assert_eq!(load_daemon_state(&job).unwrap(), DaemonJobState::default());
+        assert!(!daemon_state_path(&job).exists());
+        // Malformed state fails closed when due.
+        let job2 = BackupJob {
+            id: "other".into(),
+            schedule: Schedule::Hourly,
+            ..job.clone()
+        };
+        fs::create_dir_all(job2.job_dir()).unwrap();
+        fs::write(daemon_state_path(&job2), "garbage\n").unwrap();
+        let reports = run_due_jobs(
+            std::slice::from_ref(&job2),
+            now + 7200,
+            CatchUpPolicy::RunOnceNow,
+        );
+        assert!(
+            matches!(reports[0].outcome, JobOutcome::Failed { .. }),
+            "{reports:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_loop_reloads_bounds_and_stop_file() {
+        let dir = temp_dir("loop");
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"hello").unwrap();
+        let jobs_path = dir.join("jobs.txt");
+        let write_jobs = |enabled: bool| {
+            fs::write(
+                &jobs_path,
+                format!(
+                    "job docs\nsource {}\ndestination {}\nschedule hourly\nenabled {enabled}\n",
+                    src.display(),
+                    dir.join("dest").display()
+                ),
+            )
+            .unwrap();
+        };
+        write_jobs(true);
+        // Fake clock: sleep advances it.
+        let start = 1_797_379_200u64;
+        let now = std::cell::Cell::new(start);
+        let mut clock = || now.get();
+        let slept = std::cell::Cell::new(0u64);
+        let mut sleep = |d: std::time::Duration| {
+            now.set(now.get() + d.as_secs());
+            slept.set(slept.get() + d.as_secs());
+        };
+        let mut ticks_seen = Vec::new();
+        let mut on_tick = |tick: u64, result: &std::result::Result<Vec<JobTickReport>, String>| {
+            ticks_seen.push((tick, result.as_ref().ok().map(|r| r.len())));
+            if tick == 1 {
+                // Operator edits the jobs file mid-loop:
+                // disabling takes effect next tick.
+                write_jobs(false);
+            }
+        };
+        let config = DaemonLoopConfig {
+            interval_secs: 3600,
+            max_ticks: Some(3),
+            stop_file: None,
+        };
+        let report = run_daemon_loop(
+            &jobs_path,
+            CatchUpPolicy::RunOnceNow,
+            &config,
+            &mut clock,
+            &mut sleep,
+            &mut on_tick,
+        );
+        assert_eq!(report.ticks, 3);
+        assert_eq!(report.jobs_ran, 1, "ran once, then disabled by reload");
+        assert_eq!(report.load_errors, 0);
+        assert_eq!(slept.get(), 7200, "slept between ticks, not after last");
+        assert_eq!(ticks_seen.len(), 3);
+        // Malformed jobs file: tick runs nothing, loop goes on.
+        fs::write(&jobs_path, "job docs\nbogus 1\n").unwrap();
+        let mut clock2 = || start;
+        let mut sleep2 = |_: std::time::Duration| {};
+        let mut on_tick2 = |_: u64, _: &std::result::Result<Vec<JobTickReport>, String>| {};
+        let report = run_daemon_loop(
+            &jobs_path,
+            CatchUpPolicy::RunOnceNow,
+            &DaemonLoopConfig {
+                interval_secs: 1,
+                max_ticks: Some(2),
+                stop_file: None,
+            },
+            &mut clock2,
+            &mut sleep2,
+            &mut on_tick2,
+        );
+        assert_eq!(
+            (report.ticks, report.load_errors, report.jobs_ran),
+            (2, 2, 0)
+        );
+        // Stop file present from the start: zero ticks.
+        let stop = dir.join("stop");
+        fs::write(&stop, "").unwrap();
+        let report = run_daemon_loop(
+            &jobs_path,
+            CatchUpPolicy::RunOnceNow,
+            &DaemonLoopConfig {
+                interval_secs: 1,
+                max_ticks: None,
+                stop_file: Some(stop.clone()),
+            },
+            &mut clock2,
+            &mut sleep2,
+            &mut on_tick2,
+        );
+        assert_eq!(report.ticks, 0);
+        assert!(report.stopped_by_file);
+        // Stop file appearing during sleep ends the loop
+        // before the next tick.
+        fs::remove_file(&stop).unwrap();
+        write_jobs(false);
+        let stop2 = stop.clone();
+        let mut sleep3 = move |_: std::time::Duration| {
+            let _ = fs::write(&stop2, "");
+        };
+        let report = run_daemon_loop(
+            &jobs_path,
+            CatchUpPolicy::RunOnceNow,
+            &DaemonLoopConfig {
+                interval_secs: 3600,
+                max_ticks: None,
+                stop_file: Some(stop),
+            },
+            &mut clock2,
+            &mut sleep3,
+            &mut on_tick2,
+        );
+        assert_eq!(report.ticks, 1);
+        assert!(report.stopped_by_file);
         let _ = fs::remove_dir_all(&dir);
     }
 }

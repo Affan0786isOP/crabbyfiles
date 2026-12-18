@@ -37,8 +37,8 @@ use std::path::Path;
 use crabby_core::archive::{list_zip, read_zip_entry, ArchiveError, ZipEntry};
 
 use crate::sheet::{
-    format_number, AutoFilter, Cell, CellAddr, CellFormat, ColumnFilter, CustomCriterion, FilterOp,
-    NumFmt, Sheet,
+    format_number, AutoFilter, Cell, CellAddr, CellFormat, ColourFilter, ColumnFilter,
+    CustomCriterion, DynamicFilter, DynamicFilterKind, FilterOp, NumFmt, Sheet, TopFilter,
 };
 use crate::slides::{Deck, Layout, Shape, ShapeKind, Slide, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{
@@ -1663,6 +1663,10 @@ struct XlsxStyles {
     /// cellXfs entries resolved to Crabby cell formats, plus a
     /// flag for date/time number formats (serial conversion).
     formats: Vec<(CellFormat, bool)>,
+    /// Differential formats (`<dxfs>`) for colour filters:
+    /// (colour, is_font) per dxfId; `None` entries are dxfs
+    /// with no colour this model can use.
+    dxfs: Vec<Option<(Option<u32>, bool)>>,
 }
 
 fn builtin_num_fmt(id: i64) -> (NumFmt, bool) {
@@ -1729,6 +1733,7 @@ fn custom_num_fmt(code: &str) -> (NumFmt, bool) {
 fn xlsx_styles(pkg: &Package) -> Result<XlsxStyles> {
     let mut out = XlsxStyles {
         formats: Vec::new(),
+        dxfs: Vec::new(),
     };
     let Some(root) = pkg.xml("xl/styles.xml")? else {
         return Ok(out);
@@ -1797,6 +1802,46 @@ fn xlsx_styles(pkg: &Package) -> Result<XlsxStyles> {
                 },
                 is_date,
             ));
+        }
+    }
+    // Differential formats for colour filters (Leap-18):
+    // font colour, or fill bgColor/fgColor (Excel writes
+    // the colour-filter fill in bgColor).
+    if let Some(dxfs) = root.child("dxfs") {
+        for dxf in dxfs.children_named("dxf").take(10_000) {
+            let font_colour = dxf
+                .child("font")
+                .and_then(|f| f.child("color"))
+                .and_then(|c| c.attr("rgb"))
+                .and_then(parse_color);
+            let fill_colour = dxf
+                .child("fill")
+                .and_then(|f| f.child("patternFill"))
+                .and_then(|pf| pf.child("bgColor").or_else(|| pf.child("fgColor")))
+                .and_then(|c| c.attr("rgb"))
+                .and_then(parse_color);
+            out.dxfs.push(match (font_colour, fill_colour) {
+                (Some(c), _) => Some((Some(c), true)),
+                (None, Some(c)) => Some((Some(c), false)),
+                (None, None) => {
+                    // A dxf with an explicit no-fill pattern
+                    // or automatic font colour is the
+                    // "No Fill" colour filter.
+                    let no_fill = dxf
+                        .child("fill")
+                        .and_then(|f| f.child("patternFill"))
+                        .and_then(|pf| pf.attr("patternType"))
+                        == Some("none");
+                    let auto_font = dxf.child("font").and_then(|f| f.child("color")).is_some();
+                    if no_fill {
+                        Some((None, false))
+                    } else if auto_font {
+                        Some((None, true))
+                    } else {
+                        None
+                    }
+                }
+            });
         }
     }
     Ok(out)
@@ -2362,9 +2407,12 @@ fn xlsx_sheet(
             }
         }
     }
-    // AutoFilter: checkbox criteria and comparison/custom
-    // criteria (Leap-17); top10/dynamic/colour filters are
-    // reported, not faked.
+    // AutoFilter: checkbox criteria, comparison/custom
+    // criteria (Leap-17) and top10/dynamic/colour filters
+    // (Leap-18). Dynamic date kinds keep Excel's computed
+    // val/maxVal bounds (the model has no clock to
+    // re-anchor "today" with); unknown forms are reported,
+    // not faked.
     if let Some(af) = root.child("autoFilter") {
         let range = af.attr("ref").and_then(|r| {
             let (a, b) = r.split_once(':')?;
@@ -2384,11 +2432,77 @@ fn xlsx_sheet(
                     unsupported = true;
                     continue;
                 };
-                if fc.child("top10").is_some()
-                    || fc.child("dynamicFilter").is_some()
-                    || fc.child("colorFilter").is_some()
-                {
-                    unsupported = true;
+                if let Some(top10) = fc.child("top10") {
+                    let count = top10
+                        .attr("val")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v >= 1.0)
+                        .map(|v| v as u32);
+                    let percent = matches!(top10.attr("percent"), Some("1") | Some("true"));
+                    let bottom = matches!(top10.attr("top"), Some("0") | Some("false"));
+                    match count.and_then(|c| TopFilter::new(c, percent, bottom)) {
+                        Some(top) => {
+                            filter
+                                .criteria
+                                .insert(lo.col + col_id, ColumnFilter::top(top));
+                        }
+                        None => unsupported = true,
+                    }
+                    continue;
+                }
+                if let Some(color) = fc.child("colorFilter") {
+                    let dxf = color
+                        .attr("dxfId")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .and_then(|i| styles.dxfs.get(i).copied())
+                        .flatten();
+                    match dxf {
+                        Some((colour, dxf_font)) => {
+                            // cellColor="0" means font colour;
+                            // absent/1 means cell (fill)
+                            // colour. The dxf itself says which
+                            // it carries; cellColor wins when
+                            // explicit.
+                            let font = match color.attr("cellColor") {
+                                Some("0") | Some("false") => true,
+                                Some("1") | Some("true") => false,
+                                _ => dxf_font,
+                            };
+                            filter.criteria.insert(
+                                lo.col + col_id,
+                                ColumnFilter::colour(ColourFilter { colour, font }),
+                            );
+                        }
+                        None => unsupported = true,
+                    }
+                    continue;
+                }
+                if let Some(dynamic) = fc.child("dynamicFilter") {
+                    let kind = dynamic
+                        .attr("type")
+                        .and_then(DynamicFilterKind::from_xlsx_type);
+                    let val = dynamic
+                        .attr("val")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite());
+                    let max_val = dynamic
+                        .attr("maxVal")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite());
+                    match kind {
+                        Some(kind) if !kind.needs_reference() || val.is_some() => {
+                            filter.criteria.insert(
+                                lo.col + col_id,
+                                ColumnFilter::dynamic(DynamicFilter {
+                                    kind,
+                                    reference_serial: None,
+                                    val,
+                                    max_val,
+                                }),
+                            );
+                        }
+                        _ => unsupported = true,
+                    }
                     continue;
                 }
                 if let Some(custom) = fc.child("customFilters") {
@@ -2423,7 +2537,7 @@ fn xlsx_sheet(
                 }
             }
             if unsupported {
-                w.push("some AutoFilter criteria (top-10/dynamic/colour) were not imported");
+                w.push("some AutoFilter criteria were not imported");
             }
             sheet.set_filter(filter);
         }
@@ -3977,6 +4091,36 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                 }
                 for (field, conds) in by_field {
                     let col = lo.col + field;
+                    // Top/bottom values/percent (Leap-18):
+                    // a lone such condition is the column's
+                    // whole criterion.
+                    if conds.len() == 1 {
+                        let top = match conds[0].attr("operator") {
+                            Some("top values") => Some((false, false)),
+                            Some("bottom values") => Some((true, false)),
+                            Some("top percent") => Some((false, true)),
+                            Some("bottom percent") => Some((true, true)),
+                            _ => None,
+                        };
+                        if let Some((bottom, percent)) = top {
+                            let count = conds[0]
+                                .attr("value")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite() && *v >= 1.0)
+                                .map(|v| v as u32);
+                            match count.and_then(|c| TopFilter::new(c, percent, bottom)) {
+                                Some(top) => {
+                                    if filter.criteria.contains_key(&col) {
+                                        unsupported = true;
+                                    } else {
+                                        filter.criteria.insert(col, ColumnFilter::top(top));
+                                    }
+                                }
+                                None => unsupported = true,
+                            }
+                            continue;
+                        }
+                    }
                     let checkbox = conds
                         .iter()
                         .all(|c| matches!(c.attr("operator"), Some("=") | Some("empty")));

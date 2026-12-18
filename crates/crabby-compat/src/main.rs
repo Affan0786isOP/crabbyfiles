@@ -834,6 +834,14 @@ fn guest_agent_serve(args: &[String]) -> ExitCode {
                             for name in &report.files_sent {
                                 println!("file sent: {name}");
                             }
+                            for (name, offset) in &report.files_sent_resumed_from {
+                                println!("file sent resumed from byte {offset}: {name}");
+                            }
+                            for (name, retained, size) in &report.files_retained_for_resume {
+                                println!(
+                                    "file retained for resume, not stored: {name} ({retained} of {size} bytes)"
+                                );
+                            }
                             println!(
                                 "ok: {} frame(s), caps 0x{:08x}, peak {} window(s), clean close {}, files received {}, sent {}, aborted {}",
                                 report.messages,
@@ -2982,6 +2990,14 @@ fn main() -> ExitCode {
                     }
                     for name in &report.files_received {
                         println!("file received: {name}");
+                    }
+                    for (name, offset) in &report.files_sent_resumed_from {
+                        println!("file sent resumed from byte {offset}: {name}");
+                    }
+                    for (name, retained, size) in &report.files_retained_for_resume {
+                        println!(
+                            "file retained for resume, not stored: {name} ({retained} of {size} bytes)"
+                        );
                     }
                     println!(
                         "ok: {} sent, {} received, {} file(s) sent, {} file(s) received",

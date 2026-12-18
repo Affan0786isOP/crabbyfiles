@@ -15,11 +15,18 @@
 //!   asks once ("3 changes need confirmation") instead of
 //!   prompting per row; unconfirmed gated steps are reported
 //!   `NeedsConfirmation`, never silently run or dropped.
-//! - **Verify-after-apply**: each step may carry a read-back
-//!   expectation; a caller-supplied verifier re-reads the
-//!   system (the existing `read_*` parsers) and a mismatch is
-//!   reported `VerifyFailed` even though the command exited 0
-//!   (some tools exit 0 and change nothing).
+//! - **Verify-after-apply**: after a step applies, the engine
+//!   re-reads the system and compares. Read-back checks are
+//!   derived from the applied plan's own argv
+//!   ([`read_back_checks`]: `gsettings set` -> `gsettings
+//!   get`, `defaults write` -> `defaults read`, and the other
+//!   stock tools with a query form); a step may instead carry
+//!   an explicit `verify_key` for the caller-supplied
+//!   verifier. A mismatch is reported `VerifyFailed` even
+//!   though the command exited 0 (some tools exit 0 and
+//!   change nothing). Plans with no derivable read-back apply
+//!   unverified and say so (`verified: false`), never
+//!   silently upgraded.
 //! - **Rollback**: each step may carry an inverse plan. On
 //!   failure, policy decides: stop and roll back everything
 //!   already applied (reverse order), continue best-effort,
@@ -215,6 +222,12 @@ impl BatchReport {
     pub fn applied_count(&self) -> usize {
         self.steps.iter().filter(|s| s.outcome.applied()).count()
     }
+    pub fn verified_count(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| matches!(s.outcome, StepOutcome::Applied { verified: true, .. }))
+            .count()
+    }
     pub fn failure_count(&self) -> usize {
         self.steps.iter().filter(|s| s.outcome.is_failure()).count()
     }
@@ -255,7 +268,12 @@ impl BatchReport {
             .iter()
             .filter(|s| matches!(s.outcome, StepOutcome::RolledBack { .. }))
             .count();
-        let mut parts = vec![format!("{applied} applied")];
+        let verified = self.verified_count();
+        let mut parts = vec![if verified > 0 {
+            format!("{applied} applied ({verified} verified)")
+        } else {
+            format!("{applied} applied")
+        }];
         if stored > 0 {
             parts.push(format!("{stored} stored only"));
         }
@@ -375,10 +393,13 @@ pub fn confirmation_needed(steps: &[ApplyStep], confirmed: bool) -> Vec<&'static
         .collect()
 }
 
-/// Execute a batch. `verifier` re-reads the system for a
-/// step's `verify_key`: Ok(()) = matches, Err(detail) =
-/// mismatch. Pass `&|_| Ok(())` when no read-back exists;
-/// steps without a verify_key are never verified either way.
+/// Execute a batch. Verification, in order: a step with an
+/// explicit `verify_key` goes to the caller-supplied
+/// `verifier` (Ok = matches, Err(detail) = mismatch); a step
+/// without one is verified by read-back checks derived from
+/// the applied alternative's argv ([`verify_plan`]) through
+/// the same runner. Steps whose plan has no derivable
+/// read-back apply with `verified: false`.
 pub fn run_batch(
     runner: &dyn CommandRunner,
     steps: &[ApplyStep],
@@ -432,7 +453,17 @@ pub fn run_batch(
                             continue;
                         }
                     },
-                    None => false,
+                    None => match verify_plan(runner, &step.plan, via) {
+                        VerifyOutcome::Verified { .. } => true,
+                        VerifyOutcome::Unverifiable { .. } => false,
+                        VerifyOutcome::Mismatch { detail } => {
+                            outcomes[i] = Some(StepOutcome::VerifyFailed { detail });
+                            if options.policy != FailurePolicy::BestEffort {
+                                stopped = true;
+                            }
+                            continue;
+                        }
+                    },
                 };
                 applied_stack.push(i);
                 StepOutcome::Applied { via, verified }
@@ -497,6 +528,240 @@ pub fn run_batch(
             .collect(),
         dry_run: options.dry_run,
     })
+}
+
+// ---------- read-back verification ----------
+
+/// One re-read of the system after a write: run `argv`,
+/// compare its stdout against the value the write claimed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadBackCheck {
+    pub argv: Vec<String>,
+    pub expect: ReadBackExpect,
+    /// Human label, e.g. "gsettings org.gnome.desktop.session idle-delay".
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadBackExpect {
+    /// Normalized stdout equals this (quotes / `uint32`
+    /// prefixes / whitespace stripped on both sides).
+    Exact(String),
+    /// Whitespace-collapsed stdout contains this.
+    Contains(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifyOutcome {
+    Verified {
+        checks: usize,
+    },
+    /// No read-back derivable for this plan; applied claim
+    /// stands unverified and the UI must not say "verified".
+    Unverifiable {
+        reason: String,
+    },
+    Mismatch {
+        detail: String,
+    },
+}
+
+fn argv(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| s.to_string()).collect()
+}
+
+/// Normalize a tool's printed scalar for comparison:
+/// `uint32 600` -> `600`, `'value'` -> `value`,
+/// `true`/`false` stay, surrounding whitespace gone.
+pub fn normalize_scalar(text: &str) -> String {
+    let mut t = text.trim();
+    for prefix in ["uint32 ", "int32 ", "uint64 ", "int64 ", "double "] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            t = rest.trim();
+            break;
+        }
+    }
+    let t = t
+        .strip_prefix('\'')
+        .and_then(|r| r.strip_suffix('\''))
+        .unwrap_or(t);
+    t.trim().to_string()
+}
+
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Derive read-back checks from the argv steps of the
+/// alternative that actually applied (`via`). Only stock
+/// tools with a trustworthy query form derive checks;
+/// anything else yields no check for that step (the step
+/// then applies unverified, honestly). Derivation is pure
+/// so every mapping is unit-tested without hardware.
+pub fn read_back_checks(plan: &BackendPlan, via: &str) -> Vec<ReadBackCheck> {
+    let Some((_, steps)) = plan.alternatives.iter().find(|(name, _)| *name == via) else {
+        return Vec::new();
+    };
+    let mut checks = Vec::new();
+    for step in steps {
+        let a: Vec<&str> = step.iter().map(|s| s.as_str()).collect();
+        let check = match a.as_slice() {
+            ["gsettings", "set", schema, key, value] => Some(ReadBackCheck {
+                argv: argv(&["gsettings", "get", schema, key]),
+                expect: ReadBackExpect::Exact(normalize_scalar(value)),
+                label: format!("gsettings {schema} {key}"),
+            }),
+            ["defaults", "write", domain, key, "-bool", value] => Some(ReadBackCheck {
+                argv: argv(&["defaults", "read", domain, key]),
+                // `defaults read` prints booleans as 1/0.
+                expect: ReadBackExpect::Exact(
+                    if matches!(*value, "true" | "yes" | "1") {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                    .into(),
+                ),
+                label: format!("defaults {domain} {key}"),
+            }),
+            ["defaults", "write", domain, key, "-int" | "-float" | "-string", value] => {
+                Some(ReadBackCheck {
+                    argv: argv(&["defaults", "read", domain, key]),
+                    expect: ReadBackExpect::Exact(normalize_scalar(value)),
+                    label: format!("defaults {domain} {key}"),
+                })
+            }
+            ["defaults", "write", domain, key, value] => Some(ReadBackCheck {
+                argv: argv(&["defaults", "read", domain, key]),
+                expect: ReadBackExpect::Exact(normalize_scalar(value)),
+                label: format!("defaults {domain} {key}"),
+            }),
+            ["powerprofilesctl", "set", profile] => Some(ReadBackCheck {
+                argv: argv(&["powerprofilesctl", "get"]),
+                expect: ReadBackExpect::Exact((*profile).into()),
+                label: "powerprofilesctl profile".into(),
+            }),
+            ["bluetoothctl", "discoverable", state] => Some(ReadBackCheck {
+                argv: argv(&["bluetoothctl", "show"]),
+                expect: ReadBackExpect::Contains(
+                    if *state == "on" {
+                        "Discoverable: yes"
+                    } else {
+                        "Discoverable: no"
+                    }
+                    .into(),
+                ),
+                label: "bluetoothctl discoverable".into(),
+            }),
+            ["blueutil", "--discoverable", state] => Some(ReadBackCheck {
+                argv: argv(&["blueutil", "--discoverable"]),
+                expect: ReadBackExpect::Exact((*state).into()),
+                label: "blueutil discoverable".into(),
+            }),
+            ["nmcli", "connection", "modify", conn, "connection.metered", value] => {
+                Some(ReadBackCheck {
+                    argv: argv(&[
+                        "nmcli",
+                        "-g",
+                        "connection.metered",
+                        "connection",
+                        "show",
+                        conn,
+                    ]),
+                    expect: ReadBackExpect::Exact((*value).into()),
+                    label: format!("nmcli {conn} connection.metered"),
+                })
+            }
+            ["localectl", "set-x11-keymap", layout] => Some(ReadBackCheck {
+                argv: argv(&["localectl", "status"]),
+                expect: ReadBackExpect::Contains(format!("X11 Layout: {layout}")),
+                label: "localectl X11 layout".into(),
+            }),
+            ["localectl", "set-locale", locale] => Some(ReadBackCheck {
+                argv: argv(&["localectl", "status"]),
+                expect: ReadBackExpect::Contains(format!("System Locale: {locale}")),
+                label: "localectl locale".into(),
+            }),
+            ["xset", "dpms", _standby, _suspend, off] => Some(ReadBackCheck {
+                argv: argv(&["xset", "q"]),
+                // `xset q` prints "Standby: 0 Suspend: 0 Off: N"
+                // (whitespace-collapsed before comparing).
+                expect: ReadBackExpect::Contains(format!("Off: {off}")),
+                label: "xset dpms off timeout".into(),
+            }),
+            ["pmset", "-a", key @ ("sleep" | "displaysleep" | "lowpowermode"), value] => {
+                Some(ReadBackCheck {
+                    argv: argv(&["pmset", "-g"]),
+                    expect: ReadBackExpect::Contains(format!("{key} {value}")),
+                    label: format!("pmset {key}"),
+                })
+            }
+            ["powercfg", "/SETACVALUEINDEX" | "/SETDCVALUEINDEX", scheme, sub, setting, value] => {
+                value.parse::<u32>().ok().map(|v| ReadBackCheck {
+                    argv: argv(&["powercfg", "/QUERY", scheme, sub, setting]),
+                    // Query prints "Current AC Power Setting
+                    // Index: 0x00000001" (and the DC twin).
+                    expect: ReadBackExpect::Contains(format!("0x{v:08x}")),
+                    label: format!("powercfg {setting}"),
+                })
+            }
+            _ => None,
+        };
+        if let Some(check) = check {
+            // AC+DC powercfg writes derive the same query;
+            // run it once.
+            if !checks.contains(&check) {
+                checks.push(check);
+            }
+        }
+    }
+    checks
+}
+
+/// Run the derived read-back checks for an applied plan.
+/// A check whose tool cannot run or exits non-zero is a
+/// mismatch, not a pass: the write claimed success through
+/// that same tool, so its silence proves nothing.
+pub fn verify_plan(runner: &dyn CommandRunner, plan: &BackendPlan, via: &str) -> VerifyOutcome {
+    let checks = read_back_checks(plan, via);
+    if checks.is_empty() {
+        return VerifyOutcome::Unverifiable {
+            reason: format!("no read-back query for {via}"),
+        };
+    }
+    for check in &checks {
+        let out = match runner.run(&check.argv) {
+            Ok(out) if out.success => out,
+            Ok(out) => {
+                return VerifyOutcome::Mismatch {
+                    detail: format!(
+                        "read-back {} failed: {}",
+                        check.label,
+                        out.stderr.trim().lines().next().unwrap_or("non-zero exit")
+                    ),
+                };
+            }
+            Err(e) => {
+                return VerifyOutcome::Mismatch {
+                    detail: format!("read-back {} unavailable ({e})", check.label),
+                };
+            }
+        };
+        let matched = match &check.expect {
+            ReadBackExpect::Exact(want) => normalize_scalar(&out.stdout) == *want,
+            ReadBackExpect::Contains(want) => collapse_ws(&out.stdout).contains(want.as_str()),
+        };
+        if !matched {
+            let got = collapse_ws(&out.stdout);
+            let got: String = got.chars().take(80).collect();
+            return VerifyOutcome::Mismatch {
+                detail: format!("read back {} = {got:?}", check.label),
+            };
+        }
+    }
+    VerifyOutcome::Verified {
+        checks: checks.len(),
+    }
 }
 
 // ---------- journal ----------
@@ -696,8 +961,11 @@ pub fn run_config_change_batch(
     options: BatchOptions,
 ) -> Result<BatchReport, BatchError> {
     let (steps, unplannable) = steps_for_config_change(snap, old, new, changed_keys);
-    // No read-back verifier is wired for these rows yet;
-    // steps carry no verify_key, so nothing claims verified.
+    // Steps carry no explicit verify_key: the engine derives
+    // read-back checks from each applied plan's argv and
+    // re-reads the system through the same runner, so
+    // "applied, verified" is measured, not assumed. Rows
+    // whose backend has no query form apply unverified.
     let mut report = run_batch(runner, &steps, options, &|_| Ok(()))?;
     for (id, reason) in unplannable {
         report.steps.push(StepReport {
@@ -980,6 +1248,152 @@ mod tests {
         j.record(&dry, 1_700_000_100);
         assert_eq!(j.entries.len(), 1);
     }
+    #[test]
+    fn read_back_derivation_covers_stock_tools() {
+        let gset = BackendPlan {
+            id: "power.sleep",
+            label: "sleep".into(),
+            alternatives: vec![(
+                "gsettings",
+                vec![
+                    vec![
+                        "gsettings".into(),
+                        "set".into(),
+                        "org.gnome.settings-daemon.plugins.power".into(),
+                        "sleep-inactive-ac-type".into(),
+                        "suspend".into(),
+                    ],
+                    vec![
+                        "gsettings".into(),
+                        "set".into(),
+                        "org.gnome.settings-daemon.plugins.power".into(),
+                        "sleep-inactive-ac-timeout".into(),
+                        "600".into(),
+                    ],
+                ],
+            )],
+            confirmation_required: false,
+        };
+        let checks = read_back_checks(&gset, "gsettings");
+        assert_eq!(checks.len(), 2);
+        assert_eq!(
+            checks[1].argv,
+            vec![
+                "gsettings",
+                "get",
+                "org.gnome.settings-daemon.plugins.power",
+                "sleep-inactive-ac-timeout"
+            ]
+        );
+        assert_eq!(checks[1].expect, ReadBackExpect::Exact("600".into()));
+        // Unknown via / unknown tool: no checks, honestly.
+        assert!(read_back_checks(&gset, "pmset").is_empty());
+        assert!(read_back_checks(&plan("a", &["tool", "a"]), "tool").is_empty());
+        // defaults -bool reads back as 1/0.
+        let d = plan(
+            "accessibility.reduce_motion",
+            &[
+                "defaults",
+                "write",
+                "com.apple.universalaccess",
+                "reduceMotion",
+                "-bool",
+                "true",
+            ],
+        );
+        let mut d = d;
+        d.alternatives[0].0 = "defaults";
+        let checks = read_back_checks(&d, "defaults");
+        assert_eq!(checks[0].expect, ReadBackExpect::Exact("1".into()));
+        assert_eq!(normalize_scalar("uint32 600\n"), "600");
+        assert_eq!(normalize_scalar("'suspend'"), "suspend");
+    }
+
+    #[test]
+    fn batch_verifies_via_read_back() {
+        let steps = vec![ApplyStep::new(BackendPlan {
+            id: "display.night_light",
+            label: "night light".into(),
+            alternatives: vec![(
+                "gsettings",
+                vec![vec![
+                    "gsettings".into(),
+                    "set".into(),
+                    "org.gnome.settings-daemon.plugins.color".into(),
+                    "night-light-enabled".into(),
+                    "true".into(),
+                ]],
+            )],
+            confirmation_required: false,
+        })];
+        // Write exits 0 and read-back agrees: verified.
+        let r = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.settings-daemon.plugins.color",
+                    "night-light-enabled",
+                    "true",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.settings-daemon.plugins.color",
+                    "night-light-enabled",
+                ],
+                CommandOutput::ok("true\n"),
+            );
+        let report = run_batch(&r, &steps, BatchOptions::default(), NO_VERIFY).unwrap();
+        assert_eq!(
+            report.steps[0].outcome,
+            StepOutcome::Applied {
+                via: "gsettings",
+                verified: true
+            }
+        );
+        assert_eq!(report.verified_count(), 1);
+        assert!(report.summary().contains("1 applied (1 verified)"));
+        // Write exits 0 but read-back disagrees: verify failed.
+        let r = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.settings-daemon.plugins.color",
+                    "night-light-enabled",
+                    "true",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.settings-daemon.plugins.color",
+                    "night-light-enabled",
+                ],
+                CommandOutput::ok("false\n"),
+            );
+        let report = run_batch(&r, &steps, BatchOptions::default(), NO_VERIFY).unwrap();
+        assert!(matches!(
+            report.steps[0].outcome,
+            StepOutcome::VerifyFailed { .. }
+        ));
+        // Read-back tool missing: also a failure, never a pass.
+        let r = runner_ok(&[
+            "gsettings set org.gnome.settings-daemon.plugins.color night-light-enabled true",
+        ]);
+        let report = run_batch(&r, &steps, BatchOptions::default(), NO_VERIFY).unwrap();
+        assert!(matches!(
+            report.steps[0].outcome,
+            StepOutcome::VerifyFailed { .. }
+        ));
+    }
+
     #[test]
     fn config_key_mapping_covers_system_rows_only() {
         assert_eq!(

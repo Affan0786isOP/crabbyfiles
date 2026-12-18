@@ -72,10 +72,11 @@ usage:
                        name lists); enables the drag-drop cap
   --file-inbox DIR     receive host files into this existing
                        directory (never overwriting); enables
-                       the file-transfer cap
+                       the file-transfer and file-resume caps
   --file-outbox DIR    offer regular files placed in this
                        directory to the host (renamed .sent
-                       once stored); enables the file cap
+                       once stored); enables the file-transfer
+                       and file-resume caps
   --file-max-mib N     per-file size cap in MiB (default 512,
                        the protocol ceiling; needs an inbox
                        and/or outbox)
@@ -128,8 +129,8 @@ prints the names without writing; --execute writes atomically
 Without seams only the heartbeat cap is offered: this build has
 no display protocol, and the agent never invents windows,
 clipboard contents, or drag offers. File transfer is likewise
-opt-in: the file cap is offered only with --file-inbox and/or
---file-outbox configured.";
+opt-in: the file-transfer and file-resume caps are offered
+only with --file-inbox and/or --file-outbox configured.";
 
 struct Args {
     socket: Option<PathBuf>,
@@ -301,6 +302,9 @@ fn caps_label(caps_bits: u32) -> String {
     }
     if caps_bits & caps::FILE_TRANSFER != 0 {
         names.push("file-transfer");
+    }
+    if caps_bits & caps::FILE_RESUME != 0 {
+        names.push("file-resume");
     }
     if names.is_empty() {
         "none".into()
@@ -1212,7 +1216,7 @@ fn main() -> ExitCode {
                 println!(
                     "session ended: {} (negotiated caps {}, heartbeats {}, \
                      window messages {}, clipboard sent {}, received {}, \
-                     windows-feed error transitions {}, clipboard error transitions {}, drag offers sent {}, received {}, drag-drop error transitions {}, files sent {}, received {}, file error transitions {})",
+                     windows-feed error transitions {}, clipboard error transitions {}, drag offers sent {}, received {}, drag-drop error transitions {}, files sent {}, received {}, file error transitions {}, retained for resume {:?}, sent resumed from {:?})",
                     report.end_reason.label(),
                     caps_label(report.negotiated_caps),
                     report.heartbeats_sent,
@@ -1227,6 +1231,8 @@ fn main() -> ExitCode {
                     report.files_sent,
                     report.files_received,
                     report.file_errors,
+                    report.files_retained_for_resume,
+                    report.files_sent_resumed_from,
                 );
                 if report.end_reason == EndReason::HostShutdown
                     || report.end_reason == EndReason::MaxRuntime

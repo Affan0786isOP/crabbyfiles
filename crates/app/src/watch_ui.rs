@@ -1,9 +1,13 @@
 //! Explorer app wiring for filesystem watching: per-window
 //! [`crabby_core::WatchSession`] (native inotify on Linux,
-//! bounded polling snapshots on Windows/macOS until their
-//! native backends land, honest fallback if inotify fails)
-//! drained on the UI tick and applied through
-//! [`crabby_core::plan_refresh`].
+//! ReadDirectoryChangesW on Windows, FSEvents on macOS — the
+//! latter two implemented and compile-checked, not yet
+//! hardware-verified — with honest fallback to bounded polling
+//! snapshots collected on a background thread) drained on the
+//! UI tick and applied through [`crabby_core::plan_refresh`].
+//! Open folders are watched non-recursively; the persistent
+//! index's roots are watched recursively so deep changes
+//! schedule index work without waiting for a crawl.
 //!
 //! What applying a plan means here, deliberately conservative:
 //!
@@ -33,7 +37,11 @@
 //!
 //! Kill switches for diagnostics: `CRABBY_WATCH_DISABLE=1`
 //! turns watching off (manual F5 only, as before this wiring);
-//! `CRABBY_WATCH_POLL=1` forces the polling fallback on Linux.
+//! `CRABBY_WATCH_POLL=1` forces the polling fallback;
+//! `CRABBY_WATCH_INDEX_DISABLE=1` turns off recursive
+//! index-root watching only (open folders stay watched).
+//! `CRABBY_INDEX_DISABLE=1` also disables index-root watching,
+//! since there is no index to keep fresh.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -83,15 +91,55 @@ impl App {
         folders
     }
 
+    /// Index roots to watch recursively, mirroring
+    /// `start_indexing`'s root resolution: the live index's
+    /// roots when present, the remembered roots while the index
+    /// is out for a background refresh, else the configured
+    /// roots (home by default). Empty when the index or
+    /// index-root watching is disabled by env switch.
+    fn index_roots_for_watch(&self) -> Vec<PathBuf> {
+        if std::env::var_os("CRABBY_INDEX_DISABLE").is_some()
+            || std::env::var_os("CRABBY_WATCH_INDEX_DISABLE").is_some()
+            || std::env::var_os("CRABBY_WATCH_DISABLE").is_some()
+        {
+            return Vec::new();
+        }
+        if let Some(idx) = &self.index {
+            return idx.roots().to_vec();
+        }
+        if !self.watch_index_roots.is_empty() {
+            return self.watch_index_roots.clone();
+        }
+        if let Some(root) = std::env::var_os("CRABBY_INDEX_ROOT") {
+            return vec![PathBuf::from(root)];
+        }
+        let roots = self.settings.index_root_paths();
+        if !roots.is_empty() {
+            return roots;
+        }
+        crabby_core::home_dir().into_iter().collect()
+    }
+
     /// Sync the watch session's folder set with the open
-    /// tabs/panes. Called every UI tick and at the top of
-    /// `reload()` (watch-before-enumerate: a change landing
+    /// tabs/panes, and its recursive index roots with the
+    /// index configuration. Called every UI tick and at the top
+    /// of `reload()` (watch-before-enumerate: a change landing
     /// during the listing load is then seen and coalesced
-    /// instead of missed). No-op when the set is unchanged.
+    /// instead of missed). No-op when the sets are unchanged.
     pub(crate) fn sync_watch_folders(&mut self) {
         let folders = self.open_folders_for_watch();
         let now = self.watch_now_ms();
         self.watch.set_open_folders(&folders, now);
+        let index_roots = self.index_roots_for_watch();
+        if !index_roots.is_empty() {
+            self.watch_index_roots = index_roots.clone();
+        }
+        self.watch.set_index_roots(&index_roots, now);
+        // The index's own exclusions, plus its database file:
+        // saving the index must not self-trigger a refresh.
+        let mut exclusions = self.settings.index_exclusion_paths();
+        exclusions.push(settings::index_path());
+        self.watch.set_index_exclusions(&exclusions);
         // Stale marks for folders no longer open are moot.
         if !self.watch_stale_folders.is_empty() {
             let open: HashSet<&Path> = folders.iter().map(|p| p.as_path()).collect();
@@ -535,5 +583,35 @@ mod tests {
         );
         assert!(background.reload_folders.is_empty());
         assert!(background.update_rows_in.is_empty());
+
+        // Recursive index-root watching: a deep change outside
+        // every open folder still schedules index work, and
+        // never reloads a listing it does not affect.
+        let deep = plan(
+            &[Change::Created {
+                path: PathBuf::from("/home/u/Projects/src/main.rs"),
+                is_dir: false,
+            }],
+            &open,
+            &roots,
+            &selection,
+        );
+        assert!(deep.reload_folders.is_empty());
+        assert!(deep.index_incremental.contains(&roots[0]));
+
+        // A rescan escalation at the index root (native buffer
+        // overflow, truncated coverage) schedules a full index
+        // refresh and reloads open folders under the root.
+        let rescan = plan(
+            &[Change::FullRescan {
+                root: PathBuf::from("/home/u"),
+            }],
+            &open,
+            &roots,
+            &selection,
+        );
+        assert!(rescan.had_rescan);
+        assert!(rescan.index_full_refresh.contains(&roots[0]));
+        assert!(rescan.reload_folders.contains(&open[0]));
     }
 }
