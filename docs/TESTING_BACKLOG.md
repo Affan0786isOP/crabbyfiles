@@ -585,6 +585,14 @@ app, the testing still owed before the app can be called done.
       generation); agent pin/clear-sensitive/stats + search
       grammar parity; persist byte-budget save refusal;
       GUI cap-drop status, reveal auto-hide, clear-all confirm
+- [ ] Leap-1: native-speaker review of fr/de/es chrome;
+      screen-reader pass over localized accessible names;
+      status messages, transform names, detail facts and
+      relative times still English (chrome-only i18n)
+- [ ] Leap-1 locale-fr trio regenerate (synthetic demo only):
+      `CRABBY_CLIPBOARD_RENDER_STATE=locale-fr
+      crabby-clipboard --demo --locale fr --theme <theme>
+      --render screenshots/apps/clipboard/clipboard-locale-fr-<theme>.png`
 
 ## Firewall bundle (2026-12-17)
 
