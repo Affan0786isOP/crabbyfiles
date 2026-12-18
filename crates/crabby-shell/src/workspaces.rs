@@ -76,6 +76,37 @@ impl WorkspaceManager {
         &mut self.wm
     }
 
+    /// Wrap a restored WM model (session persistence).
+    pub fn from_wm(wm: Wm) -> Self {
+        Self { wm }
+    }
+
+    /// Persist workspaces/windows/MRU/focus so they survive a
+    /// shell restart (crabby_wm::persist; model only, real
+    /// windows re-match on the next EWMH/compositor sync).
+    pub fn save_session(&self, path: &std::path::Path) -> std::io::Result<()> {
+        crabby_wm::save_wm(&self.wm, path)
+    }
+
+    /// Load a persisted session; missing/garbled files yield
+    /// the default 4-workspace manager. Returns the manager
+    /// plus a human-readable restore summary.
+    pub fn load_session(path: &std::path::Path) -> (Self, String) {
+        if !path.exists() {
+            return (Self::default(), "no saved shell session".into());
+        }
+        let (wm, report) = crabby_wm::load_wm(path);
+        let mut mgr = Self::from_wm(wm);
+        // Keep the shell's 4-workspace floor after restore.
+        while mgr.wm.workspaces.len() < 4 {
+            let n = mgr.wm.workspaces.len() + 1;
+            if mgr.wm.create_workspace(&n.to_string()).is_err() {
+                break;
+            }
+        }
+        (mgr, report.summary())
+    }
+
     pub fn count(&self) -> usize {
         self.wm.workspaces.len()
     }
