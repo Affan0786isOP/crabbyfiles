@@ -15,16 +15,31 @@
 //! [`crate::plan::build_install_plan`], and a revoked offered
 //! version is a blocker here too.
 //!
+//! Leap-20 unified resolution ([`resolve_install_full`]): the
+//! batch resolver now honours signed ranged relations too —
+//! required ranges pull their target in and block when the
+//! version that would be present falls outside the range,
+//! recommended relations are included when they (and their own
+//! plain/ranged requirements) resolve cleanly and skipped with
+//! a named reason otherwise, optional relations only on caller
+//! opt-in, with an optional download budget dropping optional
+//! then recommended inclusions. A recommended/optional app
+//! whose own requirements cannot be met is dropped, never a
+//! blocker for the apps that merely recommended it.
+//!
 //! Honest limits: no uninstall/replacement planning (a conflict
 //! with an installed app blocks, it never proposes removing the
-//! installed app), no version *ranges* beyond a minimum, and no
-//! optional/recommended dependencies. Bounds are hard: an
-//! over-large relation graph is refused with a blocker instead
-//! of being walked unbounded.
+//! installed app). Bounds are hard: an over-large relation
+//! graph is refused with a blocker instead of being walked
+//! unbounded.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::preflight::{assess_space, SpaceRequirement, SpaceVerdict};
+use crate::version_range::{
+    plan_optional, OfferedApp, OptionalPolicy, RangedRelation, RelationKind, SkippedApp,
+    VersionRange,
+};
 use crate::{Manifest, ManifestEntry, Version};
 
 pub const MAX_RESOLVE_APPS: usize = 1_024;
@@ -576,6 +591,313 @@ pub fn resolve_install(
     plan
 }
 
+/// Merge signed ranged relations with caller-declared ones
+/// (Leap-20): the union wins, exactly like [`merge_relations`]
+/// — a caller may add a ranged relation or tighten one (both
+/// spellings then must hold), but can never drop or weaken
+/// what the publisher signed. Exact duplicates fold.
+pub fn merge_ranged_relations(
+    signed: &[RangedRelation],
+    caller: &[RangedRelation],
+) -> Vec<RangedRelation> {
+    let mut merged: Vec<RangedRelation> = Vec::new();
+    for rel in signed.iter().chain(caller.iter()) {
+        if !merged.contains(rel) {
+            merged.push(rel.clone());
+        }
+    }
+    merged
+}
+
+/// Result of [`resolve_install_full`]: the batch resolution
+/// (dependencies first, conflicts/revocation/peak bytes as in
+/// [`resolve_install`]) plus every recommended/optional
+/// relation that was not taken, with the reason.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FullResolutionPlan {
+    pub plan: ResolutionPlan,
+    pub skipped: Vec<SkippedApp>,
+    /// Strongest relation kind that pulled each ordered app
+    /// in (`Required` for requested and plain dependencies).
+    pub kinds: Vec<(String, RelationKind)>,
+}
+
+impl FullResolutionPlan {
+    pub fn can_proceed(&self) -> bool {
+        self.plan.can_proceed()
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{}; {} recommended/optional skipped",
+            self.plan.summary(),
+            self.skipped.len()
+        )
+    }
+}
+
+/// Unified batch resolution (Leap-20): plain depends/conflicts
+/// plus ranged required/recommended/optional relations in one
+/// plan. `ranged` should already be the merged signed+caller
+/// set ([`merge_ranged_relations`] over
+/// `version_range::ranged_relations_from_manifest`); note that
+/// extractor also restates plain `depends:` minimums as
+/// required ranges, which is harmless (both must hold).
+///
+/// Discipline: a required ranged target is pulled in like a
+/// plain dependency and the version that would be present
+/// (installed-satisfied or offered) must match every required
+/// range on it, else the plan blocks naming the range. A
+/// recommended target is included when it resolves cleanly —
+/// including its own plain and required-ranged requirements —
+/// and skipped with a named reason otherwise; dropping it
+/// never blocks the app that recommended it. Optional targets
+/// need `policy.opt_in`. `policy.max_download_bytes` drops
+/// optional then recommended inclusions (largest first);
+/// required downloads over budget block. Plan only.
+pub fn resolve_install_full(
+    requested: &[String],
+    relations: &[AppRelations],
+    ranged: &[RangedRelation],
+    offered: &[ManifestEntry],
+    installed: &[(String, Version)],
+    policy: &OptionalPolicy,
+) -> FullResolutionPlan {
+    let offered_apps: Vec<OfferedApp> = offered
+        .iter()
+        .map(|e| OfferedApp {
+            app_id: e.app_id.clone(),
+            version: e.version.clone(),
+            size_bytes: e.size_bytes,
+            revoked: e.revocation(&e.version).is_some(),
+            conflicts_with: e.conflicts_with.clone(),
+        })
+        .collect();
+    let requested_set: HashSet<&str> = requested.iter().map(String::as_str).collect();
+    // Recommended/optional apps dropped because their own
+    // requirements could not be met; excluded from later
+    // rounds so the rest of the plan can proceed without them.
+    let mut excluded: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut dropped: Vec<SkippedApp> = Vec::new();
+
+    // Each round drops at most one droppable app, so the loop
+    // is bounded by the number of included apps.
+    for _round in 0..=MAX_RESOLVE_APPS {
+        let live_ranged: Vec<RangedRelation> = ranged
+            .iter()
+            .filter(|r| !excluded.contains(&r.app_id) && !excluded.contains(&r.dependency))
+            .cloned()
+            .collect();
+        let optional = plan_optional(requested, &live_ranged, &offered_apps, installed, policy);
+        let included: HashMap<&str, RelationKind> = optional
+            .included
+            .iter()
+            .map(|a| (a.app_id.as_str(), a.kind))
+            .collect();
+
+        // Synthetic plain edges for every taken ranged edge,
+        // so ordering/conflicts/peak bytes come from the one
+        // batch resolver instead of a second implementation.
+        let mut merged = relations.to_vec();
+        for edge in &live_ranged {
+            let taken = match edge.kind {
+                RelationKind::Required => true,
+                RelationKind::Recommended => policy.include_recommended,
+                RelationKind::Optional => policy.opt_in.contains(&edge.dependency),
+            };
+            if !taken
+                || !included.contains_key(edge.app_id.as_str())
+                || !included.contains_key(edge.dependency.as_str())
+            {
+                continue;
+            }
+            let row = match merged.iter_mut().find(|r| r.app_id == edge.app_id) {
+                Some(row) => row,
+                None => {
+                    merged.push(AppRelations {
+                        app_id: edge.app_id.clone(),
+                        depends_on: Vec::new(),
+                        conflicts_with: Vec::new(),
+                    });
+                    merged.last_mut().expect("just pushed")
+                }
+            };
+            if !row.depends_on.iter().any(|d| d.app_id == edge.dependency) {
+                row.depends_on.push(Dependency {
+                    app_id: edge.dependency.clone(),
+                    min_version: None,
+                });
+            }
+        }
+        // An installed build outside a taken range must move
+        // to the offered in-range build: the batch resolver
+        // alone would call it already-satisfied (it only knows
+        // minimums), so such targets are forced like requests
+        // (which also makes a would-be downgrade block).
+        let mut forced: Vec<String> = requested.to_vec();
+        for edge in &live_ranged {
+            let taken = match edge.kind {
+                RelationKind::Required => true,
+                RelationKind::Recommended => policy.include_recommended,
+                RelationKind::Optional => policy.opt_in.contains(&edge.dependency),
+            };
+            if !taken || !included.contains_key(edge.dependency.as_str()) {
+                continue;
+            }
+            if let Some((_, have)) = installed.iter().find(|(id, _)| id == &edge.dependency) {
+                if VersionRange::parse(&edge.range).is_some_and(|r| !r.matches(have))
+                    && !forced.contains(&edge.dependency)
+                {
+                    forced.push(edge.dependency.clone());
+                }
+            }
+        }
+        let mut plan = resolve_install(&forced, &merged, offered, installed);
+
+        // Range verdicts against the version that would be
+        // present. A required range violated for a droppable
+        // parent drops the parent; for a required parent it
+        // blocks. Recommended/optional ranges on an app that
+        // is present for another reason are notes, not blocks.
+        let present: HashMap<&str, &Version> = plan
+            .ordered
+            .iter()
+            .map(|a| (a.app_id.as_str(), &a.version))
+            .collect();
+        let mut range_blockers: Vec<String> = Vec::new();
+        let mut droppable_parent: Option<(String, RelationKind, String)> = None;
+        for edge in &live_ranged {
+            if !included.contains_key(edge.app_id.as_str()) {
+                continue;
+            }
+            let Some(version) = present.get(edge.dependency.as_str()) else {
+                continue;
+            };
+            let Some(range) = VersionRange::parse(&edge.range) else {
+                continue; // plan_optional already named it
+            };
+            if range.matches(version) {
+                continue;
+            }
+            let msg = format!(
+                "{} requires {} {}, but v{} would be present",
+                edge.app_id,
+                edge.dependency,
+                range.canonical(),
+                version.raw
+            );
+            match edge.kind {
+                RelationKind::Required => {
+                    let parent_kind = included[edge.app_id.as_str()];
+                    if parent_kind != RelationKind::Required
+                        && !requested_set.contains(edge.app_id.as_str())
+                        && droppable_parent.is_none()
+                    {
+                        droppable_parent = Some((edge.app_id.clone(), parent_kind, msg));
+                    } else {
+                        range_blockers.push(msg);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Optional-planner blockers that name a droppable
+        // app's own requirement drop that app instead of
+        // blocking the whole plan.
+        let mut blockers: Vec<String> = Vec::new();
+        for blocker in &optional.blockers {
+            let parent = live_ranged.iter().find(|edge| {
+                edge.kind == RelationKind::Required
+                    && included
+                        .get(edge.app_id.as_str())
+                        .is_some_and(|k| *k != RelationKind::Required)
+                    && !requested_set.contains(edge.app_id.as_str())
+                    && blocker.contains(&edge.dependency)
+            });
+            match parent {
+                Some(edge) if droppable_parent.is_none() => {
+                    droppable_parent = Some((
+                        edge.app_id.clone(),
+                        included[edge.app_id.as_str()],
+                        blocker.clone(),
+                    ));
+                }
+                _ => blockers.push(blocker.clone()),
+            }
+        }
+        // Batch-resolver blockers attributable to a droppable
+        // inclusion (its plain dependency missing/conflicting,
+        // its own offered build revoked, ...) drop it too.
+        if droppable_parent.is_none() && !plan.blockers.is_empty() {
+            'outer: for app in &optional.included {
+                if app.kind == RelationKind::Required || requested_set.contains(app.app_id.as_str())
+                {
+                    continue;
+                }
+                let mut names: Vec<&str> = vec![app.app_id.as_str()];
+                if let Some(row) = relations.iter().find(|r| r.app_id == app.app_id) {
+                    names.extend(row.depends_on.iter().map(|d| d.app_id.as_str()));
+                    names.extend(row.conflicts_with.iter().map(String::as_str));
+                }
+                for blocker in &plan.blockers {
+                    if names.iter().any(|n| blocker.contains(n)) {
+                        droppable_parent = Some((app.app_id.clone(), app.kind, blocker.clone()));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        if let Some((app_id, kind, reason)) = droppable_parent {
+            excluded.insert(app_id.clone());
+            dropped.push(SkippedApp {
+                app_id,
+                kind,
+                reason: format!("dropped: its own requirement cannot be met ({reason})"),
+            });
+            continue;
+        }
+
+        for blocker in blockers.into_iter().chain(range_blockers) {
+            if !plan.blockers.contains(&blocker) {
+                plan.blockers.push(blocker);
+            }
+        }
+        // Kinds for the ordered apps; plain-dependency pulls
+        // that plan_optional never saw are Required.
+        let kinds = plan
+            .ordered
+            .iter()
+            .map(|a| {
+                (
+                    a.app_id.clone(),
+                    included
+                        .get(a.app_id.as_str())
+                        .copied()
+                        .unwrap_or(RelationKind::Required),
+                )
+            })
+            .collect();
+        let mut skipped = optional.skipped;
+        skipped.extend(dropped);
+        skipped.sort_by(|a, b| a.app_id.cmp(&b.app_id).then(a.reason.cmp(&b.reason)));
+        skipped.dedup();
+        return FullResolutionPlan {
+            plan,
+            skipped,
+            kinds,
+        };
+    }
+    FullResolutionPlan {
+        plan: ResolutionPlan {
+            blockers: vec!["resolution did not converge".into()],
+            ..Default::default()
+        },
+        skipped: dropped,
+        kinds: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,5 +1145,144 @@ mod tests {
         assert!(signed_install_blockers(&app, &[("lib".into(), v("2.1.0"))]).is_empty());
         // No signed relations = never blocked by this gate.
         assert!(signed_install_blockers(&entry("plain", "1.0.0", 1), &[]).is_empty());
+    }
+    fn ranged(app: &str, dep: &str, kind: RelationKind, range: &str) -> RangedRelation {
+        RangedRelation {
+            app_id: app.into(),
+            dependency: dep.into(),
+            kind,
+            range: range.into(),
+        }
+    }
+
+    #[test]
+    fn leap20_required_range_pulls_and_blocks_outside_range() {
+        let offered = vec![entry("app", "1.0.0", 100), entry("lib", "1.5.0", 50)];
+        let rels = vec![ranged("app", "lib", RelationKind::Required, "^1.0.0")];
+        let full = resolve_install_full(
+            &["app".into()],
+            &[],
+            &rels,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(full.can_proceed(), "{:?}", full.plan.blockers);
+        let ids: Vec<&str> = full
+            .plan
+            .ordered
+            .iter()
+            .map(|a| a.app_id.as_str())
+            .collect();
+        assert_eq!(ids, ["lib", "app"]);
+        assert_eq!(full.plan.total_download_bytes, 150);
+
+        // Offered lib outside the required range blocks, named.
+        let offered = vec![entry("app", "1.0.0", 100), entry("lib", "2.0.0", 50)];
+        let full = resolve_install_full(
+            &["app".into()],
+            &[],
+            &rels,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(!full.can_proceed());
+        assert!(
+            full.plan.blockers.iter().any(|b| b.contains("lib")),
+            "{:?}",
+            full.plan.blockers
+        );
+
+        // Installed lib inside the range satisfies; installed
+        // outside with an in-range offer updates into range.
+        let full = resolve_install_full(
+            &["app".into()],
+            &[],
+            &rels,
+            &offered,
+            &[("lib".into(), v("1.2.0"))],
+            &OptionalPolicy::new(),
+        );
+        // Offered 2.0.0 is outside ^1; installed 1.2.0 is in
+        // range and must not be force-updated out of it.
+        assert!(full.can_proceed(), "{:?}", full.plan.blockers);
+        let lib = full
+            .plan
+            .ordered
+            .iter()
+            .find(|a| a.app_id == "lib")
+            .unwrap();
+        assert_eq!(lib.action, ResolveAction::AlreadySatisfied);
+        assert_eq!(lib.version, v("1.2.0"));
+    }
+
+    #[test]
+    fn leap20_recommended_and_optional_discipline() {
+        let offered = vec![
+            entry("app", "1.0.0", 100),
+            entry("spell", "1.0.0", 10),
+            entry("themes", "1.0.0", 20),
+            entry("broken", "1.0.0", 5),
+        ];
+        // broken's own plain dependency is missing: as a
+        // recommended inclusion it drops with a reason instead
+        // of blocking app.
+        let relations = vec![rel("broken", &[("ghost", None)], &[])];
+        let rels = vec![
+            ranged("app", "spell", RelationKind::Recommended, "*"),
+            ranged("app", "themes", RelationKind::Optional, "*"),
+            ranged("app", "broken", RelationKind::Recommended, "*"),
+        ];
+        let full = resolve_install_full(
+            &["app".into()],
+            &relations,
+            &rels,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(full.can_proceed(), "{:?}", full.plan.blockers);
+        let ids: Vec<&str> = full
+            .plan
+            .ordered
+            .iter()
+            .map(|a| a.app_id.as_str())
+            .collect();
+        assert!(ids.contains(&"spell") && ids.contains(&"app"));
+        assert!(!ids.contains(&"themes") && !ids.contains(&"broken"));
+        assert!(full.skipped.iter().any(|s| s.app_id == "themes"));
+        assert!(full
+            .skipped
+            .iter()
+            .any(|s| s.app_id == "broken" && s.reason.contains("ghost")));
+        // Opt-in pulls themes; budget drops it again.
+        let mut policy = OptionalPolicy::new();
+        policy.opt_in.insert("themes".into());
+        let full = resolve_install_full(&["app".into()], &relations, &rels, &offered, &[], &policy);
+        assert!(full.plan.ordered.iter().any(|a| a.app_id == "themes"));
+        policy.max_download_bytes = Some(115);
+        let full = resolve_install_full(&["app".into()], &relations, &rels, &offered, &[], &policy);
+        assert!(full.can_proceed(), "{:?}", full.plan.blockers);
+        assert!(!full.plan.ordered.iter().any(|a| a.app_id == "themes"));
+        assert!(full.plan.ordered.iter().any(|a| a.app_id == "spell"));
+        // Recommended disabled: spell skipped, app still plans.
+        let mut policy = OptionalPolicy::new();
+        policy.include_recommended = false;
+        let full = resolve_install_full(&["app".into()], &relations, &rels, &offered, &[], &policy);
+        assert!(full.can_proceed(), "{:?}", full.plan.blockers);
+        assert!(!full.plan.ordered.iter().any(|a| a.app_id == "spell"));
+    }
+
+    #[test]
+    fn leap20_merge_ranged_never_drops_signed() {
+        let signed = vec![ranged("app", "lib", RelationKind::Required, "^1.0.0")];
+        let caller = vec![
+            ranged("app", "lib", RelationKind::Optional, "*"),
+            ranged("app", "lib", RelationKind::Required, "^1.0.0"),
+        ];
+        let merged = merge_ranged_relations(&signed, &caller);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.contains(&signed[0]));
     }
 }

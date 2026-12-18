@@ -4475,6 +4475,110 @@ fn main() {
         print_once(jobs_path);
         return;
     }
+    if args.shared_store_plan.is_some() || args.shared_store_execute.is_some() {
+        // Leap-20 shared chunk-store migration: plan prints
+        // the fingerprint and writes nothing; execute needs
+        // that exact fingerprint for the same shared dir.
+        let fail = |e: BackupError| -> ! {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(1);
+        };
+        let (shared_dir, confirm) = match (&args.shared_store_plan, &args.shared_store_execute) {
+            (Some(dir), None) => (dir.clone(), None),
+            (None, Some(spec)) => match spec.rsplit_once(':') {
+                Some((dir, token)) if !dir.is_empty() && !token.is_empty() => {
+                    (dir.to_string(), Some(token.to_string()))
+                }
+                _ => {
+                    eprintln!(
+                        "crabby-backup: --shared-store-execute needs <shared-dir>:<fingerprint> from --shared-store-plan"
+                    );
+                    std::process::exit(2);
+                }
+            },
+            _ => unreachable!("parse_args refuses both/neither here"),
+        };
+        let Some(path) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
+            std::process::exit(2);
+        };
+        let all_jobs = match load_jobs_file(path) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!(
+                    "crabby-backup: cannot load jobs file {}: {e}",
+                    path.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let mut jobs: Vec<BackupJob> = Vec::new();
+        for id in &args.shared_jobs {
+            match all_jobs.iter().find(|j| &j.id == id) {
+                Some(job) => jobs.push(job.clone()),
+                None => {
+                    eprintln!("crabby-backup: no job with id {id:?} in {}", path.display());
+                    std::process::exit(2);
+                }
+            }
+        }
+        let shared = std::path::Path::new(&shared_dir);
+        let policy = SharedStorePolicy::default();
+        match confirm {
+            None => match plan_shared_store_for_jobs(&jobs, shared, &policy) {
+                Ok(plan) => {
+                    println!("{}", plan.summary());
+                    for job in &plan.jobs {
+                        println!(
+                            "job {}: {} snapshot(s), {} stored byte(s), {} shared, {} reclaimable",
+                            job.job_id,
+                            job.snapshots,
+                            job.stored_bytes,
+                            job.shared_bytes,
+                            job.reclaimable_bytes
+                        );
+                    }
+                    for step in &plan.steps {
+                        println!("step: {}", step.label());
+                    }
+                    for blocker in &plan.blockers {
+                        println!("blocked: {blocker}");
+                    }
+                    if plan.verdict == SharedStoreVerdict::Recommend {
+                        println!(
+                            "nothing copied or repointed; execute with --shared-store-execute {}:{} {}",
+                            shared_dir,
+                            plan.fingerprint,
+                            args.shared_jobs
+                                .iter()
+                                .map(|id| format!("--shared-job {id}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        );
+                    } else {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => fail(e),
+            },
+            Some(token) => match execute_shared_store_migration(
+                &jobs,
+                shared,
+                &policy,
+                &token,
+                args.shared_retire,
+            ) {
+                Ok(report) => {
+                    for line in report.report_lines() {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => fail(e),
+            },
+        }
+        return;
+    }
+
     if let Some(kind) = &args.service_plan {
         // Leap-19: print the OS service plan; write/install nothing.
         let fail = |e: BackupError| -> ! {

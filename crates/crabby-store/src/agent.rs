@@ -40,8 +40,8 @@ use std::path::Path;
 
 use crate::channels::{Channel, UpdatePolicy, VersionHistory};
 use crate::deps::{
-    merge_relations, relations_from_manifest, resolve_install, signed_install_blockers,
-    AppRelations, ResolutionPlan,
+    merge_ranged_relations, merge_relations, relations_from_manifest, resolve_install_full,
+    signed_install_blockers, AppRelations, FullResolutionPlan, ResolutionPlan,
 };
 use crate::entitlement::{
     plan_update_access, resolve_channel, ChannelOffer, ChannelResolution, UpdateAccessInput,
@@ -61,6 +61,7 @@ use crate::update_plan::{
     build_update_plan, channel_switch_report, plan_rollback_detailed, ChannelSwitchReport,
     DetailedRollbackPlan, MigrationFlags, RetentionPolicy, RollbackRequest, UpdatePlan,
 };
+use crate::version_range::{ranged_relations_from_manifest, OptionalPolicy, RangedRelation};
 use crate::{
     apply_update_offers, assess_manifest_freshness, build_install_plan, builtin_catalog,
     check_updates, generated_at_epoch, load_signed_manifest_file, merge_remote_catalog,
@@ -734,6 +735,27 @@ impl AgentApi {
         relations: &[AppRelations],
         now: i64,
     ) -> Result<ResolutionPlan, String> {
+        Ok(self
+            .resolve_plan_full(requested, relations, &[], &OptionalPolicy::new(), now)?
+            .plan)
+    }
+
+    /// Leap-20 unified resolution: like [`Self::resolve_plan`]
+    /// plus signed ranged relations from the verified manifest
+    /// (required ranges pull/block, recommended included when
+    /// clean, optional only on `policy` opt-in, budget drops
+    /// optional then recommended). Caller `ranged` relations
+    /// may add/tighten, never drop/weaken signed ones. The
+    /// returned plan names every skipped recommendation.
+    /// Read-only; audited; plan only.
+    pub fn resolve_plan_full(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+        policy: &OptionalPolicy,
+        now: i64,
+    ) -> Result<FullResolutionPlan, String> {
         if !self.permissions.can_read {
             self.log(
                 now,
@@ -746,6 +768,7 @@ impl AgentApi {
         }
         if requested.len() > crate::deps::MAX_RESOLVE_APPS
             || relations.len() > crate::deps::MAX_RELATIONS
+            || ranged.len() > crate::version_range::MAX_OPTIONAL_RELATIONS
         {
             self.log(
                 now,
@@ -786,7 +809,21 @@ impl AgentApi {
             .map(relations_from_manifest)
             .unwrap_or_default();
         let merged = merge_relations(&signed_relations, relations);
-        let mut plan = resolve_install(requested, &merged, &offered, &installed);
+        let signed_ranged = self
+            .verified_manifest
+            .as_ref()
+            .map(ranged_relations_from_manifest)
+            .unwrap_or_default();
+        let merged_ranged = merge_ranged_relations(&signed_ranged, ranged);
+        let mut full = resolve_install_full(
+            requested,
+            &merged,
+            &merged_ranged,
+            &offered,
+            &installed,
+            policy,
+        );
+        let plan = &mut full.plan;
         if let Some(blocker) = manifest_blocker {
             // An all-satisfied plan needs no offered bytes, so
             // the missing manifest only blocks when something
@@ -814,7 +851,7 @@ impl AgentApi {
             plan.can_proceed(),
             "plan only; nothing downloaded, installed or removed",
         );
-        Ok(plan)
+        Ok(full)
     }
 
     /// Unified update plan (Leap-10): channel/pin/skip/hold/

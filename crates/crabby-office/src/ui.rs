@@ -111,6 +111,10 @@ pub struct OfficeApp {
     /// criterion to that column, Esc cancels. The buffer is
     /// prefilled with the column's current criterion spelling.
     pub filter_prompt: Option<(u32, String)>,
+    /// Sheets conditional-formatting prompt (Leap-20):
+    /// (range lo, range hi, buffer) while up; Enter adds the
+    /// parsed rule over that range, Esc cancels.
+    pub cf_prompt: Option<(CellAddr, CellAddr, String)>,
     /// Slides presenter view: slide fills the window content,
     /// arrows/Enter/click advance, Esc exits. Notes stay hidden
     /// from the audience surface (status line shows them to the
@@ -178,6 +182,7 @@ impl OfficeApp {
             find_cursor: 0,
             replace_prompt: None,
             filter_prompt: None,
+            cf_prompt: None,
             presenting: false,
             notes_focus: false,
             sort_ascending: false,
@@ -544,6 +549,8 @@ impl OfficeApp {
         } else if self.presenting {
             self.presenting = false;
             self.status = self.locale.t("presenter.closed").into();
+        } else if self.cf_prompt.take().is_some() {
+            self.status = "Conditional formatting unchanged.".into();
         } else if self.filter_prompt.take().is_some() {
             self.status = "Filter criterion unchanged.".into();
         } else if self.replace_prompt.take().is_some() {
@@ -786,6 +793,97 @@ impl OfficeApp {
         }
     }
 
+    /// Data > Conditional (Leap-20): prompt for a rule over
+    /// the selected range (or the used range when a single
+    /// cell is selected). Enter adds it; the grid then renders
+    /// effective formats live.
+    pub fn begin_conditional(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Conditional formatting is a Sheets action.".into();
+            return;
+        }
+        let (lo, hi) = match self.sheet_range() {
+            Some(range) => range,
+            None => match self.sheet.used_range() {
+                Some((max_col, max_row)) => (CellAddr::new(0, 0), CellAddr::new(max_col, max_row)),
+                None => {
+                    self.status = "Conditional formatting: the sheet is empty.".into();
+                    return;
+                }
+            },
+        };
+        self.open_error = None;
+        self.cf_prompt = Some((lo, hi, String::new()));
+        self.status = format!(
+            "Conditional formatting {}:{}: >100, between 10 20, contains:done, duplicate, top:10, above-average, formula:$A1>50, with fill:FFC7CE ink:9C0006 bold stop. Enter adds, Esc cancels.",
+            lo.name(),
+            hi.name()
+        );
+    }
+
+    /// Enter in the conditional prompt: parse + add the rule.
+    /// `clear` removes rules intersecting the range instead.
+    /// An unparseable rule keeps the prompt up; nothing is
+    /// half-applied.
+    pub fn confirm_conditional(&mut self) {
+        let Some((lo, hi, buf)) = self.cf_prompt.clone() else {
+            return;
+        };
+        if buf.trim().eq_ignore_ascii_case("clear") {
+            let removed = self.sheet.clear_cf_rules_in(lo, hi);
+            self.cf_prompt = None;
+            if removed > 0 {
+                self.dirty = true;
+            }
+            self.status = format!(
+                "Cleared {removed} conditional rule(s) intersecting {}:{}.",
+                lo.name(),
+                hi.name()
+            );
+            return;
+        }
+        match crate::sheet::CfRule::parse(&buf, lo, hi) {
+            Some(rule) if self.sheet.add_cf_rule(rule.clone()) => {
+                self.cf_prompt = None;
+                self.dirty = true;
+                let matches = self.sheet.cf_match_count(&rule);
+                self.status = format!(
+                    "Conditional rule added: {} ({matches} cell(s) match now; {} rule(s) on sheet).",
+                    rule.label(),
+                    self.sheet.cf_rules.len()
+                );
+            }
+            _ => {
+                self.status = format!(
+                    "Conditional rule not understood: {buf:?}. Use >100, between 10 20, contains:done, duplicate, top:10, above-average, formula:$A1>50, or clear."
+                );
+            }
+        }
+    }
+
+    /// Data > Clear conditional: remove rules intersecting
+    /// the selection (or all rules for a single cell).
+    pub fn clear_conditional(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Conditional formatting is a Sheets action.".into();
+            return;
+        }
+        let (lo, hi) = match self.sheet_range() {
+            Some(range) => range,
+            None => (
+                CellAddr::new(0, 0),
+                CellAddr::new(u32::MAX / 2, u32::MAX / 2),
+            ),
+        };
+        let removed = self.sheet.clear_cf_rules_in(lo, hi);
+        if removed > 0 {
+            self.dirty = true;
+            self.status = format!("Cleared {removed} conditional rule(s).");
+        } else {
+            self.status = "No conditional rules to clear.".into();
+        }
+    }
+
     /// Review > Lint / Ctrl+L: run the Leap-14 lint planner
     /// over the current surface only (Writer document, the
     /// whole workbook in tab order, or the deck) and show
@@ -1022,6 +1120,8 @@ impl OfficeApp {
                             } else if let Some(buf) = &mut self.find_prompt {
                                 *buf = text;
                                 self.find_cursor = 0;
+                            } else if let Some((_, _, buf)) = &mut self.cf_prompt {
+                                *buf = text;
                             } else if let Some((_, buf)) = &mut self.filter_prompt {
                                 *buf = text;
                             } else if let Some((needle, replacement, editing)) =
@@ -1714,6 +1814,10 @@ impl OfficeApp {
                 }
             }
             (AppMode::Sheets, "reanchor-filters") => self.reanchor_filters(),
+            (AppMode::Sheets, "conditional") => self.begin_conditional(),
+            (AppMode::Sheets, "clear-conditional") => self.clear_conditional(),
+            (_, "cf-confirm") => self.confirm_conditional(),
+            (_, "cf-close") => self.escape(),
             (_, "filter-confirm") => self.confirm_filter(),
             (_, "filter-close") => self.escape(),
             (_, "copy-cells") => {
@@ -1913,6 +2017,10 @@ impl OfficeApp {
             }
             return;
         }
+        if let Some((_, _, buf)) = &mut self.cf_prompt {
+            buf.push_str(s);
+            return;
+        }
         if let Some((_, buf)) = &mut self.filter_prompt {
             buf.push_str(s);
             return;
@@ -1986,6 +2094,10 @@ impl OfficeApp {
             }
             return;
         }
+        if let Some((_, _, buf)) = &mut self.cf_prompt {
+            buf.pop();
+            return;
+        }
         if let Some((_, buf)) = &mut self.filter_prompt {
             buf.pop();
             return;
@@ -2054,6 +2166,10 @@ impl OfficeApp {
         }
         if self.replace_prompt.is_some() {
             self.confirm_replace();
+            return;
+        }
+        if self.cf_prompt.is_some() {
+            self.confirm_conditional();
             return;
         }
         if self.filter_prompt.is_some() {
@@ -2409,6 +2525,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:filter", "Filter", "filter"),
                     b("act:clear-filter", "Clear filter", "clear-filter"),
                     b("act:reanchor-filters", "Re-anchor", "reanchor"),
+                    b("act:conditional", "Conditional", "conditional"),
+                    b("act:clear-conditional", "Clear cond.", "clear-conditional"),
                     b("act:freeze", "Freeze", "freeze"),
                     b("act:insert-row", "Insert row", "row"),
                     b("act:merge", "Merge", "merge"),
@@ -4089,8 +4207,8 @@ fn draw_sheets(
             // span reads as one cell; borders/text are drawn in
             // the merge pass below.
             let fmt = match merge {
-                Some((anchor, _)) => app.sheet.format(anchor),
-                None => app.sheet.format(addr),
+                Some((anchor, _)) => app.sheet.effective_format(anchor),
+                None => app.sheet.effective_format(addr),
             };
             let value = app.sheet.value(addr);
             if let Some(fill) = fmt.fill {
@@ -4218,7 +4336,7 @@ fn draw_sheets(
         for (lo, hi) in app.sheet.merges.clone() {
             let Some(r) = rect_for(lo, hi) else { continue };
             p.border(r, 0.0, 1.0, pal.border.with_alpha(170));
-            let fmt = app.sheet.format(lo);
+            let fmt = app.sheet.effective_format(lo);
             let display = app.sheet.display(lo);
             if !display.is_empty() {
                 let ink = match fmt.ink {
@@ -5285,6 +5403,7 @@ fn draw_open_overlay(
         && app.find_prompt.is_none()
         && app.replace_prompt.is_none()
         && app.filter_prompt.is_none()
+        && app.cf_prompt.is_none()
         && app.pending_confirm.is_none()
     {
         return;
@@ -5398,6 +5517,62 @@ fn draw_open_overlay(
                     if editing { "Replace all" } else { "Next" },
                 ),
             ],
+        );
+    } else if let Some((lo, hi, buf)) = app.cf_prompt.clone() {
+        chrome::heading(
+            text,
+            p,
+            &format!("Conditional formatting {}:{}", lo.name(), hi.name()),
+            x,
+            card.y() + 34.0,
+            pal,
+        );
+        for (i, line) in text
+            .wrap(
+                ">100, between 10 20, contains:done, duplicate, unique, top:10, bottom:10%, above-average, formula:$A1>50; style fill:FFC7CE ink:9C0006 bold italic stop; clear removes rules here. Enter adds; Esc cancels.",
+                12.5,
+                inner_w,
+                3,
+            )
+            .iter()
+            .enumerate()
+        {
+            text.draw(p, line, x, card.y() + 58.0 + i as f32 * 17.0, 12.5, pal.muted);
+        }
+        let field = Rect::new(x, card.y() + 116.0, inner_w, 38.0);
+        p.rounded_rect(field, 9.0, pal.field);
+        p.border(field, 9.0, 1.2, pal.accent);
+        app.hits.push_semantic(
+            field,
+            "prompt-field",
+            HitMeta::button("Prompt text field").role(ui::Role::TextField),
+        );
+        let shown = if buf.is_empty() {
+            ">100 fill:FFC7CE ink:9C0006".to_string()
+        } else {
+            buf.clone()
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 13.0, inner_w - 36.0),
+            field.x() + 14.0,
+            field.center().y + 4.5,
+            13.0,
+            if buf.is_empty() { pal.faint } else { pal.ink },
+        );
+        if !buf.is_empty() {
+            let caret_x = field.x() + 16.0 + text.width(&shown, 13.0);
+            if caret_x < field.right() - 8.0 {
+                p.fill_rect(Rect::new(caret_x, field.y() + 9.0, 2.0, 20.0), CRAB);
+            }
+        }
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[("act:cf-close", "Cancel"), ("act:cf-confirm", "Add rule")],
         );
     } else if let Some((col, buf)) = app.filter_prompt.clone() {
         chrome::heading(
@@ -6341,6 +6516,37 @@ mod gui_wiring_tests {
         // Undo removes the paste in one step.
         app.activate("act:undo");
         assert_eq!(app.sheet.input(at("E1")), "");
+    }
+
+    #[test]
+    fn leap20_conditional_ribbon_prompt_and_clear() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        app.sheet = Sheet::from_csv("t", "item,total\na,10\nb,200\nc,5\n");
+        app.activate("cell:B2");
+        app.extend_selection_to(CellAddr::parse("B4").unwrap());
+        app.activate("act:conditional");
+        assert!(app.cf_prompt.is_some(), "{}", app.status);
+        app.type_text(">100 fill:FFC7CE ink:9C0006 bold");
+        app.enter();
+        assert!(app.cf_prompt.is_none(), "{}", app.status);
+        assert_eq!(app.sheet.cf_rules.len(), 1);
+        assert!(app.status.contains("1 cell(s) match"), "{}", app.status);
+        assert_eq!(
+            app.sheet
+                .effective_format(CellAddr::parse("B3").unwrap())
+                .fill,
+            Some(0xFFC7CE)
+        );
+        // Bad rule keeps the prompt up.
+        app.activate("act:conditional");
+        app.type_text("frobnicate");
+        app.enter();
+        assert!(app.cf_prompt.is_some());
+        app.escape();
+        assert!(app.cf_prompt.is_none());
+        // Clear conditional removes it (selection still B2:B4).
+        app.activate("act:clear-conditional");
+        assert!(app.sheet.cf_rules.is_empty(), "{}", app.status);
     }
 
     #[test]

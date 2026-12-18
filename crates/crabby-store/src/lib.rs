@@ -96,8 +96,9 @@ pub use preflight::{
 pub mod channels;
 pub mod deps;
 pub use deps::{
-    merge_relations, relations_from_manifest, resolve_install, signed_install_blockers,
-    AppRelations, Dependency, ResolutionPlan, ResolveAction, ResolvedApp,
+    merge_ranged_relations, merge_relations, relations_from_manifest, resolve_install,
+    resolve_install_full, signed_install_blockers, AppRelations, Dependency, FullResolutionPlan,
+    ResolutionPlan, ResolveAction, ResolvedApp,
 };
 pub mod delta;
 pub mod entitlement;
@@ -111,9 +112,9 @@ pub use entitlement::{
 pub mod library;
 pub mod offline_bundle;
 pub use offline_bundle::{
-    plan_offline_bundle, verify_bundle_contents, BundleBlocker, BundleContentsReport, BundleItem,
-    BundlePolicy, BundlePurpose, BundleVolume, OfflineBundlePlan, PresentArtifact,
-    MAX_BUNDLE_ITEMS, MAX_BUNDLE_VOLUMES,
+    plan_offline_bundle, plan_offline_bundle_ranged, verify_bundle_contents, BundleBlocker,
+    BundleContentsReport, BundleItem, BundlePolicy, BundlePurpose, BundleVolume, OfflineBundlePlan,
+    PresentArtifact, MAX_BUNDLE_ITEMS, MAX_BUNDLE_VOLUMES,
 };
 pub mod remote;
 pub mod rollout_plan;

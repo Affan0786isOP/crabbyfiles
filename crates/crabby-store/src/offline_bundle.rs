@@ -60,7 +60,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::deps::{resolve_install, AppRelations, ResolveAction};
+use crate::deps::{resolve_install_full, AppRelations, ResolveAction};
+use crate::version_range::{OptionalPolicy, RangedRelation};
 use crate::{ManifestEntry, Version};
 
 /// Most artifacts one bundle plan will carry.
@@ -284,6 +285,54 @@ pub fn plan_offline_bundle(
     policy: &BundlePolicy,
     now_unix: u64,
 ) -> Result<OfflineBundlePlan, String> {
+    // Leap-20: signed ranged relations ride on the offered
+    // entries themselves, so even this entry point honours
+    // them (required pull/block, recommended included when
+    // clean, optional only via the ranged variant's policy).
+    let ranged: Vec<RangedRelation> = offered
+        .iter()
+        .flat_map(|entry| {
+            entry.range_relations.iter().map(|rel| RangedRelation {
+                app_id: entry.app_id.clone(),
+                dependency: rel.dependency.clone(),
+                kind: rel.kind,
+                range: rel
+                    .parsed_range()
+                    .map(|r| r.canonical())
+                    .unwrap_or_else(|| rel.range.clone()),
+            })
+        })
+        .collect();
+    plan_offline_bundle_ranged(
+        requested,
+        relations,
+        &ranged,
+        offered,
+        installed,
+        manifest_generated_unix,
+        policy,
+        &OptionalPolicy::new(),
+        now_unix,
+    )
+}
+
+/// Leap-20 ranged variant: caller ranged relations (merged
+/// with signed ones by the caller) and the optional policy
+/// (opt-ins, recommended on/off, download budget) apply to
+/// the bundle closure; skipped recommendations are warnings,
+/// never silent omissions from the media.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_offline_bundle_ranged(
+    requested: &[String],
+    relations: &[AppRelations],
+    ranged: &[RangedRelation],
+    offered: &[ManifestEntry],
+    installed: &[(String, Version)],
+    manifest_generated_unix: Option<u64>,
+    policy: &BundlePolicy,
+    optional_policy: &OptionalPolicy,
+    now_unix: u64,
+) -> Result<OfflineBundlePlan, String> {
     policy.validate()?;
     if requested.len() > MAX_BUNDLE_ITEMS || offered.len() > MAX_BUNDLE_ITEMS {
         return Err(format!("over the {MAX_BUNDLE_ITEMS}-item bundle cap"));
@@ -323,12 +372,28 @@ pub fn plan_offline_bundle(
     // For a fresh machine the source's installed state must
     // not shrink the bundle: resolve against an empty
     // installed set so every closure app needs its artifact.
-    let resolution = match policy.purpose {
-        BundlePurpose::FreshMachine => resolve_install(requested, relations, offered, &[]),
-        BundlePurpose::UpdateThisMachine => {
-            resolve_install(requested, relations, offered, installed)
+    let full = match policy.purpose {
+        BundlePurpose::FreshMachine => {
+            resolve_install_full(requested, relations, ranged, offered, &[], optional_policy)
         }
+        BundlePurpose::UpdateThisMachine => resolve_install_full(
+            requested,
+            relations,
+            ranged,
+            offered,
+            installed,
+            optional_policy,
+        ),
     };
+    for skipped in &full.skipped {
+        warnings.push(format!(
+            "{} {} not bundled: {}",
+            skipped.kind.label(),
+            skipped.app_id,
+            skipped.reason
+        ));
+    }
+    let resolution = full.plan;
     for blocker in &resolution.blockers {
         blockers.push(BundleBlocker::Resolver(blocker.clone()));
     }
