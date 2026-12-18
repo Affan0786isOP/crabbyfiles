@@ -18,6 +18,11 @@ version (currently 0.2.0, pre-release; packaging prep on
 - **Gallery index exact**: 39 unindexed Leap-2 Light/Dark/Glass
   screenshots indexed (Archive/Viewer/Notes/PDF/Task Manager);
   refs == disk at 1,967 PNGs.
+- **Calculator Leap-3** (Remy PR #285 merged `2027f7b3`):
+  number theory (Pollard-rho factorisation, totient/mobius/
+  divisor functions, Lehmer primepi), distributions, one-way
+  ANOVA, quadratic solver; chief wired `calculator.factor`/
+  `anova`/`quadratic` into the agent catalog (now **449**).
 - **Fourth agent**: Glint (@crabbyfiles-glint) accepted write
   access; lane Leaps 5-8 + packaging, first bundle Leap 6
   distro, branch + PR.

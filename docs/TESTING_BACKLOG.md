@@ -924,3 +924,21 @@ app, the testing still owed before the app can be called done.
 - [ ] Gallery 1,967 refs == disk verified by script at
       landing; visual Light/Dark/Glass inspection of the 39
       newly indexed Leap-2 shots still owed
+
+## Chief Leap-3 bundles (2026-12-17 23:11 EST cycle)
+- [ ] Shell/Settings Leap-3 (`1e9a82f6`, 448 lib + 5 bin tests):
+      Settings UI to edit shortcuts / clear launch history;
+      Alt+Tab/F5 arms resolve through ShortcutRegistry;
+      nav-history persistence; Light/Dark/Glass screenshots
+      (Recommended frecency, Did-you-mean); real-keyboard
+      Alt+Left/Right + rebound-chord verification
+- [ ] Mail/Calendar Leap-3 (`f1010d47`, mail 170 + calendar 150
+      lib tests): GUI surfaces (send-later picker, follow-up/
+      block/duplicate panels, tasks view, free-slot dialog) +
+      Light/Dark/Glass screenshots; scheduled-send drain in
+      main loop tick; follow-up auto-arm on send; VTODO in
+      persist format + CalDAV sync; agent verbs for
+      scheduled-send/follow-up/tasks/free-slots
+- [ ] Calculator Leap-3 agent wiring: catalog 449 pins updated
+      by chief; bus-reachability test for
+      calculator.factor/anova/quadratic at integration batch

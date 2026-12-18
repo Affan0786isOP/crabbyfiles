@@ -294,7 +294,7 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 446-action catalog stays host-side (registry.descriptors;
+    // 449-action catalog stays host-side (registry.descriptors;
     // +4 Viewer Leap-2 verbs health/search_images/read_metadata/
     // analyze_image (read_color_profile was already counted,
     // now bus-reachable), +4 PDF Leap-2 verbs properties/list_links/follow_link/
@@ -315,11 +315,11 @@ fn suite_actions_and_registry_listing() {
     // recount 2026-12-17 chief 22:11 EST: stale 414/422/435 pins
     // measured 439, +1 browser.retry_download and +3 Clock Leap-2
     // reads upcoming_alarms/city_transitions/focus_plan wired
-    // here = 446), and
+    // here = 449), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 446);
-    assert!(list.len() < 446);
+    assert_eq!(reg.descriptors().len(), 449);
+    assert!(list.len() < 449);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -343,7 +343,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (446): auth/login/lock control verbs
+    // Host-side catalog (449): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {
