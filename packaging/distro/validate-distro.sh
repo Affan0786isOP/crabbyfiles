@@ -283,6 +283,16 @@ rm "$STAGE_TMP/release/crabby-agent-mcp"
 if sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" "$STAGE_TMP/includes.chroot" 2>/dev/null; then
   err "stage-suite.sh succeeded with a missing binary"
 fi
+# Strict CLI: extra args are usage errors (rc2), never ignored;
+# qemu-boot-test env knobs are validated before tool checks.
+rc=0; sh "$DISTRO/stage-suite.sh" a b c 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "stage-suite.sh extra arg rc=$rc, want 2"
+rc=0; sh "$DISTRO/qemu-boot-test.sh" a b c 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "qemu-boot-test.sh extra arg rc=$rc, want 2"
+rc=0; QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "qemu-boot-test.sh bad timeout rc=$rc, want 2"
+rc=0; QEMU_MEMORY_MB=99999999999999999999 sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "qemu-boot-test.sh huge memory rc=$rc, want 2"
 
 # --- first-boot hook: once per home, opt-out honored ---
 mkdir -p "$STAGE_TMP/home" "$STAGE_TMP/stubbin"
