@@ -47,6 +47,12 @@ def problems(root):
         'clipboard --from "$clip_tool"',
         'clipboard --apply "$clip_tool"',
         "clip_tool=wayland", "clip_tool=x11", "x11|wayland",
+        "--drag-drop watch|none", "drag_drop=watch",
+        'drag-drop --dir "$drag_dir"',
+        '--sync-drop "$drop_dir"',
+        "drag-drop/drop", "received.names",
+        "keeping last offer",
+        "No real file-manager",
     ]:
         if needle not in script:
             out.append(f"sync script missing {needle!r}")
@@ -59,6 +65,9 @@ def problems(root):
             "--clipboard-file %t/crabby-guest/clipboard.seam",
             "--file-inbox %h/.local/share/crabby/guest-agent/files-inbox",
             "--file-outbox %h/.local/share/crabby/guest-agent/files-outbox",
+            "--drag-drop-dir %t/crabby-guest/drag-drop",
+            "drag-drop names",
+            "Real file-manager drag",
             "ReadWritePaths=%t/crabby-guest %h/.local/share/crabby/guest-agent",
             "--reconnect-secs 5", "--execute",
             "RuntimeDirectoryMode=0700",
@@ -66,6 +75,9 @@ def problems(root):
         ],
         "crabby-guest-sync.service": [
             "crabby-guest-sync.sh --loop",
+            "windows feed + clipboard + drag-drop names",
+            "%t/crabby-guest/drag-drop/drop",
+            "received.names",
             "--state-dir %t/crabby-guest",
             "--agent-bin /usr/local/bin/crabby-guest-agent",
             "--execute", "RuntimeDirectoryMode=0700",

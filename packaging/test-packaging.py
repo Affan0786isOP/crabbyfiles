@@ -1476,6 +1476,16 @@ def test_guest_agent(tmp):
         "def val(flag):\n"
         "    return args[args.index(flag) + 1] if flag in args else None\n"
         "clip = pathlib.Path(os.environ['CRABBY_FAKE_CLIPBOARD'])\n"
+        "if args and args[0] == 'drag-drop':\n"
+        "    log = os.environ.get('CRABBY_FAKE_DRAG_LOG')\n"
+        "    if log:\n"
+        "        with open(log, 'a') as fh:\n"
+        "            fh.write(' '.join(args) + '\\n')\n"
+        "    if os.environ.get('CRABBY_FAKE_DRAG_FAIL'):\n"
+        "        print('fake drag-drop refusal', file=sys.stderr)\n"
+        "        print('second line must not be logged', file=sys.stderr)\n"
+        "        sys.exit(1)\n"
+        "    sys.exit(0)\n"
         "if '--apply' in args:\n"
         "    seam = pathlib.Path(val('--seam'))\n"
         "    if not (seam.is_file() and seam.stat().st_size):\n"
@@ -1646,9 +1656,65 @@ def test_guest_agent(tmp):
           and clip_state.read_text() == "liveness host"
           and (lstate / "clipboard.seam").read_text() == "liveness host",
           "guest sync loop re-applies seam after serve death")
+    # Drag-drop watch (default): seam + drop dirs created
+    # 0700, agent invoked names-only via --sync-drop; the
+    # script never prints dropped names.
+    drag_log = tmp / "fake-drag.log"
+    denv = dict(env)
+    denv["CRABBY_FAKE_DRAG_LOG"] = str(drag_log)
+    dstate = tmp / "guest-state-drag"
+    dbase = [str(script), "--once", "--state-dir", str(dstate),
+             "--feed", "none", "--clipboard", "none",
+             "--agent-bin", str(fake_agent)]
+    proc = run(dbase, env=denv)
+    check(proc.returncode == 0 and not dstate.exists()
+          and "drag-drop: watch" in proc.stdout,
+          "guest sync drag-drop dry run prints plan, creates no state")
+    proc = run([*dbase, "--execute"], env=denv)
+    drop = dstate / "drag-drop" / "drop"
+    check(proc.returncode == 0 and drop.is_dir()
+          and oct((dstate / "drag-drop").stat().st_mode)[-3:] == "700"
+          and oct(drop.stat().st_mode)[-3:] == "700"
+          and drag_log.read_text().strip() == (
+              f"drag-drop --dir {dstate / 'drag-drop'} "
+              f"--sync-drop {drop} --execute"),
+          f"guest sync drag-drop creates 0700 dirs and syncs "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    # --drag-drop none: no dirs, no invocation.
+    nstate = tmp / "guest-state-drag-none"
+    drag_log.write_text("")
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(nstate), "--feed", "none",
+                "--clipboard", "none", "--drag-drop", "none",
+                "--agent-bin", str(fake_agent)], env=denv)
+    check(proc.returncode == 0
+          and not (nstate / "drag-drop").exists()
+          and drag_log.read_text() == "",
+          "guest sync --drag-drop none skips seam entirely")
+    # Agent failure: cycle rc1, first error line only,
+    # last offer kept (dirs untouched).
+    fenv = dict(denv)
+    fenv["CRABBY_FAKE_DRAG_FAIL"] = "1"
+    proc = run([*dbase, "--execute"], env=fenv)
+    check(proc.returncode == 1
+          and "keeping last offer" in proc.stderr
+          and "fake drag-drop refusal" in proc.stderr
+          and "second line" not in proc.stderr
+          and drop.is_dir(),
+          "guest sync drag-drop failure rc1, bounded first line")
+    # Symlinked drop dir refused, victim intact.
+    dvictim = tmp / "drag-victim"
+    dvictim.mkdir()
+    drop.rmdir()
+    drop.symlink_to(dvictim, target_is_directory=True)
+    proc = run([*dbase, "--execute"], env=denv)
+    check(proc.returncode == 1 and not any(dvictim.iterdir()),
+          "guest sync refuses symlinked drag-drop drop dir")
     for bad in (["--bogus"], ["--once", "--once"],
                 ["--interval-ms", "5"], ["--feed", "bogus"],
-                ["--clipboard", "bogus"]):
+                ["--clipboard", "bogus"],
+                ["--drag-drop", "bogus"],
+                ["--drag-drop", "watch", "--drag-drop", "none"]):
         proc = run([str(script), *bad], env=env)
         check(proc.returncode == 2,
               f"guest sync {bad} refused rc2 (got {proc.returncode})")

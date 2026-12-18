@@ -1,5 +1,5 @@
 [Unit]
-Description=CrabbyFiles guest seam sync (windows feed + clipboard)
+Description=CrabbyFiles guest seam sync (windows feed + clipboard + drag-drop names)
 Documentation=https://github.com/crabbyfiles/crabbyfiles/blob/main/docs/COMPATIBILITY.md
 After=graphical-session.target
 PartOf=graphical-session.target
@@ -11,6 +11,11 @@ RuntimeDirectoryMode=0700
 # Auto-detects the enumerator/clipboard tool from the session
 # environment; override via a drop-in ExecStart with explicit
 # flags, e.g. --feed sway --clipboard wl.
+# Drag-drop is names only: files placed in
+# %t/crabby-guest/drag-drop/drop are offered to the host by
+# base name, and %t/crabby-guest/drag-drop/received.names
+# lists host offers. No real file-manager drag events are
+# captured; disable with --drag-drop none in a drop-in.
 ExecStart=/usr/local/lib/crabbyfiles/crabby-guest-sync.sh --loop --interval-ms 1000 --state-dir %t/crabby-guest --agent-bin /usr/local/bin/crabby-guest-agent --execute
 Restart=on-failure
 RestartSec=5

@@ -1,5 +1,5 @@
 [Unit]
-Description=CrabbyFiles guest agent (seamless VM windows/clipboard/file transfer)
+Description=CrabbyFiles guest agent (seamless VM windows/clipboard/file transfer, drag-drop names)
 Documentation=https://github.com/crabbyfiles/crabbyfiles/blob/main/docs/COMPATIBILITY.md
 After=graphical-session.target
 PartOf=graphical-session.target
@@ -11,10 +11,14 @@ Type=simple
 # File-transfer dirs are persistent (received files must
 # survive logout), under the user's data dir; the receiver
 # refuses symlinked components and never overwrites.
+# The drag-drop seam is names only: the sync unit maintains
+# the watched drop dir (%t/crabby-guest/drag-drop/drop) and
+# received.names lists host offers. Real file-manager drag
+# events are not captured or claimed.
 RuntimeDirectory=crabby-guest
 RuntimeDirectoryMode=0700
 ExecStartPre=/usr/bin/mkdir -p %h/.local/share/crabby/guest-agent/files-inbox %h/.local/share/crabby/guest-agent/files-outbox
-ExecStart=/usr/local/bin/crabby-guest-agent --windows-feed %t/crabby-guest/windows.feed --clipboard-file %t/crabby-guest/clipboard.seam --file-inbox %h/.local/share/crabby/guest-agent/files-inbox --file-outbox %h/.local/share/crabby/guest-agent/files-outbox --reconnect-secs 5 --execute
+ExecStart=/usr/local/bin/crabby-guest-agent --windows-feed %t/crabby-guest/windows.feed --clipboard-file %t/crabby-guest/clipboard.seam --file-inbox %h/.local/share/crabby/guest-agent/files-inbox --file-outbox %h/.local/share/crabby/guest-agent/files-outbox --drag-drop-dir %t/crabby-guest/drag-drop --reconnect-secs 5 --execute
 Restart=on-failure
 RestartSec=5
 # The agent only reads/writes its seam files and the

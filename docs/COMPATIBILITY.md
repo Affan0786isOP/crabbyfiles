@@ -452,7 +452,19 @@ refuse to launch, and `assoc decide` stays decision-only.
   validated against exactly what the daemon will announce and
   written atomically at 0600 with symlinked parent/target
   refusal; the consumer prints recorded inbox names and
-  creates nothing. File-content transfer is a separate
+  creates nothing. The packaged sync loop bridges a watched
+  drop directory to the seam (`drag-drop --sync-drop DROP`,
+  `--drag-drop watch|none` in `crabby-guest-sync.sh`, on by
+  default; the agent unit passes `--drag-drop-dir`): base
+  names of regular files/directories placed in
+  `drag-drop/drop` become the current offer (sorted,
+  dotfiles/symlinks/other types skipped and counted,
+  hostile/over-cap listings refuse whole, emptying the
+  directory clears), and host offers are mirrored to
+  `drag-drop/received.names` for an operator/file-manager
+  bridge — still names only, nothing materialized, and no
+  real file-manager drag start/drop events are captured or
+  claimed. File-content transfer is a separate
   negotiated capability (`caps::FILE_TRANSFER`, kinds 12-18:
   `FileOffer`/`FileAccept`/`FileChunk`/`FileComplete`/
   `FileAbort`/`FileStored`/`FileResume`; `file_transfer.rs`
