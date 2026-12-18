@@ -676,12 +676,51 @@ impl SearchHistory {
             .map(|t| SearchHistory::parse(&t))
             .unwrap_or_default()
     }
+    /// Atomic save: unique create-new temp beside the target,
+    /// fsync, rename (0600 on Unix). A crash mid-save leaves the
+    /// previous history intact instead of a truncated file.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
-        std::fs::write(path, self.to_text())
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("txt.tmp-{}-{nonce}", std::process::id()));
+        let write_tmp = |tmp: &Path| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(tmp)?;
+            f.write_all(self.to_text().as_bytes())?;
+            f.sync_all()
+        };
+        if let Err(e) = write_tmp(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
+}
+
+/// History file inside the shell data dir (the host owns the
+/// dir choice; `default_path` stays for standalone callers).
+pub fn history_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("search-history.txt")
 }
 
 // ---------------------------------------------------------------- overlay
@@ -854,6 +893,28 @@ impl SearchOverlay {
         let cur = self.selected.min(count - 1) as isize;
         self.selected = (cur + delta).rem_euclid(count as isize) as usize;
         Some(self.selected)
+    }
+
+    /// Direct selection (mouse click / wheel landing): clamped
+    /// to the visible rows, `None` when nothing is visible.
+    pub fn select(&mut self, corpus: &SearchCorpus, now_unix: i64, index: usize) -> Option<usize> {
+        let count = self.visible_count(corpus, now_unix);
+        if count == 0 {
+            self.selected = 0;
+            return None;
+        }
+        self.selected = index.min(count - 1);
+        Some(self.selected)
+    }
+
+    pub fn visible_count(&self, corpus: &SearchCorpus, now_unix: i64) -> usize {
+        if !self.open {
+            return 0;
+        }
+        self.visible(corpus, now_unix)
+            .iter()
+            .map(|g| g.results.len())
+            .sum()
     }
 
     pub fn selected_result(&self, corpus: &SearchCorpus, now_unix: i64) -> Option<SearchResult> {
@@ -1172,5 +1233,40 @@ mod tests {
         for kind in ResultKind::ALL {
             assert_eq!(ResultKind::from_id(kind.id()), Some(kind));
         }
+    }
+
+    #[test]
+    fn history_save_is_atomic_and_select_clamps() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-search-history-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = history_path(&dir);
+        let mut history = SearchHistory::new();
+        history.record("brightness");
+        history.save(&path).unwrap();
+        assert_eq!(SearchHistory::load(&path), history);
+        history.record("volume");
+        history.save(&path).unwrap();
+        assert_eq!(
+            SearchHistory::load(&path).entries(),
+            ["volume", "brightness"]
+        );
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(names, ["search-history.txt"], "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Direct selection clamps to visible rows.
+        let c = corpus();
+        let mut overlay = SearchOverlay::new(SearchHistory::new());
+        overlay.open();
+        overlay.set_query("firefox");
+        let count = overlay.visible_count(&c, 0);
+        assert!(count > 0);
+        assert_eq!(overlay.select(&c, 0, 999), Some(count - 1));
+        overlay.close();
+        assert_eq!(overlay.visible_count(&c, 0), 0);
+        assert_eq!(overlay.select(&c, 0, 0), None);
     }
 }
