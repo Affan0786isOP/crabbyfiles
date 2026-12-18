@@ -39,6 +39,7 @@
 use std::path::Path;
 
 use crate::channels::Channel;
+use crate::schedule::{AutoUpdatePolicy, DeviceConditions, PendingUpdate, QueuePlan};
 use crate::{
     apply_update_offers, assess_manifest_freshness, build_install_plan, builtin_catalog,
     check_updates, generated_at_epoch, load_signed_manifest_file, merge_remote_catalog,
@@ -524,6 +525,81 @@ impl AgentApi {
         })
     }
 
+    /// Plan when already-accepted pending updates should run
+    /// under the host's scheduling policy and device conditions
+    /// (Leap-5 wiring of the Leap-4 `schedule` planner, which
+    /// was library-only). Plan only: downloads and installs
+    /// nothing, probes no OS state — the host supplies policy,
+    /// pending list and conditions. Read-only; audited.
+    /// Oversized inputs are refused, not silently truncated.
+    pub fn schedule_plan(
+        &mut self,
+        policy: &AutoUpdatePolicy,
+        pending: &[PendingUpdate],
+        conditions: &DeviceConditions,
+        now: i64,
+        utc_offset_minutes: i32,
+        throughput_bytes_per_sec: Option<u64>,
+    ) -> Result<QueuePlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "schedule_plan",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        if pending.len() > crate::schedule::MAX_PENDING_UPDATES {
+            self.log(
+                now,
+                "schedule_plan",
+                format!("refused: {} pending updates over cap", pending.len()),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "too many pending updates ({} > {})",
+                pending.len(),
+                crate::schedule::MAX_PENDING_UPDATES
+            ));
+        }
+        if !(-720..=840).contains(&utc_offset_minutes) {
+            return Err(format!(
+                "utc offset {utc_offset_minutes} minutes out of range"
+            ));
+        }
+        if pending
+            .iter()
+            .any(|u| u.app_id.is_empty() || u.app_id.chars().count() > 128)
+        {
+            return Err("pending update with empty or overlong app id".into());
+        }
+        let plan = policy.plan_queue(
+            pending,
+            conditions,
+            now,
+            utc_offset_minutes,
+            throughput_bytes_per_sec,
+        );
+        self.log(
+            now,
+            "schedule_plan",
+            format!(
+                "mode {}: {} install, {} download-only, {} deferred, {} planned byte(s)",
+                policy.mode.code(),
+                plan.install_count,
+                plan.download_count,
+                plan.deferred_count,
+                plan.planned_download_bytes
+            ),
+            true,
+            "plan only; nothing downloaded or installed",
+        );
+        Ok(plan)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -603,6 +679,13 @@ impl AgentApi {
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            mk(
+                "schedule_plan",
+                "When accepted updates should run (policy + conditions; plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason,
             ),
             mk(
                 "load_manifest",
@@ -1548,5 +1631,102 @@ mod tests {
             },
         );
         assert!(blind.health(0).is_err());
+    }
+    #[test]
+    fn leap5_schedule_plan_is_read_only_audited_and_bounded() {
+        use crate::schedule::{AutoUpdateMode, UpdateAction};
+        use crate::Version;
+        let pending = vec![
+            PendingUpdate {
+                app_id: "crabby-files".into(),
+                from_version: Version::parse("0.1.3").unwrap(),
+                to_version: Version::parse("0.2.0").unwrap(),
+                download_bytes: 1_000,
+                security: true,
+                released_unix: 1_700_000_000,
+                attempts: 0,
+                last_attempt_unix: None,
+            },
+            PendingUpdate {
+                app_id: "crabby-office".into(),
+                from_version: Version::parse("0.1.0").unwrap(),
+                to_version: Version::parse("0.2.0").unwrap(),
+                download_bytes: 2_000,
+                security: false,
+                released_unix: 1_700_000_100,
+                attempts: 0,
+                last_attempt_unix: None,
+            },
+        ];
+        let mut api = AgentApi::new(None, "stable", AgentPermissions::default());
+        // Default policy is notify-only: everything defers.
+        let plan = api
+            .schedule_plan(
+                &AutoUpdatePolicy::default(),
+                &pending,
+                &DeviceConditions::default(),
+                1_700_100_000,
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(plan.deferred_count, 2);
+        assert_eq!(plan.install_count, 0);
+        // Auto-install with clean conditions installs both,
+        // security first.
+        let auto = AutoUpdatePolicy {
+            mode: AutoUpdateMode::AutoInstall,
+            ..AutoUpdatePolicy::default()
+        };
+        let plan = api
+            .schedule_plan(
+                &auto,
+                &pending,
+                &DeviceConditions::default(),
+                1_700_100_000,
+                -300,
+                Some(1_000),
+            )
+            .unwrap();
+        assert_eq!(plan.install_count, 2);
+        assert_eq!(plan.decisions[0].app_id, "crabby-files");
+        assert_eq!(plan.decisions[0].action, UpdateAction::InstallNow);
+        assert_eq!(plan.planned_download_bytes, 3_000);
+        assert_eq!(plan.estimated_seconds, Some(3));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "schedule_plan" && a.allowed));
+        assert_eq!(
+            api.audit()
+                .iter()
+                .filter(|e| e.action == "schedule_plan")
+                .count(),
+            2
+        );
+        // Bounds are refused, not truncated; read gate applies.
+        let many: Vec<PendingUpdate> = (0..=crate::schedule::MAX_PENDING_UPDATES)
+            .map(|i| PendingUpdate {
+                app_id: format!("app-{i}"),
+                ..pending[0].clone()
+            })
+            .collect();
+        assert!(api
+            .schedule_plan(&auto, &many, &DeviceConditions::default(), 0, 0, None)
+            .is_err());
+        assert!(api
+            .schedule_plan(&auto, &pending, &DeviceConditions::default(), 0, 9999, None)
+            .is_err());
+        let mut blind = AgentApi::new(
+            None,
+            "stable",
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind
+            .schedule_plan(&auto, &pending, &DeviceConditions::default(), 0, 0, None)
+            .is_err());
     }
 }
