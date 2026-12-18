@@ -283,6 +283,32 @@ def main() -> int:
         err(f"packaging/linux/suite/{name}.desktop is not a visible "
             "apps/tools catalog row (stale or shell surface)")
 
+    # Functional fields of the checked-in desktops must match the
+    # catalog row install.sh generates from: a static entry that
+    # drops MimeType/%F (or claims associations the catalog does
+    # not) silently breaks Open With / default-app handling for
+    # anyone shipping the checked-in files. Name/Comment/Keywords
+    # may be richer in the static files and are not pinned.
+    by_binary = {r[1]: r for r in rows}
+    for name in sorted(on_disk & expected - EXTRA_SUITE_DESKTOPS):
+        row = by_binary[name]
+        entry = {}
+        section = None
+        for line in (suite_dir / f"{name}.desktop").read_text(
+                ).splitlines():
+            if line.startswith("["):
+                section = line
+            elif section == "[Desktop Entry]" and "=" in line:
+                key, value = line.split("=", 1)
+                entry.setdefault(key, value)
+        want = {"Categories": row[4],
+                "Exec": (row[1] + " " + row[10]).strip(),
+                "MimeType": row[8]}
+        for key, value in want.items():
+            if entry.get(key, "") != value:
+                err(f"packaging/linux/suite/{name}.desktop {key}="
+                    f"{entry.get(key, '')!r} != catalog {value!r}")
+
     if problems:
         print("suite catalog check FAILED:")
         for problem in problems:

@@ -7,6 +7,6 @@ Comment=Hardware and connected devices
 Exec=crabby-devmgr
 Icon=crabby-devmgr
 Terminal=false
-Categories=System;
+Categories=System;HardwareSettings;Utility;
 Keywords=crabby;devices;hardware;drivers;usb;pci;manager;
 StartupNotify=true
