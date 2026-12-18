@@ -49,6 +49,31 @@ Same app+group+title reposts within 60s coalesce in place.
 Delivery still obeys per-app prefs and focus/DND. Chrome
 localizes with `--locale en|fr|de|es` (content untranslated).
 
+## Hardening (Leap-4)
+
+Every ingress is bounded and panic-free on hostile input:
+post/agent/D-Bus/CLI fields are capped before cloning (title
+120, body 1000, actions 5, app id 128 chars; D-Bus action and
+hint arrays truncated), control/bidi/invisible-tag characters
+are stripped, and all time arithmetic is checked/saturating
+(extreme timestamps, TTLs and snoozes cannot overflow). The
+store parser caps file size (4 MiB), line length and field
+counts, dedupes permission rows (first row wins, so a crafted
+duplicate cannot unblock an app), clamps timestamps to
+1970-2100, and skips malformed lines; serialization is capped
+to the same counts the loader accepts, and `save` refuses to
+write a store `load` would reject. Writes are atomic
+(create-new 0600 temp + rename + fsync); `--post` additionally
+retries on top of a concurrent writer instead of clobbering
+it (optimistic fingerprint check, 3 attempts). Queues are
+capped everywhere: inbox 200, history 500, permissions 512,
+schedules 16, banner queue 64, audit ring 1000, D-Bus event
+log 256 / pending signals 1024. Audit and D-Bus event logs are
+redacted (ids, app slugs and deliveries only — never titles,
+summaries or bodies), agent search requires a non-empty query
+and caps results, and `list_redacted` exposes metadata only.
+Truncation/mutation sweeps over the store format run in tests.
+
 ## Window
 
 Light, Dark and Glass themes (glass chrome only; dialogs and
@@ -115,6 +140,10 @@ library facade, not a network endpoint.
   shows this in-product.
 - Banners are drawn by this window, not the OS. Action
   buttons record the invocation; app callbacks are not wired.
+- The shared store still has no lock file: `--post` merges
+  optimistically and the GUI reloads on change, but a writer
+  racing the final rename can still lose an update
+  (last-writer-wins in that narrow window).
 - No sound engine yet, so there are no per-app sound settings.
 - Quiet-hours/schedule clock uses UTC (offset 0) until the
   suite shares a local-offset helper; the model already

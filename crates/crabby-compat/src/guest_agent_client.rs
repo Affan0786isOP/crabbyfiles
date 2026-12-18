@@ -11,9 +11,11 @@
 //! socket, handshakes, sends a scripted set of messages, and
 //! optionally collects host messages for a bounded wait.
 //!
-//! Honest limits: this is a client library + CLI, not a guest
-//! agent binary — nothing here enumerates real guest windows,
-//! reads a real guest clipboard, or runs inside a guest. The
+//! Honest limits: this is a client library + CLI, not the
+//! guest agent binary (that is `guest_agent_daemon.rs` /
+//! `crabby-guest-agent`, which reuses this session validator).
+//! Nothing here enumerates real guest windows or reads a real
+//! guest clipboard. The
 //! socket is never created by the client (a missing or
 //! non-socket path is refused), frames are capped from the
 //! header before allocation, and evidence is fixture socket
@@ -24,7 +26,6 @@ use crate::guest_agent::{
     PROTOCOL_VERSION,
 };
 use std::collections::BTreeSet;
-#[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
@@ -327,16 +328,14 @@ pub struct ClientReport {
 /// frame boundary is the normal end of a bounded wait, a
 /// timeout with a partial header/body already read is a
 /// truncated host frame and an error.
-#[cfg(unix)]
 #[derive(Debug)]
-enum FrameReadError {
+pub(crate) enum FrameReadError {
     Message(String),
     Timeout { partial: bool },
 }
 
-#[cfg(unix)]
 impl FrameReadError {
-    fn into_message(self) -> String {
+    pub(crate) fn into_message(self) -> String {
         match self {
             FrameReadError::Message(m) => m,
             FrameReadError::Timeout { partial: true } => {
@@ -347,7 +346,6 @@ impl FrameReadError {
     }
 }
 
-#[cfg(unix)]
 fn is_timeout(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -358,8 +356,7 @@ fn is_timeout(e: &std::io::Error) -> bool {
 /// Read one frame, refusing an over-cap declared length from the
 /// header before allocating the body. `Ok(None)` is a clean EOF
 /// at a frame boundary; a partial header/body is an error.
-#[cfg(unix)]
-fn read_frame(stream: &mut UnixStream) -> Result<Option<AgentMessage>, FrameReadError> {
+pub(crate) fn read_frame<R: Read>(stream: &mut R) -> Result<Option<AgentMessage>, FrameReadError> {
     let mut header = [0u8; 4];
     let mut filled = 0;
     while filled < 4 {
@@ -404,8 +401,7 @@ fn read_frame(stream: &mut UnixStream) -> Result<Option<AgentMessage>, FrameRead
     Ok(Some(msg))
 }
 
-#[cfg(unix)]
-fn write_frame(stream: &mut UnixStream, msg: &AgentMessage) -> Result<(), String> {
+pub(crate) fn write_frame<W: Write>(stream: &mut W, msg: &AgentMessage) -> Result<(), String> {
     let bytes = encode_message(msg)?;
     stream
         .write_all(&bytes)

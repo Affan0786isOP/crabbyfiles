@@ -62,8 +62,14 @@ impl FocusSchedule {
         start_min: u16,
         end_min: u16,
     ) -> Result<Self, String> {
+        let raw: String = name.into();
+        if raw.len() > 512 {
+            return Err(format!(
+                "schedule name is longer than {MAX_SCHEDULE_NAME_CHARS} characters"
+            ));
+        }
         let schedule = Self {
-            name: name.into().trim().to_string(),
+            name: raw.trim().to_string(),
             mode,
             days,
             start_min,
@@ -78,7 +84,7 @@ impl FocusSchedule {
         if self.name.trim().is_empty() {
             return Err("schedule needs a name".into());
         }
-        if self.name.chars().count() > MAX_SCHEDULE_NAME_CHARS {
+        if self.name.chars().take(MAX_SCHEDULE_NAME_CHARS + 1).count() > MAX_SCHEDULE_NAME_CHARS {
             return Err(format!(
                 "schedule name is longer than {MAX_SCHEDULE_NAME_CHARS} characters"
             ));
@@ -151,15 +157,21 @@ impl FocusSchedule {
 
     /// "Work - Focus, Weekdays 09:00-17:00" style label.
     pub fn label(&self) -> String {
+        // Hand-built schedules (public fields) may carry
+        // oversized/control names or out-of-range minutes;
+        // labels head for UI/audit, so bound them here.
+        let name = crate::model::sanitize_text(&self.name, MAX_SCHEDULE_NAME_CHARS, false);
+        let start = self.start_min % MINUTES_PER_DAY;
+        let end = self.end_min % MINUTES_PER_DAY;
         format!(
             "{} - {}, {} {:02}:{:02}-{:02}:{:02}{}",
-            self.name,
+            name,
             self.mode.label(),
             days_label(self.days),
-            self.start_min / 60,
-            self.start_min % 60,
-            self.end_min / 60,
-            self.end_min % 60,
+            start / 60,
+            start % 60,
+            end / 60,
+            end % 60,
             if self.enabled { "" } else { " (off)" }
         )
     }
@@ -196,6 +208,9 @@ pub fn days_tag(days: u8) -> String {
 /// full day names accepted. `None` on anything unrecognised
 /// or an empty selection.
 pub fn parse_days(spec: &str) -> Option<u8> {
+    if spec.len() > 256 {
+        return None; // bounded scan; longest legit spec is tiny
+    }
     let s = spec.trim().to_ascii_lowercase();
     match s.as_str() {
         "" => return None,
@@ -242,11 +257,11 @@ pub fn parse_days(spec: &str) -> Option<u8> {
 /// (weekday 0=Mon, minute of day). Pure arithmetic; the
 /// caller supplies the offset, so DST is the caller's job.
 pub fn weekday_minute_from_unix(unix_secs: i64, offset_min: i32) -> (u8, u16) {
-    let local = unix_secs + i64::from(offset_min) * 60;
+    let local = unix_secs.saturating_add(i64::from(offset_min) * 60);
     let days = local.div_euclid(86_400);
     let minute = (local.rem_euclid(86_400) / 60) as u16;
     // 1970-01-01 was a Thursday (weekday 3 with Mon = 0).
-    let weekday = (days + 3).rem_euclid(7) as u8;
+    let weekday = days.saturating_add(3).rem_euclid(7) as u8;
     (weekday, minute)
 }
 
@@ -310,6 +325,9 @@ impl ScheduleSet {
     }
 
     pub fn remove(&mut self, name: &str) -> bool {
+        if name.len() > 256 {
+            return false;
+        }
         let before = self.schedules.len();
         self.schedules
             .retain(|s| !s.name.eq_ignore_ascii_case(name));
@@ -317,6 +335,9 @@ impl ScheduleSet {
     }
 
     pub fn set_enabled(&mut self, name: &str, enabled: bool) -> bool {
+        if name.len() > 256 {
+            return false;
+        }
         match self
             .schedules
             .iter_mut()
@@ -560,5 +581,11 @@ mod tests {
         // Pre-epoch timestamps stay in range.
         let (wd, min) = weekday_minute_from_unix(-1, 0);
         assert_eq!((wd, min), (2, 23 * 60 + 59)); // Wed 1969-12-31 23:59
+                                                  // Extreme inputs saturate, never overflow-panic.
+        let (wd, min) = weekday_minute_from_unix(i64::MAX, i32::MAX);
+        assert!(wd < 7 && min < 1440);
+        let (wd, min) = weekday_minute_from_unix(i64::MIN, i32::MIN);
+        assert!(wd < 7 && min < 1440);
+        assert_eq!(parse_days(&"mon,".repeat(10_000)), None);
     }
 }

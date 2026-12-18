@@ -8,8 +8,10 @@
 //! validator — as pure encode/decode over byte slices.
 //!
 //! Honest limits: this module is the contract only — the
-//! host-side socket transport lives in `guest_transport.rs`;
-//! a guest-side agent binary and virtio-serial/vdagent wiring
+//! host-side socket transport lives in `guest_transport.rs`,
+//! the guest-side agent binary (`crabby-guest-agent`) in
+//! `guest_agent_daemon.rs`; a native display-protocol
+//! enumerator inside the guest and live channel verification
 //! remain owed, and the host refuses anything outside the
 //! contract.
 //!

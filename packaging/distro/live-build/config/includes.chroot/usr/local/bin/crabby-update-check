@@ -5,8 +5,8 @@
 # (signing key + hosting are Roshan-gated) and is reported honestly
 # instead of pointing at a placeholder repo.
 # This wrapper never downloads or applies anything: check, download
-# and apply stay separate explicit steps, and apply is refused in
-# this prototype. Live-ISO users update by replacing the ISO and
+# and apply stay separate explicit steps in crabby-update, and
+# --apply is refused here. Live-ISO users update by replacing the ISO and
 # keeping the persistence partition.
 #
 # --status parses the deb822 sources file stanza by stanza (not a
@@ -22,7 +22,7 @@ set -u
 SOURCES="${CRABBY_APT_SOURCES:-/etc/apt/sources.list.d/crabby-debian.sources}"
 if [ "$#" -gt 1 ]; then
   echo "usage: crabby-update-check [--status | --check]" >&2
-  echo "applying updates is refused in this prototype; live users replace the ISO" >&2
+  echo "applying updates lives in crabby-update; live users replace the ISO" >&2
   exit 2
 fi
 case "${1:---status}" in
@@ -179,7 +179,7 @@ case "${1:---status}" in
     ;;
   *)
     echo "usage: crabby-update-check [--status | --check]" >&2
-    echo "applying updates is refused in this prototype; live users replace the ISO" >&2
+    echo "applying updates lives in crabby-update; live users replace the ISO" >&2
     exit 2
     ;;
 esac
