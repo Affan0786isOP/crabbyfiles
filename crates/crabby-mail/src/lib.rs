@@ -84,6 +84,19 @@ pub use triage::{
     SenderVerdict,
 };
 pub mod interop;
+pub mod sieve;
+pub use sieve::{
+    evaluate_sieve, managesieve_authenticate_plain_command, managesieve_capability_command,
+    managesieve_checkscript_command, managesieve_deletescript_command,
+    managesieve_getscript_command, managesieve_listscripts_command, managesieve_logout_command,
+    managesieve_noop_command, managesieve_putscript_command, managesieve_renamescript_command,
+    managesieve_setactive_command, managesieve_starttls_command, parse_managesieve_capabilities,
+    parse_managesieve_listscripts, parse_managesieve_response, parse_sieve, rules_to_sieve,
+    sieve_matches, validate_script_name, validate_sieve, AddressPart, Comparator, GeneratedSieve,
+    ManageSieveCaps, ManageSieveResponse, ManageSieveScriptInfo, ManageSieveStatus, MatchType,
+    SieveAction, SieveCommand, SieveContext, SieveDiagnostic, SieveError, SieveOutcome,
+    SieveScript, SieveSeverity, SieveTest,
+};
 pub mod conversation;
 pub mod search_index;
 pub use conversation::{

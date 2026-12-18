@@ -27,6 +27,11 @@ pub mod demo;
 pub mod exceptions;
 pub mod i18n;
 pub mod ics;
+pub mod journal;
+pub use journal::{
+    journal_between, journal_category_counts, journal_on, journal_streak_days, parse_journal,
+    search_journal, sorted_journal, write_journal_ics, JournalEntry, JournalStatus,
+};
 pub mod model;
 pub mod persist;
 pub mod reminders;
