@@ -134,11 +134,11 @@ pub use virtio_serial::{
     plan_virtio_serial, VirtioSerialPlan, VirtioSerialRequest, GUEST_AGENT_PORT_NAME,
 };
 pub use vm::{
-    build_vm_plan, detect_qemu, detect_virtiofsd, hypervisor_caps,
-    preferred_hypervisor, snapshot_plan_allowed, validate_vm_spec, virtiofs_socket_path,
-    ClipboardPolicy, FirmwareSpec, GuestOs, GuestWindowState, HostCaps, HostOs,
-    HypervisorAvailability, HypervisorCap, HypervisorKind, SeamlessVmSpec, SharedFolder,
-    SharedFolderBackend, SnapshotPolicy, VmPlan, VmState,
+    build_vm_plan, detect_qemu, detect_virtiofsd, hypervisor_caps, preferred_hypervisor,
+    snapshot_plan_allowed, validate_vm_spec, virtiofs_socket_path, ClipboardPolicy, FirmwareSpec,
+    GuestOs, GuestWindowState, HostCaps, HostOs, HypervisorAvailability, HypervisorCap,
+    HypervisorKind, SeamlessVmSpec, SharedFolder, SharedFolderBackend, SnapshotPolicy, VmPlan,
+    VmState,
 };
 pub use vmimage::{
     execute_image_plan, image_command_plan, inspect_image, load_image_registry_file,
