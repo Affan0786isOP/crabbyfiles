@@ -280,10 +280,17 @@ Light/Dark/Glass for partitions and Light for every step:
    real hardware.
 3. QEMU install test: install to a virtual disk from the ISO,
    boot the installed system, first-boot wizard runs once.
+   Groundwork landed: `qemu-install-test.sh` + strict plan
+   checker/fixtures (`fixtures/install/`), dry-run virtual-disk
+   + manifest, install/verify boot lines asserting
+   CRABBY_INSTALL_OK / CRABBY_INSTALLED_BOOT_OK, clear refusal
+   without qemu/xorriso/ISO or guest-probe ack. Guest install
+   probe and green ISO run still owed.
 4. Persistence QEMU three-boot run green against a built ISO
    (`qemu-persistence-test.sh`; harness implemented, run still
    owed), then the LUKS wrong-passphrase variant (not
-   implemented; `--luks` refuses), then real USB on real
+   implemented; `--luks` refuses, `--luks-dry-run` is plan-only
+   groundwork), then real USB on real
    hardware (PERSISTENCE.md test plan).
 5. Real-hardware install (BIOS + UEFI), dual-boot alongside
    shrink against a real Windows partition, Secure Boot story.
