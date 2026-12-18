@@ -13,6 +13,7 @@ use ui::ThemeKind;
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
+use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
 use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet, SheetClipboard};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
@@ -119,6 +120,11 @@ pub struct OfficeApp {
     /// Internal Sheets clipboard (Ctrl+C / Ctrl+V). Not the
     /// system clipboard: nothing leaves the app yet.
     pub sheet_clipboard: Option<SheetClipboard>,
+    /// Last document-lint report (Leap-15 GUI panel), shown
+    /// as a modal overlay until closed. Read-only review of
+    /// the current surface; running it never edits or dirties
+    /// the document.
+    pub lint_report: Option<LintReport>,
 }
 
 impl OfficeApp {
@@ -169,6 +175,7 @@ impl OfficeApp {
             sort_ascending: false,
             sheet_anchor: None,
             sheet_clipboard: None,
+            lint_report: None,
         }
     }
 
@@ -524,6 +531,8 @@ impl OfficeApp {
     pub fn escape(&mut self) {
         if self.pending_confirm.take().is_some() {
             self.status = self.locale.t("cancelled.edits").into();
+        } else if self.lint_report.take().is_some() {
+            self.status = "Lint panel closed. Document unchanged.".into();
         } else if self.presenting {
             self.presenting = false;
             self.status = self.locale.t("presenter.closed").into();
@@ -614,6 +623,35 @@ impl OfficeApp {
             self.dirty = true;
         }
         self.status = self.locale.tf("replace.done", &[&n.to_string(), &needle]);
+    }
+
+    /// Review > Lint / Ctrl+L: run the Leap-14 lint planner
+    /// over the current surface only (Writer document, the
+    /// whole workbook in tab order, or the deck) and show
+    /// the findings panel. Read-only: no edit, no dirty flag,
+    /// no file written. A refused lint (over the planner
+    /// caps) is a status line, never a fabricated clean bill.
+    pub fn run_lint(&mut self) {
+        let policy = LintPolicy::default();
+        let report = match self.mode {
+            AppMode::Writer => lint_writer(&self.doc, &policy),
+            AppMode::Sheets => lint_sheets(&self.ordered_sheets().0, &policy),
+            AppMode::Slides => lint_deck(&self.deck, &policy),
+        };
+        match report {
+            Ok(report) => {
+                self.status = format!(
+                    "{}: {} (read-only; Esc closes)",
+                    self.mode.name(),
+                    report.summary()
+                );
+                self.lint_report = Some(report);
+            }
+            Err(e) => {
+                self.lint_report = None;
+                self.status = format!("Lint refused: {e}");
+            }
+        }
     }
 
     /// Presenter view on/off (Slides). Entering keeps the
@@ -1049,6 +1087,12 @@ impl OfficeApp {
     }
 
     pub fn activate(&mut self, id: &str) {
+        // The lint panel is modal: only its own Close (or a
+        // re-run) activates while it is up, so a click through
+        // the dimmed document cannot edit behind the report.
+        if self.lint_report.is_some() && !matches!(id, "act:lint" | "act:lint-close") {
+            return;
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -1228,6 +1272,8 @@ impl OfficeApp {
                 | "confirm-discard"
                 | "new"
                 | "copy-cells"
+                | "lint"
+                | "lint-close"
         ) {
             self.dirty = true;
         }
@@ -1315,6 +1361,8 @@ impl OfficeApp {
                 self.writer_block = at;
                 self.status = "Inserted a Heading 2.".into();
             }
+            (_, "lint") => self.run_lint(),
+            (_, "lint-close") => self.escape(),
             (_, "find") => self.begin_find(),
             (_, "find-confirm") => self.confirm_find(),
             (_, "find-close") => self.escape(),
@@ -1646,6 +1694,9 @@ impl OfficeApp {
     }
 
     pub fn type_text(&mut self, s: &str) {
+        if self.lint_report.is_some() {
+            return;
+        }
         if let Some(buf) = &mut self.open_prompt {
             buf.push_str(s);
             return;
@@ -1712,6 +1763,9 @@ impl OfficeApp {
     }
 
     pub fn backspace(&mut self) {
+        if self.lint_report.is_some() {
+            return;
+        }
         if let Some(buf) = &mut self.open_prompt {
             buf.pop();
             return;
@@ -1780,6 +1834,9 @@ impl OfficeApp {
     }
 
     pub fn enter(&mut self) {
+        if self.lint_report.is_some() {
+            return;
+        }
         if self.open_prompt.is_some() {
             self.confirm_open();
             return;
@@ -2076,6 +2133,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
             RibbonGroup {
                 label: "Review",
                 buttons: vec![
+                    b("act:lint", "Lint", "lint"),
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
                     b("act:undo", "Undo", "undo"),
@@ -2149,6 +2207,10 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:percent", "Percent", "%"),
                 ],
             },
+            RibbonGroup {
+                label: "Review",
+                buttons: vec![b("act:lint", "Lint", "lint")],
+            },
         ],
         (AppMode::Slides, 1) => vec![
             RibbonGroup {
@@ -2210,6 +2272,10 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:forward", "Forward", "up"),
                     b("act:back", "Backward", "down"),
                 ],
+            },
+            RibbonGroup {
+                label: "Review",
+                buttons: vec![b("act:lint", "Lint", "lint")],
             },
         ],
     }
@@ -2586,6 +2652,25 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                     Point::new(cx + 10.0, cy),
                     Point::new(cx - 6.0, cy + 10.0),
                 ],
+                CRAB,
+            );
+        }
+        "lint" => {
+            // Checklist: three ruled lines with a check mark.
+            for i in 0..3 {
+                let y = cy - 7.0 + i as f32 * 7.0;
+                p.line(Point::new(cx - 2.0, y), Point::new(cx + 10.0, y), 2.0, ink);
+            }
+            p.line(
+                Point::new(cx - 10.0, cy),
+                Point::new(cx - 6.0, cy + 4.0),
+                2.2,
+                CRAB,
+            );
+            p.line(
+                Point::new(cx - 6.0, cy + 4.0),
+                Point::new(cx - 1.0, cy - 6.0),
+                2.2,
                 CRAB,
             );
         }
@@ -5125,6 +5210,111 @@ fn draw_open_overlay(
     }
 }
 
+/// Leap-15 lint findings panel: score summary plus the
+/// first findings with severity dots, over a dimmed document
+/// (opaque card in Glass too). Modal in `activate`/`escape`;
+/// the full list is the CLI/agent surface, this panel names
+/// how many more there are instead of pretending to show all.
+fn draw_lint_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some(report) = app.lint_report.clone() else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let shown = report.findings.len().min(11);
+    let card_w = 640.0f32.min(w - 48.0);
+    let card_h = (150.0 + shown as f32 * 21.0).min(h - 120.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &format!("{} lint", app.mode.name()),
+        x,
+        card.y() + 34.0,
+        pal,
+    );
+    text.draw(
+        p,
+        &text.fit(&report.summary(), 13.0, inner_w),
+        x,
+        card.y() + 58.0,
+        13.0,
+        pal.muted,
+    );
+    let mut semantic = format!("{} lint: {}", app.mode.name(), report.summary());
+    if report.findings.is_empty() {
+        text.draw(
+            p,
+            "No findings. Headings, placeholders and draft quality look clean.",
+            x,
+            card.y() + 88.0,
+            13.0,
+            pal.ink,
+        );
+    }
+    for (i, finding) in report.findings.iter().take(shown).enumerate() {
+        let y = card.y() + 88.0 + i as f32 * 21.0;
+        let (dot, sev) = match finding.severity {
+            LintSeverity::Error => (pal.danger, "error"),
+            LintSeverity::Warning => (pal.warn, "warning"),
+            LintSeverity::Info => (pal.info, "info"),
+        };
+        p.circle(Point::new(x + 5.0, y - 4.0), 4.0, dot);
+        let line = format!("[{sev}] {}: {}", finding.location, finding.detail);
+        semantic.push_str("; ");
+        semantic.push_str(&line);
+        text.draw(
+            p,
+            &text.fit(&line, 12.5, inner_w - 20.0),
+            x + 18.0,
+            y,
+            12.5,
+            pal.ink,
+        );
+    }
+    if report.findings.len() > shown {
+        let more = format!(
+            "... and {} more finding(s) (crabby-office --lint lists them all)",
+            report.findings.len() - shown
+        );
+        text.draw(
+            p,
+            &more,
+            x + 18.0,
+            card.y() + 88.0 + shown as f32 * 21.0,
+            12.5,
+            pal.faint,
+        );
+        semantic.push_str("; ");
+        semantic.push_str(&more);
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "lint-summary",
+        HitMeta::button(semantic)
+            .role(ui::Role::Label)
+            .disabled(true),
+    );
+    draw_overlay_buttons(app, text, p, card, pal, &[("act:lint-close", "Close")]);
+}
+
 fn draw_overlay_buttons(
     app: &mut OfficeApp,
     text: &Text,
@@ -5225,6 +5415,7 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
         }
     );
     draw_open_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_lint_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
     app.hits.push_semantic(
@@ -5776,5 +5967,49 @@ mod gui_wiring_tests {
         assert!(app.status.starts_with("Saved"), "{}", app.status);
         let (name, _) = app.save_payload();
         let _ = std::fs::remove_file(&name);
+    }
+
+    #[test]
+    fn lint_panel_runs_read_only_and_is_modal() {
+        for mode in [AppMode::Writer, AppMode::Sheets, AppMode::Slides] {
+            let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+            let blocks = app.doc.blocks.len();
+            app.activate("act:lint");
+            let report = app.lint_report.clone().expect("lint panel up");
+            assert!(app.status.contains("lint score"), "{}", app.status);
+            if !report.truncated {
+                assert_eq!(
+                    report.errors + report.warnings + report.infos,
+                    report.findings.len()
+                );
+            }
+            assert!(!app.dirty, "lint must not dirty the document");
+            // Panel draws with named semantics + Close button.
+            let text = Text::load();
+            let mut fb = Framebuffer::new(1280, 820);
+            draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+            assert!(app.hits.entries().any(|(_, id, meta)| {
+                id == "lint-summary" && meta.label.contains("lint score")
+            }));
+            assert!(app.hits.entries().any(|(_, id, _)| id == "act:lint-close"));
+            // Modal: typing and other actions do nothing while
+            // the panel is up; Esc closes it.
+            app.type_text("sneaky edit");
+            app.activate("act:table");
+            assert_eq!(app.doc.blocks.len(), blocks);
+            assert!(app.lint_report.is_some());
+            app.escape();
+            assert!(app.lint_report.is_none());
+        }
+        // Review ribbon groups carry the Lint button per mode.
+        for mode in [AppMode::Writer, AppMode::Sheets, AppMode::Slides] {
+            assert!(
+                ribbon_groups(mode, 4)
+                    .iter()
+                    .flat_map(|g| g.buttons.iter())
+                    .any(|b| b.id == "act:lint"),
+                "{mode:?} review ribbon lacks Lint"
+            );
+        }
     }
 }

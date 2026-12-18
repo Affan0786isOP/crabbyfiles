@@ -194,6 +194,22 @@ download as fallback) live in `src/lib.rs`, `src/remote.rs`,
 and `src/delta.rs`. Signing procedure: `docs/SIGNING_CEREMONY.md`;
 formats: `docs/UPDATES.md`.
 
+## Offline bundle CLI (Leap-15)
+
+`--offline-bundle` wires the Leap-14 offline bundle planner
+(`src/offline_bundle.rs`) into the CLI: signed manifest
+required (`--manifest-file` + `--pubkey`, expiry/channel
+gates applied), `--request` apps with signed + caller
+relations, `--purpose fresh|update`, `--volume-bytes`
+sequential packing, `--max-manifest-age-days` freshness
+budget, `--target-free-bytes`; plan only, nonzero exit when
+blocked. `--present app:version:bytes:sha256hex` rows switch
+to receiving-side exact-match contents verification
+(missing/extra/mismatched/duplicate named). The app detail
+facts panel shows the same plan state (verified-manifest
+pinned or honestly blocked); bus registration is still
+owed. Nothing is downloaded, copied or installed.
+
 ## Tests
 
 ```sh
