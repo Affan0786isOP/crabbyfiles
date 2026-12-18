@@ -7,6 +7,20 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Chief Leap-2 cycle (2026-12-17 evening)
+- **Office Leap-2** (`e2c5626f`): Sheets TEXTJOIN/IFS/IFNA
+  lazy forms, ROUNDUP/ROUNDDOWN/TRUNC/INT/SIGN/CEILING/
+  FLOOR/GCD/LCM, SUBSTITUTE/REPT/EXACT/FIND/SEARCH/PROPER/
+  CHAR/CODE/VALUE, COUNTBLANK and IS* information functions,
+  DATE/YEAR/MONTH/DAY/WEEKDAY on Excel 1900 serials;
+  TEXTJOIN/IFS/IFNA write `_xlfn.` in .xlsx and import back.
+- **Worker integration**: Media Leap-2 (#273, `689c6089`)
+  and Calculator Leap-2 (#274, `1393221e`) merged; workers
+  stay on branch+PR per Roshan 2026-12-17 21:16 EST, chief
+  lands direct-to-main, nobody waits for CI.
+- **fmt batch** (`ab401d95`): `cargo fmt` over the 19
+  Leap-2/3 shell/settings/shared files; fmt check clean.
+
 ### Mail Leap-1 (2026-12-17)
 - **Manifest/listing**: hand-written long description (owner
   to confirm), .eml/mbox associations stay proposed with
