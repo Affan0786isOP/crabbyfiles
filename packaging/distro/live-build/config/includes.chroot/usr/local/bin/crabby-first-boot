@@ -7,10 +7,14 @@
 # CrabbyFiles migration wizard (CRABBY_WIZARD=1) if the
 # installer binary is absent.
 # Idempotent: the openbox autostart and the xdg autostart entry both
-# call this; an atomic lock dir held for the whole wizard run plus a
-# done marker make it run once. The done marker is written only
-# after the wizard exits successfully: a crash or kill retries on
-# the next login instead of silently skipping setup forever.
+# call this; a lock held for the whole wizard run plus a done marker
+# make it run once. The done marker is written only after the wizard
+# exits successfully: a crash or kill retries on the next login
+# instead of silently skipping setup forever. The lock is an flock
+# the kernel releases when the holder dies (SIGKILL/power loss
+# included); without flock it is a mkdir lock carrying the owner pid,
+# reclaimed once that pid is gone. A leftover lock dir from either
+# scheme never blocks setup permanently.
 # Callers background/delay this hook, so running the wizard in the
 # foreground here does not block session startup.
 # Skipped entirely on recovery (crabby.recovery=1) and boot-smoke
@@ -45,20 +49,56 @@ fi
 command -v crabby-installer >/dev/null 2>&1 || command -v crabbyfiles >/dev/null 2>&1 || exit 0
 STATE_DIR="${XDG_CONFIG_HOME:-${HOME:-}/.config}/crabby"
 DONE="$STATE_DIR/first-boot-done"
-[ -e "$DONE" ] && exit 0
+# A symlinked done marker counts as consumed: never write through it.
+if [ -e "$DONE" ] || [ -L "$DONE" ]; then exit 0; fi
 mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
-# Atomic claim: only the caller that creates the lock proceeds, and
-# it keeps the lock until the wizard exits so the second autostart
-# caller cannot launch a duplicate wizard mid-run.
-mkdir "$STATE_DIR/.first-boot-lock" 2>/dev/null || exit 0
-trap 'rmdir "$STATE_DIR/.first-boot-lock" 2>/dev/null || true' EXIT INT TERM
-if command -v crabby-installer >/dev/null 2>&1; then
-  crabby-installer --first-boot >/dev/null 2>&1
+# Atomic claim: only one caller proceeds, and it keeps the lock until
+# the wizard exits so the second autostart caller cannot launch a
+# duplicate wizard mid-run.
+if command -v flock >/dev/null 2>&1; then
+  # The kernel drops the flock when this process dies for any reason,
+  # so a killed/power-lost run cannot leave a stale lock behind. A
+  # leftover .first-boot-lock dir from the old mkdir scheme is simply
+  # ignored here.
+  exec 9>>"$STATE_DIR/.first-boot-lockfile" 2>/dev/null || exit 0
+  flock -n 9 || exit 0
 else
-  CRABBY_WIZARD=1 crabbyfiles >/dev/null 2>&1
+  LOCK_DIR="$STATE_DIR/.first-boot-lock"
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    OWNER=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    if [ -z "$OWNER" ]; then
+      # A live owner writes its pid immediately after mkdir; give it a
+      # moment, then treat a still pid-less lock as a leftover from
+      # the old scheme (which never wrote a pid) and reclaim it.
+      sleep 1 2>/dev/null || true
+      OWNER=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    fi
+    case "$OWNER" in
+      '') ;;
+      *[!0-9]*) exit 0 ;;
+      *) kill -0 "$OWNER" 2>/dev/null && exit 0 ;;
+    esac
+    # Owner is gone: reclaim. Remove only the known pid file (never
+    # rm -rf a possibly planted tree); mkdir decides reclaim races.
+    rm -f "$LOCK_DIR/pid" 2>/dev/null
+    rmdir "$LOCK_DIR" 2>/dev/null || exit 0
+    mkdir "$LOCK_DIR" 2>/dev/null || exit 0
+  fi
+  echo $$ > "$LOCK_DIR/pid" 2>/dev/null || true
+  trap 'rm -f "$STATE_DIR/.first-boot-lock/pid" 2>/dev/null; rmdir "$STATE_DIR/.first-boot-lock" 2>/dev/null || true' EXIT INT TERM
+fi
+# Re-check under the lock: a caller that started just as the previous
+# run finished must not launch the wizard a second time.
+if [ -e "$DONE" ] || [ -L "$DONE" ]; then exit 0; fi
+# 9>&- : the wizard must not inherit the lock fd, or a daemonizing
+# wizard would keep the lock after this hook exits.
+if command -v crabby-installer >/dev/null 2>&1; then
+  crabby-installer --first-boot >/dev/null 2>&1 9>&-
+else
+  CRABBY_WIZARD=1 crabbyfiles >/dev/null 2>&1 9>&-
 fi
 STATUS=$?
-if [ "$STATUS" -eq 0 ]; then
+if [ "$STATUS" -eq 0 ] && [ ! -L "$DONE" ]; then
   : > "$DONE"
 fi
 exit "$STATUS"

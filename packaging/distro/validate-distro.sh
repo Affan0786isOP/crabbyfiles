@@ -362,7 +362,58 @@ HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TM
 [ -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "successful retry did not mark first-boot done"
 RUNS=$(wc -l < "$STAGE_TMP/home/first-boot-runs" 2>/dev/null || echo 0)
 [ "$RUNS" = "2" ] || err "first-boot failure+retry ran $RUNS times, want 2"
-echo "first-boot: once per home, installer preferred, fallback + opt-out + recovery skip + failure retry honored"
+# A stale lock left by a killed/power-lost run must not skip setup
+# forever: a leftover mkdir lock dir is ignored/reclaimed, a live
+# flock holder blocks a second caller, and a killed holder frees it.
+rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
+mkdir -p "$STAGE_TMP/home/.config/crabby/.first-boot-lock"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB" \
+  || err "first-boot stale lock dir blocked the wizard"
+[ -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "first-boot stale lock: no done marker"
+RUNS=$(wc -l < "$STAGE_TMP/home/first-boot-runs" 2>/dev/null || echo 0)
+[ "$RUNS" = "1" ] || err "first-boot stale lock ran $RUNS times, want 1"
+if command -v flock >/dev/null 2>&1; then
+  rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs" "$STAGE_TMP/lock-ready"
+  mkdir -p "$STAGE_TMP/home/.config/crabby"
+  sh -c 'exec 9>>"$1"; flock 9; : > "$2"; exec sleep 30' _ \
+    "$STAGE_TMP/home/.config/crabby/.first-boot-lockfile" "$STAGE_TMP/lock-ready" &
+  HOLDER=$!
+  i=0
+  while [ ! -e "$STAGE_TMP/lock-ready" ] && [ "$i" -lt 50 ]; do
+    sleep 0.1; i=$((i + 1))
+  done
+  [ -e "$STAGE_TMP/lock-ready" ] || err "first-boot lock holder never acquired the flock"
+  HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB"
+  [ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "first-boot ran while the lock was held"
+  kill -9 "$HOLDER" 2>/dev/null || true
+  wait "$HOLDER" 2>/dev/null || true
+  HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB" \
+    || err "first-boot did not recover after the lock holder was killed"
+  [ -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "first-boot killed holder: no done marker"
+fi
+# Without flock, the mkdir+pid fallback reclaims a dead owner's lock
+# and still blocks while the owner is alive.
+mkdir -p "$STAGE_TMP/minbin"
+for tool in cat mkdir rmdir rm sleep sh; do
+  ln -sf "$(command -v "$tool")" "$STAGE_TMP/minbin/$tool"
+done
+cp "$STAGE_TMP/stubbin/crabby-installer" "$STAGE_TMP/minbin/crabby-installer"
+rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
+mkdir -p "$STAGE_TMP/home/.config/crabby/.first-boot-lock"
+sleep 0 &
+DEAD=$!
+wait "$DEAD" 2>/dev/null || true
+echo "$DEAD" > "$STAGE_TMP/home/.config/crabby/.first-boot-lock/pid"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/minbin" CRABBY_CMDLINE_FILE=/dev/null sh "$FB" \
+  || err "first-boot fallback did not reclaim a dead owner's lock"
+[ -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "first-boot fallback reclaim: no done marker"
+rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
+mkdir -p "$STAGE_TMP/home/.config/crabby/.first-boot-lock"
+echo $$ > "$STAGE_TMP/home/.config/crabby/.first-boot-lock/pid"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/minbin" CRABBY_CMDLINE_FILE=/dev/null sh "$FB"
+[ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "first-boot fallback ran while the lock owner was alive"
+rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
+echo "first-boot: once per home, installer preferred, fallback + opt-out + recovery skip + failure retry + stale-lock recovery honored"
 # Shipped live scripts refuse extra/unknown args (rc2), never ignore them.
 PS="$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup"
 RS="$CFG/includes.chroot/usr/local/bin/crabby-recovery-status"
