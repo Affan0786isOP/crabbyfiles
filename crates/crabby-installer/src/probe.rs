@@ -381,36 +381,36 @@ pub fn probe_live_system() -> ProbeResult {
             }
         };
         let mut facts = Vec::new();
-        if let Ok(entries) = std::fs::read_dir("/sys/block") {
-            for entry in entries.flatten() {
+        {
+            for entry in crate::capped_dir_entries(std::path::Path::new("/sys/block"), 4096) {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let base = format!("/sys/block/{name}");
                 let read = |p: &str| {
-                    crate::read_kernel_text(std::path::Path::new(&format!("{base}/{p}")), 64 * 1024)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string()
+                    crate::read_bounded_text_capped(
+                        std::path::Path::new(&format!("{base}/{p}")),
+                        4096,
+                    )
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
                 };
                 let size_sectors: u64 = read("size").parse().unwrap_or(0);
-                let mut partitions: Vec<String> = std::fs::read_dir(&base)
-                    .map(|rd| {
-                        rd.flatten()
-                            .map(|e| e.file_name().to_string_lossy().into_owned())
-                            .filter(|n| {
-                                n.starts_with(&name)
-                                    && std::path::Path::new(&format!("{base}/{n}/partition"))
-                                        .exists()
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut partitions: Vec<String> =
+                    crate::capped_dir_entries(std::path::Path::new(&base), 4096)
+                        .into_iter()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| {
+                            n.starts_with(&name)
+                                && std::path::Path::new(&format!("{base}/{n}/partition")).exists()
+                        })
+                        .collect();
                 partitions.sort();
                 let partition_sizes = partitions
                     .iter()
                     .filter_map(|part| {
-                        crate::read_kernel_text(
+                        crate::read_bounded_text_capped(
                             std::path::Path::new(&format!("{base}/{part}/size")),
-                            64 * 1024,
+                            4096,
                         )
                         .ok()
                         .and_then(|t| t.trim().parse::<u64>().ok())
@@ -628,8 +628,11 @@ fn enrich_partition_identities(disks: &mut [ProbedDisk]) {
     {
         let mut links = Vec::new();
         for kind in ["label", "uuid", "partlabel"] {
-            if let Ok(rd) = std::fs::read_dir(format!("/dev/disk/by-{kind}")) {
-                for e in rd.flatten() {
+            {
+                for e in crate::capped_dir_entries(
+                    std::path::Path::new(&format!("/dev/disk/by-{kind}")),
+                    4096,
+                ) {
                     if let Ok(target) = std::fs::read_link(e.path()) {
                         if let Some(device) =
                             target.file_name().map(|n| n.to_string_lossy().into_owned())
@@ -1101,21 +1104,24 @@ pub fn probe_requirements() -> (crate::model::Requirements, Vec<String>) {
     #[cfg(target_os = "linux")]
     {
         let mut facts = RequirementFacts {
-            ram_gib: crate::read_kernel_text(std::path::Path::new("/proc/meminfo"), 256 * 1024)
-                .ok()
-                .and_then(|t| parse_memtotal_gib(&t)),
+            ram_gib: crate::read_bounded_text_capped(
+                std::path::Path::new("/proc/meminfo"),
+                262_144,
+            )
+            .ok()
+            .and_then(|t| parse_memtotal_gib(&t)),
             uefi: Some(std::path::Path::new("/sys/firmware/efi").is_dir()),
             ..Default::default()
         };
-        if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
-            for e in rd.flatten() {
+        {
+            for e in crate::capped_dir_entries(std::path::Path::new("/sys/class/net"), 4096) {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if name == "lo" {
                     continue;
                 }
-                let state = crate::read_kernel_text(
+                let state = crate::read_bounded_text_capped(
                     std::path::Path::new(&format!("/sys/class/net/{name}/operstate")),
-                    64 * 1024,
+                    4096,
                 )
                 .unwrap_or_default()
                 .trim()
@@ -1123,20 +1129,22 @@ pub fn probe_requirements() -> (crate::model::Requirements, Vec<String>) {
                 facts.interfaces.push((name, state));
             }
         }
-        if let Ok(rd) = std::fs::read_dir("/sys/class/power_supply") {
-            for e in rd.flatten() {
+        {
+            for e in
+                crate::capped_dir_entries(std::path::Path::new("/sys/class/power_supply"), 4096)
+            {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let base = format!("/sys/class/power_supply/{name}");
-                let kind = crate::read_kernel_text(
+                let kind = crate::read_bounded_text_capped(
                     std::path::Path::new(&format!("{base}/type")),
-                    64 * 1024,
+                    4096,
                 )
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-                let online = crate::read_kernel_text(
+                let online = crate::read_bounded_text_capped(
                     std::path::Path::new(&format!("{base}/online")),
-                    64 * 1024,
+                    4096,
                 )
                 .ok()
                 .and_then(|s| match s.trim() {

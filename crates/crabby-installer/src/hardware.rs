@@ -365,13 +365,16 @@ pub fn probe_hardware() -> HardwareReport {
     #[cfg(target_os = "linux")]
     {
         let mut facts = Vec::new();
-        if let Ok(rd) = std::fs::read_dir("/sys/bus/pci/devices") {
-            for e in rd.flatten() {
+        {
+            for e in crate::capped_dir_entries(std::path::Path::new("/sys/bus/pci/devices"), 4096) {
                 let address = e.file_name().to_string_lossy().into_owned();
                 let base = format!("/sys/bus/pci/devices/{address}");
                 let read = |p: &str| {
-                    crate::read_kernel_text(std::path::Path::new(&format!("{base}/{p}")), 64 * 1024)
-                        .unwrap_or_default()
+                    crate::read_bounded_text_capped(
+                        std::path::Path::new(&format!("{base}/{p}")),
+                        4096,
+                    )
+                    .unwrap_or_default()
                 };
                 let (Some(vendor), Some(device), Some(class)) = (
                     parse_sysfs_hex(&read("vendor")),
@@ -395,22 +398,20 @@ pub fn probe_hardware() -> HardwareReport {
         facts.sort_by(|a, b| a.address.cmp(&b.address));
         // Read-only: find the SecureBoot efivar and parse its
         // value byte; never write efivars.
-        let sb_path = std::fs::read_dir("/sys/firmware/efi/efivars")
-            .ok()
-            .and_then(|rd| {
-                rd.flatten()
-                    .find(|e| is_secure_boot_efivar(&e.file_name().to_string_lossy()))
-                    .map(|e| e.path())
-            });
+        let sb_path =
+            crate::capped_dir_entries(std::path::Path::new("/sys/firmware/efi/efivars"), 4096)
+                .into_iter()
+                .find(|e| is_secure_boot_efivar(&e.file_name().to_string_lossy()))
+                .map(|e| e.path());
         let firmware = FirmwareFacts {
             uefi: std::path::Path::new("/sys/firmware/efi").is_dir(),
             secure_boot_var_present: sb_path.is_some(),
             secure_boot_enabled: sb_path
                 .and_then(|p| std::fs::File::open(p).ok())
                 .and_then(read_efivar_bool),
-            tpm_major: crate::read_kernel_text(
+            tpm_major: crate::read_bounded_text_capped(
                 std::path::Path::new("/sys/class/tpm/tpm0/tpm_version_major"),
-                64 * 1024,
+                4096,
             )
             .ok()
             .and_then(|t| parse_tpm_major(&t)),
