@@ -745,6 +745,107 @@ impl Store {
         Some(id)
     }
 
+    /// Batch form of [`Store::snapshot_revision`] with identical
+    /// per-note semantics (identical-to-newest is a no-op, ids
+    /// allocated in input order, unpinned prune to
+    /// [`MAX_REVISIONS_PER_NOTE`]), for callers snapshotting many
+    /// notes at once — a wiki-link rename rewrite over a large
+    /// vault. Calling `snapshot_revision` per note rescans every
+    /// revision (and `note()` rescans every note) each time, so
+    /// snapshotting N touched notes was O(N x (notes+revisions));
+    /// this is one pass over notes and revisions plus the clones
+    /// themselves. Duplicate/missing ids in `note_ids` are
+    /// ignored after their first occurrence.
+    pub(crate) fn snapshot_revisions_batch(&mut self, note_ids: &[Id], now: i64) {
+        use std::collections::{HashMap, HashSet};
+        let mut wanted: HashSet<Id> = HashSet::new();
+        let ordered: Vec<Id> = note_ids
+            .iter()
+            .copied()
+            .filter(|id| wanted.insert(*id))
+            .collect();
+        if ordered.is_empty() {
+            return;
+        }
+        // Newest existing revision per wanted note (by id, as in
+        // `snapshot_revision`), in one pass.
+        let mut latest: HashMap<Id, &NoteRevision> = HashMap::new();
+        for revision in &self.revisions {
+            if wanted.contains(&revision.note_id) {
+                latest
+                    .entry(revision.note_id)
+                    .and_modify(|cur| {
+                        if revision.id > cur.id {
+                            *cur = revision;
+                        }
+                    })
+                    .or_insert(revision);
+            }
+        }
+        let notes_by_id: HashMap<Id, &Note> = self
+            .notes
+            .iter()
+            .filter(|n| wanted.contains(&n.id))
+            .map(|n| (n.id, n))
+            .collect();
+        let mut fresh: Vec<NoteRevision> = Vec::new();
+        for note_id in &ordered {
+            let Some(note) = notes_by_id.get(note_id) else {
+                continue;
+            };
+            if let Some(prev) = latest.get(note_id) {
+                if prev.title == note.title
+                    && prev.body == note.body
+                    && prev.notebook_id == note.notebook_id
+                    && prev.tags == note.tags
+                    && prev.attachments == note.attachments
+                {
+                    continue;
+                }
+            }
+            fresh.push(NoteRevision {
+                id: 0, // allocated below, in input order
+                note_id: *note_id,
+                title: note.title.clone(),
+                body: note.body.clone(),
+                notebook_id: note.notebook_id,
+                tags: note.tags.clone(),
+                attachments: note.attachments.clone(),
+                saved_at: now,
+                label: None,
+                pinned: false,
+            });
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        for revision in &mut fresh {
+            revision.id = self.alloc_id();
+        }
+        self.revisions.extend(fresh);
+        // Prune oldest unpinned beyond the cap, per wanted note,
+        // with a single retain.
+        let mut unpinned: HashMap<Id, Vec<Id>> = HashMap::new();
+        for revision in &self.revisions {
+            if wanted.contains(&revision.note_id) && !revision.pinned {
+                unpinned
+                    .entry(revision.note_id)
+                    .or_default()
+                    .push(revision.id);
+            }
+        }
+        let mut drop: HashSet<Id> = HashSet::new();
+        for ids in unpinned.values_mut() {
+            if ids.len() > MAX_REVISIONS_PER_NOTE {
+                ids.sort_unstable();
+                drop.extend(&ids[..ids.len() - MAX_REVISIONS_PER_NOTE]);
+            }
+        }
+        if !drop.is_empty() {
+            self.revisions.retain(|r| !drop.contains(&r.id));
+        }
+    }
+
     /// Pre-edit auto-snapshot, coalesced per edit session (see
     /// [`REVISION_COALESCE_SECONDS`]).
     fn maybe_snapshot_before_edit(&mut self, note_id: Id, now: i64) {
@@ -1900,5 +2001,32 @@ mod tests {
         let stats = s.stats();
         assert_eq!(stats.reminders_pending, 1); // a (b trashed, c cleared)
         assert_eq!(stats.reminders_done, 1);
+    }
+
+    #[test]
+    fn snapshot_revisions_batch_matches_single_semantics() {
+        let mut s = Store::new();
+        let a = s.create_note("A", "a0", None, 0);
+        let b = s.create_note("B", "b0", None, 0);
+        // Duplicate and missing ids are ignored; order is input order.
+        s.snapshot_revisions_batch(&[b, a, b, 9999], 10);
+        assert_eq!(s.revisions_for(a).len(), 1);
+        assert_eq!(s.revisions_for(b).len(), 1);
+        assert!(
+            s.revisions_for(b)[0].id < s.revisions_for(a)[0].id,
+            "ids allocated in input order"
+        );
+        // Identical-to-newest is a no-op, as in snapshot_revision.
+        s.snapshot_revisions_batch(&[a, b], 20);
+        assert_eq!(s.revisions.len(), 2);
+        // Prune to the unpinned cap per note in one batch.
+        for i in 1..=(MAX_REVISIONS_PER_NOTE + 5) {
+            s.set_body(a, &format!("a{i}"), (i as i64) * 1_000);
+        }
+        assert_eq!(s.revisions_for(a).len(), MAX_REVISIONS_PER_NOTE);
+        s.set_body(a, "final", 999_000);
+        s.snapshot_revisions_batch(&[a], 999_100);
+        assert_eq!(s.revisions_for(a).len(), MAX_REVISIONS_PER_NOTE);
+        assert_eq!(s.revisions_for(a)[0].body, "final");
     }
 }
