@@ -25,10 +25,15 @@
 //! deletes a newer build's state. Capture/serialize apply the same
 //! entry caps plus the 4 MiB byte cap, so a huge library can
 //! never write a state file that the next load would refuse:
-//! scalars/settings are written first, each bulk section gets
-//! a guaranteed byte budget (first entries win; recent is
-//! most-recent-first, so the oldest history drops first),
-//! leftover bytes fill playlist-first, and entries that
+//! scalars/settings are written first, each real bulk
+//! section gets a guaranteed byte budget (first entries
+//! win; recent is most-recent-first, so the oldest
+//! history drops first), leftover bytes fill
+//! playlist-first, preserved unknown lines are fill-only
+//! (they use only bytes left after every real section,
+//! with no guaranteed share, so they can never crowd out
+//! user data in a huge state; normal-size states still
+//! preserve them whole), and entries that
 //! cannot round-trip (empty/non-UTF-8/NUL paths, NUL names,
 //! single lines over [`MAX_STATE_LINE_BYTES`]) are skipped
 //! rather than written corrupt or lossy. Every drop is
@@ -417,11 +422,16 @@ impl StateWriter {
 
 /// Serialize with a drop report. Degradation policy is
 /// deterministic: scalars and (validated) settings first,
-/// then each bulk section gets a guaranteed byte budget
-/// (queue 1/4, recent/bookmarks/unknown 1/8 each, playlists
-/// 1/4 of the cap) so no section can starve another, then
-/// a fill pass spends any leftover playlist-first, then
-/// queue, recent, bookmarks, unknown. Within a section
+/// then each real bulk section gets a guaranteed byte
+/// budget (queue 1/4, recent/bookmarks 1/8 each, playlists
+/// 3/8 of the cap) so no real section can starve another,
+/// then a fill pass spends any leftover playlist-first,
+/// then queue, recent, bookmarks, and only then unknown
+/// lines: preserved future-build lines are fill-only with
+/// no guaranteed share, because real user data outranks
+/// forward-compat lines when the cap binds (in a
+/// normal-size state they still fit whole in the fill).
+/// Within a section
 /// first entries win (queue = play order, recent = most
 /// recent first, playlists/bookmarks/unknown in stored
 /// order); an entry that cannot round-trip or whose line
@@ -488,16 +498,18 @@ pub fn serialize_with_report(state: &MediaState) -> (String, SerializeReport) {
     let mut unknown = SectionCursor::default();
     let mut playlists = SectionCursor::default();
     // Guaranteed-budget pass (ceilings are cumulative, in
-    // queue/recent/bookmarks/unknown/playlist order), then
-    // a fill pass spending leftover bytes playlist-first
-    // (user-curated data), then queue/recent/bookmarks/
-    // unknown. Fill lines may follow the playlist section
+    // queue/recent/bookmarks/playlist order), then a fill
+    // pass spending leftover bytes playlist-first
+    // (user-curated data), then queue/recent/bookmarks,
+    // and unknown lines last with whatever remains: they
+    // get no guaranteed budget, so a huge playlist/queue
+    // is never crowded out by preserved future-build
+    // lines. Fill lines may follow the playlist section
     // in the file; deserialize is order-independent except
     // that `track` lines attach to the last `playlist`.
     write_queue(state, &mut w, &mut queue, cap / 4, false);
     write_recent(state, &mut w, &mut recent, cap * 3 / 8, false);
     write_bookmarks(state, &mut w, &mut bookmarks, cap / 2, false);
-    write_unknown(state, &mut w, &mut unknown, cap * 5 / 8, false);
     write_playlists(state, &mut w, &mut playlists, cap * 7 / 8, false);
     write_playlists(state, &mut w, &mut playlists, cap, true);
     write_queue(state, &mut w, &mut queue, cap, true);
@@ -1464,12 +1476,17 @@ mod tests {
         let back = deserialize(&text).unwrap();
         assert_eq!(back.volume, 0.5);
         assert_eq!(back.settings.playback_speed, 1.5);
-        // Guaranteed budgets: every section survives in part,
-        // first entries win (recent keeps most-recent first).
+        // Guaranteed budgets: every real section survives
+        // in part, first entries win (recent keeps
+        // most-recent first). Unknown lines are fill-only:
+        // the playlist fill consumes the cap, so none of
+        // the ~610-byte preserved lines fits the leftover
+        // and all are dropped (and counted below).
         assert!(!back.queue.is_empty() && back.queue[0] == state.queue[0]);
         assert!(!back.recent.is_empty() && back.recent[0] == state.recent[0]);
         assert!(!back.bookmarks.is_empty());
-        assert!(!back.unknown_lines.is_empty());
+        assert!(back.unknown_lines.is_empty());
+        assert_eq!(report.unknown_lines_dropped, state.unknown_lines.len());
         assert!(!back.playlists.is_empty() && !back.playlists[0].1.is_empty());
         // Written + dropped accounts for every entry.
         assert_eq!(back.queue.len() + report.queue_dropped, state.queue.len());
@@ -1496,6 +1513,181 @@ mod tests {
         assert_eq!(file_report, report);
         assert!(std::fs::metadata(&path).unwrap().len() <= MAX_STATE_BYTES);
         assert_eq!(load(&path).unwrap(), back);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_lines_are_fill_only_never_crowding_real_sections() {
+        // Normal-size state: preserved future-build lines
+        // still round-trip whole (forward compatibility).
+        let small = MediaState {
+            queue: vec![PathBuf::from("/m/a.mp3")],
+            playlists: vec![("Mix".into(), vec![PathBuf::from("/m/a.mp3")])],
+            unknown_lines: vec!["future-thing\txyz".into(), "setting\tfuture_key\t1".into()],
+            ..MediaState::default()
+        };
+        let (text, report) = serialize_with_report(&small);
+        assert_eq!(report.unknown_lines_dropped, 0);
+        assert_eq!(
+            deserialize(&text).unwrap().unknown_lines,
+            small.unknown_lines
+        );
+
+        // Huge playlists + huge unknown lines: unknown
+        // lines get no guaranteed share, so playlists use
+        // the bytes the old cap/8 unknown budget reserved
+        // and every unknown line drops (counted, not
+        // silent). Without the unknown lines the same
+        // playlists write exactly as many tracks.
+        let long = |i: usize| PathBuf::from(format!("/music/p/{i:06}-{}.flac", "x".repeat(180)));
+        let playlists = vec![(
+            "Huge".to_string(),
+            (0..40_000).map(long).collect::<Vec<_>>(),
+        )];
+        let unknown_lines: Vec<String> = (0..MAX_UNKNOWN_LINES)
+            .map(|i| format!("future-{i}\t{}", "y".repeat(600)))
+            .collect();
+        let with_unknown = MediaState {
+            playlists: playlists.clone(),
+            unknown_lines: unknown_lines.clone(),
+            ..MediaState::default()
+        };
+        let without_unknown = MediaState {
+            playlists,
+            ..MediaState::default()
+        };
+        let (text, report) = serialize_with_report(&with_unknown);
+        let back = deserialize(&text).unwrap();
+        assert!(back.unknown_lines.is_empty());
+        assert_eq!(report.unknown_lines_dropped, unknown_lines.len());
+        let (_, bare_report) = serialize_with_report(&without_unknown);
+        assert_eq!(
+            report.playlist_tracks_dropped, bare_report.playlist_tracks_dropped,
+            "unknown lines must not crowd playlist fill"
+        );
+
+        // Leftover after real sections: unknown lines fill
+        // what remains, first lines win, rest counted.
+        let leftover = MediaState {
+            playlists: vec![("Mix".into(), vec![PathBuf::from("/m/a.mp3")])],
+            unknown_lines: (0..MAX_UNKNOWN_LINES)
+                .map(|i| format!("future-{i}\t{}", "y".repeat(8_000)))
+                .collect(),
+            ..MediaState::default()
+        };
+        let (text, report) = serialize_with_report(&leftover);
+        let back = deserialize(&text).unwrap();
+        assert!(!back.unknown_lines.is_empty());
+        assert_eq!(back.unknown_lines[0], leftover.unknown_lines[0]);
+        assert_eq!(
+            back.unknown_lines.len() + report.unknown_lines_dropped,
+            leftover.unknown_lines.len()
+        );
+        assert_eq!(back.playlists[0].1.len(), 1);
+    }
+
+    #[test]
+    fn real_library_scale_state_writes_loadable_deterministic_capped_file() {
+        // Proof at real-library scale: every section far
+        // over both its entry cap and the 4 MiB byte cap at
+        // once (logical size tens of MiB, bounded so the
+        // test stays cheap). The capped write must land on
+        // disk loadable, be byte-for-byte deterministic,
+        // keep first entries, and account for every dropped
+        // entry in the report.
+        let long = |tag: &str, i: usize| {
+            PathBuf::from(format!(
+                "/music/library/{tag}/{i:06}-{}.flac",
+                "x".repeat(140)
+            ))
+        };
+        let state = MediaState {
+            volume: 0.65,
+            current: Some(long("q", 0)),
+            queue: (0..MAX_QUEUE_ENTRIES + 2_000)
+                .map(|i| long("q", i))
+                .collect(),
+            recent: (0..MAX_RECENT_ENTRIES + 2_000)
+                .map(|i| (long("r", i), 1_700_000_000 - i as u64, 3))
+                .collect(),
+            bookmarks: (0..MAX_BOOKMARKS + 2_000)
+                .map(|i| (long("b", i), i as f64, format!("mark {i}")))
+                .collect(),
+            unknown_lines: (0..MAX_UNKNOWN_LINES)
+                .map(|i| format!("future-{i}\t{}", "y".repeat(600)))
+                .collect(),
+            playlists: (0..MAX_PLAYLISTS)
+                .map(|pl| {
+                    (
+                        format!("Playlist {pl}"),
+                        (0..300).map(|i| long("p", pl * 300 + i)).collect(),
+                    )
+                })
+                .collect(),
+            ..MediaState::default()
+        };
+        let input_tracks: usize = state.playlists.iter().map(|(_, p)| p.len()).sum();
+        assert!(input_tracks > MAX_PLAYLIST_TRACKS_TOTAL);
+
+        // Deterministic serialize, capped, fully accounted.
+        let (text, report) = serialize_with_report(&state);
+        assert_eq!(serialize_with_report(&state), (text.clone(), report));
+        assert!(text.len() as u64 <= MAX_STATE_BYTES, "{}", text.len());
+        assert_eq!(report.bytes_written, text.len());
+        assert!(report.truncated() && !report.current_dropped);
+        let back = deserialize(&text).unwrap();
+        assert_eq!(back.queue.len() + report.queue_dropped, state.queue.len());
+        assert_eq!(
+            back.recent.len() + report.recent_dropped,
+            state.recent.len()
+        );
+        assert_eq!(
+            back.bookmarks.len() + report.bookmarks_dropped,
+            state.bookmarks.len()
+        );
+        assert_eq!(
+            back.unknown_lines.len() + report.unknown_lines_dropped,
+            state.unknown_lines.len()
+        );
+        assert_eq!(
+            back.playlists.len() + report.playlists_dropped,
+            state.playlists.len()
+        );
+        let back_tracks: usize = back.playlists.iter().map(|(_, p)| p.len()).sum();
+        assert_eq!(back_tracks + report.playlist_tracks_dropped, input_tracks);
+        // First entries win in every section.
+        assert_eq!(back.queue, state.queue[..back.queue.len()]);
+        assert_eq!(back.recent, state.recent[..back.recent.len()]);
+        assert_eq!(back.bookmarks, state.bookmarks[..back.bookmarks.len()]);
+        assert_eq!(
+            back.playlists[0].1,
+            state.playlists[0].1[..back.playlists[0].1.len()]
+        );
+        assert_eq!(back.current, state.current);
+        assert_eq!(back.volume, state.volume);
+
+        // On disk: two saves are byte-identical, each file
+        // is within the load cap, and load returns exactly
+        // the capped state.
+        let dir = temp_dir("real-library-scale");
+        let path_a = dir.join("state-a.txt");
+        let path_b = dir.join("state-b.txt");
+        assert_eq!(save_with_report(&state, &path_a).unwrap(), report);
+        assert_eq!(save_with_report(&state, &path_b).unwrap(), report);
+        let bytes_a = std::fs::read(&path_a).unwrap();
+        assert_eq!(bytes_a, std::fs::read(&path_b).unwrap());
+        assert_eq!(bytes_a, text.as_bytes());
+        assert!(bytes_a.len() as u64 <= MAX_STATE_BYTES);
+        let loaded = load(&path_a).unwrap();
+        assert_eq!(loaded, back);
+
+        // Fixed point: re-saving the loaded (capped) state
+        // drops nothing further and preserves every count,
+        // so repeated saves cannot keep eating entries.
+        let (_, report2) = serialize_with_report(&loaded);
+        assert!(!report2.truncated(), "{report2:?}");
+        let loaded2 = load(&path_b).unwrap();
+        assert_eq!(loaded2, loaded);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
