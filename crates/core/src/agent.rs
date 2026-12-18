@@ -398,6 +398,32 @@ pub enum AgentRequest {
         collision: crate::organize_plan::OrganizeCollision,
         limit: Option<usize>,
     },
+    /// Plan a transfer of a folder tree into a destination folder
+    /// (Leap-14, read-only): batch conflict pre-resolution against
+    /// the destination snapshot, worker-lane scheduling with
+    /// optional bandwidth ETAs, checkpoint offsets and a
+    /// verification plan (`crate::transfer_plan`). Nothing is
+    /// copied; execution stays with the host after confirmation,
+    /// or with the individual copy verb. Both folders must exist
+    /// inside the grant (read-only suffices: this is a preview)
+    /// and neither may contain the other. Credential-named,
+    /// denied-subtree, and (unless asked) hidden entries are
+    /// excluded on both sides before planning and counted, never
+    /// named, so a sensitive destination file cannot be probed
+    /// through conflict results; symlinks are never planned as
+    /// copies and a link escaping the grant is excluded entirely.
+    /// `workers`/`bandwidth_bps` are clamped/validated; `limit`
+    /// caps listed entries.
+    TransferPlan {
+        path: PathBuf,
+        dest: PathBuf,
+        include_hidden: bool,
+        conflict: crate::transfer_plan::TransferConflict,
+        verify: crate::transfer_plan::VerifyMode,
+        workers: Option<usize>,
+        bandwidth_bps: Option<u64>,
+        limit: Option<usize>,
+    },
     /// Move to the agent trash. Needs the trash grant. Undoable.
     Trash { path: PathBuf },
     /// Undo the most recent mutation by this agent.
@@ -427,6 +453,7 @@ impl AgentRequest {
             AgentRequest::DuplicatesDetectPlan { .. } => "duplicates_detect_plan",
             AgentRequest::StorageAnalyze { .. } => "storage_analyze",
             AgentRequest::OrganizePlan { .. } => "organize_plan",
+            AgentRequest::TransferPlan { .. } => "transfer_plan",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
             AgentRequest::Redo => "redo",
@@ -448,6 +475,7 @@ impl AgentRequest {
                 | AgentRequest::DuplicatesDetectPlan { .. }
                 | AgentRequest::StorageAnalyze { .. }
                 | AgentRequest::OrganizePlan { .. }
+                | AgentRequest::TransferPlan { .. }
                 | AgentRequest::BatchRenamePlan { .. }
         )
     }
@@ -467,6 +495,9 @@ impl AgentRequest {
             | AgentRequest::StorageAnalyze { path, .. }
             | AgentRequest::OrganizePlan { path, .. }
             | AgentRequest::Trash { path } => vec![path.clone()],
+            AgentRequest::TransferPlan { path, dest, .. } => {
+                vec![path.clone(), dest.clone()]
+            }
             AgentRequest::Search { root, .. } => vec![root.clone()],
             AgentRequest::Copy { src, dest, .. } | AgentRequest::Move { src, dest, .. } => {
                 vec![src.clone(), dest.clone()]
@@ -712,6 +743,21 @@ pub enum AgentResponse {
         /// Walk or plan hit a bound: results may be incomplete.
         truncated: bool,
     },
+    /// Outcome of `TransferPlan` (read-only dry run). The plan's
+    /// actionable entries are released only against its
+    /// confirmation token; nothing was copied or created.
+    TransferPlanned {
+        root: PathBuf,
+        dest: PathBuf,
+        plan: crate::transfer_plan::TransferPlanReport,
+        /// Entries examined by the bounded walks (both sides).
+        files_scanned: usize,
+        /// Entries excluded by policy (sensitive/denied/hidden/
+        /// escaping links, either side), counted only, never named.
+        excluded_entries: usize,
+        /// Walk or plan hit a bound: results may be incomplete.
+        truncated: bool,
+    },
     Trashed {
         original: PathBuf,
         trashed: PathBuf,
@@ -868,6 +914,16 @@ enum Validated {
         collision: crate::organize_plan::OrganizeCollision,
         limit: usize,
     },
+    TransferPlan {
+        root: PathBuf,
+        dest: PathBuf,
+        include_hidden: bool,
+        conflict: crate::transfer_plan::TransferConflict,
+        verify: crate::transfer_plan::VerifyMode,
+        workers: usize,
+        bandwidth_bps: Option<u64>,
+        limit: usize,
+    },
     Trash {
         path: PathBuf,
     },
@@ -975,6 +1031,20 @@ impl Validated {
                     rules.len()
                 ),
                 vec![root.clone()],
+            ),
+            Validated::TransferPlan {
+                root,
+                dest,
+                conflict,
+                ..
+            } => (
+                format!(
+                    "Plan transfer {} -> {} (conflict {}, read-only dry run)",
+                    root.display(),
+                    dest.display(),
+                    conflict.label()
+                ),
+                vec![root.clone(), dest.clone()],
             ),
             Validated::Trash { path } => (
                 format!("Move {} to trash", path.display()),
@@ -1466,6 +1536,14 @@ impl Agent {
                         root.display(),
                         plan.summary.ready,
                         plan.summary.blocked
+                    ),
+                    AgentResponse::TransferPlanned { root, dest, plan, .. } => format!(
+                        "Plan transfer {} -> {} ({} actionable, {} blocked, {} bytes to write, read-only)",
+                        root.display(),
+                        dest.display(),
+                        plan.summary.actionable,
+                        plan.summary.blocked,
+                        plan.summary.bytes_to_write
                     ),
                     AgentResponse::Trashed { original, trashed } => {
                         format!("Trash {} -> {}", original.display(), trashed.display())
@@ -2274,6 +2352,62 @@ impl Agent {
                     limit: self.cap(*limit),
                 })
             }
+            AgentRequest::TransferPlan {
+                path,
+                dest,
+                include_hidden,
+                conflict,
+                verify,
+                workers,
+                bandwidth_bps,
+                limit,
+            } => {
+                let root = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&root)?;
+                let dest = self.resolve_existing(dest, Access::ReadOnly)?;
+                self.check_not_sensitive(&dest)?;
+                if !root.is_dir() || !dest.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: "transfer plan source and destination must be directories"
+                            .to_string(),
+                    });
+                }
+                if root == dest || dest.starts_with(&root) || root.starts_with(&dest) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "transfer plan source and destination must not contain each other"
+                            .to_string(),
+                    });
+                }
+                let workers = workers.unwrap_or(4);
+                if workers == 0 || workers > crate::transfer_plan::MAX_TRANSFER_WORKERS {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!(
+                            "workers must be 1..={}",
+                            crate::transfer_plan::MAX_TRANSFER_WORKERS
+                        ),
+                    });
+                }
+                if *bandwidth_bps == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "bandwidth_bps must be at least 1".to_string(),
+                    });
+                }
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::TransferPlan {
+                    root,
+                    dest,
+                    include_hidden: *include_hidden,
+                    conflict: *conflict,
+                    verify: *verify,
+                    workers,
+                    bandwidth_bps: *bandwidth_bps,
+                    limit: self.cap(*limit),
+                })
+            }
             AgentRequest::Trash { path } => {
                 if !self.policy.allow_trash {
                     return Err(AgentError::PermissionDenied {
@@ -2521,6 +2655,25 @@ impl Agent {
                 collision,
                 limit,
             } => Ok(self.run_organize_plan(root, include_hidden, &rules, collision, limit)),
+            Validated::TransferPlan {
+                root,
+                dest,
+                include_hidden,
+                conflict,
+                verify,
+                workers,
+                bandwidth_bps,
+                limit,
+            } => Ok(self.run_transfer_plan(
+                root,
+                dest,
+                include_hidden,
+                conflict,
+                verify,
+                workers,
+                bandwidth_bps,
+                limit,
+            )),
             Validated::Trash { path } => {
                 let trashed = self.move_into_trash(&path)?;
                 self.push_record(Record::Trash {
@@ -3107,6 +3260,203 @@ impl Agent {
         let truncated = truncated || plan.summary.input_truncated || plan.summary.output_truncated;
         AgentResponse::OrganizePlanned {
             root,
+            plan,
+            files_scanned: visited,
+            excluded_entries,
+            truncated,
+        }
+    }
+
+    /// Bounded metadata-only walks feeding the Leap-14 transfer
+    /// planner: source candidates plus the destination snapshot.
+    /// Policy filtering happens during both walks, before
+    /// planning: denied subtrees are not descended,
+    /// credential-named / Windows-unsafe / (unless asked) hidden
+    /// entries are excluded and counted only on both sides (so a
+    /// sensitive destination file cannot be probed through
+    /// conflict results), and a symlink is judged by its target
+    /// (escaping, denied, or credential-named targets exclude the
+    /// link entirely). Visible symlinks reach the planner as
+    /// symlink candidates/snapshot entries; they are never
+    /// followed or copied. No file content is read and nothing is
+    /// copied or created. Free space is not probed (the planner's
+    /// gate stays unknown) and no resume state is supplied: both
+    /// are host concerns beyond this read-only verb.
+    #[allow(clippy::too_many_arguments)]
+    fn run_transfer_plan(
+        &self,
+        root: PathBuf,
+        dest: PathBuf,
+        include_hidden: bool,
+        conflict: crate::transfer_plan::TransferConflict,
+        verify: crate::transfer_plan::VerifyMode,
+        workers: usize,
+        bandwidth_bps: Option<u64>,
+        limit: usize,
+    ) -> AgentResponse {
+        let mut visited = 0usize;
+        let mut excluded_entries = 0usize;
+        let mut truncated = false;
+        let mut walk = |base: &PathBuf,
+                        visited: &mut usize,
+                        excluded: &mut usize,
+                        truncated: &mut bool|
+         -> Vec<(
+            PathBuf,
+            PathBuf,
+            u64,
+            Option<i64>,
+            crate::transfer_plan::TransferKind,
+        )> {
+            let mut out = Vec::new();
+            let mut stack: Vec<PathBuf> = vec![base.clone()];
+            while let Some(dir) = stack.pop() {
+                let read = match fs::read_dir(&dir) {
+                    Ok(read) => read,
+                    Err(_) => {
+                        *excluded += 1;
+                        continue;
+                    }
+                };
+                let mut entries: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
+                entries.sort();
+                let mut subdirs: Vec<PathBuf> = Vec::new();
+                for path in entries {
+                    if *visited >= self.policy.max_search_visited {
+                        *truncated = true;
+                        break;
+                    }
+                    *visited += 1;
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let hidden = name.starts_with('.') && name.len() > 1;
+                    if (hidden && !include_hidden)
+                        || !self
+                            .access_for(&path)
+                            .is_some_and(|a| a.allows(Access::ReadOnly))
+                        || (!self.policy.allow_sensitive_read
+                            && crabby_agent_types::is_sensitive_file_name(&name))
+                        || crabby_agent_types::windows_unsafe_name_reason(&name).is_some()
+                    {
+                        *excluded += 1;
+                        continue;
+                    }
+                    let meta = match fs::symlink_metadata(&path) {
+                        Ok(meta) => meta,
+                        Err(_) => {
+                            *excluded += 1;
+                            continue;
+                        }
+                    };
+                    let rel = path
+                        .strip_prefix(base)
+                        .map(|rel| rel.to_path_buf())
+                        .unwrap_or_else(|_| PathBuf::from(&name));
+                    let modified = meta.modified().ok().and_then(|when| {
+                        when.duration_since(std::time::UNIX_EPOCH)
+                            .ok()
+                            .and_then(|d| i64::try_from(d.as_secs()).ok())
+                    });
+                    if meta.file_type().is_symlink() {
+                        let visible = fs::canonicalize(&path).is_ok_and(|target| {
+                            self.access_for(&target)
+                                .is_some_and(|a| a.allows(Access::ReadOnly))
+                                && self.check_not_sensitive(&target).is_ok()
+                        });
+                        if !visible {
+                            *excluded += 1;
+                            continue;
+                        }
+                        out.push((
+                            path,
+                            rel,
+                            meta.len(),
+                            modified,
+                            crate::transfer_plan::TransferKind::Symlink,
+                        ));
+                    } else if meta.is_dir() {
+                        subdirs.push(path.clone());
+                        out.push((
+                            path,
+                            rel,
+                            0,
+                            modified,
+                            crate::transfer_plan::TransferKind::Dir,
+                        ));
+                    } else if meta.is_file() {
+                        out.push((
+                            path,
+                            rel,
+                            meta.len(),
+                            modified,
+                            crate::transfer_plan::TransferKind::File,
+                        ));
+                    } else {
+                        out.push((
+                            path,
+                            rel,
+                            meta.len(),
+                            modified,
+                            crate::transfer_plan::TransferKind::Other,
+                        ));
+                    }
+                }
+                subdirs.reverse();
+                stack.extend(subdirs);
+                if *truncated {
+                    break;
+                }
+            }
+            out
+        };
+        let source = walk(&root, &mut visited, &mut excluded_entries, &mut truncated);
+        let destination = walk(&dest, &mut visited, &mut excluded_entries, &mut truncated);
+        let candidates: Vec<crate::transfer_plan::TransferCandidate> = source
+            .into_iter()
+            .map(|(path, rel, size, modified, kind)| {
+                let mut candidate = crate::transfer_plan::TransferCandidate::new(path, rel, size)
+                    .kind(kind)
+                    .modified_unix(modified);
+                candidate.hidden = candidate
+                    .rel
+                    .file_name()
+                    .map(|name| {
+                        let name = name.to_string_lossy();
+                        name.starts_with('.') && name.len() > 1
+                    })
+                    .unwrap_or(false);
+                candidate
+            })
+            .collect();
+        let existing: Vec<crate::transfer_plan::ExistingDest> = destination
+            .into_iter()
+            .map(|(_path, rel, size, modified, kind)| {
+                crate::transfer_plan::ExistingDest::new(rel, size)
+                    .kind(kind)
+                    .modified_unix(modified)
+            })
+            .collect();
+        let plan = crate::transfer_plan::plan_transfer(
+            &candidates,
+            &crate::transfer_plan::TransferOptions {
+                dest_root: dest.clone(),
+                conflict,
+                verify,
+                workers,
+                bandwidth_bps,
+                include_hidden,
+                max_items: self.policy.max_search_visited,
+                max_listed: limit,
+                existing,
+                ..crate::transfer_plan::TransferOptions::default()
+            },
+        );
+        let truncated = truncated || plan.summary.input_truncated || plan.summary.output_truncated;
+        AgentResponse::TransferPlanned {
+            root,
+            dest,
             plan,
             files_scanned: visited,
             excluded_entries,
@@ -5247,6 +5597,102 @@ mod tests {
                 limit: Some(0),
             })
             .is_err());
+    }
+
+    #[test]
+    fn transfer_plan_is_read_only_dry_run() {
+        let f = fixture("agent-transfer");
+        let src = f.root.join("src");
+        let dst = f.root.join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("new.txt"), vec![1u8; 30]).unwrap();
+        fs::write(src.join("same.txt"), vec![2u8; 10]).unwrap();
+        fs::write(dst.join("same.txt"), vec![2u8; 10]).unwrap();
+        crate::dup_plan::set_modified_unix(&src.join("same.txt"), 1_000_000).unwrap();
+        crate::dup_plan::set_modified_unix(&dst.join("same.txt"), 1_000_000).unwrap();
+        fs::write(src.join("clash.txt"), vec![3u8; 20]).unwrap();
+        fs::write(dst.join("clash.txt"), vec![4u8; 5]).unwrap();
+        // Credential-named on both sides: excluded, never named,
+        // and the destination copy cannot be probed via conflicts.
+        fs::write(src.join(".env"), vec![5u8; 7]).unwrap();
+        fs::write(dst.join(".env"), vec![6u8; 7]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(f.outside.join("x"), src.join("escape-link")).unwrap();
+        let mut agent =
+            Agent::new("test-agent", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        let request = AgentRequest::TransferPlan {
+            path: src.clone(),
+            dest: dst.clone(),
+            include_hidden: true,
+            conflict: crate::transfer_plan::TransferConflict::RenameSuffix,
+            verify: crate::transfer_plan::VerifyMode::SampledHash,
+            workers: Some(2),
+            bandwidth_bps: Some(1_000_000),
+            limit: None,
+        };
+        assert!(!request.is_mutation());
+        assert_eq!(request.kind(), "transfer_plan");
+        let plan = agent.plan(&request).unwrap();
+        assert!(!plan.mutates && !plan.requires_confirmation);
+        match agent.execute(request).unwrap() {
+            AgentResponse::TransferPlanned {
+                plan,
+                excluded_entries,
+                truncated,
+                ..
+            } => {
+                assert_eq!(plan.summary.copy, 1, "{plan:?}");
+                assert_eq!(plan.summary.rename_to, 1);
+                assert_eq!(plan.summary.skip_identical, 1);
+                assert_eq!(plan.summary.bytes_to_write, 50);
+                assert!(plan.summary.eta_millis.is_some());
+                assert!(excluded_entries >= 2, ".env both sides excluded");
+                assert!(!truncated);
+                let rendered = format!("{plan:?}");
+                assert!(!rendered.contains(".env"), "{rendered}");
+                assert!(!rendered.contains("escape-link"), "{rendered}");
+                let token = plan.confirmation_token();
+                let confirmed = plan.confirmed_entries(&token).unwrap();
+                assert_eq!(confirmed.len(), 2);
+                assert!(confirmed
+                    .iter()
+                    .any(|e| e.dest == dst.join("clash (1).txt")));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Read-only: nothing copied, audit names the verb.
+        assert!(!dst.join("new.txt").exists());
+        assert!(agent.audit_jsonl().contains("transfer_plan"));
+        // Containment, outside-grant, and bad bounds refused.
+        let base = |path: PathBuf, dest: PathBuf| AgentRequest::TransferPlan {
+            path,
+            dest,
+            include_hidden: false,
+            conflict: crate::transfer_plan::TransferConflict::Block,
+            verify: crate::transfer_plan::VerifyMode::None,
+            workers: None,
+            bandwidth_bps: None,
+            limit: None,
+        };
+        assert!(agent.execute(base(src.clone(), src.clone())).is_err());
+        assert!(agent.execute(base(f.root.clone(), dst.clone())).is_err());
+        assert!(agent.execute(base(src.clone(), f.outside.clone())).is_err());
+        let mut bad = base(src.clone(), dst.clone());
+        if let AgentRequest::TransferPlan { workers, .. } = &mut bad {
+            *workers = Some(0);
+        }
+        assert!(agent.execute(bad).is_err());
+        let mut bad = base(src.clone(), dst.clone());
+        if let AgentRequest::TransferPlan { bandwidth_bps, .. } = &mut bad {
+            *bandwidth_bps = Some(0);
+        }
+        assert!(agent.execute(bad).is_err());
+        let mut bad = base(src, dst);
+        if let AgentRequest::TransferPlan { limit, .. } = &mut bad {
+            *limit = Some(0);
+        }
+        assert!(agent.execute(bad).is_err());
     }
 
     #[test]
