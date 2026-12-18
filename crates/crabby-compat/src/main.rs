@@ -19,6 +19,7 @@ use crabby_compat::prefix::{
 };
 use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
+use crabby_compat::vfio::{plan_passthrough, probe_iommu_groups, PassthroughRequest, PciAddress};
 use crabby_compat::vm::VmState;
 use crabby_compat::vm::{build_vm_plan, detect_qemu, HostCaps, SeamlessVmSpec};
 use crabby_compat::vmimage::{
@@ -34,7 +35,7 @@ use std::time::Duration;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -1172,6 +1173,104 @@ fn main() -> ExitCode {
                 println!("  {}", t.notes);
             }
             ExitCode::SUCCESS
+        }
+        Some("vfio") => {
+            // Dry-run planning only: probing reads sysfs, planning
+            // prints steps. Nothing is unbound, written, or run.
+            let mut sysfs_root = PathBuf::from("/sys");
+            let mut request = PassthroughRequest::default();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--sysfs-root" => match args.get(i + 1) {
+                        Some(v) => {
+                            sysfs_root = PathBuf::from(v);
+                            i += 2;
+                        }
+                        None => return usage(),
+                    },
+                    "--primary" => match args.get(i + 1).map(|v| PciAddress::parse(v)) {
+                        Some(Ok(addr)) => {
+                            request.primary_gpu = Some(addr);
+                            i += 2;
+                        }
+                        _ => return usage(),
+                    },
+                    "--romfile" => match args.get(i + 1).and_then(|v| v.split_once('=')) {
+                        Some((addr, file)) => match PciAddress::parse(addr) {
+                            Ok(addr) => {
+                                request.romfiles.insert(addr, PathBuf::from(file));
+                                i += 2;
+                            }
+                            Err(_) => return usage(),
+                        },
+                        None => return usage(),
+                    },
+                    other if other.starts_with("--") => {
+                        eprintln!("unknown flag {other}");
+                        return usage();
+                    }
+                    other => match PciAddress::parse(other) {
+                        Ok(addr) => {
+                            request.devices.push(addr);
+                            i += 1;
+                        }
+                        Err(e) => {
+                            eprintln!("refused: {e}");
+                            return ExitCode::from(1);
+                        }
+                    },
+                }
+            }
+            let groups = probe_iommu_groups(&sysfs_root);
+            match args.get(1).map(String::as_str) {
+                Some("groups") => {
+                    if groups.is_empty() {
+                        println!(
+                            "no IOMMU groups under {} (IOMMU off or unsupported)",
+                            sysfs_root.display()
+                        );
+                        return ExitCode::from(1);
+                    }
+                    for group in &groups {
+                        println!("group {}:", group.id);
+                        for device in &group.devices {
+                            println!(
+                                "  {}{}",
+                                device.describe(),
+                                if device.boot_vga { " boot-vga" } else { "" }
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Some("plan") => match plan_passthrough(&request, &groups) {
+                    Ok(plan) => {
+                        for device in &plan.devices {
+                            println!("device: {}", device.describe());
+                        }
+                        println!("qemu args: {}", plan.qemu_args.join(" "));
+                        for step in &plan.prepare_steps {
+                            println!("prepare: {}", step.describe());
+                        }
+                        for step in &plan.restore_steps {
+                            println!("restore: {}", step.describe());
+                        }
+                        for w in &plan.warnings {
+                            println!("warning: {w}");
+                        }
+                        println!("dry run: nothing was unbound, written, or executed");
+                        ExitCode::SUCCESS
+                    }
+                    Err(errors) => {
+                        for e in &errors {
+                            eprintln!("refused: {e}");
+                        }
+                        ExitCode::from(1)
+                    }
+                },
+                _ => usage(),
+            }
         }
         _ => usage(),
     }

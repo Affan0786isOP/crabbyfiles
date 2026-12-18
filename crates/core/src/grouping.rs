@@ -90,8 +90,9 @@ pub fn parse_date(s: &str) -> Option<i64> {
 // ---------------------------------------------------------------------
 
 /// What a listing is grouped by (Explorer's "Group by" menu).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GroupKey {
+    #[default]
     None,
     Name,
     Type,
@@ -480,6 +481,12 @@ impl CollapsedGroups {
         self.ids.is_empty()
     }
 
+    /// Collapsed group ids in sorted order (for array-form stores
+    /// such as the session / per-folder view sidecars).
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.ids.iter().map(|s| s.as_str())
+    }
+
     pub fn serialize(&self) -> String {
         self.ids.iter().cloned().collect::<Vec<_>>().join("\n")
     }
@@ -677,6 +684,295 @@ pub fn grouped_hit(
     } else {
         GroupedHit::None
     }
+}
+
+// ---------------------------------------------------------------------
+// Grouped grid geometry: header bands span the full grid width and
+// each group starts on a fresh cell row (Explorer grid group-by).
+// Draw, click hit-testing, wheel clamp, and keyboard scroll all
+// share these so a band can never render where a click misses it.
+// ---------------------------------------------------------------------
+
+/// Visible rows owned by header `index`: from its `at` to the next
+/// header's `at` (or the end of the display order). A collapsed
+/// group owns zero visible rows.
+fn grouped_segment_len(index: usize, visible_len: usize, headers: &[GroupHeader]) -> usize {
+    let start = headers[index].at.min(visible_len);
+    let end = headers
+        .get(index + 1)
+        .map(|h| h.at.min(visible_len))
+        .unwrap_or(visible_len);
+    end.saturating_sub(start)
+}
+
+fn grid_rows_for(count: usize, cols: usize) -> usize {
+    count.div_ceil(cols.max(1))
+}
+
+/// Total scrollable height of a grouped grid: one band per group
+/// plus each group's cell rows. Without headers this is the plain
+/// grid height.
+pub fn grouped_grid_content_height(
+    visible_len: usize,
+    headers: &[GroupHeader],
+    cols: usize,
+    cell_h: f32,
+    band_h: f32,
+) -> f32 {
+    if headers.is_empty() {
+        return grid_rows_for(visible_len, cols) as f32 * cell_h;
+    }
+    headers
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            band_h
+                + grid_rows_for(grouped_segment_len(i, visible_len, headers), cols) as f32 * cell_h
+        })
+        .sum()
+}
+
+/// Y offset (from content top, before scroll) of header band
+/// `index` in a grouped grid.
+pub fn grouped_grid_header_top(
+    index: usize,
+    visible_len: usize,
+    headers: &[GroupHeader],
+    cols: usize,
+    cell_h: f32,
+    band_h: f32,
+) -> f32 {
+    let mut y = 0.0f32;
+    for i in 0..index.min(headers.len()) {
+        y += band_h
+            + grid_rows_for(grouped_segment_len(i, visible_len, headers), cols) as f32 * cell_h;
+    }
+    y
+}
+
+/// Y offset of the cell row holding display index `vi` in a grouped
+/// grid (the column is `vi`'s offset within its group, modulo
+/// `cols` — see [`grouped_grid_col`]).
+pub fn grouped_grid_cell_top(
+    vi: usize,
+    visible_len: usize,
+    headers: &[GroupHeader],
+    cols: usize,
+    cell_h: f32,
+    band_h: f32,
+) -> f32 {
+    if headers.is_empty() {
+        return (vi / cols.max(1)) as f32 * cell_h;
+    }
+    // The group owning vi is the last header at or before it; a
+    // collapsed group shares its `at` with the next group, so the
+    // last such header is the expanded owner.
+    let owner = headers.iter().rposition(|h| h.at <= vi).unwrap_or(0);
+    let within = vi.saturating_sub(headers[owner].at);
+    grouped_grid_header_top(owner, visible_len, headers, cols, cell_h, band_h)
+        + band_h
+        + (within / cols.max(1)) as f32 * cell_h
+}
+
+/// Column of display index `vi` within its group row.
+pub fn grouped_grid_col(vi: usize, headers: &[GroupHeader], cols: usize) -> usize {
+    let cols = cols.max(1);
+    if headers.is_empty() {
+        return vi % cols;
+    }
+    let owner = headers.iter().rposition(|h| h.at <= vi).unwrap_or(0);
+    vi.saturating_sub(headers[owner].at) % cols
+}
+
+/// Inverse of the grouped-grid layout: map a content y offset
+/// (scroll already added) to a header band or to the first display
+/// index of the cell row under it (add the column for the cell).
+pub fn grouped_grid_hit(
+    content_y: f32,
+    visible_len: usize,
+    headers: &[GroupHeader],
+    cols: usize,
+    cell_h: f32,
+    band_h: f32,
+) -> GroupedHit {
+    if content_y < 0.0 || cell_h <= 0.0 {
+        return GroupedHit::None;
+    }
+    if headers.is_empty() {
+        let vi = (content_y / cell_h) as usize * cols.max(1);
+        return if vi < visible_len {
+            GroupedHit::Row(vi)
+        } else {
+            GroupedHit::None
+        };
+    }
+    let mut pos = 0.0f32;
+    for (hi, h) in headers.iter().enumerate() {
+        if content_y < pos + band_h {
+            return GroupedHit::Header(hi);
+        }
+        pos += band_h;
+        let seg = grouped_segment_len(hi, visible_len, headers);
+        let rows_h = grid_rows_for(seg, cols) as f32 * cell_h;
+        if content_y < pos + rows_h {
+            let row = ((content_y - pos) / cell_h) as usize;
+            let vi = h.at + row * cols.max(1);
+            return if vi < visible_len && vi < h.at + seg {
+                GroupedHit::Row(vi)
+            } else {
+                GroupedHit::None
+            };
+        }
+        pos += rows_h;
+    }
+    GroupedHit::None
+}
+
+// ---------------------------------------------------------------------
+// Local UTC offset (Modified buckets / structured-filter dates use
+// the local day, not the UTC day). Pure parsers: the app supplies
+// /etc/localtime bytes and/or the TZ environment value on Unix and
+// the Win32 timezone bias on Windows; no clock or file access here.
+// ---------------------------------------------------------------------
+
+/// UTC offset in minutes from TZif file bytes (`/etc/localtime`)
+/// at `unix`. Handles TZif v1 and v2/v3/v4 (64-bit transition
+/// block preferred). Returns None on any malformed/truncated input
+/// rather than guessing an offset.
+pub fn tzif_utc_offset_minutes(bytes: &[u8], unix: i64) -> Option<i32> {
+    fn be32(b: &[u8], at: usize) -> Option<i64> {
+        let s = b.get(at..at + 4)?;
+        Some(i32::from_be_bytes([s[0], s[1], s[2], s[3]]) as i64)
+    }
+    // One TZif block: header (44 bytes) + transitions + type
+    // indices + local-time types + abbreviations + leap records +
+    // std/wall and UT indicators. Returns (offset, block_len).
+    fn block(
+        bytes: &[u8],
+        start: usize,
+        wide: bool,
+    ) -> Option<(Option<i32>, usize, Vec<(i64, i32)>)> {
+        if bytes.get(start..start + 4)? != b"TZif" {
+            return None;
+        }
+        let isutcnt = be32(bytes, start + 20)? as usize;
+        let isstdcnt = be32(bytes, start + 24)? as usize;
+        let leapcnt = be32(bytes, start + 28)? as usize;
+        let timecnt = be32(bytes, start + 32)? as usize;
+        let typecnt = be32(bytes, start + 36)? as usize;
+        let charcnt = be32(bytes, start + 40)? as usize;
+        if typecnt == 0 || typecnt > 256 || timecnt > 100_000 {
+            return None;
+        }
+        let trans_size = if wide { 8 } else { 4 };
+        let mut at = start + 44;
+        let mut transitions = Vec::with_capacity(timecnt);
+        for _ in 0..timecnt {
+            let t = if wide {
+                let s = bytes.get(at..at + 8)?;
+                i64::from_be_bytes(s.try_into().ok()?)
+            } else {
+                be32(bytes, at)?
+            };
+            transitions.push(t);
+            at += trans_size;
+        }
+        let indices: Vec<usize> = (0..timecnt)
+            .map(|i| bytes.get(at + i).map(|b| *b as usize))
+            .collect::<Option<Vec<_>>>()?;
+        at += timecnt;
+        // Local-time types: gmtoff (i32 secs), isdst, abbr index.
+        let mut offsets = Vec::with_capacity(typecnt);
+        for i in 0..typecnt {
+            let gmtoff = be32(bytes, at + i * 6)?;
+            if !(-86_400..=86_400).contains(&gmtoff) {
+                return None;
+            }
+            offsets.push((gmtoff / 60) as i32);
+        }
+        at += typecnt * 6 + charcnt;
+        at += leapcnt * (trans_size + 4) + isstdcnt + isutcnt;
+        if at > bytes.len() {
+            return None;
+        }
+        let mut timeline: Vec<(i64, i32)> = Vec::with_capacity(timecnt);
+        for (t, idx) in transitions.into_iter().zip(indices) {
+            timeline.push((t, *offsets.get(idx)?));
+        }
+        // Before the first transition the first non-DST type (or
+        // simply the first type) applies, per tzfile(5) guidance.
+        let initial = offsets.first().copied();
+        Some((initial, at - start, timeline))
+    }
+    let version = *bytes.get(4)?;
+    let (initial, len, timeline) = block(bytes, 0, false)?;
+    let (initial, timeline) = if version >= b'2' {
+        // Skip the v1 block; the second header starts a 64-bit one.
+        match block(bytes, len, true) {
+            Some((init2, _, tl2)) => (init2.or(initial), tl2),
+            None => (initial, timeline),
+        }
+    } else {
+        (initial, timeline)
+    };
+    let mut offset = initial?;
+    for (t, off) in timeline {
+        if unix >= t {
+            offset = off;
+        } else {
+            break;
+        }
+    }
+    Some(offset)
+}
+
+/// UTC offset in minutes from a POSIX `TZ` value with a fixed
+/// offset, e.g. `EST5` (UTC-5), `CST-8` (UTC+8), `<+05:30>-5:30`.
+/// POSIX offsets are what you add to local time to get UTC, so the
+/// sign flips. DST rule suffixes (`EST5EDT,M3.2.0/2,...`) are not
+/// evaluated — the standard-time offset is returned and the caller
+/// prefers TZif data when available. Zone names (`America/New_York`,
+/// `:Europe/Berlin`) return None: resolve those via TZif instead.
+pub fn posix_tz_utc_offset_minutes(tz: &str) -> Option<i32> {
+    let tz = tz.trim().trim_start_matches(':');
+    // Skip the zone abbreviation: letters, or <...> quoted.
+    let rest = if let Some(stripped) = tz.strip_prefix('<') {
+        let end = stripped.find('>')?;
+        &stripped[end + 1..]
+    } else {
+        let n = tz.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+        if n < 3 {
+            return None;
+        }
+        &tz[n..]
+    };
+    // Offset: [+-]hh[:mm[:ss]] — required in POSIX form.
+    let (sign, rest) = match rest.strip_prefix('-') {
+        Some(r) => (-1i64, r),
+        None => (1i64, rest.strip_prefix('+').unwrap_or(rest)),
+    };
+    // Hours are leading digits; a DST abbreviation or rule may
+    // follow directly (`EST5EDT,...`), so stop at non-digits.
+    let hour_digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if hour_digits == 0 {
+        return None;
+    }
+    let hours: i64 = rest[..hour_digits].parse().ok()?;
+    let minutes: i64 = match rest[hour_digits..].strip_prefix(':') {
+        Some(m) => {
+            let digits: usize = m.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits == 0 {
+                return None;
+            }
+            m[..digits].parse().ok()?
+        }
+        None => 0,
+    };
+    if hours > 24 || minutes > 59 {
+        return None;
+    }
+    // POSIX: local + offset = UTC, so UTC offset = -offset.
+    Some((-sign * (hours * 60 + minutes)) as i32)
 }
 
 /// Where folders sit relative to files.
@@ -1820,5 +2116,132 @@ mod tests {
         // No headers: plain row math.
         assert_eq!(grouped_hit(72.0, 3, &[], row_h, band_h), GroupedHit::Row(2));
         assert_eq!(grouped_row_top(2, &[], row_h, band_h), 72.0);
+    }
+
+    #[test]
+    fn grouped_grid_geometry_bands_start_fresh_rows() {
+        // Groups of 5, 3 (collapsed), 2 visible in a 4-column grid:
+        // headers at 0, 5, 5 (collapsed owns no visible rows).
+        let headers = vec![
+            GroupHeader {
+                at: 0,
+                id: "a".into(),
+                label: "A".into(),
+                count: 5,
+                total_size: 0,
+                folder_count: 0,
+                collapsed: false,
+            },
+            GroupHeader {
+                at: 5,
+                id: "b".into(),
+                label: "B".into(),
+                count: 3,
+                total_size: 0,
+                folder_count: 0,
+                collapsed: true,
+            },
+            GroupHeader {
+                at: 5,
+                id: "c".into(),
+                label: "C".into(),
+                count: 2,
+                total_size: 0,
+                folder_count: 0,
+                collapsed: false,
+            },
+        ];
+        let (cols, cell_h, band_h) = (4usize, 100.0f32, 26.0f32);
+        let visible = 7;
+        // A: band + 2 rows, B: band only, C: band + 1 row.
+        assert_eq!(
+            grouped_grid_content_height(visible, &headers, cols, cell_h, band_h),
+            26.0 + 200.0 + 26.0 + 26.0 + 100.0
+        );
+        assert_eq!(
+            grouped_grid_header_top(0, visible, &headers, cols, cell_h, band_h),
+            0.0
+        );
+        assert_eq!(
+            grouped_grid_header_top(1, visible, &headers, cols, cell_h, band_h),
+            226.0
+        );
+        assert_eq!(
+            grouped_grid_header_top(2, visible, &headers, cols, cell_h, band_h),
+            252.0
+        );
+        assert_eq!(
+            grouped_grid_cell_top(0, visible, &headers, cols, cell_h, band_h),
+            26.0
+        );
+        assert_eq!(
+            grouped_grid_cell_top(4, visible, &headers, cols, cell_h, band_h),
+            126.0
+        );
+        assert_eq!(grouped_grid_col(4, &headers, cols), 0);
+        // First C cell sits below both bands; its column resets.
+        assert_eq!(
+            grouped_grid_cell_top(5, visible, &headers, cols, cell_h, band_h),
+            278.0
+        );
+        assert_eq!(grouped_grid_col(6, &headers, cols), 1);
+        let hit = |y: f32| grouped_grid_hit(y, visible, &headers, cols, cell_h, band_h);
+        assert_eq!(hit(0.0), GroupedHit::Header(0));
+        assert_eq!(hit(26.0), GroupedHit::Row(0));
+        assert_eq!(hit(126.0), GroupedHit::Row(4));
+        assert_eq!(hit(226.0), GroupedHit::Header(1));
+        assert_eq!(hit(252.0), GroupedHit::Header(2));
+        assert_eq!(hit(278.0), GroupedHit::Row(5));
+        assert_eq!(hit(377.9), GroupedHit::Row(5));
+        assert_eq!(hit(378.0), GroupedHit::None);
+        assert_eq!(hit(-1.0), GroupedHit::None);
+        // No headers: plain grid math.
+        assert_eq!(
+            grouped_grid_content_height(7, &[], cols, cell_h, band_h),
+            200.0
+        );
+        assert_eq!(
+            grouped_grid_cell_top(5, 7, &[], cols, cell_h, band_h),
+            100.0
+        );
+        assert_eq!(grouped_grid_col(5, &[], cols), 1);
+        assert_eq!(
+            grouped_grid_hit(100.0, 7, &[], cols, cell_h, band_h),
+            GroupedHit::Row(4)
+        );
+    }
+
+    #[test]
+    fn tzif_and_posix_offsets() {
+        // Synthetic TZif v1: two types (EST -5h, EDT -4h), one
+        // transition at unix 1_000_000 to EDT.
+        let mut tz = Vec::new();
+        tz.extend_from_slice(b"TZif");
+        tz.push(0); // version 1
+        tz.extend_from_slice(&[0u8; 15]);
+        for n in [0u32, 0, 0, 1, 2, 8] {
+            tz.extend_from_slice(&n.to_be_bytes());
+        }
+        tz.extend_from_slice(&1_000_000i32.to_be_bytes()); // transition
+        tz.push(1); // -> type 1 (EDT)
+        tz.extend_from_slice(&(-5 * 3600i32).to_be_bytes());
+        tz.extend_from_slice(&[0, 0]); // std, abbr 0
+        tz.extend_from_slice(&(-4 * 3600i32).to_be_bytes());
+        tz.extend_from_slice(&[1, 4]); // dst, abbr 4
+        tz.extend_from_slice(b"EST\0EDT\0");
+        assert_eq!(tzif_utc_offset_minutes(&tz, 0), Some(-300));
+        assert_eq!(tzif_utc_offset_minutes(&tz, 999_999), Some(-300));
+        assert_eq!(tzif_utc_offset_minutes(&tz, 1_000_000), Some(-240));
+        assert_eq!(tzif_utc_offset_minutes(b"junk", 0), None);
+        assert_eq!(tzif_utc_offset_minutes(&tz[..20], 0), None);
+        // POSIX fixed offsets (sign flips vs UTC offset).
+        assert_eq!(posix_tz_utc_offset_minutes("EST5"), Some(-300));
+        assert_eq!(posix_tz_utc_offset_minutes("CST-8"), Some(480));
+        assert_eq!(posix_tz_utc_offset_minutes("<+05:30>-5:30"), Some(330));
+        assert_eq!(posix_tz_utc_offset_minutes("EST5EDT,M3.2.0/2"), Some(-300));
+        assert_eq!(posix_tz_utc_offset_minutes("America/New_York"), None);
+        assert_eq!(posix_tz_utc_offset_minutes(":Europe/Berlin"), None);
+        assert_eq!(posix_tz_utc_offset_minutes("UTC0"), Some(0));
+        assert_eq!(posix_tz_utc_offset_minutes(""), None);
     }
 }
