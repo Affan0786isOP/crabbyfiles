@@ -85,7 +85,10 @@ fn mail_deny_by_default_and_readonly_limits() {
     assert!(call(&mut reg, "mail.list_folders", obj(vec![]), true).is_ok());
     // Sensitive reads and mutations stay out of readonly.
     for (id, args) in [
-        ("mail.list_messages", obj(vec![("folder_id", Json::s("inbox"))])),
+        (
+            "mail.list_messages",
+            obj(vec![("folder_id", Json::s("inbox"))]),
+        ),
         ("mail.read_message", obj(vec![("id", Json::s("m1"))])),
         (
             "mail.export_folder_mbox",
@@ -140,5 +143,9 @@ fn mail_queue_and_send_refuse_without_opt_ins() {
         false,
     )
     .unwrap_err();
-    assert_ne!(err.code(), "permission_denied", "confirmation gate, not grant: {err}");
+    assert_ne!(
+        err.code(),
+        "permission_denied",
+        "confirmation gate, not grant: {err}"
+    );
 }

@@ -15,7 +15,10 @@ version (currently 0.2.0, pre-release; packaging prep on
 - **i18n/CLI**: strict `--locale en|es|fr|de` (unsupported
   tags error; env stays lenient) wired to GUI and headless
   render, `--version`/`-V`; empty-state, compose and setup
-  button chrome localized en/es/fr/de (visible + a11y).
+  button chrome localized en/es/fr/de (visible + a11y);
+  header/reading-pane geometry is locale-aware and wraps
+  instead of overlapping or clipping long labels (fr trio
+  in gallery, 1901 to 1904).
 - **Persistence**: a corrupt/unreadable mailbox is preserved
   byte-identical (`.corrupt`, never overwriting an earlier
   backup) before any fresh seed is saved, and left untouched

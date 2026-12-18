@@ -138,8 +138,15 @@ app, the testing still owed before the app can be called done.
       screen-reader pass (Orca/Narrator/VoiceOver) over the
       a11y registry; es/fr/de chrome reviewed by a native
       speaker at real window sizes (label truncation)
-- [ ] Leap-1 owed: fr Light/Dark/Glass trio visually
-      inspected at the end gate (gallery index exact);
+- [x] Leap-1 end gate: fmt clean (crabby-mail/crabby-agent),
+      crabby-mail 155 lib + 5 bin tests, mail_registry 3,
+      fr Light/Dark/Glass trio rendered (--locale fr,
+      hermetic HOME, palette-quantized) and visually
+      inspected — header/action overlap found and fixed with
+      locale-aware wrapping geometry; gallery 1901 to 1904
+      (Mail 37 to 40), refs == disk exact. CI + cross-review
+      owed on the PR (no self-merge; push held this cycle).
+- [ ] Leap-1 owed:
       corrupt-mailbox preservation exercised on real
       Windows/macOS (0600/rename semantics, backup naming);
       strict --locale exit code checked from packaged

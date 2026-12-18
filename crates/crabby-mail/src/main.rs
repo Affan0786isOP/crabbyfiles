@@ -1954,8 +1954,11 @@ struct Layout {
 fn layout(w: f32, h: f32) -> Layout {
     let seg_w = 64.0 * 3.0;
     let theme_x = w - 20.0 - seg_w;
-    let new_mail = Rect::new(theme_x - 12.0 - 122.0, 12.0, 122.0, 36.0);
-    let sync_btn = Rect::new(new_mail.x() - 10.0 - 104.0, 12.0, 104.0, 36.0);
+    // Widths fit the longest en/es/fr/de labels ("Nouveau
+    // message", "Synchronisieren") so localized chrome never
+    // overlaps the theme switcher; search absorbs the rest.
+    let new_mail = Rect::new(theme_x - 12.0 - 168.0, 12.0, 168.0, 36.0);
+    let sync_btn = Rect::new(new_mail.x() - 10.0 - 132.0, 12.0, 132.0, 36.0);
     let account_btn = Rect::new(sync_btn.x() - 10.0 - 104.0, 12.0, 104.0, 36.0);
     let search_x = 400.0f32.min(account_btn.x() - 200.0).max(284.0);
     let search = Rect::new(
@@ -2044,16 +2047,69 @@ fn message_rows(app: &App, l: &Layout) -> Vec<(String, Rect)> {
 
 /// Reading-pane actions: Reply, Forward, Flag, Archive,
 /// Trash/Delete, and Mark read/unread (Edit draft in Drafts).
-fn action_rects(l: &Layout) -> [Rect; 6] {
-    let widths = [82.0, 98.0, 74.0, 94.0, 80.0, 104.0];
-    let mut x = l.reading.x() + 28.0;
-    let y = l.reading.y() + 168.0;
+/// Reading-pane action labels in the UI locale, with the
+/// state-dependent variants (archive/trash/draft/read).
+fn action_labels(app: &App) -> [&'static str; 6] {
+    let msg = app.selected_message();
+    let kind = msg
+        .and_then(|m| app.store.folder(&m.folder_id))
+        .map(|f| f.kind);
+    [
+        app.t("reply"),
+        app.t("forward"),
+        app.t("flag"),
+        if kind == Some(FolderKind::Archive) {
+            app.t("to_inbox")
+        } else {
+            app.t("archive")
+        },
+        if kind == Some(FolderKind::Trash) {
+            if msg.is_some_and(|m| app.confirm_delete.as_deref() == Some(m.id.as_str())) {
+                app.t("confirm")
+            } else {
+                app.t("delete")
+            }
+        } else {
+            app.t("trash")
+        },
+        if kind == Some(FolderKind::Drafts) {
+            app.t("edit_draft")
+        } else if msg.is_some_and(|m| m.flags.read) {
+            app.t("mark_unread")
+        } else {
+            app.t("mark_read")
+        },
+    ]
+}
+
+/// Action buttons sized to their localized labels (icon +
+/// text + padding, estimated per character since click/a11y
+/// geometry has no text engine) and wrapped to a second row
+/// when a locale's labels exceed the reading pane, instead
+/// of clipping or overlapping.
+fn action_rects(app: &App, l: &Layout) -> [Rect; 6] {
+    let start_x = l.reading.x() + 28.0;
+    let right = l.reading.right() - 28.0;
+    let mut x = start_x;
+    let mut y = l.reading.y() + 168.0;
     let mut out = [Rect::new(0.0, 0.0, 0.0, 0.0); 6];
-    for (i, w) in widths.iter().enumerate() {
-        out[i] = Rect::new(x, y, *w, 34.0);
+    for (i, label) in action_labels(app).iter().enumerate() {
+        let w = 50.0 + label.chars().count() as f32 * 6.8;
+        if x > start_x && x + w > right {
+            x = start_x;
+            y += 42.0;
+        }
+        out[i] = Rect::new(x, y, w.min(right - start_x), 34.0);
         x += w + 8.0;
     }
     out
+}
+
+fn actions_bottom(app: &App, l: &Layout) -> f32 {
+    action_rects(app, l)
+        .iter()
+        .map(|r| r.bottom())
+        .fold(0.0, f32::max)
 }
 
 /// Reading-pane secondary actions under the main action row:
@@ -2067,22 +2123,41 @@ enum SecondaryAction {
 }
 
 fn secondary_rects(app: &App, l: &Layout) -> Vec<(SecondaryAction, Rect)> {
-    let mut out = Vec::new();
-    let mut x = l.reading.x() + 28.0;
-    let y = l.reading.y() + 210.0;
-    let mut push = |kind: SecondaryAction, w: f32, out: &mut Vec<(SecondaryAction, Rect)>| {
-        out.push((kind, Rect::new(x, y, w, 32.0)));
-        x += w + 8.0;
-    };
-    push(SecondaryAction::ExportEml, 118.0, &mut out);
+    let mut kinds = vec![SecondaryAction::ExportEml];
     if app
         .selected_message()
         .is_some_and(|m| !unsubscribe_actions(m).is_empty())
     {
-        push(SecondaryAction::Unsubscribe, 132.0, &mut out);
+        kinds.push(SecondaryAction::Unsubscribe);
     }
-    push(SecondaryAction::ExportMbox, 168.0, &mut out);
+    kinds.push(SecondaryAction::ExportMbox);
+    let start_x = l.reading.x() + 28.0;
+    let right = l.reading.right() - 28.0;
+    let mut x = start_x;
+    let mut y = actions_bottom(app, l) + 8.0;
+    let mut out = Vec::new();
+    for kind in kinds {
+        let label = match kind {
+            SecondaryAction::ExportEml => app.t("export_eml"),
+            SecondaryAction::Unsubscribe => app.t("unsubscribe"),
+            SecondaryAction::ExportMbox => app.t("export_mbox"),
+        };
+        let w = 28.0 + label.chars().count() as f32 * 6.2;
+        if x > start_x && x + w > right {
+            x = start_x;
+            y += 40.0;
+        }
+        out.push((kind, Rect::new(x, y, w.min(right - start_x), 32.0)));
+        x += w + 8.0;
+    }
     out
+}
+
+fn secondary_bottom(app: &App, l: &Layout) -> f32 {
+    secondary_rects(app, l)
+        .iter()
+        .map(|(_, r)| r.bottom())
+        .fold(actions_bottom(app, l), f32::max)
 }
 
 /// Calendar invite card under the secondary row, when the
@@ -2093,7 +2168,7 @@ fn invite_rects(app: &App, l: &Layout) -> Option<(Rect, [Rect; 3])> {
     message_invite(msg)?;
     let card = Rect::new(
         l.reading.x() + 28.0,
-        l.reading.y() + 252.0,
+        secondary_bottom(app, l) + 10.0,
         l.reading.width() - 56.0,
         98.0,
     );
@@ -2111,7 +2186,7 @@ fn invite_rects(app: &App, l: &Layout) -> Option<(Rect, [Rect; 3])> {
 fn reading_body_top(app: &App, l: &Layout) -> f32 {
     match invite_rects(app, l) {
         Some((card, _)) => card.bottom() + 14.0,
-        None => l.reading.y() + 256.0,
+        None => secondary_bottom(app, l) + 14.0,
     }
 }
 
@@ -3382,36 +3457,8 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
     }
 
     // Actions.
-    let actions = action_rects(l);
-    let in_trash = app.store.folder(&msg.folder_id).map(|f| f.kind) == Some(FolderKind::Trash);
-    let in_drafts = app.store.folder(&msg.folder_id).map(|f| f.kind) == Some(FolderKind::Drafts);
-    let in_archive = app.store.folder(&msg.folder_id).map(|f| f.kind) == Some(FolderKind::Archive);
-    let labels = [
-        app.t("reply"),
-        app.t("forward"),
-        app.t("flag"),
-        if in_archive {
-            app.t("to_inbox")
-        } else {
-            app.t("archive")
-        },
-        if in_trash {
-            if app.confirm_delete.as_deref() == Some(msg.id.as_str()) {
-                app.t("confirm")
-            } else {
-                app.t("delete")
-            }
-        } else {
-            app.t("trash")
-        },
-        if in_drafts {
-            app.t("edit_draft")
-        } else if msg.flags.read {
-            app.t("mark_unread")
-        } else {
-            app.t("mark_read")
-        },
-    ];
+    let actions = action_rects(app, l);
+    let labels = action_labels(app);
     for (i, r) in actions.iter().enumerate() {
         let danger = i == 4;
         let fill = if r.contains(app.hover) {
@@ -5033,15 +5080,12 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         );
     }
     if app.selected_message().is_some() {
-        for (i, key) in ["reply", "forward", "flag", "archive", "trash", "mark_read"]
-            .iter()
-            .enumerate()
-        {
+        for (i, label) in action_labels(app).iter().enumerate() {
             btn(
                 &mut hits,
-                action_rects(&l)[i],
+                action_rects(app, &l)[i],
                 format!("action-{i}"),
-                app.t(key).into(),
+                label.to_string(),
             );
         }
         for (kind, r) in secondary_rects(app, &l) {
@@ -5404,7 +5448,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if app.selected_message().is_some() {
-        let actions = action_rects(&l);
+        let actions = action_rects(app, &l);
         for (i, r) in actions.iter().enumerate() {
             if r.contains(pt) {
                 match i {
@@ -5999,6 +6043,44 @@ mod tests {
             demo_mailbox(now_unix()),
             false,
         )
+    }
+
+    #[test]
+    fn localized_chrome_geometry_never_overlaps_or_clips() {
+        // Header buttons and reading-pane actions must fit
+        // every locale's labels at the screenshot size: no
+        // overlap with the theme switcher, no clipped action
+        // row (long locales wrap instead).
+        for locale in [Locale::En, Locale::Es, Locale::Fr, Locale::De] {
+            let mut app = demo_app();
+            app.locale = locale;
+            let l = layout(1280.0, 800.0);
+            assert!(
+                l.new_mail.right() <= l.theme_btns[0].x(),
+                "{locale:?} header"
+            );
+            assert!(l.sync_btn.right() <= l.new_mail.x(), "{locale:?} header");
+            assert!(l.account_btn.right() <= l.sync_btn.x(), "{locale:?} header");
+            assert!(l.search.right() <= l.account_btn.x(), "{locale:?} header");
+            let rects: Vec<Rect> = action_rects(&app, &l)
+                .into_iter()
+                .chain(secondary_rects(&app, &l).into_iter().map(|(_, r)| r))
+                .collect();
+            for r in &rects {
+                assert!(r.x() >= l.reading.x() + 28.0, "{locale:?} {r:?}");
+                assert!(r.right() <= l.reading.right() - 28.0, "{locale:?} {r:?}");
+            }
+            for (i, a) in rects.iter().enumerate() {
+                for b in &rects[i + 1..] {
+                    let overlap = a.x() < b.right()
+                        && b.x() < a.right()
+                        && a.y() < b.bottom()
+                        && b.y() < a.bottom();
+                    assert!(!overlap, "{locale:?} {a:?} vs {b:?}");
+                }
+            }
+            assert!(reading_body_top(&app, &l) > secondary_bottom(&app, &l));
+        }
     }
 
     #[test]

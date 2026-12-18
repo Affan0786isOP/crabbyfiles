@@ -4304,10 +4304,7 @@ pub fn load_or_seed(path: &Path, seed: impl FnOnce() -> MailStore) -> (MailStore
         Ok(store) if !store.accounts.is_empty() => (store, None),
         Ok(_) => (
             seed(),
-            Some(
-                "Saved mailbox has no accounts; showing demo data without overwriting it."
-                    .into(),
-            ),
+            Some("Saved mailbox has no accounts; showing demo data without overwriting it.".into()),
         ),
         Err(e) => {
             let mut backup = path.with_extension("json.corrupt");
