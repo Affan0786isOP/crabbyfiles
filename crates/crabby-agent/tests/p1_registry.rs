@@ -262,7 +262,9 @@ fn every_facade_action_registered_exactly_once() {
     // +4 Leap-7 facade verbs (browser.suggestions,
     // mail.run_vacation_trigger, calendar.task_dependencies,
     // store.host_conditions): measured 199.
-    assert_eq!(actual.len(), 199);
+    // +11 Leap-8 facade verbs (browser tab groups x10,
+    // mail.sender_authentication): measured 210.
+    assert_eq!(actual.len(), 210);
 }
 
 #[test]
@@ -1453,5 +1455,352 @@ fn leap7_facade_verbs_dispatch_all_four() {
             .and_then(Json::as_arr)
             .map(|a| a.len()),
         Some(1)
+    );
+}
+
+#[test]
+fn leap8_tab_groups_and_sender_authentication_dispatch() {
+    // Leap-8 facade verbs (browser tab groups x10,
+    // mail.sender_authentication) bus-reachable end to end,
+    // with facade gate classes preserved in the catalog:
+    // list/sender_authentication are can_read reads (sensitive
+    // at the bus), the eight group edits are
+    // control+confirmation, close_tab_group is destructive
+    // (always confirmed).
+    let mut registry = Registry::new();
+    registry.register(Box::new(BrowserApp::new(
+        crabby_browser::Session::new(),
+        crabby_browser::History::new(),
+        crabby_browser::Bookmarks::new(),
+        crabby_browser::Downloads::new(),
+        crabby_browser::PrivacySettings::default(),
+        false,
+    )));
+    let mut store = crabby_mail::MailStore::new();
+    let acc = store.add_account("Me", "me@example.com");
+    let inbox = store
+        .system_folder(&acc, crabby_mail::FolderKind::Inbox)
+        .unwrap()
+        .id
+        .clone();
+    let raw = "From: Alice <alice@example.com>\r\nTo: me@example.com\r\nSubject: Hi\r\nMessage-ID: <a1@example.com>\r\n\r\nhello\r\n";
+    let mut msg = crabby_mail::parse_mime_message(raw).into_message(&acc, &inbox, NOW);
+    msg.id = "m1".into();
+    msg.authentication = crabby_mail::evaluate_sender_authentication(
+        &msg.from.clone(),
+        None,
+        &["mx.example; dmarc=fail header.from=example.com".to_string()],
+        None,
+        &[],
+    );
+    store.messages.push(msg);
+    registry.register(Box::new(MailApp::new(store, false, false)));
+
+    // Catalog gate classes.
+    let desc = |reg: &Registry, id: &str| {
+        reg.descriptors()
+            .into_iter()
+            .find(|(d, _, _)| d.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .0
+    };
+    for id in ["browser.list_tab_groups", "mail.sender_authentication"] {
+        let d = desc(&registry, id);
+        assert!(d.available && !d.mutates && d.sensitive, "{id}");
+        assert!(!d.requires_confirmation, "{id}");
+    }
+    for id in [
+        "browser.create_tab_group",
+        "browser.rename_tab_group",
+        "browser.set_tab_group_color",
+        "browser.toggle_tab_group_collapsed",
+        "browser.add_tab_to_group",
+        "browser.remove_tab_from_group",
+        "browser.ungroup_tabs",
+        "browser.group_tabs_by_site",
+        "browser.close_tab_group",
+    ] {
+        let d = desc(&registry, id);
+        assert!(d.available && d.mutates && d.requires_confirmation, "{id}");
+    }
+
+    // Deny by default, then readonly keeps sensitive reads
+    // and every group edit out.
+    for (id, args) in [
+        ("browser.list_tab_groups", obj(vec![])),
+        (
+            "mail.sender_authentication",
+            obj(vec![("id", Json::s("m1"))]),
+        ),
+        (
+            "browser.create_tab_group",
+            obj(vec![("indices", Json::Arr(vec![Json::Num(0.0)]))]),
+        ),
+    ] {
+        let err = call(&mut registry, id, args).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}");
+    }
+    registry.grant("readonly");
+    for (id, args) in [
+        ("browser.list_tab_groups", obj(vec![])),
+        (
+            "mail.sender_authentication",
+            obj(vec![("id", Json::s("m1"))]),
+        ),
+        ("browser.group_tabs_by_site", obj(vec![])),
+        ("browser.close_tab_group", obj(vec![("id", Json::Num(1.0))])),
+    ] {
+        let err = call(&mut registry, id, args).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}: {err}");
+    }
+
+    registry.grant("*");
+    registry.set_trust_client_confirmation(true);
+
+    // Sender authentication verdict round-trips.
+    let auth = call(
+        &mut registry,
+        "mail.sender_authentication",
+        obj(vec![("id", Json::s("m1"))]),
+    )
+    .unwrap();
+    let auth = auth.get("authentication").unwrap();
+    assert_eq!(auth.get("verdict").and_then(Json::as_str), Some("failed"));
+    assert_eq!(
+        auth.get("from_domain").and_then(Json::as_str),
+        Some("example.com")
+    );
+    assert_eq!(
+        auth.get("dmarc")
+            .and_then(|d| d.get("result"))
+            .and_then(Json::as_str),
+        Some("fail")
+    );
+    assert!(call(
+        &mut registry,
+        "mail.sender_authentication",
+        obj(vec![("id", Json::s("nope"))]),
+    )
+    .is_err());
+
+    // Tab groups: open tabs, create, edit, undo, dissolve.
+    for input in ["example.com/a", "example.com/b", "rust-lang.org"] {
+        call(
+            &mut registry,
+            "browser.open_tab",
+            obj(vec![("input", Json::s(input))]),
+        )
+        .unwrap();
+    }
+    let created = call(
+        &mut registry,
+        "browser.create_tab_group",
+        obj(vec![
+            ("indices", Json::Arr(vec![Json::Num(0.0), Json::Num(1.0)])),
+            ("name", Json::s("Work")),
+            ("color", Json::s("purple")),
+        ]),
+    )
+    .unwrap();
+    let group = created.get("group").unwrap().clone();
+    let gid = group.get("id").and_then(Json::as_u64).unwrap();
+    assert_eq!(group.get("color").and_then(Json::as_str), Some("purple"));
+    assert_eq!(
+        group
+            .get("member_indices")
+            .and_then(Json::as_arr)
+            .map(|a| a.len()),
+        Some(2)
+    );
+    let listed = call(&mut registry, "browser.list_tab_groups", obj(vec![])).unwrap();
+    assert_eq!(
+        listed.get("groups").and_then(Json::as_arr).map(|a| a.len()),
+        Some(1)
+    );
+    let renamed = call(
+        &mut registry,
+        "browser.rename_tab_group",
+        obj(vec![
+            ("id", Json::Num(gid as f64)),
+            ("name", Json::s("Renamed")),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        renamed
+            .get("group")
+            .and_then(|g| g.get("name"))
+            .and_then(Json::as_str),
+        Some("Renamed")
+    );
+    // Undo restores the prior name.
+    let undo_id = renamed
+        .get("undo_id")
+        .and_then(Json::as_str)
+        .expect("rename undo id")
+        .to_string();
+    call(
+        &mut registry,
+        "bus.undo",
+        obj(vec![("undo_id", Json::s(undo_id))]),
+    )
+    .unwrap();
+    let listed = call(&mut registry, "browser.list_tab_groups", obj(vec![])).unwrap();
+    assert_eq!(
+        listed
+            .get("groups")
+            .and_then(Json::as_arr)
+            .and_then(|a| a[0].get("name"))
+            .and_then(Json::as_str),
+        Some("Work")
+    );
+    let recolored = call(
+        &mut registry,
+        "browser.set_tab_group_color",
+        obj(vec![
+            ("id", Json::Num(gid as f64)),
+            ("color", Json::s("cyan")),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        recolored
+            .get("group")
+            .and_then(|g| g.get("color"))
+            .and_then(Json::as_str),
+        Some("cyan")
+    );
+    assert!(call(
+        &mut registry,
+        "browser.set_tab_group_color",
+        obj(vec![
+            ("id", Json::Num(gid as f64)),
+            ("color", Json::s("plaid")),
+        ]),
+    )
+    .is_err());
+    let toggled = call(
+        &mut registry,
+        "browser.toggle_tab_group_collapsed",
+        obj(vec![("id", Json::Num(gid as f64))]),
+    )
+    .unwrap();
+    assert_eq!(
+        toggled
+            .get("group")
+            .and_then(|g| g.get("collapsed"))
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+    // Add the third tab, then remove it again.
+    let tabs = call(&mut registry, "browser.list_tabs", obj(vec![])).unwrap();
+    let tab_count = tabs.get("tabs").and_then(Json::as_arr).unwrap().len();
+    let added = call(
+        &mut registry,
+        "browser.add_tab_to_group",
+        obj(vec![
+            ("index", Json::Num((tab_count - 1) as f64)),
+            ("group_id", Json::Num(gid as f64)),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        added
+            .get("group")
+            .and_then(|g| g.get("member_indices"))
+            .and_then(Json::as_arr)
+            .map(|a| a.len()),
+        Some(3)
+    );
+    let tabs = call(&mut registry, "browser.list_tabs", obj(vec![])).unwrap();
+    let member = tabs
+        .get("tabs")
+        .and_then(Json::as_arr)
+        .unwrap()
+        .iter()
+        .position(|t| t.get("group_id").and_then(Json::as_u64) == Some(gid))
+        .unwrap();
+    let removed = call(
+        &mut registry,
+        "browser.remove_tab_from_group",
+        obj(vec![("index", Json::Num(member as f64))]),
+    )
+    .unwrap();
+    assert_eq!(
+        removed.get("tab").and_then(|t| t.get("group_id")),
+        Some(&Json::Null)
+    );
+    // Ungroup keeps tabs; undo recreates the group.
+    let ungrouped = call(
+        &mut registry,
+        "browser.ungroup_tabs",
+        obj(vec![("id", Json::Num(gid as f64))]),
+    )
+    .unwrap();
+    assert_eq!(ungrouped.get("freed").and_then(Json::as_u64), Some(2));
+    let undo_id = ungrouped
+        .get("undo_id")
+        .and_then(Json::as_str)
+        .expect("ungroup undo id")
+        .to_string();
+    call(
+        &mut registry,
+        "bus.undo",
+        obj(vec![("undo_id", Json::s(undo_id))]),
+    )
+    .unwrap();
+    let listed = call(&mut registry, "browser.list_tab_groups", obj(vec![])).unwrap();
+    assert_eq!(
+        listed.get("groups").and_then(Json::as_arr).map(|a| a.len()),
+        Some(1)
+    );
+    // Group-by-site over the now-ungrouped example.com pair:
+    // dissolve first, then let the verb regroup them.
+    let gid2 = listed
+        .get("groups")
+        .and_then(Json::as_arr)
+        .and_then(|a| a[0].get("id"))
+        .and_then(Json::as_u64)
+        .unwrap();
+    call(
+        &mut registry,
+        "browser.ungroup_tabs",
+        obj(vec![("id", Json::Num(gid2 as f64))]),
+    )
+    .unwrap();
+    let by_site = call(&mut registry, "browser.group_tabs_by_site", obj(vec![])).unwrap();
+    assert_eq!(by_site.get("created").and_then(Json::as_u64), Some(1));
+    let site_gid = by_site
+        .get("groups")
+        .and_then(Json::as_arr)
+        .and_then(|a| a[0].get("id"))
+        .and_then(Json::as_u64)
+        .unwrap();
+    // Close is destructive: unconfirmed refuses even under `*`
+    // with client confirmation not asserted for this call.
+    let err = registry
+        .call(
+            "test-agent",
+            "browser.close_tab_group",
+            &obj(vec![("id", Json::Num(site_gid as f64))]),
+            CallOptions {
+                dry_run: false,
+                confirmed: false,
+            },
+            NOW,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "needs_confirmation", "{err}");
+    let closed = call(
+        &mut registry,
+        "browser.close_tab_group",
+        obj(vec![("id", Json::Num(site_gid as f64))]),
+    )
+    .unwrap();
+    assert_eq!(closed.get("closed").and_then(Json::as_u64), Some(2));
+    let listed = call(&mut registry, "browser.list_tab_groups", obj(vec![])).unwrap();
+    assert_eq!(
+        listed.get("groups").and_then(Json::as_arr).map(|a| a.len()),
+        Some(0)
     );
 }

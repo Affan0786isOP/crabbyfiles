@@ -294,7 +294,7 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 505-action catalog stays host-side (registry.descriptors;
+    // 518-action catalog stays host-side (registry.descriptors;
     // +4 Viewer Leap-2 verbs health/search_images/read_metadata/
     // analyze_image (read_color_profile was already counted,
     // now bus-reachable), +4 PDF Leap-2 verbs properties/list_links/follow_link/
@@ -321,11 +321,13 @@ fn suite_actions_and_registry_listing() {
     // mail 2, calendar 1, backup 8, store 1) = 500,
     // +4 Leap-7 facade verbs (browser.suggestions,
     // mail.run_vacation_trigger, calendar.task_dependencies,
-    // store.host_conditions) = 504, +1 Leap-8 shell.search_overlay = 505), and
+    // store.host_conditions) = 504, +1 Leap-8 shell.search_overlay = 505,
+    // +13 Leap-8 facade verbs (files checksum x2,
+    // mail.sender_authentication, browser tab groups x10) = 518), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 505);
-    assert!(list.len() < 505);
+    assert_eq!(reg.descriptors().len(), 518);
+    assert!(list.len() < 518);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -349,7 +351,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (505): auth/login/lock control verbs
+    // Host-side catalog (518): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {
@@ -801,5 +803,116 @@ fn clock_leap2_reads_are_bus_reachable() {
         )
         .unwrap();
     assert!(plan.get("plan").and_then(Json::as_arr).is_some());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn files_checksum_create_verify_dispatch_and_gates() {
+    // Leap-8 files.checksum_create (bounded write,
+    // confirmation) + files.checksum_verify (read-only).
+    let base = temp_workspace("checksum");
+    let root = base.join("workspace");
+    // Catalog classes.
+    let mut reg = registry(&base, &["readonly"]);
+    for (id, mutates, confirmation) in [
+        ("files.checksum_create", true, true),
+        ("files.checksum_verify", false, false),
+    ] {
+        let (desc, _, _) = reg
+            .descriptors()
+            .into_iter()
+            .find(|(d, _, _)| d.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert!(desc.available && !desc.sensitive, "{id}");
+        assert_eq!(desc.mutates, mutates, "{id}");
+        assert_eq!(desc.requires_confirmation, confirmation, "{id}");
+    }
+    // Readonly: create denied; verify of a folder with no
+    // manifest is a typed not_found, not a panic.
+    let err = reg
+        .call(
+            "test",
+            "files.checksum_create",
+            &args(vec![("path", Json::s(root.to_string_lossy()))]),
+            CallOptions {
+                confirmed: true,
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    let err = reg
+        .call(
+            "test",
+            "files.checksum_verify",
+            &args(vec![("path", Json::s(root.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "not_found", "{err}");
+
+    // Granted + confirmed: create writes SHA256SUMS covering
+    // the workspace tree, verify reports clean, undo trashes
+    // the manifest.
+    let mut reg = registry(&base, &["*"]);
+    let created = reg
+        .call(
+            "test",
+            "files.checksum_create",
+            &args(vec![("path", Json::s(root.to_string_lossy()))]),
+            CallOptions {
+                confirmed: true,
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap();
+    assert_eq!(created.get("entries").and_then(Json::as_u64), Some(1));
+    assert!(root.join("SHA256SUMS").exists());
+    // Second create conflicts (never overwrites).
+    let err = reg
+        .call(
+            "test",
+            "files.checksum_create",
+            &args(vec![("path", Json::s(root.to_string_lossy()))]),
+            CallOptions {
+                confirmed: true,
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "conflict", "{err}");
+    let verified = reg
+        .call(
+            "test",
+            "files.checksum_verify",
+            &args(vec![("path", Json::s(root.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    assert_eq!(verified.get("clean"), Some(&Json::Bool(true)));
+    assert_eq!(verified.get("ok").and_then(Json::as_u64), Some(1));
+    assert_eq!(verified.get("failed").and_then(Json::as_u64), Some(0));
+    let undo_id = created
+        .get("undo_id")
+        .and_then(Json::as_str)
+        .expect("checksum create undo id")
+        .to_string();
+    reg.call(
+        "test",
+        "bus.undo",
+        &args(vec![("undo_id", Json::s(undo_id))]),
+        CallOptions {
+            confirmed: true,
+            ..Default::default()
+        },
+        100,
+    )
+    .unwrap();
+    assert!(!root.join("SHA256SUMS").exists());
     let _ = std::fs::remove_dir_all(&base);
 }

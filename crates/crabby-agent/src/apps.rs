@@ -137,6 +137,13 @@ impl FilesApp {
             "create_dir" => AgentRequest::CreateDir {
                 path: path("path")?,
             },
+            "checksum_create" => AgentRequest::ChecksumCreate {
+                path: path("path")?,
+                include_hidden: opt_bool(args, "include_hidden", false),
+            },
+            "checksum_verify" => AgentRequest::ChecksumVerify {
+                path: path("path")?,
+            },
             "trash" => AgentRequest::Trash {
                 path: path("path")?,
             },
@@ -296,6 +303,49 @@ fn response_json(r: &AgentResponse) -> Json {
         AgentResponse::CreatedDir { path } => {
             Json::obj(vec![("path", Json::s(path.to_string_lossy()))])
         }
+        AgentResponse::ChecksumCreated {
+            root,
+            manifest,
+            entries,
+            skipped,
+            skipped_by_tag,
+        } => Json::obj(vec![
+            ("root", Json::s(root.to_string_lossy())),
+            ("manifest", Json::s(manifest.to_string_lossy())),
+            ("entries", Json::Num(*entries as f64)),
+            ("skipped", Json::Num(*skipped as f64)),
+            (
+                "skipped_by_tag",
+                Json::Arr(
+                    skipped_by_tag
+                        .iter()
+                        .map(|(tag, n)| {
+                            Json::obj(vec![("tag", Json::s(tag)), ("count", Json::Num(*n as f64))])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]),
+        AgentResponse::ChecksumVerified {
+            root,
+            manifest,
+            ok,
+            failed,
+            parse_errors,
+            clean,
+            failures,
+        } => Json::obj(vec![
+            ("root", Json::s(root.to_string_lossy())),
+            ("manifest", Json::s(manifest.to_string_lossy())),
+            ("ok", Json::Num(*ok as f64)),
+            ("failed", Json::Num(*failed as f64)),
+            ("parse_errors", Json::Num(*parse_errors as f64)),
+            ("clean", Json::Bool(*clean)),
+            (
+                "failures",
+                Json::Arr(failures.iter().map(Json::s).collect()),
+            ),
+        ]),
         AgentResponse::Trashed { original, trashed } => Json::obj(vec![
             ("original", Json::s(original.to_string_lossy())),
             ("trashed", Json::s(trashed.to_string_lossy())),
@@ -400,6 +450,14 @@ impl SemanticApp for FilesApp {
             ),
             desc(
                 "files",
+                "checksum_verify",
+                "Verify a folder (or manifest file) against its SHA256SUMS manifest; read-only, malformed/denied entries count as failures",
+                false,
+                false,
+                p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
                 "health",
                 "Grant counts/caps, trash/content/sensitive flags, audit and undo state (no root paths exposed)",
                 false,
@@ -445,6 +503,17 @@ impl SemanticApp for FilesApp {
                 true,
                 true,
                 p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "checksum_create",
+                "Create SHA256SUMS in a read-write folder (bounded recursive SHA-256, GNU format; never overwrites, sensitive/denied entries excluded and counted)",
+                true,
+                true,
+                p(&[
+                    ("path", "string", true),
+                    ("include_hidden", "boolean", false),
+                ]),
             ),
             desc(
                 "files",
@@ -3091,11 +3160,26 @@ mod catalog_pin_tests {
             "calendar.task_dependencies",
             "store.host_conditions",
             "shell.search_overlay",
+            // Leap-8 facade verbs wired in the catalog bundle
+            // (505 + 13 = 518).
+            "files.checksum_create",
+            "files.checksum_verify",
+            "mail.sender_authentication",
+            "browser.list_tab_groups",
+            "browser.create_tab_group",
+            "browser.rename_tab_group",
+            "browser.set_tab_group_color",
+            "browser.toggle_tab_group_collapsed",
+            "browser.add_tab_to_group",
+            "browser.remove_tab_from_group",
+            "browser.ungroup_tabs",
+            "browser.group_tabs_by_site",
+            "browser.close_tab_group",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 505; // 504 + 1 Leap-8 facade verb (shell.search_overlay)
+    const CATALOG_PIN: usize = 518; // 505 + 13 Leap-8 facade verbs (files checksum x2, mail.sender_authentication, browser tab groups x10)
 }
