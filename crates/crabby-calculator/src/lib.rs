@@ -12,7 +12,11 @@
 //! factorial for non-integers, exact number theory
 //! (Pollard-rho factorisation, totient/Mobius/divisor
 //! functions, Lehmer prime counting), more distributions,
-//! one-way ANOVA and a quadratic solver.
+//! one-way ANOVA and a quadratic solver. Leap-4 adds exact
+//! and bounded numerics (`numeric`): interval arithmetic
+//! with directed-rounding bounds, exact rationals, complex
+//! arithmetic, small matrices, polynomial regression and
+//! safeguarded root finding.
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -24,6 +28,7 @@ pub mod calc;
 pub mod convert;
 pub mod engine;
 pub mod graph;
+pub mod numeric;
 pub mod persist;
 pub mod strings;
 pub use crabby_suite_ui::png;
@@ -53,6 +58,12 @@ pub use graph::{
     second_derivative, tangent_line, trace_selected, value_table, Extremum, ExtremumKind,
     GraphFunction, GraphState, Intersection, Sample, MAX_GRAPH_FUNCTIONS, MAX_GRAPH_SAMPLES,
     MAX_TABLE_ROWS,
+};
+pub use numeric::{
+    bisect_root, illinois_root, newton_root_bracketed, poly_derivative, poly_eval, poly_integral,
+    polynomial_regression, simpson_integral, trapezoid_integral, Complex, Interval, Matrix,
+    PolyFit, Quadrature, Rational, RootResult, MAX_MATRIX_DIM, MAX_POLY_DEGREE,
+    MAX_REGRESSION_DEGREE,
 };
 pub use persist::{
     deserialize_into, deserialize_with_graph_into, load_into, load_with_graph_into,

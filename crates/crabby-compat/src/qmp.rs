@@ -35,6 +35,11 @@ pub const MAX_QMP_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_QMP_DEPTH: usize = 16;
 /// Most commands that may be awaiting a response at once.
 pub const MAX_QMP_PENDING: usize = 16;
+/// Most event names retained in a session. Older names are
+/// dropped (ring behavior) so a long-lived transport cannot grow
+/// the log without bound; the CLI transcript cap already bounds
+/// captured sessions.
+pub const MAX_QMP_EVENTS_KEPT: usize = 256;
 
 // ------------------------------------------------------------ commands
 
@@ -322,28 +327,56 @@ impl<'a> Parser<'a> {
         }
     }
     fn number(&mut self) -> Result<Json, String> {
+        // Strict JSON grammar: -?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?
+        // A lax scan would accept `1-2`, `1e+`, or `01` inside a
+        // return payload and call the line good JSON.
         let start = self.pos;
         if self.peek()? == b'-' {
             self.pos += 1;
         }
-        let mut digits = 0;
-        while self.pos < self.bytes.len()
-            && matches!(
-                self.bytes[self.pos],
-                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
-            )
-        {
-            if self.bytes[self.pos].is_ascii_digit() {
-                digits += 1;
+        match self.peek()? {
+            b'0' => self.pos += 1,
+            b'1'..=b'9' => {
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
             }
-            self.pos += 1;
+            _ => return Err("invalid JSON number".into()),
         }
-        if digits == 0 {
-            return Err("invalid JSON number".into());
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
+            self.pos += 1;
+            if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() {
+                return Err("invalid JSON number: fraction needs digits".into());
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
+            self.pos += 1;
+            if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+                self.pos += 1;
+            }
+            if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() {
+                return Err("invalid JSON number: exponent needs digits".into());
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
         }
         Ok(Json::Number(
             String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned(),
         ))
+    }
+    fn hex4(&mut self) -> Result<u32, String> {
+        let hex = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or("truncated \\u escape")?;
+        let text = std::str::from_utf8(hex).map_err(|_| "bad \\u escape")?;
+        let code = u32::from_str_radix(text, 16).map_err(|_| "bad \\u escape")?;
+        self.pos += 4;
+        Ok(code)
     }
     fn string(&mut self) -> Result<String, String> {
         // Caller checked the opening quote.
@@ -370,18 +403,28 @@ impl<'a> Parser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let hex = self
-                                .bytes
-                                .get(self.pos..self.pos + 4)
-                                .ok_or("truncated \\u escape")?;
-                            let text = std::str::from_utf8(hex).map_err(|_| "bad \\u escape")?;
-                            let code =
-                                u32::from_str_radix(text, 16).map_err(|_| "bad \\u escape")?;
-                            self.pos += 4;
-                            // Lone surrogates are refused rather than
-                            // replaced: QMP strings are paths/names,
-                            // and silent replacement hides corruption.
-                            let c = char::from_u32(code).ok_or("lone surrogate in JSON string")?;
+                            let code = self.hex4()?;
+                            let c = if (0xd800..0xdc00).contains(&code) {
+                                // High surrogate: only valid as half
+                                // of a pair (QEMU escapes non-BMP
+                                // path characters this way).
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err("lone surrogate in JSON string".into());
+                                }
+                                self.pos += 2;
+                                let low = self.hex4()?;
+                                if !(0xdc00..0xe000).contains(&low) {
+                                    return Err("lone surrogate in JSON string".into());
+                                }
+                                let scalar = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                                char::from_u32(scalar).ok_or("lone surrogate in JSON string")?
+                            } else {
+                                // Lone low surrogates are refused
+                                // rather than replaced: QMP strings
+                                // are paths/names, and silent
+                                // replacement hides corruption.
+                                char::from_u32(code).ok_or("lone surrogate in JSON string")?
+                            };
                             out.push(c);
                         }
                         _ => return Err("invalid JSON string escape".into()),
@@ -545,8 +588,9 @@ pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
 pub struct QmpSession {
     greeted: bool,
     negotiated: bool,
+    negotiation_pending: bool,
     pending: BTreeSet<u64>,
-    pub events_seen: Vec<String>,
+    pub events_seen: std::collections::VecDeque<String>,
 }
 
 impl QmpSession {
@@ -579,6 +623,11 @@ impl QmpSession {
         if self.negotiated && matches!(command, QmpCommand::Capabilities) {
             return Err("qmp_capabilities sent twice".into());
         }
+        if self.negotiation_pending && matches!(command, QmpCommand::Capabilities) {
+            // Two negotiations in flight would make the second
+            // return indistinguishable from a plain response.
+            return Err("qmp_capabilities already in flight".into());
+        }
         if self.pending.contains(&id) {
             return Err(format!("QMP id {id} already pending"));
         }
@@ -586,6 +635,9 @@ impl QmpSession {
             return Err(format!("more than {MAX_QMP_PENDING} QMP commands pending"));
         }
         let line = command.encode(id)?;
+        if matches!(command, QmpCommand::Capabilities) {
+            self.negotiation_pending = true;
+        }
         self.pending.insert(id);
         Ok(line)
     }
@@ -623,6 +675,7 @@ impl QmpSession {
                     // on_send), so its response completes it. An
                     // error response means negotiation failed and
                     // the session must not proceed as negotiated.
+                    self.negotiation_pending = false;
                     if matches!(message, QmpMessage::Error { .. }) {
                         return Err("qmp_capabilities negotiation failed".into());
                     }
@@ -641,7 +694,10 @@ impl QmpSession {
                 if !self.greeted {
                     return Err("QMP event before the greeting".into());
                 }
-                self.events_seen.push(name.clone());
+                if self.events_seen.len() >= MAX_QMP_EVENTS_KEPT {
+                    self.events_seen.pop_front();
+                }
+                self.events_seen.push_back(name.clone());
                 Ok(format!("event {name}"))
             }
         }
@@ -665,6 +721,17 @@ pub fn parse_outbound(line: &str) -> Result<(QmpCommand, u64), String> {
         let args = value
             .get("arguments")
             .ok_or("snapshot command lacks arguments")?;
+        // Exact shape Crabby sends: no extra keys, job-id derived
+        // from the command id, devices exactly [vmstate]. A
+        // capture claiming anything else is not a Crabby command.
+        let Json::Object(pairs) = args else {
+            return Err("snapshot arguments are not an object".into());
+        };
+        let mut keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        keys.sort_unstable();
+        if keys != ["devices", "job-id", "tag", "vmstate"] {
+            return Err(format!("snapshot arguments have unexpected keys {keys:?}"));
+        }
         let tag = args
             .get("tag")
             .and_then(Json::as_str)
@@ -675,6 +742,15 @@ pub fn parse_outbound(line: &str) -> Result<(QmpCommand, u64), String> {
             .and_then(Json::as_str)
             .ok_or("snapshot command lacks vmstate")?
             .to_string();
+        let expected_job = format!("crabby-{execute}-{id}");
+        if args.get("job-id").and_then(Json::as_str) != Some(expected_job.as_str()) {
+            return Err("snapshot job-id is not the Crabby-derived value".into());
+        }
+        match args.get("devices") {
+            Some(Json::Array(items))
+                if items.len() == 1 && items[0].as_str() == Some(vmstate.as_str()) => {}
+            _ => return Err("snapshot devices is not exactly [vmstate]".into()),
+        }
         Ok(if save {
             QmpCommand::SnapshotSave { tag, vmstate }
         } else if load {
@@ -695,6 +771,17 @@ pub fn parse_outbound(line: &str) -> Result<(QmpCommand, u64), String> {
         "snapshot-delete" => snapshot(false, false)?,
         other => return Err(format!("QMP command {other:?} is not in the allowlist")),
     };
+    if !matches!(
+        command,
+        QmpCommand::SnapshotSave { .. }
+            | QmpCommand::SnapshotLoad { .. }
+            | QmpCommand::SnapshotDelete { .. }
+    ) && value.get("arguments").is_some()
+    {
+        // Crabby sends no arguments with these commands; a capture
+        // carrying some claims a different command than planned.
+        return Err(format!("{execute} capture carries unexpected arguments"));
+    }
     command.validate()?;
     Ok((command, id))
 }
@@ -822,7 +909,10 @@ mod tests {
             .unwrap();
         assert!(summary.contains("guest refused"), "{summary}");
         assert_eq!(s.pending_count(), 0);
-        assert_eq!(s.events_seen, vec!["RESET"]);
+        assert_eq!(
+            s.events_seen,
+            std::collections::VecDeque::from(["RESET".to_string()])
+        );
     }
 
     #[test]
@@ -839,7 +929,7 @@ mod tests {
         assert!(!s.is_negotiated());
 
         let (cmd, id) = parse_outbound(
-            r#"{"execute":"snapshot-load","arguments":{"job-id":"j","tag":"snap1","vmstate":"disk0","devices":["disk0"]},"id":5}"#,
+            r#"{"execute":"snapshot-load","arguments":{"job-id":"crabby-snapshot-load-5","tag":"snap1","vmstate":"disk0","devices":["disk0"]},"id":5}"#,
         )
         .unwrap();
         assert_eq!(id, 5);
@@ -850,5 +940,48 @@ mod tests {
         )
         .is_err());
         assert!(parse_outbound(r#"{"execute":"quit"}"#).is_err()); // no id
+    }
+
+    #[test]
+    fn review_notes_hardening() {
+        // Surrogate pairs decode; lone halves still refuse.
+        assert_eq!(
+            parse_json(r#""\ud83d\ude00""#).unwrap(),
+            Json::String("\u{1f600}".into())
+        );
+        for bad in [r#""\ud83d""#, r#""\ude00""#, r#""\ud83dA""#] {
+            assert!(parse_json(bad).is_err(), "{bad}");
+        }
+        // Strict number grammar.
+        for good in ["0", "-0", "123", "1.5", "-2e+10", "1E-3"] {
+            assert!(parse_json(good).is_ok(), "{good}");
+        }
+        for bad in ["01", "1-2", "1e+", "1.", "-", ".5", "+1", "1e"] {
+            assert!(parse_json(bad).is_err(), "{bad}");
+        }
+        // Only one negotiation in flight.
+        let mut s = QmpSession::new();
+        s.on_receive(&parse_message(GREETING).unwrap()).unwrap();
+        s.on_send(&QmpCommand::Capabilities, 1).unwrap();
+        assert!(s.on_send(&QmpCommand::Capabilities, 2).is_err());
+        s.on_receive(&parse_message(r#"{"return":{},"id":1}"#).unwrap())
+            .unwrap();
+        assert!(s.is_negotiated());
+        // Events ring is bounded.
+        for _ in 0..(MAX_QMP_EVENTS_KEPT + 10) {
+            s.on_receive(&parse_message(r#"{"event":"RESET"}"#).unwrap())
+                .unwrap();
+        }
+        assert_eq!(s.events_seen.len(), MAX_QMP_EVENTS_KEPT);
+        // Outbound exactness: stray arguments / wrong job-id /
+        // wrong devices are not Crabby commands.
+        for bad in [
+            r#"{"execute":"quit","arguments":{},"id":3}"#,
+            r#"{"execute":"snapshot-save","arguments":{"job-id":"j","tag":"s1","vmstate":"disk0","devices":["disk0"]},"id":3}"#,
+            r#"{"execute":"snapshot-save","arguments":{"job-id":"crabby-snapshot-save-3","tag":"s1","vmstate":"disk0","devices":["other"]},"id":3}"#,
+            r#"{"execute":"snapshot-save","arguments":{"job-id":"crabby-snapshot-save-3","tag":"s1","vmstate":"disk0","devices":["disk0"],"extra":1},"id":3}"#,
+        ] {
+            assert!(parse_outbound(bad).is_err(), "{bad}");
+        }
     }
 }
