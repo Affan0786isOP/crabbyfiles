@@ -404,9 +404,13 @@ refuse to launch, and `assoc decide` stays decision-only.
   material: explicit and absolute, created 0700 when missing,
   refused when symlinked or group/world accessible, and never
   deleted on stop. Evidence is a fake-`swtpm` fixture; no real
-  swtpm/QEMU run or guest TPM is proven yet, and wiring the
-  supervisor into `vm-run --execute` for TPM specs is still
-  owed.
+  swtpm/QEMU run or guest TPM is proven yet. `vm-run
+  --execute` for a TPM spec now spawns the supervisor first
+  (`--tpm-state-dir DIR [--swtpm PATH]`, also with
+  `--registry`; without a state dir execute still refuses
+  rather than start QEMU with a dead TPM) and stops it after
+  QEMU exits; dry-run prints the swtpm plan and spawns
+  nothing.
 - QMP planning/validation (`qmp.rs`, CLI `qmp plan` /
   `qmp check`) plus a Unix-socket client transport
   (`qmp_transport.rs`, CLI `qmp exec <socket> <command>
@@ -427,7 +431,18 @@ refuse to launch, and `assoc decide` stays decision-only.
   Evidence is fixture Unix-socket servers only — no live QMP
   session against real QEMU has been verified;
   `system_powerdown` is an ACPI request the guest may ignore,
-  and `quit` is a hard stop.
+  and `quit` is a hard stop. A VM spec can now carry the
+  monitor endpoint (`--qmp-socket /abs/path.sock` on
+  `vm-plan`/`vm-run`/`vm registry add`, persisted as a named
+  `qmp-socket` registry line): the plan then emits `-chardev
+  socket,id=qmp,path=...,server=on,wait=off` plus `-mon
+  chardev=qmp,mode=control`, validated absolute/argv-safe/
+  within the 107-byte Unix socket path limit, non-UTF-8 paths
+  refused, with a warning when the parent directory is
+  group/world accessible. No socket is
+  planned by default; QEMU creates the file at start (parent
+  directory must exist) and its filesystem permissions are
+  the only access control, since QMP has no authentication.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is

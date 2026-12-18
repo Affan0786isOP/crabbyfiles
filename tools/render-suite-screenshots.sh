@@ -11,7 +11,6 @@ set -u
 cd "$(dirname "$0")/.."
 BIN=target/debug
 OUT=screenshots/apps
-mkdir -p "$OUT"
 fail=0
 
 # app:env-prefix[:extra-args]  (store takes --theme/--render args
@@ -65,6 +64,19 @@ want() {
 }
 # shellcheck disable=SC2120
 SELECTED=("$@")
+# An unknown app name must refuse, not silently render nothing.
+for a in "${SELECTED[@]}"; do
+    ok=0
+    for entry in $APPS; do
+        [ "${entry%%:*}" = "$a" ] && ok=1
+    done
+    if [ $ok -eq 0 ]; then
+        echo "render-suite-screenshots.sh: unknown app '$a'" >&2
+        echo "usage: tools/render-suite-screenshots.sh [app ...]" >&2
+        exit 2
+    fi
+done
+mkdir -p "$OUT"
 
 for entry in $APPS; do
     app=${entry%%:*}

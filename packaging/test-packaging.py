@@ -1386,6 +1386,25 @@ def test_app_manifest_args():
     proc = run(script + ["check"])
     check(proc.returncode == 0,
           f"app_manifest check still passes (got {proc.returncode})")
+def test_render_tools_strict():
+    # Screenshot render tools take no arguments (suite takes app
+    # names); a typoed flag must refuse rc2 before any cargo build
+    # or render, and an unknown suite app must not silently
+    # render nothing and exit 0.
+    cases = [
+        ["python3", "tools/render-compat-screenshots.py", "--bogus"],
+        ["sh", "tools/render-density-screenshots.sh", "--bogus"],
+        ["sh", "tools/render-os-screenshots.sh", "--bogus"],
+        ["bash", "tools/render-scale-screenshots.sh", "--bogus"],
+        ["bash", "tools/render-suite-screenshots.sh", "--bogus"],
+        ["bash", "tools/render-suite-screenshots.sh", "nosuchapp"],
+    ]
+    for argv in cases:
+        r = subprocess.run(argv, cwd=ROOT, capture_output=True,
+                           text=True, timeout=60)
+        check(r.returncode == 2 and "Traceback" not in r.stderr,
+              f"{' '.join(argv[1:])} refuses rc2 "
+              f"(got rc={r.returncode})")
 def test_checker_strict_args(tmp):
     # Bogus/repeated flags are usage errors (rc2), never silently
     # ignored -- a typoed flag must not run the default check,
@@ -1407,6 +1426,22 @@ def test_checker_strict_args(tmp):
               f"strict args rc2: {' '.join(cmd)}")
     check(not (ROOT / "--bogus").exists(),
           "make-icon created no --bogus output directory")
+    # Render/smoke tools: argv was ignored entirely (render-depth
+    # wrote PNGs on --bogus; macos-smoke dropped args past $2 and
+    # empty/flag-shaped values fell through to defaults).
+    proc = run([sys.executable,
+                "crates/crabby-compat/tools/"
+                "render-depth-screenshots.py", "--bogus"])
+    check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+          "strict args rc2: render-depth-screenshots.py --bogus")
+    for args in (["exe", "out", "extra"], [""], ["--bogus"],
+                 ["exe", ""]):
+        proc = run(["bash", str(ROOT / ".github/scripts/"
+                                 "macos-smoke.sh")] + args, cwd=tmp)
+        check(proc.returncode == 2,
+              f"strict args rc2: macos-smoke.sh {args}")
+    check(not (tmp / "out").exists() and not (tmp / "smoke-out").exists(),
+          "macos-smoke refusals created no output directory")
     proc = run([sys.executable, "tools/make-icon.py",
                 str(tmp / "icons"), "16"])
     check(proc.returncode == 0
@@ -1443,6 +1478,7 @@ def main():
         test_gitattributes(tmp)
         test_smoke_scripts()
         test_app_manifest_args()
+        test_render_tools_strict()
         test_linux(rows, tmp)
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)
