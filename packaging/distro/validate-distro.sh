@@ -482,6 +482,25 @@ if python3 "$DISTRO/check-persistence.py" --full-union \
     "$DISTRO/fixtures/persistence/mixed.conf" >/dev/null 2>&1; then
   err "full-union checker accepted the mixed conf"
 fi
+# Strict CLI/input handling: unknown/repeated flags are rc2,
+# non-UTF-8 and oversized confs are listed problems, never
+# tracebacks or unbounded reads.
+PERSIST_TMP=$(mktemp -d)
+printf '\377\376/home/crabby union\n' > "$PERSIST_TMP/bad.conf"
+python3 -c "open('$PERSIST_TMP/big.conf','w').write('/home/crabby union\n#' + 'x' * 100000)"
+for bad_args in "--bogus" "--full-union --full-union"; do
+  rc=0
+  # shellcheck disable=SC2086
+  python3 "$DISTRO/check-persistence.py" $bad_args >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || err "persistence checker accepted bad args: $bad_args"
+done
+for bad_file in bad.conf big.conf missing.conf; do
+  rc=0
+  out=$(python3 "$DISTRO/check-persistence.py" "$PERSIST_TMP/$bad_file" 2>&1) || rc=$?
+  [ "$rc" -eq 1 ] || err "persistence checker rc != 1 for $bad_file"
+  case "$out" in *Traceback*) err "persistence checker tracebacked on $bad_file";; esac
+done
+rm -rf "$PERSIST_TMP"
 echo "persistence: fixture conf ok, 8 bad fixtures rejected, full-union scope gated, setup refused (dry-run)"
 
 # --- guest persistence probe (fixture home, no poweroff) ---
