@@ -51,6 +51,27 @@ impl TrayCategory {
             TrayCategory::Hardware => "Hardware",
         }
     }
+    /// Parse an SNI Category property. Unknown values from a
+    /// misbehaving app are `None`, never a panic or a guess.
+    pub fn from_sni_value(s: &str) -> Option<TrayCategory> {
+        match s.trim() {
+            "ApplicationStatus" => Some(TrayCategory::ApplicationStatus),
+            "Communications" => Some(TrayCategory::Communications),
+            "SystemServices" => Some(TrayCategory::SystemServices),
+            "Hardware" => Some(TrayCategory::Hardware),
+            _ => None,
+        }
+    }
+    /// Stable display band: hardware/system indicators sit
+    /// before chatty app icons inside the same status band.
+    fn rank(self) -> u8 {
+        match self {
+            TrayCategory::Hardware => 0,
+            TrayCategory::SystemServices => 1,
+            TrayCategory::Communications => 2,
+            TrayCategory::ApplicationStatus => 3,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +94,14 @@ impl TrayStatus {
             TrayStatus::Passive => "Passive",
             TrayStatus::Active => "Active",
             TrayStatus::NeedsAttention => "NeedsAttention",
+        }
+    }
+    pub fn from_sni_value(s: &str) -> Option<TrayStatus> {
+        match s.trim() {
+            "Passive" => Some(TrayStatus::Passive),
+            "Active" => Some(TrayStatus::Active),
+            "NeedsAttention" => Some(TrayStatus::NeedsAttention),
+            _ => None,
         }
     }
     /// Sort weight: attention first, passive last.
@@ -101,13 +130,86 @@ pub struct TrayItem {
     pub icon_name: String,
     pub tooltip: String,
     pub menu_items: Vec<String>,
+    /// User-pinned to the bar: pinned items are never pushed
+    /// into overflow (same guarantee as NeedsAttention).
+    pub pinned: bool,
     /// Registration order (stable tie-breaker).
     pub seq: u64,
 }
 
+/// Caps applied to app-supplied strings at registration, so a
+/// hostile or buggy SNI item cannot blow up the bar layout or
+/// the overflow flyout with megabyte titles/menus.
+pub const MAX_TITLE_CHARS: usize = 128;
+pub const MAX_TOOLTIP_CHARS: usize = 256;
+pub const MAX_MENU_ITEMS: usize = 32;
+pub const MAX_MENU_ITEM_CHARS: usize = 128;
+pub const MAX_ID_CHARS: usize = 256;
+
+fn sanitize_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 impl TrayItem {
     pub fn key(&self) -> String {
-        format!("{}{}", self.service, self.path)
+        // Unit separator keeps ("ab", "/c") and ("a", "b/c")
+        // distinct; bus names and object paths never contain it.
+        format!("{}\u{1f}{}", self.service, self.path)
+    }
+
+    /// Identity fields must be present and bounded; display
+    /// fields are sanitized in place. Returns a reason when the
+    /// item cannot be registered at all.
+    pub fn validate_and_sanitize(&mut self) -> Result<(), String> {
+        self.service = sanitize_text(&self.service, MAX_ID_CHARS);
+        self.path = sanitize_text(&self.path, MAX_ID_CHARS);
+        self.app_id = sanitize_text(&self.app_id, MAX_ID_CHARS);
+        if self.service.is_empty() {
+            return Err("tray item has no service (bus name)".into());
+        }
+        if self.path.is_empty() || !self.path.starts_with('/') {
+            return Err(format!(
+                "tray item path {:?} is not an object path",
+                self.path
+            ));
+        }
+        if self.app_id.is_empty() {
+            // SNI Id is required by the spec; fall back to the
+            // service so the item stays addressable and honest.
+            self.app_id = self.service.clone();
+        }
+        self.title = sanitize_text(&self.title, MAX_TITLE_CHARS);
+        if self.title.is_empty() {
+            self.title = self.app_id.clone();
+        }
+        self.icon_name = sanitize_text(&self.icon_name, MAX_ID_CHARS);
+        self.tooltip = sanitize_text(&self.tooltip, MAX_TOOLTIP_CHARS);
+        self.menu_items = self
+            .menu_items
+            .iter()
+            .map(|m| sanitize_text(m, MAX_MENU_ITEM_CHARS))
+            .filter(|m| !m.is_empty())
+            .take(MAX_MENU_ITEMS)
+            .collect();
+        Ok(())
+    }
+
+    /// Case-insensitive substring match over title, app id and
+    /// tooltip, for overflow-flyout search. Empty query matches
+    /// everything.
+    pub fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        self.title.to_lowercase().contains(&q)
+            || self.app_id.to_lowercase().contains(&q)
+            || self.tooltip.to_lowercase().contains(&q)
     }
 }
 
@@ -125,17 +227,39 @@ impl TrayRegistry {
     /// Register (or re-register: same service+path replaces the
     /// old entry, matching watcher behaviour when an app
     /// restarts). Returns true if this replaced an existing item.
-    pub fn register(&mut self, mut item: TrayItem) -> bool {
+    pub fn register(&mut self, item: TrayItem) -> bool {
+        // Legacy infallible path: invalid items are dropped
+        // (reported as "not a replacement") rather than stored.
+        self.try_register(item).unwrap_or(false)
+    }
+
+    /// Register with validation/sanitization of app-supplied
+    /// fields. Re-registration preserves the user's pin and the
+    /// original registration order: an app restarting must not
+    /// unpin itself or jump the queue.
+    pub fn try_register(&mut self, mut item: TrayItem) -> Result<bool, String> {
+        item.validate_and_sanitize()?;
         let key = item.key();
         if let Some(slot) = self.items.iter_mut().find(|i| i.key() == key) {
             item.seq = slot.seq;
+            item.pinned = slot.pinned;
             *slot = item;
-            return true;
+            return Ok(true);
+        }
+        if self.next_seq == u64::MAX {
+            // Renumber in registration order instead of wrapping
+            // into collisions after 2^64 registrations.
+            let mut order: Vec<usize> = (0..self.items.len()).collect();
+            order.sort_by_key(|&i| self.items[i].seq);
+            for (new_seq, idx) in order.into_iter().enumerate() {
+                self.items[idx].seq = new_seq as u64;
+            }
+            self.next_seq = self.items.len() as u64;
         }
         item.seq = self.next_seq;
         self.next_seq += 1;
         self.items.push(item);
-        false
+        Ok(false)
     }
 
     pub fn unregister(&mut self, service: &str, path: &str) -> bool {
@@ -186,21 +310,124 @@ impl TrayRegistry {
             .count()
     }
 
-    /// Display order: NeedsAttention first, then Active, then
-    /// Passive; registration order inside each band.
+    pub fn pinned_count(&self) -> usize {
+        self.items.iter().filter(|i| i.pinned).count()
+    }
+
+    pub fn set_pinned(&mut self, service: &str, path: &str, pinned: bool) -> bool {
+        match self
+            .items
+            .iter_mut()
+            .find(|i| i.service == service && i.path == path)
+        {
+            Some(i) => {
+                i.pinned = pinned;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Update display fields in place (SNI NewTitle/NewToolTip/
+    /// NewIcon signals), sanitized like registration. Identity,
+    /// status, pin and order are untouched.
+    pub fn update_display(
+        &mut self,
+        service: &str,
+        path: &str,
+        title: Option<&str>,
+        tooltip: Option<&str>,
+        icon_name: Option<&str>,
+    ) -> bool {
+        match self
+            .items
+            .iter_mut()
+            .find(|i| i.service == service && i.path == path)
+        {
+            Some(i) => {
+                if let Some(t) = title {
+                    let t = sanitize_text(t, MAX_TITLE_CHARS);
+                    if !t.is_empty() {
+                        i.title = t;
+                    }
+                }
+                if let Some(t) = tooltip {
+                    i.tooltip = sanitize_text(t, MAX_TOOLTIP_CHARS);
+                }
+                if let Some(n) = icon_name {
+                    i.icon_name = sanitize_text(n, MAX_ID_CHARS);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn by_category(&self, category: TrayCategory) -> Vec<&TrayItem> {
+        self.ordered()
+            .into_iter()
+            .filter(|i| i.category == category)
+            .collect()
+    }
+
+    pub fn attention_items(&self) -> Vec<&TrayItem> {
+        self.ordered()
+            .into_iter()
+            .filter(|i| i.status == TrayStatus::NeedsAttention)
+            .collect()
+    }
+
+    /// Overflow-flyout search, in display order.
+    pub fn search(&self, query: &str) -> Vec<&TrayItem> {
+        self.ordered()
+            .into_iter()
+            .filter(|i| i.matches_query(query))
+            .collect()
+    }
+
+    /// (passive, active, needs-attention) counts for summaries.
+    pub fn status_counts(&self) -> (usize, usize, usize) {
+        let mut counts = (0, 0, 0);
+        for i in &self.items {
+            match i.status {
+                TrayStatus::Passive => counts.0 += 1,
+                TrayStatus::Active => counts.1 += 1,
+                TrayStatus::NeedsAttention => counts.2 += 1,
+            }
+        }
+        counts
+    }
+
+    /// Display order: NeedsAttention first, then pinned, then
+    /// Active, then Passive; category band, then registration
+    /// order inside each band.
     pub fn ordered(&self) -> Vec<&TrayItem> {
         let mut v: Vec<&TrayItem> = self.items.iter().collect();
-        v.sort_by_key(|i| (i.status.rank(), i.seq));
+        // Attention and pinned items form a strict prefix, which
+        // is what makes split_visible's guarantee exact.
+        v.sort_by_key(|i| {
+            (
+                i.status != TrayStatus::NeedsAttention,
+                !i.pinned,
+                i.status.rank(),
+                i.category.rank(),
+                i.seq,
+            )
+        });
         v
     }
 
     /// Split into icons shown on the bar vs the overflow flyout.
-    /// Attention items are never hidden in overflow: if they
-    /// alone exceed capacity, capacity grows to fit them.
+    /// Attention and pinned items are never hidden in overflow:
+    /// if they alone exceed capacity, capacity grows to fit
+    /// them (they sort first, so a plain prefix split is exact).
     pub fn split_visible(&self, capacity: usize) -> (Vec<&TrayItem>, Vec<&TrayItem>) {
         let ordered = self.ordered();
-        let attention = self.attention_count();
-        let cap = capacity.max(attention).min(ordered.len());
+        let must_show = ordered
+            .iter()
+            .filter(|i| i.pinned || i.status == TrayStatus::NeedsAttention)
+            .count();
+        let cap = capacity.max(must_show).min(ordered.len());
         (ordered[..cap].to_vec(), ordered[cap..].to_vec())
     }
 }
@@ -226,6 +453,7 @@ pub fn demo_registry() -> TrayRegistry {
         icon_name: icon.into(),
         tooltip: tip.into(),
         menu_items: menu.iter().map(|s| s.to_string()).collect(),
+        pinned: false,
         seq: 0,
     };
     r.register(mk(
@@ -288,6 +516,9 @@ pub fn demo_registry() -> TrayRegistry {
         "Chat - away",
         &["Open chat", "Set status"],
     ));
+    // Network is pinned in the demo so the pin guarantee is
+    // visible in the preview bar (labelled demo, like the rest).
+    r.set_pinned(":1.102", "/StatusNotifierItem", true);
     r.register(mk(
         ":1.107",
         "backup",
@@ -316,6 +547,7 @@ mod tests {
             icon_name: "app".into(),
             tooltip: String::new(),
             menu_items: vec![],
+            pinned: false,
             seq: 0,
         }
     }
@@ -354,10 +586,13 @@ mod tests {
         let ordered = r.ordered();
         assert_eq!(ordered[0].status, TrayStatus::NeedsAttention);
         assert_eq!(ordered[1].status, TrayStatus::NeedsAttention);
-        // Capacity 1 still shows both attention items.
+        // Capacity 1 still shows both attention items plus the
+        // pinned demo Network item.
+        assert_eq!(r.pinned_count(), 1);
         let (visible, overflow) = r.split_visible(1);
-        assert_eq!(visible.len(), 2);
-        assert_eq!(overflow.len(), r.len() - 2);
+        assert_eq!(visible.len(), 3);
+        assert_eq!(overflow.len(), r.len() - 3);
+        assert!(visible.iter().any(|i| i.pinned));
         let (visible, overflow) = r.split_visible(4);
         assert_eq!(visible.len(), 4);
         assert_eq!(overflow.len(), 3);
@@ -372,5 +607,109 @@ mod tests {
         assert!(r.set_status(":1.106", "/StatusNotifierItem", TrayStatus::NeedsAttention));
         assert_eq!(r.attention_count(), 3);
         assert!(!r.set_status(":9.9", "/StatusNotifierItem", TrayStatus::Active));
+    }
+    #[test]
+    fn pinned_items_never_overflow_and_survive_reregister() {
+        let mut r = TrayRegistry::new();
+        r.register(item(":1.1", TrayStatus::Active));
+        r.register(item(":1.2", TrayStatus::Passive));
+        r.register(item(":1.3", TrayStatus::Passive));
+        assert!(r.set_pinned(":1.3", "/StatusNotifierItem", true));
+        // Capacity 1 grows to fit the pinned passive item, and
+        // the pinned item sorts ahead of unpinned actives.
+        let (visible, overflow) = r.split_visible(1);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].service, ":1.3");
+        assert_eq!(overflow.len(), 2);
+        assert!(overflow.iter().all(|i| !i.pinned));
+        // App restart (re-register) must not unpin or reorder.
+        let seq_before = r.get(":1.3", "/StatusNotifierItem").unwrap().seq;
+        assert!(r.register(item(":1.3", TrayStatus::Active)));
+        let after = r.get(":1.3", "/StatusNotifierItem").unwrap();
+        assert!(after.pinned);
+        assert_eq!(after.seq, seq_before);
+        assert!(!r.set_pinned(":9.9", "/StatusNotifierItem", true));
+        assert_eq!(r.pinned_count(), 1);
+        // Capacity 0 still shows attention + pinned only.
+        r.set_status(":1.1", "/StatusNotifierItem", TrayStatus::NeedsAttention);
+        let (visible, _) = r.split_visible(0);
+        assert_eq!(visible.len(), 2);
+    }
+
+    #[test]
+    fn hostile_items_are_sanitized_or_refused() {
+        let mut r = TrayRegistry::new();
+        let mut bad = item("", TrayStatus::Active);
+        assert!(r.try_register(bad.clone()).is_err());
+        bad.service = ":1.9".into();
+        bad.path = "not-a-path".into();
+        assert!(r.try_register(bad).is_err());
+        assert!(r.is_empty(), "refused items are not stored");
+
+        let mut noisy = item(":1.10", TrayStatus::Active);
+        noisy.title = format!("Evil\u{7}\u{1b}[31m{}", "x".repeat(500));
+        noisy.tooltip = "y".repeat(1000);
+        noisy.menu_items = (0..100).map(|i| format!("item {i}")).collect();
+        noisy.app_id = String::new();
+        assert_eq!(r.try_register(noisy), Ok(false));
+        let stored = r.get(":1.10", "/StatusNotifierItem").unwrap();
+        assert!(stored.title.chars().count() <= MAX_TITLE_CHARS);
+        assert!(!stored.title.chars().any(|c| c.is_control()));
+        assert!(stored.tooltip.chars().count() <= MAX_TOOLTIP_CHARS);
+        assert_eq!(stored.menu_items.len(), MAX_MENU_ITEMS);
+        assert_eq!(stored.app_id, ":1.10", "app_id falls back to service");
+
+        // Empty title falls back to app_id; display updates sanitize.
+        let mut blank = item(":1.11", TrayStatus::Passive);
+        blank.title = "   ".into();
+        r.register(blank);
+        assert_eq!(
+            r.get(":1.11", "/StatusNotifierItem").unwrap().title,
+            ":1.11"
+        );
+        assert!(r.update_display(
+            ":1.11",
+            "/StatusNotifierItem",
+            Some("Mail\u{0}"),
+            None,
+            None
+        ));
+        assert_eq!(r.get(":1.11", "/StatusNotifierItem").unwrap().title, "Mail");
+        assert!(!r.update_display(":9.9", "/StatusNotifierItem", Some("x"), None, None));
+    }
+
+    #[test]
+    fn sni_value_parsing_search_and_counts() {
+        assert_eq!(
+            TrayCategory::from_sni_value("Hardware"),
+            Some(TrayCategory::Hardware)
+        );
+        assert_eq!(TrayCategory::from_sni_value("hardware"), None);
+        assert_eq!(TrayCategory::from_sni_value(""), None);
+        assert_eq!(
+            TrayStatus::from_sni_value("NeedsAttention"),
+            Some(TrayStatus::NeedsAttention)
+        );
+        assert_eq!(TrayStatus::from_sni_value("Urgent"), None);
+
+        let r = demo_registry();
+        assert_eq!(r.status_counts(), (3, 2, 2));
+        assert_eq!(r.attention_items().len(), 2);
+        assert_eq!(r.by_category(TrayCategory::Hardware).len(), 2);
+        let hits = r.search("MAIL");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].app_id, "mail");
+        assert_eq!(r.search("").len(), r.len());
+        assert!(r.search("no-such-app").is_empty());
+        assert_eq!(r.search("unread").len(), 1, "tooltip is searched");
+    }
+
+    #[test]
+    fn key_distinguishes_service_path_boundaries() {
+        let mut a = item("ab", TrayStatus::Active);
+        a.path = "/c".into();
+        let mut b = item("a", TrayStatus::Active);
+        b.path = "b/c".into();
+        assert_ne!(a.key(), b.key());
     }
 }

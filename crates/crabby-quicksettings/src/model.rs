@@ -115,6 +115,32 @@ impl Slider {
     pub fn clamp(self, v: i32) -> u8 {
         v.clamp(self.floor() as i32, 100) as u8
     }
+    /// Snap a raw value to the nearest multiple of `step`
+    /// (keyboard increments, scroll-wheel detents, coarse drag
+    /// snapping), then clamp to the allowed range. A step of 0
+    /// or 1 means "no snapping". Ties round away from the floor
+    /// so e.g. 52 with step 5 becomes 50 and 53 becomes 55, while
+    /// the endpoints floor/100 always stay reachable exactly.
+    pub fn quantize(self, v: i32, step: u8) -> u8 {
+        let clamped = self.clamp(v);
+        if step <= 1 {
+            return clamped;
+        }
+        let step = step as i32;
+        let base = self.floor() as i32;
+        // Snap on a grid anchored at the floor so brightness
+        // (floor 5) snaps 5,10,15,... and volume 0,5,10,...
+        let rel = clamped as i32 - base;
+        let snapped = base + ((rel + step / 2) / step) * step;
+        self.clamp(snapped)
+    }
+    /// Value after `steps` detents of `step_size` percent from
+    /// `current`, saturating instead of overflowing on hostile
+    /// deltas (a stuck scroll wheel must not wrap the volume).
+    pub fn stepped(self, current: u8, steps: i32, step_size: u8) -> u8 {
+        let delta = steps.saturating_mul(step_size.max(1) as i32);
+        self.clamp((current as i32).saturating_add(delta))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,18 +203,22 @@ impl Battery {
         };
         match self.minutes_left {
             Some(m) if !self.charging => {
-                format!("{}% - {state}, about {}", self.percent, fmt_minutes(m))
+                format!(
+                    "{}% - {state}, about {}",
+                    self.percent.min(100),
+                    fmt_minutes(m)
+                )
             }
             Some(m) => format!(
                 "{}% - {state}, full in about {}",
-                self.percent,
+                self.percent.min(100),
                 fmt_minutes(m)
             ),
-            None => format!("{}% - {state}", self.percent),
+            None => format!("{}% - {state}", self.percent.min(100)),
         }
     }
     pub fn is_low(&self) -> bool {
-        !self.plugged && self.percent <= 20
+        !self.plugged && self.percent.min(100) <= 20
     }
 }
 
@@ -250,6 +280,13 @@ pub struct QuickState {
     pub muted: bool,
     pub power_profile: PowerProfile,
     pub battery: Option<Battery>,
+    /// Optional daily window during which night light should be
+    /// on. Planning only: evaluating a schedule never mutates
+    /// state by itself; the shell decides when to apply it.
+    pub night_schedule: Option<DaySchedule>,
+    /// Optional daily window during which Do Not Disturb should
+    /// be on. Same planning-only contract as `night_schedule`.
+    pub dnd_schedule: Option<DaySchedule>,
     /// Wi-Fi/Bluetooth state saved when airplane mode turned on,
     /// restored when it turns off (standard shell behaviour).
     saved_radios: Option<(bool, bool)>,
@@ -269,6 +306,8 @@ impl Default for QuickState {
             muted: false,
             power_profile: PowerProfile::Balanced,
             battery: None,
+            night_schedule: None,
+            dnd_schedule: None,
             saved_radios: None,
         }
     }
@@ -432,6 +471,10 @@ impl QuickState {
                 )
             }
         };
+        let change = match change {
+            Change::Slider(s, v) => Change::Slider(s, s.clamp(v as i32)),
+            other => other,
+        };
         Some(MutationPlan {
             title,
             summary,
@@ -581,7 +624,7 @@ impl QuickState {
     /// returns the change to plan, or None at the limit. Stepping
     /// volume up from muted unmutes via the normal apply path.
     pub fn step_slider(&self, s: Slider, delta: i32) -> Option<Change> {
-        let next = s.clamp(self.slider(s) as i32 + delta);
+        let next = s.clamp((self.slider(s) as i32).saturating_add(delta));
         if next == self.slider(s) && !(s == Slider::Volume && self.muted && delta > 0) {
             None
         } else {
@@ -700,7 +743,10 @@ pub fn weekday(y: i64, m: u32, d: u32) -> u32 {
     (days_from_civil(y, m, d) + 4).rem_euclid(7) as u32
 }
 pub fn add_months(y: i64, m: u32, delta: i64) -> (i64, u32) {
-    let total = y * 12 + (m as i64 - 1) + delta;
+    let total = y
+        .saturating_mul(12)
+        .saturating_add(m as i64 - 1)
+        .saturating_add(delta);
     (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32)
 }
 
@@ -716,6 +762,11 @@ pub struct Civil {
 }
 
 pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
+    // Clamp to roughly +/- 100k years: far beyond any real clock,
+    // and keeps every intermediate product overflow-free even
+    // for i64::MIN/MAX inputs from a broken RTC or hostile file.
+    let unix_secs = unix_secs.clamp(-3_155_760_000_000, 3_155_760_000_000);
+    let offset_min = offset_min.clamp(-24 * 60, 24 * 60);
     let local = unix_secs + offset_min as i64 * 60;
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
@@ -757,13 +808,17 @@ impl Civil {
         }
     }
     pub fn date_long(&self) -> String {
-        format!(
-            "{}, {} {} {}",
-            WEEKDAYS[self.weekday as usize],
-            MONTHS[(self.month - 1) as usize],
-            self.day,
-            self.year
-        )
+        // Guard every index: a Civil built by hand (or from a
+        // hostile timestamp) must never panic the flyout.
+        let weekday = WEEKDAYS
+            .get(self.weekday as usize)
+            .copied()
+            .unwrap_or("Unknown");
+        let month = MONTHS
+            .get((self.month.saturating_sub(1)) as usize)
+            .copied()
+            .unwrap_or("Unknown");
+        format!("{weekday}, {month} {} {}", self.day, self.year)
     }
 }
 
@@ -778,6 +833,9 @@ pub struct CalCell {
 }
 
 pub fn month_grid(year: i64, month: u32) -> Vec<CalCell> {
+    // Normalize out-of-range months (0, 13, ...) instead of
+    // producing a grid for a month that does not exist.
+    let (year, month) = add_months(year, 1, month as i64 - 1);
     let first_wd = weekday(year, month, 1) as i64;
     let start = days_from_civil(year, month, 1) - first_wd;
     (0..42)
@@ -792,6 +850,484 @@ pub fn month_grid(year: i64, month: u32) -> Vec<CalCell> {
             }
         })
         .collect()
+}
+
+// ---------- toggle groups ----------
+
+/// Logical grouping of the toggle tiles, for section headers in
+/// the panel and for master ("all radios") style gestures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToggleGroup {
+    /// Wi-Fi, Bluetooth, airplane: the system radios.
+    Radios,
+    /// Do Not Disturb: attention preferences.
+    Focus,
+    /// Night light, dark mode: display preferences.
+    Display,
+}
+
+impl ToggleGroup {
+    pub const ALL: [ToggleGroup; 3] = [
+        ToggleGroup::Radios,
+        ToggleGroup::Focus,
+        ToggleGroup::Display,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            ToggleGroup::Radios => "Radios",
+            ToggleGroup::Focus => "Focus",
+            ToggleGroup::Display => "Display",
+        }
+    }
+    pub fn toggles(self) -> &'static [Toggle] {
+        match self {
+            ToggleGroup::Radios => &[Toggle::Wifi, Toggle::Bluetooth, Toggle::Airplane],
+            ToggleGroup::Focus => &[Toggle::DoNotDisturb],
+            ToggleGroup::Display => &[Toggle::NightLight, Toggle::DarkMode],
+        }
+    }
+}
+
+impl Toggle {
+    pub fn group(self) -> ToggleGroup {
+        match self {
+            Toggle::Wifi | Toggle::Bluetooth | Toggle::Airplane => ToggleGroup::Radios,
+            Toggle::DoNotDisturb => ToggleGroup::Focus,
+            Toggle::NightLight | Toggle::DarkMode => ToggleGroup::Display,
+        }
+    }
+}
+
+/// Aggregate state of a toggle group, for a group header switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupState {
+    AllOn,
+    AllOff,
+    Mixed,
+}
+
+impl QuickState {
+    pub fn group_state(&self, group: ToggleGroup) -> GroupState {
+        let mut any_on = false;
+        let mut any_off = false;
+        for t in group.toggles() {
+            // Airplane mode is the inverse of the radios it
+            // controls; counting it literally would make the
+            // Radios group read "mixed" in both steady states.
+            let on = if *t == Toggle::Airplane {
+                !self.airplane
+            } else {
+                self.get(*t)
+            };
+            any_on |= on;
+            any_off |= !on;
+        }
+        match (any_on, any_off) {
+            (true, false) => GroupState::AllOn,
+            (false, true) => GroupState::AllOff,
+            _ => GroupState::Mixed,
+        }
+    }
+
+    /// Changes a group master switch would need, in a safe order
+    /// (airplane released before radios are turned on; radios
+    /// remembered via airplane when turning the group off).
+    /// Empty when the group already matches `on`. Each change
+    /// still goes through plan/confirm individually for system
+    /// toggles; this only computes the set.
+    pub fn group_master_changes(&self, group: ToggleGroup, on: bool) -> Vec<Change> {
+        let mut out = Vec::new();
+        match group {
+            ToggleGroup::Radios => {
+                if on {
+                    if self.airplane {
+                        out.push(Change::Toggle(Toggle::Airplane, false));
+                    }
+                    if !self.wifi && self.saved_radios.map(|(w, _)| !w).unwrap_or(true) {
+                        out.push(Change::Toggle(Toggle::Wifi, true));
+                    }
+                    if !self.bluetooth && self.saved_radios.map(|(_, b)| !b).unwrap_or(true) {
+                        out.push(Change::Toggle(Toggle::Bluetooth, true));
+                    }
+                } else if !self.airplane && (self.wifi || self.bluetooth) {
+                    // One airplane change remembers both radios,
+                    // instead of two radio changes losing them.
+                    out.push(Change::Toggle(Toggle::Airplane, true));
+                }
+            }
+            ToggleGroup::Focus | ToggleGroup::Display => {
+                for t in group.toggles() {
+                    if self.get(*t) != on {
+                        out.push(Change::Toggle(*t, on));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Quantized slider step for keyboard/scroll input: move by
+    /// `steps` detents of `step_size`, snapping to the detent
+    /// grid. None when already at the limit (and not the
+    /// unmute-by-stepping-up volume case).
+    pub fn step_slider_quantized(&self, s: Slider, steps: i32, step_size: u8) -> Option<Change> {
+        let raw = s.stepped(self.slider(s), steps, step_size);
+        let next = if steps == 0 {
+            self.slider(s)
+        } else {
+            s.quantize(raw as i32, step_size)
+        };
+        if next == self.slider(s) && !(s == Slider::Volume && self.muted && steps > 0) {
+            None
+        } else {
+            Some(Change::Slider(s, next))
+        }
+    }
+}
+
+// ---------- daily schedules (night light / Do Not Disturb) ----------
+
+/// A daily active window in minutes since local midnight.
+/// `start > end` wraps past midnight (19:00-07:00 night light);
+/// `start == end` is an empty window (never active), which is
+/// how a disabled schedule is represented if one is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DaySchedule {
+    pub start_min: u16,
+    pub end_min: u16,
+}
+
+pub const MINUTES_PER_DAY: u16 = 24 * 60;
+
+impl DaySchedule {
+    /// Construct, normalizing out-of-range minutes into the day
+    /// (1440 becomes 0, hostile values wrap rather than panic).
+    pub fn new(start_min: u32, end_min: u32) -> DaySchedule {
+        DaySchedule {
+            start_min: (start_min % MINUTES_PER_DAY as u32) as u16,
+            end_min: (end_min % MINUTES_PER_DAY as u32) as u16,
+        }
+    }
+    /// Parse "HH:MM" (24-hour). Rejects anything else, including
+    /// "24:00", seconds, signs and non-ASCII digits.
+    pub fn parse_hhmm(s: &str) -> Option<u16> {
+        let (h, m) = s.split_once(':')?;
+        if h.len() != 2 || m.len() != 2 {
+            return None;
+        }
+        if !h.bytes().all(|b| b.is_ascii_digit()) || !m.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let h: u16 = h.parse().ok()?;
+        let m: u16 = m.parse().ok()?;
+        if h >= 24 || m >= 60 {
+            return None;
+        }
+        Some(h * 60 + m)
+    }
+    pub fn fmt_hhmm(min: u16) -> String {
+        let min = min % MINUTES_PER_DAY;
+        format!("{:02}:{:02}", min / 60, min % 60)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.start_min == self.end_min
+    }
+    pub fn wraps_midnight(&self) -> bool {
+        self.start_min > self.end_min
+    }
+    /// Active at `minute` (normalized into the day). The start
+    /// minute is active, the end minute is not, so adjacent
+    /// windows tile without overlap.
+    pub fn is_active(&self, minute: u32) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let m = (minute % MINUTES_PER_DAY as u32) as u16;
+        if self.wraps_midnight() {
+            m >= self.start_min || m < self.end_min
+        } else {
+            m >= self.start_min && m < self.end_min
+        }
+    }
+    /// Length of the active window in minutes (0 when empty).
+    pub fn duration_min(&self) -> u16 {
+        if self.is_empty() {
+            0
+        } else if self.wraps_midnight() {
+            MINUTES_PER_DAY - self.start_min + self.end_min
+        } else {
+            self.end_min - self.start_min
+        }
+    }
+    /// Minutes from `minute` until the active state flips, and
+    /// the state it flips to. None for an empty schedule, which
+    /// never flips. Always in 1..=1440 when Some.
+    pub fn next_transition(&self, minute: u32) -> Option<(u16, bool)> {
+        if self.is_empty() {
+            return None;
+        }
+        let m = (minute % MINUTES_PER_DAY as u32) as u16;
+        let until = |target: u16| -> u16 {
+            let d = (target as i32 - m as i32).rem_euclid(MINUTES_PER_DAY as i32) as u16;
+            if d == 0 {
+                MINUTES_PER_DAY
+            } else {
+                d
+            }
+        };
+        if self.is_active(m as u32) {
+            Some((until(self.end_min), false))
+        } else {
+            Some((until(self.start_min), true))
+        }
+    }
+    pub fn label(&self) -> String {
+        if self.is_empty() {
+            "Off".to_string()
+        } else {
+            format!(
+                "{}-{}",
+                Self::fmt_hhmm(self.start_min),
+                Self::fmt_hhmm(self.end_min)
+            )
+        }
+    }
+}
+
+/// What the schedules say should be on at a minute of day.
+/// `None` means "no schedule; leave the manual setting alone".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduleStatus {
+    pub night_light: Option<bool>,
+    pub dnd: Option<bool>,
+    /// Minutes until either schedule next flips, if any does.
+    pub next_change_in_min: Option<u16>,
+}
+
+impl QuickState {
+    pub fn schedule_status(&self, minute_of_day: u32) -> ScheduleStatus {
+        let night = self.night_schedule.map(|s| s.is_active(minute_of_day));
+        let dnd = self.dnd_schedule.map(|s| s.is_active(minute_of_day));
+        let next = [self.night_schedule, self.dnd_schedule]
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.next_transition(minute_of_day))
+            .map(|(in_min, _)| in_min)
+            .min();
+        ScheduleStatus {
+            night_light: night,
+            dnd,
+            next_change_in_min: next,
+        }
+    }
+
+    /// Local-preference changes needed to match the schedules at
+    /// `minute_of_day`. Planning only: the caller decides whether
+    /// a schedule may override a manual toggle, and applying the
+    /// returned changes is still an explicit, undoable step.
+    pub fn schedule_changes(&self, minute_of_day: u32) -> Vec<Change> {
+        let status = self.schedule_status(minute_of_day);
+        let mut out = Vec::new();
+        if let Some(want) = status.night_light {
+            if want != self.night_light {
+                out.push(Change::Toggle(Toggle::NightLight, want));
+            }
+        }
+        if let Some(want) = status.dnd {
+            if want != self.dnd {
+                out.push(Change::Toggle(Toggle::DoNotDisturb, want));
+            }
+        }
+        out
+    }
+}
+
+// ---------- accessibility / focus-order model ----------
+
+/// Role of a focusable panel element, mirroring the switch /
+/// slider / radio semantics a screen reader would announce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessRole {
+    Switch,
+    Slider,
+    Radio,
+    Button,
+    Status,
+}
+
+impl AccessRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            AccessRole::Switch => "switch",
+            AccessRole::Slider => "slider",
+            AccessRole::Radio => "radio button",
+            AccessRole::Button => "button",
+            AccessRole::Status => "status",
+        }
+    }
+}
+
+/// One node of the panel's accessibility tree, in focus order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessNode {
+    /// Stable id ("toggle:wifi", "slider:volume", ...).
+    pub id: String,
+    pub role: AccessRole,
+    /// Announced name, e.g. "Wi-Fi".
+    pub label: String,
+    /// Announced value/state, e.g. "on", "45 percent", "muted".
+    pub value: String,
+    /// Extra context, e.g. why a radio is unavailable.
+    pub detail: String,
+    pub enabled: bool,
+    /// Whether this node takes keyboard focus (status text does
+    /// not, but is still announced).
+    pub focusable: bool,
+}
+
+impl AccessNode {
+    /// Full announcement a screen reader would speak.
+    pub fn announcement(&self) -> String {
+        let mut out = format!("{}, {}, {}", self.label, self.role.label(), self.value);
+        if !self.detail.is_empty() {
+            out.push_str(". ");
+            out.push_str(&self.detail);
+        }
+        if !self.enabled {
+            out.push_str(". Unavailable");
+        }
+        out
+    }
+}
+
+impl QuickState {
+    /// Accessibility tree for the Quick Settings panel in visual
+    /// (and therefore focus) order: status line, toggle groups
+    /// in order, sliders, mute, then power-profile radios.
+    /// Radios blocked by airplane mode stay focusable so their
+    /// reason can be discovered, but are marked unavailable.
+    pub fn accessibility_tree(&self) -> Vec<AccessNode> {
+        let mut nodes = vec![AccessNode {
+            id: "status:summary".into(),
+            role: AccessRole::Status,
+            label: "Quick Settings".into(),
+            value: self.summary_line(),
+            detail: String::new(),
+            enabled: true,
+            focusable: false,
+        }];
+        for group in ToggleGroup::ALL {
+            for t in group.toggles() {
+                let blocked = self.radio_blocked(*t);
+                nodes.push(AccessNode {
+                    id: format!("toggle:{}", t.id()),
+                    role: AccessRole::Switch,
+                    label: t.label().into(),
+                    value: if self.get(*t) { "on" } else { "off" }.into(),
+                    detail: if blocked {
+                        "Turned off by airplane mode; turning it on exits airplane mode".into()
+                    } else if *t == Toggle::NightLight {
+                        match self.night_schedule {
+                            Some(s) if !s.is_empty() => {
+                                format!("Scheduled {}", s.label())
+                            }
+                            _ => String::new(),
+                        }
+                    } else if *t == Toggle::DoNotDisturb {
+                        match self.dnd_schedule {
+                            Some(s) if !s.is_empty() => {
+                                format!("Scheduled {}", s.label())
+                            }
+                            _ => String::new(),
+                        }
+                    } else {
+                        String::new()
+                    },
+                    enabled: !blocked,
+                    focusable: true,
+                });
+            }
+        }
+        for s in [Slider::Brightness, Slider::Volume] {
+            nodes.push(AccessNode {
+                id: format!("slider:{}", s.id()),
+                role: AccessRole::Slider,
+                label: s.label().into(),
+                value: format!("{} percent", self.slider(s)),
+                detail: if s == Slider::Volume && self.muted {
+                    "Output is muted".into()
+                } else if s == Slider::Brightness {
+                    format!("Minimum {} percent", s.floor())
+                } else {
+                    String::new()
+                },
+                enabled: true,
+                focusable: true,
+            });
+        }
+        nodes.push(AccessNode {
+            id: "toggle:muted".into(),
+            role: AccessRole::Switch,
+            label: "Mute".into(),
+            value: if self.muted { "on" } else { "off" }.into(),
+            detail: format!("Volume stays at {} percent", self.volume),
+            enabled: true,
+            focusable: true,
+        });
+        for p in PowerProfile::ALL {
+            nodes.push(AccessNode {
+                id: format!("profile:{}", p.id()),
+                role: AccessRole::Radio,
+                label: p.label().into(),
+                value: if self.power_profile == p {
+                    "selected"
+                } else {
+                    "not selected"
+                }
+                .into(),
+                detail: p.detail().into(),
+                enabled: true,
+                focusable: true,
+            });
+        }
+        if let Some(b) = &self.battery {
+            nodes.push(AccessNode {
+                id: "status:battery".into(),
+                role: AccessRole::Status,
+                label: "Battery".into(),
+                value: b.label(),
+                detail: if b.is_low() {
+                    "Battery is low".into()
+                } else {
+                    String::new()
+                },
+                enabled: true,
+                focusable: false,
+            });
+        }
+        nodes
+    }
+}
+
+/// Next focusable node id after `current` in `nodes`, wrapping
+/// at both ends. `forward` false moves backwards. An unknown or
+/// non-focusable `current` starts from the first (or last, when
+/// moving backwards) focusable node. None when nothing is
+/// focusable.
+pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) -> Option<String> {
+    let focusable: Vec<&AccessNode> = nodes.iter().filter(|n| n.focusable).collect();
+    if focusable.is_empty() {
+        return None;
+    }
+    let pos = current.and_then(|id| focusable.iter().position(|n| n.id == id));
+    let idx = match (pos, forward) {
+        (Some(i), true) => (i + 1) % focusable.len(),
+        (Some(0), false) => focusable.len() - 1,
+        (Some(i), false) => i - 1,
+        (None, true) => 0,
+        (None, false) => focusable.len() - 1,
+    };
+    Some(focusable[idx].id.clone())
 }
 
 #[cfg(test)]
@@ -975,5 +1511,252 @@ mod tests {
         assert_eq!(state.brightness, Slider::Brightness.floor());
         // Clean state repairs nothing.
         assert!(QuickState::default().repair_invariants().is_empty());
+    }
+    #[test]
+    fn slider_quantize_and_stepped_saturate() {
+        assert_eq!(Slider::Volume.quantize(52, 5), 50);
+        assert_eq!(Slider::Volume.quantize(53, 5), 55);
+        assert_eq!(Slider::Volume.quantize(97, 5), 95);
+        assert_eq!(Slider::Volume.quantize(98, 5), 100);
+        assert_eq!(Slider::Volume.quantize(42, 0), 42);
+        assert_eq!(Slider::Volume.quantize(42, 1), 42);
+        // Brightness grid anchors at the 5% floor.
+        assert_eq!(Slider::Brightness.quantize(0, 10), 5);
+        assert_eq!(Slider::Brightness.quantize(12, 10), 15);
+        assert_eq!(Slider::Brightness.quantize(250, 10), 100);
+        // Hostile deltas saturate instead of wrapping.
+        assert_eq!(Slider::Volume.stepped(50, i32::MAX, 10), 100);
+        assert_eq!(Slider::Volume.stepped(50, i32::MIN, 10), 0);
+        assert_eq!(Slider::Brightness.stepped(50, i32::MIN, 10), 5);
+        let mut s = QuickState::default();
+        assert_eq!(
+            s.step_slider(Slider::Volume, i32::MAX),
+            Some(Change::Slider(Slider::Volume, 100))
+        );
+        s.volume = 52;
+        assert_eq!(
+            s.step_slider_quantized(Slider::Volume, 1, 5),
+            Some(Change::Slider(Slider::Volume, 55))
+        );
+        assert_eq!(s.step_slider_quantized(Slider::Volume, 0, 5), None);
+        s.volume = 100;
+        assert_eq!(s.step_slider_quantized(Slider::Volume, 1, 5), None);
+        s.muted = true;
+        assert_eq!(
+            s.step_slider_quantized(Slider::Volume, 1, 5),
+            Some(Change::Slider(Slider::Volume, 100)),
+            "stepping up while muted unmutes"
+        );
+    }
+
+    #[test]
+    fn plan_stores_clamped_slider_change() {
+        let s = QuickState::default();
+        let plan = s.plan(Change::Slider(Slider::Volume, 250)).unwrap();
+        assert_eq!(plan.change, Change::Slider(Slider::Volume, 100));
+        assert!(plan.title.contains("100%"), "{}", plan.title);
+        let plan = s.plan(Change::Slider(Slider::Brightness, 0)).unwrap();
+        assert_eq!(plan.change, Change::Slider(Slider::Brightness, 5));
+    }
+
+    #[test]
+    fn toggle_groups_and_master_changes() {
+        let mut s = QuickState::default(); // wifi on, bt off, airplane off
+        assert_eq!(s.group_state(ToggleGroup::Radios), GroupState::Mixed);
+        assert_eq!(s.group_state(ToggleGroup::Display), GroupState::AllOff);
+        assert_eq!(Toggle::Wifi.group(), ToggleGroup::Radios);
+        assert_eq!(Toggle::DoNotDisturb.group(), ToggleGroup::Focus);
+        // Group off = one airplane change that remembers radios.
+        assert_eq!(
+            s.group_master_changes(ToggleGroup::Radios, false),
+            vec![Change::Toggle(Toggle::Airplane, true)]
+        );
+        s.apply(&Change::Toggle(Toggle::Airplane, true));
+        assert_eq!(s.group_state(ToggleGroup::Radios), GroupState::AllOff);
+        // Saved radios were (wifi on, bt off): master-on releases
+        // airplane and turns Bluetooth on, wifi comes back itself.
+        assert_eq!(
+            s.group_master_changes(ToggleGroup::Radios, true),
+            vec![
+                Change::Toggle(Toggle::Airplane, false),
+                Change::Toggle(Toggle::Bluetooth, true),
+            ]
+        );
+        for change in s.group_master_changes(ToggleGroup::Radios, true) {
+            s.apply(&change);
+        }
+        assert_eq!(s.group_state(ToggleGroup::Radios), GroupState::AllOn);
+        assert!(s.group_master_changes(ToggleGroup::Radios, true).is_empty());
+        // Local groups expand per-toggle, skipping no-ops.
+        assert_eq!(
+            s.group_master_changes(ToggleGroup::Display, true),
+            vec![
+                Change::Toggle(Toggle::NightLight, true),
+                Change::Toggle(Toggle::DarkMode, true),
+            ]
+        );
+        s.apply(&Change::Toggle(Toggle::DarkMode, true));
+        assert_eq!(
+            s.group_master_changes(ToggleGroup::Display, true),
+            vec![Change::Toggle(Toggle::NightLight, true)]
+        );
+    }
+
+    #[test]
+    fn day_schedule_wraps_and_transitions() {
+        let night = DaySchedule::new(19 * 60, 7 * 60);
+        assert!(night.wraps_midnight());
+        assert_eq!(night.duration_min(), 12 * 60);
+        assert!(night.is_active(19 * 60));
+        assert!(night.is_active(0));
+        assert!(night.is_active(6 * 60 + 59));
+        assert!(!night.is_active(7 * 60));
+        assert!(!night.is_active(12 * 60));
+        assert_eq!(night.next_transition(18 * 60), Some((60, true)));
+        assert_eq!(night.next_transition(19 * 60), Some((12 * 60, false)));
+        assert_eq!(night.next_transition(6 * 60), Some((60, false)));
+        assert_eq!(night.label(), "19:00-07:00");
+        let work = DaySchedule::new(9 * 60, 17 * 60);
+        assert!(!work.wraps_midnight());
+        assert!(work.is_active(9 * 60) && !work.is_active(17 * 60));
+        assert_eq!(work.next_transition(17 * 60), Some((16 * 60, true)));
+        // Empty schedule never active, never transitions.
+        let empty = DaySchedule::new(600, 600);
+        assert!(empty.is_empty() && !empty.is_active(600));
+        assert_eq!(empty.next_transition(600), None);
+        assert_eq!(empty.label(), "Off");
+        // Out-of-range minutes normalize instead of panicking.
+        assert_eq!(DaySchedule::new(1440, 1500).start_min, 0);
+        assert!(night.is_active(1440 + 20 * 60));
+        // HH:MM parsing rejects hostile shapes.
+        assert_eq!(DaySchedule::parse_hhmm("07:05"), Some(425));
+        for bad in [
+            "24:00", "7:05", "07:60", "07:5", "-1:00", "ab:cd", "0705", "07:05:00", "",
+        ] {
+            assert_eq!(DaySchedule::parse_hhmm(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn schedule_status_and_changes_are_planning_only() {
+        let mut s = QuickState {
+            night_schedule: Some(DaySchedule::new(19 * 60, 7 * 60)),
+            dnd_schedule: Some(DaySchedule::new(22 * 60, 8 * 60)),
+            ..Default::default()
+        };
+        let status = s.schedule_status(23 * 60);
+        assert_eq!(status.night_light, Some(true));
+        assert_eq!(status.dnd, Some(true));
+        assert_eq!(status.next_change_in_min, Some(8 * 60));
+        // Planning does not mutate; changes list what would flip.
+        assert_eq!(
+            s.schedule_changes(23 * 60),
+            vec![
+                Change::Toggle(Toggle::NightLight, true),
+                Change::Toggle(Toggle::DoNotDisturb, true),
+            ]
+        );
+        assert!(!s.night_light && !s.dnd);
+        s.night_light = true;
+        s.dnd = true;
+        assert!(s.schedule_changes(23 * 60).is_empty());
+        assert_eq!(
+            s.schedule_changes(12 * 60),
+            vec![
+                Change::Toggle(Toggle::NightLight, false),
+                Change::Toggle(Toggle::DoNotDisturb, false),
+            ]
+        );
+        // No schedules: no opinion, no changes.
+        let plain = QuickState::default();
+        assert_eq!(plain.schedule_status(0).night_light, None);
+        assert_eq!(plain.schedule_status(0).next_change_in_min, None);
+        assert!(plain.schedule_changes(0).is_empty());
+    }
+
+    #[test]
+    fn accessibility_tree_and_focus_order() {
+        let mut s = QuickState {
+            night_schedule: Some(DaySchedule::new(19 * 60, 7 * 60)),
+            battery: Some(Battery {
+                percent: 15,
+                charging: false,
+                plugged: false,
+                minutes_left: Some(50),
+                source: "test".into(),
+            }),
+            ..Default::default()
+        };
+        s.apply(&Change::Toggle(Toggle::Airplane, true));
+        let tree = s.accessibility_tree();
+        assert_eq!(tree[0].id, "status:summary");
+        assert!(!tree[0].focusable);
+        let wifi = tree.iter().find(|n| n.id == "toggle:wifi").unwrap();
+        assert_eq!(wifi.role, AccessRole::Switch);
+        assert_eq!(wifi.value, "off");
+        assert!(!wifi.enabled && wifi.focusable, "blocked but discoverable");
+        assert!(
+            wifi.announcement().contains("airplane"),
+            "{}",
+            wifi.announcement()
+        );
+        assert!(wifi.announcement().contains("Unavailable"));
+        let night = tree.iter().find(|n| n.id == "toggle:night-light").unwrap();
+        assert!(night.detail.contains("19:00-07:00"), "{}", night.detail);
+        let volume = tree.iter().find(|n| n.id == "slider:volume").unwrap();
+        assert_eq!(volume.value, "45 percent");
+        let battery = tree.iter().find(|n| n.id == "status:battery").unwrap();
+        assert!(battery.detail.contains("low"));
+        // Focus walks focusable nodes only and wraps both ways.
+        let first = next_focus(&tree, None, true).unwrap();
+        assert_eq!(first, "toggle:wifi");
+        let last = next_focus(&tree, None, false).unwrap();
+        assert_eq!(last, "profile:performance");
+        assert_eq!(next_focus(&tree, Some(&last), true).unwrap(), first);
+        assert_eq!(next_focus(&tree, Some(&first), false).unwrap(), last);
+        // Unknown current restarts deterministically.
+        assert_eq!(next_focus(&tree, Some("nope"), true).unwrap(), first);
+        assert_eq!(next_focus(&[], None, true), None);
+        // Every focusable id is unique.
+        let mut ids: Vec<&str> = tree
+            .iter()
+            .filter(|n| n.focusable)
+            .map(|n| n.id.as_str())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), tree.iter().filter(|n| n.focusable).count());
+    }
+
+    #[test]
+    fn hostile_dates_and_battery_do_not_panic() {
+        for ts in [i64::MIN, i64::MAX, -1, 0] {
+            let c = civil_from_unix(ts, i32::MAX);
+            assert!((1..=12).contains(&c.month));
+            assert!(c.hour < 24 && c.minute < 60);
+            let _ = c.date_long();
+        }
+        let weird = Civil {
+            year: 2026,
+            month: 0,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            weekday: 99,
+        };
+        assert!(weird.date_long().contains("Unknown"));
+        // Out-of-range months normalize to a real grid.
+        assert_eq!(month_grid(2026, 13), month_grid(2027, 1));
+        assert_eq!(month_grid(2026, 0), month_grid(2025, 12));
+        let b = Battery {
+            percent: 250,
+            charging: false,
+            plugged: false,
+            minutes_left: None,
+            source: "test".into(),
+        };
+        assert!(b.label().starts_with("100%"), "{}", b.label());
+        assert!(!b.is_low());
     }
 }
