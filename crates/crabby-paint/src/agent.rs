@@ -15,6 +15,7 @@ use std::path::Path;
 
 use crate::canvas::{encode_bmp, Canvas, Histogram, History};
 use crate::png::encode_png_rgba;
+use crate::studio::{self, ArrowHeads, SymmetryMode, TrimMode};
 
 /// Audit trail bound: refusal spam must not grow memory
 /// without limit. Oldest entries drop first; see
@@ -359,6 +360,48 @@ impl AgentApi {
             ActionInfo {
                 name: "resize",
                 description: "Resize the canvas, centre or top-left anchored (undoable)",
+                allowed: self.permissions.can_control,
+                requires_confirmation: control_confirmation,
+                reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "draw_arrow",
+                description: "Draw an arrow with filled head(s) (undoable)",
+                allowed: self.permissions.can_control,
+                requires_confirmation: control_confirmation,
+                reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "draw_bezier",
+                description: "Stroke a quadratic Bezier curve (undoable)",
+                allowed: self.permissions.can_control,
+                requires_confirmation: control_confirmation,
+                reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "stamp_symmetric",
+                description: "Brush stamp mirrored/rotated about an axis point (undoable)",
+                allowed: self.permissions.can_control,
+                requires_confirmation: control_confirmation,
+                reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "clone_stamp",
+                description: "Clone-stamp a disc from a source point (undoable)",
+                allowed: self.permissions.can_control,
+                requires_confirmation: control_confirmation,
+                reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "trim",
+                description: "Autocrop to content bounds, transparent or colour margin (undoable)",
+                allowed: self.permissions.can_control,
+                requires_confirmation: control_confirmation,
+                reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "add_border",
+                description: "Add a solid border around the canvas (undoable)",
                 allowed: self.permissions.can_control,
                 requires_confirmation: control_confirmation,
                 reason: control_reason.clone(),
@@ -838,6 +881,349 @@ impl AgentApi {
         Ok(())
     }
 
+    /// Draw an arrow (studio tool). `heads` is "end", "start"
+    /// or "both" (case-insensitive); anything else refuses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_arrow(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        width: f32,
+        heads: &str,
+        color: u32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("draw_arrow", confirmed, now)?;
+        let heads = match heads.trim().to_ascii_lowercase().as_str() {
+            "end" => ArrowHeads::End,
+            "start" => ArrowHeads::Start,
+            "both" => ArrowHeads::Both,
+            _ => {
+                self.log(
+                    now,
+                    "draw_arrow",
+                    format!("refused: heads={}", sanitize(heads, 32)),
+                    false,
+                    "no state changed",
+                );
+                return Err("heads must be \"end\", \"start\" or \"both\"".into());
+            }
+        };
+        if !width.is_finite() || width <= 0.0 || width > 256.0 {
+            self.log(
+                now,
+                "draw_arrow",
+                "refused: width out of range".into(),
+                false,
+                "no state changed",
+            );
+            return Err("arrow width must be finite and within 0..=256".into());
+        }
+        if x0 == x1 && y0 == y1 {
+            self.log(
+                now,
+                "draw_arrow",
+                "refused: degenerate arrow".into(),
+                false,
+                "no state changed",
+            );
+            return Err("arrow start and end must differ".into());
+        }
+        self.push_history();
+        studio::arrow_shape(
+            &mut self.canvas,
+            x0 as f32,
+            y0 as f32,
+            x1 as f32,
+            y1 as f32,
+            width,
+            0.0,
+            0.0,
+            heads,
+            color,
+        );
+        self.log(
+            now,
+            "draw_arrow",
+            format!("({x0},{y0})->({x1},{y1}) w={width} heads={heads:?} #{color:08x}"),
+            true,
+            "undo restores the previous canvas",
+        );
+        Ok(())
+    }
+
+    /// Stroke a quadratic Bezier curve through a control point.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_bezier(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        cx: i32,
+        cy: i32,
+        x1: i32,
+        y1: i32,
+        width: f32,
+        color: u32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("draw_bezier", confirmed, now)?;
+        if !width.is_finite() || width <= 0.0 || width > 256.0 {
+            self.log(
+                now,
+                "draw_bezier",
+                "refused: width out of range".into(),
+                false,
+                "no state changed",
+            );
+            return Err("curve width must be finite and within 0..=256".into());
+        }
+        self.push_history();
+        let segments = studio::draw_quadratic_bezier(
+            &mut self.canvas,
+            (x0 as f32, y0 as f32),
+            (cx as f32, cy as f32),
+            (x1 as f32, y1 as f32),
+            width,
+            color,
+            0,
+        );
+        self.log(
+            now,
+            "draw_bezier",
+            format!(
+                "({x0},{y0}) c=({cx},{cy}) ({x1},{y1}) w={width} #{color:08x} segments={segments}"
+            ),
+            true,
+            "undo restores the previous canvas",
+        );
+        Ok(segments)
+    }
+
+    /// Brush stamp with symmetry about an axis point. `mode` is
+    /// "off", "vertical", "horizontal", "quad" or "radial"
+    /// (with `sectors` for radial); anything else refuses.
+    /// Returns stamps laid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stamp_symmetric(
+        &mut self,
+        mode: &str,
+        sectors: u8,
+        axis_x: i32,
+        axis_y: i32,
+        x: i32,
+        y: i32,
+        radius: f32,
+        color: u32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("stamp_symmetric", confirmed, now)?;
+        let mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "off" => SymmetryMode::Off,
+            "vertical" => SymmetryMode::Vertical,
+            "horizontal" => SymmetryMode::Horizontal,
+            "quad" => SymmetryMode::Quad,
+            "radial" => SymmetryMode::Radial(sectors),
+            _ => {
+                self.log(
+                    now,
+                    "stamp_symmetric",
+                    format!("refused: mode={}", sanitize(mode, 32)),
+                    false,
+                    "no state changed",
+                );
+                return Err(
+                    "mode must be \"off\", \"vertical\", \"horizontal\", \"quad\" or \"radial\""
+                        .into(),
+                );
+            }
+        }
+        .sanitized();
+        if !radius.is_finite() || radius <= 0.0 || radius > studio::MAX_STUDIO_RADIUS {
+            self.log(
+                now,
+                "stamp_symmetric",
+                "refused: radius out of range".into(),
+                false,
+                "no state changed",
+            );
+            return Err("stamp radius must be finite and within 0..=256".into());
+        }
+        self.push_history();
+        let stamps = studio::stamp_symmetric(
+            &mut self.canvas,
+            mode,
+            axis_x as f32,
+            axis_y as f32,
+            x as f32,
+            y as f32,
+            radius,
+            color,
+            1.0,
+        );
+        self.log(
+            now,
+            "stamp_symmetric",
+            format!("mode={mode:?} axis=({axis_x},{axis_y}) at=({x},{y}) r={radius} #{color:08x} stamps={stamps}"),
+            true,
+            "undo restores the previous canvas",
+        );
+        Ok(stamps)
+    }
+
+    /// Clone-stamp a disc from `(src_x, src_y)` to
+    /// `(dst_x, dst_y)`. Returns pixels changed; a no-change
+    /// stamp drops its phantom undo step, like flood fill.
+    #[allow(clippy::too_many_arguments)]
+    pub fn clone_stamp(
+        &mut self,
+        src_x: i32,
+        src_y: i32,
+        dst_x: i32,
+        dst_y: i32,
+        radius: f32,
+        opacity: f32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("clone_stamp", confirmed, now)?;
+        if !radius.is_finite()
+            || radius <= 0.0
+            || radius > studio::MAX_STUDIO_RADIUS
+            || !opacity.is_finite()
+            || !(0.0..=1.0).contains(&opacity)
+        {
+            self.log(
+                now,
+                "clone_stamp",
+                "refused: radius/opacity out of range".into(),
+                false,
+                "no state changed",
+            );
+            return Err("clone radius must be within 0..=256 and opacity within 0..=1".into());
+        }
+        self.push_history();
+        let changed = studio::clone_stamp(
+            &mut self.canvas,
+            src_x as f32,
+            src_y as f32,
+            dst_x as f32,
+            dst_y as f32,
+            radius,
+            opacity,
+            1.0,
+        );
+        if changed == 0 {
+            self.history.undo(&mut self.canvas);
+            self.redo_depth = self.redo_depth.saturating_add(1);
+        }
+        self.log(
+            now,
+            "clone_stamp",
+            format!("src=({src_x},{src_y}) dst=({dst_x},{dst_y}) r={radius} opacity={opacity} changed={changed}"),
+            true,
+            "undo restores the previous canvas",
+        );
+        Ok(changed)
+    }
+
+    /// Autocrop to content. `background` of `None` trims
+    /// transparent margins; `Some(color)` trims margins within
+    /// `tolerance` of that colour. Returns whether the canvas
+    /// changed size (an all-empty or already-tight canvas is a
+    /// no-op and pushes no undo step).
+    pub fn trim(
+        &mut self,
+        background: Option<u32>,
+        tolerance: u8,
+        padding: u32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate("trim", confirmed, now)?;
+        if padding > studio::MAX_TRIM_PADDING {
+            self.log(
+                now,
+                "trim",
+                format!("refused: padding={padding}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "trim padding must be within 0..={}",
+                studio::MAX_TRIM_PADDING
+            ));
+        }
+        let mode = match background {
+            None => TrimMode::Transparent,
+            Some(color) => TrimMode::Color { color, tolerance },
+        };
+        // Decide before pushing history: only a real size
+        // change earns an undo step.
+        let (ow, oh) = (self.canvas.width, self.canvas.height);
+        let mut probe = self.canvas.clone();
+        let changed = studio::trim(&mut probe, mode, padding);
+        if changed {
+            self.push_history();
+            self.canvas = probe;
+        }
+        self.log(
+            now,
+            "trim",
+            format!(
+                "{ow}x{oh} -> {}x{} background={background:?} tol={tolerance} padding={padding} changed={changed}",
+                self.canvas.width, self.canvas.height
+            ),
+            true,
+            "undo restores the previous canvas",
+        );
+        Ok(changed)
+    }
+
+    /// Add a solid border. Refuses (no state change) when the
+    /// result would exceed the canvas dimension cap.
+    pub fn add_border(
+        &mut self,
+        top: u32,
+        right: u32,
+        bottom: u32,
+        left: u32,
+        color: u32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("add_border", confirmed, now)?;
+        let mut probe = self.canvas.clone();
+        if !studio::add_border(&mut probe, top, right, bottom, left, color) {
+            self.log(
+                now,
+                "add_border",
+                format!("refused: border t={top} r={right} b={bottom} l={left}"),
+                false,
+                "no state changed",
+            );
+            return Err("border is all-zero or would exceed the canvas size cap".into());
+        }
+        let (ow, oh) = (self.canvas.width, self.canvas.height);
+        self.push_history();
+        self.canvas = probe;
+        self.log(
+            now,
+            "add_border",
+            format!(
+                "{ow}x{oh} -> {}x{} t={top} r={right} b={bottom} l={left} #{color:08x}",
+                self.canvas.width, self.canvas.height
+            ),
+            true,
+            "undo restores the previous canvas",
+        );
+        Ok(())
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -1152,5 +1538,91 @@ mod tests {
             assert!(api.info().unwrap().can_undo, "{name} undoable");
             assert_eq!(api.audit().last().unwrap().detail, name);
         }
+    }
+    #[test]
+    fn studio_verbs_draw_trim_border_and_undo() {
+        let mut api = AgentApi::new(
+            Canvas::new(101, 101, 0xffff_ffff),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        api.draw_arrow(10, 50, 90, 50, 4.0, "both", 0xffff_0000, true, 1)
+            .unwrap();
+        assert_eq!(api.pick(50, 50).unwrap(), 0xffff_0000);
+        assert!(api
+            .draw_arrow(10, 50, 90, 50, 4.0, "sideways", 0, true, 2)
+            .is_err());
+        assert!(api
+            .draw_arrow(10, 50, 10, 50, 4.0, "end", 0, true, 3)
+            .is_err());
+        let segments = api
+            .draw_bezier(0, 100, 50, 0, 100, 100, 3.0, 0xff00_00ff, true, 4)
+            .unwrap();
+        assert!(segments > 0);
+        assert_eq!(api.pick(50, 50).unwrap(), 0xff00_00ff);
+        let stamps = api
+            .stamp_symmetric("quad", 0, 50, 50, 70, 30, 3.0, 0xff00_ff00, true, 5)
+            .unwrap();
+        assert_eq!(stamps, 4);
+        assert_eq!(api.pick(30, 70).unwrap(), 0xff00_ff00);
+        assert!(api
+            .stamp_symmetric("diagonal", 0, 50, 50, 70, 30, 3.0, 0, true, 6)
+            .is_err());
+        let changed = api.clone_stamp(70, 30, 20, 85, 4.0, 1.0, true, 7).unwrap();
+        assert!(changed > 0);
+        assert_eq!(api.pick(20, 85).unwrap(), 0xff00_ff00);
+        for name in [
+            "draw_arrow",
+            "draw_bezier",
+            "stamp_symmetric",
+            "clone_stamp",
+            "trim",
+            "add_border",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name} listed"
+            );
+        }
+        api.undo(true, 8).unwrap();
+    }
+
+    #[test]
+    fn studio_trim_and_border_gate_and_refuse() {
+        let mut canvas = Canvas::new(50, 40, 0);
+        canvas.rect_shape(10, 8, 29, 27, 1.0, 0xffff_0000, true);
+        let mut api = AgentApi::new(
+            canvas,
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        assert!(api.trim(None, 0, 0, true, 1).unwrap());
+        assert_eq!((api.canvas.width, api.canvas.height), (20, 20));
+        // Already tight: no-op, no extra undo step.
+        let depth = api.info().unwrap().undo_depth;
+        assert!(!api.trim(None, 0, 0, true, 2).unwrap());
+        assert_eq!(api.info().unwrap().undo_depth, depth);
+        assert!(api.trim(None, 0, u32::MAX, true, 3).is_err());
+        api.add_border(2, 2, 2, 2, 0xff00_00ff, true, 4).unwrap();
+        assert_eq!((api.canvas.width, api.canvas.height), (24, 24));
+        assert!(api.add_border(0, 0, 0, 0, 0, true, 5).is_err());
+        assert!(api.add_border(u32::MAX, 0, 0, 0, 0, true, 6).is_err());
+        assert_eq!((api.canvas.width, api.canvas.height), (24, 24));
+        api.undo(true, 7).unwrap();
+        assert_eq!((api.canvas.width, api.canvas.height), (20, 20));
+        // Read-only: every studio verb refuses before mutating.
+        let mut denied = AgentApi::new(Canvas::new(10, 10, 0), AgentPermissions::default());
+        assert!(denied
+            .draw_arrow(0, 0, 9, 9, 2.0, "end", 0, true, 1)
+            .is_err());
+        assert!(denied.trim(None, 0, 0, true, 2).is_err());
+        assert!(denied.add_border(1, 1, 1, 1, 0, true, 3).is_err());
+        assert_eq!((denied.canvas.width, denied.canvas.height), (10, 10));
     }
 }
