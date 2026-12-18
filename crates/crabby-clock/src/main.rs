@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_clock::dst::{business_overlap, cities_by_offset, next_transitions};
 use crabby_clock::model::{
-    parse_duration, pinned_first, search_cities, upcoming_alarms, Alarm, CountdownTimer,
-    FocusPhase, FocusSession, Stopwatch, TimerState, TIMER_PRESETS, WORLD_CITIES,
+    alarm_collisions, parse_duration, pinned_first, search_cities, upcoming_alarms, Alarm,
+    CountdownTimer, FocusPhase, FocusSession, Stopwatch, TimerState, TIMER_PRESETS, WORLD_CITIES,
 };
 use crabby_clock::strings::Locale;
 use crabby_clock::time::{
@@ -2640,6 +2640,32 @@ fn draw_stopwatch_tab(
                     false,
                 );
             }
+            if let Some(insights) = app.stopwatch.lap_insights() {
+                let trend = match insights.trend_ms {
+                    Some(t) if t < 0 => format!(
+                        "negative split (second half {} faster)",
+                        format_duration_ms(-t, true)
+                    ),
+                    Some(t) if t > 0 => {
+                        format!("second half {} slower", format_duration_ms(t, true))
+                    }
+                    _ => "even halves".to_string(),
+                };
+                text.draw_center(
+                    p,
+                    &format!(
+                        "Median {} · Consistency {:.0}% · {}",
+                        format_duration_ms(insights.median_ms, true),
+                        insights.consistency_percent,
+                        trend
+                    ),
+                    x + left_w / 2.0,
+                    by + 174.0,
+                    12.5,
+                    pal.faint,
+                    false,
+                );
+            }
         }
     }
 
@@ -3301,6 +3327,37 @@ fn draw_focus_tab(
         text.draw_right(p, &value, rx + rw - 20.0, cy + 16.0, 15.0, pal.ink, true);
         cy += 36.0;
     }
+    // Daily goal of two full sets, with the earliest-finish
+    // ETA if phases run back to back.
+    {
+        let goal_sessions = app.focus.cycles_before_long.saturating_mul(2).max(1);
+        let goal = app
+            .focus
+            .goal_progress(app.local_day(), goal_sessions, now_ms);
+        let eta = match goal.eta_ms {
+            Some(eta_ms) => format!(
+                " · done by {} back to back",
+                format_time(
+                    &civil_from_unix(eta_ms.div_euclid(1000), app.offset_min),
+                    app.hour12,
+                    false
+                )
+            ),
+            None => " · goal met".to_string(),
+        };
+        text.draw(
+            p,
+            &format!(
+                "Daily goal ({goal_sessions} sessions): {:.0}%{eta}",
+                goal.percent
+            ),
+            rx + 20.0,
+            cy + 16.0,
+            12.5,
+            pal.muted,
+        );
+        cy += 30.0;
+    }
     // Back-to-back plan for the next phases and the set finish:
     // an earliest-finish projection, since real phases wait to
     // be started.
@@ -3701,6 +3758,31 @@ fn draw_alarms_tab(
                     pal.muted,
                     false,
                 );
+            }
+            // Warn about alarms due within 10 minutes of each
+            // other in the next day (likely double bookings).
+            let collisions = alarm_collisions(&app.alarms, now, app.offset_min, 86_400, 600);
+            if let Some(collision) = collisions.first() {
+                let label_of = |id: u64| {
+                    app.alarms
+                        .iter()
+                        .find(|a| a.id == id)
+                        .map(|a| sanitize_display(&a.label, "Alarm"))
+                        .unwrap_or_else(|| "Alarm".to_string())
+                };
+                let warning = format!(
+                    "{} and {} ring {} apart — double booking?",
+                    label_of(collision.first_id),
+                    label_of(collision.second_id),
+                    format_remaining(collision.gap_secs)
+                );
+                for (i, line) in text
+                    .wrap(&warning, 12.0, editor_w - 36.0, 2)
+                    .iter()
+                    .enumerate()
+                {
+                    text.draw(p, line, ex + 18.0, ny + 152.0 + i as f32 * 17.0, 12.0, CRAB);
+                }
             }
         }
     }
