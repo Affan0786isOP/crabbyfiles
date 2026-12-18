@@ -656,11 +656,16 @@ pub fn deep_link(p: &CorePage) -> String {
 /// or id. Returns pages in catalog order within equal score.
 pub fn search_pages(query: &str) -> Vec<&'static CorePage> {
     use crate::settings_bundle::fold;
-    let tokens: Vec<String> = fold(&query.chars().take(512).collect::<String>())
+    let mut tokens: Vec<String> = Vec::new();
+    for tok in fold(&query.chars().take(512).collect::<String>())
         .split_whitespace()
         .take(16)
-        .map(str::to_string)
-        .collect();
+    {
+        // Repeated tokens must not inflate a page's score.
+        if !tokens.iter().any(|t| t == tok) {
+            tokens.push(tok.to_string());
+        }
+    }
     if tokens.is_empty() {
         return Vec::new();
     }
@@ -680,12 +685,32 @@ pub fn search_pages(query: &str) -> Vec<&'static CorePage> {
                     .collect::<Vec<_>>()
                     .join(" ")
             );
-            let mut score = 0u32;
+            // Whole-query exact id/title wins outright (deep-link
+            // style queries: "system.display", "Display").
+            let whole = tokens.join(" ");
+            let mut score = if p.id == whole {
+                10_000
+            } else if title == whole {
+                5_000
+            } else {
+                0
+            };
+            let title_words: Vec<&str> = title.split_whitespace().collect();
+            let hay_words: Vec<&str> = hay
+                .split(|c: char| c.is_whitespace() || c == '.' || c == '-')
+                .collect();
             for tok in &tokens {
+                // Word-prefix beats mid-word substring, so "on"
+                // does not rank every page containing "on" inside
+                // another word above a real word match.
                 if title.starts_with(tok.as_str()) {
                     score += 100;
+                } else if title_words.iter().any(|w| w.starts_with(tok.as_str())) {
+                    score += 80;
                 } else if title.contains(tok.as_str()) {
                     score += 60;
+                } else if hay_words.iter().any(|w| w.starts_with(tok.as_str())) {
+                    score += 45;
                 } else if hay.contains(tok.as_str()) {
                     score += 30;
                 } else {
@@ -735,10 +760,19 @@ pub fn audit_catalog() -> Vec<String> {
                     "page {} references unregistered module {module}",
                     p.id
                 )),
-                Some(ext) if ext.category != p.category => problems.push(format!(
-                    "page {} category {:?} != module {module} category {:?}",
-                    p.id, p.category, ext.category
-                )),
+                // A module may be shared by pages in several
+                // categories (apps -> DefaultApps + Startup);
+                // it must have a host page in its own category.
+                Some(ext)
+                    if !CORE_PAGES
+                        .iter()
+                        .any(|q| q.ext_module == Some(module) && q.category == ext.category) =>
+                {
+                    problems.push(format!(
+                        "module {module} has no host page in its category {:?}",
+                        ext.category
+                    ))
+                }
                 _ => {}
             }
         }
@@ -821,5 +855,20 @@ mod tests {
             .any(|p| p.bundle == Bundle::System));
         assert!(search_pages("zzzznope").is_empty());
         assert!(search_pages("").is_empty());
+    }
+
+    #[test]
+    fn leap2_search_exact_and_word_prefix_ranking() {
+        assert_eq!(search_pages("system.display")[0].id, "system.display");
+        assert_eq!(search_pages("Display")[0].id, "system.display");
+        // Repeated tokens do not change the ranking.
+        let once: Vec<_> = search_pages("display").iter().map(|p| p.id).collect();
+        let thrice: Vec<_> = search_pages("display display display")
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(once, thrice);
+        // Word-prefix: "print" finds Printers first.
+        assert_eq!(search_pages("print")[0].id, "devices.printers");
     }
 }

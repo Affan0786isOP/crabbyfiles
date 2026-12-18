@@ -447,9 +447,19 @@ fn unescape_field(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &s[i + 1..i + 3];
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v as char);
+            // Only the escapes `escape_field` emits. Decoding
+            // arbitrary %XX would let a planted file inject NUL /
+            // control / Latin-1 mojibake into ids and summaries
+            // the human is asked to approve.
+            let decoded = match &s[i + 1..i + 3] {
+                "25" => Some('%'),
+                "09" => Some('\t'),
+                "0A" | "0a" => Some('\n'),
+                "0D" | "0d" => Some('\r'),
+                _ => None,
+            };
+            if let Some(c) = decoded {
+                out.push(c);
                 i += 3;
                 continue;
             }
@@ -460,6 +470,80 @@ fn unescape_field(s: &str) -> String {
         i += ch_len;
     }
     out
+}
+
+/// Caps for persisted shell-core files. Both files are small by
+/// construction; anything larger is planted or corrupt and must
+/// not be slurped or parsed unbounded at shell startup.
+pub const MAX_DESKTOP_LAYOUT_ENTRIES: usize = 4096;
+pub const MAX_PERSISTED_BYTES: u64 = 1024 * 1024;
+const MAX_FIELD_CHARS: usize = 512;
+
+fn field_ok(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.chars().count() <= MAX_FIELD_CHARS
+        && s.chars()
+            .all(|c| !c.is_control() || matches!(c, '\t' | '\n'))
+}
+
+/// Bounded read: oversized/non-UTF8/missing all read as empty
+/// (callers fall back to defaults; never a startup failure).
+fn read_persisted_bounded(path: &Path) -> String {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    if f.by_ref()
+        .take(MAX_PERSISTED_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > MAX_PERSISTED_BYTES
+    {
+        return String::new();
+    }
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+/// Atomic owner-only write via a unique `create_new` temp beside
+/// the target. A predictable temp name would let a pre-planted
+/// symlink redirect the write onto another file before rename
+/// (the settings writer already learned this; match it here).
+fn write_persisted_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
+    let write_tmp = |tmp: &Path| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    };
+    if let Err(e) = write_tmp(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 /// Persisted desktop icon positions as grid cells (column,
@@ -582,15 +666,25 @@ impl DesktopLayout {
             Some(h) if h == DESKTOP_LAYOUT_HEADER => {}
             _ => return layout,
         }
-        for line in lines {
+        for line in lines.take(MAX_DESKTOP_LAYOUT_ENTRIES * 2) {
+            if layout.positions.len() >= MAX_DESKTOP_LAYOUT_ENTRIES {
+                break;
+            }
             let mut parts = line.split('\t');
-            let (Some(id), Some(col), Some(row)) = (parts.next(), parts.next(), parts.next())
+            let (Some(id), Some(col), Some(row), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
             else {
                 continue;
             };
             if let (Ok(col), Ok(row)) = (col.parse::<u16>(), row.parse::<u16>()) {
                 let id = unescape_field(id);
-                if !id.is_empty() {
+                // First writer wins per id and per cell: a corrupt
+                // file must not stack two icons or silently move
+                // one by repeating its id later in the file.
+                if field_ok(&id)
+                    && !layout.positions.contains_key(&id)
+                    && !layout.positions.values().any(|pos| *pos == (col, row))
+                {
                     layout.positions.insert(id, (col, row));
                 }
             }
@@ -599,18 +693,11 @@ impl DesktopLayout {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.serialize())?;
-        std::fs::rename(&tmp, path)
+        write_persisted_atomic(path, &self.serialize())
     }
 
     pub fn load_from(path: &Path) -> DesktopLayout {
-        std::fs::read_to_string(path)
-            .map(|t| DesktopLayout::deserialize(&t))
-            .unwrap_or_default()
+        DesktopLayout::deserialize(&read_persisted_bounded(path))
     }
 }
 
@@ -720,8 +807,23 @@ impl ApprovalInbox {
                 "approval request needs a human-readable summary of what will happen".into(),
             );
         }
+        if ![&req.id, &req.actor, &req.action, &req.summary]
+            .iter()
+            .all(|f| field_ok(f))
+        {
+            return Err(
+                "approval request fields must be non-empty, bounded, and control-free".into(),
+            );
+        }
         if req.expires_at <= now {
             return Err("approval request is already expired".into());
+        }
+        // An approval parked for days is a stale-approval hazard:
+        // cap the window at 24h from request time.
+        if req.requested_at > now.saturating_add(300)
+            || req.expires_at > req.requested_at.saturating_add(24 * 3600)
+        {
+            return Err("approval request window is implausible (max 24h)".into());
         }
         if self.pending.iter().any(|p| p.id == req.id) {
             return Err(format!("approval request {} is already pending", req.id));
@@ -856,7 +958,7 @@ impl ApprovalInbox {
             Some("crabby-approvals\t1") => {}
             _ => return inbox,
         }
-        for line in lines {
+        for line in lines.take((MAX_PENDING_APPROVALS + MAX_APPROVAL_AUDIT) * 4) {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.first().copied() {
                 Some("pending") if parts.len() == 8 => {
@@ -868,16 +970,27 @@ impl ApprovalInbox {
                     let Some(risk) = ApprovalRisk::parse(parts[5]) else {
                         continue;
                     };
-                    if inbox.pending.len() < MAX_PENDING_APPROVALS {
-                        inbox.pending.push(ApprovalRequest {
-                            id: unescape_field(parts[1]),
-                            actor: unescape_field(parts[2]),
-                            action: unescape_field(parts[3]),
-                            summary: unescape_field(parts[4]),
-                            risk,
-                            requested_at: requested,
-                            expires_at: expires,
-                        });
+                    let req = ApprovalRequest {
+                        id: unescape_field(parts[1]),
+                        actor: unescape_field(parts[2]),
+                        action: unescape_field(parts[3]),
+                        summary: unescape_field(parts[4]),
+                        risk,
+                        requested_at: requested,
+                        expires_at: expires,
+                    };
+                    // Same invariants as `enqueue`, minus `now`:
+                    // a planted file cannot resurrect empty,
+                    // duplicate, or never-expiring approvals.
+                    if inbox.pending.len() < MAX_PENDING_APPROVALS
+                        && [&req.id, &req.actor, &req.action, &req.summary]
+                            .iter()
+                            .all(|f| field_ok(f))
+                        && req.expires_at > req.requested_at
+                        && req.expires_at <= req.requested_at.saturating_add(24 * 3600)
+                        && !inbox.pending.iter().any(|p| p.id == req.id)
+                    {
+                        inbox.pending.push(req);
                     }
                 }
                 Some("audit") if parts.len() == 6 => {
@@ -890,13 +1003,24 @@ impl ApprovalInbox {
                     let Ok(decided_at) = parts[5].parse::<i64>() else {
                         continue;
                     };
-                    inbox.audit.push(ApprovalAuditEntry {
+                    let entry = ApprovalAuditEntry {
                         request_id: unescape_field(parts[1]),
                         actor: unescape_field(parts[2]),
                         action: unescape_field(parts[3]),
                         decision,
                         decided_at,
-                    });
+                    };
+                    if [&entry.request_id, &entry.actor, &entry.action]
+                        .iter()
+                        .all(|f| field_ok(f))
+                    {
+                        inbox.audit.push(entry);
+                        // Trim during parse, not only after: the
+                        // in-memory vec stays bounded throughout.
+                        if inbox.audit.len() > MAX_APPROVAL_AUDIT {
+                            inbox.audit.remove(0);
+                        }
+                    }
                 }
                 _ => continue,
             }
@@ -909,18 +1033,11 @@ impl ApprovalInbox {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.serialize())?;
-        std::fs::rename(&tmp, path)
+        write_persisted_atomic(path, &self.serialize())
     }
 
     pub fn load_from(path: &Path) -> ApprovalInbox {
-        std::fs::read_to_string(path)
-            .map(|t| ApprovalInbox::deserialize(&t))
-            .unwrap_or_default()
+        ApprovalInbox::deserialize(&read_persisted_bounded(path))
     }
 }
 
@@ -1785,5 +1902,72 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("Approbations")));
         assert!(lines.iter().any(|l| l.contains("Espace de travail 2 / 4")));
         assert!(lines.iter().any(|l| l.starts_with("  dialog:")));
+    }
+
+    #[test]
+    fn leap2_persisted_files_are_bounded_and_validated() {
+        // Desktop layout: duplicate id/cell, extra column, and
+        // control-injection escapes are all refused; first wins.
+        let text = format!(
+            "{DESKTOP_LAYOUT_HEADER}\n\
+             files\t0\t0\n\
+             files\t5\t5\n\
+             term\t0\t0\n\
+             bad\t1\t1\textra\n\
+             evil%00id\t2\t2\n\
+             ok%25name\t3\t3\n"
+        );
+        let layout = DesktopLayout::deserialize(&text);
+        assert_eq!(layout.positions.get("files"), Some(&(0, 0)));
+        assert!(!layout.positions.contains_key("term"));
+        assert!(!layout.positions.contains_key("bad"));
+        assert!(layout.positions.contains_key("evil%00id"));
+        assert_eq!(layout.positions.get("ok%name"), Some(&(3, 3)));
+        // Entry cap holds against a planted huge file.
+        let mut big = String::from(DESKTOP_LAYOUT_HEADER);
+        big.push('\n');
+        for i in 0..(MAX_DESKTOP_LAYOUT_ENTRIES + 500) {
+            big.push_str(&format!("app{i}\t{}\t{}\n", i % 200, i / 200));
+        }
+        assert!(DesktopLayout::deserialize(&big).positions.len() <= MAX_DESKTOP_LAYOUT_ENTRIES);
+
+        // Approvals: duplicate ids, empty summary, never-expiring
+        // and over-long windows cannot be resurrected from disk.
+        let text = "crabby-approvals\t1\n\
+            pending\ta1\tagent\tset\tDo the thing\thigh\t100\t200\n\
+            pending\ta1\tagent\tset\tDuplicate\thigh\t100\t200\n\
+            pending\ta2\tagent\tset\t\thigh\t100\t200\n\
+            pending\ta3\tagent\tset\tForever\thigh\t100\t999999999\n\
+            audit\ta0\tagent\tset\tapproved\t50\n";
+        let inbox = ApprovalInbox::deserialize(text);
+        assert_eq!(inbox.pending_count(), 1);
+        assert_eq!(inbox.audit().len(), 1);
+        // Enqueue enforces the same window/field rules live.
+        let mut inbox = ApprovalInbox::new();
+        let req = |expires: i64, summary: &str| ApprovalRequest {
+            id: "x1".into(),
+            actor: "agent".into(),
+            action: "set".into(),
+            summary: summary.into(),
+            risk: ApprovalRisk::Normal,
+            requested_at: 100,
+            expires_at: expires,
+        };
+        assert!(inbox.enqueue(req(100 + 25 * 3600, "ok"), 100).is_err());
+        assert!(inbox.enqueue(req(200, "  "), 100).is_err());
+        assert!(inbox.enqueue(req(200, &"y".repeat(600)), 100).is_err());
+        assert!(inbox.enqueue(req(200, "ok"), 100).is_ok());
+        // Atomic save/load round-trip in a temp dir; no temp left.
+        let dir = std::env::temp_dir().join(format!("crabby-core-test-{}", std::process::id()));
+        let path = dir.join("approvals.tsv");
+        inbox.save_to(&path).unwrap();
+        assert_eq!(ApprovalInbox::load_from(&path).pending_count(), 1);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

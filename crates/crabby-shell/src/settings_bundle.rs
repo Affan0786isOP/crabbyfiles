@@ -271,6 +271,7 @@ pub fn fold(s: &str) -> String {
 const SENSITIVE_MARKERS: &[&str] = &[
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "credential",
@@ -280,6 +281,18 @@ const SENSITIVE_MARKERS: &[&str] = &[
     "pin_code",
     ".pin",
     "auth_key",
+    "bearer",
+    "cookie",
+    "session_key",
+    "totp",
+    "otp_code",
+    "psk",
+    "agent_access",
+    "auto_login",
+    "autologin",
+    "remote_desktop",
+    "nearby_discoverable",
+    "activity_history",
 ];
 
 pub fn is_sensitive_key(key: &str) -> bool {
@@ -295,10 +308,17 @@ pub fn is_sensitive_key(key: &str) -> bool {
     if segments.iter().any(|s| matches!(*s, "agent" | "signin")) {
         return true;
     }
-    matches!(
+    // Sensor toggles under any prefix (core or ext.*): an import
+    // must not turn location/mic/camera on, wherever spelled.
+    k.split('.').any(|seg| {
+        matches!(
+            seg,
+            "location" | "microphone" | "camera" | "hotspot" | "agent_access"
+        )
+    }) || matches!(
         k.as_str(),
         "accounts.auto_login" | "privacy.location" | "privacy.microphone" | "privacy.camera"
-    ) || k.ends_with(".auto_login")
+    )
 }
 
 pub const REDACTED: &str = "<redacted>";
@@ -336,6 +356,150 @@ pub struct ImportPreview {
     pub unchanged: usize,
     /// Sensitive keys refused outright.
     pub refused: Vec<String>,
+}
+
+/// Semantic check for keys the core `Settings` struct owns. The
+/// structural validation above proves the file parses and is
+/// bounded; without this, an import could store
+/// `personalization.theme = "evil"`, `display.brightness_pct =
+/// 99999`, or a path-shaped default-app id, and every later reader
+/// would silently reinterpret it. Unknown keys (ext.*, explorer
+/// appearance/behavior) pass: their owners validate them, and
+/// sensitive-shaped ones are refused separately. Known keys must
+/// carry the exact type and a value `Settings::from_config` would
+/// accept without clamping or falling back.
+fn validate_known_core_key(key: &str, value: &ConfigValue) -> Result<(), String> {
+    use settings as s;
+    let bad = |want: &str| Err(format!("invalid value for {key}: expected {want}"));
+    let as_bool = matches!(value, ConfigValue::Bool(_));
+    let int_in = |allowed: &[u16]| match value {
+        ConfigValue::Integer(v) => {
+            *v >= 0 && *v <= u16::MAX as i64 && allowed.contains(&(*v as u16))
+        }
+        _ => false,
+    };
+    let int_range = |lo: i64, hi: i64, step: i64| match value {
+        ConfigValue::Integer(v) => *v >= lo && *v <= hi && (v - lo) % step == 0,
+        _ => false,
+    };
+    let str_in = |allowed: &[&str]| match value {
+        ConfigValue::String(v) => allowed.contains(&v.as_str()),
+        _ => false,
+    };
+    let pair_in = |allowed: &[(&str, &str)]| match value {
+        ConfigValue::String(v) => allowed.iter().any(|(k, _)| k == v),
+        _ => false,
+    };
+    let ok = match key {
+        // Booleans.
+        "display.night_light"
+        | "sound.muted"
+        | "sound.system_sounds"
+        | "network.wifi"
+        | "network.airplane_mode"
+        | "network.metered"
+        | "power.battery_saver"
+        | "storage.sense"
+        | "bluetooth.enabled"
+        | "bluetooth.discoverable"
+        | "bluetooth.auto_connect"
+        | "printers.duplex"
+        | "personalization.taskbar_clock"
+        | "gaming.game_mode"
+        | "gaming.fps_overlay"
+        | "gaming.capture"
+        | "accounts.auto_login"
+        | "accounts.require_password_on_wake"
+        | "update.auto"
+        | "privacy.location"
+        | "privacy.microphone"
+        | "privacy.camera"
+        | "privacy.activity_history"
+        | "privacy.nearby_discoverable"
+        | "privacy.agent_access"
+        | "accessibility.high_contrast"
+        | "accessibility.reduce_motion"
+        | "accessibility.large_cursor"
+        | "accessibility.sticky_keys"
+        | "accessibility.screen_reader"
+        | "notifications.do_not_disturb" => {
+            if as_bool {
+                return Ok(());
+            }
+            return bad("a boolean");
+        }
+        "display.brightness_pct" | "sound.volume_pct" => int_range(0, 100, 1),
+        "display.scale_pct" | "appearance.ui_scale_pct" | "appearance.icon_scale_pct" => {
+            int_range(75, 200, 5)
+        }
+        "appearance.text_scale_pct" | "accessibility.text_scale_pct" => int_range(80, 225, 5),
+        "appearance.padding_pct" => int_range(60, 160, 5),
+        "appearance.radius_pct" => int_range(0, 200, 10),
+        "appearance.taskbar_pct" | "appearance.sidebar_pct" => int_range(75, 150, 5),
+        "power.screen_off_min" => int_in(&s::SCREEN_OFF_MINS),
+        "power.sleep_min" => int_in(&s::SLEEP_MINS),
+        "accounts.lock_after_min" => int_in(&s::LOCK_AFTER_MINS),
+        "power.plan" => str_in(&s::POWER_PLANS),
+        "power.lid_action" => str_in(&s::LID_ACTIONS),
+        "storage.cleanup_schedule" => str_in(&s::CLEANUP_SCHEDULES),
+        "printers.color" => str_in(&s::PRINTER_COLORS),
+        "personalization.theme" => str_in(&s::THEMES),
+        "personalization.accent" => str_in(&s::ACCENTS),
+        "personalization.wallpaper" => str_in(&s::WALLPAPERS),
+        "gaming.capture_quality" => str_in(&s::CAPTURE_QUALITIES),
+        "time.first_day" => str_in(&s::FIRST_DAYS),
+        "update.channel" => str_in(&s::UPDATE_CHANNELS),
+        "appearance.density_preset" => str_in(&s::DENSITY_PRESETS),
+        "appearance.density" => str_in(&["compact", "comfortable", "spacious"]),
+        "display.orientation" => str_in(&[
+            "landscape",
+            "portrait",
+            "landscape-flipped",
+            "portrait-flipped",
+        ]),
+        "time.language" => pair_in(&s::LANGUAGES),
+        "time.keyboard_layout" => pair_in(&s::KEYBOARD_LAYOUTS),
+        "time.time_format" => pair_in(&s::TIME_FORMATS),
+        "time.date_format" => pair_in(&s::DATE_FORMATS),
+        "default_apps.browser"
+        | "default_apps.mail"
+        | "default_apps.files"
+        | "default_apps.terminal" => match value {
+            ConfigValue::String(v) => v.is_empty() || s::valid_desktop_id(v),
+            _ => false,
+        },
+        "printers.default" => match value {
+            // A printer name is one argv to lpoptions: never
+            // option-shaped, never path/control shaped.
+            ConfigValue::String(v) => {
+                v.len() <= 128
+                    && !v.starts_with('-')
+                    && !v.contains("..")
+                    && v.chars().all(|c| !c.is_control())
+            }
+            _ => false,
+        },
+        "display.resolution" => match value {
+            ConfigValue::String(v) => {
+                v.is_empty()
+                    || crate::settings_display::Resolution::parse(v).is_some_and(|r| r.is_valid())
+            }
+            _ => false,
+        },
+        "time.timezone" => match value {
+            ConfigValue::String(v) => {
+                v.is_empty() || crate::settings_time_language::valid_timezone(v)
+            }
+            _ => false,
+        },
+        // Not a core-owned key: structural + sensitive checks only.
+        _ => return Ok(()),
+    };
+    if ok {
+        Ok(())
+    } else {
+        bad("a value Settings accepts for this key")
+    }
 }
 
 fn validate_import(text: &str) -> Result<Config, String> {
@@ -389,6 +553,9 @@ fn validate_import(text: &str) -> Result<Config, String> {
             return Err(format!("invalid key in import: {key:?}"));
         }
         validate_value(key, value, 0)?;
+        if !is_sensitive_key(key) {
+            validate_known_core_key(key, value)?;
+        }
     }
     Ok(cfg)
 }
@@ -485,12 +652,16 @@ pub fn history_line(unix_secs: i64, id: &str, value: &str) -> String {
 }
 
 pub fn parse_history(text: &str) -> Vec<HistoryEntry> {
+    // Bounded even for direct callers: a planted multi-MB log
+    // yields at most the newest-cap worth of entries, and each
+    // field is sanitized/capped like the write path.
     text.lines()
+        .take(MAX_HISTORY_ENTRIES * 4)
         .filter_map(|line| {
             let mut parts = line.splitn(3, '\t');
             let unix_secs: i64 = parts.next()?.trim().parse().ok()?;
-            let id = parts.next()?.trim().to_string();
-            let value = parts.next().unwrap_or("").to_string();
+            let id = sanitize_field(parts.next()?.trim());
+            let value = sanitize_field(parts.next().unwrap_or(""));
             if id.is_empty() {
                 return None;
             }
@@ -632,7 +803,8 @@ pub enum AppletActivation {
 /// Settings page slug (applet mapping) -> panel category.
 pub fn category_for_page(page: &str) -> Option<Category> {
     Some(match page {
-        "display" | "personalization" => Category::Display,
+        "display" => Category::Display,
+        "personalization" => Category::Personalization,
         "sound" => Category::Sound,
         "network" => Category::Network,
         "power" => Category::Power,
@@ -844,5 +1016,90 @@ mod tests {
         let mut bad = Config::new();
         bad.set(APPLET_STATE_KEY, ConfigValue::String("junk".into()));
         assert_eq!(load_applet_state(&bad), applets::UserState::default());
+    }
+
+    #[test]
+    fn leap2_import_refuses_agent_access_and_sensors_anywhere() {
+        let current = sample();
+        let incoming = "privacy.agent_access = true\n\
+                        ext.privacy.location = true\n\
+                        ext.accounts.camera = true\n\
+                        wifi.passphrase = \"hunter2\"\n\
+                        personalization.theme = \"light\"\n";
+        let preview = import_preview(&current, incoming).unwrap();
+        assert_eq!(preview.changed, vec!["personalization.theme"]);
+        assert_eq!(preview.refused.len(), 4);
+        let (applied, _) = import_apply(&current, incoming).unwrap();
+        assert_eq!(applied.get_bool("privacy.agent_access"), None);
+        // Export redacts agent-access posture too.
+        let mut c = sample();
+        c.set("privacy.agent_access", ConfigValue::Bool(true));
+        let text = export_text(&c);
+        assert!(text.contains(REDACTED));
+        assert!(is_sensitive_key("privacy.agent_access"));
+        assert!(is_sensitive_key("ext.foo.microphone"));
+    }
+
+    #[test]
+    fn leap2_import_semantically_validates_core_keys() {
+        let current = sample();
+        for hostile in [
+            "personalization.theme = \"evil\"",
+            "personalization.theme = 42",
+            "display.brightness_pct = 99999",
+            "display.brightness_pct = -1",
+            "display.scale_pct = 103",
+            "power.screen_off_min = 65546",
+            "power.plan = \"turbo\"",
+            "sound.muted = \"yes\"",
+            "default_apps.browser = \"../evil\"",
+            "default_apps.browser = \"-rf\"",
+            "printers.default = \"-oProxyCommand=evil\"",
+            "display.resolution = \"1x1\"",
+            "display.orientation = \"diagonal\"",
+            "time.timezone = \"../../etc/passwd\"",
+            "time.language = \"xx\"",
+            "appearance.density = \"huge\"",
+        ] {
+            assert!(
+                import_preview(&current, hostile).is_err(),
+                "accepted hostile import: {hostile}"
+            );
+        }
+        // Valid core values and unknown ext/explorer keys pass.
+        let ok = "personalization.theme = \"dark\"\n\
+                  display.brightness_pct = 80\n\
+                  display.resolution = \"1920x1080\"\n\
+                  time.timezone = \"America/New_York\"\n\
+                  ext.gaming.game_mode = \"on\"\n\
+                  behavior.double_click_ms = 400\n";
+        let preview = import_preview(&current, ok).unwrap();
+        assert_eq!(preview.changed.len(), 4);
+        assert_eq!(preview.unchanged, 2);
+        // Round-trip: our own export of defaults re-imports clean.
+        let defaults = crate::settings::Settings::default().to_config();
+        assert!(import_preview(&defaults, &export_text(&defaults)).is_ok());
+    }
+
+    #[test]
+    fn leap2_personalization_applet_opens_personalization() {
+        assert_eq!(
+            category_for_page("personalization"),
+            Some(Category::Personalization)
+        );
+        assert_eq!(category_for_page("display"), Some(Category::Display));
+    }
+
+    #[test]
+    fn leap2_history_parse_is_bounded_and_sanitized() {
+        let mut text = String::new();
+        for i in 0..5000 {
+            text.push_str(&format!("{i}\text.gaming.game_mode\ton\n"));
+        }
+        assert!(parse_history(&text).len() <= MAX_HISTORY_ENTRIES * 4);
+        let entries = parse_history("1\tprivacy.agent_token\thunter2\n");
+        assert_eq!(entries.len(), 1);
+        // Sanitized on parse; redaction still applied by readers.
+        assert!(!entries[0].id.contains('\t'));
     }
 }
