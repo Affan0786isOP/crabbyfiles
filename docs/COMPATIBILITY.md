@@ -2,7 +2,8 @@
 
 Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> |
-open <program> [--execute] [--prefix DIR] [--timeout-secs N] |
+open <program> [--execute] [--prefix DIR] [--profile-store FILE]
+[--timeout-secs N] |
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 [--win32] | prefix create <base> <name> [--proton] [--win32]
 [--execute] | prefix plan-delete <dir> |
@@ -14,7 +15,7 @@ vm-plan [name] [--guest windows|linux] | vm-plan --registry <registry.txt> <name
 [--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 image registry list|add|remove|orphans <registry.txt> |
-tools | run <program> [--execute] |
+tools | run <program> [--execute] [--profile-store FILE] |
 vm-run [name] [--execute] [--guest windows|linux]
 [--share-virtiofs tag=/abs/path[:ro]]... |
 vm-run --registry <registry.txt> <name> [--execute] |
@@ -156,7 +157,14 @@ refuse to launch, and `assoc decide` stays decision-only.
   file-name > extension profiles, with provenance lines explaining
   the resolution. Settings that cannot be expressed in a launch
   request (Windows version lives in the prefix registry) come back
-  as explicit notes, never silently dropped. Generic templates
+  as explicit notes, never silently dropped. `run`/`open
+  --profile-store FILE` resolve the program against a store file
+  (1 MiB capped read; a missing/non-UTF-8 store refuses the
+  launch rather than silently launching without the requested
+  settings, corrupt lines are counted) and apply the result to
+  the launch request, printing the winning profile, provenance,
+  and unexpressible-setting notes; on non-Wine/Proton `run`
+  routes the flag warns instead of applying. Generic templates
   (DX11 game, legacy app, MSI installer) are labeled unverified
   starting points, not per-title claims.
 - **`.exe` association** (`association.rs`): decision function for
