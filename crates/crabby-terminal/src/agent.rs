@@ -675,6 +675,104 @@ impl AgentApi {
         Ok(summary)
     }
 
+    /// Leap-8 planner (read-gated, audited): answer a DECRQM
+    /// mode query (`CSI ? Pm $ p`) against power-on mode
+    /// state, returning mode names/statuses. No mode is
+    /// changed and no reply is written to any PTY.
+    pub fn plan_mode_query(&mut self, query: &str, now: i64) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_mode_query",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let ids = crate::mode_report::parse_query(query.as_bytes())
+            .ok_or_else(|| "not a DECRQM mode query (expected CSI ? Pm $ p)".to_string())?;
+        let state = crate::mode_report::ModeState::new();
+        let summary = crate::mode_report::describe_query(&state, &ids);
+        self.log(
+            now,
+            "plan_mode_query",
+            format!("answered mode query for {} mode(s)", ids.len()),
+            true,
+            "read-only",
+        );
+        Ok(summary)
+    }
+
+    /// Leap-8 planner (read-gated, audited): classify one
+    /// XTWINOPS request (`CSI Ps ; Ps ; Ps t`) and give the
+    /// default-policy verdict. Window manipulation and title
+    /// reports are denied by that policy; nothing is moved,
+    /// resized or echoed.
+    pub fn describe_window_op(&mut self, sequence: &str, now: i64) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "describe_window_op",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let op = crate::window_ops::parse(sequence.as_bytes())
+            .ok_or_else(|| "not an XTWINOPS sequence (expected CSI Ps ; Ps ; Ps t)".to_string())?;
+        let plan = crate::window_ops::plan(
+            op,
+            &crate::window_ops::WindowGeometry::default(),
+            &crate::window_ops::WindowPolicy::default(),
+        );
+        self.log(
+            now,
+            "describe_window_op",
+            format!("described window op: {}", op.label()),
+            true,
+            "read-only",
+        );
+        Ok(format!("{}: {}", op.label(), plan.summary()))
+    }
+
+    /// Leap-8 planner (read-gated, audited): validate one
+    /// macro definition and return its content-free summary
+    /// plus warnings. Secret-bearing text is refused by the
+    /// parser and never reaches the caller or the audit;
+    /// nothing is typed.
+    pub fn check_macro(&mut self, definition: &str, now: i64) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "check_macro",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let plan = crate::macro_plan::parse_definition(definition).map_err(|e| e.0)?;
+        self.log(
+            now,
+            "check_macro",
+            format!(
+                "validated macro: {} step(s), submits={}",
+                plan.steps.len(),
+                plan.submits_command
+            ),
+            true,
+            "read-only",
+        );
+        let mut summary = plan.summary();
+        for warning in &plan.warnings {
+            summary.push_str("; warning: ");
+            summary.push_str(warning);
+        }
+        Ok(summary)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -718,7 +816,10 @@ impl AgentApi {
             info("search_tab", "Search a tab's scrollback and screen (audited, bounded hits)", output_allowed, false, output_reason),
             info("plan_drop_quote", "Quote dropped/pasted items for a shell dialect (planner, no insertion)", p.can_read, false, read_reason.clone()),
             info("check_env", "Validate dotenv text, redacted pairs only (planner)", p.can_read, false, read_reason.clone()),
-            info("describe_graphics", "Describe a sixel/kitty payload and caps verdict (planner, no rendering)", p.can_read, false, read_reason),
+            info("describe_graphics", "Describe a sixel/kitty payload and caps verdict (planner, no rendering)", p.can_read, false, read_reason.clone()),
+            info("plan_mode_query", "Answer a DECRQM mode query against power-on state (planner)", p.can_read, false, read_reason.clone()),
+            info("describe_window_op", "Classify an XTWINOPS request and default-policy verdict (planner)", p.can_read, false, read_reason.clone()),
+            info("check_macro", "Validate a macro definition, content-free summary only (planner, no typing)", p.can_read, false, read_reason),
             // requires_confirmation is only meaningful on an
             // allowed verb; a denied verb reports false.
             info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
@@ -1509,6 +1610,56 @@ mod tests {
         let actions = api.actions();
         for name in ["plan_drop_quote", "check_env", "describe_graphics"] {
             assert!(actions.iter().find(|a| a.name == name).unwrap().allowed);
+        }
+    }
+
+    #[test]
+    fn leap8_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_200;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let modes = api.plan_mode_query("\u{1b}[?2026;2004$p", now).unwrap();
+        assert!(modes.contains("synchronized output: reset"), "{modes}");
+        assert!(modes.contains("bracketed paste: reset"), "{modes}");
+        assert!(api.plan_mode_query("not a query", now).is_err());
+
+        let resize = api.describe_window_op("\u{1b}[8;40;120t", now).unwrap();
+        assert!(resize.contains("denied"), "{resize}");
+        let report = api.describe_window_op("\u{1b}[18t", now).unwrap();
+        assert!(report.contains("reply"), "{report}");
+        let title = api.describe_window_op("\u{1b}[21t", now).unwrap();
+        assert!(title.contains("denied"), "{title}");
+
+        let macro_summary = api
+            .check_macro(
+                "rebuild on Ctrl+Alt+B: text \"cargo build\"; key Enter",
+                now,
+            )
+            .unwrap();
+        assert!(macro_summary.contains("rebuild"), "{macro_summary}");
+        assert!(macro_summary.contains("submits"), "{macro_summary}");
+        assert!(!macro_summary.contains("cargo"), "{macro_summary}");
+        // Secret-bearing macro text is refused and never echoed.
+        let refused = api.check_macro("leak: text \"export API_KEY=hunter2\"", now);
+        assert!(refused.is_err());
+        assert!(!format!("{refused:?}").contains("hunter2"));
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("hunter2") && !e.detail.contains("cargo")));
+
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.plan_mode_query("\u{1b}[?7$p", now).is_err());
+        assert!(denied.describe_window_op("\u{1b}[18t", now).is_err());
+        assert!(denied.check_macro("m: text \"x\"", now).is_err());
+        let actions = api.actions();
+        for name in ["plan_mode_query", "describe_window_op", "check_macro"] {
+            assert!(
+                actions.iter().find(|a| a.name == name).unwrap().allowed,
+                "{name}"
+            );
         }
     }
 
