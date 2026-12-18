@@ -82,6 +82,7 @@ crabby-installer --preflight
 crabby-installer --probe-disks [--json]
 crabby-installer --probe-requirements
 crabby-installer --probe-hardware
+crabby-installer --sandbox-image IMG --sandbox-digest HEX
 crabby-installer --demo|--probed   (wizard data source; GUI default probed)
 crabby-installer --step partitions --theme glass --render out.png
 crabby-installer --first-boot --fb-step appearance --render out.png
@@ -237,7 +238,7 @@ Light/Dark/Glass for partitions and Light for every step:
 
 ## Tests
 
-- `cargo test -p crabby-installer` — 69 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts, probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback), per-partition size/mounted-fs/by-label/by-uuid identity + fs magic fixtures (ext4/ext2-3/vfat/ntfs/LUKS/swap/iso9660, truncation-safe)
+- `cargo test -p crabby-installer` — 76 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts, probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback), per-partition size/mounted-fs/by-label/by-uuid identity + fs magic fixtures (ext4/ext2-3/vfat/ntfs/LUKS/swap/iso9660, truncation-safe), sandbox executor (image-only deterministic layout metadata; device/symlink/virtual-path/system-dir/mounted/too-small/digest-mismatch refusals, refusal writes nothing)
   and install lock, boot-medium/small-disk refusal, layout sums,
   alongside/manual rules, user/password rules, erase
   acknowledgement, Calamares-shaped plan + password non-leak,
@@ -257,7 +258,14 @@ Light/Dark/Glass for partitions and Light for every step:
 ## Gates before a real install
 
 1. Privileged helper design (polkit-style split: GUI unprivileged,
-   helper executes a signed-off plan; no shell string building).
+   helper executes a signed-off plan; no shell string building):
+   design written in `docs/DISTRO_HELPER.md` (authorisation,
+   IPC surface, helper-side plan validation + target re-probing,
+   audit log) and the file-backed-image sandbox executor landed
+   (`sandbox.rs`, `--sandbox-image`; inert layout metadata into
+   a regular file only). The helper itself is **not implemented
+   or shipped**; this gate stays open until it exists and is
+   reviewed.
 2. Real disk probing replacing demo disks: read-only probe
    landed (`probe.rs`, `--probe-disks`/`--probe-requirements`:
    /proc/mounts + /sys/block classification with boot-medium/

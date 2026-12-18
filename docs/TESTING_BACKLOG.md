@@ -942,3 +942,33 @@ app, the testing still owed before the app can be called done.
 - [ ] Calculator Leap-3 agent wiring: catalog 449 pins updated
       by chief; bus-reachability test for
       calculator.factor/anova/quadratic at integration batch
+
+## Leap 6 distro / installer (2026-12-17, glint)
+- [x] Read-only probing landed + tested (#286): disk
+      classification refusals (boot medium, running root,
+      mounted, virtual, unknown size), requirements checks,
+      PCI driver inventory, per-partition identity fixtures;
+      wizard wiring with refused-target blocking and labelled
+      demo fallback; partitions Light/Dark/Glass shots indexed
+- [x] Helper design doc (`docs/DISTRO_HELPER.md`) + sandbox
+      executor refusal/success tests (76 lib + 5 e2e installer
+      tests, `validate-distro.sh` OK); sandbox is image-file
+      only, inert metadata, no device/mount/format
+- [ ] QEMU install harness (gate 3): install plan -> virtual
+      disk -> boot installed system -> first-boot wizard runs
+      once; needs qemu + built ISO (local VM has no qemu)
+- [ ] Persistence: green three-boot QEMU run against a built
+      ISO, then LUKS variant (wrong-passphrase refusal;
+      `--luks` currently refuses), then real USB proof
+- [ ] Privileged helper implementation (gate 1): polkit
+      policy, IPC, helper-side re-probing/validation, audit
+      log, security review; `execute_real` stays refused
+      until gates 1/3/5 pass
+- [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
+      dual-boot alongside shrink vs real Windows partition,
+      Secure Boot story, driver/firmware verdicts on real
+      PCI hardware (current evidence is VM + fixtures only)
+- [ ] Update channel design + proof (gate 6): Debian +
+      Crabby repo; signing/spending need Roshan
+- [ ] Screen-reader/keyboard pass over installer wizard steps
+      with probed (non-demo) data states
