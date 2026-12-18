@@ -24,16 +24,20 @@
 //! links exactly like a rename.
 //!
 //! There is deliberately no purge or empty-trash verb (trash
-//! and restore only, like the file agent API), no notebook
-//! deletion, and no attachment or import verbs: those touch
-//! the filesystem and stay user-only. `export_notes` returns
+//! and restore only, like the file agent API) and no
+//! attachment or import verbs: those touch the filesystem and
+//! stay user-only. Notebook deletion is a confirmed control
+//! verb because it never deletes notes (they become Unfiled). `export_notes` returns
 //! a bounded in-band export (bodies included, so it needs
 //! `can_read_sensitive` and is audited); it writes no files. Updating a trashed
 //! note is refused so an agent cannot quietly rewrite what the
 //! user threw away. Library facade only, not a network service
 //! or MCP endpoint; see README.
 
-use crate::model::{Id, Note, NoteRevision, Notebook, RevisionDiff, Store, View};
+use crate::model::{
+    Id, LibraryStats, Note, NoteRevision, NoteTemplate, Notebook, RevisionDiff, Store,
+    TagChangeReport, View,
+};
 use crate::search::SearchIndex;
 
 /// Cap on rows returned by one read, so a single call cannot
@@ -87,6 +91,7 @@ pub struct RevisionSummary {
     pub label: Option<String>,
     pub pinned: bool,
     pub word_count: usize,
+    pub attachment_count: usize,
 }
 
 pub struct AgentApi {
@@ -204,14 +209,7 @@ impl AgentApi {
         // attachment presence) are not metadata: without the
         // sensitive grant they must not become a body oracle,
         // in either polarity.
-        let body_filter = |f: &crate::search::FieldFilter| {
-            matches!(
-                f,
-                crate::search::FieldFilter::HasAttachment
-                    | crate::search::FieldFilter::HasChecklist
-                    | crate::search::FieldFilter::HasLink
-            )
-        };
+        let body_filter = |f: &crate::search::FieldFilter| f.is_body_derived();
         if parsed.field_filters.iter().any(body_filter)
             || parsed.excluded_field_filters.iter().any(body_filter)
         {
@@ -223,17 +221,22 @@ impl AgentApi {
             .into_iter()
             .chain(self.store.list(&View::Archived))
             .filter(|n| {
-                let field_ok = |f: &crate::search::FieldFilter| {
-                    f.matches(
-                        n.pinned,
-                        n.archived,
-                        n.notebook_id,
-                        !n.attachments.is_empty(),
-                        n.checklist_progress().1 > 0,
-                        !crate::links::parse_wiki_links(&n.body).is_empty(),
-                        n.updated_at,
-                    )
+                // Body-derived filters were refused above, so
+                // the body-derived context fields stay at their
+                // defaults here and are never judged.
+                let ctx = crate::search::FilterContext {
+                    pinned: n.pinned,
+                    archived: n.archived,
+                    notebook_id: n.notebook_id,
+                    notebook_name: n
+                        .notebook_id
+                        .and_then(|id| self.store.notebook(id))
+                        .map(|nb| nb.name.as_str()),
+                    created_at: n.created_at,
+                    updated_at: n.updated_at,
+                    ..Default::default()
                 };
+                let field_ok = |f: &crate::search::FieldFilter| f.matches(&ctx);
                 parsed.field_filters.iter().all(&field_ok)
                     && !parsed.excluded_field_filters.iter().any(&field_ok)
             })
@@ -532,6 +535,69 @@ impl AgentApi {
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),
+            ),
+            info(
+                "list_tags",
+                "List tags with live note counts",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "library_stats",
+                "Library health counts (word/checklist totals only with the body grant)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "list_templates",
+                "List built-in note templates",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "rename_tag",
+                "Rename a tag on every note (merges onto an existing tag)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "delete_tag",
+                "Remove a tag from every note (notes are kept)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "delete_notebook",
+                "Delete a notebook; its notes become Unfiled, never deleted",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "move_note",
+                "Move a note to a notebook (or Unfiled)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "duplicate_note",
+                "Duplicate a note (clean revision history)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "create_from_template",
+                "Create a note from a built-in template",
+                p.can_control,
+                p.require_confirmation,
+                control_reason,
             ),
             info(
                 "purge_note",
@@ -858,7 +924,7 @@ impl AgentApi {
             "create_notebook",
             format!("notebook {id} {name:?} created"),
             true,
-            "notebook deletion is user-only in the GUI",
+            "delete the notebook (notes unfile) to undo",
         );
         Ok(id)
     }
@@ -920,6 +986,7 @@ impl AgentApi {
                 label: r.label.clone(),
                 pinned: r.pinned,
                 word_count: r.word_count(),
+                attachment_count: r.attachments.len(),
             })
             .collect())
     }
@@ -1245,6 +1312,258 @@ impl AgentApi {
             );
             Err(format!("no revision {revision_id} on note {note_id}"))
         }
+    }
+
+    /// Tags with live-note counts (same counts as the sidebar).
+    pub fn list_tags(&self) -> Result<Vec<(String, usize)>, String> {
+        self.read_gate()?;
+        Ok(self
+            .store
+            .tag_counts()
+            .into_iter()
+            .take(MAX_RESULTS)
+            .collect())
+    }
+
+    /// Library health counts. Word/checklist/attachment totals
+    /// are body-derived aggregates: without the sensitive grant
+    /// they are zeroed rather than leaked, and broken-link /
+    /// orphan counts (which judge body link targets) likewise.
+    pub fn library_stats(&self) -> Result<(LibraryStats, usize, usize), String> {
+        self.read_gate()?;
+        let mut stats = self.store.stats();
+        let (broken, orphans) = if self.permissions.can_read_sensitive {
+            (
+                crate::links::broken_links(&self.store).len(),
+                crate::links::orphan_notes(&self.store).len(),
+            )
+        } else {
+            stats.words = 0;
+            stats.checklist_done = 0;
+            stats.checklist_total = 0;
+            stats.attachments = 0;
+            stats.attachment_bytes = 0;
+            (0, 0)
+        };
+        Ok((stats, broken, orphans))
+    }
+
+    pub fn list_templates(&self) -> Result<Vec<NoteTemplate>, String> {
+        self.read_gate()?;
+        Ok(NoteTemplate::all().to_vec())
+    }
+
+    pub fn rename_tag(
+        &mut self,
+        old: &str,
+        new: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TagChangeReport, String> {
+        self.gate("rename_tag", confirmed, now)?;
+        let report = self.store.rename_tag(old, new, now);
+        let ok = report.notes_changed > 0;
+        self.log(
+            now,
+            "rename_tag",
+            format!(
+                "tag {old:?} -> {new:?}: {} notes changed, {} merged",
+                report.notes_changed, report.merged
+            ),
+            ok,
+            if report.merged == 0 {
+                "rename it back to undo"
+            } else {
+                "merged notes cannot be un-merged automatically"
+            },
+        );
+        if ok {
+            Ok(report)
+        } else {
+            Err(format!("no notes carry tag {old:?} (or rename is a no-op)"))
+        }
+    }
+
+    pub fn delete_tag(
+        &mut self,
+        tag: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TagChangeReport, String> {
+        self.gate("delete_tag", confirmed, now)?;
+        let report = self.store.delete_tag(tag, now);
+        let ok = report.notes_changed > 0;
+        self.log(
+            now,
+            "delete_tag",
+            format!("tag {tag:?} removed from {} notes", report.notes_changed),
+            ok,
+            "re-add the tag to the affected notes to undo",
+        );
+        if ok {
+            Ok(report)
+        } else {
+            Err(format!("no notes carry tag {tag:?}"))
+        }
+    }
+
+    /// Delete a notebook; its notes become Unfiled. Returns how
+    /// many notes were unfiled.
+    pub fn delete_notebook(&mut self, id: Id, confirmed: bool, now: i64) -> Result<usize, String> {
+        self.gate("delete_notebook", confirmed, now)?;
+        let name = self.store.notebook(id).map(|n| n.name.clone());
+        let unfiled = self
+            .store
+            .notes
+            .iter()
+            .filter(|n| n.notebook_id == Some(id))
+            .count();
+        if self.store.delete_notebook(id) {
+            self.log(
+                now,
+                "delete_notebook",
+                format!(
+                    "notebook {id} {:?} deleted; {unfiled} notes unfiled",
+                    name.unwrap_or_default()
+                ),
+                true,
+                "recreate the notebook and move notes back to undo",
+            );
+            Ok(unfiled)
+        } else {
+            self.log(
+                now,
+                "delete_notebook",
+                format!("no notebook {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no notebook with id {id}"))
+        }
+    }
+
+    pub fn move_note(
+        &mut self,
+        id: Id,
+        notebook_id: Option<Id>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("move_note", confirmed, now)?;
+        if self.store.note(id).is_some_and(|n| n.trashed) {
+            self.log(
+                now,
+                "move_note",
+                format!("note {id} is trashed"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("note {id} is in Trash; restore it first"));
+        }
+        if self.store.set_notebook(id, notebook_id, now) {
+            self.log(
+                now,
+                "move_note",
+                format!(
+                    "note {id} {:?} moved to notebook {notebook_id:?}",
+                    self.title_of(id)
+                ),
+                true,
+                "move it back to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "move_note",
+                format!("cannot move note {id} to notebook {notebook_id:?}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("cannot move note {id} to notebook {notebook_id:?}"))
+        }
+    }
+
+    pub fn duplicate_note(&mut self, id: Id, confirmed: bool, now: i64) -> Result<Id, String> {
+        self.gate("duplicate_note", confirmed, now)?;
+        if self.store.note(id).is_some_and(|n| n.trashed) {
+            self.log(
+                now,
+                "duplicate_note",
+                format!("note {id} is trashed"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("note {id} is in Trash; restore it first"));
+        }
+        match self.store.duplicate_note(id, now) {
+            Some(new_id) => {
+                self.log(
+                    now,
+                    "duplicate_note",
+                    format!("note {id} duplicated as {new_id}"),
+                    true,
+                    "trash the duplicate to undo",
+                );
+                Ok(new_id)
+            }
+            None => {
+                self.log(
+                    now,
+                    "duplicate_note",
+                    format!("no note {id}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no note with id {id}"))
+            }
+        }
+    }
+
+    pub fn create_from_template(
+        &mut self,
+        template: &str,
+        notebook_id: Option<Id>,
+        date_label: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Id, String> {
+        self.gate("create_from_template", confirmed, now)?;
+        let Some(template) = NoteTemplate::parse(template) else {
+            self.log(
+                now,
+                "create_from_template",
+                format!("unknown template {template:?}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "unknown template {template:?}; use meeting|daily-journal|project|reading"
+            ));
+        };
+        if let Some(nb) = notebook_id {
+            if self.store.notebook(nb).is_none() {
+                self.log(
+                    now,
+                    "create_from_template",
+                    format!("no notebook {nb}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("no notebook with id {nb}"));
+            }
+        }
+        let id = self
+            .store
+            .create_from_template(template, notebook_id, date_label, now);
+        self.log(
+            now,
+            "create_from_template",
+            format!("note {id} created from template {}", template.id()),
+            true,
+            "trash the created note to undo",
+        );
+        Ok(id)
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
@@ -1676,5 +1995,137 @@ mod tests {
         api.permissions.can_control = false;
         assert!(api.snapshot_revision(id, None, true, now).is_err());
         assert!(api.restore_revision(id, rev, true, now).is_err());
+    }
+    #[test]
+    fn leap2_organize_verbs_gated_audited_and_stats_privacy() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_sensitive: false,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut store = Store::new();
+        let nb = store.create_notebook("Work", 1);
+        let a = store.create_note("Plan", "secret body words here", Some(nb), 100);
+        store.add_tag(a, "wip", 100);
+        let mut api = AgentApi::new(store, perms);
+        let now = 1_000;
+        // Stats: counts visible, body-derived totals withheld.
+        let (stats, broken, _) = api.library_stats().unwrap();
+        assert_eq!(stats.live, 1);
+        assert_eq!(stats.words, 0, "word total needs the body grant");
+        assert_eq!(broken, 0);
+        api.permissions.can_read_sensitive = true;
+        let (stats, _, _) = api.library_stats().unwrap();
+        assert!(stats.words > 0);
+        api.permissions.can_read_sensitive = false;
+        assert_eq!(api.list_tags().unwrap(), vec![("wip".to_string(), 1)]);
+        assert_eq!(api.list_templates().unwrap().len(), 4);
+        // Confirmation gate applies to every new control verb.
+        assert!(api.rename_tag("wip", "done", false, now).is_err());
+        assert!(api.delete_tag("wip", false, now).is_err());
+        assert!(api.delete_notebook(nb, false, now).is_err());
+        assert!(api.move_note(a, None, false, now).is_err());
+        assert!(api.duplicate_note(a, false, now).is_err());
+        assert!(api
+            .create_from_template("meeting", None, "2026-12-17", false, now)
+            .is_err());
+        // Happy paths.
+        assert_eq!(
+            api.rename_tag("wip", "done", true, now)
+                .unwrap()
+                .notes_changed,
+            1
+        );
+        assert!(
+            api.rename_tag("wip", "done", true, now).is_err(),
+            "gone now"
+        );
+        let templated = api
+            .create_from_template("meeting", Some(nb), "2026-12-17", true, now)
+            .unwrap();
+        assert!(api
+            .store
+            .note(templated)
+            .unwrap()
+            .title
+            .contains("2026-12-17"));
+        assert!(api
+            .create_from_template("bogus", None, "", true, now)
+            .is_err());
+        assert!(api
+            .create_from_template("meeting", Some(999_999), "", true, now)
+            .is_err());
+        let dup = api.duplicate_note(a, true, now).unwrap();
+        assert_ne!(dup, a);
+        api.move_note(a, None, true, now).unwrap();
+        assert_eq!(api.store.note(a).unwrap().notebook_id, None);
+        assert!(api.move_note(a, Some(999_999), true, now).is_err());
+        // Deleting the notebook unfiles, never deletes notes.
+        let unfiled = api.delete_notebook(nb, true, now).unwrap();
+        assert!(unfiled >= 1);
+        assert!(api.store.note(templated).is_some());
+        assert_eq!(api.store.note(templated).unwrap().notebook_id, None);
+        assert!(api.delete_notebook(nb, true, now).is_err());
+        assert_eq!(
+            api.delete_tag("done", true, now).unwrap().notes_changed,
+            2,
+            "original + duplicate both carry it"
+        );
+        // Trashed notes refuse move/duplicate.
+        api.trash_note(a, true, now).unwrap();
+        assert!(api.move_note(a, None, true, now).is_err());
+        assert!(api.duplicate_note(a, true, now).is_err());
+        // Every attempt audited; catalog lists the new verbs.
+        let names: Vec<&str> = api.actions().iter().map(|x| x.name).collect();
+        for verb in [
+            "list_tags",
+            "library_stats",
+            "list_templates",
+            "rename_tag",
+            "delete_tag",
+            "delete_notebook",
+            "move_note",
+            "duplicate_note",
+            "create_from_template",
+        ] {
+            assert!(names.contains(&verb), "catalog has {verb}");
+            assert!(
+                api.audit().iter().any(|e| e.action == verb)
+                    || verb.starts_with("list")
+                    || verb == "library_stats"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_search_new_filters_stay_off_bodies() {
+        let mut store = Store::new();
+        let nb = store.create_notebook("My Work", 1);
+        let a = store.create_note(
+            "Plan",
+            "many secret body words in here",
+            Some(nb),
+            1_700_000_000,
+        );
+        store.add_attachment(a, "x.png", 1, None, "attachments/x.png", 1_700_000_000);
+        let mut api = AgentApi::new(store, AgentPermissions::default());
+        let now = 1_700_000_100;
+        // Metadata filters work without the body grant...
+        assert_eq!(api.search_notes("notebook:my-work", now).unwrap().len(), 1);
+        assert_eq!(
+            api.search_notes("created-after:2023-01-01", now)
+                .unwrap()
+                .len(),
+            1
+        );
+        // ...body-derived ones cannot probe in either polarity.
+        assert!(api.search_notes("words:>2", now).unwrap().is_empty());
+        assert!(api.search_notes("plan -words:>2", now).unwrap().is_empty());
+        assert!(api.search_notes("has:image", now).unwrap().is_empty());
+        assert!(api
+            .search_notes("has:incomplete-checklist", now)
+            .unwrap()
+            .is_empty());
     }
 }

@@ -8,10 +8,18 @@
 //! (in order) in the title or body, and a leading `-` excludes a
 //! term, phrase or tag (`-draft`, `-"rough draft"`, `-#wip`).
 //! Field filters: `is:pinned`, `is:archived`, `is:unfiled`,
-//! `has:attachment`, `has:checklist`, `has:link`,
+//! `has:attachment`, `has:image`, `has:checklist`,
+//! `has:incomplete-checklist`, `has:link`,
 //! `before:YYYY-MM-DD` / `after:YYYY-MM-DD` (on `updated_at`,
 //! UTC day boundaries; `after:` is inclusive of that day,
-//! `before:` exclusive), each negatable with `-`.
+//! `before:` exclusive), `created-before:` / `created-after:`
+//! (same, on `created_at`), `notebook:<name-or-id>` (name is
+//! matched case-insensitively with spaces as `-`, so
+//! `notebook:my-work` finds "My Work"), `tag:<tag>` (alias of
+//! `#tag`), and `words:>N` / `words:>=N` / `words:<N` /
+//! `words:<=N` / `words:=N` on the body word count, each
+//! negatable with `-`. Unknown `key:value` tokens degrade to
+//! plain terms, never to a guessed filter.
 //! An unterminated quote treats the rest of the query as the
 //! phrase. Ranking weights title hits highest, then tags, then
 //! body, with pinned and recently-updated notes breaking ties.
@@ -53,9 +61,14 @@ struct Meta {
     archived: bool,
     notebook_id: Option<Id>,
     has_attachment: bool,
+    has_image: bool,
     has_checklist: bool,
+    has_incomplete_checklist: bool,
     has_link: bool,
+    created_at: i64,
     updated_at: i64,
+    word_count: usize,
+    notebook_name: Option<String>,
     body_plain: String,
     tags: Vec<String>,
     /// Token streams kept for phrase (adjacency) matching.
@@ -78,41 +91,113 @@ pub struct ParsedQuery {
     pub excluded_field_filters: Vec<FieldFilter>,
 }
 
-/// A structured `is:`/`has:`/`before:`/`after:` filter.
+/// Word-count comparison for `words:>N` style filters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordCmp {
+    Gt(usize),
+    Ge(usize),
+    Lt(usize),
+    Le(usize),
+    Eq(usize),
+}
+
+/// A structured field filter (`is:`/`has:`/dates/`notebook:`/
+/// `words:`; see module docs).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldFilter {
     Pinned,
     Archived,
     Unfiled,
     HasAttachment,
+    HasImage,
     HasChecklist,
+    HasIncompleteChecklist,
     HasLink,
     /// `updated_at` before this Unix second (UTC day start).
     Before(i64),
     /// `updated_at` at/after this Unix second (UTC day start).
     After(i64),
+    CreatedBefore(i64),
+    CreatedAfter(i64),
+    /// Notebook name (normalised: lowercase, spaces as `-`) or
+    /// the notebook's numeric id as text.
+    Notebook(String),
+    Words(WordCmp),
 }
 
 impl FieldFilter {
-    pub fn matches(
-        &self,
-        pinned: bool,
-        archived: bool,
-        notebook_id: Option<Id>,
-        has_attachment: bool,
-        has_checklist: bool,
-        has_link: bool,
-        updated_at: i64,
-    ) -> bool {
+    /// True when judging this filter needs body/attachment
+    /// contents, so a metadata-only caller must not use it as
+    /// an oracle in either polarity.
+    pub fn is_body_derived(&self) -> bool {
+        matches!(
+            self,
+            FieldFilter::HasAttachment
+                | FieldFilter::HasImage
+                | FieldFilter::HasChecklist
+                | FieldFilter::HasIncompleteChecklist
+                | FieldFilter::HasLink
+                | FieldFilter::Words(_)
+        )
+    }
+}
+
+/// Everything a field filter can judge about one note. Shared
+/// by the index and the agent facade's metadata-only search so
+/// both speak exactly the same filter language.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FilterContext<'a> {
+    pub pinned: bool,
+    pub archived: bool,
+    pub notebook_id: Option<Id>,
+    pub notebook_name: Option<&'a str>,
+    pub has_attachment: bool,
+    pub has_image: bool,
+    pub has_checklist: bool,
+    pub has_incomplete_checklist: bool,
+    pub has_link: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub word_count: usize,
+}
+
+/// Normalise a notebook name for `notebook:` matching.
+pub fn normalize_notebook_name(name: &str) -> String {
+    name.trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+impl FieldFilter {
+    pub fn matches(&self, ctx: &FilterContext) -> bool {
         match self {
-            FieldFilter::Pinned => pinned,
-            FieldFilter::Archived => archived,
-            FieldFilter::Unfiled => notebook_id.is_none(),
-            FieldFilter::HasAttachment => has_attachment,
-            FieldFilter::HasChecklist => has_checklist,
-            FieldFilter::HasLink => has_link,
-            FieldFilter::Before(t) => updated_at < *t,
-            FieldFilter::After(t) => updated_at >= *t,
+            FieldFilter::Pinned => ctx.pinned,
+            FieldFilter::Archived => ctx.archived,
+            FieldFilter::Unfiled => ctx.notebook_id.is_none(),
+            FieldFilter::HasAttachment => ctx.has_attachment,
+            FieldFilter::HasImage => ctx.has_image,
+            FieldFilter::HasChecklist => ctx.has_checklist,
+            FieldFilter::HasIncompleteChecklist => ctx.has_incomplete_checklist,
+            FieldFilter::HasLink => ctx.has_link,
+            FieldFilter::Before(t) => ctx.updated_at < *t,
+            FieldFilter::After(t) => ctx.updated_at >= *t,
+            FieldFilter::CreatedBefore(t) => ctx.created_at < *t,
+            FieldFilter::CreatedAfter(t) => ctx.created_at >= *t,
+            FieldFilter::Notebook(want) => {
+                ctx.notebook_id.is_some_and(|id| id.to_string() == *want)
+                    || ctx
+                        .notebook_name
+                        .is_some_and(|name| normalize_notebook_name(name) == *want)
+            }
+            FieldFilter::Words(cmp) => match cmp {
+                WordCmp::Gt(n) => ctx.word_count > *n,
+                WordCmp::Ge(n) => ctx.word_count >= *n,
+                WordCmp::Lt(n) => ctx.word_count < *n,
+                WordCmp::Le(n) => ctx.word_count <= *n,
+                WordCmp::Eq(n) => ctx.word_count == *n,
+            },
         }
     }
 }
@@ -154,18 +239,48 @@ fn parse_day(s: &str) -> Option<i64> {
 
 fn parse_field_filter(raw: &str) -> Option<FieldFilter> {
     let (key, value) = raw.split_once(':')?;
-    match (
-        key.to_ascii_lowercase().as_str(),
-        value.to_ascii_lowercase().as_str(),
-    ) {
+    let key = key.to_ascii_lowercase();
+    let value_lc = value.to_ascii_lowercase();
+    match (key.as_str(), value_lc.as_str()) {
         ("is", "pinned") => Some(FieldFilter::Pinned),
         ("is", "archived") => Some(FieldFilter::Archived),
         ("is", "unfiled") => Some(FieldFilter::Unfiled),
         ("has", "attachment") => Some(FieldFilter::HasAttachment),
+        ("has", "image") => Some(FieldFilter::HasImage),
         ("has", "checklist") => Some(FieldFilter::HasChecklist),
+        ("has", "incomplete-checklist") => Some(FieldFilter::HasIncompleteChecklist),
         ("has", "link") => Some(FieldFilter::HasLink),
         ("before", v) => parse_day(v).map(FieldFilter::Before),
         ("after", v) => parse_day(v).map(FieldFilter::After),
+        ("created-before", v) => parse_day(v).map(FieldFilter::CreatedBefore),
+        ("created-after", v) => parse_day(v).map(FieldFilter::CreatedAfter),
+        ("notebook", v) if !v.is_empty() => Some(FieldFilter::Notebook(v.to_string())),
+        ("words", v) => {
+            let (cmp, digits): (fn(usize) -> WordCmp, &str) = if let Some(d) = v.strip_prefix(">=")
+            {
+                (WordCmp::Ge, d)
+            } else if let Some(d) = v.strip_prefix("<=") {
+                (WordCmp::Le, d)
+            } else if let Some(d) = v.strip_prefix('>') {
+                (WordCmp::Gt, d)
+            } else if let Some(d) = v.strip_prefix('<') {
+                (WordCmp::Lt, d)
+            } else if let Some(d) = v.strip_prefix('=') {
+                (WordCmp::Eq, d)
+            } else {
+                return None;
+            };
+            // Bounded, digits only: words:>999999999999 is a
+            // plain term, not an overflow trap.
+            if digits.is_empty() || digits.len() > 9 || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            digits
+                .parse::<usize>()
+                .ok()
+                .map(|n| FieldFilter::Words(cmp(n)))
+        }
         _ => None,
     }
 }
@@ -235,6 +350,17 @@ pub fn parse_query(query: &str) -> ParsedQuery {
                         parsed.tag_filters.push(tag);
                     }
                 }
+            } else if let Some(tag) = raw
+                .split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("tag"))
+                .map(|(_, v)| crate::model::normalize_tag(v))
+                .filter(|t| !t.is_empty())
+            {
+                if excluded {
+                    parsed.excluded_tags.push(tag);
+                } else {
+                    parsed.tag_filters.push(tag);
+                }
             } else if let Some(filter) = parse_field_filter(&raw) {
                 if excluded {
                     parsed.excluded_field_filters.push(filter);
@@ -286,6 +412,14 @@ impl SearchIndex {
         let mut index = Self::default();
         for note in &store.notes {
             index.upsert(note);
+            // upsert alone cannot know the notebook's name;
+            // build fills it so notebook:<name> filters work.
+            if let (Some(meta), Some(nb)) = (
+                index.meta.get_mut(&note.id),
+                note.notebook_id.and_then(|id| store.notebook(id)),
+            ) {
+                meta.notebook_name = Some(nb.name.clone());
+            }
         }
         index
     }
@@ -332,9 +466,17 @@ impl SearchIndex {
                 archived: note.archived,
                 notebook_id: note.notebook_id,
                 has_attachment: !note.attachments.is_empty(),
+                has_image: note.attachments.iter().any(|a| a.is_image()),
                 has_checklist: note.checklist_progress().1 > 0,
+                has_incomplete_checklist: {
+                    let (done, total) = note.checklist_progress();
+                    total > 0 && done < total
+                },
                 has_link: !crate::links::parse_wiki_links(&note.body).is_empty(),
+                created_at: note.created_at,
                 updated_at: note.updated_at,
+                word_count: note.word_count(),
+                notebook_name: None,
                 body_plain,
                 tags: note.tags.clone(),
                 title_tokens,
@@ -435,17 +577,21 @@ impl SearchIndex {
                 if parsed.excluded_tags.iter().any(|t| meta.tags.contains(t)) {
                     return None;
                 }
-                let field_ok = |f: &FieldFilter| {
-                    f.matches(
-                        meta.pinned,
-                        meta.archived,
-                        meta.notebook_id,
-                        meta.has_attachment,
-                        meta.has_checklist,
-                        meta.has_link,
-                        meta.updated_at,
-                    )
+                let ctx = FilterContext {
+                    pinned: meta.pinned,
+                    archived: meta.archived,
+                    notebook_id: meta.notebook_id,
+                    notebook_name: meta.notebook_name.as_deref(),
+                    has_attachment: meta.has_attachment,
+                    has_image: meta.has_image,
+                    has_checklist: meta.has_checklist,
+                    has_incomplete_checklist: meta.has_incomplete_checklist,
+                    has_link: meta.has_link,
+                    created_at: meta.created_at,
+                    updated_at: meta.updated_at,
+                    word_count: meta.word_count,
                 };
+                let field_ok = |f: &FieldFilter| f.matches(&ctx);
                 if !parsed.field_filters.iter().all(&field_ok)
                     || parsed.excluded_field_filters.iter().any(&field_ok)
                 {
@@ -695,5 +841,91 @@ mod tests {
         assert!(parse_query("before:2023-02-31").field_filters.is_empty());
         assert!(parse_query("before:2023-2-3").field_filters.is_empty());
         assert!(!parse_query("after:2024-02-29").field_filters.is_empty());
+    }
+    #[test]
+    fn leap2_field_filters() {
+        let mut s = Store::new();
+        let nb = s.create_notebook("My Work", 1);
+        let a = s.create_note(
+            "Plan",
+            "- [ ] ship it\n- [x] draft\nseveral more words here now",
+            Some(nb),
+            1_700_000_000,
+        );
+        s.add_attachment(
+            a,
+            "shot.png",
+            3,
+            None,
+            "attachments/shot.png",
+            1_700_000_000,
+        );
+        s.add_tag(a, "release", 1_700_000_000);
+        let b = s.create_note("Tiny", "hi", None, 1_800_000_000);
+        s.set_body(b, "hi there", 1_800_100_000);
+        let idx = SearchIndex::build(&s);
+        let ids = |q: &str| idx.search(q).iter().map(|h| h.note_id).collect::<Vec<_>>();
+        assert_eq!(ids("notebook:my-work"), vec![a]);
+        assert_eq!(ids(&format!("notebook:{nb}")), vec![a]);
+        assert_eq!(ids("-notebook:my-work"), vec![b]);
+        assert_eq!(ids("tag:release"), vec![a]);
+        assert_eq!(ids("-tag:release"), vec![b]);
+        assert_eq!(ids("has:image"), vec![a]);
+        assert_eq!(ids("has:incomplete-checklist"), vec![a]);
+        assert_eq!(ids("words:>5"), vec![a]);
+        assert_eq!(ids("words:<=2"), vec![b]);
+        assert_eq!(ids("words:=2"), vec![b]);
+        assert_eq!(ids("created-before:2024-01-01"), vec![a]);
+        assert_eq!(ids("created-after:2024-01-01"), vec![b]);
+        // Malformed filters degrade to terms, never guess.
+        for q in [
+            "words:>x",
+            "words:5",
+            "words:>9999999999",
+            "notebook:",
+            "tag:",
+        ] {
+            let parsed = parse_query(q);
+            assert!(parsed.field_filters.is_empty(), "{q}");
+        }
+        assert!(parse_query("words:>5").field_filters[0].is_body_derived());
+        assert!(!parse_query("notebook:my-work").field_filters[0].is_body_derived());
+        assert!(!parse_query("created-after:2024-01-01").field_filters[0].is_body_derived());
+    }
+
+    #[test]
+    fn large_corpus_phrase_exclusion_and_filters() {
+        // Backlog: phrase/exclusion correctness on a large
+        // corpus. Deterministic synthetic vault: every 10th
+        // note carries the adjacent phrase, every 7th the
+        // excluded term, tags cycle over 5 values.
+        let mut s = Store::new();
+        let nb = s.create_notebook("Bulk", 1);
+        for i in 0..2_000i64 {
+            let mut body = format!("common filler words for note {i} alpha beta gamma");
+            if i % 10 == 0 {
+                body.push_str(" the quick brown fox");
+            }
+            if i % 7 == 0 {
+                body.push_str(" draft");
+            }
+            let id = s.create_note(&format!("Note {i}"), &body, Some(nb), 1_700_000_000 + i);
+            s.add_tag(id, &format!("t{}", i % 5), 1_700_000_000 + i);
+        }
+        let idx = SearchIndex::build(&s);
+        assert_eq!(idx.len(), 2_000);
+        assert_eq!(idx.search("common").len(), 2_000);
+        assert_eq!(idx.search(r#""quick brown fox""#).len(), 200);
+        assert_eq!(
+            idx.search(r#""brown quick""#).len(),
+            0,
+            "order matters at scale"
+        );
+        // Phrase minus excluded term: i%10==0 and i%7!=0.
+        let expected = (0..2_000).filter(|i| i % 10 == 0 && i % 7 != 0).count();
+        assert_eq!(idx.search(r#""quick brown" -draft"#).len(), expected);
+        assert_eq!(idx.search("#t3 common").len(), 400);
+        assert_eq!(idx.search("notebook:bulk -#t0 -#t1 -#t2 -#t3").len(), 400);
+        assert_eq!(idx.search("words:>12").len(), 200);
     }
 }
