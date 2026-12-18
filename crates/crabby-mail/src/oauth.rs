@@ -3,7 +3,9 @@
 //!
 //! What is implemented and tested here:
 //! - provider presets (authorization/token endpoints, IMAP/SMTP
-//!   scopes, server hosts),
+//!   scopes, Calendar/CalDAV scopes, server hosts) and scope
+//!   sets ([`ScopeSet`]: mail, calendar, or both — Leap-20
+//!   shared-vault minting for Crabby Calendar),
 //! - PKCE (RFC 7636, S256) verifier/challenge generation from OS
 //!   randomness (`foundation::tls::fill_random`),
 //! - authorization URL construction (loopback redirect,
@@ -46,6 +48,17 @@ pub struct OAuthProvider {
     pub token_endpoint: &'static str,
     /// Scopes for IMAP + SMTP submission.
     pub scopes: &'static [&'static str],
+    /// Scopes for Calendar/CalDAV access, when the provider
+    /// exposes CalDAV over OAuth2 at all. Empty means
+    /// honestly unsupported (never invent a scope string):
+    /// Yahoo's CalDAV scope is not documented well enough to
+    /// ship, so Yahoo calendar minting refuses.
+    pub calendar_scopes: &'static [&'static str],
+    /// CalDAV base URL for OAuth2 Bearer access, when the
+    /// provider has one. Microsoft 365 has no CalDAV endpoint
+    /// (Graph/EWS only), so this is `None` there even though
+    /// calendar scopes exist for a future Graph client.
+    pub caldav_url: Option<&'static str>,
     pub imap_host: &'static str,
     pub smtp_host: &'static str,
     /// Extra authorization parameters (e.g. Google needs
@@ -61,6 +74,9 @@ pub const GOOGLE: OAuthProvider = OAuthProvider {
     authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
     token_endpoint: "https://oauth2.googleapis.com/token",
     scopes: &["https://mail.google.com/"],
+    // Google CalDAV requires the full calendar scope.
+    calendar_scopes: &["https://www.googleapis.com/auth/calendar"],
+    caldav_url: Some("https://apidata.googleusercontent.com/caldav/v2/"),
     imap_host: "imap.gmail.com",
     smtp_host: "smtp.gmail.com",
     extra_auth_params: &[("access_type", "offline"), ("prompt", "consent")],
@@ -77,6 +93,11 @@ pub const MICROSOFT: OAuthProvider = OAuthProvider {
         "https://outlook.office.com/SMTP.Send",
         "offline_access",
     ],
+    calendar_scopes: &[
+        "https://outlook.office.com/Calendars.ReadWrite",
+        "offline_access",
+    ],
+    caldav_url: None,
     imap_host: "outlook.office365.com",
     smtp_host: "smtp.office365.com",
     extra_auth_params: &[],
@@ -89,6 +110,8 @@ pub const YAHOO: OAuthProvider = OAuthProvider {
     authorization_endpoint: "https://api.login.yahoo.com/oauth2/request_auth",
     token_endpoint: "https://api.login.yahoo.com/oauth2/get_token",
     scopes: &["mail-w"],
+    calendar_scopes: &[],
+    caldav_url: Some("https://caldav.calendar.yahoo.com/"),
     imap_host: "imap.mail.yahoo.com",
     smtp_host: "smtp.mail.yahoo.com",
     extra_auth_params: &[],
@@ -99,6 +122,94 @@ pub const PROVIDERS: [OAuthProvider; 3] = [GOOGLE, MICROSOFT, YAHOO];
 
 pub fn provider_by_id(id: &str) -> Option<OAuthProvider> {
     PROVIDERS.iter().find(|p| p.id == id).copied()
+}
+
+/// Which Crabby surface an access token is minted for. One
+/// provider grant can cover both when the authorization
+/// request asked for [`ScopeSet::MailAndCalendar`]; a
+/// mail-only grant cannot be widened by refresh (providers
+/// refuse with `invalid_scope`), which the vault surfaces
+/// as "sign in again granting calendar access" instead of
+/// retrying or silently using the mail token for CalDAV.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScopeSet {
+    #[default]
+    Mail,
+    Calendar,
+    MailAndCalendar,
+}
+
+impl ScopeSet {
+    pub fn label(self) -> &'static str {
+        match self {
+            ScopeSet::Mail => "mail",
+            ScopeSet::Calendar => "calendar",
+            ScopeSet::MailAndCalendar => "mail + calendar",
+        }
+    }
+    pub fn includes_calendar(self) -> bool {
+        matches!(self, ScopeSet::Calendar | ScopeSet::MailAndCalendar)
+    }
+}
+
+impl OAuthProvider {
+    /// Scope strings for one surface, de-duplicated, in a
+    /// stable order. `Err` when the provider cannot grant
+    /// that surface (empty calendar scopes), so callers
+    /// refuse honestly instead of minting a mail token and
+    /// hoping CalDAV accepts it.
+    pub fn scopes_for(&self, set: ScopeSet) -> Result<Vec<&'static str>, String> {
+        let mut out: Vec<&'static str> = Vec::new();
+        let mut push_all = |scopes: &'static [&'static str]| {
+            for scope in scopes {
+                if !out.contains(scope) {
+                    out.push(scope);
+                }
+            }
+        };
+        match set {
+            ScopeSet::Mail => push_all(self.scopes),
+            ScopeSet::Calendar => {
+                if self.calendar_scopes.is_empty() {
+                    return Err(format!(
+                        "{} does not expose a documented Calendar/CalDAV OAuth scope; \
+                         calendar token minting is unsupported for this provider",
+                        self.name
+                    ));
+                }
+                push_all(self.calendar_scopes);
+            }
+            ScopeSet::MailAndCalendar => {
+                if self.calendar_scopes.is_empty() {
+                    return Err(format!(
+                        "{} does not expose a documented Calendar/CalDAV OAuth scope; \
+                         a combined mail + calendar grant is unsupported for this provider",
+                        self.name
+                    ));
+                }
+                push_all(self.scopes);
+                push_all(self.calendar_scopes);
+            }
+        }
+        Ok(out)
+    }
+
+    /// True when a granted-scope string (as returned in the
+    /// token response) covers this surface. Empty granted
+    /// scope means the provider did not say (Google omits it
+    /// on refresh): unknown, reported as `None` by callers
+    /// that need certainty — here it counts as not proven.
+    pub fn granted_covers(&self, granted_scope: &str, set: ScopeSet) -> bool {
+        let Ok(wanted) = self.scopes_for(set) else {
+            return false;
+        };
+        let granted: Vec<&str> = granted_scope.split_whitespace().collect();
+        !granted.is_empty()
+            && wanted
+                .iter()
+                .filter(|scope| **scope != "offline_access")
+                .all(|scope| granted.contains(scope))
+    }
 }
 
 /// Guess a provider from an email domain (gmail.com,
@@ -222,7 +333,8 @@ pub fn loopback_redirect_uri(port: u16) -> String {
     format!("http://127.0.0.1:{port}/oauth/callback")
 }
 
-/// Build the authorization URL to open in the system browser.
+/// Build the authorization URL to open in the system browser
+/// (mail scopes; see [`authorization_url_for_scopes`]).
 pub fn authorization_url(
     provider: &OAuthProvider,
     client_id: &str,
@@ -231,11 +343,36 @@ pub fn authorization_url(
     pkce: &Pkce,
     login_hint: Option<&str>,
 ) -> String {
+    authorization_url_for_scopes(
+        provider,
+        ScopeSet::Mail,
+        client_id,
+        redirect_uri,
+        state,
+        pkce,
+        login_hint,
+    )
+    .expect("mail scopes always exist")
+}
+
+/// Authorization URL for one scope set. A combined
+/// mail + calendar grant is what lets the shared vault mint
+/// CalDAV Bearer tokens later without a second sign-in.
+pub fn authorization_url_for_scopes(
+    provider: &OAuthProvider,
+    set: ScopeSet,
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    pkce: &Pkce,
+    login_hint: Option<&str>,
+) -> Result<String, String> {
+    let scopes = provider.scopes_for(set)?;
     let mut params: Vec<(String, String)> = vec![
         ("client_id".into(), client_id.into()),
         ("redirect_uri".into(), redirect_uri.into()),
         ("response_type".into(), "code".into()),
-        ("scope".into(), provider.scopes.join(" ")),
+        ("scope".into(), scopes.join(" ")),
         ("state".into(), state.into()),
         ("code_challenge".into(), pkce.challenge.clone()),
         ("code_challenge_method".into(), "S256".into()),
@@ -253,7 +390,7 @@ pub fn authorization_url(
         .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
         .collect::<Vec<_>>()
         .join("&");
-    format!("{}?{}", provider.authorization_endpoint, query)
+    Ok(format!("{}?{}", provider.authorization_endpoint, query))
 }
 
 /// Parsed loopback redirect callback.
@@ -314,18 +451,34 @@ pub fn token_exchange_body(client_id: &str, code: &str, redirect_uri: &str, pkce
     .join("&")
 }
 
-/// Form body for a refresh-token grant.
+/// Form body for a refresh-token grant (mail scopes).
 pub fn refresh_body(provider: &OAuthProvider, client_id: &str, refresh_token: &str) -> String {
-    [
+    refresh_body_for_scopes(provider, ScopeSet::Mail, client_id, refresh_token)
+        .expect("mail scopes always exist")
+}
+
+/// Refresh body minting an access token for one surface.
+/// The `scope` parameter narrows the original grant; it can
+/// never widen it, so a mail-only grant refreshed for
+/// calendar scopes is refused by the provider
+/// (`invalid_scope`) — see [`is_invalid_scope`].
+pub fn refresh_body_for_scopes(
+    provider: &OAuthProvider,
+    set: ScopeSet,
+    client_id: &str,
+    refresh_token: &str,
+) -> Result<String, String> {
+    let scopes = provider.scopes_for(set)?.join(" ");
+    Ok([
         ("client_id", client_id),
         ("refresh_token", refresh_token),
         ("grant_type", "refresh_token"),
-        ("scope", &provider.scopes.join(" ")),
+        ("scope", &scopes),
     ]
     .iter()
     .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
     .collect::<Vec<_>>()
-    .join("&")
+    .join("&"))
 }
 
 /// Access + refresh tokens with expiry. Debug is redacted;
@@ -454,10 +607,23 @@ pub fn client_id_env_name(provider: &OAuthProvider) -> String {
 }
 
 pub fn client_id_from_env(provider: &OAuthProvider) -> Option<String> {
-    std::env::var(client_id_env_name(provider))
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+    // Shared name first (one registered client for the whole
+    // suite), then the historical mail-specific name.
+    for name in [
+        format!(
+            "CRABBY_OAUTH_CLIENT_ID_{}",
+            provider.id.to_ascii_uppercase()
+        ),
+        client_id_env_name(provider),
+    ] {
+        if let Ok(value) = std::env::var(&name) {
+            let value = value.trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
 /// True when provider sign-in can actually complete for this
@@ -731,18 +897,50 @@ pub fn refresh_tokens(
     tokens: &TokenSet,
     now_unix: i64,
 ) -> Result<TokenSet, String> {
+    refresh_tokens_for_scopes(
+        endpoint,
+        provider,
+        ScopeSet::Mail,
+        client_id,
+        tokens,
+        now_unix,
+    )
+}
+
+/// Mint a fresh access token for one surface from the held
+/// refresh token (the shared-vault Calendar path). The
+/// returned set carries the possibly-rotated refresh token;
+/// callers must persist it back to the keychain or the next
+/// mint may fail on providers that rotate.
+pub fn refresh_tokens_for_scopes(
+    endpoint: &dyn TokenEndpoint,
+    provider: &OAuthProvider,
+    set: ScopeSet,
+    client_id: &str,
+    tokens: &TokenSet,
+    now_unix: i64,
+) -> Result<TokenSet, String> {
     let refresh = tokens
         .refresh_token
         .as_deref()
         .filter(|t| !t.is_empty())
         .ok_or_else(|| "no refresh token held; sign in again".to_string())?;
-    let body = refresh_body(provider, client_id, refresh);
+    let body = refresh_body_for_scopes(provider, set, client_id, refresh)?;
     let json = endpoint.post_form(provider.token_endpoint, &body)?;
     parse_token_response(&json, now_unix, tokens.refresh_token.clone())
 }
 
 pub fn is_invalid_grant(error: &str) -> bool {
     error.contains("invalid_grant")
+}
+
+/// The grant does not cover the requested scopes (e.g. a
+/// mail-only sign-in refreshed for calendar scopes). The
+/// refresh token itself is still valid for what was
+/// granted; the fix is a fresh sign-in granting the wider
+/// scope set, not clearing the credential.
+pub fn is_invalid_scope(error: &str) -> bool {
+    error.contains("invalid_scope")
 }
 
 /// Revoke a refresh token at the provider, when the provider
@@ -773,6 +971,7 @@ pub fn revoke_token(
 /// URI in the authorization URL is the one actually listening.
 pub struct OAuthFlow {
     pub provider: OAuthProvider,
+    pub scope_set: ScopeSet,
     client_id: String,
     pkce: Pkce,
     state: String,
@@ -781,6 +980,20 @@ pub struct OAuthFlow {
 
 impl OAuthFlow {
     pub fn begin(provider: OAuthProvider, client_id: String) -> Result<OAuthFlow, String> {
+        OAuthFlow::begin_with_scopes(provider, ScopeSet::Mail, client_id)
+    }
+
+    /// Begin a sign-in granting one scope set. The combined
+    /// mail + calendar set is what enables shared-vault
+    /// CalDAV token minting afterwards.
+    pub fn begin_with_scopes(
+        provider: OAuthProvider,
+        scope_set: ScopeSet,
+        client_id: String,
+    ) -> Result<OAuthFlow, String> {
+        // Refuse unsupported surfaces before opening a
+        // browser the user cannot complete.
+        provider.scopes_for(scope_set)?;
         if client_id.trim().is_empty() {
             return Err(
                 "no OAuth client id configured for this provider; provider sign-in \
@@ -790,6 +1003,7 @@ impl OAuthFlow {
         }
         Ok(OAuthFlow {
             provider,
+            scope_set,
             client_id,
             pkce: Pkce::generate()?,
             state: generate_state()?,
@@ -798,14 +1012,16 @@ impl OAuthFlow {
     }
 
     pub fn authorization_url(&self, login_hint: Option<&str>) -> String {
-        authorization_url(
+        authorization_url_for_scopes(
             &self.provider,
+            self.scope_set,
             &self.client_id,
             &self.listener.redirect_uri(),
             &self.state,
             &self.pkce,
             login_hint,
         )
+        .expect("scope set validated at begin")
     }
 
     /// Block until the browser redirect lands (or timeout /
@@ -1095,5 +1311,62 @@ mod tests {
             client_id_env_name(&GOOGLE),
             "CRABBY_MAIL_OAUTH_CLIENT_ID_GOOGLE"
         );
+    }
+    #[test]
+    fn scope_sets_mail_calendar_and_combined() {
+        assert_eq!(
+            GOOGLE.scopes_for(ScopeSet::Mail).unwrap(),
+            vec!["https://mail.google.com/"]
+        );
+        assert_eq!(
+            GOOGLE.scopes_for(ScopeSet::Calendar).unwrap(),
+            vec!["https://www.googleapis.com/auth/calendar"]
+        );
+        assert_eq!(
+            GOOGLE.scopes_for(ScopeSet::MailAndCalendar).unwrap().len(),
+            2
+        );
+        // Microsoft: offline_access de-duplicated in combined.
+        let combined = MICROSOFT.scopes_for(ScopeSet::MailAndCalendar).unwrap();
+        assert_eq!(
+            combined.iter().filter(|s| **s == "offline_access").count(),
+            1
+        );
+        assert!(combined.iter().any(|s| s.contains("Calendars.ReadWrite")));
+        // Yahoo calendar minting refuses honestly.
+        assert!(YAHOO.scopes_for(ScopeSet::Calendar).is_err());
+        assert!(YAHOO.scopes_for(ScopeSet::MailAndCalendar).is_err());
+        // CalDAV endpoints: Google yes, Microsoft none (no
+        // CalDAV service), Yahoo yes but no OAuth scope.
+        assert!(GOOGLE.caldav_url.is_some());
+        assert!(MICROSOFT.caldav_url.is_none());
+        // Authorization URL carries exactly the asked scopes.
+        let pkce = Pkce::from_entropy(&[9u8; 32]);
+        let url = authorization_url_for_scopes(
+            &GOOGLE,
+            ScopeSet::MailAndCalendar,
+            "client-123",
+            &loopback_redirect_uri(8765),
+            "state-1",
+            &pkce,
+            None,
+        )
+        .unwrap();
+        assert!(url.contains("mail.google.com"), "{url}");
+        assert!(url.contains("auth%2Fcalendar"), "{url}");
+        // Refresh body for calendar scopes only.
+        let body = refresh_body_for_scopes(&GOOGLE, ScopeSet::Calendar, "client-123", "refresh-1")
+            .unwrap();
+        assert!(body.contains("auth%2Fcalendar"), "{body}");
+        assert!(!body.contains("mail.google.com"), "{body}");
+        assert!(is_invalid_scope("OAuth token error: invalid_scope nope"));
+        assert!(!is_invalid_scope("invalid_grant"));
+        // Granted-scope coverage.
+        assert!(GOOGLE.granted_covers(
+            "https://mail.google.com/ https://www.googleapis.com/auth/calendar",
+            ScopeSet::MailAndCalendar
+        ));
+        assert!(!GOOGLE.granted_covers("https://mail.google.com/", ScopeSet::Calendar));
+        assert!(!GOOGLE.granted_covers("", ScopeSet::Mail));
     }
 }

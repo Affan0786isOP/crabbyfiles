@@ -791,13 +791,20 @@ struct App {
     /// Reminders currently shown in the banner (first is live).
     due_reminders: Vec<ReminderDue>,
     caldav_session: SyncSession,
-    /// Session-only CalDAV password (never persisted).
+    /// Session-only CalDAV password / pasted Bearer token
+    /// (never persisted). Empty in Bearer mode means mint
+    /// from the shared OAuth vault instead.
     caldav_password: String,
+    /// Shared OAuth vault for CalDAV Bearer minting
+    /// (Leap-20); travels to the sync worker and back so
+    /// the cached token and rotation state survive.
+    caldav_oauth_vault: Option<CalendarOAuthVault>,
     sync_rx: Option<
         std::sync::mpsc::Receiver<(
             CalendarStore,
             StoreMeta,
             SyncSession,
+            Option<CalendarOAuthVault>,
             Result<String, String>,
         )>,
     >,
@@ -1256,7 +1263,42 @@ impl App {
             self.status = self.locale.configure_caldav_first.into();
             return;
         }
-        if self.caldav_password.is_empty() {
+        // Bearer with no pasted token: mint from the shared
+        // OAuth vault (Leap-20). The vault is built lazily
+        // from the environment / shared addressing; when
+        // minting is not configured the dialog explains the
+        // two honest options instead of failing mid-sync.
+        let bearer = self
+            .meta
+            .caldav
+            .as_ref()
+            .map(|c| DavAuthMode::parse(&c.auth_mode).secret_is_token())
+            .unwrap_or(false);
+        if bearer && self.caldav_password.is_empty() && self.caldav_oauth_vault.is_none() {
+            let (username, server_url) = self
+                .meta
+                .caldav
+                .as_ref()
+                .map(|c| (c.username.clone(), c.server_url.clone()))
+                .unwrap_or_default();
+            match CalendarOAuthVault::from_env_for(&username, &server_url) {
+                Ok(Some(vault)) => self.caldav_oauth_vault = Some(vault),
+                Ok(None) => {
+                    self.open_caldav();
+                    self.status = "Paste an OAuth access token, or configure shared \
+                                   OAuth minting (CRABBY_OAUTH_CLIENT_ID_<PROVIDER> + \
+                                   CRABBY_CALENDAR_OAUTH_REFRESH_TOKEN) and leave it blank."
+                        .into();
+                    return;
+                }
+                Err(e) => {
+                    self.open_caldav();
+                    self.status = e;
+                    return;
+                }
+            }
+        }
+        if self.caldav_password.is_empty() && self.caldav_oauth_vault.is_none() {
             self.open_caldav();
             self.status = self.locale.enter_caldav_password.into();
             return;
@@ -1265,6 +1307,7 @@ impl App {
         let mut meta = self.meta.clone();
         let mut session = self.caldav_session.clone();
         let password = self.caldav_password.clone();
+        let mut vault = self.caldav_oauth_vault.take();
         let locale = self.locale;
         let (tx, rx) = std::sync::mpsc::channel();
         self.sync_rx = Some(rx);
@@ -1274,25 +1317,38 @@ impl App {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let result = match meta.caldav.as_mut() {
-                Some(caldav_meta) => caldav_sync_once(
-                    &HttpsTransport,
-                    &mut store,
-                    caldav_meta,
-                    &mut session,
-                    &password,
-                    now,
-                )
-                .map(|report| {
-                    let mut summary = report.summary();
-                    if !report.warnings.is_empty() {
-                        summary.push_str(&format!("; {}", report.warnings.join("; ")));
-                    }
-                    summary
-                }),
-                None => Err(locale.caldav_not_configured.into()),
+            // Mint before sync when Bearer has no pasted
+            // token; a pasted token still wins (explicit).
+            let secret = if password.is_empty() {
+                match vault.as_mut() {
+                    Some(vault) => vault.mint(&CalendarHttpsTokenEndpoint, now),
+                    None => Ok(password.clone()),
+                }
+            } else {
+                Ok(password.clone())
             };
-            let _ = tx.send((store, meta, session, result));
+            let result = match secret {
+                Err(e) => Err(e),
+                Ok(secret) => match meta.caldav.as_mut() {
+                    Some(caldav_meta) => caldav_sync_once(
+                        &HttpsTransport,
+                        &mut store,
+                        caldav_meta,
+                        &mut session,
+                        &secret,
+                        now,
+                    )
+                    .map(|report| {
+                        let mut summary = report.summary();
+                        if !report.warnings.is_empty() {
+                            summary.push_str(&format!("; {}", report.warnings.join("; ")));
+                        }
+                        summary
+                    }),
+                    None => Err(locale.caldav_not_configured.into()),
+                },
+            };
+            let _ = tx.send((store, meta, session, vault, result));
         });
     }
 
@@ -1301,11 +1357,12 @@ impl App {
             return false;
         };
         match rx.try_recv() {
-            Ok((store, meta, session, result)) => {
+            Ok((store, meta, session, vault, result)) => {
                 self.sync_rx = None;
                 self.store = store;
                 self.meta = meta;
                 self.caldav_session = session;
+                self.caldav_oauth_vault = vault;
                 self.status = match result {
                     Ok(summary) => summary,
                     Err(e) => self
@@ -5847,7 +5904,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 if form.auth_mode.secret_is_token() {
-                    "HTTPS only. OAuth token is held for this session, never stored."
+                    "HTTPS only. Leave token blank to mint from the shared OAuth sign-in."
                 } else {
                     app.locale.caldav_https_hint
                 },
@@ -5864,12 +5921,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| app.locale.none_paren.into());
             let secret_label = if form.auth_mode.secret_is_token() {
-                "OAuth access token"
+                "OAuth access token (optional)"
             } else {
                 app.locale.password_label
             };
             let secret_hint = if form.auth_mode.secret_is_token() {
-                "session only, never stored"
+                "blank = mint + refresh via shared OAuth vault"
             } else {
                 app.locale.app_password_hint
             };
@@ -6665,6 +6722,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         due_reminders: Vec::new(),
         caldav_session,
         caldav_password,
+        caldav_oauth_vault: None,
         sync_rx: None,
         hits: suite::Hits::default(),
         a11y,
@@ -6961,17 +7019,18 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
         }
     }
     if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("caldav-auth") {
-        // CalDAV dialog with the Leap-19 auth-mode row.
+        // CalDAV dialog in Bearer mode: blank token mints
+        // from the shared OAuth vault (Leap-20).
         // Demo values only; nothing is contacted.
         app.dialog = Some(Dialog::CalDav(CalDavForm {
-            server_url: "https://dav.example.com/".into(),
-            username: "ada@example.com".into(),
-            password: "demo-password".into(),
-            auth_mode: DavAuthMode::Digest,
+            server_url: "https://apidata.googleusercontent.com/caldav/v2/".into(),
+            username: "ada@gmail.com".into(),
+            password: String::new(),
+            auth_mode: DavAuthMode::Bearer,
             field: 0,
             local_calendar_idx: 0,
         }));
-        app.status = "CalDAV authentication modes (screenshot demo, nothing is contacted).".into();
+        app.status = "CalDAV Bearer: blank token mints + refreshes via shared OAuth (demo)".into();
     }
     if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("a11y-focus") {
         app.status = "Focus: New event (Tab moves)".into();

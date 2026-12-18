@@ -83,8 +83,12 @@
 //! registers its own. Password sign-in negotiates too: LOGIN
 //! normally, but `AUTHENTICATE PLAIN` / `CRAM-MD5` (RFC 2195)
 //! when the server advertises `LOGINDISABLED` with those
-//! mechanisms, and SMTP falls back to CRAM-MD5 when it is the
-//! only mechanism offered. SASL initial responses are sent
+//! mechanisms, SCRAM-SHA-256/-SHA-1 (RFC 7677/5802) when
+//! offered (preferred: the password never crosses the wire
+//! and the server signature is always verified; no channel
+//! binding / `-PLUS`, no SASLprep — see `crate::sasl`), and
+//! SMTP falls back to CRAM-MD5 when it is the only mechanism
+//! offered. SASL initial responses are sent
 //! inline only when the server advertises SASL-IR (RFC 4959);
 //! otherwise the challenge round-trip is spoken, which strict
 //! servers require. After sign-in, `ENABLE UTF8=ACCEPT`
@@ -130,9 +134,9 @@
 //! seq-match-data is never sent (the
 //! known-UIDs form is used; omitted when it would exceed the
 //! UID-set cap, in which case the server reports every
-//! expunge since the modseq), no GSSAPI/SCRAM (PLAIN and
-//! CRAM-MD5 cover the password servers seen in the wild; SCRAM
-//! needs server-side stored keys few mail servers offer), and
+//! expunge since the modseq), no GSSAPI, no SCRAM channel
+//! binding (`-PLUS` only servers are refused honestly, never
+//! downgraded silently), and
 //! TLS is the foundation TLS
 //! 1.3-only client (servers requiring TLS 1.2 will fail the
 //! handshake). Account setup and the credential source
@@ -2342,15 +2346,21 @@ impl<T: Transport> ImapClient<T> {
         }
     }
 
-    /// Password sign-in with mechanism negotiation: the LOGIN
-    /// command normally, but when the server advertises
-    /// LOGINDISABLED (LOGIN refused) while offering
-    /// AUTH=PLAIN / AUTH=CRAM-MD5, speak SASL instead of
-    /// failing. Encrypted transports only, every mechanism.
+    /// Password sign-in with mechanism negotiation: SCRAM
+    /// whenever offered (password never sent, server proof
+    /// verified), else the LOGIN command normally, but when
+    /// the server advertises LOGINDISABLED (LOGIN refused)
+    /// while offering AUTH=PLAIN / AUTH=CRAM-MD5, speak SASL
+    /// instead of failing. Encrypted transports only, every
+    /// mechanism.
     pub fn authenticate_password(&mut self, username: &str, secret: &Secret) -> MailResult<()> {
+        let advertised = crate::sasl::imap_advertised_mechanisms(&self.capabilities);
+        let chosen = crate::sasl::choose_password_mechanism(&advertised);
+        if let Some(mechanism) = chosen.filter(|m| m.is_scram()) {
+            return self.authenticate_scram(mechanism, username, secret);
+        }
         if self.has_cap("LOGINDISABLED") {
-            let advertised = crate::sasl::imap_advertised_mechanisms(&self.capabilities);
-            return match crate::sasl::choose_password_mechanism(&advertised) {
+            return match chosen {
                 Some(crate::sasl::SaslMechanism::Plain) => {
                     self.authenticate_plain(username, secret)
                 }
@@ -2358,11 +2368,26 @@ impl<T: Transport> ImapClient<T> {
                     self.authenticate_cram_md5(username, secret)
                 }
                 _ => Err(MailError::InsecureTransport(
-                    "server advertises LOGINDISABLED and offers no supported AUTH mechanism (PLAIN/CRAM-MD5)",
+                    "server advertises LOGINDISABLED and offers no supported AUTH mechanism (SCRAM-SHA-256/SCRAM-SHA-1/PLAIN/CRAM-MD5)",
                 )),
             };
         }
         self.login(username, secret)
+    }
+
+    /// SASL SCRAM-SHA-256 / SCRAM-SHA-1 (RFC 7677 / 5802).
+    /// Encrypted transports only; the server signature is
+    /// verified before success is reported.
+    pub fn authenticate_scram(
+        &mut self,
+        mechanism: crate::sasl::SaslMechanism,
+        username: &str,
+        secret: &Secret,
+    ) -> MailResult<()> {
+        let client =
+            crate::sasl::ScramClient::generate(mechanism, username).map_err(MailError::Protocol)?;
+        let initial = base64_encode(client.client_first().as_bytes());
+        self.authenticate_sasl(mechanism, username, secret, Some(initial), Some(client))
     }
 
     /// SASL PLAIN (RFC 4616). Encrypted transports only.
@@ -2373,6 +2398,7 @@ impl<T: Transport> ImapClient<T> {
             username,
             secret,
             Some(initial),
+            None,
         )
     }
 
@@ -2381,7 +2407,13 @@ impl<T: Transport> ImapClient<T> {
     /// transports only (the challenge is not a substitute for
     /// TLS; it only avoids sending the password).
     pub fn authenticate_cram_md5(&mut self, username: &str, secret: &Secret) -> MailResult<()> {
-        self.authenticate_sasl(crate::sasl::SaslMechanism::CramMd5, username, secret, None)
+        self.authenticate_sasl(
+            crate::sasl::SaslMechanism::CramMd5,
+            username,
+            secret,
+            None,
+            None,
+        )
     }
 
     /// OAuth2 token sign-in with mechanism negotiation:
@@ -2424,6 +2456,7 @@ impl<T: Transport> ImapClient<T> {
             username,
             access_token,
             Some(initial),
+            None,
         )
     }
 
@@ -2441,6 +2474,7 @@ impl<T: Transport> ImapClient<T> {
             username,
             access_token,
             Some(initial),
+            None,
         )
     }
 
@@ -2454,6 +2488,10 @@ impl<T: Transport> ImapClient<T> {
     ///   servers BAD an unsolicited initial response);
     /// - CRAM-MD5 has no initial response: the continuation
     ///   carries the base64 challenge;
+    /// - SCRAM continuations carry server-first then
+    ///   server-final; the server signature is verified, and
+    ///   a tagged OK without it (continuation or `[SASL …]`
+    ///   additional data) is an authentication failure;
     /// - a token mechanism's error challenge (base64 JSON) is
     ///   answered with an empty response to collect the tagged
     ///   NO, and only its `status` field reaches the error;
@@ -2465,6 +2503,7 @@ impl<T: Transport> ImapClient<T> {
         username: &str,
         secret: &Secret,
         initial: Option<String>,
+        mut scram: Option<crate::sasl::ScramClient>,
     ) -> MailResult<()> {
         check_no_injection("username", username)?;
         if username.is_empty() || secret.is_empty() {
@@ -2507,6 +2546,7 @@ impl<T: Transport> ImapClient<T> {
                 .write_line(&format!("{tag} AUTHENTICATE {}", mechanism.name()))?;
         }
         let mut oauth_status: Option<String> = None;
+        let mut scram_verified = false;
         loop {
             let line = self.read_line()?;
             if line.text.starts_with('+') {
@@ -2531,6 +2571,40 @@ impl<T: Transport> ImapClient<T> {
                         self.conn.write_line(&base64_encode(response.as_bytes()))?;
                         initial_sent = true;
                     }
+                    m if m.is_scram() => {
+                        let decoded = crate::base64_decode(challenge).ok_or_else(|| {
+                            MailError::Protocol("SCRAM challenge is not valid base64".into())
+                        })?;
+                        if decoded.len() > crate::sasl::SCRAM_MAX_MESSAGE_BYTES {
+                            return proto("SCRAM challenge exceeds size cap");
+                        }
+                        let message = String::from_utf8_lossy(&decoded).into_owned();
+                        let Some(client) = scram.as_mut() else {
+                            return proto("SCRAM exchange without client state");
+                        };
+                        if !client.awaiting_server_final() {
+                            let client_final = client
+                                .client_final(&message, secret.expose())
+                                .map_err(MailError::AuthFailed)?;
+                            self.conn
+                                .write_line(&base64_encode(client_final.as_bytes()))?;
+                        } else {
+                            match client.verify_server_final(&message) {
+                                Ok(()) => {
+                                    scram_verified = true;
+                                    // Empty response collects the
+                                    // tagged OK (RFC 5802 §5).
+                                    self.conn.write_line("")?;
+                                }
+                                Err(e) => {
+                                    let _ = self.conn.write_line("*");
+                                    self.state = ConnectionState::Failed("sign-in refused".into());
+                                    return Err(MailError::AuthFailed(scrub(&e, Some(secret))));
+                                }
+                            }
+                        }
+                        initial_sent = true;
+                    }
                     m if m.is_token() => {
                         // Error challenge: remember only the
                         // status, answer empty for the tagged NO.
@@ -2548,6 +2622,34 @@ impl<T: Transport> ImapClient<T> {
             if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
                 let upper = rest.to_ascii_uppercase();
                 if upper.starts_with("OK") {
+                    if mechanism.is_scram() && !scram_verified {
+                        // Some servers deliver server-final as
+                        // [SASL <base64>] additional data on the
+                        // tagged OK instead of a continuation.
+                        let additional = line
+                            .text
+                            .split("[SASL ")
+                            .nth(1)
+                            .and_then(|rest| rest.split(']').next())
+                            .map(|b64| b64.trim().to_string());
+                        let verified = additional
+                            .as_deref()
+                            .and_then(crate::base64_decode)
+                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                            .and_then(|message| {
+                                scram
+                                    .as_ref()
+                                    .map(|client| client.verify_server_final(&message).is_ok())
+                            })
+                            .unwrap_or(false);
+                        if !verified {
+                            self.state = ConnectionState::Failed("sign-in refused".into());
+                            return Err(MailError::AuthFailed(
+                                "SCRAM server did not prove itself (no valid server                                  signature); refusing to report sign-in success"
+                                    .into(),
+                            ));
+                        }
+                    }
                     self.state = ConnectionState::Connected;
                     self.last_auth_mechanism = Some(mechanism);
                     let caps = parse_capability_bracket(&line.text);
@@ -4825,9 +4927,10 @@ impl<T: Transport> SmtpClient<T> {
         self.auth_mechanisms()
     }
 
-    /// Password AUTH with mechanism negotiation: PLAIN
-    /// preferred, then CRAM-MD5 (RFC 2195, for the servers
-    /// that offer nothing else), then LOGIN. Encrypted only.
+    /// Password AUTH with mechanism negotiation:
+    /// SCRAM-SHA-256 preferred, then PLAIN, SCRAM-SHA-1,
+    /// CRAM-MD5 (RFC 2195, for the servers that offer nothing
+    /// else), then LOGIN. Encrypted only.
     pub fn authenticate(&mut self, username: &str, secret: &Secret) -> MailResult<()> {
         check_no_injection("username", username)?;
         if username.is_empty() || secret.is_empty() {
@@ -4842,6 +4945,9 @@ impl<T: Transport> SmtpClient<T> {
         self.state = ConnectionState::Authenticating;
         let chosen = crate::sasl::choose_password_mechanism(&mechs);
         let result = match chosen {
+            Some(mechanism) if mechanism.is_scram() => {
+                self.authenticate_scram_inner(mechanism, username, secret)
+            }
             Some(crate::sasl::SaslMechanism::Plain) => {
                 let token = crate::sasl::plain_initial_response(username, secret.expose());
                 self.conn
@@ -4863,7 +4969,7 @@ impl<T: Transport> SmtpClient<T> {
                 Ok(crate::sasl::SaslMechanism::Login)
             })(),
             _ => Err(MailError::AuthFailed(format!(
-                "server offers no supported AUTH mechanism (PLAIN/CRAM-MD5/LOGIN); advertised: {}",
+                "server offers no supported AUTH mechanism (SCRAM-SHA-256/PLAIN/SCRAM-SHA-1/CRAM-MD5/LOGIN); advertised: {}",
                 if mechs.is_empty() {
                     "none".to_string()
                 } else {
@@ -4872,6 +4978,77 @@ impl<T: Transport> SmtpClient<T> {
             ))),
         };
         self.finish_auth(result)
+    }
+
+    fn authenticate_scram_inner(
+        &mut self,
+        mechanism: crate::sasl::SaslMechanism,
+        username: &str,
+        secret: &Secret,
+    ) -> MailResult<crate::sasl::SaslMechanism> {
+        let mut client =
+            crate::sasl::ScramClient::generate(mechanism, username).map_err(MailError::Protocol)?;
+        let initial = base64_encode(client.client_first().as_bytes());
+        self.conn
+            .write_line(&format!("AUTH {} {initial}", mechanism.name()))?;
+        let mut verified = false;
+        loop {
+            let reply = self.read_reply()?;
+            let challenge_b64 = reply
+                .lines
+                .first()
+                .and_then(|l| l.split_whitespace().last())
+                .unwrap_or("")
+                .to_string();
+            match reply.code {
+                334 => {
+                    let decoded = crate::base64_decode(&challenge_b64).ok_or_else(|| {
+                        MailError::Protocol("SCRAM challenge is not valid base64".into())
+                    })?;
+                    if decoded.len() > crate::sasl::SCRAM_MAX_MESSAGE_BYTES {
+                        return proto("SCRAM challenge exceeds size cap");
+                    }
+                    let message = String::from_utf8_lossy(&decoded).into_owned();
+                    if !client.awaiting_server_final() {
+                        let client_final = client
+                            .client_final(&message, secret.expose())
+                            .map_err(MailError::AuthFailed)?;
+                        self.conn
+                            .write_line(&base64_encode(client_final.as_bytes()))?;
+                    } else {
+                        client
+                            .verify_server_final(&message)
+                            .map_err(|e| MailError::AuthFailed(scrub(&e, Some(secret))))?;
+                        verified = true;
+                        // Empty response collects the 235.
+                        self.conn.write_line("")?;
+                    }
+                }
+                235 => {
+                    if !verified {
+                        // Server-final may ride the 235 text.
+                        let ok = crate::base64_decode(&challenge_b64)
+                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                            .map(|message| client.verify_server_final(&message).is_ok())
+                            .unwrap_or(false);
+                        if !ok {
+                            return Err(MailError::AuthFailed(
+                                "SCRAM server did not prove itself (no valid server \
+                                 signature); refusing to report sign-in success"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    return Ok(mechanism);
+                }
+                _ => {
+                    return Err(MailError::AuthFailed(scrub(
+                        &format!("{} {}", reply.code, reply.lines.join(" ")),
+                        Some(secret),
+                    )));
+                }
+            }
+        }
     }
 
     fn authenticate_cram_md5_inner(
@@ -8632,6 +8809,232 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("invalid_token"), "{err}");
         assert!(!err.to_string().contains("bad-token"), "{err}");
+        drop(smtp);
+        server.join().unwrap();
+    }
+
+    /// Server side of one SCRAM-SHA-256 exchange for mocks:
+    /// given the decoded client-first, produce server-first;
+    /// given client-final, verify the proof against
+    /// `password` and produce server-final. Computed from
+    /// foundation primitives, independent of `sasl` client
+    /// code, so a client bug cannot agree with itself.
+    fn scram256_server(
+        client_first: &str,
+        password: &str,
+    ) -> (String, impl FnOnce(&str) -> String) {
+        let bare = client_first.strip_prefix("n,,").expect("GS2 n,,");
+        let client_nonce = bare
+            .split(',')
+            .find_map(|a| a.strip_prefix("r="))
+            .expect("client nonce")
+            .to_string();
+        let server_nonce = format!("{client_nonce}serverNonce42");
+        let salt = b"mock-salt-123456";
+        let server_first = format!("r={server_nonce},s={},i=4096", crate::base64_encode(salt));
+        let bare = bare.to_string();
+        let password = password.to_string();
+        let server_first_clone = server_first.clone();
+        (server_first, move |client_final: &str| {
+            // PBKDF2-HMAC-SHA256, one block.
+            let mut msg = salt.to_vec();
+            msg.extend_from_slice(&1u32.to_be_bytes());
+            let mut u = foundation::crypto::hmac_sha256(password.as_bytes(), &msg);
+            let mut salted = u;
+            for _ in 1..4096 {
+                u = foundation::crypto::hmac_sha256(password.as_bytes(), &u);
+                for i in 0..32 {
+                    salted[i] ^= u[i];
+                }
+            }
+            let client_key = foundation::crypto::hmac_sha256(&salted, b"Client Key");
+            let stored_key = foundation::crypto::sha256(&client_key);
+            let without_proof = client_final
+                .rsplit_once(",p=")
+                .map(|(head, _)| head)
+                .expect("proof attribute");
+            let auth_message = format!("{bare},{server_first_clone},{without_proof}");
+            let client_signature =
+                foundation::crypto::hmac_sha256(&stored_key, auth_message.as_bytes());
+            let proof: Vec<u8> = client_key
+                .iter()
+                .zip(&client_signature)
+                .map(|(k, s)| k ^ s)
+                .collect();
+            assert_eq!(
+                client_final,
+                format!("{without_proof},p={}", crate::base64_encode(&proof)),
+                "client proof must verify server-side"
+            );
+            let server_key = foundation::crypto::hmac_sha256(&salted, b"Server Key");
+            let signature = foundation::crypto::hmac_sha256(&server_key, auth_message.as_bytes());
+            format!("v={}", crate::base64_encode(&signature))
+        })
+    }
+
+    #[test]
+    fn imap_and_smtp_scram_sha256_negotiation() {
+        // IMAP: SCRAM offered alongside PLAIN, no LOGINDISABLED:
+        // SCRAM still wins and LOGIN is never sent.
+        let (port, transcript, server) = mock_server(|r, w, t| {
+            send(
+                w,
+                "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=SCRAM-SHA-256 SASL-IR] mock\r\n",
+            );
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(
+                        w,
+                        "* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=SCRAM-SHA-256 SASL-IR\r\n",
+                    );
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains("AUTHENTICATE SCRAM-SHA-256") {
+                    let initial = line.rsplit(' ').next().unwrap_or("");
+                    let client_first =
+                        String::from_utf8(crate::base64_decode(initial).unwrap()).unwrap();
+                    assert!(
+                        client_first.starts_with("n,,n=ada@example.com,r="),
+                        "{client_first}"
+                    );
+                    let (server_first, finish) = scram256_server(&client_first, "pw-123");
+                    send(
+                        w,
+                        &format!("+ {}\r\n", crate::base64_encode(server_first.as_bytes())),
+                    );
+                    let client_final_b64 = recv(r, t);
+                    let client_final =
+                        String::from_utf8(crate::base64_decode(&client_final_b64).unwrap())
+                            .unwrap();
+                    let server_final = finish(&client_final);
+                    send(
+                        w,
+                        &format!("+ {}\r\n", crate::base64_encode(server_final.as_bytes())),
+                    );
+                    let empty = recv(r, t);
+                    assert!(empty.is_empty(), "empty response collects tagged OK");
+                    send(w, &format!("{tag} OK authenticated\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown command\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .authenticate_password("ada@example.com", &Secret::new("pw-123"))
+            .unwrap();
+        assert_eq!(
+            client.last_auth_mechanism(),
+            Some(crate::sasl::SaslMechanism::ScramSha256)
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(!sent.contains("pw-123"), "password never on wire: {sent}");
+        assert!(!sent.contains(" LOGIN"), "{sent}");
+
+        // SMTP: same negotiation, 334/334/235 shape.
+        let (port, transcript, server) = mock_server(|r, w, t| {
+            send(w, "220 mock.example.com ESMTP ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    send(w, "250-mock.example.com greets you\r\n");
+                    send(w, "250 AUTH PLAIN SCRAM-SHA-256\r\n");
+                } else if upper.starts_with("AUTH SCRAM-SHA-256") {
+                    let initial = line.rsplit(' ').next().unwrap_or("");
+                    let client_first =
+                        String::from_utf8(crate::base64_decode(initial).unwrap()).unwrap();
+                    let (server_first, finish) = scram256_server(&client_first, "pw-123");
+                    send(
+                        w,
+                        &format!("334 {}\r\n", crate::base64_encode(server_first.as_bytes())),
+                    );
+                    let client_final_b64 = recv(r, t);
+                    let client_final =
+                        String::from_utf8(crate::base64_decode(&client_final_b64).unwrap())
+                            .unwrap();
+                    let server_final = finish(&client_final);
+                    send(
+                        w,
+                        &format!("334 {}\r\n", crate::base64_encode(server_final.as_bytes())),
+                    );
+                    let empty = recv(r, t);
+                    assert!(empty.is_empty());
+                    send(w, "235 authentication successful\r\n");
+                } else if upper == "QUIT" {
+                    send(w, "221 bye\r\n");
+                    return;
+                } else {
+                    send(w, "502 command not implemented\r\n");
+                }
+            }
+        });
+        let mut smtp = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        smtp.authenticate("ada@example.com", &Secret::new("pw-123"))
+            .unwrap();
+        assert_eq!(
+            smtp.last_auth_mechanism(),
+            Some(crate::sasl::SaslMechanism::ScramSha256)
+        );
+        smtp.quit();
+        server.join().unwrap();
+        assert!(!transcript.lock().unwrap().join("\n").contains("pw-123"));
+    }
+
+    #[test]
+    fn scram_forged_server_signature_is_refused() {
+        // Server that cannot prove itself: client must fail
+        // the sign-in even though the server would say OK.
+        let (port, _t, server) = mock_server(|r, w, t| {
+            send(w, "220 mock.example.com ESMTP ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    send(w, "250 AUTH SCRAM-SHA-256\r\n");
+                } else if upper.starts_with("AUTH SCRAM-SHA-256") {
+                    let initial = line.rsplit(' ').next().unwrap_or("");
+                    let client_first =
+                        String::from_utf8(crate::base64_decode(initial).unwrap()).unwrap();
+                    let (server_first, _finish) = scram256_server(&client_first, "pw-123");
+                    send(
+                        w,
+                        &format!("334 {}\r\n", crate::base64_encode(server_first.as_bytes())),
+                    );
+                    let _client_final = recv(r, t);
+                    let forged =
+                        crate::base64_encode(b"v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+                    send(w, &format!("334 {forged}\r\n"));
+                    // Client refuses; connection drops.
+                    return;
+                } else {
+                    return;
+                }
+            }
+        });
+        let mut smtp = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        let err = smtp
+            .authenticate("ada@example.com", &Secret::new("pw-123"))
+            .unwrap_err();
+        assert!(err.to_string().contains("server signature"), "{err}");
+        assert!(!err.to_string().contains("pw-123"), "{err}");
         drop(smtp);
         server.join().unwrap();
     }
