@@ -822,6 +822,184 @@ impl AgentApi {
         result
     }
 
+    /// Bond price/duration/convexity (Leap-6): coupon and yield
+    /// are annual decimals, settling on a coupon date.
+    pub fn bond(
+        &mut self,
+        coupon_rate: f64,
+        yield_rate: f64,
+        periods: u32,
+        periods_per_year: u32,
+        now: i64,
+    ) -> Result<crate::applied::BondAnalytics, String> {
+        self.read_gate("bond", now)?;
+        let result =
+            crate::applied::bond_analytics(coupon_rate, yield_rate, periods, periods_per_year)
+                .ok_or_else(|| {
+                    "bond needs coupon >= 0, yield > -1, periods >= 1, periods/year in 1..=365"
+                        .to_string()
+                });
+        self.log(
+            now,
+            "bond",
+            match &result {
+                Ok(b) => format!(
+                    "coupon {coupon_rate} yield {yield_rate}: price {} duration {}",
+                    b.price, b.macaulay_duration
+                ),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Compound-unit conversion with dimensional checking
+    /// (Leap-6): `convert_compound(36.0, "km/h", "m/s")` = 10;
+    /// incompatible dimensions error instead of answering.
+    pub fn convert_compound(
+        &mut self,
+        value: f64,
+        from: &str,
+        to: &str,
+        now: i64,
+    ) -> Result<f64, String> {
+        self.read_gate("convert_compound", now)?;
+        let result = if from.len() > MAX_CONVERT_NAME_BYTES || to.len() > MAX_CONVERT_NAME_BYTES {
+            Err("unit expression too long".to_string())
+        } else {
+            crate::convert::convert_compound(value, from, to)
+        };
+        self.log(
+            now,
+            "convert_compound",
+            match &result {
+                Ok(v) => format!("{value} {from} = {v} {to}"),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// All roots of a cubic (Leap-6), complex pair included.
+    pub fn cubic(
+        &mut self,
+        a: f64,
+        b: f64,
+        c: f64,
+        d: f64,
+        now: i64,
+    ) -> Result<Vec<crate::numeric::Complex>, String> {
+        self.read_gate("cubic", now)?;
+        let result = crate::applied::cubic_roots(a, b, c, d).ok_or_else(|| {
+            "cubic needs finite coefficients with a != 0 and roots in range".to_string()
+        });
+        self.log(
+            now,
+            "cubic",
+            match &result {
+                Ok(roots) => format!(
+                    "{a}x^3 + {b}x^2 + {c}x + {d}: {}",
+                    roots
+                        .iter()
+                        .map(|r| r.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Checksum validation (Leap-6): kind is `luhn`, `isbn10`,
+    /// `isbn13`. Validation only; nothing is looked up.
+    pub fn checksum(&mut self, kind: &str, text: &str, now: i64) -> Result<bool, String> {
+        self.read_gate("checksum", now)?;
+        let result = if text.len() > 4096 {
+            Err("input too long".to_string())
+        } else {
+            match kind {
+                "luhn" => Ok(crate::applied::luhn_valid(text)),
+                "isbn10" => Ok(crate::applied::isbn10_valid(text)),
+                "isbn13" => Ok(crate::applied::isbn13_valid(text)),
+                _ => Err("checksum kind must be luhn, isbn10, or isbn13".to_string()),
+            }
+        };
+        self.log(
+            now,
+            "checksum",
+            match &result {
+                Ok(valid) => format!("{kind} valid={valid}"),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Add days (or business days, skipping weekends and an
+    /// optional `;`-separated ISO holiday list) to an ISO date
+    /// (Leap-6). Returns the resulting ISO date string.
+    pub fn date_add(
+        &mut self,
+        iso_date: &str,
+        days: i64,
+        business_days: bool,
+        holidays: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        self.read_gate("date_add", now)?;
+        let result = (|| {
+            if iso_date.len() > 64 || holidays.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            if days.abs() > 3_650_000 {
+                return Err("day offset out of range".to_string());
+            }
+            let date = crate::applied::parse_iso_date(iso_date)
+                .ok_or_else(|| "not an ISO date (YYYY-MM-DD)".to_string())?;
+            let result = if business_days {
+                let holiday_dates: Vec<Date> = if holidays.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    holidays
+                        .split(';')
+                        .map(|h| {
+                            crate::applied::parse_iso_date(h.trim())
+                                .ok_or_else(|| format!("not an ISO holiday date: {h:?}"))
+                        })
+                        .collect::<Result<_, _>>()?
+                };
+                crate::applied::add_business_days_with_holidays(date, days, &holiday_dates)
+                    .ok_or_else(|| "business-day addition out of range".to_string())?
+            } else {
+                date.add_days(days)
+            };
+            Ok(format!(
+                "{:04}-{:02}-{:02}",
+                result.year, result.month, result.day
+            ))
+        })();
+        self.log(
+            now,
+            "date_add",
+            match &result {
+                Ok(d) => format!("{iso_date} + {days}d = {d}"),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -1120,6 +1298,61 @@ impl AgentApi {
                 },
             ),
             ActionInfo::new(
+                "bond",
+                "Bond price, duration and convexity",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "convert_compound",
+                "Convert compound units with dimensional checking",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "cubic",
+                "All roots of a cubic (complex pair included)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "checksum",
+                "Validate luhn/isbn10/isbn13 checksums",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "date_add",
+                "Add days or business days to an ISO date",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
                 "clear_history",
                 "Clear the calculation history tape",
                 self.permissions.can_control,
@@ -1283,7 +1516,10 @@ fn recursion_depth(expr: &str) -> usize {
                 if name == "mod" {
                     *levels.last_mut().unwrap() = 0;
                     expect_operand = true;
-                } else if matches!(name.as_str(), "pi" | "e" | "tau" | "phi" | "x") {
+                } else if matches!(
+                    name.as_str(),
+                    "pi" | "e" | "tau" | "phi" | "egamma" | "catalan" | "apery" | "x"
+                ) {
                     if !expect_operand {
                         // Implicit multiplication factor: the term
                         // loop unwinds between factors.
@@ -1685,5 +1921,51 @@ mod tests {
         assert!(denied.least_squares("1 | 1", 1).is_err());
         assert!(denied.minimize("x^2", -1.0, 1.0, 1).is_err());
         assert!(denied.interpolate("0,1", "0,1", 0.5, 1).is_err());
+    }
+
+    #[test]
+    fn leap6_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::default());
+        let bond = api.bond(0.05, 0.05, 20, 2, 1).unwrap();
+        assert!((bond.price - 100.0).abs() < 1e-9);
+        assert_eq!(api.convert_compound(36.0, "km/h", "m/s", 2).unwrap(), 10.0);
+        assert!(api.convert_compound(1.0, "m", "s", 3).is_err());
+        let roots = api.cubic(1.0, -6.0, 11.0, -6.0, 4).unwrap();
+        assert_eq!(roots.len(), 3);
+        assert!(api.checksum("luhn", "79927398713", 5).unwrap());
+        assert!(!api.checksum("isbn13", "978-0-306-40615-8", 6).unwrap());
+        assert!(api.checksum("md5", "x", 7).is_err());
+        // Friday 2024-06-28 + 1 business day, Monday holiday -> Tue.
+        assert_eq!(
+            api.date_add("2024-06-28", 1, true, "2024-07-01", 8)
+                .unwrap(),
+            "2024-07-02"
+        );
+        assert_eq!(
+            api.date_add("2024-01-31", 1, false, "", 9).unwrap(),
+            "2024-02-01"
+        );
+        assert!(api.date_add("not-a-date", 1, false, "", 10).is_err());
+        // Every attempt audited; actions advertise the verbs.
+        assert_eq!(api.audit().len(), 10);
+        let actions = api.actions();
+        for name in ["bond", "convert_compound", "cubic", "checksum", "date_add"] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        // Read-denied caller is refused everywhere.
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.bond(0.05, 0.05, 20, 2, 1).is_err());
+        assert!(denied.convert_compound(1.0, "m", "km", 2).is_err());
+        assert!(denied.cubic(1.0, 0.0, 0.0, -1.0, 3).is_err());
+        assert!(denied.checksum("luhn", "79927398713", 4).is_err());
+        assert!(denied.date_add("2024-01-01", 1, false, "", 5).is_err());
+        assert!(denied
+            .actions()
+            .iter()
+            .filter(|a| ["bond", "cubic"].contains(&a.name))
+            .all(|a| !a.allowed));
     }
 }
