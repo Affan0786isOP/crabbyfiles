@@ -31,6 +31,7 @@ import argparse
 import os
 import re
 import select
+import stat
 import subprocess
 import sys
 import time
@@ -39,6 +40,68 @@ PROMPT_RE = re.compile(
     r"(?i)(please unlock|unlock disk|enter passphrase|"
     r"passphrase for|enter password for)[^\n]*:\s*$"
 )
+
+
+SYSTEM_LOG_PREFIXES = (
+    "/bin/", "/boot/", "/dev/", "/etc/", "/lib/", "/lib64/",
+    "/proc/", "/root/", "/sbin/", "/sys/", "/usr/", "/var/",
+)
+
+
+def open_log(path):
+    """Open the serial log for writing, refusing unsafe targets.
+
+    The log is truncated and written for the whole boot, so it
+    must never land through a link: a symlinked log or parent
+    component, a non-regular existing log, a system path, and
+    dot/doubled-slash spellings are refused (same rules as the
+    qemu-boot-test.sh serial-log guard). An existing regular log
+    is overwritten -- intended. Raises ValueError with the
+    refusal reason; OSError from the open itself propagates.
+    """
+    parts = path.split("/")
+    if (not path or path.startswith("-")
+            or any(part in (".", "..") for part in parts)
+            or "//" in path
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path)):
+        raise ValueError("unsafe serial log path: %r" % path)
+    absolute = path if path.startswith("/") else os.path.join(
+        os.getcwd(), path)
+    if absolute.startswith(SYSTEM_LOG_PREFIXES):
+        raise ValueError(
+            "refusing system path as serial log: %s" % path)
+    parent = os.path.dirname(path) or "."
+    prefix = "/" if parent.startswith("/") else "."
+    for part in parent.strip("/").split("/"):
+        if not part:
+            continue
+        prefix = os.path.join(prefix, part)
+        if os.path.islink(prefix):
+            raise ValueError(
+                "refusing symlinked serial log directory "
+                "component: %s" % prefix)
+    if not os.path.isdir(parent):
+        raise ValueError(
+            "serial log directory not found: %s" % parent)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if os.path.islink(path):
+            raise ValueError(
+                "refusing symlinked serial log: %s" % path)
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(
+                "serial log exists and is not a regular file: %s"
+                % path)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "wb")
 
 
 def read_passphrase(fd):
@@ -87,6 +150,14 @@ def main(argv=None):
         parser.error("--passphrase-fd must be an inherited fd "
                      "between 3 and 1024 (never stdin/stdout/stderr)")
 
+    # Validate/open the log before consuming the passphrase or
+    # spawning the guest: a bad log destination refuses rc2.
+    try:
+        log_file = open_log(args.log)
+    except (ValueError, OSError) as exc:
+        print("FAIL: %s" % exc, file=sys.stderr)
+        return 2
+
     passphrase = read_passphrase(args.passphrase_fd)
     deadline = time.monotonic() + args.timeout
     prompts_answered = 0
@@ -117,7 +188,7 @@ def main(argv=None):
                 return data[:-keep], data[-keep:]
         return data, b""
 
-    with open(args.log, "wb") as log:
+    with log_file as log:
         try:
             proc = subprocess.Popen(
                 command, stdin=subprocess.PIPE,

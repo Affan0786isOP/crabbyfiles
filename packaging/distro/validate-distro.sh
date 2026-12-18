@@ -925,6 +925,31 @@ for bad in "--passphrase-fd 0" "--passphrase-fd 2" "--timeout -5" \
   [ "$?" = "2" ] || err "serial driver bad args not rc2: $bad"
 done
 set -e
+# Log destination guard: the driver truncates --log for the
+# whole boot, so a symlinked log/parent, a non-regular log, and
+# a system path must refuse rc2 with the victim intact (same
+# class as the qemu-boot-test.sh serial-log guard).
+printf 'victim\n' > "$HARNESS_TMP/driver-victim.txt"
+ln -s driver-victim.txt "$HARNESS_TMP/driver-link.log"
+mkdir "$HARNESS_TMP/driver-realdir"
+ln -s driver-realdir "$HARNESS_TMP/driver-linkdir"
+mkfifo "$HARNESS_TMP/driver-fifo.log"
+set +e
+for badlog in "$HARNESS_TMP/driver-link.log" \
+              "$HARNESS_TMP/driver-linkdir/x.log" \
+              "$HARNESS_TMP/driver-fifo.log" \
+              "/etc/crabby-driver.log" \
+              "$HARNESS_TMP/no-such-dir/x.log"; do
+  printf 'fixture-pass\n' | python3 "$DISTRO/qemu-serial-driver.py" \
+      --log "$badlog" --expect X --passphrase-fd 3 \
+      -- true 3<&0 >/dev/null 2>&1
+  [ "$?" = "2" ] || err "serial driver bad log not rc2: $badlog"
+done
+set -e
+grep -q '^victim$' "$HARNESS_TMP/driver-victim.txt" \
+  || err "serial driver wrote through symlinked log"
+[ ! -e "$HARNESS_TMP/driver-realdir/x.log" ] \
+  || err "serial driver wrote through symlinked log directory"
 rm -rf "$HARNESS_TMP"
 echo "persistence harness: dry-run image ok, --luks refuses without ISO, serial driver fixture ok"
 
