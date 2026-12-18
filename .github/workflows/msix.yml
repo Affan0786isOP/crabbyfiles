@@ -38,6 +38,12 @@ on:
         description: "Partner Center PublisherDisplayName (blank = CrabbyFiles)"
         type: string
         default: ""
+# Least privilege: no job here pushes, releases, or comments;
+# the token only needs to read the checkout (ci.yml already does
+# this). test-packaging.py pins this for every workflow.
+permissions:
+  contents: read
+
 jobs:
   msix-pack:
     name: MSIX pack (unsigned)
