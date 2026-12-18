@@ -13,7 +13,6 @@ With no argument, checks the design's shipped template line.
 (exactly '/ union'); each scope rejects the other's conf and
 mixed/multi-entry confs. Exit 1 with one line per problem.
 """
-import pathlib
 import sys
 
 TEMPLATE = "/home/crabby union\n"
@@ -76,14 +75,40 @@ def check(text, full_union=False):
 
 def main():
     args = sys.argv[1:]
-    full_union = "--full-union" in args
-    args = [a for a in args if a != "--full-union"]
-    if len(args) > 1:
+    full_union = False
+    paths = []
+    for arg in args:
+        if arg == "--full-union":
+            if full_union:
+                print("repeated --full-union", file=sys.stderr)
+                return 2
+            full_union = True
+        elif arg.startswith("-"):
+            print(f"unknown argument {arg!r}", file=sys.stderr)
+            return 2
+        else:
+            paths.append(arg)
+    if len(paths) > 1:
         print(__doc__)
         return 2
-    if args:
-        text = pathlib.Path(args[0]).read_text()
-        source = args[0]
+    if paths:
+        source = paths[0]
+        try:
+            with open(source, "rb") as handle:
+                # One byte past the limit proves oversize without
+                # reading an unbounded file into memory.
+                data = handle.read(4097)
+        except OSError as error:
+            print(f"FAIL: cannot read {source}: {error.strerror or error}")
+            return 1
+        if len(data) > 4096:
+            print("FAIL: conf is oversized (>4096 bytes)")
+            return 1
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            print("FAIL: conf is not valid UTF-8")
+            return 1
     else:
         text = FULL_UNION_TEMPLATE if full_union else TEMPLATE
         source = "design template"

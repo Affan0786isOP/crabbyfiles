@@ -9,6 +9,10 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 
+if len(sys.argv) > 1:
+    print("usage: test-msix.py", file=sys.stderr)
+    sys.exit(2)
+
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 MSIX = ROOT / "packaging" / "windows" / "msix"
 failures = []

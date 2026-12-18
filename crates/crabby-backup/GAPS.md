@@ -28,8 +28,14 @@ history, `--timeline-at` point-in-time + restore-to-time plan
 vs latest, `--timeline-quota` forecast, bounded rows), scheduling due
 assessment, daemon tick, per-job inter-process lock with
 plan/confirm break, encrypted `.crabenc` exports, in-window job
-editor, progress/cancel, en/es/fr/de chrome (185 labels),
-strict `--locale`, `--version`, and confirmation-gated agent
+editor, progress/cancel, en/es/fr/de chrome (186 labels),
+strict `--locale`, `--version`, diff detail with moved-file/
+kind-change detection plus the `KeepNewer` conflict policy and
+restore dry-run report (Leap-9: `--diff`, `--restore-plan
+--policy`, agent `diff_snapshots` / `restore_dry_run` read-only
+verbs, bus registration still owed; move detection is
+manifest-deep, move-plus-edit is delete + add, target free
+space is not probed), and confirmation-gated agent
 verbs (`backup.*`, 17 on the bus) with separate overwrite /
 prune / job-management grants.
 

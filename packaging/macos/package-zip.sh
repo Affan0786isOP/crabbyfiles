@@ -25,17 +25,24 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BIN="" ARCH="" SUITE_ARG=""
+# Strict args: a repeated suite/apps selection, an empty
+# --apps= value, or --help mixed with other args must refuse
+# (rc2) before anything is staged, never silently last-win.
 for arg in "$@"; do
     case "$arg" in
-        --suite|--suite=full) SUITE_ARG=--suite ;;
-        --suite=all|--suite=apps|--suite=tools|--suite=shell)
-            SUITE_ARG=$arg ;;
-        --apps=*) SUITE_ARG=$arg ;;
-        --help|-h) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-        --*) echo "error: unknown option $arg (see --help)" >&2; exit 1 ;;
+        --suite|--suite=full|--suite=all|--suite=apps|--suite=tools|--suite=shell|--apps=*)
+            [ -z "$SUITE_ARG" ] || { echo "error: repeated suite/apps selection (see --help)" >&2; exit 2; }
+            case "$arg" in
+                --apps=) echo "error: --apps needs a value" >&2; exit 2 ;;
+                --suite|--suite=full) SUITE_ARG=--suite ;;
+                *) SUITE_ARG=$arg ;;
+            esac ;;
+        --help|-h) [ "$#" -eq 1 ] || { echo "error: --help takes no other arguments" >&2; exit 2; }
+            sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --*) echo "error: unknown option $arg (see --help)" >&2; exit 2 ;;
         *) if [ -z "$BIN" ]; then BIN=$arg
            elif [ -z "$ARCH" ]; then ARCH=$arg
-           else echo "error: unexpected argument $arg" >&2; exit 1; fi ;;
+           else echo "error: unexpected argument $arg" >&2; exit 2; fi ;;
     esac
 done
 BIN=${BIN:-"$ROOT/target/release/crabbyfiles"}
