@@ -183,7 +183,7 @@ refuse to launch, and `assoc decide` stays decision-only.
   read-only drift report against re-inspection, and adopting the
   observed state after external drift is an explicit step, never
   silent). Create/delete/drive-mapping
-  are plans with hard refusals (shallow paths, foreign
+  start as plans with hard refusals (shallow paths, foreign
   directories, remapping `c:`), and drive mappings also have a
   guarded executor (`prefix drive list|add|remove <prefix-dir>
   [letter] [abs-target] [--execute]`, dry-run unless
@@ -210,7 +210,21 @@ refuse to launch, and `assoc decide` stays decision-only.
   marker-less init is reported partial, not rounded up. Proton
   compatdata creation makes the directory only and reports it
   uninitialized. Evidence is a fake-`wine` fixture; no real
-  Wine prefix has been created on this VM.
+  Wine prefix has been created on this VM. Deletion also has a
+  guarded executor (`prefix delete <dir> [--confirm NAME]
+  [--registry FILE]`): without `--confirm` it prints the plan
+  and deletes nothing; `NAME` must be the directory's own name,
+  the plan is re-run against live state at delete time
+  (foreign/missing/shallow/symlinked-root-or-parent refuse), and
+  the tree is removed bottom-up without ever following symlinks
+  (interior links are unlinked, so `dosdevices/z: -> /` cannot
+  drag host files in), reporting files/dirs/symlinks/bytes
+  removed. With `--registry`, the matching entry (exact or
+  canonical path) is resolved before deletion and removed only
+  after the tree is gone; a corrupt registry refuses up front
+  so the rewrite cannot silently drop its corrupt lines, and a
+  refused delete leaves the registry untouched. Evidence is
+  fixture prefixes only; no real user prefix has been deleted.
 - **Per-app profiles** (`profile.rs`): runtime choice, managed
   prefix, DXVK/VKD3D/esync/fsync, DLL overrides
   (`WINEDLLOVERRIDES`), extra env, args, Windows version, and a
