@@ -436,3 +436,12 @@ transport layer.
   states and search hints, settings descriptions and common
   status strings. Deeper engine/error text still falls back
   to English (labeled); mirrored RTL chrome still owed.
+
+- **Reading list (Browser Leap-4)**: `reading_list` model —
+  save-for-later with normalized-URL dedupe/refresh, read
+  state, tags with counts, notes, search, clear-read, and a
+  bounded escaped line-format serialization that drops
+  hostile lines. Same storage discipline as history/bookmarks
+  (http/https/file only, credentials/`data:`/`javascript:`
+  refused). Model only: shell UI, profile persistence wiring
+  and agent verbs are owed.

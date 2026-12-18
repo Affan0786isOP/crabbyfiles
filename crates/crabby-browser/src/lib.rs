@@ -64,6 +64,7 @@ pub mod netstate;
 pub mod pickers;
 pub mod print;
 pub mod profile;
+pub mod reading_list;
 pub mod regex;
 pub use crabby_suite_ui::png;
 pub mod service_worker;
@@ -131,6 +132,7 @@ pub use print::{
     PrintLine, PrintPage, PrintSettings,
 };
 pub use profile::{profile_dir, Profile, PROFILE_ENV, PROFILE_FILE};
+pub use reading_list::{ReadingItem, ReadingList};
 pub use session::{
     host_key, LoadState, NavEntry, Session, SiteZoom, Tab, MAX_RECENTLY_CLOSED, MAX_TABS,
     MAX_TAB_STACK, ZOOM_LADDER,
