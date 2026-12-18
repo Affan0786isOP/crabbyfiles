@@ -1438,9 +1438,9 @@ app, the testing still owed before the app can be called done.
 - [ ] Live guest verification: agent inside a real QEMU guest
       over the virtio-serial chardev (windows/clipboard seams
       fed by a real enumerator/bridge), reconnect across VM
-      snapshot revert; native Wayland enumerator + native
-      clipboard replacing the remaining seams (X11 enumerator
-      landed, see below)
+      snapshot revert; native clipboard replacing the
+      remaining seam (X11 + Wayland enumerators landed, see
+      below)
 - [x] Native X11/EWMH enumerator (`x11_enum.rs` +
       `crabby-guest-agent feed --from x11 [--display DISPLAY]`,
       2026-12-18, glint): pure-std wire protocol over the
@@ -1450,6 +1450,18 @@ app, the testing still owed before the app can be called done.
       server tests (auth offered, title fallback, focus,
       skips, missing client list honest error); compat 227
       lib tests. No live guest X session verified
+- [x] Native Wayland enumerator (`wayland_enum.rs` +
+      `crabby-guest-agent feed --from wayland
+      [--display DISPLAY]`, 2026-12-18, glint): pure-std wire
+      protocol over the compositor socket, registry sync,
+      `zwlr_foreign_toplevel_manager_v1` bind (missing global
+      = honest error), title/app_id/state events, activated =
+      focused, minimized/untitled skipped, socket confined to
+      `$XDG_RUNTIME_DIR`, bounded timed reads; fixture
+      compositor tests (focus, skips, missing-manager error,
+      socket-resolution rules); guest sync `--feed wayland`
+      native cycle in test-packaging. No live guest Wayland
+      session verified
 - [x] Windows-feed producer (`window_feed.rs` +
       `crabby-guest-agent feed --from wmctrl|sway|hyprland`,
       2026-12-18, glint): fixture enumerator output for all
@@ -1485,10 +1497,22 @@ app, the testing still owed before the app can be called done.
       SelectionClear, sync loop native intake + background
       serve with echo suppression; fixture X server +
       fake-agent cycles
+- [x] Native Wayland clipboard (`wayland_clipboard.rs` +
+      `crabby-guest-agent clipboard --from wayland` /
+      `--apply wayland`, 2026-12-18, glint): data-control
+      client (ext preferred, zwlr fallback, neither =
+      honest error), mime negotiation (PNG preferred, then
+      UTF-8 text), SCM_RIGHTS pipe transfer bounded by the
+      seam cap, serve window ending on cancelled with
+      unknown-mime refusal, sync loop native intake +
+      background serve with echo suppression; fixture
+      compositor + fake-agent cycles
 - [ ] Clipboard bridge against real `xclip`/`xsel`/
-      `wl-clipboard` and native X11 clipboard against a
-      live guest X session (fixture evidence only so far);
-      sync loop above is fixture-proven only
+      `wl-clipboard`, native X11 clipboard against a live
+      guest X session, and native Wayland clipboard
+      against a live guest Wayland session (fixture
+      evidence only so far); sync loop above is
+      fixture-proven only
 - [x] Drag-drop seam (`drag_drop.rs` + daemon
       `--drag-drop-dir` + `crabby-guest-agent drag-drop
       --offer/--clear/--show-inbox`, 2026-12-18, glint):

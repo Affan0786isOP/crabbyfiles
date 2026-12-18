@@ -1480,16 +1480,16 @@ def test_guest_agent(tmp):
         "    seam = pathlib.Path(val('--seam'))\n"
         "    if not (seam.is_file() and seam.stat().st_size):\n"
         "        sys.exit(1)\n"
-        "    if val('--apply') == 'x11' and '--execute' in args:\n"
+        "    if val('--apply') in ('x11', 'wayland') and '--execute' in args:\n"
         "        clip.write_bytes(seam.read_bytes())\n"
         "        time.sleep(2)\n"
         "    sys.exit(0)\n"
         "src, out = val('--input'), val('--out')\n"
-        "if args and args[0] == 'clipboard' and val('--from') == 'x11':\n"
+        "if args and args[0] == 'clipboard' and val('--from') in ('x11', 'wayland'):\n"
         "    pathlib.Path(out).write_bytes(clip.read_bytes())\n"
         "    sys.exit(0)\n"
-        "if val('--from') == 'x11':\n"
-        "    pathlib.Path(out).write_text('513\\tNative X11\\tfocused\\n')\n"
+        "if val('--from') in ('x11', 'wayland'):\n"
+        "    pathlib.Path(out).write_text('513\\tNative ' + val('--from') + '\\tfocused\\n')\n"
         "    sys.exit(0)\n"
         "data = pathlib.Path(src).read_bytes() if src else sys.stdin.buffer.read()\n"
         "pathlib.Path(out).write_bytes(data)\n")
@@ -1560,8 +1560,18 @@ def test_guest_agent(tmp):
                 "--agent-bin", str(fake_agent)], env=env)
     check(proc.returncode == 0
           and (state / "windows.feed").read_text()
-          == "513\tNative X11\tfocused\n",
+          == "513\tNative x11\tfocused\n",
           f"guest sync x11 feed writes native feed rc{proc.returncode} "
+          f"({proc.stderr.strip()})")
+    # Native Wayland feed: same native path as x11.
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(state), "--feed", "wayland",
+                "--clipboard", "none",
+                "--agent-bin", str(fake_agent)], env=env)
+    check(proc.returncode == 0
+          and (state / "windows.feed").read_text()
+          == "513\tNative wayland\tfocused\n",
+          f"guest sync wayland feed writes native feed rc{proc.returncode} "
           f"({proc.stderr.strip()})")
     # Native X11 clipboard: intake reads the selection via
     # the agent; host seam is served by a background agent
@@ -1581,6 +1591,24 @@ def test_guest_agent(tmp):
     check(proc.returncode == 0 and clip_state.read_text() == "native host"
           and xseam.read_text() == "native host",
           f"guest sync x11 clipboard serves host seam without echo "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    # Native Wayland clipboard: same native path as x11
+    # (data-control intake; host seam served in background).
+    clip_state.write_text("wayland guest")
+    wstate = tmp / "guest-state-wayland"
+    wbase = [str(script), "--once", "--state-dir", str(wstate),
+             "--feed", "none", "--clipboard", "wayland",
+             "--agent-bin", str(fake_agent)]
+    proc = run([*wbase, "--execute"], env=env)
+    wseam = wstate / "clipboard.seam"
+    check(proc.returncode == 0 and wseam.read_text() == "wayland guest",
+          f"guest sync wayland clipboard intakes native selection "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    wseam.write_text("wayland host")
+    proc = run([*wbase, "--execute"], env=env)
+    check(proc.returncode == 0 and clip_state.read_text() == "wayland host"
+          and wseam.read_text() == "wayland host",
+          f"guest sync wayland clipboard serves host seam without echo "
           f"rc{proc.returncode} ({proc.stderr.strip()})")
     for bad in (["--bogus"], ["--once", "--once"],
                 ["--interval-ms", "5"], ["--feed", "bogus"],

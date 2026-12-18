@@ -44,7 +44,9 @@ def problems(root):
         "clipboard.applied", "--once", "--loop", "--execute",
         "wmctrl", "swaymsg", "hyprctl", "xclip", "xsel",
         "wl-paste", "wl-copy", "chmod 700", "is a symlink; refusing",
-        "clipboard --from x11", "clipboard --apply x11",
+        'clipboard --from "$clip_tool"',
+        'clipboard --apply "$clip_tool"',
+        "clip_tool=wayland", "clip_tool=x11", "x11|wayland",
     ]:
         if needle not in script:
             out.append(f"sync script missing {needle!r}")
