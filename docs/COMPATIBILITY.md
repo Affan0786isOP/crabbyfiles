@@ -46,9 +46,14 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
 - **Seamless VM subset**: spec validation against host caps
   (KVM, RAM, CPUs, QEMU presence), a QEMU dry-run argv (q35,
   KVM or honest TCG downgrade with warning, QXL + SPICE display,
-  vdagent channel `com.redhat.spice.0`, virtio disk/net, 9p
-  shared folders with read-only support and writable-share
-  warnings), ordered bring-up steps including guest-side ones,
+  vdagent channel `com.redhat.spice.0`, virtio disk/net, shared
+  folders (9p by default; per-folder virtiofs opt-in for Linux
+  guests adds a memfd shared-memory backend, a
+  `vhost-user-fs-pci` device, and a planned `virtiofsd` daemon
+  argv — planned, never spawned here; Windows guests are
+  rejected for virtiofs, no in-box driver) with read-only
+  support and writable-share warnings), ordered bring-up steps
+  including guest-side ones,
   and a state machine where `SeamlessReady` is only reachable
   after the guest agent connects — never assumed at boot.
   Hypervisor capability model covers KVM (probed via `/dev/kvm`),
@@ -151,9 +156,10 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
   and are treated as UTC. Seamless windows/clipboard/
   drag-and-drop need SPICE guest tools (Windows) or spice-vdagent
   (Linux) installed inside the guest.
-- Shared folders use 9p in this subset; virtiofs (needs
-  virtiofsd) is a later step. No GPU passthrough/VFIO, no
-  Looking Glass, snapshot execution.
+- virtiofs shared folders are planned (daemon argv + device),
+  not executed: nothing spawns virtiofsd or QEMU here, and a
+  real Linux-guest mount is unproven. No GPU passthrough/VFIO,
+  no Looking Glass, snapshot execution.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
 - The Settings gaming profiles (`settings_gaming.rs`) are not yet

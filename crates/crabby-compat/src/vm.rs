@@ -41,12 +41,36 @@ pub enum NetworkMode {
     Off,
 }
 
+/// How a shared folder reaches the guest. 9p is the default:
+/// built into QEMU, works for Windows and Linux guests.
+/// virtiofs is faster and preserves POSIX semantics better, but
+/// needs a separate `virtiofsd` daemon per folder, shared guest
+/// memory (memfd), and a Linux guest — Windows has no in-box
+/// virtiofs driver, so validation rejects it there instead of
+/// planning a share the guest cannot mount.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SharedFolderBackend {
+    #[default]
+    NineP,
+    Virtiofs,
+}
+
+impl SharedFolderBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NineP => "9p",
+            Self::Virtiofs => "virtiofs",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharedFolder {
     pub host_path: PathBuf,
     /// Mount tag / guest-visible name, `[a-z0-9_-]+`.
     pub tag: String,
     pub read_only: bool,
+    pub backend: SharedFolderBackend,
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +116,9 @@ pub struct HostCaps {
     pub host_ram_mib: u32,
     pub host_cpus: u32,
     pub qemu_present: bool,
+    /// `virtiofsd` found (PATH or the usual libexec locations).
+    /// Only virtiofs shared folders need it; 9p does not.
+    pub virtiofsd_present: bool,
 }
 
 impl HostCaps {
@@ -107,6 +134,7 @@ impl HostCaps {
                 .map(|n| n.get() as u32)
                 .unwrap_or(0),
             qemu_present: detect_qemu(path_dirs).is_some(),
+            virtiofsd_present: detect_virtiofsd(path_dirs).is_some(),
         }
     }
 }
@@ -126,6 +154,35 @@ pub fn detect_qemu(path_dirs: &[PathBuf]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// `virtiofsd` on the given PATH dirs, or the libexec locations
+/// distros install it to when it is not on PATH.
+pub fn detect_virtiofsd(path_dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in path_dirs {
+        let cand = dir.join("virtiofsd");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    for cand in [
+        "/usr/libexec/virtiofsd",
+        "/usr/lib/qemu/virtiofsd",
+        "/usr/lib/virtiofsd",
+    ] {
+        let cand = PathBuf::from(cand);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Socket a folder's virtiofsd listens on and QEMU connects to.
+/// Tag-only (tags are validated `[a-z0-9_-]`, max 32) so the path
+/// is argv-safe and unique per folder.
+pub fn virtiofs_socket_path(tag: &str) -> PathBuf {
+    PathBuf::from(format!("/tmp/crabbyfiles-virtiofs-{tag}.sock"))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -258,6 +315,23 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
                 folder.tag
             ));
         }
+        if folder.backend == SharedFolderBackend::Virtiofs {
+            if spec.guest == GuestOs::Windows {
+                v.errors.push(format!(
+                    "shared folder {:?} uses virtiofs, which a Windows guest \
+                     cannot mount (no in-box driver); use 9p for Windows guests",
+                    folder.tag
+                ));
+            }
+            if !host.virtiofsd_present {
+                v.warnings.push(format!(
+                    "shared folder {:?} uses virtiofs but virtiofsd was not \
+                     found on PATH or in libexec; the daemon cannot start \
+                     until it is installed",
+                    folder.tag
+                ));
+            }
+        }
     }
     if spec.want_kvm && !host.kvm_available {
         v.warnings.push(
@@ -284,6 +358,10 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmPlan {
     pub argv: Vec<String>,
+    /// Daemon argv lines that must be running before QEMU starts
+    /// (one `virtiofsd` per virtiofs shared folder; empty for
+    /// 9p-only specs). Planned, never spawned by Crabby here.
+    pub daemons: Vec<Vec<String>>,
     /// Ordered bring-up steps, including the guest-side ones a
     /// host-only plan cannot do for the user.
     pub steps: Vec<String>,
@@ -294,8 +372,10 @@ pub struct VmPlan {
 /// Build the QEMU argv (dry run). SPICE display + vdagent channel
 /// is the seamless substrate: per-window integration, clipboard,
 /// and drag-and-drop all arrive over `com.redhat.spice.0`.
-/// Shared folders use 9p in this subset (virtiofs needs a separate
-/// daemon and is a later step, noted in the plan steps).
+/// Shared folders default to 9p; a folder may opt into virtiofs
+/// (Linux guests only), which adds a memfd shared-memory backend,
+/// a `vhost-user-fs-pci` device per folder, and a planned
+/// `virtiofsd` daemon argv in [`VmPlan::daemons`].
 pub fn build_vm_plan(
     spec: &SeamlessVmSpec,
     host: &HostCaps,
@@ -353,14 +433,59 @@ pub fn build_vm_plan(
             argv.push("none".into());
         }
     }
-    for folder in &spec.shared_folders {
-        argv.push("-virtfs".into());
+    let virtiofs_folders: Vec<&SharedFolder> = spec
+        .shared_folders
+        .iter()
+        .filter(|f| f.backend == SharedFolderBackend::Virtiofs)
+        .collect();
+    if !virtiofs_folders.is_empty() {
+        // vhost-user-fs shares guest RAM with the daemon; without
+        // a shared memfd backend QEMU refuses the device.
+        argv.push("-object".into());
         argv.push(format!(
-            "local,path={},mount_tag={},security_model=mapped-xattr{}",
-            folder.host_path.display(),
-            folder.tag,
-            if folder.read_only { ",readonly=on" } else { "" }
+            "memory-backend-memfd,id=mem,size={}M,share=on",
+            spec.ram_mib
         ));
+        argv.push("-numa".into());
+        argv.push("node,memdev=mem".into());
+    }
+    let mut daemons: Vec<Vec<String>> = Vec::new();
+    for folder in &spec.shared_folders {
+        match folder.backend {
+            SharedFolderBackend::NineP => {
+                argv.push("-virtfs".into());
+                argv.push(format!(
+                    "local,path={},mount_tag={},security_model=mapped-xattr{}",
+                    folder.host_path.display(),
+                    folder.tag,
+                    if folder.read_only { ",readonly=on" } else { "" }
+                ));
+            }
+            SharedFolderBackend::Virtiofs => {
+                let socket = virtiofs_socket_path(&folder.tag);
+                argv.push("-chardev".into());
+                argv.push(format!(
+                    "socket,id=virtiofs-{},path={}",
+                    folder.tag,
+                    socket.display()
+                ));
+                argv.push("-device".into());
+                argv.push(format!(
+                    "vhost-user-fs-pci,queue-size=1024,chardev=virtiofs-{},tag={}",
+                    folder.tag, folder.tag
+                ));
+                let mut daemon = vec![
+                    "virtiofsd".to_string(),
+                    format!("--socket-path={}", socket.display()),
+                    format!("--shared-dir={}", folder.host_path.display()),
+                    "--cache=auto".to_string(),
+                ];
+                if folder.read_only {
+                    daemon.push("--readonly".into());
+                }
+                daemons.push(daemon);
+            }
+        }
     }
 
     let mut steps = vec![
@@ -376,12 +501,19 @@ pub fn build_vm_plan(
             spec.guest.label()
         ),
     ];
-    if !spec.shared_folders.is_empty() {
-        steps.push(
-            "Shared folders use 9p in this subset; virtiofs (faster, needs \
-             virtiofsd) is a later step"
-                .into(),
-        );
+    for folder in &spec.shared_folders {
+        match folder.backend {
+            SharedFolderBackend::NineP => steps.push(format!(
+                "Shared folder {:?} via 9p; mount in the guest with tag {:?}",
+                folder.tag, folder.tag
+            )),
+            SharedFolderBackend::Virtiofs => steps.push(format!(
+                "Shared folder {:?} via virtiofs: start its virtiofsd daemon \
+                 (see plan daemons) before QEMU, then mount in the Linux \
+                 guest: mount -t virtiofs {} /mnt/{}",
+                folder.tag, folder.tag, folder.tag
+            )),
+        }
     }
     let clipboard = ClipboardPolicy::from_spec(spec);
     steps.push(if clipboard.enabled {
@@ -410,6 +542,7 @@ pub fn build_vm_plan(
 
     Ok(VmPlan {
         argv,
+        daemons,
         steps,
         warnings: validation.warnings,
         kvm,
@@ -703,6 +836,7 @@ mod tests {
             host_ram_mib: 32768,
             host_cpus: 8,
             qemu_present: true,
+            virtiofsd_present: true,
         }
     }
 
@@ -716,6 +850,7 @@ mod tests {
             host_path: PathBuf::from("/home/u/Documents"),
             tag: "documents".into(),
             read_only: true,
+            backend: SharedFolderBackend::NineP,
         });
         let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
         assert!(plan.kvm);
@@ -737,6 +872,7 @@ mod tests {
             host_path: PathBuf::from("/x"),
             tag: "Bad Tag!".into(),
             read_only: false,
+            backend: SharedFolderBackend::NineP,
         });
         let v = validate_vm_spec(&spec, &host());
         assert!(!v.is_ok());
@@ -784,6 +920,7 @@ mod tests {
                 host_path: PathBuf::from(bad),
                 tag: "share".into(),
                 read_only: true,
+                backend: SharedFolderBackend::NineP,
             });
             assert!(!validate_vm_spec(&spec, &host()).is_ok(), "{bad}");
         }
@@ -792,6 +929,7 @@ mod tests {
             host_path: PathBuf::from("/home/u/Documents"),
             tag: "documents".into(),
             read_only: true,
+            backend: SharedFolderBackend::NineP,
         });
         assert!(validate_vm_spec(&spec, &host()).is_ok());
     }
@@ -866,6 +1004,95 @@ mod tests {
             Some(dir.join("qemu-system-x86_64"))
         );
         assert_eq!(detect_qemu(&[dir.join("nope")]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Unix-host fixture paths, as above.
+    #[cfg(unix)]
+    #[test]
+    fn virtiofs_linux_guest_plans_daemon_memfd_and_device() {
+        let mut spec = SeamlessVmSpec::windows_default("lin-apps", PathBuf::from("/vm/lin.qcow2"));
+        spec.guest = GuestOs::Linux;
+        spec.shared_folders.push(SharedFolder {
+            host_path: PathBuf::from("/home/u/Documents"),
+            tag: "documents".into(),
+            read_only: true,
+            backend: SharedFolderBackend::Virtiofs,
+        });
+        spec.shared_folders.push(SharedFolder {
+            host_path: PathBuf::from("/home/u/Downloads"),
+            tag: "downloads".into(),
+            read_only: false,
+            backend: SharedFolderBackend::NineP,
+        });
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(
+            joined.contains("memory-backend-memfd,id=mem,size=8192M,share=on"),
+            "{joined}"
+        );
+        assert!(joined.contains("node,memdev=mem"));
+        assert!(joined.contains(
+            "vhost-user-fs-pci,queue-size=1024,chardev=virtiofs-documents,tag=documents"
+        ));
+        assert!(
+            joined.contains("mount_tag=downloads"),
+            "9p folder still planned"
+        );
+        assert_eq!(plan.daemons.len(), 1);
+        let daemon = plan.daemons[0].join(" ");
+        assert!(
+            daemon.contains("--shared-dir=/home/u/Documents"),
+            "{daemon}"
+        );
+        assert!(daemon.contains("--socket-path=/tmp/crabbyfiles-virtiofs-documents.sock"));
+        assert!(daemon.contains("--readonly"));
+        assert!(plan
+            .steps
+            .iter()
+            .any(|s| s.contains("mount -t virtiofs documents")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtiofs_rejected_for_windows_and_warns_without_daemon() {
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        spec.shared_folders.push(SharedFolder {
+            host_path: PathBuf::from("/home/u/Documents"),
+            tag: "documents".into(),
+            read_only: true,
+            backend: SharedFolderBackend::Virtiofs,
+        });
+        let v = validate_vm_spec(&spec, &host());
+        assert!(
+            v.errors.iter().any(|e| e.contains("no in-box driver")),
+            "{v:?}"
+        );
+        assert!(build_vm_plan(&spec, &host(), "qemu").is_err());
+        // Linux guest without virtiofsd: warning, plan still builds.
+        spec.guest = GuestOs::Linux;
+        let mut h = host();
+        h.virtiofsd_present = false;
+        let plan = build_vm_plan(&spec, &h, "qemu-system-x86_64").unwrap();
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("virtiofsd was not")));
+        // 9p-only spec needs no daemon and no memfd backend.
+        spec.shared_folders[0].backend = SharedFolderBackend::NineP;
+        let plan = build_vm_plan(&spec, &h, "qemu-system-x86_64").unwrap();
+        assert!(plan.daemons.is_empty());
+        assert!(!plan.argv.join(" ").contains("memfd"));
+    }
+
+    #[test]
+    fn virtiofsd_detection_finds_path_binary() {
+        let dir = crate::detection::testutil::fixture_dir("virtiofsd");
+        crate::detection::testutil::make_exe(&dir.join("virtiofsd"));
+        assert_eq!(
+            detect_virtiofsd(std::slice::from_ref(&dir)),
+            Some(dir.join("virtiofsd"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
