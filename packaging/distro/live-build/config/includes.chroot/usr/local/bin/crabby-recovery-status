@@ -1,0 +1,106 @@
+#!/bin/sh
+# Crabby Linux recovery boot status (prototype, read-only).
+# Classifies this boot from the kernel command line: the recovery
+# boot-menu entry carries crabby.recovery=1 and never persistence
+# parameters (0910 hook), and the first-boot hook skips recovery
+# boots. This wrapper reports the mode, the safe recovery plan and
+# what is refused; it mounts nothing, writes nothing, and executes
+# no restore/reset (that stays disabled/helper-gated).
+# Exit codes: 0 normal or recovery, 3 inconsistent/unknown, 2 usage.
+# Prefers `crabby-recovery --boot-status` (the tested Rust parser);
+# the shell fallback below mirrors its verdicts for sessions where
+# the binary is absent. CRABBY_CMDLINE_FILE overrides /proc/cmdline
+# (tests); CRABBY_RECOVERY_BIN overrides the binary (empty = force
+# the shell fallback).
+set -u
+MODE_OUT="text"
+case "${1:---status}" in
+  --status) ;;
+  --json) MODE_OUT="json" ;;
+  *)
+    echo "usage: crabby-recovery-status [--status | --json]" >&2
+    echo "restore/reset execution is refused in this prototype" >&2
+    exit 2
+    ;;
+esac
+CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
+BIN="${CRABBY_RECOVERY_BIN-$(command -v crabby-recovery 2>/dev/null || true)}"
+if [ -n "$BIN" ] && [ -x "$BIN" ]; then
+  if [ "$MODE_OUT" = "json" ]; then
+    exec "$BIN" --boot-status-json --cmdline-file "$CMDLINE_FILE"
+  else
+    exec "$BIN" --boot-status --cmdline-file "$CMDLINE_FILE"
+  fi
+fi
+
+# --- shell fallback (mirrors crates/crabby-recovery boot_mode) ---
+if [ ! -r "$CMDLINE_FILE" ]; then
+  if [ "$MODE_OUT" = "json" ]; then
+    echo '{"mode":"unknown","live":false,"persistence":false,"smoke":false,"findings":["boot mode unknown: cannot read cmdline file"],"plan":[],"refusals":["restore/reset execution: disabled in this build"]}'
+  else
+    echo "boot mode: unknown"
+    echo "finding: boot mode unknown: cannot read $CMDLINE_FILE"
+    echo "refused in this build:"
+    echo "  - restore/reset execution: disabled in this build"
+  fi
+  exit 3
+fi
+live=0; persistence=0; smoke=0
+rec_on=0; rec_off=0; rec_bad=0; root=""; root_conflict=0
+# Word-splitting the command line is the point here; quoted values
+# with spaces are a Rust-parser refinement the fallback omits.
+# shellcheck disable=SC2013
+for tok in $(cat "$CMDLINE_FILE" 2>/dev/null); do
+  case "$tok" in
+    boot=live) live=1 ;;
+    persistence|persistence-encryption=*|persistence-media=*|persistence-path=*|persistence-label=*)
+      persistence=1 ;;
+    crabby.smoke=1) smoke=1 ;;
+    crabby.recovery=1) rec_on=1 ;;
+    crabby.recovery=0) rec_off=1 ;;
+    crabby.recovery|crabby.recovery=*) rec_bad=1 ;;
+    root=*)
+      v="${tok#root=}"
+      if [ -z "$root" ]; then root="$v";
+      elif [ "$root" != "$v" ]; then root_conflict=1; fi
+      ;;
+  esac
+done
+inconsistent=0
+[ "$rec_bad" = 1 ] && inconsistent=1
+[ "$rec_on" = 1 ] && [ "$rec_off" = 1 ] && inconsistent=1
+[ "$rec_on" = 1 ] && [ "$persistence" = 1 ] && inconsistent=1
+[ "$rec_on" = 1 ] && [ "$smoke" = 1 ] && inconsistent=1
+[ "$root_conflict" = 1 ] && inconsistent=1
+if [ "$inconsistent" = 1 ]; then mode="inconsistent"
+elif [ "$rec_on" = 1 ]; then mode="recovery"
+else mode="normal"; fi
+bool() { [ "$1" = 1 ] && echo true || echo false; }
+yesno() { [ "$1" = 1 ] && echo yes || echo no; }
+if [ "$MODE_OUT" = "json" ]; then
+  printf '{"mode":"%s","live":%s,"persistence":%s,"smoke":%s,"plan":[%s],"refusals":["restore/reset execution: disabled in this build","mounting or mutating the persistence volume from a recovery boot: refused"]}\n' \
+    "$mode" "$(bool $live)" "$(bool $persistence)" "$(bool $smoke)" \
+    "$([ "$mode" = recovery ] && echo '"skip first-boot wizard without consuming its marker","do not mount persistent storage","scan restore-point providers read-only","present gated restore/reset plans; execute nothing"')"
+else
+  echo "boot mode: $mode"
+  echo "live session: $(yesno $live); persistence parameters: $(yesno $persistence); smoke boot: $(yesno $smoke)"
+  [ -n "$root" ] && echo "root=: $root"
+  if [ "$mode" = "recovery" ]; then
+    echo "finding: crabby.recovery=1: recovery boot (prototype entry, no persistence)"
+    echo "recovery plan (plan only, nothing executed):"
+    echo "  1. land on a plain desktop; skip the first-boot wizard without consuming its marker"
+    echo "  2. do not mount persistent storage (recovery entry carries no persistence parameters)"
+    echo "  3. scan restore-point providers read-only and report what is verifiable"
+    echo "  4. present gated restore/reset plans for review; execute nothing"
+  elif [ "$mode" = "inconsistent" ]; then
+    echo "finding: contradictory or ambiguous boot parameters; refusing to guess the boot mode"
+  else
+    echo "finding: no crabby.recovery=1 flag: normal boot"
+  fi
+  echo "refused in this build:"
+  echo "  - restore/reset execution: disabled in this build (privileged helper does not exist yet)"
+  echo "  - mounting or mutating the persistence volume from a recovery boot: refused"
+  echo "  - consuming the first-boot done marker from a recovery boot: refused"
+fi
+[ "$mode" = "inconsistent" ] && exit 3
+exit 0
