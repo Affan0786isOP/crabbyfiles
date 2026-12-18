@@ -1374,3 +1374,13 @@ app, the testing still owed before the app can be called done.
       fed by a real enumerator/bridge), reconnect across VM
       snapshot revert; native display-protocol enumerator
       replacing the feed/clipboard seams
+- [x] Windows-feed producer (`window_feed.rs` +
+      `crabby-guest-agent feed --from wmctrl|sway|hyprland`,
+      2026-12-18, glint): fixture enumerator output for all
+      three sources round-trips through `parse_windows_feed`;
+      malformed/duplicate/multiple-focus/fold-collision inputs
+      refuse; atomic 0600 write + symlink refusals tested;
+      compat 214 lib tests
+- [ ] Feed producer against real `wmctrl`/`swaymsg`/`hyprctl`
+      output inside a guest (fixture text only so far);
+      service-unit loop that re-runs the producer on change
