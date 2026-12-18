@@ -17,6 +17,7 @@ use crabby_compat::clipboard_bridge::{
     clipboard_apply_plan, read_clipboard_input, validate_clipboard_bytes, write_clipboard_seam,
     ClipboardTool,
 };
+use crabby_compat::drag_drop::{read_drag_inbox, write_drag_outbox};
 use crabby_compat::guest_agent::caps;
 use crabby_compat::guest_agent_daemon::{
     offered_caps, probe_environment, run_guest_agent, EndReason, GuestAgentConfig,
@@ -35,6 +36,7 @@ crabby-guest-agent — guest-side seamless-VM agent (dry run unless --execute)
 usage:
   crabby-guest-agent [--socket PATH | --device PATH] [--name NAME]
                      [--windows-feed FILE] [--clipboard-file FILE]
+                     [--drag-drop-dir DIR]
                      [--heartbeat-secs N] [--poll-ms N] [--max-secs N]
                      [--handshake-secs N] [--reconnect-secs N] [--execute]
   crabby-guest-agent --probe
@@ -43,6 +45,9 @@ usage:
   crabby-guest-agent clipboard --from xclip|xsel|wl
                      [--input FILE] [--out FILE] [--execute]
   crabby-guest-agent clipboard --apply xclip|xsel|wl --seam FILE
+  crabby-guest-agent drag-drop --dir DIR --offer NAME [NAME...] [--execute]
+  crabby-guest-agent drag-drop --dir DIR --clear [--execute]
+  crabby-guest-agent drag-drop --dir DIR --show-inbox
   crabby-guest-agent --help
 
   --socket PATH        connect to an existing Unix socket (host serve end)
@@ -52,6 +57,8 @@ usage:
                        enables the windows cap
   --clipboard-file F   clipboard seam file synced both ways;
                        enables the clipboard cap
+  --drag-drop-dir DIR  drag-drop seam directory (outbox/inbox
+                       name lists); enables the drag-drop cap
   --heartbeat-secs N   heartbeat interval (default 5)
   --poll-ms N          seam poll interval (default 250)
   --max-secs N         stop cleanly after N seconds (default: run on)
@@ -78,9 +85,16 @@ the exact writer command for the seam's current bytes
 (format-aware; xsel cannot apply PNG) and runs nothing. The
 agent never spawns a clipboard tool itself.
 
-Without --windows-feed/--clipboard-file only the heartbeat cap is
-offered: this build has no display protocol, and the agent never
-invents windows or clipboard contents.";
+drag-drop: bridge the --drag-drop-dir seam. --offer records base
+names (never paths) as the current guest->host offer in
+DIR/outbox; --clear empties it; --show-inbox prints the recorded
+host->guest offer names from DIR/inbox. Dry run validates and
+prints the names without writing; --execute writes atomically
+(0600). Names only: nothing is materialized as files.
+
+Without seams only the heartbeat cap is offered: this build has
+no display protocol, and the agent never invents windows,
+clipboard contents, or drag offers.";
 
 struct Args {
     socket: Option<PathBuf>,
@@ -120,8 +134,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         };
         match arg {
             "--socket" | "--device" | "--name" | "--windows-feed" | "--clipboard-file"
-            | "--heartbeat-secs" | "--poll-ms" | "--max-secs" | "--handshake-secs"
-            | "--reconnect-secs" => {
+            | "--drag-drop-dir" | "--heartbeat-secs" | "--poll-ms" | "--max-secs"
+            | "--handshake-secs" | "--reconnect-secs" => {
                 if seen.contains(&arg) {
                     return Err(format!("{arg} given twice"));
                 }
@@ -131,6 +145,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     "--name" => "--name",
                     "--windows-feed" => "--windows-feed",
                     "--clipboard-file" => "--clipboard-file",
+                    "--drag-drop-dir" => "--drag-drop-dir",
                     "--heartbeat-secs" => "--heartbeat-secs",
                     "--poll-ms" => "--poll-ms",
                     "--max-secs" => "--max-secs",
@@ -144,6 +159,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     "--name" => out.config.agent_name = v,
                     "--windows-feed" => out.config.windows_feed = Some(PathBuf::from(v)),
                     "--clipboard-file" => out.config.clipboard_file = Some(PathBuf::from(v)),
+                    "--drag-drop-dir" => out.config.drag_drop_dir = Some(PathBuf::from(v)),
                     "--heartbeat-secs" => {
                         out.config.heartbeat_interval =
                             Duration::from_secs(parse_positive(&v, arg)?)
@@ -581,6 +597,190 @@ fn run_clipboard(args: &[String]) -> ExitCode {
     }
 }
 
+enum DragDropMode {
+    Offer {
+        dir: PathBuf,
+        names: Vec<String>,
+        execute: bool,
+    },
+    Clear {
+        dir: PathBuf,
+        execute: bool,
+    },
+    ShowInbox {
+        dir: PathBuf,
+    },
+}
+
+fn parse_drag_drop_args(args: &[String]) -> Result<DragDropMode, String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut offer: Option<Vec<String>> = None;
+    let mut clear = false;
+    let mut show_inbox = false;
+    let mut execute = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--dir" => {
+                if dir.is_some() {
+                    return Err("--dir given twice".into());
+                }
+                i += 1;
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| "--dir needs a value".to_string())?;
+                dir = Some(PathBuf::from(v));
+            }
+            "--offer" => {
+                if offer.is_some() {
+                    return Err("--offer given twice".into());
+                }
+                // Names follow until the next flag; a name
+                // starting with "--" would be refused by the
+                // name rule anyway, so flag-shaped tokens
+                // end the list.
+                let mut names = Vec::new();
+                while let Some(next) = args.get(i + 1) {
+                    if next.starts_with("--") {
+                        break;
+                    }
+                    names.push(next.clone());
+                    i += 1;
+                }
+                if names.is_empty() {
+                    return Err("--offer needs at least one file name".into());
+                }
+                offer = Some(names);
+            }
+            "--clear" => {
+                if clear {
+                    return Err("--clear given twice".into());
+                }
+                clear = true;
+            }
+            "--show-inbox" => {
+                if show_inbox {
+                    return Err("--show-inbox given twice".into());
+                }
+                show_inbox = true;
+            }
+            "--execute" => {
+                if execute {
+                    return Err("--execute given twice".into());
+                }
+                execute = true;
+            }
+            other => return Err(format!("unknown drag-drop argument {other:?}")),
+        }
+        i += 1;
+    }
+    let dir = dir.ok_or("drag-drop needs --dir DIR")?;
+    let modes = offer.is_some() as u8 + clear as u8 + show_inbox as u8;
+    if modes != 1 {
+        return Err("drag-drop takes exactly one of --offer, --clear, --show-inbox".into());
+    }
+    if show_inbox && execute {
+        return Err("drag-drop --show-inbox only reads; --execute does not apply".into());
+    }
+    if let Some(names) = offer {
+        // Validate at parse time so a bad name is a usage
+        // error (rc2), not a half-written seam.
+        crabby_compat::drag_drop::format_drag_names(&names)?;
+        Ok(DragDropMode::Offer {
+            dir,
+            names,
+            execute,
+        })
+    } else if clear {
+        Ok(DragDropMode::Clear { dir, execute })
+    } else {
+        Ok(DragDropMode::ShowInbox { dir })
+    }
+}
+
+fn run_drag_drop(args: &[String]) -> ExitCode {
+    let mode = match parse_drag_drop_args(args) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("crabby-guest-agent drag-drop: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match mode {
+        DragDropMode::ShowInbox { dir } => match read_drag_inbox(&dir) {
+            Ok(names) => {
+                for name in &names {
+                    println!("{name}");
+                }
+                eprintln!(
+                    "{} recorded host offer name(s) in {}; names only, nothing materialized",
+                    names.len(),
+                    dir.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("crabby-guest-agent drag-drop: {e}");
+                ExitCode::from(1)
+            }
+        },
+        DragDropMode::Offer {
+            dir,
+            names,
+            execute,
+        } => {
+            if execute {
+                match write_drag_outbox(&dir, &names) {
+                    Ok(()) => {
+                        println!(
+                            "recorded {} drag-drop offer name(s) in {}/outbox",
+                            names.len(),
+                            dir.display()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("crabby-guest-agent drag-drop: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                for name in &names {
+                    println!("{name}");
+                }
+                eprintln!(
+                    "dry run: {} valid offer name(s); re-run with --execute to write {}/outbox",
+                    names.len(),
+                    dir.display()
+                );
+                ExitCode::SUCCESS
+            }
+        }
+        DragDropMode::Clear { dir, execute } => {
+            if execute {
+                match write_drag_outbox(&dir, &[]) {
+                    Ok(()) => {
+                        println!("cleared drag-drop offer in {}/outbox", dir.display());
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("crabby-guest-agent drag-drop: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                eprintln!(
+                    "dry run: would clear {}/outbox; re-run with --execute",
+                    dir.display()
+                );
+                ExitCode::SUCCESS
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let args = match utf8_args(raw.into_iter()) {
@@ -595,6 +795,9 @@ fn main() -> ExitCode {
     }
     if args.first().map(String::as_str) == Some("clipboard") {
         return run_clipboard(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("drag-drop") {
+        return run_drag_drop(&args[1..]);
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         if args.len() == 1 {
@@ -656,6 +859,14 @@ fn main() -> ExitCode {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "none (clipboard cap not offered)".into())
         );
+        println!(
+            "drag-drop dir: {}",
+            args.config
+                .drag_drop_dir
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none (drag-drop cap not offered)".into())
+        );
         println!("re-run with --execute to serve the session");
         return ExitCode::SUCCESS;
     }
@@ -678,7 +889,7 @@ fn main() -> ExitCode {
                 println!(
                     "session ended: {} (negotiated caps {}, heartbeats {}, \
                      window messages {}, clipboard sent {}, received {}, \
-                     windows-feed error transitions {}, clipboard error transitions {})",
+                     windows-feed error transitions {}, clipboard error transitions {}, drag offers sent {}, received {}, drag-drop error transitions {})",
                     report.end_reason.label(),
                     caps_label(report.negotiated_caps),
                     report.heartbeats_sent,
@@ -687,6 +898,9 @@ fn main() -> ExitCode {
                     report.clipboard_received,
                     report.windows_feed_errors,
                     report.clipboard_errors,
+                    report.drag_offers_sent,
+                    report.drag_offers_received,
+                    report.drag_drop_errors,
                 );
                 if report.end_reason == EndReason::HostShutdown
                     || report.end_reason == EndReason::MaxRuntime
@@ -766,6 +980,57 @@ mod tests {
         ] {
             assert!(parse_feed_args(&bad).is_err(), "must refuse {bad:?}");
         }
+    }
+
+    #[test]
+    fn drag_drop_args_parse_and_refuse() {
+        let ok = parse_drag_drop_args(&[
+            "--dir".into(),
+            "/tmp/drag".into(),
+            "--offer".into(),
+            "a.txt".into(),
+            "b.png".into(),
+            "--execute".into(),
+        ])
+        .unwrap();
+        match ok {
+            DragDropMode::Offer { names, execute, .. } => {
+                assert_eq!(names, vec!["a.txt".to_string(), "b.png".into()]);
+                assert!(execute);
+            }
+            _ => panic!("expected offer mode"),
+        }
+        for bad in [
+            vec!["--offer".into(), "a.txt".into()],
+            vec!["--dir".into(), "/tmp/drag".into()],
+            vec![
+                "--dir".into(),
+                "/tmp/drag".into(),
+                "--offer".into(),
+                "dir/evil.txt".into(),
+            ],
+            vec![
+                "--dir".into(),
+                "/tmp/drag".into(),
+                "--clear".into(),
+                "--show-inbox".into(),
+            ],
+            vec![
+                "--dir".into(),
+                "/tmp/drag".into(),
+                "--show-inbox".into(),
+                "--execute".into(),
+            ],
+            vec!["--dir".into(), "/tmp/drag".into(), "--bogus".into()],
+            vec!["--dir".into()],
+        ] {
+            assert!(parse_drag_drop_args(&bad).is_err(), "must refuse {bad:?}");
+        }
+        let args = parse_args(&["--drag-drop-dir".to_string(), "/tmp/drag".to_string()]).unwrap();
+        assert_eq!(
+            args.config.drag_drop_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/drag"))
+        );
     }
 
     #[test]
