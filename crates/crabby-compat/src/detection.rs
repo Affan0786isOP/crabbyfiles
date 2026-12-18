@@ -230,11 +230,21 @@ pub(crate) fn read_bounded_text(path: &Path, cap: u64) -> std::io::Result<String
     crate::textfmt::read_bounded_text(path, cap)
 }
 
+/// Runtime install roots hold a handful of versions; cap the
+/// listing so a planted tree with millions of entries cannot
+/// make detection collect (and stat) them all.
+const MAX_CHILD_DIRS: usize = 4096;
+
 fn child_dirs(dir: &Path) -> Vec<PathBuf> {
+    child_dirs_capped(dir, MAX_CHILD_DIRS)
+}
+
+fn child_dirs_capped(dir: &Path, cap: usize) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = match std::fs::read_dir(dir) {
         Ok(rd) => rd
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.is_dir())
+            .take(cap)
             .collect(),
         Err(_) => Vec::new(),
     };
@@ -561,6 +571,19 @@ pub(crate) mod testutil {
 mod tests {
     use super::testutil::*;
     use super::*;
+
+    #[test]
+    fn child_dirs_listing_is_capped() {
+        let root = fixture_dir("child-dirs-cap");
+        for i in 0..6 {
+            std::fs::create_dir_all(root.join(format!("v{i}"))).unwrap();
+        }
+        std::fs::write(root.join("afile"), b"x").unwrap();
+        assert_eq!(child_dirs_capped(&root, 3).len(), 3);
+        assert_eq!(child_dirs(&root).len(), 6);
+        assert!(child_dirs(&root.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn version_keys_order_numerically() {

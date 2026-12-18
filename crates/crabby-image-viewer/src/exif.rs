@@ -13,8 +13,19 @@ use render::Image;
 /// Ordered label/value pairs for display.
 pub type Fields = Vec<(String, String)>;
 
+/// Display cap for one EXIF field value: a hostile ASCII tag
+/// can declare ~1M chars, which the info panel and agent facade
+/// would otherwise carry whole.
+const MAX_FIELD_CHARS: usize = 512;
+
 fn push(fields: &mut Fields, label: &str, value: String) {
-    let value = value.trim().trim_matches('\0').trim().to_string();
+    let value: String = value
+        .trim()
+        .trim_matches('\0')
+        .trim()
+        .chars()
+        .take(MAX_FIELD_CHARS)
+        .collect();
     if !value.is_empty() && !fields.iter().any(|(l, _)| l == label) {
         fields.push((label.to_string(), value));
     }
@@ -188,8 +199,12 @@ impl<'a> Tiff<'a> {
         if ty != 2 {
             return None;
         }
+        // Slice-cap before allocating: only the first bytes can
+        // survive the field cap in push().
+        let bytes = self.value_bytes(entry, ty, count)?;
+        let bytes = &bytes[..bytes.len().min(MAX_FIELD_CHARS * 4)];
         Some(
-            String::from_utf8_lossy(self.value_bytes(entry, ty, count)?)
+            String::from_utf8_lossy(bytes)
                 .trim_matches('\0')
                 .trim()
                 .to_string(),

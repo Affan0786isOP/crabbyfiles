@@ -506,14 +506,29 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 pub fn root_fstype_from_mounts(mounts: &str) -> Option<String> {
     for line in mounts.lines() {
         let mut f = line.split_whitespace();
-        let _dev = f.next()?;
-        let mount = f.next()?;
-        let fstype = f.next()?;
+        // A malformed/short line must not hide a later root line.
+        let (Some(_dev), Some(mount), Some(fstype)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
         if mount == "/" {
             return Some(fstype.to_string());
         }
     }
     None
+}
+
+/// Read a kernel-generated text file (`/proc/...`, `/sys/...`)
+/// bounded and lossily. A non-UTF8 mountpoint/device elsewhere in
+/// `/proc/mounts` must not fail the whole read and leave the root
+/// filesystem "unreadable"; lossy conversion keeps every parseable
+/// line. No regular-file requirement: kernel files report size 0
+/// and are not all regular. Mirrors the installer helper (#518).
+fn read_kernel_text(path: &Path, cap: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 pub fn json_string_field(json: &str, key: &str) -> Option<String> {
@@ -638,16 +653,50 @@ fn read_snapshot_info(path: &Path) -> String {
     String::from_utf8(buf).unwrap_or_default()
 }
 
+/// Bounds for snapshot-store listings: a planted huge directory
+/// must not exhaust memory or stall detection by sheer entry
+/// count. Real timeshift/snapper stores hold far fewer entries.
+const MAX_STORE_ENTRIES_SCANNED: usize = 8192;
+const MAX_STORE_SUBDIRS: usize = 4096;
+const MAX_SNAPPER_CONFIGS: usize = 256;
+
 fn list_subdirs(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+    list_subdirs_capped(path, MAX_STORE_ENTRIES_SCANNED, MAX_STORE_SUBDIRS)
+}
+
+fn list_subdirs_capped(
+    path: &Path,
+    max_scanned: usize,
+    max_collected: usize,
+) -> Result<Vec<PathBuf>, std::io::Error> {
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(path)? {
+    // Cap during iteration, not after collecting: collecting
+    // first is exactly the unbounded allocation being refused.
+    for entry in std::fs::read_dir(path)?.take(max_scanned) {
         let entry = entry?;
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             out.push(entry.path());
+            if out.len() >= max_collected {
+                break;
+            }
         }
     }
     out.sort();
     Ok(out)
+}
+
+/// Snapper config names, bounded the same way: only the first
+/// `MAX_SNAPPER_CONFIGS` names are kept for the status detail.
+fn snapper_config_names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.take(MAX_STORE_ENTRIES_SCANNED)
+                .filter_map(|e| e.ok())
+                .take(MAX_SNAPPER_CONFIGS)
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
@@ -743,13 +792,7 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
 
 fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
     let exe = find_in_path("snapper");
-    let config_names: Vec<String> = std::fs::read_dir("/etc/snapper/configs")
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    let config_names = snapper_config_names(Path::new("/etc/snapper/configs"));
     let store = Path::new("/.snapshots");
     let mut denied = false;
     let mut readable = false;
@@ -845,7 +888,7 @@ fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
 
 fn detect_btrfs() -> Provider {
     let exe = find_in_path("btrfs");
-    let fstype = std::fs::read_to_string("/proc/mounts")
+    let fstype = read_kernel_text(Path::new("/proc/mounts"), 4 * 1024 * 1024)
         .ok()
         .and_then(|m| root_fstype_from_mounts(&m));
     let (status, detail) = match (fstype.as_deref(), exe.is_some()) {
@@ -2681,6 +2724,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn store_listings_are_bounded_during_iteration() {
+        let dir = std::env::temp_dir().join(format!("crabby-listbounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..20 {
+            std::fs::create_dir_all(dir.join(format!("snap{i:02}"))).unwrap();
+            std::fs::write(dir.join(format!("file{i:02}")), "x").unwrap();
+        }
+        // Collected cap honoured; result still sorted.
+        let capped = super::list_subdirs_capped(&dir, 8192, 5).unwrap();
+        assert_eq!(capped.len(), 5);
+        let mut sorted = capped.clone();
+        sorted.sort();
+        assert_eq!(capped, sorted);
+        // Scanned cap honoured: scanning 3 entries can collect
+        // at most 3 subdirs however many exist.
+        assert!(super::list_subdirs_capped(&dir, 3, 4096).unwrap().len() <= 3);
+        // Uncapped-shape call still lists every subdir, no files.
+        assert_eq!(super::list_subdirs(&dir).unwrap().len(), 20);
+        // Snapper config names are capped too.
+        let names = super::snapper_config_names(&dir);
+        assert_eq!(names.len(), 40.min(super::MAX_SNAPPER_CONFIGS));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn perms(list: &[Permission]) -> BTreeSet<Permission> {
@@ -2718,6 +2787,32 @@ mod tests {
         let mounts = "proc /proc proc rw 0 0\n/dev/sda2 / btrfs rw,subvol=/@ 0 0\n";
         assert_eq!(root_fstype_from_mounts(mounts).as_deref(), Some("btrfs"));
         assert_eq!(root_fstype_from_mounts("proc /proc proc rw 0 0\n"), None);
+        // A malformed/short line before the root line is skipped,
+        // not fatal to the whole table.
+        let mounts = "garbage\n\n/dev/sda2 / ext4 rw 0 0\n";
+        assert_eq!(root_fstype_from_mounts(mounts).as_deref(), Some("ext4"));
+    }
+
+    #[test]
+    fn kernel_text_read_is_bounded_and_lossy() {
+        let dir = std::env::temp_dir().join(format!("crabby-kerneltext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Non-UTF8 mountpoint elsewhere in the table: read_to_string
+        // would fail whole and root would report unreadable.
+        let mounts = dir.join("mounts");
+        let mut bytes = b"/dev/sdb1 /mnt/\xff\xfe ext4 rw 0 0\n".to_vec();
+        bytes.extend_from_slice(b"/dev/sda2 / btrfs rw,subvol=/@ 0 0\n");
+        std::fs::write(&mounts, &bytes).unwrap();
+        assert!(std::fs::read_to_string(&mounts).is_err());
+        let text = super::read_kernel_text(&mounts, 4 * 1024 * 1024).unwrap();
+        assert_eq!(root_fstype_from_mounts(&text).as_deref(), Some("btrfs"));
+        // Oversize is truncated at the cap, never loaded whole.
+        let big = dir.join("big");
+        std::fs::write(&big, vec![b'x'; 8192]).unwrap();
+        assert_eq!(super::read_kernel_text(&big, 1024).unwrap().len(), 1024);
+        assert!(super::read_kernel_text(&dir.join("missing"), 1024).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

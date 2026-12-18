@@ -29,6 +29,9 @@ use crate::index_maintenance::{
     RootState,
 };
 use crate::model::{Category, Engine, ItemAction, ScoredItem, SourceStatus};
+use crate::smart_folder::{
+    evaluate_smart_folder, preset_smart_folders, validate_smart_folder, FileEntry, SmartFolder,
+};
 
 /// Bounds enforced regardless of host configuration.
 pub const MAX_QUERY_CHARS: usize = 512;
@@ -172,6 +175,34 @@ pub struct IndexMaintenanceView {
     pub planned_files: u64,
     pub planned_estimated_ms: u64,
     pub next_run_at: Option<i64>,
+}
+
+/// Leap-14 smart-folder evaluation as an agent may see it:
+/// matches over caller-supplied entries with the criteria
+/// each match satisfied. The facade walks no filesystem and
+/// creates no folder; paths echoed are the caller's own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmartFolderMatchView {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub modified_unix: i64,
+    pub matched: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmartFolderView {
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub matches: Vec<SmartFolderMatchView>,
+    pub matched_total: usize,
+    pub scanned: usize,
+    pub truncated_entries: usize,
+    pub invalid_entries: usize,
+    pub counts_by_kind: Vec<(String, usize)>,
+    pub total_size_bytes: u64,
+    pub summary: String,
 }
 
 enum Undo {
@@ -384,6 +415,39 @@ impl AgentApi {
                 },
             },
             ActionInfo {
+                name: "evaluate_smart_folder",
+                description: "Leap-14 smart-folder evaluation over caller-supplied file entries: typed criteria (kind/extension/size/dates/path/tags/hidden/content excerpt), per-match explanation, fail-closed on an invalid folder (walks and creates nothing)",
+                allowed: self.permissions.can_query,
+                requires_confirmation: false,
+                reason: if self.permissions.can_query {
+                    "allowed".into()
+                } else {
+                    "permission denied".into()
+                },
+            },
+            ActionInfo {
+                name: "list_smart_folder_presets",
+                description: "Leap-14 built-in smart-folder presets (names, descriptions, criteria labels)",
+                allowed: self.permissions.can_query,
+                requires_confirmation: false,
+                reason: if self.permissions.can_query {
+                    "allowed".into()
+                } else {
+                    "permission denied".into()
+                },
+            },
+            ActionInfo {
+                name: "validate_smart_folder",
+                description: "Validate a smart-folder definition (all problems at once, changes nothing)",
+                allowed: self.permissions.can_query,
+                requires_confirmation: false,
+                reason: if self.permissions.can_query {
+                    "allowed".into()
+                } else {
+                    "permission denied".into()
+                },
+            },
+            ActionInfo {
                 name: "assess_index_health",
                 description: "Leap-13 index health score/grade over caller-supplied root statistics (counts only)",
                 allowed: self.permissions.can_query,
@@ -567,6 +631,81 @@ impl AgentApi {
         }
         let health = assess_index_health(roots, policy, now);
         Ok((health.score, health.grade.label().to_string(), health.notes))
+    }
+
+    /// Leap-14 smart-folder evaluation over caller-supplied
+    /// entries. Read-only planning: walks no filesystem,
+    /// opens no index, creates no directory.
+    pub fn evaluate_smart_folder(
+        &mut self,
+        folder: &SmartFolder,
+        entries: &[FileEntry],
+        now: i64,
+    ) -> Result<SmartFolderView, String> {
+        self.charge(false, now)?;
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        let result = evaluate_smart_folder(folder, entries, now);
+        Ok(SmartFolderView {
+            summary: result.summary(&folder.name),
+            valid: result.valid,
+            errors: result.errors,
+            matches: result
+                .matches
+                .iter()
+                .map(|m| SmartFolderMatchView {
+                    path: m.path.clone(),
+                    name: m.name.clone(),
+                    kind: m.kind.id().to_string(),
+                    size_bytes: m.size_bytes,
+                    modified_unix: m.modified_unix,
+                    matched: m.matched.clone(),
+                })
+                .collect(),
+            matched_total: result.matched_total,
+            scanned: result.scanned,
+            truncated_entries: result.truncated_entries,
+            invalid_entries: result.invalid_entries,
+            counts_by_kind: result.counts_by_kind,
+            total_size_bytes: result.total_size_bytes,
+        })
+    }
+
+    /// Leap-14 built-in presets as (name, description,
+    /// criterion labels). Definitions only; evaluating one
+    /// still needs caller-supplied entries.
+    pub fn list_smart_folder_presets(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<(String, String, Vec<String>)>, String> {
+        self.charge(false, now)?;
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        Ok(preset_smart_folders()
+            .iter()
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    f.description.clone(),
+                    f.criteria.iter().map(|c| c.label()).collect(),
+                )
+            })
+            .collect())
+    }
+
+    /// Validate a smart-folder definition. Read-only.
+    pub fn validate_smart_folder(
+        &mut self,
+        folder: &SmartFolder,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.charge(false, now)?;
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        Ok(validate_smart_folder(folder))
     }
 
     /// Execute a result by id. Records history (frecency) for
@@ -837,6 +976,56 @@ mod tests {
         assert!(denied
             .plan_index_maintenance(&[], &conditions, &policy, NOW)
             .is_err());
+    }
+
+    #[test]
+    fn smart_folder_verbs_are_read_gated_plans() {
+        use crate::smart_folder::Criterion;
+        let folder = SmartFolder::new(
+            "Big PDFs",
+            vec![
+                Criterion::ExtensionIn(vec!["pdf".into()]),
+                Criterion::SizeAtLeast(1_000),
+            ],
+        );
+        let entries = vec![
+            FileEntry::new("/d/a.pdf", 2_000, NOW - 60),
+            FileEntry::new("/d/b.txt", 2_000, NOW - 60),
+        ];
+        let mut facade = api(AgentPermissions::default());
+        assert!(facade
+            .validate_smart_folder(&folder, NOW)
+            .unwrap()
+            .is_empty());
+        let view = facade
+            .evaluate_smart_folder(&folder, &entries, NOW)
+            .unwrap();
+        assert!(view.valid);
+        assert_eq!(view.matched_total, 1);
+        assert_eq!(view.matches[0].kind, "pdf");
+        assert_eq!(view.matches[0].matched.len(), 2);
+        let presets = facade.list_smart_folder_presets(NOW).unwrap();
+        assert_eq!(presets.len(), 5);
+        assert!(presets
+            .iter()
+            .all(|(_, d, c)| !d.is_empty() && !c.is_empty()));
+        assert!(facade
+            .actions()
+            .iter()
+            .any(|a| a.name == "evaluate_smart_folder" && a.allowed));
+        // Invalid folder through the facade: fail-closed, no matches.
+        let bad = SmartFolder::new("", vec![]);
+        let view = facade.evaluate_smart_folder(&bad, &entries, NOW).unwrap();
+        assert!(!view.valid && view.matches.is_empty());
+        // No query permission: refused.
+        let mut denied = api(AgentPermissions {
+            can_query: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied
+            .evaluate_smart_folder(&folder, &entries, NOW)
+            .is_err());
+        assert!(denied.list_smart_folder_presets(NOW).is_err());
     }
 
     #[test]

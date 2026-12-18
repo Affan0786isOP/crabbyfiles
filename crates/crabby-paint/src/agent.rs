@@ -14,6 +14,7 @@
 use std::path::Path;
 
 use crate::canvas::{encode_bmp, Canvas, Histogram, History};
+use crate::imaging::{self, FillMetric, ImageStats, WandReport};
 use crate::png::encode_png_rgba;
 use crate::studio::{self, ArrowHeads, SymmetryMode, TrimMode};
 
@@ -261,6 +262,37 @@ impl AgentApi {
         Ok(self.canvas.histogram())
     }
 
+    /// Image statistics (entropy, percentiles, dominant
+    /// colours): read-gated like `histogram`, since dominant
+    /// colours disclose image content. Read-only.
+    pub fn image_stats(&self, top_n: usize) -> Result<ImageStats, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        imaging::image_stats(&self.canvas, top_n)
+            .ok_or_else(|| "canvas dimensions do not match its pixel buffer".into())
+    }
+
+    /// Magic-wand preview: what a fill at (`x`, `y`) would
+    /// select, without changing anything. Read-gated like
+    /// `pick`; the report reveals region shape/colour.
+    pub fn wand_probe(
+        &self,
+        x: i32,
+        y: i32,
+        tolerance: u16,
+        metric: FillMetric,
+        contiguous: bool,
+    ) -> Result<WandReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        imaging::wand_report(&self.canvas, x, y, tolerance, metric, contiguous)
+            .ok_or_else(|| format!("({x}, {y}) is outside the canvas"))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -304,6 +336,20 @@ impl AgentApi {
             ActionInfo {
                 name: "histogram",
                 description: "Per-channel/luma tone histogram bin counts",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "image_stats",
+                description: "Entropy, luma percentiles and dominant colours (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "wand_probe",
+                description: "Preview a magic-wand/fill region without changing it (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason,
@@ -1486,6 +1532,36 @@ mod tests {
         let err = api.export(Path::new(&long_path), true, 2).unwrap_err();
         assert!(err.contains("too long"), "{err}");
         assert!(api.audit().iter().all(|e| !e.ok));
+    }
+
+    #[test]
+    fn image_stats_and_wand_probe_are_read_gated() {
+        let api = control_api(); // 4x3
+        let stats = api.image_stats(4).unwrap();
+        assert_eq!(stats.counted, 12);
+        let probe = api
+            .wand_probe(0, 0, 0, crate::imaging::FillMetric::Chebyshev, true)
+            .unwrap();
+        assert!(probe.matched >= 1 && probe.changed == 0);
+        assert!(api
+            .wand_probe(99, 0, 0, crate::imaging::FillMetric::Chebyshev, true)
+            .is_err());
+        for name in ["image_stats", "wand_probe"] {
+            let a = api.actions().into_iter().find(|a| a.name == name).unwrap();
+            assert!(a.allowed && !a.requires_confirmation, "{name}");
+        }
+        let denied = AgentApi::new(
+            Canvas::new(2, 2, 0xff000000),
+            AgentPermissions {
+                can_read: false,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.image_stats(4).is_err());
+        assert!(denied
+            .wand_probe(0, 0, 0, crate::imaging::FillMetric::Luma, false)
+            .is_err());
     }
 
     #[test]

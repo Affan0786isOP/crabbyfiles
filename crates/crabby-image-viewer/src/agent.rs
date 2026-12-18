@@ -52,7 +52,6 @@ use crate::tools::{
     BatchReport, BatchScope, BatchSettings, DuplicateScan, DEFAULT_MAX_DISTANCE,
 };
 use crate::view::{Rotation, ViewTransform, MAX_SCALE, MIN_SCALE};
-use std::io::Read;
 use std::path::Path;
 
 /// Cap on gallery entries returned by one list read.
@@ -227,10 +226,13 @@ impl AgentApi {
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
         // Bounded audit: oldest entries drop past the cap so a
-        // long-lived host cannot grow without limit.
+        // long-lived host cannot grow without limit, and each
+        // detail is truncated (file names inside it are
+        // caller/filesystem-controlled).
         if self.audit.len() >= 1024 {
             self.audit.drain(..256);
         }
+        let detail: String = detail.chars().take(512).collect();
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -315,22 +317,24 @@ impl AgentApi {
         if query.chars().count() > 256 {
             return Err("search query too long (256 chars max)".into());
         }
+        // Token cap: each token is a substring scan over every
+        // gallery path, so token count is the complexity knob.
         let tokens: Vec<String> = query
             .split_whitespace()
             .map(|t| t.to_ascii_lowercase())
             .collect();
+        if tokens.len() > 16 {
+            return Err("search query has too many tokens (16 max)".into());
+        }
         let limit = limit.clamp(1, MAX_RESULTS);
         let mut out = Vec::new();
         for (i, path) in self.gallery.paths.iter().enumerate() {
-            let summary = self.summary(i, path);
-            let haystack = format!(
-                "{} {} {}",
-                summary.name.to_ascii_lowercase(),
-                summary.path.to_ascii_lowercase(),
-                summary.extension
-            );
+            // Match on the path text only; summary() stats the
+            // file, which only matched entries (<= MAX_RESULTS)
+            // should pay for.
+            let haystack = path.display().to_string().to_ascii_lowercase();
             if tokens.iter().all(|t| haystack.contains(t.as_str())) {
-                out.push(summary);
+                out.push(self.summary(i, path));
                 if out.len() >= limit {
                     break;
                 }
@@ -381,9 +385,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<MetadataReport, String> {
         let (_, path, name) = self.sensitive_path("read_metadata", index, now)?;
-        let mut prefix = Vec::new();
-        std::fs::File::open(&path)
-            .and_then(|f| f.take(MAX_EXIF_PREFIX_BYTES).read_to_end(&mut prefix))
+        let prefix = safeio::read_prefix_bounded(&path, MAX_EXIF_PREFIX_BYTES, "image file")
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let metadata = xmp_metadata(&prefix);
         self.log(
@@ -485,19 +487,20 @@ impl AgentApi {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut prefix = Vec::new();
-        let read = std::fs::File::open(&path)
-            .and_then(|f| f.take(MAX_EXIF_PREFIX_BYTES).read_to_end(&mut prefix));
-        if let Err(e) = read {
-            self.log(
-                now,
-                "read_exif",
-                format!("EXIF read of {name:?} failed"),
-                false,
-                "no state changed",
-            );
-            return Err(format!("cannot read {}: {e}", path.display()));
-        }
+        let read = safeio::read_prefix_bounded(&path, MAX_EXIF_PREFIX_BYTES, "image file");
+        let prefix = match read {
+            Ok(prefix) => prefix,
+            Err(e) => {
+                self.log(
+                    now,
+                    "read_exif",
+                    format!("EXIF read of {name:?} failed"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("cannot read {}: {e}", path.display()));
+            }
+        };
         let mut fields = parse_exif_fields(&prefix);
         let has_gps = fields.iter().any(|(label, _)| label == "GPS");
         let location_withheld = has_gps && !self.permissions.can_read_location;
@@ -537,9 +540,7 @@ impl AgentApi {
         let Some(path) = self.gallery.paths.get(index).cloned() else {
             return Err(format!("no image with index {index}"));
         };
-        let mut prefix = Vec::new();
-        std::fs::File::open(&path)
-            .and_then(|f| f.take(MAX_EXIF_PREFIX_BYTES).read_to_end(&mut prefix))
+        let prefix = safeio::read_prefix_bounded(&path, MAX_EXIF_PREFIX_BYTES, "image file")
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let info = color_info(&prefix);
         self.log(
@@ -1224,7 +1225,9 @@ impl AgentApi {
                 "new_name is the current file name".into(),
             ));
         }
-        if new.exists() {
+        // symlink_metadata, not exists(): a dangling symlink at
+        // the target is still an entry rename would replace.
+        if std::fs::symlink_metadata(&new).is_ok() {
             return Err(refuse(
                 self,
                 format!("refused rename of image {index}: target exists"),
@@ -1268,12 +1271,14 @@ impl AgentApi {
             return Err(format!("no image with index {index}"));
         };
         let sidecar = Self::sidecar_path(path);
-        Ok(
-            safeio::read_text_bounded(&sidecar, safeio::MAX_EDIT_SIDECAR_BYTES, "edit sidecar")
-                .ok()
-                .and_then(|text| EditStack::from_sidecar(&text))
-                .unwrap_or_default(),
+        Ok(safeio::read_text_bounded_nofollow(
+            &sidecar,
+            safeio::MAX_EDIT_SIDECAR_BYTES,
+            "edit sidecar",
         )
+        .ok()
+        .and_then(|text| EditStack::from_sidecar(&text))
+        .unwrap_or_default())
     }
 
     /// Apply a non-destructive edit: writes the clamped stack
@@ -1321,6 +1326,8 @@ impl AgentApi {
             stack.adj.temperature,
             stack.adj.tint,
             stack.adj.vignette,
+            stack.adj.blacks,
+            stack.adj.whites,
         ]
         .iter()
         .all(|v| v.is_finite());
@@ -1340,9 +1347,12 @@ impl AgentApi {
         };
         let stack = stack.clamped();
         let sidecar = Self::sidecar_path(&path);
-        let previous_sidecar =
-            safeio::read_text_bounded(&sidecar, safeio::MAX_EDIT_SIDECAR_BYTES, "edit sidecar")
-                .ok();
+        let previous_sidecar = safeio::read_text_bounded_nofollow(
+            &sidecar,
+            safeio::MAX_EDIT_SIDECAR_BYTES,
+            "edit sidecar",
+        )
+        .ok();
         let applied_sidecar = if stack.is_identity() {
             match std::fs::remove_file(&sidecar) {
                 Ok(()) => None,
@@ -1357,7 +1367,7 @@ impl AgentApi {
             }
         } else {
             let text = stack.to_sidecar();
-            if let Err(e) = safeio::write_sidecar_atomic(&sidecar, &text) {
+            if let Err(e) = safeio::write_edit_sidecar_atomic(&sidecar, &text) {
                 return Err(refuse(
                     self,
                     format!("edit of image {index} failed"),
@@ -1424,13 +1434,32 @@ impl AgentApi {
             );
             return Err("confirmation required for this action".into());
         }
+        // Caller-supplied sidecar texts are bounded by the same
+        // cap the load enforces; anything larger could only
+        // persist an unloadable sidecar.
+        if [expected, previous]
+            .iter()
+            .any(|t| t.is_some_and(|t| t.len() as u64 > safeio::MAX_EDIT_SIDECAR_BYTES))
+        {
+            self.log(
+                now,
+                "edit_image",
+                format!("refused edit undo of image {index}: sidecar text over cap"),
+                false,
+                "no state changed",
+            );
+            return Err("sidecar text exceeds the edit-sidecar cap".into());
+        }
         let Some(path) = self.gallery.paths.get(index).cloned() else {
             return Err(format!("no image with index {index}"));
         };
         let sidecar = Self::sidecar_path(&path);
-        let current =
-            safeio::read_text_bounded(&sidecar, safeio::MAX_EDIT_SIDECAR_BYTES, "edit sidecar")
-                .ok();
+        let current = safeio::read_text_bounded_nofollow(
+            &sidecar,
+            safeio::MAX_EDIT_SIDECAR_BYTES,
+            "edit sidecar",
+        )
+        .ok();
         if current.as_deref() != expected {
             self.log(
                 now,
@@ -1444,7 +1473,7 @@ impl AgentApi {
             );
         }
         match previous {
-            Some(text) => safeio::write_sidecar_atomic(&sidecar, text)
+            Some(text) => safeio::write_edit_sidecar_atomic(&sidecar, text)
                 .map_err(|e| format!("restore sidecar {}: {e}", sidecar.display()))?,
             None => match std::fs::remove_file(&sidecar) {
                 Ok(()) => {}
@@ -1930,6 +1959,46 @@ mod tests {
         for verb in ["health", "search_images", "read_metadata", "analyze_image"] {
             assert!(names.contains(&verb), "missing {verb}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn search_token_cap_and_audit_truncation() {
+        let api = AgentApi::new(gallery(), AgentPermissions::default());
+        let many = vec!["img"; 17].join(" ");
+        assert!(api.search_images(&many, 10).is_err());
+        assert_eq!(api.search_images("img1", 10).unwrap().len(), 1);
+        // Audit details truncate at 512 chars however long the
+        // file name inside them is.
+        let long_name = format!("{}.jpg", "x".repeat(600));
+        let mut api = AgentApi::new(
+            Gallery::new(vec![PathBuf::from(format!("/photos/{long_name}"))], 0),
+            AgentPermissions {
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        api.copy_path_to_clipboard(0, true, 1).unwrap();
+        assert!(api.audit().iter().all(|e| e.detail.chars().count() <= 512));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_refuses_dangling_symlink_target() {
+        let dir = std::env::temp_dir().join(format!("crabby-viewer-dangle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("a.jpg");
+        std::fs::write(&old, b"jpeg").unwrap();
+        std::os::unix::fs::symlink(dir.join("gone.jpg"), dir.join("b.jpg")).unwrap();
+        let mut api = AgentApi::new(
+            Gallery::new(vec![old.clone()], 0),
+            AgentPermissions {
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(api.rename_image(0, "b.jpg", true, 1).is_err());
+        assert!(old.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

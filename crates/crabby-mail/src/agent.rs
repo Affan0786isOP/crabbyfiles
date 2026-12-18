@@ -42,6 +42,7 @@ use crate::interop::{
     message_invite, message_to_eml, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport,
     Rsvp, UnsubscribeAction,
 };
+use crate::outbox_planner::{plan_outbox, snapshots_from_queue, OutboxPlan, OutboxPolicy};
 use crate::retention::{
     plan_retention, storage_report, RetentionConfig, RetentionPlan, RetentionPolicy, StorageReport,
 };
@@ -1256,6 +1257,54 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Outbox drain plan (Leap-14): which queued messages would
+    /// release now, which wait (undo window / backoff / auth
+    /// hold), which defer under batch caps, and which
+    /// dead-letter, each with a reason. Read-only and audited;
+    /// metadata only, nothing sent and no state changed — the
+    /// existing drain path applies plans, this facade has no
+    /// SMTP transport.
+    pub fn plan_outbox_drain(
+        &mut self,
+        policy: &OutboxPolicy,
+        now: i64,
+    ) -> Result<OutboxPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "plan_outbox_drain",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let snapshots = snapshots_from_queue(&self.store.outbox_queue);
+        match plan_outbox(&snapshots, policy, now) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "plan_outbox_drain",
+                    plan.summary(),
+                    true,
+                    "read-only plan",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.log(
+                    now,
+                    "plan_outbox_drain",
+                    format!("refused: {msg}"),
+                    false,
+                    "no state changed",
+                );
+                Err(msg)
+            }
+        }
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1515,6 +1564,13 @@ impl AgentApi {
             info(
                 "storage_report",
                 "Mailbox storage breakdown: totals, age buckets, top folders/sender domains, largest messages (metadata only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "plan_outbox_drain",
+                "Plan an outbox drain: release/hold/defer/dead-letter decisions with reasons (undo window, backoff, auth hold, batch caps); metadata only, nothing sent",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -2904,5 +2960,32 @@ mod tests {
         });
         assert!(denied.retention_plan(&policies, &config, now).is_err());
         assert!(denied.storage_report(now, 5, now).is_err());
+    }
+
+    #[test]
+    fn leap14_outbox_drain_verb_is_read_gated() {
+        let (mut api, _account, _inbox) = demo_api(AgentPermissions::default());
+        let now = 1_700_000_100;
+        let before = api.store.outbox_queue.len();
+        let plan = api
+            .plan_outbox_drain(&OutboxPolicy::default(), now)
+            .unwrap();
+        assert_eq!(plan.entries.len(), before);
+        assert_eq!(
+            api.store.outbox_queue.len(),
+            before,
+            "planning sent nothing"
+        );
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "plan_outbox_drain" && a.allowed));
+        let (mut denied, _a, _i) = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied
+            .plan_outbox_drain(&OutboxPolicy::default(), now)
+            .is_err());
     }
 }

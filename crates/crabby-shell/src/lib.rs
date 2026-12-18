@@ -11,6 +11,7 @@ pub mod desktop;
 pub mod layer_taskbar;
 pub mod lock_screen_policy;
 pub mod notification_center_model;
+pub mod notification_digest;
 pub mod quick;
 pub mod quick_settings_model;
 pub mod search_overlay_model;
@@ -58,6 +59,11 @@ pub use suite::{
 pub mod workspace_layouts;
 pub mod workspaces;
 
+pub use notification_digest::{
+    due_schedule, next_release, plan_notification_digest, validate_digest_policy, AppDigestMode,
+    AppDigestRule, DigestClock, DigestItem, DigestPlan, DigestPolicy, DigestSchedule,
+    DigestSection, ExcludeReason, HeldItem,
+};
 pub use session_restore::{
     assess_session_health, plan_session_restore, LaunchWave, MonitorInfo, RestoreEnvironment,
     SavedSession, SavedWindow, SessionHealth, SessionRestorePlan, SessionRestorePolicy,

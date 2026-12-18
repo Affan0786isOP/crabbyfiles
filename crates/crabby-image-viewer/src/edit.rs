@@ -962,11 +962,16 @@ pub fn write_export_new(desired: &Path, bytes: &[u8]) -> std::io::Result<PathBuf
             };
             desired.with_file_name(name)
         };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            // Exports are copies of the user's photos: private
+            // by default, like the sidecars.
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
             Ok(mut file) => {
                 // If the write itself fails, do not leave a
                 // truncated file masquerading as an export.

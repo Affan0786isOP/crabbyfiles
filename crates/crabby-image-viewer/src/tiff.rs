@@ -38,6 +38,14 @@ use render::Image;
 pub const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 /// Cap on one decompressed strip/tile segment.
 const MAX_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
+/// Aggregate normalised-sample cap (pixels x samples-per-pixel):
+/// the pixel cap alone allows 64 Mpx x 8 spp = 512M u16 samples
+/// (1 GiB) before any segment is read.
+const MAX_TOTAL_SAMPLES: u64 = 256 * 1024 * 1024;
+/// Tile dimension cap: tile geometry is attacker-declared and
+/// padding rows/columns are decompressed even when the image is
+/// tiny, so an unbounded tile forces unbounded segment work.
+const MAX_TILE_DIM: u32 = 65_536;
 /// Cap on IFD entries / array values we will read from a hostile file.
 const MAX_ENTRIES: usize = 512;
 const MAX_ARRAY: u32 = 1_000_000;
@@ -394,7 +402,14 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
         .map(|v| v.iter().map(|&x| x.clamp(0, 65535) as u16).collect())
         .unwrap_or_default();
     let tile = match (t.tag1(entries, 322), t.tag1(entries, 323)) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+        (Some(w), Some(h)) if w > 0 && h > 0 => {
+            if w > MAX_TILE_DIM as i64 || h > MAX_TILE_DIM as i64 {
+                return Err(format!(
+                    "TIFF tile {w}x{h} exceeds the {MAX_TILE_DIM} tile-dimension cap"
+                ));
+            }
+            Some((w as u32, h as u32))
+        }
         _ => None,
     };
     let (off_tag, count_tag) = if tile.is_some() {
@@ -832,6 +847,12 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
     }
 
     let (w, ht, spp) = (h.width as usize, h.height as usize, h.spp);
+    if (w as u64) * (ht as u64) * (spp as u64) > MAX_TOTAL_SAMPLES {
+        return Err(format!(
+            "TIFF is {}x{} with {spp} samples/pixel, over the aggregate sample cap",
+            h.width, h.height
+        ));
+    }
     // Normalised samples, w*h*spp.
     let mut samples: Vec<u16> = Vec::new();
     samples
@@ -916,8 +937,11 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
                 break;
             }
             let row = &bytes[r * row_bytes..(r + 1) * row_bytes];
-            let mut raw_row =
-                unpack_row(row, values_per_row, &h.bits, &channels, t.le, h.fill_order);
+            // Only columns inside the image are unpacked: tile
+            // padding past the right edge is attacker-declared
+            // width that must not size the row allocation.
+            let needed = values_per_row.min(w.saturating_sub(x0) * channels.len());
+            let mut raw_row = unpack_row(row, needed, &h.bits, &channels, t.le, h.fill_order);
             if h.predictor == 2 {
                 // Horizontal differencing, modulo 2^bits per channel.
                 let stride = channels.len();
@@ -956,7 +980,10 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
         None
     };
     let premultiplied = h.extra_samples.first() == Some(&1);
-    let mut pixels: Vec<u32> = Vec::with_capacity(w * ht);
+    let mut pixels: Vec<u32> = Vec::new();
+    pixels
+        .try_reserve_exact(w * ht)
+        .map_err(|_| "TIFF is too large to decode".to_string())?;
     for px in samples.chunks_exact(spp) {
         let alpha = alpha_at.map(|i| px[i]).unwrap_or(65535);
         let unpremultiply = |v: u16| -> u16 {

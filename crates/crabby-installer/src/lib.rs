@@ -111,6 +111,39 @@ pub(crate) fn capped_dir_entries(path: &std::path::Path, cap: usize) -> Vec<std:
     }
 }
 
+/// Read a kernel-generated text file (`/proc/...`, `/sys/...`)
+/// with a hard cap, decoding lossily. Unlike
+/// [`read_bounded_text`] there is no regular-file requirement:
+/// proc/sys entries are non-regular with size 0. Lossy decoding
+/// matters for safety: a non-UTF-8 mountpoint or device name in
+/// `/proc/mounts` must not fail the whole read and leave callers
+/// with an empty mount table (which would silently bypass the
+/// mounted-disk and mounted-path refusals). Oversize is an
+/// error, never a silent truncation: a mount table cut at the
+/// cap could hide the very mount a refusal depends on, so
+/// callers must fail closed on `Err` (cap+1 bytes are read to
+/// prove the file fits, so memory stays bounded).
+pub fn read_kernel_text(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    if cap == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "kernel-text cap must be positive",
+        ));
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?
+        .take(cap + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds {cap}-byte kernel-text cap", path.display()),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 pub use configgen::{build_config_bundle, BootloaderKind, ConfigBundle, LocaleProfile};
 pub use firstboot::{FirstBootState, FirstBootStep, ThemeChoice, UpdateChannel};
 pub use manifest::{
@@ -123,7 +156,9 @@ pub use png::{encode_png_argb, encode_png_rgba};
 
 #[cfg(test)]
 mod bounded_read_tests {
-    use super::{capped_dir_entries, read_bounded_text, read_bounded_text_capped};
+    use super::{
+        capped_dir_entries, read_bounded_text, read_bounded_text_capped, read_kernel_text,
+    };
 
     #[test]
     fn bounded_text_refuses_oversized_and_non_regular() {
@@ -176,6 +211,32 @@ mod bounded_read_tests {
         }
         assert_eq!(capped_dir_entries(&dir, 4).len(), 4);
         assert!(capped_dir_entries(&dir.join("missing"), 4).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kernel_text_is_lossy_and_capped() {
+        let dir = std::env::temp_dir().join(format!("crabby-ktext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Non-UTF-8 mountpoint bytes must not fail the whole
+        // mount-table read (empty table = refusal bypass).
+        let mounts = dir.join("mounts");
+        std::fs::write(&mounts, b"/dev/sda1 /mnt/\xff\xfe ext4 rw 0 0\n").unwrap();
+        let text = read_kernel_text(&mounts, 4096).unwrap();
+        assert!(text.starts_with("/dev/sda1 /mnt/"), "{text:?}");
+        assert!(text.contains("ext4 rw 0 0"), "{text:?}");
+        // Oversize is an error, never a truncated prefix: a
+        // mount table cut at the cap could hide a mount a
+        // refusal depends on. Exactly-at-cap still reads.
+        let big = dir.join("big");
+        std::fs::write(&big, vec![b'x'; 100_000]).unwrap();
+        assert!(read_kernel_text(&big, 1024).is_err());
+        let exact = dir.join("exact");
+        std::fs::write(&exact, vec![b'x'; 1024]).unwrap();
+        assert_eq!(read_kernel_text(&exact, 1024).unwrap().len(), 1024);
+        assert!(read_kernel_text(&dir.join("missing"), 1024).is_err());
+        assert!(read_kernel_text(&exact, 0).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
