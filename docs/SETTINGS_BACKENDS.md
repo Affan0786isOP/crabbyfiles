@@ -190,8 +190,15 @@ a timeout-bounded command executor seam; round 6 adds
 `session_services`, the orchestrator tying idle watcher +
 actuators, the family session watcher, and policy-audit
 recording of block/lock/sleep/hibernate decisions into one
-injected-input tick with next-wake computation; shell-loop
-wiring and live proof owed), with lid/button/
+injected-input tick with next-wake computation; round 7 adds
+`session_services_loop` — sysfs power-supply AC probe
+(bounded, fail-safe AC), activity seam-file mtime probe,
+civil date/hour from epoch + fixed tz offset, wake-capped
+runner, and the `crabby-shell session-services` CLI
+(--once/--max-ticks/--dry-run, strict args; without
+--dry-run idle deadlines run real systemctl/loginctl/xset).
+Input-device activity capture, DST database, family-block
+enforcement, and live proof owed), with lid/button/
 processor settings reported not-applied (privileged helper);
 explorer-options is read through `explorer_view_defaults`
 (toggles + per-folder memory); charmap's copy buffer goes to a

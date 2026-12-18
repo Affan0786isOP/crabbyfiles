@@ -7,6 +7,19 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Session-services loop runner (2026-12-18)
+- **`session_services_loop` + `crabby-shell
+  session-services` CLI**: the round-6 orchestrator now has
+  a caller — bounded sysfs power-supply AC probe
+  (fail-safe AC), activity seam-file mtime probe, civil
+  date/hour from epoch + fixed tz offset, wake-capped
+  runner with `--once`/`--max-ticks`/`--dry-run` and
+  strict rc2 args. Without `--dry-run`, idle deadlines
+  dispatch real systemctl/loginctl/xset argv; family
+  blocks are surfaced and audited, not enforced.
+  Input-device activity capture and live-session proof
+  stay owed.
+
 ### App-manifest generated-metadata drift gate (2026-12-18)
 - **`app_manifest.py check-generated`**: regenerates all 19
   apps' website/listing JSON in memory and byte-diffs the

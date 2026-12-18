@@ -1,0 +1,1017 @@
+//! Session services loop: the runner that repeatedly ticks
+//! [`SessionServices`] with real (or injected) clock, power,
+//! and activity observations, sleeping between ticks for the
+//! delay each tick reports.
+//!
+//! [`crate::session_services`] is deliberately deterministic:
+//! it reads no clock, power source, or calendar itself, and
+//! leaves observing those to "the loop". This module is that
+//! loop, split into injectable seams so tests never sleep,
+//! never read the host's power supplies, and never run a real
+//! actuator:
+//!
+//! - [`LoopClock`] supplies epoch seconds and the sleep
+//!   between ticks; [`SystemClock`] is the real one.
+//! - [`InputProbe`] supplies the power source and whether
+//!   activity was seen; [`SysfsProbe`] is the filesystem one
+//!   (power-supply sysfs plus an activity seam file, below).
+//! - Execution stays behind
+//!   [`crate::idle_actuators::ActuatorExecutor`]; pass
+//!   `CommandExecutor` for real, [`DryRunExecutor`] to record
+//!   what would have run without running anything.
+//!
+//! [`run_loop`] ticks, hands each [`SessionTickReport`] to the
+//! caller's callback, accumulates a [`LoopSummary`], and
+//! sleeps `next_wake_delay_secs` clamped to `1..=wake_cap`
+//! between ticks (never after the final tick when
+//! `max_ticks` bounds the run). With `max_ticks: None` it
+//! runs until the process stops it; there is no stop flag,
+//! so a caller that needs graceful shutdown bounds the run
+//! and re-enters, or stops the thread/process.
+//!
+//! Honest limits:
+//!
+//! - Activity is an *activity seam file* only: some other
+//!   component (input watcher, compositor, unlock hook) must
+//!   touch the file for activity to be seen. This module
+//!   captures no input devices, reads no `/dev/input`, and
+//!   does not observe logind idle hints; with no seam file
+//!   configured, no activity is ever reported and idle
+//!   deadlines fire from the first tick's anchor.
+//! - The sysfs AC check is a heuristic over
+//!   `/sys/class/power_supply`-shaped trees: a `Mains` supply
+//!   reporting `online=1` means AC, `Mains` supplies all
+//!   reporting `online=0` means battery, and anything else
+//!   (no mains supply, unreadable files, a missing root) is
+//!   treated as AC. Fail-safe AC is deliberate: AC timeouts
+//!   are normally the less aggressive ones, so a desktop, a
+//!   VM, or a broken sysfs read does not get battery
+//!   timeouts. USB-C PD sources that do not present as
+//!   `Mains`, and supplies beyond the scan cap, are not seen.
+//! - The timezone is a fixed `tz_offset_secs`; there is no
+//!   DST or timezone database, so across a DST transition
+//!   the family date/hour is off by an hour until the caller
+//!   supplies a new offset.
+//! - A family block is counted and reported, not enforced
+//!   here: ending or locking a blocked session, and warning
+//!   UI, remain the caller's job (the callback sees the
+//!   events). Likewise there is no live-session proof in
+//!   this module that a dispatched lock/sleep does anything
+//!   in a running Crabby session; that depends on the
+//!   executor the caller passes.
+
+use crate::family_session::SessionEvent;
+use crate::idle_actuators::{ActuatorExecutor, ActuatorPlan};
+use crate::session_services::{SessionServices, SessionTickReport, TickInput};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Most power-supply entries scanned per AC check. Real
+/// machines have a handful; the cap keeps a hostile or
+/// pathological tree from making each tick walk it all.
+const MAX_POWER_SUPPLIES: usize = 64;
+/// Most bytes read from a sysfs attribute (`type`, `online`).
+/// Real values are a few bytes plus a newline; anything
+/// longer is not a value this module will act on.
+const MAX_ATTRIBUTE_BYTES: u64 = 64;
+
+/// Loop tuning. `max_ticks: None` runs until stopped
+/// externally; `Some(0)` runs no ticks at all.
+/// `wake_cap_secs` bounds both the wake delay requested from
+/// each tick and the sleep between ticks, and is clamped to
+/// at least 1. `tz_offset_secs` is the fixed offset east of
+/// UTC used for the family date/hour (no DST database; see
+/// the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopOptions {
+    pub max_ticks: Option<u64>,
+    pub wake_cap_secs: i64,
+    pub tz_offset_secs: i64,
+}
+
+impl Default for LoopOptions {
+    fn default() -> LoopOptions {
+        LoopOptions {
+            max_ticks: None,
+            wake_cap_secs: 60,
+            tz_offset_secs: 0,
+        }
+    }
+}
+
+/// Totals over a [`run_loop`] run. `executed`, `refusals`,
+/// and `failures` count actuator plans across all ticks;
+/// `family_blocks` counts family block *transitions*
+/// ([`SessionEvent::Blocked`] events), so a session that
+/// stays blocked across many ticks counts once, on entry;
+/// `audit_errors` counts failed policy-audit writes.
+/// `last_next_wake_delay_secs` is the final tick's reported
+/// delay, or `None` when no tick ran (or the final tick
+/// reported nothing pending and no cap applied — the loop
+/// always passes a cap, so after a tick it is `Some`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoopSummary {
+    pub ticks: u64,
+    pub executed: u64,
+    pub refusals: u64,
+    pub failures: u64,
+    pub family_blocks: u64,
+    pub audit_errors: u64,
+    pub last_next_wake_delay_secs: Option<i64>,
+}
+
+/// Clock seam: epoch seconds now, and sleeping between
+/// ticks. Tests substitute a fake that records sleeps and
+/// advances instantly.
+pub trait LoopClock {
+    fn now_secs(&self) -> i64;
+    fn sleep_secs(&self, secs: i64);
+}
+
+/// The real clock: [`SystemTime`] epoch seconds (negative
+/// before 1970) and [`std::thread::sleep`], clamped to a
+/// non-negative duration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemClock;
+
+impl LoopClock for SystemClock {
+    fn now_secs(&self) -> i64 {
+        epoch_secs(SystemTime::now())
+    }
+
+    fn sleep_secs(&self, secs: i64) {
+        if secs > 0 {
+            std::thread::sleep(Duration::from_secs(secs as u64));
+        }
+    }
+}
+
+/// Epoch seconds for a [`SystemTime`], floored, saturating
+/// at the `i64` ends instead of panicking on absurd times.
+fn epoch_secs(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+        Err(before_epoch) => {
+            let elapsed = before_epoch.duration();
+            let secs = i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX);
+            // Floor, not truncate: 1969-12-31T23:59:59.5 is
+            // epoch second -1, not 0.
+            if elapsed.subsec_nanos() == 0 {
+                secs.saturating_neg()
+            } else {
+                secs.saturating_add(1).saturating_neg()
+            }
+        }
+    }
+}
+
+/// Input seam: the current power source, and whether user
+/// activity was seen since a given epoch second.
+pub trait InputProbe {
+    fn on_ac(&self) -> bool;
+    fn activity_since(&mut self, since_secs: i64) -> bool;
+}
+
+/// Filesystem [`InputProbe`]: AC from a power-supply sysfs
+/// root (see [`on_ac_from_sysfs`]), activity from a seam
+/// file's modification time.
+///
+/// Activity is reported when the seam file's mtime (epoch
+/// seconds) is after `since_secs`, or when the mtime has
+/// changed since the previous check — the second clause
+/// catches touches within the same wall-clock second as the
+/// previous tick, at the cost of one spurious activity
+/// report if the file is touched for unrelated reasons. The
+/// first check has no previous mtime, so only the
+/// `since_secs` comparison applies and a long-untouched seam
+/// file does not read as fresh activity at startup. Only
+/// metadata is read, never the file's contents, and the
+/// link itself is stat'ed (`symlink_metadata`), not followed
+/// to its target. A missing or unreadable seam file, or no
+/// seam file configured, reports no activity.
+#[derive(Clone, Debug)]
+pub struct SysfsProbe {
+    power_root: PathBuf,
+    activity_file: Option<PathBuf>,
+    /// Mtime at the previous activity check; outer `None`
+    /// means no check has happened yet, inner `None` means
+    /// the file was missing/unreadable at that check.
+    last_activity_mtime: Option<Option<SystemTime>>,
+}
+
+impl SysfsProbe {
+    /// `power_root` is a `/sys/class/power_supply`-shaped
+    /// directory; `activity_file` is the seam file another
+    /// component touches on user activity, if any.
+    pub fn new(power_root: PathBuf, activity_file: Option<PathBuf>) -> SysfsProbe {
+        SysfsProbe {
+            power_root,
+            activity_file,
+            last_activity_mtime: None,
+        }
+    }
+}
+
+impl InputProbe for SysfsProbe {
+    fn on_ac(&self) -> bool {
+        on_ac_from_sysfs(&self.power_root)
+    }
+
+    fn activity_since(&mut self, since_secs: i64) -> bool {
+        let Some(activity_file) = &self.activity_file else {
+            return false;
+        };
+        let mtime = std::fs::symlink_metadata(activity_file)
+            .ok()
+            .filter(|metadata| {
+                let file_type = metadata.file_type();
+                file_type.is_file() || file_type.is_symlink()
+            })
+            .and_then(|metadata| metadata.modified().ok());
+        let previous = self.last_activity_mtime.replace(mtime);
+        let Some(mtime) = mtime else {
+            return false;
+        };
+        if epoch_secs(mtime) > since_secs {
+            return true;
+        }
+        // Changed since the last check (including appearing
+        // after being absent). The first check has no
+        // baseline, so it cannot report a change.
+        matches!(previous, Some(previous) if previous != Some(mtime))
+    }
+}
+
+/// Read a sysfs attribute file with a hard byte cap. Only
+/// regular files are opened — a FIFO, device, directory, or
+/// symlink in place of an attribute is refused rather than
+/// followed or blocked on — and a value longer than
+/// [`MAX_ATTRIBUTE_BYTES`], or not UTF-8, reads as absent.
+/// Never panics on hostile fixtures.
+fn read_attribute(path: &Path) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ATTRIBUTE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_ATTRIBUTE_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Whether a power-supply sysfs tree says the machine is on
+/// AC power. Scans at most [`MAX_POWER_SUPPLIES`] entries of
+/// `root`; for each, a `type` attribute of exactly `Mains`
+/// (trimmed) marks a mains supply, and its `online`
+/// attribute decides: any mains supply with `online` trimmed
+/// to `1` means AC, mains supplies present but all readable
+/// ones reporting `0` means battery. No mains supply, an
+/// unreadable root, or unreadable/garbage attributes all
+/// mean AC — the fail-safe direction, since AC idle
+/// timeouts are normally the less aggressive ones and a
+/// desktop, VM, or broken sysfs must not be treated as
+/// running on battery. Attribute reads are bounded and
+/// regular-file-only (see `read_attribute`); entry
+/// directories themselves may be symlinks, as they are in
+/// real sysfs.
+pub fn on_ac_from_sysfs(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return true;
+    };
+    let mut saw_mains_offline = false;
+    for entry in entries.take(MAX_POWER_SUPPLIES) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let supply = entry.path();
+        let Some(kind) = read_attribute(&supply.join("type")) else {
+            continue;
+        };
+        if kind.trim() != "Mains" {
+            continue;
+        }
+        match read_attribute(&supply.join("online"))
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") => return true,
+            Some("0") => saw_mains_offline = true,
+            // Unreadable or garbage: no evidence either way
+            // from this supply; the fail-safe default stands
+            // unless another supply reports offline.
+            _ => {}
+        }
+    }
+    !saw_mains_offline
+}
+
+/// Local civil date (`YYYY-MM-DD`, proleptic Gregorian) and
+/// hour (0..=23) for `epoch_secs` shifted by a fixed
+/// `offset_secs` east of UTC. Leap years follow the
+/// Gregorian rule (2024 and 2000 leap, 1900 not), and
+/// negative epochs (before 1970) are handled with Euclidean
+/// division, so `-1` is `1969-12-31` hour 23. There is no
+/// DST or timezone database: the offset is exactly what the
+/// caller passes, for every date.
+pub fn civil_date_hour(epoch_secs: i64, offset_secs: i64) -> (String, u8) {
+    let shifted = epoch_secs.saturating_add(offset_secs);
+    let days = shifted.div_euclid(86_400);
+    let secs_of_day = shifted.rem_euclid(86_400);
+    let hour = (secs_of_day / 3_600) as u8;
+    // Civil-from-days (Howard Hinnant's algorithm), with
+    // Euclidean division so pre-1970 dates work unchanged.
+    let z = days.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    (format!("{year:04}-{month:02}-{day:02}"), hour)
+}
+
+/// Executor that runs nothing: records every plan it is
+/// handed, in order, and reports success. For dry runs,
+/// `--check`-style surfaces, and tests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DryRunExecutor {
+    pub plans: Vec<ActuatorPlan>,
+}
+
+impl ActuatorExecutor for DryRunExecutor {
+    fn run(&mut self, plan: &ActuatorPlan) -> Result<(), String> {
+        self.plans.push(plan.clone());
+        Ok(())
+    }
+}
+
+/// Run the session services loop: tick `services` through
+/// `executor`, observing time from `clock` and power/activity
+/// from `probe`, until `options.max_ticks` ticks have run
+/// (`None` runs until stopped externally; `Some(0)` runs
+/// none).
+///
+/// Each tick observes `now` from the clock, asks the probe
+/// for activity since the previous tick's `now` (the first
+/// tick asks since its own `now`, so pre-startup activity
+/// does not spuriously rebase the idle watcher), reads the
+/// power source, derives the family date/hour from `now`
+/// plus `options.tz_offset_secs`, and caps the requested
+/// wake delay at `options.wake_cap_secs` clamped to at
+/// least 1. The report goes to `on_report` and into the
+/// returned [`LoopSummary`] — `family_blocks` counts
+/// [`SessionEvent::Blocked`] transitions, not ticks spent
+/// blocked. Between ticks the loop sleeps the report's
+/// `next_wake_delay_secs` (or the cap when the report has
+/// none) clamped to `1..=cap`; it never sleeps after the
+/// final bounded tick. The clamp floor of 1 means a report
+/// asking to tick again immediately still yields a
+/// one-second sleep, so a stuck deadline cannot busy-spin
+/// the loop.
+pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
+    services: &mut SessionServices,
+    executor: &mut E,
+    clock: &C,
+    probe: &mut P,
+    options: &LoopOptions,
+    on_report: &mut dyn FnMut(&SessionTickReport),
+) -> LoopSummary {
+    let wake_cap_secs = options.wake_cap_secs.max(1);
+    let mut summary = LoopSummary::default();
+    let mut previous_now: Option<i64> = None;
+    loop {
+        if let Some(max_ticks) = options.max_ticks {
+            if summary.ticks >= max_ticks {
+                break;
+            }
+        }
+        let now_secs = clock.now_secs();
+        let activity = probe.activity_since(previous_now.unwrap_or(now_secs));
+        let (date, hour) = civil_date_hour(now_secs, options.tz_offset_secs);
+        let input = TickInput {
+            now_secs,
+            activity,
+            on_ac: probe.on_ac(),
+            date: &date,
+            hour,
+            max_wake_delay_secs: Some(wake_cap_secs),
+        };
+        let report = services.tick(&input, executor);
+        summary.ticks = summary.ticks.saturating_add(1);
+        summary.executed = summary
+            .executed
+            .saturating_add(report.executed.len() as u64);
+        summary.refusals = summary
+            .refusals
+            .saturating_add(report.refusals.len() as u64);
+        summary.failures = summary
+            .failures
+            .saturating_add(report.execution_failures.len() as u64);
+        summary.family_blocks = summary.family_blocks.saturating_add(
+            report
+                .family_events
+                .iter()
+                .filter(|event| matches!(event, SessionEvent::Blocked(_)))
+                .count() as u64,
+        );
+        summary.audit_errors = summary
+            .audit_errors
+            .saturating_add(report.audit_errors.len() as u64);
+        summary.last_next_wake_delay_secs = report.next_wake_delay_secs;
+        on_report(&report);
+        previous_now = Some(now_secs);
+        if let Some(max_ticks) = options.max_ticks {
+            if summary.ticks >= max_ticks {
+                break;
+            }
+        }
+        let delay = report
+            .next_wake_delay_secs
+            .unwrap_or(wake_cap_secs)
+            .clamp(1, wake_cap_secs);
+        clock.sleep_secs(delay);
+    }
+    summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::idle_actuators::SessionKind;
+    use crate::idle_watcher::IdleAction;
+    use crate::session_services::{FamilyConfig, SessionServicesConfig};
+    use crate::settings_applet_backends::BackendRoots;
+    use crate::settings_power_plans::EffectiveTimeouts;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Unique temp directory, removed on drop.
+    struct TempDir {
+        base: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::temp_dir().join(format!(
+                "crabby-sessionloop-{tag}-{}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&base).unwrap();
+            TempDir { base }
+        }
+
+        fn roots(&self) -> BackendRoots {
+            BackendRoots {
+                state_dir: self.base.join("applets"),
+                config_home: self.base.join("config"),
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn timeouts(display_mins: u32, sleep_mins: u32, hibernate_mins: u32) -> EffectiveTimeouts {
+        EffectiveTimeouts {
+            display_mins,
+            sleep_mins,
+            hibernate_mins,
+        }
+    }
+
+    /// X11, on AC, no family, no roots; tests opt into more.
+    fn services(ac: EffectiveTimeouts, lock_secs: i64, kind: SessionKind) -> SessionServices {
+        SessionServices::new(SessionServicesConfig::new(ac, ac, lock_secs, true, kind))
+    }
+
+    // --- civil date/hour -----------------------------------
+
+    #[test]
+    fn civil_epoch_leap_negative_and_offset_crossing() {
+        assert_eq!(civil_date_hour(0, 0), ("1970-01-01".to_string(), 0));
+        assert_eq!(civil_date_hour(3_600, 0), ("1970-01-01".to_string(), 1));
+        assert_eq!(civil_date_hour(86_399, 0), ("1970-01-01".to_string(), 23));
+        // Leap day: 2024-02-29 12:00 UTC, and the day after.
+        assert_eq!(
+            civil_date_hour(1_709_208_000, 0),
+            ("2024-02-29".to_string(), 12)
+        );
+        assert_eq!(
+            civil_date_hour(1_709_208_000 + 12 * 3_600, 0),
+            ("2024-03-01".to_string(), 0)
+        );
+        // 1900 is not a leap year: Feb 28 is followed by Mar 1.
+        assert_eq!(
+            civil_date_hour(-2_203_891_200, 0),
+            ("1900-03-01".to_string(), 0)
+        );
+        assert_eq!(
+            civil_date_hour(-2_203_891_200 - 3_600, 0),
+            ("1900-02-28".to_string(), 23)
+        );
+        // Negative epochs floor into the previous day.
+        assert_eq!(civil_date_hour(-1, 0), ("1969-12-31".to_string(), 23));
+        assert_eq!(civil_date_hour(-86_400, 0), ("1969-12-31".to_string(), 0));
+        assert_eq!(civil_date_hour(-86_401, 0), ("1969-12-30".to_string(), 23));
+        // Offset crossing midnight in both directions.
+        assert_eq!(civil_date_hour(0, -3_600), ("1969-12-31".to_string(), 23));
+        assert_eq!(
+            civil_date_hour(0, 5 * 3_600 + 1_800),
+            ("1970-01-01".to_string(), 5)
+        );
+        // 2024-02-29 23:30 UTC is already Mar 1 at UTC+1.
+        assert_eq!(
+            civil_date_hour(1_709_208_000 + 11 * 3_600 + 1_800, 3_600),
+            ("2024-03-01".to_string(), 0)
+        );
+        // Absurd inputs saturate instead of panicking.
+        let (_, hour) = civil_date_hour(i64::MAX, i64::MAX);
+        assert!(hour <= 23);
+        let (_, hour) = civil_date_hour(i64::MIN, i64::MIN);
+        assert!(hour <= 23);
+    }
+
+    // --- sysfs AC probe ------------------------------------
+
+    fn write_supply(root: &Path, name: &str, kind: &str, online: Option<&str>) {
+        let supply = root.join(name);
+        std::fs::create_dir_all(&supply).unwrap();
+        std::fs::write(supply.join("type"), kind).unwrap();
+        if let Some(online) = online {
+            std::fs::write(supply.join("online"), online).unwrap();
+        }
+    }
+
+    #[test]
+    fn sysfs_mains_online_offline_and_mixed() {
+        let temp = TempDir::new("sysfs-mains");
+        write_supply(&temp.base, "AC", "Mains\n", Some("1\n"));
+        write_supply(&temp.base, "BAT0", "Battery\n", Some("0\n"));
+        assert!(on_ac_from_sysfs(&temp.base), "mains online means AC");
+
+        std::fs::write(temp.base.join("AC/online"), "0\n").unwrap();
+        assert!(
+            !on_ac_from_sysfs(&temp.base),
+            "the only mains supply offline means battery"
+        );
+
+        // A second mains supply online wins over the offline one.
+        write_supply(&temp.base, "AC2", "Mains\n", Some("1\n"));
+        assert!(on_ac_from_sysfs(&temp.base));
+    }
+
+    #[test]
+    fn sysfs_no_mains_or_missing_root_fails_safe_to_ac() {
+        let temp = TempDir::new("sysfs-battery-only");
+        // Battery only, even reporting online=0: no mains
+        // evidence, so fail-safe AC.
+        write_supply(&temp.base, "BAT0", "Battery\n", Some("0\n"));
+        assert!(on_ac_from_sysfs(&temp.base));
+
+        // Empty root and missing root likewise.
+        let empty = TempDir::new("sysfs-empty");
+        assert!(on_ac_from_sysfs(&empty.base));
+        assert!(on_ac_from_sysfs(&empty.base.join("does-not-exist")));
+        // A root that is a plain file is unreadable as a tree.
+        let file = empty.base.join("file");
+        std::fs::write(&file, "Mains\n").unwrap();
+        assert!(on_ac_from_sysfs(&file));
+    }
+
+    #[test]
+    fn sysfs_hostile_fixtures_never_panic_or_misread() {
+        let temp = TempDir::new("sysfs-hostile");
+        // Overlong type file: bounded read refuses it, so it
+        // is not a mains supply and the fail-safe stands.
+        let long_type = format!("Mains{}\n", " ".repeat(10_000));
+        write_supply(&temp.base, "AC", &long_type, Some("0\n"));
+        assert!(on_ac_from_sysfs(&temp.base));
+
+        // Garbage / missing online on a real mains supply:
+        // no offline evidence, fail-safe AC.
+        write_supply(&temp.base, "AC2", "Mains\n", Some("yes\n"));
+        write_supply(&temp.base, "AC3", "Mains\n", None);
+        assert!(on_ac_from_sysfs(&temp.base));
+
+        // Attribute paths that are directories are not opened.
+        let supply = temp.base.join("AC4");
+        std::fs::create_dir_all(supply.join("type")).unwrap();
+        std::fs::create_dir_all(supply.join("online")).unwrap();
+        assert!(on_ac_from_sysfs(&temp.base));
+
+        // Non-UTF8 type is not "Mains".
+        let supply = temp.base.join("AC5");
+        std::fs::create_dir_all(&supply).unwrap();
+        std::fs::write(supply.join("type"), [0xff, 0xfe, b'\n']).unwrap();
+        std::fs::write(supply.join("online"), "0\n").unwrap();
+        assert!(on_ac_from_sysfs(&temp.base));
+
+        // But a genuine offline mains among the noise still
+        // reads as battery.
+        write_supply(&temp.base, "AC6", "Mains\n", Some("0\n"));
+        assert!(!on_ac_from_sysfs(&temp.base));
+    }
+
+    // --- activity seam -------------------------------------
+
+    #[test]
+    fn activity_seam_mtime_and_change_detection() {
+        let temp = TempDir::new("activity");
+        let seam = temp.base.join("activity");
+        let mut probe = SysfsProbe::new(temp.base.clone(), Some(seam.clone()));
+
+        // Missing seam file: no activity, repeatedly.
+        assert!(!probe.activity_since(0));
+        assert!(!probe.activity_since(0));
+
+        std::fs::write(&seam, "").unwrap();
+        let mtime_secs = epoch_secs(
+            std::fs::symlink_metadata(&seam)
+                .unwrap()
+                .modified()
+                .unwrap(),
+        );
+        // Fresh probe (no baseline): mtime after `since` is
+        // activity; mtime at or before `since` is not, even
+        // though the file exists.
+        let mut fresh = SysfsProbe::new(temp.base.clone(), Some(seam.clone()));
+        assert!(fresh.activity_since(mtime_secs - 1));
+        let mut fresh = SysfsProbe::new(temp.base.clone(), Some(seam.clone()));
+        assert!(!fresh.activity_since(mtime_secs));
+        assert!(!fresh.activity_since(mtime_secs + 1_000));
+
+        // The file appearing after the missing-file checks
+        // above is itself a change; after that, an unchanged
+        // file stays quiet, and a touch is activity via the
+        // change clause even when `since` is in the future.
+        assert!(probe.activity_since(mtime_secs + 1_000));
+        assert!(!probe.activity_since(mtime_secs + 1_000));
+        std::thread::sleep(Duration::from_millis(2));
+        std::fs::write(&seam, "touched").unwrap();
+        assert!(probe.activity_since(mtime_secs + 1_000));
+        assert!(!probe.activity_since(mtime_secs + 1_000));
+
+        // No seam file configured: never activity. And the
+        // probe's on_ac goes through the sysfs root.
+        let mut none = SysfsProbe::new(temp.base.clone(), None);
+        assert!(!none.activity_since(0));
+        write_supply(&temp.base, "AC", "Mains\n", Some("0\n"));
+        assert!(!none.on_ac());
+    }
+
+    // --- dry-run executor ----------------------------------
+
+    #[test]
+    fn dry_run_records_plans_and_succeeds() {
+        let mut executor = DryRunExecutor::default();
+        assert!(executor.plans.is_empty());
+        let plan = ActuatorPlan {
+            action: IdleAction::Lock,
+            argv: vec!["loginctl".to_string(), "lock-session".to_string()],
+            description: "Lock the session via loginctl".to_string(),
+        };
+        assert_eq!(executor.run(&plan), Ok(()));
+        assert_eq!(executor.run(&plan), Ok(()));
+        assert_eq!(executor.plans, vec![plan.clone(), plan]);
+    }
+
+    // --- run_loop with fakes -------------------------------
+
+    /// Fake clock: `now` only moves when the loop sleeps;
+    /// every sleep is recorded.
+    struct FakeClock {
+        now: Cell<i64>,
+        sleeps: RefCell<Vec<i64>>,
+    }
+
+    impl FakeClock {
+        fn new(now: i64) -> FakeClock {
+            FakeClock {
+                now: Cell::new(now),
+                sleeps: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl LoopClock for FakeClock {
+        fn now_secs(&self) -> i64 {
+            self.now.get()
+        }
+
+        fn sleep_secs(&self, secs: i64) {
+            self.sleeps.borrow_mut().push(secs);
+            self.now.set(self.now.get() + secs);
+        }
+    }
+
+    /// Fake probe: scripted activity answers (then `false`),
+    /// fixed power source, records every `since` it was asked.
+    struct FakeProbe {
+        on_ac: bool,
+        activity: VecDeque<bool>,
+        sinces: Vec<i64>,
+    }
+
+    impl FakeProbe {
+        fn new(on_ac: bool, activity: &[bool]) -> FakeProbe {
+            FakeProbe {
+                on_ac,
+                activity: activity.iter().copied().collect(),
+                sinces: Vec::new(),
+            }
+        }
+    }
+
+    impl InputProbe for FakeProbe {
+        fn on_ac(&self) -> bool {
+            self.on_ac
+        }
+
+        fn activity_since(&mut self, since_secs: i64) -> bool {
+            self.sinces.push(since_secs);
+            self.activity.pop_front().unwrap_or(false)
+        }
+    }
+
+    fn options(max_ticks: Option<u64>, wake_cap_secs: i64) -> LoopOptions {
+        LoopOptions {
+            max_ticks,
+            wake_cap_secs,
+            tz_offset_secs: 0,
+        }
+    }
+
+    #[test]
+    fn loop_defaults_and_zero_ticks() {
+        assert_eq!(
+            LoopOptions::default(),
+            LoopOptions {
+                max_ticks: None,
+                wake_cap_secs: 60,
+                tz_offset_secs: 0,
+            }
+        );
+        let mut svc = services(timeouts(0, 0, 0), 0, SessionKind::X11);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(1_000);
+        let mut probe = FakeProbe::new(true, &[true]);
+        let mut reports = 0;
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options(Some(0), 60),
+            &mut |_| reports += 1,
+        );
+        assert_eq!(summary, LoopSummary::default());
+        assert_eq!(reports, 0);
+        assert!(clock.sleeps.borrow().is_empty());
+        assert!(probe.sinces.is_empty());
+    }
+
+    #[test]
+    fn loop_ticks_sleeps_between_only_and_asks_since_previous() {
+        let mut svc = services(timeouts(0, 0, 0), 0, SessionKind::X11);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(1_700_000_000);
+        let mut probe = FakeProbe::new(true, &[]);
+        let mut report_wakes = Vec::new();
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options(Some(3), 60),
+            &mut |report| report_wakes.push(report.next_wake_delay_secs),
+        );
+        assert_eq!(summary.ticks, 3);
+        assert_eq!(summary.executed, 0);
+        assert_eq!(summary.refusals, 0);
+        assert_eq!(summary.failures, 0);
+        assert_eq!(summary.family_blocks, 0);
+        assert_eq!(summary.audit_errors, 0);
+        // Nothing pending, so each tick reports the cap.
+        assert_eq!(summary.last_next_wake_delay_secs, Some(60));
+        assert_eq!(report_wakes, vec![Some(60), Some(60), Some(60)]);
+        // Sleeps happen between ticks only: 3 ticks, 2 sleeps,
+        // none after the last.
+        assert_eq!(*clock.sleeps.borrow(), vec![60, 60]);
+        // First tick asks activity since its own now; later
+        // ticks since the previous tick's now.
+        assert_eq!(
+            probe.sinces,
+            vec![1_700_000_000, 1_700_000_000, 1_700_000_060]
+        );
+        assert!(executor.plans.is_empty());
+    }
+
+    #[test]
+    fn loop_sleeps_until_deadline_and_counts_execution() {
+        // Lock after 120s idle; cap far away, so the sleep is
+        // the tick's own next-wake delay.
+        let mut svc = services(timeouts(0, 0, 0), 120, SessionKind::X11);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(0);
+        // Activity on the first tick anchors the idle watcher.
+        let mut probe = FakeProbe::new(true, &[true]);
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options(Some(2), 3_600),
+            &mut |_| {},
+        );
+        assert_eq!(*clock.sleeps.borrow(), vec![120]);
+        assert_eq!(summary.ticks, 2);
+        assert_eq!(summary.executed, 1, "the lock dispatched on tick two");
+        assert_eq!(executor.plans.len(), 1);
+        assert_eq!(executor.plans[0].action, IdleAction::Lock);
+        assert_eq!(executor.plans[0].argv, ["loginctl", "lock-session"]);
+    }
+
+    #[test]
+    fn loop_wake_cap_clamped_to_at_least_one() {
+        let mut svc = services(timeouts(0, 0, 0), 0, SessionKind::X11);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(0);
+        let mut probe = FakeProbe::new(true, &[]);
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options(Some(2), 0),
+            &mut |_| {},
+        );
+        assert_eq!(summary.ticks, 2);
+        assert_eq!(summary.last_next_wake_delay_secs, Some(1));
+        assert_eq!(*clock.sleeps.borrow(), vec![1]);
+    }
+
+    #[test]
+    fn loop_counts_refusals() {
+        // Wayland display-off is refused by the planner.
+        let mut svc = services(timeouts(5, 0, 0), 0, SessionKind::Wayland);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(0);
+        let mut probe = FakeProbe::new(true, &[true]);
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options(Some(2), 3_600),
+            &mut |_| {},
+        );
+        assert_eq!(*clock.sleeps.borrow(), vec![300]);
+        assert_eq!(summary.refusals, 1);
+        assert_eq!(summary.executed, 0);
+        assert!(executor.plans.is_empty(), "refused plan never executes");
+    }
+
+    #[test]
+    fn loop_counts_execution_failures() {
+        struct FailingExecutor;
+        impl ActuatorExecutor for FailingExecutor {
+            fn run(&mut self, plan: &ActuatorPlan) -> Result<(), String> {
+                Err(format!("fake failure for {:?}", plan.action))
+            }
+        }
+        let mut svc = services(timeouts(0, 0, 0), 60, SessionKind::X11);
+        let mut executor = FailingExecutor;
+        let clock = FakeClock::new(0);
+        let mut probe = FakeProbe::new(true, &[true]);
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options(Some(2), 3_600),
+            &mut |_| {},
+        );
+        assert_eq!(summary.failures, 1);
+        assert_eq!(summary.executed, 0);
+    }
+
+    #[test]
+    fn loop_counts_audit_errors_without_stopping() {
+        let temp = TempDir::new("audit-errors");
+        let roots = temp.roots();
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::write(
+            crate::policy_audit::audit_file(&roots),
+            "not an audit line\n",
+        )
+        .unwrap();
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            60,
+            true,
+            SessionKind::X11,
+        );
+        config.roots = Some(roots);
+        let mut svc = SessionServices::new(config);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(0);
+        let mut probe = FakeProbe::new(true, &[true]);
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options(Some(2), 3_600),
+            &mut |_| {},
+        );
+        // The lock still dispatched; only its audit write failed.
+        assert_eq!(summary.executed, 1);
+        assert_eq!(summary.audit_errors, 1);
+    }
+
+    #[test]
+    fn loop_counts_family_block_transition_once() {
+        // Jo: 15-minute daily cap, mirroring the
+        // session_services test seeding.
+        let temp = TempDir::new("family-block");
+        let roots = temp.roots();
+        let mut settings = crate::settings_family::FamilySettings::default();
+        let mut jo = crate::settings_family::ChildProfile::new(
+            "Jo",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        jo.screen_time_daily_limit_mins = Some(15);
+        settings.add_child(jo).unwrap();
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "family"),
+            settings.to_text(),
+        )
+        .unwrap();
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.family = Some(FamilyConfig::new("Jo", None));
+        config.roots = Some(roots);
+        let mut svc = SessionServices::new(config);
+        let mut executor = DryRunExecutor::default();
+        // 2026-12-18 12:00 UTC; the family minute cadence
+        // wakes the loop every 60s, so 17 ticks span 16
+        // minutes: the block lands at minute 15 and tick 17
+        // is still blocked without a new transition.
+        let clock = FakeClock::new(1_797_595_200);
+        let mut probe = FakeProbe::new(true, &[]);
+        let mut blocked_ticks = 0;
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options(Some(17), 60),
+            &mut |report| {
+                if matches!(
+                    report.family_decision,
+                    Some(crate::settings_applet_consumers::FamilyDecision::ScreenTimeExhausted)
+                ) {
+                    blocked_ticks += 1;
+                }
+            },
+        );
+        assert_eq!(summary.ticks, 17);
+        assert_eq!(blocked_ticks, 2, "two ticks spent blocked");
+        assert_eq!(summary.family_blocks, 1, "only the block transition counts");
+        assert_eq!(summary.audit_errors, 0);
+        assert_eq!(clock.sleeps.borrow().len(), 16);
+        assert!(clock.sleeps.borrow().iter().all(|delay| *delay == 60));
+    }
+}
