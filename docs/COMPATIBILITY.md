@@ -73,7 +73,13 @@ refuse to launch, and `assoc decide` stays decision-only.
 - **Seamless VM subset**: spec validation against host caps
   (KVM, RAM, CPUs, QEMU presence), a QEMU dry-run argv (q35,
   KVM or honest TCG downgrade with warning, QXL + SPICE display,
-  vdagent channel `com.redhat.spice.0`, virtio disk/net, shared
+  vdagent channel `com.redhat.spice.0` (planned only when
+  seamless windows, shared clipboard, or drag-and-drop is
+  enabled in the spec — all three off removes the channel from
+  the argv entirely; when the channel is kept for seamless
+  while clipboard/drag are off, the plan warns that those are
+  then guest-agent/SPICE-client policy, since QEMU has no
+  per-feature vdagent switch), virtio disk/net, shared
   folders (9p by default; per-folder virtiofs opt-in for Linux
   guests adds a memfd shared-memory backend, a
   `vhost-user-fs-pci` device, and a planned `virtiofsd` daemon

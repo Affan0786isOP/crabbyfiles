@@ -409,13 +409,35 @@ pub fn build_vm_plan(
         "qxl".into(),
         "-display".into(),
         "spice-app".into(),
-        "-device".into(),
-        "virtio-serial-pci".into(),
-        "-chardev".into(),
-        "spicevmc,id=vdagent,name=vdagent".into(),
-        "-device".into(),
-        "virtserialport,chardev=vdagent,name=com.redhat.spice.0".into(),
     ];
+    // The vdagent channel is the seamless/clipboard/drag substrate:
+    // when all three are off in the spec, do not plan the channel at
+    // all — a disabled toggle must remove the surface, not just
+    // relabel it in the steps text. The SPICE display itself stays
+    // (it is the VM's console window, not an integration channel).
+    let vdagent_channel = spec.seamless_windows || spec.shared_clipboard || spec.drag_and_drop;
+    let mut warnings = validation.warnings.clone();
+    if vdagent_channel {
+        argv.push("-device".into());
+        argv.push("virtio-serial-pci".into());
+        argv.push("-chardev".into());
+        argv.push("spicevmc,id=vdagent,name=vdagent".into());
+        argv.push("-device".into());
+        argv.push("virtserialport,chardev=vdagent,name=com.redhat.spice.0".into());
+        if !spec.shared_clipboard || !spec.drag_and_drop {
+            // The channel stays for the enabled features (seamless
+            // windows / dynamic resolution ride it too), and QEMU
+            // offers no per-feature switch on the vdagent chardev:
+            // clipboard/drag refusal is then a guest-agent/client
+            // policy matter, which must be said out loud.
+            warnings.push(
+                "vdagent channel is planned for the enabled seamless features; \
+                 disabled clipboard/drag-and-drop are enforced by guest-agent \
+                 and SPICE-client policy, not by removing the channel"
+                    .into(),
+            );
+        }
+    }
     match spec.network {
         NetworkMode::Nat => {
             argv.push("-netdev".into());
@@ -495,12 +517,19 @@ pub fn build_vm_plan(
             spec.disk_path.display(),
             spec.disk_gib
         ),
-        format!(
-            "Install {} inside the {} guest; seamless windows, clipboard, and \
-             drag-and-drop stay unavailable until the agent connects",
-            spec.guest.agent_name(),
-            spec.guest.label()
-        ),
+        if vdagent_channel {
+            format!(
+                "Install {} inside the {} guest; seamless windows, clipboard, and \
+                 drag-and-drop stay unavailable until the agent connects",
+                spec.guest.agent_name(),
+                spec.guest.label()
+            )
+        } else {
+            "Seamless windows, shared clipboard, and drag-and-drop are all \
+             disabled in spec; no vdagent channel is planned, so the guest \
+             agent has no host integration surface"
+                .into()
+        },
     ];
     for folder in &spec.shared_folders {
         match folder.backend {
@@ -522,13 +551,22 @@ pub fn build_vm_plan(
             "Shared clipboard via guest agent, both directions, capped at {} bytes by policy",
             clipboard.max_bytes
         )
+    } else if vdagent_channel {
+        "Shared clipboard disabled in spec; the vdagent channel is planned \
+         for other seamless features, so the guest agent and SPICE client \
+         must not sync it"
+            .into()
     } else {
-        "Shared clipboard disabled in spec; guest agent must not sync it".into()
+        "Shared clipboard disabled in spec and no vdagent channel is planned".into()
     });
     steps.push(if spec.drag_and_drop {
         "Drag-and-drop via guest agent; files land in the guest only on explicit drop".into()
+    } else if vdagent_channel {
+        "Drag-and-drop disabled in spec; the vdagent channel is planned for \
+         other seamless features, so the guest agent must refuse drops"
+            .into()
     } else {
-        "Drag-and-drop disabled in spec".into()
+        "Drag-and-drop disabled in spec and no vdagent channel is planned".into()
     });
     if spec.shared_folders.is_empty() {
         steps.push("No shared folders: guest has no host filesystem access by default".into());
@@ -545,7 +583,7 @@ pub fn build_vm_plan(
         argv,
         daemons,
         steps,
-        warnings: validation.warnings,
+        warnings,
         kvm,
     })
 }
@@ -862,6 +900,49 @@ mod tests {
         assert!(joined.contains("readonly=on"));
         assert!(plan.steps.iter().any(|s| s.contains("SPICE guest tools")));
         assert!(plan.steps.iter().any(|s| s.contains("license")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn all_seamless_toggles_off_omit_vdagent_channel() {
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        spec.seamless_windows = false;
+        spec.shared_clipboard = false;
+        spec.drag_and_drop = false;
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(!joined.contains("vdagent"), "{joined}");
+        assert!(!joined.contains("com.redhat.spice.0"), "{joined}");
+        // The console display itself stays.
+        assert!(joined.contains("spice-app"), "{joined}");
+        assert!(plan
+            .steps
+            .iter()
+            .any(|s| s.contains("no vdagent channel is planned")));
+        assert!(!plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("enforced by guest-agent")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_off_but_seamless_on_keeps_channel_with_warning() {
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        spec.shared_clipboard = false;
+        spec.drag_and_drop = false;
+        assert!(spec.seamless_windows);
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(joined.contains("com.redhat.spice.0"), "{joined}");
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("enforced by guest-agent")),
+            "{:?}",
+            plan.warnings
+        );
+        assert!(plan.steps.iter().any(|s| s.contains("must not sync it")));
     }
 
     #[test]

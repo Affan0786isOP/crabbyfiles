@@ -1545,7 +1545,7 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
 /// UTC day start (Unix seconds) for a strict `YYYY-MM-DD`
 /// search-filter date, or `None` for anything malformed or
 /// out of range (month/day validated, leap years included).
-fn day_start_unix(date: &str) -> Option<i64> {
+pub(crate) fn day_start_unix(date: &str) -> Option<i64> {
     let bytes = date.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
