@@ -195,6 +195,38 @@ pub(crate) struct DragState {
     pub from_shelf: bool,
     /// Handed off to the platform as an external drag (drag out).
     pub external_started: bool,
+    /// Live modifiers (Explorer copy/move/link rules, core drag_drop).
+    pub modifiers: crabby_core::DragModifiers,
+    /// Folder currently hovered as a drop destination (highlight +
+    /// ghost badge), resolved on every move.
+    pub hover_dest: Option<PathBuf>,
+    /// Spring-loaded folder hover timer.
+    pub spring: crabby_core::SpringLoad,
+    /// Drag start clock for spring-load timing.
+    pub started: Instant,
+}
+
+impl DragState {
+    pub(crate) fn new(paths: Vec<PathBuf>, start: Point, from_shelf: bool) -> Self {
+        Self {
+            paths,
+            start,
+            active: false,
+            from_shelf,
+            external_started: false,
+            modifiers: crabby_core::DragModifiers::default(),
+            hover_dest: None,
+            spring: crabby_core::SpringLoad::default(),
+            started: Instant::now(),
+        }
+    }
+    /// The plan a drop right now would execute, if a destination
+    /// is hovered.
+    pub(crate) fn plan(&self) -> Option<crabby_core::DropPlan> {
+        self.hover_dest
+            .as_ref()
+            .map(|dest| crabby_core::plan_drop(&self.paths, dest, self.modifiers))
+    }
 }
 
 const SHELF_H: f32 = 168.0;
@@ -1222,13 +1254,7 @@ impl App {
                         } else {
                             self.shelf_targets()
                         };
-                        self.drag = Some(DragState {
-                            paths,
-                            start: Point::new(x, y),
-                            active: false,
-                            from_shelf: true,
-                            external_started: false,
-                        });
+                        self.drag = Some(DragState::new(paths, Point::new(x, y), true));
                     }
                     _ => {}
                 }
@@ -1239,53 +1265,134 @@ impl App {
     }
 
     // ---- internal drag -------------------------------------------------------
-    pub(crate) fn drag_move(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        let Some(drag) = &mut self.drag else { return };
-        let dx = x - drag.start.x;
-        let dy = y - drag.start.y;
-        if dx * dx + dy * dy > 64.0 {
-            drag.active = true;
-        }
+    pub(crate) fn drag_move(&mut self, x: f32, y: f32, w: f32, h: f32, modifiers: Modifiers) {
+        // Resolve the drop destination first (needs &self), then
+        // update the drag state.
+        let dest = if self.drag.as_ref().map(|d| d.active).unwrap_or(false)
+            || self
+                .drag
+                .as_ref()
+                .map(|d| {
+                    let dx = x - d.start.x;
+                    let dy = y - d.start.y;
+                    dx * dx + dy * dy > 64.0
+                })
+                .unwrap_or(false)
+        {
+            self.drop_dest_at(x, y, w, h)
+        } else {
+            None
+        };
+        let (active, from_shelf) = {
+            let Some(drag) = &mut self.drag else { return };
+            let dx = x - drag.start.x;
+            let dy = y - drag.start.y;
+            if dx * dx + dy * dy > 64.0 {
+                drag.active = true;
+            }
+            drag.modifiers = crabby_core::DragModifiers {
+                ctrl: modifiers.ctrl,
+                shift: modifiers.shift,
+                alt: modifiers.alt,
+                meta: modifiers.meta,
+            };
+            if drag.active {
+                drag.hover_dest = dest;
+            }
+            (drag.active, drag.from_shelf)
+        };
         // Dragging to the bottom edge reveals the shelf as a drop target.
-        if drag.active && !drag.from_shelf && !self.shelf_open && y > h - STATUS_H - 56.0 {
+        if active && !from_shelf && !self.shelf_open && y > h - STATUS_H - 56.0 {
             self.shelf_open = true;
+        }
+        // Edge auto-scroll: hovering near the listing's top/bottom
+        // edge scrolls a huge folder under the drag (core velocity
+        // curve; one move event applies a frame's worth).
+        if active && x >= self.content_left(w) && x < self.content_right(w) {
+            let velocity = crabby_core::drag_autoscroll_velocity(
+                y,
+                content_top(),
+                h - STATUS_H - self.terminal.height(),
+                48.0,
+                900.0,
+            );
+            if velocity != 0.0 {
+                let tab = self.tab();
+                tab.scroll = (tab.scroll + velocity / 60.0).max(0.0);
+            }
+        }
+        // Spring-loaded folders: dwell on a folder entry (not the
+        // current folder) to open it mid-drag.
+        let spring_target = match (
+            &self.drag.as_ref().and_then(|d| d.hover_dest.clone()),
+            self.drag.as_ref(),
+        ) {
+            (Some(dest), Some(d)) if d.active && *dest != self.tab_ref().current => {
+                Some(dest.clone())
+            }
+            _ => None,
+        };
+        let open = match &mut self.drag {
+            Some(drag) => {
+                let now_ms = drag.started.elapsed().as_millis() as u64;
+                drag.spring.hover(spring_target.as_deref(), now_ms)
+            }
+            None => None,
+        };
+        if let Some(folder) = open {
+            if folder.is_dir() {
+                self.navigate(folder);
+            }
         }
         // Pointer left the window mid-drag: hand off to an external
         // drag so other apps can receive the files. The main loop
         // performs the platform call (it owns the window).
-        if drag.active && !drag.external_started && (x < 0.0 || y < 0.0 || x >= w || y >= h) {
-            drag.external_started = true;
-            self.pending_external_drag = Some(drag.paths.clone());
+        let external = match &mut self.drag {
+            Some(drag)
+                if drag.active
+                    && !drag.external_started
+                    && (x < 0.0 || y < 0.0 || x >= w || y >= h) =>
+            {
+                drag.external_started = true;
+                Some(drag.paths.clone())
+            }
+            _ => None,
+        };
+        if external.is_some() {
+            self.pending_external_drag = external;
         }
     }
 
     /// Pointer left the surface (Wayland may report this instead of
     /// out-of-bounds motion during a drag).
     pub(crate) fn drag_pointer_leave(&mut self) {
-        if let Some(drag) = &mut self.drag {
-            if drag.active && !drag.external_started {
+        let external = match &mut self.drag {
+            Some(drag) if drag.active && !drag.external_started => {
                 drag.external_started = true;
-                self.pending_external_drag = Some(drag.paths.clone());
+                Some(drag.paths.clone())
             }
+            _ => None,
+        };
+        if external.is_some() {
+            self.pending_external_drag = external;
         }
     }
 
-    pub(crate) fn drag_up(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        let Some(drag) = self.drag.take() else { return };
+    pub(crate) fn drag_up(&mut self, x: f32, y: f32, w: f32, h: f32, modifiers: Modifiers) {
+        let Some(mut drag) = self.drag.take() else {
+            return;
+        };
         if !drag.active {
             return;
         }
+        drag.modifiers = crabby_core::DragModifiers {
+            ctrl: modifiers.ctrl,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            meta: modifiers.meta,
+        };
         let pt = Point::new(x, y);
-        if drag.from_shelf {
-            let in_content = x >= self.content_left(w)
-                && x < self.content_right(w)
-                && y >= content_top()
-                && !self.shelf_rect(w, h).contains(pt)
-                && y < h - STATUS_H - self.terminal.height();
-            if in_content {
-                self.shelf_transfer(&drag.paths, false);
-            }
-        } else if self.shelf_open && self.shelf_rect(w, h).contains(pt) {
+        if self.shelf_open && self.shelf_rect(w, h).contains(pt) && !drag.from_shelf {
             let added = shelf_add(&mut self.shelf, &drag.paths);
             self.tab().status = i18n::tf(
                 "org.shelf_added",
@@ -1294,7 +1401,205 @@ impl App {
                     ("total", &i18n::fmt_int(self.shelf.len() as i64)),
                 ],
             );
+            return;
         }
+        // Drop onto a folder entry / sidebar place / pinned folder
+        // / tab / listing background (current folder). Shelf drags
+        // copy by default (the shelf keeps its items); Ctrl/Alt
+        // still apply, Shift moves out of the shelf.
+        let dest = self.drop_dest_at(x, y, w, h).or(drag.hover_dest.clone());
+        let Some(dest) = dest else {
+            self.tab().status = i18n::t("main.drag_cancelled");
+            return;
+        };
+        let mut mods = drag.modifiers;
+        if drag.from_shelf && !mods.shift && !mods.alt {
+            mods.ctrl = true;
+        }
+        let plan = crabby_core::plan_drop(&drag.paths, &dest, mods);
+        let moved_from_shelf = drag.from_shelf && plan.effect == crabby_core::DropEffect::Move;
+        let paths = drag.paths.clone();
+        let status = self.execute_drop_plan(plan);
+        if moved_from_shelf {
+            self.shelf.retain(|p| !paths.contains(p));
+            self.shelf_sel.retain(|p| !paths.contains(p));
+        }
+        self.tab().status = status;
+    }
+
+    /// Folder to highlight as the current drop destination
+    /// (internal drag hover or external DragOver), if any and if
+    /// it is not simply the current folder background.
+    pub(crate) fn drop_highlight_dest(&self) -> Option<PathBuf> {
+        let dest = self
+            .drag
+            .as_ref()
+            .filter(|d| d.active)
+            .and_then(|d| d.hover_dest.clone())
+            .or_else(|| self.external_drop_dest.clone())?;
+        (dest != self.tab_ref().current).then_some(dest)
+    }
+
+    /// Destination folder under a point during a drag/drop, or
+    /// `None` where a drop is not offered (chrome, preview pane,
+    /// archive/network virtual folders). Priority: sidebar place /
+    /// pinned folder, tab (its folder), folder entry in the
+    /// listing, then the listing background (current folder).
+    /// Shelf is handled by the caller (it is not a folder).
+    pub(crate) fn drop_dest_at(&self, x: f32, y: f32, w: f32, h: f32) -> Option<PathBuf> {
+        if self.archive.session.is_some() || self.network.session.is_some() {
+            return None;
+        }
+        let pt = Point::new(x, y);
+        // Sidebar places.
+        if x >= sidebar_x(w) && x < sidebar_x(w) + SIDEBAR_W {
+            let side_top = TABS_H + TOOLBAR_H;
+            let idx = ((y - side_top - 48.0) / 42.0).floor();
+            if idx >= 0.0 {
+                if let Some(place) = self.places.get(idx as usize) {
+                    let row = Rect::new(
+                        sidebar_x(w) + 10.0,
+                        side_top + 48.0 + idx * 42.0,
+                        SIDEBAR_W - 20.0,
+                        36.0,
+                    );
+                    if row.contains(pt) {
+                        return Some(place.path.clone());
+                    }
+                }
+            }
+            let (_, pinned) = self.pinned_sidebar_rows(h);
+            for (rect, i) in pinned {
+                if rect.contains(pt) {
+                    if let Some(path) = self.library.favorites.items.get(i) {
+                        return Some(path.clone());
+                    }
+                }
+            }
+            return None;
+        }
+        // Tabs: drop onto a tab drops into that tab's folder.
+        if y < TABS_H {
+            for (id, rect, _close) in tab_rects(self, w) {
+                if rect.contains(pt) {
+                    if let Some(state) = self.states.get(&id) {
+                        return Some(state.current.clone());
+                    }
+                }
+            }
+            return None;
+        }
+        // Listing: a folder entry, else the current folder.
+        if x >= self.content_left(w)
+            && x < self.content_right(w)
+            && y >= content_top()
+            && y < h - STATUS_H - self.terminal.height()
+        {
+            if let Some(vi) = self.entry_at(x, y, w, h) {
+                if let Some(entry) = self.visible_entry(vi) {
+                    if entry.is_dir {
+                        return Some(entry.path.clone());
+                    }
+                }
+            }
+            return Some(self.tab_ref().current.clone());
+        }
+        None
+    }
+
+    /// Execute a validated drop plan: copy/move through the
+    /// operation queue (progress, conflicts, undo), links created
+    /// directly with unique names. Returns a status line.
+    pub(crate) fn execute_drop_plan(&mut self, plan: crabby_core::DropPlan) -> String {
+        use crabby_core::DropEffect;
+        if !plan.is_legal() {
+            return plan
+                .rejected
+                .first()
+                .map(|(_, reason)| reason.describe().to_string())
+                .unwrap_or_else(|| i18n::t("main.drag_cancelled"));
+        }
+        let describe = plan.describe();
+        match plan.effect {
+            DropEffect::Copy => {
+                self.submit_op(crabby_core::OpJob::new(
+                    crabby_core::JobKind::Copy,
+                    plan.sources,
+                    plan.dest_dir,
+                ));
+            }
+            DropEffect::Move => {
+                self.submit_op(crabby_core::OpJob::new(
+                    crabby_core::JobKind::Move,
+                    plan.sources,
+                    plan.dest_dir,
+                ));
+            }
+            DropEffect::Link => {
+                let mut done = 0usize;
+                let mut errors: Vec<String> = Vec::new();
+                for src in &plan.sources {
+                    let Some(name) = src.file_name() else {
+                        continue;
+                    };
+                    let dest = ops::unique_destination(&plan.dest_dir.join(name));
+                    let kind = if src.is_dir() {
+                        crabby_core::LinkKind::SymlinkDir
+                    } else {
+                        crabby_core::LinkKind::SymlinkFile
+                    };
+                    let options = crabby_core::CreateLinkOptions {
+                        kind,
+                        ..Default::default()
+                    };
+                    match crabby_core::create_link(src, &dest, &options) {
+                        Ok(_) => done += 1,
+                        Err(e) => errors.push(e.to_string()),
+                    }
+                }
+                self.reload();
+                if !errors.is_empty() {
+                    return errors.join("; ");
+                }
+                let _ = done;
+            }
+            DropEffect::None => {}
+        }
+        describe
+    }
+
+    /// External files dropped on the window: destination from the
+    /// drop point (folder entry / sidebar / tab / current folder),
+    /// validated like an internal drop but always a copy — the
+    /// platform does not expose the negotiated XDND/OLE action, and
+    /// copy never destroys the source app's files.
+    pub(crate) fn drop_external_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) {
+        self.external_drop_dest = None;
+        if self.shelf_open && self.shelf_rect(w, h).contains(Point::new(x, y)) {
+            organize::shelf_add(&mut self.shelf, &paths);
+            return;
+        }
+        let Some(dest) = self.drop_dest_at(x, y, w, h) else {
+            self.tab().status = i18n::t("main.drag_cancelled");
+            return;
+        };
+        let plan = crabby_core::plan_drop(
+            &paths,
+            &dest,
+            crabby_core::DragModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        let status = self.execute_drop_plan(plan);
+        self.tab().status = status;
     }
 
     pub(crate) fn draw_drag_ghost(&self, p: &mut Painter, text: &TextRenderer) {
@@ -1314,7 +1619,25 @@ impl App {
                 &[("count", &i18n::fmt_int(drag.paths.len() as i64))],
             )
         };
-        let label = text.fit(&label, 12.5, 200.0);
+        // Effect + destination from the live drop plan, Explorer-style:
+        // "Move report.pdf to Documents", "+ Copy ..." badge glyph.
+        let label = match drag.plan() {
+            Some(plan) if plan.is_legal() => {
+                let badge = plan.effect.badge();
+                if badge.is_empty() {
+                    plan.describe()
+                } else {
+                    format!("{badge} {}", plan.describe())
+                }
+            }
+            Some(plan) => plan
+                .rejected
+                .first()
+                .map(|(_, reason)| format!("⊘ {}", reason.describe()))
+                .unwrap_or(label),
+            None => label,
+        };
+        let label = text.fit(&label, 12.5, 280.0);
         let bw = text.width(&label, 12.5) + 36.0;
         let r = Rect::new(self.hover.x + 14.0, self.hover.y + 14.0, bw, 32.0);
         p.shadow(
@@ -1386,12 +1709,9 @@ impl App {
     /// Returns true when the text was written as a file (i.e. it was not
     /// a file list, which pastes normally).
     pub(crate) fn paste_text_as_file(&mut self, text: &str) -> bool {
-        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-        let looks_like_files = text.starts_with(CLIP_MARKER)
-            || (!lines.is_empty()
-                && lines
-                    .iter()
-                    .all(|l| Path::new(l.trim().trim_start_matches("file://")).exists()));
+        let looks_like_files = crabby_core::parse_clipboard_text(text)
+            .map(|clip| !clip.paths.is_empty())
+            .unwrap_or(false);
         if looks_like_files || text.trim().is_empty() {
             if text.trim().is_empty() {
                 self.tab().status = i18n::t("org.clipboard_empty");

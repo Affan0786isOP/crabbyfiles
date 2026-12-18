@@ -1492,6 +1492,83 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             // delete hints with a folder selected.
             app.seed_network_ftp_scene();
         }
+        "drag-drop" => {
+            // Internal drag mid-flight: two files dragged onto the
+            // Documents folder row — drop highlight, effect ghost
+            // ("Move 2 items to Documents"), selection retained.
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-drag-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let docs = dir.join("Documents");
+            let _ = std::fs::create_dir_all(&docs);
+            let _ = std::fs::create_dir_all(dir.join("Pictures"));
+            for name in ["report.pdf", "budget.xlsx", "notes.txt"] {
+                let _ = std::fs::write(dir.join(name), b"crabby");
+            }
+            app.navigate(dir.clone());
+            app.wait_for_load(Duration::from_secs(5));
+            let sources: Vec<PathBuf> = ["report.pdf", "budget.xlsx"]
+                .iter()
+                .map(|n| dir.join(n))
+                .collect();
+            app.tab().selected = sources.iter().cloned().collect();
+            let docs_vi = (0..app.tab_ref().visible.len())
+                .filter_map(|vi| app.visible_entry(vi).map(|e| (vi, e.path.clone())))
+                .find(|(_, path)| *path == docs)
+                .map(|(vi, _)| vi)
+                .unwrap_or(0);
+            let hover = Point::new(
+                520.0,
+                content_top() + docs_vi as f32 * app.row_h() + app.row_h() / 2.0,
+            );
+            app.hover = hover;
+            let mut drag = crate::organize::DragState::new(sources, hover, false);
+            drag.active = true;
+            drag.hover_dest = Some(docs);
+            app.drag = Some(drag);
+            app.tab().status = "Drag: Move 2 items to Documents".to_string();
+        }
+        "preview-email" => {
+            // Email preview handler: headers, attachment count and
+            // plain-text body in the preview pane (no MIME payload).
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-email-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let eml = dir.join("quarterly-report.eml");
+            let _ = std::fs::write(
+                &eml,
+                "From: Ada Lovelace <ada@example.com>\r\n\
+                 To: team@example.com\r\n\
+                 Subject: Quarterly report - final\r\n\
+                 Date: Fri, 18 Dec 2026 10:00:00 -0500\r\n\
+                 Content-Type: multipart/mixed; boundary=\"BB\"\r\n\
+                 \r\n\
+                 --BB\r\n\
+                 Content-Type: text/plain\r\n\
+                 \r\n\
+                 Hi team,\r\n\
+                 The quarterly report is attached.\r\n\
+                 --BB\r\n\
+                 Content-Disposition: attachment; filename=\"report.pdf\"\r\n\
+                 \r\n\
+                 JVBERi0=\r\n\
+                 --BB--\r\n",
+            );
+            let _ = std::fs::write(dir.join("notes.txt"), b"notes");
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.preview_open = true;
+            app.tab().selected = HashSet::from([eml]);
+            app.ensure_preview();
+            let started = Instant::now();
+            while app.preview_cache.borrow().is_none() && started.elapsed() < Duration::from_secs(5)
+            {
+                app.poll_thumbs();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
+        }
         _ => return false,
     }
     let mut fb = Framebuffer::new(w as u32, h as u32);
