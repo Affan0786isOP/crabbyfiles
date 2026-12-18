@@ -1,6 +1,7 @@
 //! Tab and session model: per-tab back/forward stacks, pinning,
-//! zoom, recently-closed restore, and a line-based session format
-//! for restore-on-launch. No rendering or network here — a tab is
+//! tab groups (named/colored/collapsible, Leap-8), zoom,
+//! recently-closed restore, and a line-based session format for
+//! restore-on-launch. No rendering or network here — a tab is
 //! navigation state only until the web engine exists.
 
 use crate::url::InternalPage;
@@ -46,6 +47,118 @@ pub struct Tab {
     pub load_state: LoadState,
     pub reload_count: u32,
     pub notice: Option<String>,
+    /// Tab group this tab belongs to, if any (Leap-8). Pinned
+    /// tabs are never grouped, matching Chrome/Edge.
+    pub group_id: Option<u64>,
+}
+
+/// Tab-group colors (the Chrome/Edge palette). `rgb` is the
+/// chip/underline color the shell paints in every theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupColor {
+    Grey,
+    Blue,
+    Red,
+    Yellow,
+    Green,
+    Pink,
+    Purple,
+    Cyan,
+}
+
+impl GroupColor {
+    pub const ALL: [GroupColor; 8] = [
+        GroupColor::Grey,
+        GroupColor::Blue,
+        GroupColor::Red,
+        GroupColor::Yellow,
+        GroupColor::Green,
+        GroupColor::Pink,
+        GroupColor::Purple,
+        GroupColor::Cyan,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            GroupColor::Grey => "grey",
+            GroupColor::Blue => "blue",
+            GroupColor::Red => "red",
+            GroupColor::Yellow => "yellow",
+            GroupColor::Green => "green",
+            GroupColor::Pink => "pink",
+            GroupColor::Purple => "purple",
+            GroupColor::Cyan => "cyan",
+        }
+    }
+    pub fn from_name(name: &str) -> Option<GroupColor> {
+        GroupColor::ALL
+            .iter()
+            .copied()
+            .find(|c| c.name() == name.trim().to_ascii_lowercase())
+    }
+    pub fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            GroupColor::Grey => (0x5f, 0x63, 0x68),
+            GroupColor::Blue => (0x1a, 0x73, 0xe8),
+            GroupColor::Red => (0xd9, 0x30, 0x25),
+            GroupColor::Yellow => (0xf9, 0xab, 0x00),
+            GroupColor::Green => (0x18, 0x80, 0x38),
+            GroupColor::Pink => (0xd0, 0x18, 0x84),
+            GroupColor::Purple => (0x93, 0x34, 0xe6),
+            GroupColor::Cyan => (0x12, 0x97, 0xb8),
+        }
+    }
+    /// Next palette color, for auto-assigning new groups.
+    pub fn next(self) -> GroupColor {
+        let pos = GroupColor::ALL.iter().position(|c| *c == self).unwrap_or(0);
+        GroupColor::ALL[(pos + 1) % GroupColor::ALL.len()]
+    }
+}
+
+/// A named, colored, collapsible set of tabs (Leap-8). The name
+/// may be empty (chip shows the member count); membership lives
+/// on each tab's `group_id`, so a group with no members is
+/// pruned rather than persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabGroup {
+    pub id: u64,
+    pub name: String,
+    pub color: GroupColor,
+    pub collapsed: bool,
+}
+
+impl TabGroup {
+    /// Chip label: the name, or the color when unnamed.
+    pub fn label(&self) -> String {
+        if self.name.is_empty() {
+            format!("{} group", self.color.name())
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// One cell of the tab strip, in paint order: a group chip
+/// (before its first member) or a tab. Collapsed groups emit
+/// only their chip, except the active tab stays visible so the
+/// current page never vanishes from the strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripItem {
+    Group(u64),
+    Tab(usize),
+}
+
+pub const MAX_GROUPS: usize = 50;
+pub const MAX_GROUP_NAME_CHARS: usize = 64;
+
+/// Group names are user/agent text rendered in chrome: strip
+/// control characters, trim, and cap the length.
+pub fn sanitize_group_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_GROUP_NAME_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 impl Tab {
@@ -66,6 +179,7 @@ impl Tab {
             load_state,
             reload_count: 0,
             notice: None,
+            group_id: None,
         }
     }
 
@@ -192,6 +306,8 @@ pub struct Session {
     active: usize,
     next_id: u64,
     recently_closed: Vec<Tab>,
+    groups: Vec<TabGroup>,
+    next_group_id: u64,
 }
 
 impl Default for Session {
@@ -207,6 +323,8 @@ impl Session {
             active: 0,
             next_id: 1,
             recently_closed: Vec::new(),
+            groups: Vec::new(),
+            next_group_id: 1,
         };
         s.open_start_tab();
         s
@@ -240,9 +358,13 @@ impl Session {
 
     pub fn open_tab(&mut self, entry: NavEntry, activate: bool) -> usize {
         let id = self.alloc_id();
-        // New tabs open right of the active tab, like Edge/Chrome.
+        // New tabs open right of the active tab, like Edge/Chrome,
+        // and join the active tab's group when it has one.
+        let group_id = self.tabs.get(self.active).and_then(|t| t.group_id);
         let at = (self.active + 1).min(self.tabs.len());
-        self.tabs.insert(at, Tab::new(id, entry));
+        let mut tab = Tab::new(id, entry);
+        tab.group_id = group_id;
+        self.tabs.insert(at, tab);
         if activate {
             self.active = at;
         } else if at <= self.active {
@@ -281,12 +403,19 @@ impl Session {
         } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
+        self.prune_empty_groups();
         Some(title)
     }
 
     pub fn restore_closed(&mut self) -> Option<usize> {
         let mut tab = self.recently_closed.pop()?;
         tab.id = self.alloc_id();
+        if tab
+            .group_id
+            .is_some_and(|g| !self.groups.iter().any(|x| x.id == g))
+        {
+            tab.group_id = None;
+        }
         let at = (self.active + 1).min(self.tabs.len());
         self.tabs.insert(at, tab);
         self.active = at;
@@ -323,6 +452,10 @@ impl Session {
         }
         let active_id = self.active().id;
         self.tabs[index].pinned = !self.tabs[index].pinned;
+        if self.tabs[index].pinned {
+            // Pinned tabs are never grouped (Chrome/Edge rule).
+            self.tabs[index].group_id = None;
+        }
         let id = self.tabs[index].id;
         // Stable partition: pinned first.
         self.tabs.sort_by_key(|t| !t.pinned);
@@ -331,6 +464,7 @@ impl Session {
             .iter()
             .position(|t| t.id == active_id)
             .unwrap_or(0);
+        self.prune_empty_groups();
         self.tabs.iter().position(|t| t.id == id)
     }
 
@@ -356,6 +490,7 @@ impl Session {
             self.recently_closed.remove(0);
         }
         self.active = self.tabs.iter().position(|t| t.id == keep_id).unwrap_or(0);
+        self.prune_empty_groups();
         closed
     }
 
@@ -378,6 +513,7 @@ impl Session {
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
         }
+        self.prune_empty_groups();
         closed
     }
 
@@ -398,6 +534,12 @@ impl Session {
         let idx = self.recently_closed.len() - 1 - n;
         let mut tab = self.recently_closed.remove(idx);
         tab.id = self.alloc_id();
+        if tab
+            .group_id
+            .is_some_and(|g| !self.groups.iter().any(|x| x.id == g))
+        {
+            tab.group_id = None;
+        }
         let at = (self.active + 1).min(self.tabs.len());
         self.tabs.insert(at, tab);
         self.active = at;
@@ -434,35 +576,342 @@ impl Session {
             .unwrap_or(0);
     }
 
-    /// Session format v2: one record per line, tab-separated,
-    /// `\t`/`\n`/`\r`/`\\` escaped in url/title.
-    /// `tab<TAB>active<TAB>pinned<TAB>zoom<TAB>scroll<TAB>url<TAB>title`,
-    /// then `back<TAB>url<TAB>title` / `forward<TAB>url<TAB>title`
-    /// lines belonging to that tab (oldest first for back), and
-    /// `closed<TAB>pinned<TAB>zoom<TAB>scroll<TAB>url<TAB>title`
+    // ---- tab groups (Leap-8) ----
+
+    pub fn groups(&self) -> &[TabGroup] {
+        &self.groups
+    }
+    pub fn group(&self, id: u64) -> Option<&TabGroup> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+    /// Indices of a group's member tabs, in strip order.
+    pub fn group_members(&self, id: u64) -> Vec<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.group_id == Some(id))
+            .map(|(i, _)| i)
+            .collect()
+    }
+    pub fn group_of_tab(&self, index: usize) -> Option<&TabGroup> {
+        self.tabs.get(index)?.group_id.and_then(|id| self.group(id))
+    }
+
+    fn prune_empty_groups(&mut self) {
+        let used: Vec<u64> = self.tabs.iter().filter_map(|t| t.group_id).collect();
+        self.groups.retain(|g| used.contains(&g.id));
+    }
+
+    fn alloc_group_id(&mut self) -> u64 {
+        let id = self.next_group_id.max(1);
+        self.next_group_id = id.saturating_add(1);
+        id
+    }
+
+    /// Color for the next auto-created group: cycles the palette
+    /// past the most recent group's color.
+    pub fn next_group_color(&self) -> GroupColor {
+        self.groups
+            .last()
+            .map(|g| g.color.next())
+            .unwrap_or(GroupColor::Blue)
+    }
+
+    /// Create a group from tab indices. Pinned/out-of-range
+    /// indices are skipped and duplicates ignored; returns None
+    /// when no eligible tab remains or the group cap is hit.
+    /// Members are gathered contiguously at the first member's
+    /// position (stable order), leaving any previous groups.
+    pub fn create_group(
+        &mut self,
+        indices: &[usize],
+        name: &str,
+        color: GroupColor,
+    ) -> Option<u64> {
+        if self.groups.len() >= MAX_GROUPS {
+            return None;
+        }
+        let mut member_ids: Vec<u64> = Vec::new();
+        for &i in indices {
+            if let Some(tab) = self.tabs.get(i) {
+                if !tab.pinned && !member_ids.contains(&tab.id) {
+                    member_ids.push(tab.id);
+                }
+            }
+        }
+        if member_ids.is_empty() {
+            return None;
+        }
+        let id = self.alloc_group_id();
+        self.groups.push(TabGroup {
+            id,
+            name: sanitize_group_name(name),
+            color,
+            collapsed: false,
+        });
+        for tab in &mut self.tabs {
+            if member_ids.contains(&tab.id) {
+                tab.group_id = Some(id);
+            }
+        }
+        self.gather_group(id);
+        self.prune_empty_groups();
+        Some(id)
+    }
+
+    /// Move a group's members together at the first member's
+    /// position, preserving relative order and the active tab.
+    fn gather_group(&mut self, id: u64) {
+        let Some(first) = self.tabs.iter().position(|t| t.group_id == Some(id)) else {
+            return;
+        };
+        let active_id = self.active().id;
+        let mut members: Vec<Tab> = Vec::new();
+        let mut rest: Vec<Tab> = Vec::new();
+        for tab in self.tabs.drain(..) {
+            if tab.group_id == Some(id) {
+                members.push(tab);
+            } else {
+                rest.push(tab);
+            }
+        }
+        // `first` counted members before it as zero here: the
+        // insertion point in `rest` is the number of non-members
+        // that preceded the first member.
+        let insert_at = first.min(rest.len());
+        let tail: Vec<Tab> = rest.split_off(insert_at);
+        rest.extend(members);
+        rest.extend(tail);
+        self.tabs = rest;
+        self.active = self
+            .tabs
+            .iter()
+            .position(|t| t.id == active_id)
+            .unwrap_or(0);
+    }
+
+    /// Add one tab to an existing group, moving it next to the
+    /// group's last member. False for pinned/missing tab/group.
+    pub fn add_tab_to_group(&mut self, index: usize, group_id: u64) -> bool {
+        if self.group(group_id).is_none() || self.tabs.get(index).is_none_or(|t| t.pinned) {
+            return false;
+        }
+        self.tabs[index].group_id = Some(group_id);
+        self.gather_group(group_id);
+        self.prune_empty_groups();
+        true
+    }
+
+    /// Remove one tab from its group (the tab stays open, in
+    /// place). Returns the group it left, if any.
+    pub fn remove_tab_from_group(&mut self, index: usize) -> Option<u64> {
+        let left = self.tabs.get_mut(index)?.group_id.take()?;
+        self.prune_empty_groups();
+        Some(left)
+    }
+
+    pub fn rename_group(&mut self, id: u64, name: &str) -> bool {
+        match self.groups.iter_mut().find(|g| g.id == id) {
+            Some(g) => {
+                g.name = sanitize_group_name(name);
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn set_group_color(&mut self, id: u64, color: GroupColor) -> bool {
+        match self.groups.iter_mut().find(|g| g.id == id) {
+            Some(g) => {
+                g.color = color;
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn set_group_collapsed(&mut self, id: u64, collapsed: bool) -> bool {
+        match self.groups.iter_mut().find(|g| g.id == id) {
+            Some(g) => {
+                g.collapsed = collapsed;
+                true
+            }
+            None => false,
+        }
+    }
+    /// Toggle collapse; returns the new collapsed state.
+    pub fn toggle_group_collapsed(&mut self, id: u64) -> Option<bool> {
+        let g = self.groups.iter_mut().find(|g| g.id == id)?;
+        g.collapsed = !g.collapsed;
+        Some(g.collapsed)
+    }
+
+    /// Dissolve a group, keeping its tabs open. Returns how
+    /// many tabs were freed (0 = no such group).
+    pub fn ungroup(&mut self, id: u64) -> usize {
+        let mut freed = 0;
+        for tab in &mut self.tabs {
+            if tab.group_id == Some(id) {
+                tab.group_id = None;
+                freed += 1;
+            }
+        }
+        self.groups.retain(|g| g.id != id);
+        freed
+    }
+
+    /// Close every tab in a group (restorable via recently
+    /// closed, in strip order). Returns how many closed; a
+    /// fresh start tab remains if nothing else is open.
+    pub fn close_group(&mut self, id: u64) -> usize {
+        if self.group(id).is_none() {
+            return 0;
+        }
+        let active_id = self.active().id;
+        let mut closed = 0;
+        let mut i = 0;
+        while i < self.tabs.len() {
+            if self.tabs[i].group_id == Some(id) {
+                let tab = self.tabs.remove(i);
+                self.recently_closed.push(tab);
+                closed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        while self.recently_closed.len() > MAX_RECENTLY_CLOSED {
+            self.recently_closed.remove(0);
+        }
+        self.groups.retain(|g| g.id != id);
+        if self.tabs.is_empty() {
+            let tab_id = self.alloc_id();
+            self.tabs.push(Tab::start_page(tab_id));
+            self.active = 0;
+        } else {
+            self.active = self
+                .tabs
+                .iter()
+                .position(|t| t.id == active_id)
+                .unwrap_or_else(|| self.active.min(self.tabs.len() - 1));
+        }
+        closed
+    }
+
+    /// Group ungrouped, unpinned tabs by host: every host with
+    /// at least two such tabs becomes a group named for the
+    /// host, colors cycling. Returns groups created. Already
+    /// grouped/pinned/internal tabs are untouched.
+    pub fn group_tabs_by_site(&mut self) -> usize {
+        let mut hosts: Vec<String> = Vec::new();
+        for tab in &self.tabs {
+            if tab.pinned || tab.group_id.is_some() {
+                continue;
+            }
+            if let Some(host) = host_key(&tab.current.url) {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+        }
+        let mut created = 0;
+        for host in hosts {
+            if self.groups.len() >= MAX_GROUPS {
+                break;
+            }
+            let indices: Vec<usize> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    !t.pinned
+                        && t.group_id.is_none()
+                        && host_key(&t.current.url).as_deref() == Some(host.as_str())
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if indices.len() >= 2 {
+                let color = self.next_group_color();
+                if self.create_group(&indices, &host, color).is_some() {
+                    created += 1;
+                }
+            }
+        }
+        created
+    }
+
+    /// Tab indices the strip shows: members of collapsed groups
+    /// are hidden, except the active tab always stays visible.
+    pub fn visible_tab_indices(&self) -> Vec<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| {
+                *i == self.active
+                    || t.group_id
+                        .and_then(|id| self.group(id))
+                        .is_none_or(|g| !g.collapsed)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Strip paint order: a chip before each group's first
+    /// member, then visible tabs in order.
+    pub fn strip_items(&self) -> Vec<StripItem> {
+        let mut items = Vec::new();
+        let mut chipped: Vec<u64> = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if let Some(gid) = tab.group_id {
+                if !chipped.contains(&gid) && self.group(gid).is_some() {
+                    chipped.push(gid);
+                    items.push(StripItem::Group(gid));
+                }
+            }
+            if i == self.active
+                || tab
+                    .group_id
+                    .and_then(|id| self.group(id))
+                    .is_none_or(|g| !g.collapsed)
+            {
+                items.push(StripItem::Tab(i));
+            }
+        }
+        items
+    }
+
+    /// Session format v3: one record per line, tab-separated,
+    /// `\t`/`\n`/`\r`/`\\` escaped in url/title/name.
+    /// `group<TAB>id<TAB>color<TAB>collapsed<TAB>name` lines
+    /// first (Leap-8), then
+    /// `tab<TAB>active<TAB>pinned<TAB>zoom<TAB>scroll<TAB>url<TAB>title<TAB>group-id`
+    /// (group-id 0 = ungrouped), then `back<TAB>url<TAB>title` /
+    /// `forward<TAB>url<TAB>title` lines belonging to that tab
+    /// (oldest first for back), and
+    /// `closed<TAB>pinned<TAB>zoom<TAB>scroll<TAB>url<TAB>title<TAB>group-id`
     /// (+ its back/forward lines) for recently-closed tabs.
-    /// v1 lines (`active<TAB>pinned<TAB>zoom<TAB>url<TAB>title`)
-    /// still deserialize, so old profiles restore.
+    /// v2 lines (no group field) and v1 lines
+    /// (`active<TAB>pinned<TAB>zoom<TAB>url<TAB>title`) still
+    /// deserialize, so old profiles restore.
     pub fn serialize(&self) -> String {
         fn tab_lines(out: &mut String, kind: &str, tab: &Tab, active: bool) {
             if kind == "tab" {
                 out.push_str(&format!(
-                    "tab\t{}\t{}\t{:.2}\t{:.0}\t{}\t{}\n",
+                    "tab\t{}\t{}\t{:.2}\t{:.0}\t{}\t{}\t{}\n",
                     u8::from(active),
                     u8::from(tab.pinned),
                     tab.zoom,
                     tab.scroll,
                     escape(&tab.current.url),
                     escape(&tab.current.title),
+                    tab.group_id.unwrap_or(0),
                 ));
             } else {
                 out.push_str(&format!(
-                    "closed\t{}\t{:.2}\t{:.0}\t{}\t{}\n",
+                    "closed\t{}\t{:.2}\t{:.0}\t{}\t{}\t{}\n",
                     u8::from(tab.pinned),
                     tab.zoom,
                     tab.scroll,
                     escape(&tab.current.url),
                     escape(&tab.current.title),
+                    tab.group_id.unwrap_or(0),
                 ));
             }
             for e in &tab.back {
@@ -476,7 +925,16 @@ impl Session {
                 ));
             }
         }
-        let mut out = String::from("# crabby-browser session v2\n");
+        let mut out = String::from("# crabby-browser session v3\n");
+        for g in &self.groups {
+            out.push_str(&format!(
+                "group\t{}\t{}\t{}\t{}\n",
+                g.id,
+                g.color.name(),
+                u8::from(g.collapsed),
+                escape(&g.name),
+            ));
+        }
         for (i, tab) in self.tabs.iter().enumerate() {
             tab_lines(&mut out, "tab", tab, i == self.active);
         }
@@ -494,6 +952,8 @@ impl Session {
             active: 0,
             next_id: 1,
             recently_closed: Vec::new(),
+            groups: Vec::new(),
+            next_group_id: 1,
         };
         // Which tab back/forward lines attach to: (is_closed, index).
         let mut attach: Option<(bool, usize)> = None;
@@ -503,7 +963,26 @@ impl Session {
             }
             let fields: Vec<&str> = line.split('\t').collect();
             match fields[0] {
-                "tab" if fields.len() == 7 && session.tabs.len() < MAX_TABS => {
+                "group" if fields.len() == 5 && session.groups.len() < MAX_GROUPS => {
+                    // Hostile-profile hardening: ids are non-zero
+                    // and unique, colors fall back to grey, names
+                    // are sanitized like live input.
+                    if let Ok(id) = fields[1].parse::<u64>() {
+                        if id != 0 && !session.groups.iter().any(|g| g.id == id) {
+                            session.next_group_id = session.next_group_id.max(id.saturating_add(1));
+                            session.groups.push(TabGroup {
+                                id,
+                                name: sanitize_group_name(&unescape(fields[4])),
+                                color: GroupColor::from_name(fields[2]).unwrap_or(GroupColor::Grey),
+                                collapsed: fields[3] == "1",
+                            });
+                        }
+                    }
+                }
+                "tab"
+                    if (fields.len() == 7 || fields.len() == 8)
+                        && session.tabs.len() < MAX_TABS =>
+                {
                     let id = session.alloc_id();
                     let mut tab = Tab::new(
                         id,
@@ -519,6 +998,14 @@ impl Session {
                         .filter(|v| v.is_finite())
                         .unwrap_or(0.0)
                         .clamp(0.0, 10_000_000.0);
+                    // Group membership only for a declared group
+                    // and never on a pinned tab.
+                    if !tab.pinned && fields.len() == 8 {
+                        tab.group_id = fields[7]
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|id| session.groups.iter().any(|g| g.id == *id));
+                    }
                     if fields[1] == "1" {
                         session.active = session.tabs.len();
                     }
@@ -526,7 +1013,8 @@ impl Session {
                     attach = Some((false, session.tabs.len() - 1));
                 }
                 "closed"
-                    if fields.len() == 6 && session.recently_closed.len() < MAX_RECENTLY_CLOSED =>
+                    if (fields.len() == 6 || fields.len() == 7)
+                        && session.recently_closed.len() < MAX_RECENTLY_CLOSED =>
                 {
                     let id = session.alloc_id();
                     let mut tab = Tab::new(
@@ -543,6 +1031,12 @@ impl Session {
                         .filter(|v| v.is_finite())
                         .unwrap_or(0.0)
                         .clamp(0.0, 10_000_000.0);
+                    if !tab.pinned && fields.len() == 7 {
+                        tab.group_id = fields[6]
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|id| session.groups.iter().any(|g| g.id == *id));
+                    }
                     session.recently_closed.push(tab);
                     attach = Some((true, session.recently_closed.len() - 1));
                 }
@@ -592,6 +1086,10 @@ impl Session {
         while session.recently_closed.len() > MAX_RECENTLY_CLOSED {
             session.recently_closed.remove(0);
         }
+        // Drop declared groups no open tab references (the
+        // live invariant: groups() always has a member).
+        let used: Vec<u64> = session.tabs.iter().filter_map(|t| t.group_id).collect();
+        session.groups.retain(|g| used.contains(&g.id));
         if session.tabs.is_empty() {
             return None;
         }
@@ -917,5 +1415,204 @@ mod tests {
         let mut t = Tab::start_page(1);
         t.set_zoom(f32::NAN);
         assert_eq!(t.zoom, 1.0);
+    }
+
+    fn grouped_session() -> Session {
+        // start, a, b, c, d  (active = start at 0)
+        let mut s = Session::new();
+        for host in ["a", "b", "c", "d"] {
+            s.open_tab(entry(&format!("https://{host}.example/")), false);
+        }
+        // open_tab inserts after active; normalize order by URL.
+        s
+    }
+
+    #[test]
+    fn leap8_create_group_gathers_and_skips_pinned() {
+        let mut s = grouped_session();
+        let urls: Vec<&str> = s.tabs().iter().map(|t| t.current.url.as_str()).collect();
+        assert_eq!(urls.len(), 5);
+        s.toggle_pin(4); // pinned moves to front
+        let pinned_idx = s.tabs().iter().position(|t| t.pinned).unwrap();
+        let gid = s
+            .create_group(
+                &[pinned_idx, 1, 3, 3, 99],
+                " Work\t stuff ",
+                GroupColor::Blue,
+            )
+            .unwrap();
+        assert_eq!(s.group(gid).unwrap().name, "Work stuff");
+        let members = s.group_members(gid);
+        assert_eq!(members.len(), 2);
+        // Contiguous after gathering.
+        assert_eq!(members[1], members[0] + 1);
+        assert!(s.tabs()[pinned_idx].group_id.is_none());
+        // No eligible tabs / unknown group refusals.
+        assert!(s
+            .create_group(&[pinned_idx], "x", GroupColor::Red)
+            .is_none());
+        assert!(!s.add_tab_to_group(1, 9999));
+        assert!(!s.rename_group(9999, "x"));
+        assert_eq!(s.ungroup(9999), 0);
+        assert_eq!(s.close_group(9999), 0);
+    }
+
+    #[test]
+    fn leap8_collapse_strip_items_and_active_stays_visible() {
+        let mut s = grouped_session();
+        let gid = s.create_group(&[1, 2], "Docs", GroupColor::Green).unwrap();
+        assert_eq!(
+            s.strip_items()
+                .iter()
+                .filter(|i| matches!(i, StripItem::Group(_)))
+                .count(),
+            1
+        );
+        assert_eq!(s.visible_tab_indices().len(), 5);
+        assert_eq!(s.toggle_group_collapsed(gid), Some(true));
+        // Active (start, ungrouped) + 2 ungrouped visible.
+        assert_eq!(s.visible_tab_indices().len(), 3);
+        // Activating a hidden member keeps it visible.
+        let member = s.group_members(gid)[0];
+        s.activate(member);
+        assert!(s.visible_tab_indices().contains(&member));
+        assert_eq!(s.visible_tab_indices().len(), 4);
+        assert_eq!(s.toggle_group_collapsed(gid), Some(false));
+        assert_eq!(s.visible_tab_indices().len(), 5);
+        assert_eq!(s.toggle_group_collapsed(4242), None);
+    }
+
+    #[test]
+    fn leap8_membership_lifecycle() {
+        let mut s = grouped_session();
+        let gid = s.create_group(&[1], "", GroupColor::Pink).unwrap();
+        assert_eq!(s.group(gid).unwrap().label(), "pink group");
+        // New tab from a grouped active tab joins the group.
+        s.activate(s.group_members(gid)[0]);
+        let idx = s.open_tab(entry("https://new.example/"), true);
+        assert_eq!(s.tabs()[idx].group_id, Some(gid));
+        // Duplicate inherits too.
+        let dup = s.duplicate_active();
+        assert_eq!(s.tabs()[dup].group_id, Some(gid));
+        // Pinning leaves the group.
+        let before = s.group_members(gid).len();
+        let new_idx = s.toggle_pin(dup).unwrap();
+        assert!(s.tabs()[new_idx].group_id.is_none());
+        assert_eq!(s.group_members(gid).len(), before - 1);
+        // Remove + rename + recolor + ungroup.
+        let member = s.group_members(gid)[0];
+        assert_eq!(s.remove_tab_from_group(member), Some(gid));
+        assert!(s.rename_group(gid, "Renamed"));
+        assert!(s.set_group_color(gid, GroupColor::Cyan));
+        assert_eq!(s.group(gid).unwrap().color, GroupColor::Cyan);
+        let freed = s.ungroup(gid);
+        assert!(freed >= 1);
+        assert!(s.group(gid).is_none());
+        assert!(s.tabs().iter().all(|t| t.group_id != Some(gid)));
+    }
+
+    #[test]
+    fn leap8_close_group_and_restore() {
+        let mut s = grouped_session();
+        let gid = s.create_group(&[1, 2, 3], "Temp", GroupColor::Red).unwrap();
+        assert_eq!(s.close_group(gid), 3);
+        assert!(s.group(gid).is_none());
+        assert_eq!(s.tabs().len(), 2);
+        assert_eq!(s.recently_closed().len(), 3);
+        // Restored tab does not resurrect the dissolved group.
+        let idx = s.restore_closed().unwrap();
+        assert!(s.tabs()[idx].group_id.is_none());
+        // Closing every tab via its group leaves a start tab.
+        let all: Vec<usize> = (0..s.tabs().len())
+            .filter(|&i| !s.tabs()[i].pinned)
+            .collect();
+        let gid2 = s.create_group(&all, "All", GroupColor::Grey).unwrap();
+        s.close_group(gid2);
+        assert_eq!(s.tabs().len(), 1);
+        assert_eq!(s.tabs()[0].current.url, "crabby://start");
+    }
+
+    #[test]
+    fn leap8_group_by_site() {
+        let mut s = Session::new();
+        s.activate(0);
+        for url in [
+            "https://rust.example/a",
+            "https://news.example/x",
+            "https://rust.example/b",
+            "https://solo.example/",
+            "https://news.example/y",
+        ] {
+            // Append at end: activate last before each open.
+            let last = s.tabs().len() - 1;
+            s.activate(last);
+            s.open_tab(entry(url), false);
+        }
+        s.activate(0);
+        assert_eq!(s.group_tabs_by_site(), 2);
+        let names: Vec<&str> = s.groups().iter().map(|g| g.name.as_str()).collect();
+        assert!(names.contains(&"rust.example"));
+        assert!(names.contains(&"news.example"));
+        // Solo host and start tab stay ungrouped; second run is a no-op.
+        assert_eq!(s.group_tabs_by_site(), 0);
+        for g in s.groups() {
+            assert_eq!(s.group_members(g.id).len(), 2);
+        }
+        // Colors differ between auto groups.
+        assert_ne!(s.groups()[0].color, s.groups()[1].color);
+    }
+
+    #[test]
+    fn leap8_group_persistence_roundtrip_and_hostile() {
+        let mut s = grouped_session();
+        let gid = s
+            .create_group(&[1, 2], "Re\tsearch", GroupColor::Purple)
+            .unwrap();
+        s.set_group_collapsed(gid, true);
+        let text = s.serialize();
+        assert!(text.starts_with("# crabby-browser session v3"));
+        let back = Session::deserialize(&text).unwrap();
+        assert_eq!(back.groups().len(), 1);
+        assert_eq!(back.groups()[0].name, "Research");
+        assert_eq!(back.groups()[0].color, GroupColor::Purple);
+        assert!(back.groups()[0].collapsed);
+        assert_eq!(back.group_members(back.groups()[0].id).len(), 2);
+        // New group ids never collide with restored ones.
+        let mut back = back;
+        let gid2 = back.create_group(&[0], "Next", GroupColor::Blue).unwrap();
+        assert_ne!(gid2, back.groups()[0].id);
+
+        // Hostile: duplicate/zero ids, unknown color, pinned
+        // member, dangling group reference, empty group.
+        let hostile = "# crabby-browser session v3\n\
+            group\t0\tblue\t0\tZero\n\
+            group\t7\tnotacolor\t1\tReal\n\
+            group\t7\tred\t0\tDupe\n\
+            group\t9\tblue\t0\tEmpty\n\
+            tab\t1\t1\t1.00\t0\thttps://a.example/\tA\t7\n\
+            tab\t0\t0\t1.00\t0\thttps://b.example/\tB\t7\n\
+            tab\t0\t0\t1.00\t0\thttps://c.example/\tC\t12345\n";
+        let s = Session::deserialize(hostile).unwrap();
+        assert_eq!(s.groups().len(), 1);
+        assert_eq!(s.groups()[0].id, 7);
+        assert_eq!(s.groups()[0].color, GroupColor::Grey);
+        assert!(s.tabs()[0].group_id.is_none(), "pinned never grouped");
+        assert_eq!(s.tabs()[1].group_id, Some(7));
+        assert!(s.tabs()[2].group_id.is_none(), "dangling reference dropped");
+        // v2 files (no group field) still restore ungrouped.
+        let v2 = "# crabby-browser session v2\n\
+            tab\t1\t0\t1.00\t0\thttps://a.example/\tA\n";
+        let s = Session::deserialize(v2).unwrap();
+        assert!(s.groups().is_empty());
+        assert!(s.tabs()[0].group_id.is_none());
+    }
+
+    #[test]
+    fn leap8_group_name_sanitized_and_capped() {
+        assert_eq!(sanitize_group_name("  a\u{7}b\nc  "), "abc");
+        assert_eq!(sanitize_group_name(&"x".repeat(200)).chars().count(), 64);
+        assert_eq!(GroupColor::from_name(" BLUE "), Some(GroupColor::Blue));
+        assert_eq!(GroupColor::from_name("orange"), None);
+        assert_eq!(GroupColor::Cyan.next(), GroupColor::Grey);
     }
 }

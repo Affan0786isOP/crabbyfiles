@@ -43,9 +43,20 @@ what is real today; this file is the owed list.
   `clear_read_reading_items`) and Leap-6 verbs
   (`update_reading_item`, `export_reading_list`,
   `import_reading_list`, `forget_history_host`) and the
-  Leap-7 `suggestions` read verb in
+  Leap-7 `suggestions` read verb and the Leap-8 tab-group
+  verbs (`list_tab_groups`, `create_tab_group`,
+  `rename_tab_group`, `set_tab_group_color`,
+  `toggle_tab_group_collapsed`, `add_tab_to_group`,
+  `remove_tab_from_group`, `ungroup_tabs`,
+  `group_tabs_by_site`, `close_tab_group`) in
   `crates/crabby-agent` (shared lane); facade methods +
   gating/audit are in and tested.
+- Tab groups render in the strip (Leap-8: chips, color bars,
+  collapse/expand, menu group/group-by-site; `--page
+  tabgroups` seed for screenshot QA, Light/Dark/Glass trio
+  owed). No rename/recolor editor UI yet (agent verbs +
+  auto name/color only), no drag-to-group, and group chips
+  do not shrink tabs to fit a narrow window.
 - Suggestions dropdown renders in the GUI address bar
   (Leap-7: merged bookmark/reading/history rows, badges,
   search fallback, keyboard cycle, Esc dismissal, ghost-text
