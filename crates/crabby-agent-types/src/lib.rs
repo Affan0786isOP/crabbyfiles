@@ -27,6 +27,14 @@
 
 use std::path::PathBuf;
 
+pub mod security;
+pub use security::{
+    classify_file_name, constant_time_eq, grant_pattern_matches, is_sensitive_path, redact_secrets,
+    truncate_labelled, validate_action_id, validate_actor_id, validate_bounded_text,
+    validate_grant_pattern, ConfirmationRecord, NameClass, QuotaCounter, RateWindow, ScopedGrant,
+    TokenError, TokenState,
+};
+
 /// Ordered grant strength. `Deny` is an explicit carve-out: a nested
 /// `Deny` grant inside a broader read/write grant wins for its subtree
 /// (longest-match resolution in the file facade). `Operator`/`Admin`
@@ -56,7 +64,10 @@ impl PermissionLevel {
     /// Does this grant satisfy `needed`? `Deny` satisfies nothing
     /// except an explicit `Deny` requirement (which no action has).
     pub fn allows(self, needed: PermissionLevel) -> bool {
-        self >= needed && self != PermissionLevel::Deny
+        // `Deny` as a requirement is a carve-out, not a level any
+        // grant satisfies: nothing allows it, so a longest-match
+        // `Deny` subtree can never be satisfied by a broader grant.
+        needed != PermissionLevel::Deny && self >= needed
     }
 }
 
@@ -151,6 +162,45 @@ impl ActionInfo {
         self.level = level;
         self
     }
+
+    /// Fail-closed catalog entry: not allowed, reason required.
+    pub fn denied(name: &'static str, description: &'static str, reason: String) -> Self {
+        Self::new(name, description, false, false, reason)
+    }
+
+    /// Structural invariants a catalog must hold; a malformed
+    /// entry is treated as denied by hosts rather than trusted.
+    pub fn validate(&self) -> Result<(), AgentError> {
+        security::validate_action_id(self.name)?;
+        if self.description.len() > security::MAX_PLAN_TEXT_BYTES {
+            return Err(AgentError::LimitExceeded {
+                reason: format!("action {} description too long", self.name),
+            });
+        }
+        if self.mutates && !self.level.allows(PermissionLevel::ReadWrite) {
+            // A mutating action catalogued at Deny/ReadOnly would
+            // be authorized by a plain read grant if a host
+            // trusted the level alone: malformed, fail closed.
+            return Err(AgentError::InvalidInput {
+                reason: format!(
+                    "mutating action {} has level {}",
+                    self.name,
+                    self.level.label()
+                ),
+            });
+        }
+        if !self.allowed && self.reason.is_empty() {
+            return Err(AgentError::InvalidInput {
+                reason: format!("denied action {} has no reason", self.name),
+            });
+        }
+        if self.reason.len() > security::MAX_PLAN_TEXT_BYTES {
+            return Err(AgentError::LimitExceeded {
+                reason: format!("action {} reason too long", self.name),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Confirmation gate state for one action invocation.
@@ -162,6 +212,11 @@ pub enum Confirmation {
 }
 
 impl Confirmation {
+    /// Legacy facade shape. WARNING: `confirmed` must come from a
+    /// host-owned decision (see `security::ConfirmationRecord`),
+    /// never from an agent-supplied argument such as a
+    /// `confirmed: true` field in the request. New code should
+    /// gate on the record state machine instead of this boolean.
     pub fn for_action(requires_confirmation: bool, confirmed: bool) -> Confirmation {
         match (requires_confirmation, confirmed) {
             (false, _) => Confirmation::NotRequired,
@@ -268,30 +323,36 @@ impl AuditEntry {
     /// Keys keep the file facade's historical spelling
     /// (`unix_time`, `kind`) so existing audit files stay parseable.
     pub fn to_json(&self) -> String {
-        let paths: Vec<String> = self
+        // Redacted/bounded even on the historical shape: one
+        // hostile entry must not leak a secret or grow a
+        // JSON-lines sink without limit. Ordinary entries are
+        // byte-identical to before; redaction is idempotent, so
+        // hash-chain re-serialization of a stored line matches.
+        let bounded = self.redacted();
+        let paths: Vec<String> = bounded
             .paths
             .iter()
             .map(|p| format!("\"{}\"", json_escape(&p.to_string_lossy())))
             .collect();
-        let hash = match &self.hash {
+        let hash = match &bounded.hash {
             Some(h) => format!("\"{}\"", json_escape(h)),
             None => "null".to_string(),
         };
         format!(
             "{{\"seq\":{},\"unix_time\":{},\"actor\":\"{}\",\"kind\":\"{}\",\"paths\":[{}],\"outcome\":\"{}\",\"detail\":\"{}\",\"hash\":{}}}",
-            self.seq,
-            self.at_unix,
-            json_escape(&self.actor),
-            json_escape(&self.action),
+            bounded.seq,
+            bounded.at_unix,
+            json_escape(&bounded.actor),
+            json_escape(&bounded.action),
             paths.join(","),
-            self.outcome.label(),
-            json_escape(&self.detail),
+            bounded.outcome.label(),
+            json_escape(&bounded.detail),
             hash,
         )
     }
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -481,6 +542,31 @@ impl SessionQuota {
         }
         Ok(())
     }
+
+    /// A quota with no unlimited dimensions: `0` caps become the
+    /// finite defaults. Hosts that did not explicitly opt out of
+    /// limits should use this so a zeroed config cannot silently
+    /// mean "unbounded".
+    pub fn bounded(self) -> Self {
+        let defaults = SessionQuota::default();
+        Self {
+            max_requests: if self.max_requests == 0 {
+                defaults.max_requests
+            } else {
+                self.max_requests
+            },
+            max_mutations: if self.max_mutations == 0 {
+                defaults.max_mutations
+            } else {
+                self.max_mutations
+            },
+            expires_at_unix: self.expires_at_unix,
+        }
+    }
+
+    pub fn is_expired(&self, now_unix: i64) -> bool {
+        self.expires_at_unix.is_some_and(|e| now_unix >= e)
+    }
 }
 
 /// Credential/secret file names that a plain read grant must not
@@ -489,8 +575,14 @@ impl SessionQuota {
 /// use `Deny` roots. Hosts may override per policy
 /// (`allow_sensitive_read` in the file facade).
 pub fn is_sensitive_file_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower == ".env" || lower.starts_with(".env.") {
+    // Normalize Windows aliasing first: an alternate-data-stream
+    // suffix (`id_rsa:stream`) and trailing dots/spaces (stripped
+    // by Windows, so `id_rsa.` opens `id_rsa`) must not bypass
+    // the check.
+    let base = name.split(':').next().unwrap_or(name);
+    let base = base.trim_start_matches(' ').trim_end_matches(['.', ' ']);
+    let lower = base.to_ascii_lowercase();
+    if lower == ".env" || lower.starts_with(".env.") || lower.ends_with(".env") {
         return true;
     }
     const EXACT: &[&str] = &[
@@ -520,6 +612,28 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
         ".docker",
         ".azure",
         ".password-store",
+        ".envrc",
+        ".pgpass",
+        ".my.cnf",
+        ".boto",
+        ".htpasswd",
+        "htpasswd",
+        "kubeconfig",
+        ".kubeconfig",
+        "auth.json",
+        "terraform.tfstate",
+        "wallet.dat",
+        ".keyring",
+        "shadow",
+        "gshadow",
+        ".vault-token",
+        ".terraformrc",
+        "credentials.toml",
+        "secrets.toml",
+        "secrets.yaml",
+        "secrets.yml",
+        ".yarnrc.yml",
+        "pip.conf",
     ];
     if EXACT.contains(&lower.as_str()) {
         return true;
@@ -529,7 +643,16 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
     if lower.ends_with(".pub") {
         return false;
     }
-    const PREFIXES: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials"];
+    const PREFIXES: &[&str] = &[
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "credentials",
+        "service-account",
+        "firebase-adminsdk",
+        "terraform.tfstate",
+    ];
     if PREFIXES.iter().any(|p| lower.starts_with(p)) {
         return true;
     }
@@ -542,6 +665,14 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
         ".jks",
         ".kdbx",
         ".ppk",
+        ".p8",
+        ".asc",
+        ".gpg",
+        ".ovpn",
+        ".tfvars",
+        ".jwk",
+        ".der",
+        ".keytab",
     ];
     SUFFIXES.iter().any(|s| lower.ends_with(s))
 }
@@ -559,20 +690,48 @@ pub fn windows_unsafe_name_reason(name: &str) -> Option<&'static str> {
     if name.contains(':') {
         return Some("colon (alternate data stream / drive syntax)");
     }
-    if name
-        .chars()
-        .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20)
-    {
+    if name.contains('/') || name.contains('\\') {
+        return Some("path separator in bare name");
+    }
+    // NTFS limits a component to 255 UTF-16 code units; astral
+    // characters count double there, not once.
+    if name.encode_utf16().count() > 255 {
+        return Some("name longer than 255 UTF-16 code units");
+    }
+    if name.starts_with(' ') {
+        return Some("leading space (trimmed by Windows shells)");
+    }
+    if name.chars().any(|c| {
+        matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20 || c as u32 == 0x7f
+    }) {
         return Some("character illegal on Windows");
     }
     if name.ends_with('.') || name.ends_with(' ') {
         return Some("trailing dot or space (stripped by Windows)");
     }
-    let stem = name.split('.').next().unwrap_or(name);
-    let upper = stem.to_ascii_uppercase();
+    // `CON .txt` / `COM1 .log`: Windows trims trailing spaces
+    // and dots from the stem too, so judge the trimmed stem.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.']);
+    // Windows also treats superscript digits as device-number
+    // aliases (COM¹ == COM1) and reserves CONIN$/CONOUT$.
+    let upper: String = stem
+        .to_ascii_uppercase()
+        .chars()
+        .map(|c| match c {
+            '\u{b9}' => '1',
+            '\u{b2}' => '2',
+            '\u{b3}' => '3',
+            c => c,
+        })
+        .collect();
     const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4",
+        "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+        "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if RESERVED.contains(&upper.as_str()) {
         return Some("reserved Windows device name");
@@ -591,6 +750,52 @@ mod tests {
         assert!(PermissionLevel::ReadWrite.allows(PermissionLevel::ReadOnly));
         assert!(!PermissionLevel::ReadOnly.allows(PermissionLevel::ReadWrite));
         assert!(PermissionLevel::Admin.allows(PermissionLevel::Operator));
+        // A Deny carve-out is satisfied by nothing.
+        assert!(!PermissionLevel::Admin.allows(PermissionLevel::Deny));
+        assert!(!PermissionLevel::Deny.allows(PermissionLevel::Deny));
+    }
+
+    #[test]
+    fn sensitive_name_aliasing_bypasses_closed() {
+        for n in [
+            "id_rsa:stream",
+            "id_rsa.",
+            "id_rsa ",
+            ".env ",
+            "prod.env",
+            ".envrc",
+            "auth.json",
+            "key.p8",
+            "backup.tfvars",
+            "service-account-prod.json",
+            ".pgpass",
+        ] {
+            assert!(is_sensitive_file_name(n), "{n}");
+        }
+        assert!(!is_sensitive_file_name("id_rsa.pub"));
+        assert!(!is_sensitive_file_name("environment.txt"));
+    }
+
+    #[test]
+    fn windows_unsafe_expanded() {
+        for n in [
+            "a/b",
+            "a\\b",
+            "CONIN$",
+            "conout$.txt",
+            "COM0",
+            "COM\u{b9}",
+            " lead.txt",
+            "CON .txt",
+            "COM1 .log",
+            "a\u{7f}b",
+        ] {
+            assert!(windows_unsafe_name_reason(n).is_some(), "{n:?}");
+        }
+        assert!(windows_unsafe_name_reason("").is_some());
+        assert!(windows_unsafe_name_reason(&"\u{1f980}".repeat(128)).is_some());
+        assert!(windows_unsafe_name_reason(&"x".repeat(256)).is_some());
+        assert!(windows_unsafe_name_reason(&"x".repeat(255)).is_none());
     }
 
     #[test]

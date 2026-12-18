@@ -34,28 +34,66 @@ pub const ARGUMENTS_APPROVABLE_LIMIT: usize = 1200;
 /// zero-width controls become `\u{...}`. Printable text passes
 /// through unchanged.
 pub fn sanitize_display(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    sanitize_display_bounded(text, usize::MAX).0
+}
+
+/// Characters that must never reach the approval window raw:
+/// controls, line/paragraph separators (forge extra prompt
+/// lines), bidi embeddings/overrides/isolates and marks (reorder
+/// what the human reads), zero-width and word-joiner formats
+/// (hide text), interlinear annotation anchors, soft hyphen,
+/// Hangul/Khmer fillers (invisible padding), and the object
+/// replacement character.
+fn is_display_forgery(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{fffc}'
+        )
+}
+
+/// Sanitize with an output budget: at most `max_chars` source
+/// characters are rendered; anything beyond is cut and labelled
+/// with the exact total, and the second return value flags the
+/// cut so approval can be refused for unseen text. Output is
+/// bounded by the budget; counting the exact total is one linear
+/// pass over text the host already holds (request fields are
+/// JSON-frame-capped before they reach here).
+pub fn sanitize_display_bounded(text: &str, max_chars: usize) -> (String, bool) {
+    let total_chars = text.chars().count();
+    let truncated = total_chars > max_chars;
+    let mut out = String::new();
+    for c in text.chars().take(max_chars) {
         match c {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\u{1b}' => out.push_str("\\e"),
-            c if c.is_control()
-                || matches!(
-                    c,
-                    '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}'
-                        | '\u{feff}'
-                ) =>
-            {
+            c if is_display_forgery(c) => {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32));
             }
             c => out.push(c),
         }
     }
-    out
+    if truncated {
+        out.push_str(&format!(
+            "... [TRUNCATED: {total_chars} chars total; deny if you cannot verify the rest]"
+        ));
+    }
+    (out, truncated)
 }
 
 /// The exact arguments rendering for one request: compact JSON,
@@ -79,8 +117,123 @@ pub fn arguments_display(arguments: &Json) -> (String, bool) {
     )
 }
 
-/// One pending request flattened for rendering.
-#[derive(Clone, Debug)]
+/// `BufRead` wrapper bounding one MCP frame (line) length. The
+/// stdio server reads with `read_line`, which otherwise buffers
+/// an unbounded hostile line before JSON size caps apply; this
+/// reader errors once a line exceeds `max_line_bytes` without a
+/// newline, ending the session fail-closed instead of growing
+/// memory. Legitimate frames at or under the cap pass through
+/// byte-identical.
+pub struct BoundedLineReader<R> {
+    inner: R,
+    max_line_bytes: usize,
+    since_newline: usize,
+}
+
+impl<R> BoundedLineReader<R> {
+    pub fn new(inner: R, max_line_bytes: usize) -> Self {
+        Self {
+            inner,
+            max_line_bytes: max_line_bytes.max(1),
+            since_newline: 0,
+        }
+    }
+}
+
+impl<R: std::io::BufRead> std::io::Read for BoundedLineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let available = self.fill_buf()?;
+        let n = available.len().min(buf.len());
+        buf[..n].copy_from_slice(&available[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: std::io::BufRead> std::io::BufRead for BoundedLineReader<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        let remaining = self.max_line_bytes.saturating_sub(self.since_newline);
+        let buf = self.inner.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(buf);
+        }
+        if remaining == 0 {
+            if buf[0] == b'\n' {
+                // Line of exactly the cap, properly terminated.
+                return Ok(&buf[..1]);
+            }
+            // Budget spent and the line still has not ended.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "MCP frame exceeds maximum line length",
+            ));
+        }
+        // Never hand out bytes past a newline within the budget
+        // boundary confusion: cap the slice at the budget, and
+        // if the budget ends mid-line the next fill errors.
+        let cap = remaining.min(buf.len());
+        Ok(&buf[..cap])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        // Inspect the consumed bytes to reset the line counter.
+        // fill_buf was just called by read_line/read, so the
+        // inner buffer still holds them.
+        if let Ok(buf) = self.inner.fill_buf() {
+            let consumed = &buf[..amt.min(buf.len())];
+            match consumed.iter().rposition(|b| *b == b'\n') {
+                Some(pos) => self.since_newline = consumed.len() - pos - 1,
+                None => self.since_newline = self.since_newline.saturating_add(consumed.len()),
+            }
+        }
+        self.inner.consume(amt);
+    }
+}
+
+/// Did the rendered lines show every non-whitespace character
+/// of `original`, in order? Wrapping drops/keeps spaces freely,
+/// so spaces are ignored; an ellipsized or line-capped rendering
+/// loses characters and fails. The approval window uses this
+/// with the actual drawn lines, so a resized-small window
+/// cannot offer Approve for text that is not on screen even
+/// when the text is inside the static approvable budgets.
+pub fn fully_shown(original: &str, shown_lines: &[String]) -> bool {
+    let mut want = original.chars().filter(|c| !c.is_whitespace());
+    for line in shown_lines {
+        for c in line.chars().filter(|c| !c.is_whitespace()) {
+            if want.next() != Some(c) {
+                return false;
+            }
+        }
+    }
+    want.next().is_none()
+}
+
+/// Fully-visible budgets for the detail panel: description and
+/// plan render at most 3 wrapped lines each, actor/action one
+/// fitted line. Text beyond these budgets is not fully seen, so
+/// approval is refused rather than offered on a partial view.
+pub const DESCRIPTION_APPROVABLE_LIMIT: usize = 360;
+pub const PLAN_APPROVABLE_LIMIT: usize = 360;
+pub const ACTOR_APPROVABLE_LIMIT: usize = 64;
+pub const ACTION_APPROVABLE_LIMIT: usize = 96;
+/// Hard display caps (labelled truncation) per field.
+pub const FIELD_DISPLAY_LIMIT: usize = 2_048;
+
+/// The host's plan binding is a SHA-256 hex digest
+/// (`crabby-agent` `plan_hash`): exactly 64 hex chars. Anything
+/// shorter/other is malformed and blocks approval, since the
+/// human cannot eyeball a binding that is not the real digest.
+pub const PLAN_HASH_HEX_LEN: usize = 64;
+
+pub fn plan_hash_well_formed(hash: &str) -> bool {
+    hash.len() == PLAN_HASH_HEX_LEN && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// One pending request flattened for rendering. `Debug` is
+/// hand-written to redact the token: it is a bearer credential
+/// for one execution and must not ride into logs or panics.
+#[derive(Clone)]
 pub struct RequestView {
     pub token: String,
     pub actor: String,
@@ -90,34 +243,107 @@ pub struct RequestView {
     pub plan_hash_short: String,
     pub arguments: String,
     pub arguments_truncated: bool,
+    /// Any of actor/action/description/plan was cut for display.
+    pub fields_truncated: bool,
+    /// Plan hash was well-formed hex; anything else is shown as
+    /// invalid and blocks approval (the binding cannot be eyeballed).
+    pub plan_hash_valid: bool,
     pub expires_at: i64,
+}
+
+impl std::fmt::Debug for RequestView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestView")
+            .field("token", &"[REDACTED]")
+            .field("actor", &self.actor)
+            .field("action_id", &self.action_id)
+            .field("plan_hash_short", &self.plan_hash_short)
+            .field("arguments_truncated", &self.arguments_truncated)
+            .field("fields_truncated", &self.fields_truncated)
+            .field("plan_hash_valid", &self.plan_hash_valid)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RequestView {
     pub fn from_request(request: &ApprovalRequest) -> RequestView {
         let (arguments, arguments_truncated) = arguments_display(&request.arguments);
+        let (actor, t1) = sanitize_display_bounded(&request.actor, FIELD_DISPLAY_LIMIT);
+        let (action_id, t2) = sanitize_display_bounded(&request.action_id, FIELD_DISPLAY_LIMIT);
+        let (description, t3) = sanitize_display_bounded(&request.description, FIELD_DISPLAY_LIMIT);
+        let (plan, t4) = sanitize_display_bounded(&request.plan, FIELD_DISPLAY_LIMIT);
+        let plan_hash_valid = plan_hash_well_formed(&request.plan_hash);
         RequestView {
             token: request.token.as_str().to_string(),
-            actor: sanitize_display(&request.actor),
-            action_id: sanitize_display(&request.action_id),
-            description: sanitize_display(&request.description),
-            plan: sanitize_display(&request.plan),
-            plan_hash_short: request.plan_hash.chars().take(16).collect(),
+            actor,
+            action_id,
+            description,
+            plan,
+            plan_hash_short: if plan_hash_valid {
+                request.plan_hash.chars().take(16).collect()
+            } else {
+                "<invalid plan hash>".into()
+            },
             arguments,
             arguments_truncated,
+            fields_truncated: t1 || t2 || t3 || t4,
+            plan_hash_valid,
             expires_at: request.expires_at,
         }
     }
 
-    /// Whether Approve may be offered: arguments neither
-    /// truncated nor longer than the fully-visible budget.
-    pub fn approvable(&self) -> bool {
-        !self.arguments_truncated && self.arguments.chars().count() <= ARGUMENTS_APPROVABLE_LIMIT
+    /// Why Approve is not offered, empty when it is. A human must
+    /// never approve text the panel cannot show in full, an
+    /// expired token, or a request whose plan binding is malformed.
+    pub fn approval_blockers(&self, now_unix: i64) -> Vec<&'static str> {
+        let mut blockers = Vec::new();
+        if now_unix >= self.expires_at {
+            blockers.push("request expired");
+        }
+        if self.arguments_truncated {
+            blockers.push("arguments truncated");
+        }
+        if self.arguments.chars().count() > ARGUMENTS_APPROVABLE_LIMIT {
+            blockers.push("arguments too long to verify in full");
+        }
+        if self.fields_truncated {
+            blockers.push("request text truncated");
+        }
+        if self.description.chars().count() > DESCRIPTION_APPROVABLE_LIMIT {
+            blockers.push("description too long to verify in full");
+        }
+        if self.plan.chars().count() > PLAN_APPROVABLE_LIMIT {
+            blockers.push("plan too long to verify in full");
+        }
+        if self.actor.chars().count() > ACTOR_APPROVABLE_LIMIT {
+            blockers.push("actor label too long to verify in full");
+        }
+        if self.action_id.chars().count() > ACTION_APPROVABLE_LIMIT {
+            blockers.push("action id too long to verify in full");
+        }
+        if !self.plan_hash_valid {
+            blockers.push("plan hash malformed");
+        }
+        blockers
     }
 
-    /// Seconds left before the token expires (never negative).
+    /// Whether Approve may be offered at `now_unix`.
+    pub fn approvable_at(&self, now_unix: i64) -> bool {
+        self.approval_blockers(now_unix).is_empty()
+    }
+
+    /// Structural approvable check without a clock (expiry is
+    /// checked by `approvable_at`; hosts deciding a real request
+    /// must use that).
+    pub fn approvable(&self) -> bool {
+        self.approval_blockers(i64::MIN).is_empty()
+    }
+
+    /// Seconds left before the token expires (never negative,
+    /// saturating on hostile timestamps).
     pub fn seconds_left(&self, now_unix: i64) -> i64 {
-        (self.expires_at - now_unix).max(0)
+        self.expires_at.saturating_sub(now_unix).max(0)
     }
 }
 
@@ -135,7 +361,9 @@ pub fn demo_requests(now_unix: i64) -> Vec<RequestView> {
             plan_hash_short: "9f2c41aa07b3d5e1".into(),
             arguments: "{\"title\":\"Release checklist\",\"body\":\"Verify Light, Dark and Glass screenshots before shipping.\"}".into(),
             arguments_truncated: false,
-            expires_at: now_unix + 142,
+            fields_truncated: false,
+            plan_hash_valid: true,
+            expires_at: now_unix.saturating_add(142),
         },
         RequestView {
             token: "demo-token-2".into(),
@@ -146,7 +374,9 @@ pub fn demo_requests(now_unix: i64) -> Vec<RequestView> {
             plan_hash_short: "51bd08c2e77a90f4".into(),
             arguments: "{\"path\":\"Documents/old-draft.txt\"}".into(),
             arguments_truncated: false,
-            expires_at: now_unix + 97,
+            fields_truncated: false,
+            plan_hash_valid: true,
+            expires_at: now_unix.saturating_add(97),
         },
     ]
 }
@@ -156,52 +386,87 @@ pub fn demo_requests(now_unix: i64) -> Vec<RequestView> {
 /// lines; the last line is ellipsized when content was cut, and
 /// the caller can compare line counts to label truncation.
 pub fn wrap_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
     let max_chars = max_chars.max(8);
+    // Linear-time greedy wrap over char indices; hard-breaks long
+    // tokens. Tracks whether anything was left unwrapped so the
+    // last line can be ellipsized (never silently cut).
+    let chars: Vec<char> = text.chars().collect();
     let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let push_line = |lines: &mut Vec<String>, line: String| {
-        if lines.len() < max_lines {
-            lines.push(line);
+    let mut line: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut truncated = false;
+    while i < chars.len() {
+        // Next word span [i, word_end), spaces are separators.
+        if chars[i] == ' ' {
+            i += 1;
+            continue;
         }
-    };
-    for word in text.split(' ') {
-        let mut rest = word;
+        let word_start = i;
+        while i < chars.len() && chars[i] != ' ' {
+            i += 1;
+        }
+        let mut rest = &chars[word_start..i];
         loop {
-            let room = max_chars.saturating_sub(current.chars().count());
-            let sep = usize::from(!current.is_empty());
-            if rest.chars().count() + sep <= room {
+            let sep = usize::from(!line.is_empty());
+            let room = max_chars.saturating_sub(line.len());
+            if rest.len() + sep <= room {
                 if sep == 1 {
-                    current.push(' ');
+                    line.push(' ');
                 }
-                current.push_str(rest);
+                line.extend_from_slice(rest);
                 break;
             }
             if room > sep + 4 {
-                // Fill this line with a hard break of the token.
                 let take = room - sep;
                 if sep == 1 {
-                    current.push(' ');
+                    line.push(' ');
                 }
-                let cut: String = rest.chars().take(take).collect();
-                current.push_str(&cut);
-                rest = &rest[cut.len()..];
-                push_line(&mut lines, std::mem::take(&mut current));
+                line.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
+                lines.push(line.iter().collect());
+                line = Vec::new();
+            } else if !line.is_empty() {
+                lines.push(line.iter().collect());
+                line = Vec::new();
             } else {
-                push_line(&mut lines, std::mem::take(&mut current));
-                if lines.len() >= max_lines {
+                // Empty line and still does not fit: hard break.
+                let take = max_chars.min(rest.len());
+                lines.push(rest[..take].iter().collect());
+                rest = &rest[take..];
+                if rest.is_empty() {
                     break;
                 }
             }
             if lines.len() >= max_lines {
+                truncated = !rest.is_empty();
                 break;
             }
         }
         if lines.len() >= max_lines {
+            // Anything not yet placed (rest of this word or more
+            // words) means the rendering is partial.
+            truncated = truncated || i < chars.len();
             break;
         }
     }
-    if !current.is_empty() && lines.len() < max_lines {
-        lines.push(current);
+    if !line.is_empty() {
+        if lines.len() < max_lines {
+            lines.push(line.iter().collect());
+        } else {
+            truncated = true;
+        }
+    }
+    if truncated {
+        if let Some(last) = lines.last_mut() {
+            let mut kept: Vec<char> = last.chars().collect();
+            while kept.len() + 3 > max_chars && !kept.is_empty() {
+                kept.pop();
+            }
+            *last = kept.into_iter().collect::<String>() + "...";
+        }
     }
     lines
 }
@@ -210,7 +475,29 @@ pub fn wrap_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> 
 /// screenshots, matching the suite's other headless renders.
 /// Pixels are ARGB u32, row-major.
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
+    // Reject degenerate/hostile dimensions instead of panicking
+    // on capacity overflow or emitting an invalid PNG. Callers
+    // treat an empty return as "no screenshot".
+    const MAX_DIM: u32 = 16_384;
+    // Total-pixel cap too: 16384x16384 would otherwise try to
+    // allocate ~1 GiB of raw scanlines for one screenshot.
+    const MAX_PIXELS: u64 = 33_554_432; // 8192 x 4096
+    if width == 0
+        || height == 0
+        || width > MAX_DIM
+        || height > MAX_DIM
+        || u64::from(width) * u64::from(height) > MAX_PIXELS
+    {
+        return Vec::new();
+    }
+    let Some(raw_len) = (width as usize)
+        .checked_mul(4)
+        .and_then(|row| row.checked_add(1))
+        .and_then(|row| row.checked_mul(height as usize))
+    else {
+        return Vec::new();
+    };
+    let mut raw = Vec::with_capacity(raw_len);
     for y in 0..height as usize {
         raw.push(0); // filter: none
         for x in 0..width as usize {
@@ -328,6 +615,137 @@ mod tests {
         let png = encode_png_argb(&[0xff112233, 0xff445566], 2, 1);
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert_eq!(&png[12..16], b"IHDR");
+        // Degenerate/hostile dimensions: empty, never panic.
+        assert!(encode_png_argb(&[], 0, 10).is_empty());
+        assert!(encode_png_argb(&[], 10, 0).is_empty());
+        assert!(encode_png_argb(&[], u32::MAX, u32::MAX).is_empty());
+        assert!(encode_png_argb(&[], 20_000, 20_000).is_empty());
+        assert!(encode_png_argb(&[], 16_384, 16_384).is_empty());
+    }
+
+    #[test]
+    fn sanitize_covers_line_and_bidi_forgery() {
+        for c in [
+            '\u{2028}', '\u{2029}', '\u{2066}', '\u{2069}', '\u{061c}', '\u{180e}', '\u{00ad}',
+            '\u{fff9}', '\u{3164}', '\u{ffa0}', '\u{034f}',
+        ] {
+            let shown = sanitize_display(&format!("a{c}b"));
+            assert!(!shown.contains(c), "{c:?} -> {shown:?}");
+            assert!(shown.contains("\\u{"), "{shown}");
+        }
+        let (cut, truncated) = sanitize_display_bounded(&"x".repeat(10_000), 100);
+        assert!(truncated && cut.contains("TRUNCATED: 10000 chars"), "{cut}");
+    }
+
+    #[test]
+    fn approval_blockers_cover_expiry_and_unseen_text() {
+        let mut view = demo_requests(1_000).remove(0);
+        assert!(view.approvable_at(1_000));
+        // Expired at the boundary.
+        assert!(!view.approvable_at(view.expires_at));
+        assert!(view
+            .approval_blockers(view.expires_at)
+            .contains(&"request expired"));
+        // Plan/description beyond the fully-visible panel budget.
+        view.plan = "p".repeat(PLAN_APPROVABLE_LIMIT + 1);
+        assert!(!view.approvable_at(1_000));
+        view.plan = "files.copy".into();
+        view.description = "d".repeat(DESCRIPTION_APPROVABLE_LIMIT + 1);
+        assert!(!view.approvable_at(1_000));
+        view.description = "ok".into();
+        view.fields_truncated = true;
+        assert!(!view.approvable_at(1_000));
+        view.fields_truncated = false;
+        view.plan_hash_valid = false;
+        assert!(!view.approvable_at(1_000));
+        // Hostile timestamps saturate.
+        view.expires_at = i64::MIN;
+        assert_eq!(view.seconds_left(i64::MAX), 0);
+    }
+
+    #[test]
+    fn bounded_line_reader_caps_hostile_frames() {
+        use std::io::BufRead;
+        // Normal frames pass through, including exact-cap line.
+        let data = b"{\"a\":1}\n12345678\nnext\n".to_vec();
+        let mut reader = BoundedLineReader::new(std::io::Cursor::new(data), 8);
+        let mut line = String::new();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 8);
+        line.clear();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 9);
+        assert_eq!(line, "12345678\n");
+        line.clear();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 5);
+        // Oversized line errors instead of buffering unbounded.
+        let data = vec![b'x'; 100_000];
+        let mut reader = BoundedLineReader::new(std::io::Cursor::new(data), 1024);
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).is_err());
+        assert!(line.len() <= 1024, "{}", line.len());
+        // Many small lines never accumulate against the cap.
+        let data = b"ab\n".repeat(10_000);
+        let mut reader = BoundedLineReader::new(std::io::Cursor::new(data), 8);
+        let mut count = 0;
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => count += 1,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(count, 10_000);
+        // One byte over the cap, even newline-terminated, errors.
+        let data = b"123456789\n".to_vec();
+        let mut reader = BoundedLineReader::new(std::io::Cursor::new(data), 8);
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).is_err());
+    }
+
+    #[test]
+    fn fully_shown_detects_cut_rendering() {
+        assert!(fully_shown(
+            "copy a to b",
+            &["copy a".into(), "to b".into()]
+        ));
+        assert!(!fully_shown("copy a to b", &["copy a to...".into()]));
+        assert!(!fully_shown("copy a to b", &["copy a".into()]));
+        assert!(fully_shown("", &[]));
+    }
+
+    #[test]
+    fn request_view_debug_redacts_token() {
+        let view = demo_requests(1_000).remove(0);
+        let shown = format!("{view:?}");
+        assert!(shown.contains("[REDACTED]"), "{shown}");
+        assert!(!shown.contains(&view.token), "{shown}");
+    }
+
+    #[test]
+    fn plan_hash_must_be_full_sha256_hex() {
+        assert!(plan_hash_well_formed(&"a".repeat(64)));
+        assert!(plan_hash_well_formed(&"0123456789abcdef".repeat(4)));
+        assert!(!plan_hash_well_formed(&"a".repeat(63)));
+        assert!(!plan_hash_well_formed(&"a".repeat(65)));
+        assert!(!plan_hash_well_formed(&"g".repeat(64)));
+        assert!(!plan_hash_well_formed(""));
+    }
+
+    #[test]
+    fn wrap_ellipsizes_and_bounds() {
+        let lines = wrap_text("alpha beta gamma delta epsilon zeta", 11, 2);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with("..."), "{lines:?}");
+        assert!(lines.iter().all(|l| l.chars().count() <= 11), "{lines:?}");
+        // Exact fit: no ellipsis.
+        let lines = wrap_text("alpha beta", 11, 2);
+        assert_eq!(lines, vec!["alpha beta"]);
+        assert!(wrap_text("anything", 10, 0).is_empty());
+        assert!(wrap_text("", 10, 4).is_empty());
+        // Hostile long token stays bounded and linear.
+        let lines = wrap_text(&"x".repeat(100_000), 40, 3);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[2].ends_with("..."));
     }
 }
 
@@ -421,13 +839,26 @@ impl AuditViewState {
         }
     }
 
+    /// Append one typed character to the search query, bounded so
+    /// a stuck key or paste cannot grow it without limit.
+    pub fn push_query_char(&mut self, c: char) {
+        if self.query.chars().count() < MAX_AUDIT_QUERY_CHARS && !c.is_control() {
+            self.query.push(c);
+            self.selected = 0;
+        }
+    }
+
     /// Filtered rows in display order, sanitized for rendering.
+    /// Capped at `MAX_AUDIT_ROWS` (the most recent in display
+    /// order) so a huge trail cannot stall the window; summary
+    /// and export still cover the full filtered set.
     pub fn rows(&self, entries: &[AuditEntry]) -> Vec<AuditRow> {
         let filter = self.filter();
-        let mut rows: Vec<AuditRow> = entries
+        let matched: Vec<&AuditEntry> = entries.iter().filter(|e| filter.matches(e)).collect();
+        let start = matched.len().saturating_sub(MAX_AUDIT_ROWS);
+        let mut rows: Vec<AuditRow> = matched[start..]
             .iter()
-            .filter(|e| filter.matches(e))
-            .map(AuditRow::from_entry)
+            .map(|e| AuditRow::from_entry(e))
             .collect();
         if self.newest_first {
             rows.reverse();
@@ -471,19 +902,37 @@ pub struct AuditRow {
     pub hash_short: Option<String>,
 }
 
+/// Audit viewer bounds: search query length and rendered rows.
+pub const MAX_AUDIT_QUERY_CHARS: usize = 256;
+pub const MAX_AUDIT_ROWS: usize = 5_000;
+pub const AUDIT_DETAIL_DISPLAY_LIMIT: usize = 512;
+
 impl AuditRow {
     pub fn from_entry(entry: &AuditEntry) -> AuditRow {
+        // Every agent-influenced field is sanitized and bounded,
+        // including app/undo/hash derivations that previously
+        // passed through raw.
+        let action_id = sanitize_display_bounded(&entry.action_id, 256).0;
         AuditRow {
             seq: entry.seq,
             unix_time: entry.unix_time,
             time_label: format_unix_utc(entry.unix_time),
-            actor: sanitize_display(&entry.actor),
-            action_id: sanitize_display(&entry.action_id),
-            app: entry.action_id.split('.').next().unwrap_or("").to_string(),
+            actor: sanitize_display_bounded(&entry.actor, 128).0,
+            app: action_id.split('.').next().unwrap_or("").to_string(),
+            action_id,
             outcome: entry.outcome,
-            detail: sanitize_display(&entry.detail),
-            undo_id: entry.undo_id.clone(),
-            hash_short: entry.hash.as_ref().map(|h| h.chars().take(12).collect()),
+            detail: sanitize_display_bounded(&entry.detail, AUDIT_DETAIL_DISPLAY_LIMIT).0,
+            undo_id: entry
+                .undo_id
+                .as_ref()
+                .map(|u| sanitize_display_bounded(u, 128).0),
+            hash_short: entry.hash.as_ref().map(|h| {
+                if h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    h.chars().take(12).collect()
+                } else {
+                    "<invalid>".into()
+                }
+            }),
         }
     }
 }
@@ -492,6 +941,9 @@ impl AuditRow {
 /// conversion, no clock/timezone database: audit times are
 /// stored as unix seconds and shown in UTC, labelled as such).
 pub fn format_unix_utc(unix: i64) -> String {
+    // Clamp to a four-digit-year range so hostile timestamps
+    // cannot overflow the civil-date arithmetic.
+    let unix = unix.clamp(-62_167_219_200, 253_402_300_799);
     let days = unix.div_euclid(86_400);
     let secs = unix.rem_euclid(86_400);
     // Howard Hinnant's civil-from-days algorithm.
@@ -891,6 +1343,37 @@ mod audit_view_tests {
             buckets.iter().map(|b| b.total).sum::<usize>(),
             entries.len()
         );
+    }
+
+    #[test]
+    fn audit_row_sanitizes_every_field_and_time_clamps() {
+        let mut entry = demo_audit_entries(1_700_100_000).remove(0);
+        entry.actor = "a\nb".into();
+        entry.action_id = "files\u{202e}.copy".into();
+        entry.detail = "x".repeat(10_000);
+        entry.undo_id = Some("undo\n1".into());
+        entry.hash = Some("not-hex!!".into());
+        entry.unix_time = i64::MAX;
+        let row = AuditRow::from_entry(&entry);
+        assert!(!row.actor.contains('\n'));
+        assert!(!row.action_id.contains('\u{202e}'));
+        assert!(!row.app.contains('\u{202e}'));
+        assert!(row.detail.contains("TRUNCATED"));
+        assert!(!row.undo_id.unwrap().contains('\n'));
+        assert_eq!(row.hash_short.as_deref(), Some("<invalid>"));
+        assert!(row.time_label.starts_with("9999-"), "{}", row.time_label);
+        assert!(format_unix_utc(i64::MIN).starts_with("0000-"));
+    }
+
+    #[test]
+    fn audit_query_is_bounded() {
+        let mut state = AuditViewState::new();
+        for _ in 0..1_000 {
+            state.push_query_char('x');
+        }
+        assert_eq!(state.query.chars().count(), MAX_AUDIT_QUERY_CHARS);
+        state.push_query_char('\n');
+        assert_eq!(state.query.chars().count(), MAX_AUDIT_QUERY_CHARS);
     }
 
     #[test]
