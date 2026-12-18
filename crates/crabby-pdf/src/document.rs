@@ -251,6 +251,51 @@ impl Document {
         &self.scan.embedded_files
     }
 
+    /// Full document properties (Info + catalog + XMP).
+    pub fn properties(&self) -> &crate::scan::DocumentProperties {
+        &self.scan.properties
+    }
+
+    /// Display label for a page (`/PageLabels`, else the
+    /// physical 1-based number).
+    pub fn page_label(&self, index: usize) -> String {
+        crate::scan::page_labels(&self.scan.page_label_ranges, self.page_count())
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| (index + 1).to_string())
+    }
+
+    /// Labels for every page, in order.
+    pub fn page_labels(&self) -> Vec<String> {
+        crate::scan::page_labels(&self.scan.page_label_ranges, self.page_count())
+    }
+
+    /// True when the document carries `/PageLabels` ranges
+    /// that differ from physical numbering somewhere.
+    pub fn has_page_labels(&self) -> bool {
+        !self.scan.page_label_ranges.is_empty()
+    }
+
+    /// Resolve a typed page label to a zero-based page.
+    pub fn page_for_label(&self, typed: &str) -> Option<usize> {
+        crate::scan::page_for_label(&self.page_labels(), typed)
+    }
+
+    /// Named destinations (name, resolved page), sorted.
+    pub fn named_destinations(&self) -> &[(String, Option<usize>)] {
+        &self.scan.named_destinations
+    }
+
+    /// All link annotations, in page order.
+    pub fn links(&self) -> &[crate::scan::LinkAnnotation] {
+        &self.scan.links
+    }
+
+    /// Link annotations on one page.
+    pub fn links_on_page(&self, page: usize) -> Vec<&crate::scan::LinkAnnotation> {
+        self.scan.links.iter().filter(|l| l.page == page).collect()
+    }
+
     pub fn outline(&self) -> &[OutlineItem] {
         &self.scan.outline
     }
@@ -570,11 +615,20 @@ impl Document {
                 Some(runs) if !runs.is_empty() => crate::extract::layout_text(runs),
                 _ => texts.get(i).cloned().unwrap_or_default(),
             };
-            out.push_str(&format!(
-                "\n----- Page {} of {} -----\n",
-                i + 1,
-                self.page_count()
-            ));
+            let label = self.page_label(i);
+            if label == (i + 1).to_string() {
+                out.push_str(&format!(
+                    "\n----- Page {} of {} -----\n",
+                    i + 1,
+                    self.page_count()
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\n----- Page {label} ({} of {}) -----\n",
+                    i + 1,
+                    self.page_count()
+                ));
+            }
             if text.trim().is_empty() {
                 out.push_str("[no extractable text on this page]\n");
             } else {

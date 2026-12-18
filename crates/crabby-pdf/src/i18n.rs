@@ -61,6 +61,32 @@ pub fn tr(locale: Locale, key: &'static str) -> &'static str {
             "Sin resultados",
         ],
         "attachments" => &["Attachments", "Pièces jointes", "Anhänge", "Adjuntos"],
+        "properties" => &["Properties", "Propriétés", "Eigenschaften", "Propiedades"],
+        "links" => &["Links", "Liens", "Links", "Enlaces"],
+        "page" => &["Page", "Page", "Seite", "Página"],
+        "close" => &["Close", "Fermer", "Schließen", "Cerrar"],
+        "title" => &["Title", "Titre", "Titel", "Título"],
+        "author" => &["Author", "Auteur", "Autor", "Autor"],
+        "subject" => &["Subject", "Sujet", "Betreff", "Asunto"],
+        "keywords" => &["Keywords", "Mots-clés", "Stichwörter", "Palabras clave"],
+        "creator" => &["Creator", "Créateur", "Ersteller", "Creador"],
+        "producer" => &["Producer", "Producteur", "Produzent", "Productor"],
+        "created" => &["Created", "Créé", "Erstellt", "Creado"],
+        "modified" => &["Modified", "Modifié", "Geändert", "Modificado"],
+        "language" => &["Language", "Langue", "Sprache", "Idioma"],
+        "format" => &["Format", "Format", "Format", "Formato"],
+        "file_size" => &["File size", "Taille", "Dateigröße", "Tamaño"],
+        "document" => &["Document", "Document", "Dokument", "Documento"],
+        "export_text" => &[
+            "Export text",
+            "Exporter le texte",
+            "Text exportieren",
+            "Exportar texto",
+        ],
+        "rotate" => &["Rotate", "Pivoter", "Drehen", "Girar"],
+        "undo" => &["Undo", "Annuler", "Rückgängig", "Deshacer"],
+        "redo" => &["Redo", "Rétablir", "Wiederholen", "Rehacer"],
+        "forms" => &["Forms", "Formulaires", "Formulare", "Formularios"],
         _ => return key,
     };
     row[i]
@@ -73,5 +99,26 @@ mod tests {
         assert_eq!(Locale::parse("fr_CA"), Locale::Fr);
         assert_eq!(tr(Locale::De, "search"), "Suchen");
         assert_eq!(tr(Locale::Es, "unknown"), "unknown");
+        for key in [
+            "properties",
+            "links",
+            "close",
+            "title",
+            "author",
+            "subject",
+            "keywords",
+            "creator",
+            "producer",
+            "created",
+            "modified",
+            "language",
+            "format",
+            "file_size",
+            "document",
+        ] {
+            for locale in [Locale::Fr, Locale::De, Locale::Es] {
+                assert_ne!(tr(locale, key), key, "{key} untranslated");
+            }
+        }
     }
 }

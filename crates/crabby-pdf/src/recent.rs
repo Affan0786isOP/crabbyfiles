@@ -8,13 +8,20 @@ use crate::json::Json;
 
 pub const MAX_RECENT: usize = 12;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RecentEntry {
     pub path: PathBuf,
     pub title: String,
     /// Zero-based page to reopen at.
     pub last_page: usize,
     pub opened_unix: u64,
+    /// Reading state restored on reopen (Leap-2): zoom,
+    /// view rotation (0/90/180/270) and sidebar tab name.
+    /// `None`/0 = defaults; older JSON without these fields
+    /// loads unchanged.
+    pub zoom: Option<crate::view::ZoomMode>,
+    pub rotation: u16,
+    pub tab: Option<String>,
 }
 
 impl RecentEntry {
@@ -29,7 +36,7 @@ impl RecentEntry {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecentFiles {
     pub entries: Vec<RecentEntry>,
 }
@@ -42,6 +49,8 @@ impl RecentFiles {
     /// Record an open (or re-open): moves the path to the front,
     /// updates title/page, caps the list.
     pub fn record(&mut self, path: PathBuf, title: String, last_page: usize, opened_unix: u64) {
+        // Reopening must not wipe the remembered reading state.
+        let previous = self.entries.iter().find(|e| e.path == path).cloned();
         self.entries.retain(|e| e.path != path);
         self.entries.insert(
             0,
@@ -50,6 +59,9 @@ impl RecentFiles {
                 title,
                 last_page,
                 opened_unix,
+                zoom: previous.as_ref().and_then(|e| e.zoom),
+                rotation: previous.as_ref().map(|e| e.rotation).unwrap_or(0),
+                tab: previous.and_then(|e| e.tab),
             },
         );
         self.entries.truncate(MAX_RECENT);
@@ -60,6 +72,21 @@ impl RecentFiles {
     pub fn set_last_page(&mut self, path: &Path, page: usize) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
             e.last_page = page;
+        }
+    }
+
+    /// Update remembered reading state without reordering.
+    pub fn set_reading_state(
+        &mut self,
+        path: &Path,
+        zoom: crate::view::ZoomMode,
+        rotation: u16,
+        tab: Option<String>,
+    ) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
+            e.zoom = Some(zoom);
+            e.rotation = rotation % 360;
+            e.tab = tab;
         }
     }
 
@@ -93,6 +120,12 @@ impl RecentFiles {
                                 ("title", Json::Str(e.title.clone())),
                                 ("last_page", Json::Num(e.last_page as f64)),
                                 ("opened_unix", Json::Num(e.opened_unix as f64)),
+                                (
+                                    "zoom",
+                                    e.zoom.map(|z| Json::Str(z.encode())).unwrap_or(Json::Null),
+                                ),
+                                ("rotation", Json::Num(e.rotation as f64)),
+                                ("tab", e.tab.clone().map(Json::Str).unwrap_or(Json::Null)),
                             ])
                         })
                         .collect(),
@@ -119,6 +152,16 @@ impl RecentFiles {
                             .get("opened_unix")
                             .and_then(|n| n.as_u64())
                             .unwrap_or(0),
+                        zoom: item
+                            .get("zoom")
+                            .and_then(|z| z.as_str())
+                            .and_then(crate::view::ZoomMode::decode),
+                        rotation: (item.get("rotation").and_then(|n| n.as_u64()).unwrap_or(0) % 360)
+                            as u16,
+                        tab: item
+                            .get("tab")
+                            .and_then(|t| t.as_str())
+                            .map(|t| t.to_string()),
                     });
                 }
             }
@@ -202,5 +245,39 @@ mod tests {
         let mut back = back;
         back.set_last_page(Path::new("/docs/report.pdf"), 7);
         assert_eq!(back.entries[0].last_page, 7);
+    }
+}
+
+#[cfg(test)]
+mod reading_state_tests {
+    use super::*;
+    use crate::view::ZoomMode;
+
+    #[test]
+    fn reading_state_round_trips_and_survives_reopen() {
+        let mut r = RecentFiles::new();
+        r.record(PathBuf::from("/a/x.pdf"), "X".into(), 2, 10);
+        r.set_reading_state(
+            Path::new("/a/x.pdf"),
+            ZoomMode::Custom(1.5),
+            90,
+            Some("notes".into()),
+        );
+        let back = RecentFiles::from_json(&Json::parse(&r.to_json().to_pretty()).unwrap());
+        assert_eq!(back, r);
+        // Reopen (record again) keeps zoom/rotation/tab.
+        let mut back = back;
+        back.record(PathBuf::from("/a/x.pdf"), "X".into(), 4, 20);
+        assert_eq!(back.entries[0].zoom, Some(ZoomMode::Custom(1.5)));
+        assert_eq!(back.entries[0].rotation, 90);
+        assert_eq!(back.entries[0].tab.as_deref(), Some("notes"));
+        // Pre-Leap-2 JSON (no reading-state fields) still loads.
+        let old = Json::parse(
+            r#"{"app":"crabby-pdf","version":1,"recent":[{"path":"/a/y.pdf","title":"Y","last_page":1,"opened_unix":5}]}"#,
+        )
+        .unwrap();
+        let loaded = RecentFiles::from_json(&old);
+        assert_eq!(loaded.entries[0].zoom, None);
+        assert_eq!(loaded.entries[0].rotation, 0);
     }
 }

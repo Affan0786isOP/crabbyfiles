@@ -22,8 +22,9 @@
 
 use std::path::PathBuf;
 
-use crate::annotations::{AnnotationStore, HighlightColor, PageRect};
+use crate::annotations::{backup_corrupt_sidecar, AnnotationStore, HighlightColor, PageRect};
 use crate::document::Document;
+use crate::scan::{DocumentProperties, LinkTarget};
 use crate::search::{find_all_capped, SearchHit, SearchOptions};
 use crate::view::ViewState;
 
@@ -75,6 +76,9 @@ pub struct DocumentInfo {
     pub summary: String,
     pub searchable_pages: usize,
     pub annotation_count: usize,
+    /// Display label of the current page (`/PageLabels`).
+    pub current_page_label: String,
+    pub link_count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +90,18 @@ pub struct AttachmentInfo {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkInfo {
+    pub index: usize,
+    pub page: usize,
+    pub page_label: String,
+    pub label: String,
+    pub target: LinkTarget,
+    /// True only for internal page destinations the agent
+    /// may follow; external/action targets are report-only.
+    pub followable: bool,
+}
+
 pub struct AgentApi {
     pub document: Document,
     pub view: ViewState,
@@ -93,6 +109,10 @@ pub struct AgentApi {
     /// Host-configured sidecar path; `None` = annotations stay
     /// in memory and `save_annotations` is refused.
     sidecar: Option<PathBuf>,
+    /// Host reports the sidecar failed to load: saving must
+    /// back the unreadable file up first, never clobber it
+    /// (same protection as the GUI Ctrl+S path).
+    sidecar_load_failed: bool,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
@@ -110,9 +130,18 @@ impl AgentApi {
             view,
             annotations,
             sidecar,
+            sidecar_load_failed: false,
             permissions,
             audit: Vec::new(),
         }
+    }
+
+    /// Host: the annotation store came from a sidecar that
+    /// failed to load (store started empty). The next
+    /// `save_annotations` preserves the unreadable file as
+    /// `.corrupt-<unix>` before writing, or refuses.
+    pub fn set_sidecar_load_failed(&mut self, failed: bool) {
+        self.sidecar_load_failed = failed;
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
@@ -137,6 +166,8 @@ impl AgentApi {
             summary: self.document.summary(),
             searchable_pages: self.document.searchable_pages(),
             annotation_count: self.annotations.items.len(),
+            current_page_label: self.document.page_label(self.view.page),
+            link_count: self.document.links().len(),
         })
     }
 
@@ -276,6 +307,41 @@ impl AgentApi {
             mk(
                 "add_note",
                 "Add a sticky note annotation",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "add_highlight",
+                "Add a highlight annotation",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "properties",
+                "Document properties (Info/XMP metadata)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "list_links",
+                "Link annotations and targets (metadata)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "follow_link",
+                "Follow an internal link (external never opened)",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "goto_label",
+                "Navigate by printed page label",
                 self.permissions.can_control,
                 false,
                 control_reason.clone(),
@@ -507,12 +573,37 @@ impl AgentApi {
             );
             return Err("no annotation sidecar configured by host".into());
         };
+        let mut backup_note = String::new();
+        if self.sidecar_load_failed {
+            match backup_corrupt_sidecar(&sidecar, now.max(0) as u64) {
+                Ok(Some(backup)) => {
+                    backup_note = format!("; unreadable sidecar preserved as {}", backup.display());
+                }
+                Ok(None) => {
+                    backup_note = "; unreadable sidecar had already been removed".into();
+                }
+                Err(e) => {
+                    self.log(
+                        now,
+                        "save_annotations",
+                        format!("refused: corrupt-sidecar backup failed: {e}"),
+                        false,
+                        "no file written; unreadable sidecar untouched",
+                    );
+                    return Err(format!(
+                        "cannot preserve unreadable sidecar {}: {e}; nothing saved",
+                        sidecar.display()
+                    ));
+                }
+            }
+        }
         match self.annotations.save(&sidecar, &self.document.title) {
             Ok(()) => {
+                self.sidecar_load_failed = false;
                 self.log(
                     now,
                     "save_annotations",
-                    format!("wrote {}", sidecar.display()),
+                    format!("wrote {}{backup_note}", sidecar.display()),
                     true,
                     "delete the sidecar to undo; PDF was not modified",
                 );
@@ -599,6 +690,115 @@ impl AgentApi {
         Ok(data)
     }
 
+    /// Document properties (metadata, not content).
+    pub fn properties(&self) -> Result<DocumentProperties, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the document".into());
+        }
+        Ok(self.document.properties().clone())
+    }
+
+    /// Link annotations with targets. Metadata only; URI
+    /// targets are reported, never opened.
+    pub fn list_links(&self) -> Result<Vec<LinkInfo>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the document".into());
+        }
+        let labels = self.document.page_labels();
+        Ok(self
+            .document
+            .links()
+            .iter()
+            .enumerate()
+            .map(|(index, link)| LinkInfo {
+                index,
+                page: link.page,
+                page_label: labels.get(link.page).cloned().unwrap_or_default(),
+                label: link.label(&labels),
+                followable: matches!(link.target, LinkTarget::Page(_)),
+                target: link.target.clone(),
+            })
+            .collect())
+    }
+
+    /// Follow a link by index. Internal destinations move
+    /// the view; URI/remote/action/unresolved targets are
+    /// refused and audited — the agent facade never opens
+    /// external targets or executes document actions.
+    pub fn follow_link(&mut self, index: usize, now: i64) -> Result<usize, String> {
+        self.gate_control("follow_link", now)?;
+        let Some(link) = self.document.links().get(index) else {
+            self.log(
+                now,
+                "follow_link",
+                format!("index {index} out of range"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("link {index} out of range"));
+        };
+        match &link.target {
+            LinkTarget::Page(page) => {
+                let page = *page;
+                self.view.goto(page);
+                self.log(
+                    now,
+                    "follow_link",
+                    format!("link {index} to page {page}"),
+                    true,
+                    "navigate back to undo",
+                );
+                Ok(page)
+            }
+            other => {
+                let kind = match other {
+                    LinkTarget::Uri(_) => "URI",
+                    LinkTarget::Remote { .. } => "remote-document",
+                    LinkTarget::Action(_) => "document-action",
+                    LinkTarget::NamedUnresolved(_) => "unresolved named",
+                    LinkTarget::Unresolved(_) => "unresolved",
+                    LinkTarget::Page(_) => unreachable!(),
+                };
+                self.log(
+                    now,
+                    "follow_link",
+                    format!("refused: link {index} is a {kind} target"),
+                    false,
+                    "no state changed; external targets are never opened by the agent",
+                );
+                Err(format!("link {index} is a {kind} target; not followed"))
+            }
+        }
+    }
+
+    /// Navigate by printed page label ("iii", "A-3").
+    pub fn goto_label(&mut self, label: &str, now: i64) -> Result<usize, String> {
+        self.gate_control("goto_label", now)?;
+        match self.document.page_for_label(label) {
+            Some(page) => {
+                self.view.goto(page);
+                self.log(
+                    now,
+                    "goto_label",
+                    format!("page {page}"),
+                    true,
+                    "navigate back to undo",
+                );
+                Ok(page)
+            }
+            None => {
+                self.log(
+                    now,
+                    "goto_label",
+                    "unknown label".into(),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no page labelled {label:?}"))
+            }
+        }
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -679,5 +879,80 @@ mod tests {
             .audit()
             .iter()
             .all(|e| !e.detail.contains("notes") && !e.detail.contains("crabs")));
+    }
+    #[test]
+    fn links_properties_and_label_navigation() {
+        let doc = Document::open_bytes(&crate::sample::links_sample_pdf()).unwrap();
+        let mut api = AgentApi::new(
+            doc,
+            AnnotationStore::new(),
+            None,
+            AgentPermissions {
+                can_read: true,
+                can_read_text: false,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "add_highlight",
+            "properties",
+            "list_links",
+            "follow_link",
+            "goto_label",
+        ] {
+            assert!(names.contains(&verb), "missing {verb} in {names:?}");
+        }
+        assert_eq!(api.info().unwrap().current_page_label, "i");
+        assert_eq!(api.info().unwrap().link_count, 5);
+        assert_eq!(
+            api.properties().unwrap().subject.as_deref(),
+            Some("Page labels, links and properties")
+        );
+        let links = api.list_links().unwrap();
+        assert!(links[0].followable && !links[1].followable);
+        assert_eq!(api.follow_link(0, 100).unwrap(), 2);
+        assert_eq!(api.view.page, 2);
+        // URI / script / unresolved are refused, audited.
+        assert!(api.follow_link(1, 101).is_err());
+        assert!(api.follow_link(3, 102).is_err());
+        assert!(api.follow_link(99, 103).is_err());
+        assert_eq!(api.goto_label("ii", 104).unwrap(), 1);
+        assert!(api.goto_label("zzz", 105).is_err());
+    }
+
+    #[test]
+    fn save_annotations_preserves_corrupt_sidecar() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-agent-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("doc.pdf.crabby.json");
+        let corrupt: &[u8] = b"{corrupt sidecar, do not lose me";
+        std::fs::write(&sidecar, corrupt).unwrap();
+        let mut api = AgentApi::new(
+            Document::sample(),
+            AnnotationStore::new(),
+            Some(sidecar.clone()),
+            AgentPermissions {
+                can_read: true,
+                can_read_text: false,
+                can_control: true,
+                require_confirmation: false,
+            },
+        );
+        api.set_sidecar_load_failed(true);
+        api.add_note(0, "fresh note", 500).unwrap();
+        api.save_annotations(true, 501).unwrap();
+        let backup = dir.join("doc.pdf.crabby.json.corrupt-501");
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            corrupt,
+            "corrupt sidecar preserved byte-identical"
+        );
+        assert_ne!(std::fs::read(&sidecar).unwrap(), corrupt);
+        assert!(api.audit().last().unwrap().detail.contains("preserved"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

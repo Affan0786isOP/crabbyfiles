@@ -124,6 +124,15 @@ pub struct Scan {
     /// under the size cap; otherwise `error` names why and
     /// `data` is empty -- never a partial fake file.
     pub embedded_files: Vec<EmbeddedFile>,
+    /// Full document properties (Info + catalog + XMP).
+    pub properties: DocumentProperties,
+    /// `/PageLabels` ranges (empty = physical numbering).
+    pub page_label_ranges: Vec<PageLabelRange>,
+    /// Named destinations, sorted by name; `None` page =
+    /// defined but pointing outside the scanned page tree.
+    pub named_destinations: Vec<(String, Option<usize>)>,
+    /// Link annotations in page order.
+    pub links: Vec<LinkAnnotation>,
 }
 
 /// One embedded-file attachment (filespec + EF stream).
@@ -195,6 +204,17 @@ fn scan_inner(
         if let Some(obj) = objects.get(&info_ref) {
             out.title = dict_string(&obj.dict, "Title");
             out.author = dict_string(&obj.dict, "Author");
+            out.properties.title = out.title.clone();
+            out.properties.author = out.author.clone();
+            out.properties.subject = dict_string(&obj.dict, "Subject");
+            out.properties.keywords = dict_string(&obj.dict, "Keywords");
+            out.properties.creator = dict_string(&obj.dict, "Creator");
+            out.properties.producer = dict_string(&obj.dict, "Producer");
+            out.properties.creation_date =
+                dict_string(&obj.dict, "CreationDate").map(|d| format_pdf_date(&d));
+            out.properties.modification_date =
+                dict_string(&obj.dict, "ModDate").map(|d| format_pdf_date(&d));
+            out.properties.trapped = dict_name(&obj.dict, "Trapped");
         }
     }
 
@@ -263,11 +283,21 @@ fn scan_inner(
         .map(|(i, n)| (*n, i))
         .collect();
 
+    out.properties.language = top_string(&catalog.dict, "Lang");
+    out.properties.page_mode = top_name(&catalog.dict, "PageMode");
+    out.properties.xmp = xmp_metadata(&catalog.dict, objects);
+    out.page_label_ranges = page_label_ranges(&catalog.dict, objects);
+    out.named_destinations = named_destinations(&catalog.dict, objects, &page_index);
+    let named_map: HashMap<String, Option<usize>> =
+        out.named_destinations.iter().cloned().collect();
+    out.links = link_annotations(&out.page_objects, objects, &page_index, &named_map);
+
     if let Some(outlines_ref) = dict_ref(&catalog.dict, "Outlines") {
         if let Some(root) = objects.get(&outlines_ref) {
             if let Some(first) = dict_ref(&root.dict, "First") {
                 let mut visited = HashSet::new();
-                out.outline = walk_outline(first, 0, objects, &page_index, &mut visited);
+                out.outline =
+                    walk_outline(first, 0, objects, &page_index, &named_map, &mut visited);
             }
         }
     }
@@ -647,6 +677,7 @@ fn walk_outline(
     depth: usize,
     objects: &HashMap<u32, Object>,
     page_index: &HashMap<u32, usize>,
+    named: &HashMap<String, Option<usize>>,
     visited: &mut HashSet<u32>,
 ) -> Vec<OutlineItem> {
     let mut items = Vec::new();
@@ -657,9 +688,9 @@ fn walk_outline(
         }
         let Some(obj) = objects.get(&num) else { break };
         let title = dict_string(&obj.dict, "Title").unwrap_or_default();
-        let page = dest_page(&obj.dict).and_then(|p| page_index.get(&p).copied());
+        let page = dest_page(&obj.dict, objects, page_index, named);
         let children = match dict_ref(&obj.dict, "First") {
-            Some(child) => walk_outline(child, depth + 1, objects, page_index, visited),
+            Some(child) => walk_outline(child, depth + 1, objects, page_index, named, visited),
             None => Vec::new(),
         };
         items.push(OutlineItem {
@@ -673,22 +704,27 @@ fn walk_outline(
     items
 }
 
-/// Destination page object: `/Dest [N G R ...]` or an action
-/// `/A << /S /GoTo /D [N G R ...] >>`. Named destinations are
-/// not resolved (returns None, item still listed).
-fn dest_page(dict: &str) -> Option<u32> {
-    for key in ["/Dest", "/D"] {
-        if let Some(pos) = find_key(dict, key) {
-            let rest = &dict[pos + key.len()..];
-            let rest = rest.trim_start();
-            if let Some(arr) = rest.strip_prefix('[') {
-                if let Some(n) = parse_ref(arr.trim_start()) {
-                    return Some(n);
-                }
+/// Destination page: `/Dest [N G R ...]`, an action
+/// `/A << /S /GoTo /D ... >>`, or a named destination
+/// (`/Dest /Name`, `/Dest (name)`) resolved through the
+/// catalog name tree / `/Dests` dict.
+fn dest_page(
+    dict: &str,
+    objects: &HashMap<u32, Object>,
+    page_index: &HashMap<u32, usize>,
+    named: &HashMap<String, Option<usize>>,
+) -> Option<usize> {
+    // /A action first (its /D), then a bare /Dest. Searching
+    // for "/D" alone would also match "/Dest" itself, so the
+    // action dict is extracted properly.
+    if let Some(action) = top_subdict(dict, "A", objects) {
+        if let Some(d) = top_first_value(&action, "D") {
+            if let Some(page) = dest_value_page(&d, page_index, named) {
+                return Some(page);
             }
         }
     }
-    None
+    top_first_value(dict, "Dest").and_then(|d| dest_value_page(&d, page_index, named))
 }
 
 // ---------------------------------------------------------- objects
@@ -2929,10 +2965,1179 @@ fn enter_form(
     }
 }
 
+// ---------------------------------------------------------- navigation & properties (Leap-2)
+
+/// Byte offset of `/Key` as a top-level dictionary *key*
+/// (not nested, not a value). Producers write
+/// `/S/URI/URI(...)` and catalogs nest `/Names<</Dests...>>`
+/// beside a legacy `/Dests`; a naive search finds the value
+/// or nested occurrence first and reads garbage. This walks
+/// the top-level key/value token pairs instead.
+fn find_top_key(dict: &str, key: &str) -> Option<usize> {
+    // One top-level token: (start, end, kind) where kind is
+    // b'/' name, b'(' string, b'<' dict/hex, b'[' array,
+    // b'w' word/number.
+    fn token(dict: &str, mut i: usize) -> Option<(usize, usize, u8)> {
+        let bytes = dict.as_bytes();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let start = i;
+        match bytes[i] {
+            b'(' => {
+                let raw: Vec<u8> = dict[i + 1..].chars().map(|c| c as u32 as u8).collect();
+                let (_, used) = read_literal(&raw, 0);
+                Some((start, (i + 1 + used).min(bytes.len()), b'('))
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                let mut depth = 0i32;
+                while i + 1 < bytes.len() {
+                    match (bytes[i], bytes[i + 1]) {
+                        (b'(', _) => {
+                            let raw: Vec<u8> =
+                                dict[i + 1..].chars().map(|c| c as u32 as u8).collect();
+                            let (_, used) = read_literal(&raw, 0);
+                            i += 1 + used;
+                            continue;
+                        }
+                        (b'<', b'<') => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        (b'>', b'>') => {
+                            depth -= 1;
+                            i += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+                Some((start, i.min(bytes.len()), b'<'))
+            }
+            b'<' => {
+                let end = dict[i..]
+                    .find('>')
+                    .map(|e| i + e + 1)
+                    .unwrap_or(bytes.len());
+                Some((start, end, b'<'))
+            }
+            b'[' => {
+                let mut depth = 0i32;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'(' => {
+                            let raw: Vec<u8> =
+                                dict[i + 1..].chars().map(|c| c as u32 as u8).collect();
+                            let (_, used) = read_literal(&raw, 0);
+                            i += 1 + used;
+                            continue;
+                        }
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            i += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                Some((start, i.min(bytes.len()), b'['))
+            }
+            b'/' => {
+                i += 1;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'/' | b'<' | b'>' | b'[' | b']' | b'(' | b')')
+                {
+                    i += 1;
+                }
+                Some((start, i, b'/'))
+            }
+            _ => {
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'/' | b'<' | b'>' | b'[' | b']' | b'(' | b')')
+                {
+                    i += 1;
+                }
+                if i == start {
+                    i += 1;
+                }
+                Some((start, i, b'w'))
+            }
+        }
+    }
+    let mut i = 0usize;
+    // Skip the outer << of a full object dict.
+    let trimmed = dict.len() - dict.trim_start().len();
+    if dict[trimmed..].starts_with("<<") {
+        i = trimmed + 2;
+    }
+    loop {
+        let (kstart, kend, kind) = token(dict, i)?;
+        if kind != b'/' {
+            // Not a key (stray value / closing >>): stop
+            // rather than guess alignment.
+            return None;
+        }
+        if &dict[kstart..kend] == key {
+            return Some(kstart);
+        }
+        // Skip one value; an indirect reference is three
+        // tokens (N G R).
+        let (vstart, vend, vkind) = token(dict, kend)?;
+        i = vend;
+        if vkind == b'w' && dict[vstart..vend].chars().all(|c| c.is_ascii_digit()) {
+            if let Some((gstart, gend, gkind)) = token(dict, vend) {
+                if gkind == b'w' && dict[gstart..gend].chars().all(|c| c.is_ascii_digit()) {
+                    if let Some((rstart, rend, rkind)) = token(dict, gend) {
+                        if rkind == b'w' && &dict[rstart..rend] == "R" {
+                            i = rend;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn top_string(dict: &str, key: &str) -> Option<String> {
+    let pos = find_top_key(dict, &format!("/{key}"))?;
+    dict_string(&dict[pos..], key)
+}
+fn top_name(dict: &str, key: &str) -> Option<String> {
+    let pos = find_top_key(dict, &format!("/{key}"))?;
+    dict_name(&dict[pos..], key)
+}
+fn top_ref(dict: &str, key: &str) -> Option<u32> {
+    let pos = find_top_key(dict, &format!("/{key}"))?;
+    parse_ref(dict[pos + key.len() + 1..].trim_start())
+}
+fn top_subdict(dict: &str, key: &str, objects: &HashMap<u32, Object>) -> Option<String> {
+    if let Some(r) = top_ref(dict, key) {
+        return objects.get(&r).map(|o| o.dict.clone());
+    }
+    let pos = find_top_key(dict, &format!("/{key}"))?;
+    subdict(&dict[pos..], key, objects)
+}
+fn top_first_value(dict: &str, key: &str) -> Option<String> {
+    let pos = find_top_key(dict, &format!("/{key}"))?;
+    first_value(&dict[pos..], key)
+}
+
+/// Page-numbering style from a `/PageLabels` range
+/// (ISO 32000 §12.4.2, Table 159).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageLabelStyle {
+    Decimal,
+    RomanUpper,
+    RomanLower,
+    AlphaUpper,
+    AlphaLower,
+}
+
+/// One `/PageLabels` number-tree range: from `start_page`
+/// (zero-based) until the next range, labels are
+/// `prefix` + the styled counter beginning at `start_number`.
+/// `style: None` means prefix-only labels (front-matter
+/// covers, plates).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageLabelRange {
+    pub start_page: usize,
+    pub style: Option<PageLabelStyle>,
+    pub prefix: String,
+    pub start_number: u32,
+}
+
+fn roman(mut n: u32) -> String {
+    if n == 0 || n > 4999 {
+        return n.to_string();
+    }
+    let mut out = String::new();
+    for (value, glyph) in [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ] {
+        while n >= value {
+            out.push_str(glyph);
+            n -= value;
+        }
+    }
+    out
+}
+
+fn alpha_label(n: u32, upper: bool) -> String {
+    // ISO 32000: A..Z, AA..ZZ, AAA... (repetition, not base-26).
+    if n == 0 {
+        return String::new();
+    }
+    let letter = (b'A' + ((n - 1) % 26) as u8) as char;
+    let repeats = ((n - 1) / 26 + 1) as usize;
+    let s: String = std::iter::repeat_n(letter, repeats).collect();
+    if upper {
+        s
+    } else {
+        s.to_ascii_lowercase()
+    }
+}
+
+impl PageLabelRange {
+    pub fn label(&self, page: usize) -> String {
+        let n = self
+            .start_number
+            .saturating_add(page.saturating_sub(self.start_page) as u32);
+        let counter = match self.style {
+            None => String::new(),
+            Some(PageLabelStyle::Decimal) => n.to_string(),
+            Some(PageLabelStyle::RomanUpper) => roman(n),
+            Some(PageLabelStyle::RomanLower) => roman(n).to_ascii_lowercase(),
+            Some(PageLabelStyle::AlphaUpper) => alpha_label(n, true),
+            Some(PageLabelStyle::AlphaLower) => alpha_label(n, false),
+        };
+        format!("{}{}", self.prefix, counter)
+    }
+}
+
+/// Display label for every page. Documents without
+/// `/PageLabels` (or whose first range starts late) fall back
+/// to the physical 1-based number, exactly like Acrobat.
+pub fn page_labels(ranges: &[PageLabelRange], page_count: usize) -> Vec<String> {
+    (0..page_count)
+        .map(|page| {
+            ranges
+                .iter()
+                .rev()
+                .find(|r| r.start_page <= page)
+                .map(|r| r.label(page))
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| (page + 1).to_string())
+        })
+        .collect()
+}
+
+/// Resolve a typed label ("iii", "A-3", "12") to a page.
+/// Exact match first, then case-insensitive (roman/alpha
+/// labels are commonly typed in the other case); duplicate
+/// labels resolve to the first page carrying them.
+pub fn page_for_label(labels: &[String], typed: &str) -> Option<usize> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return None;
+    }
+    labels
+        .iter()
+        .position(|l| l == typed)
+        .or_else(|| labels.iter().position(|l| l.eq_ignore_ascii_case(typed)))
+}
+
+/// Where a link annotation points. External targets are
+/// reported, never followed implicitly: opening a URI or a
+/// remote file is the host's explicit decision.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinkTarget {
+    /// Internal destination, zero-based page.
+    Page(usize),
+    /// `/URI` action target, verbatim.
+    Uri(String),
+    /// `/GoToR` remote document: file name plus the
+    /// destination page number or named destination inside it.
+    Remote { file: String, destination: String },
+    /// Named destination that did not resolve in this file.
+    NamedUnresolved(String),
+    /// Any other action kind (`Launch`, `Named`, `JavaScript`,
+    /// `SubmitForm`, ...): named honestly, never executed.
+    Action(String),
+    /// Malformed link (no `/Dest` and no `/A`, bad rect...).
+    Unresolved(String),
+}
+
+impl LinkTarget {
+    pub fn describe(&self, labels: &[String]) -> String {
+        match self {
+            LinkTarget::Page(p) => format!(
+                "page {}",
+                labels
+                    .get(*p)
+                    .cloned()
+                    .unwrap_or_else(|| (p + 1).to_string())
+            ),
+            LinkTarget::Uri(uri) => uri.clone(),
+            LinkTarget::Remote { file, destination } => {
+                format!("{file} ({destination})")
+            }
+            LinkTarget::NamedUnresolved(name) => {
+                format!("named destination \"{name}\" (not defined in this file)")
+            }
+            LinkTarget::Action(kind) => format!("{kind} action (not executed)"),
+            LinkTarget::Unresolved(why) => format!("unresolved link: {why}"),
+        }
+    }
+}
+
+/// One `/Subtype /Link` annotation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkAnnotation {
+    /// Zero-based page carrying the link.
+    pub page: usize,
+    /// `/Rect` in PDF points, normalized (llx, lly, urx, ury),
+    /// bottom-left origin like every PDF rect.
+    pub rect: [f32; 4],
+    /// `/QuadPoints` quadrilaterals (8 numbers each) when the
+    /// producer supplied them; empty otherwise.
+    pub quad_points: Vec<[f32; 8]>,
+    /// `/Contents` alternate description (accessibility text
+    /// producers put on links), when present.
+    pub contents: Option<String>,
+    pub target: LinkTarget,
+}
+
+impl LinkAnnotation {
+    /// Screen-reader / status label: contents text first,
+    /// else the destination description.
+    pub fn label(&self, labels: &[String]) -> String {
+        match &self.contents {
+            Some(text) if !text.trim().is_empty() => {
+                format!("{text} — {}", self.target.describe(labels))
+            }
+            _ => format!("Link to {}", self.target.describe(labels)),
+        }
+    }
+}
+
+/// XMP metadata packet fields Crabby surfaces (catalog
+/// `/Metadata`, ISO 32000 §14.3.2). Values are verbatim
+/// packet text (XML entities decoded); absence is `None`,
+/// never synthesized from the Info dictionary.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct XmpMetadata {
+    pub title: Option<String>,
+    pub creators: Vec<String>,
+    pub description: Option<String>,
+    pub keywords: Option<String>,
+    pub producer: Option<String>,
+    pub create_date: Option<String>,
+    pub modify_date: Option<String>,
+    pub metadata_date: Option<String>,
+}
+
+impl XmpMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.creators.is_empty()
+            && self.description.is_none()
+            && self.keywords.is_none()
+            && self.producer.is_none()
+            && self.create_date.is_none()
+            && self.modify_date.is_none()
+            && self.metadata_date.is_none()
+    }
+}
+
+/// Document properties: the Info dictionary, catalog
+/// `/Lang` + `/PageMode`, and the XMP packet, each kept in
+/// its own field so the UI can show provenance instead of
+/// silently merging conflicting producer claims.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DocumentProperties {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub subject: Option<String>,
+    pub keywords: Option<String>,
+    pub creator: Option<String>,
+    pub producer: Option<String>,
+    /// `/CreationDate` / `/ModDate`, formatted when they parse
+    /// as PDF dates, verbatim otherwise.
+    pub creation_date: Option<String>,
+    pub modification_date: Option<String>,
+    pub trapped: Option<String>,
+    /// Catalog `/Lang` language tag.
+    pub language: Option<String>,
+    /// Catalog `/PageMode` name (UseOutlines, UseThumbs, ...).
+    pub page_mode: Option<String>,
+    pub xmp: Option<XmpMetadata>,
+}
+
+/// Format a PDF date (`D:20261217210000-05'00'`) as
+/// `2026-12-17 21:00:00 -05:00`; partial dates keep the
+/// precision the producer wrote. Unparseable input returns
+/// verbatim — never a guessed date.
+pub fn format_pdf_date(raw: &str) -> String {
+    let s = raw.trim().strip_prefix("D:").unwrap_or(raw.trim());
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 4 || digits.len() % 2 != 0 {
+        return raw.trim().to_string();
+    }
+    let part = |a: usize, b: usize| digits.get(a..b).unwrap_or("");
+    let mut out = part(0, 4).to_string();
+    if digits.len() >= 6 {
+        out.push_str(&format!("-{}", part(4, 6)));
+    }
+    if digits.len() >= 8 {
+        out.push_str(&format!("-{}", part(6, 8)));
+    }
+    if digits.len() >= 10 {
+        out.push_str(&format!(" {}", part(8, 10)));
+    }
+    if digits.len() >= 12 {
+        out.push_str(&format!(":{}", part(10, 12)));
+    }
+    if digits.len() >= 14 {
+        out.push_str(&format!(":{}", part(12, 14)));
+    }
+    let tz = s[digits.len()..].trim();
+    if tz == "Z" {
+        out.push_str(" UTC");
+    } else if (tz.starts_with('+') || tz.starts_with('-')) && tz.len() >= 3 {
+        let sign = &tz[..1];
+        let rest: String = tz[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+        if rest.len() >= 4 {
+            out.push_str(&format!(" {sign}{}:{}", &rest[..2], &rest[2..4]));
+        } else if rest.len() >= 2 {
+            out.push_str(&format!(" {sign}{}:00", &rest[..2]));
+        }
+    }
+    out
+}
+
+/// Signed integer value for `/Key -3`.
+fn dict_int(dict: &str, key: &str) -> Option<i64> {
+    let pos = find_key(dict, &format!("/{key}"))?;
+    let rest = dict[pos + key.len() + 1..].trim_start();
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    token.parse().ok()
+}
+
+/// Floats inside `/Key [a b c ...]` (direct array, or an
+/// indirect reference to an array object).
+fn dict_float_array(dict: &str, key: &str, objects: &HashMap<u32, Object>) -> Option<Vec<f32>> {
+    let text = match array_text(dict, key) {
+        Some(t) => t,
+        None => {
+            let num = dict_ref(dict, key)?;
+            let body = objects.get(&num)?.dict.clone();
+            body.trim()
+                .strip_prefix('[')?
+                .strip_suffix(']')?
+                .to_string()
+        }
+    };
+    let nums: Vec<f32> = text
+        .split_whitespace()
+        .filter_map(|t| t.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .collect();
+    Some(nums)
+}
+
+/// Destination value (array text, name, or string) to a page:
+/// `[pageRef /XYZ ...]`, `[pageNumber /Fit]`, `/Name` and
+/// `(name)` resolve through the named-destination map.
+fn dest_value_page(
+    value: &str,
+    page_index: &HashMap<u32, usize>,
+    named: &HashMap<String, Option<usize>>,
+) -> Option<usize> {
+    let value = value.trim();
+    if let Some(arr) = value.strip_prefix('[') {
+        let arr = arr.trim_start();
+        if let Some(num) = parse_ref(arr) {
+            return page_index.get(&num).copied();
+        }
+        // Remote-style page number inside this file.
+        let n: i64 = arr.split_whitespace().next()?.parse().ok()?;
+        return usize::try_from(n).ok().filter(|p| *p < page_index.len());
+    }
+    if let Some(name) = value.strip_prefix('/') {
+        let token: String = name
+            .chars()
+            .take_while(|c| {
+                !c.is_whitespace() && !matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')')
+            })
+            .collect();
+        return named.get(&token).copied().flatten();
+    }
+    if let Some(stripped) = value.strip_prefix('(') {
+        let raw: Vec<u8> = stripped.chars().map(|c| c as u32 as u8).collect();
+        let (bytes, _) = read_literal(&raw, 0);
+        return named.get(&decode_pdf_string(&bytes)).copied().flatten();
+    }
+    None
+}
+
+/// Raw value text after `/Key` up to the next key at the same
+/// level is unreliable in general; destinations/actions only
+/// need the first value, so capture an array, dict, name,
+/// string or reference token.
+fn first_value(dict: &str, key: &str) -> Option<String> {
+    let pos = find_key(dict, &format!("/{key}"))?;
+    let rest = dict[pos + key.len() + 1..].trim_start();
+    if rest.starts_with('[') || rest.starts_with("<<") {
+        let (open, close) = if rest.starts_with('[') {
+            ('[', ']')
+        } else {
+            ('<', '>')
+        };
+        let bytes = rest.as_bytes();
+        let mut depth = 0i32;
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => {
+                    let raw: Vec<u8> = rest[i + 1..].chars().map(|c| c as u32 as u8).collect();
+                    let (_, used) = read_literal(&raw, 0);
+                    i += 1 + used;
+                    continue;
+                }
+                b if b == open as u8 => depth += 1,
+                b if b == close as u8 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        // Dict close is `>>`; include both.
+                        let end = if close == '>' { i + 2 } else { i + 1 };
+                        return Some(rest[..end.min(rest.len())].to_string());
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        return Some(rest.to_string());
+    }
+    if rest.starts_with('(') {
+        let raw: Vec<u8> = rest[1..].chars().map(|c| c as u32 as u8).collect();
+        let (_, used) = read_literal(&raw, 0);
+        return Some(rest[..(1 + used).min(rest.len())].to_string());
+    }
+    if let Some(name) = rest.strip_prefix('/') {
+        let token: String = name
+            .chars()
+            .take_while(|c| {
+                !c.is_whitespace() && !matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')')
+            })
+            .collect();
+        return (!token.is_empty()).then(|| format!("/{token}"));
+    }
+    let token: String = rest
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, '/' | '>' | ']'))
+        .collect();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+/// Named destinations: catalog `/Names /Dests` name tree plus
+/// the legacy catalog `/Dests` dictionary. Values may be a
+/// destination array, a `<< /D [...] >>` dict, or a reference
+/// to either. Sorted by name; capped.
+fn named_destinations(
+    catalog: &str,
+    objects: &HashMap<u32, Object>,
+    page_index: &HashMap<u32, usize>,
+) -> Vec<(String, Option<usize>)> {
+    const MAX_DESTS: usize = 4096;
+    let mut raw: Vec<(String, String)> = Vec::new(); // name -> dest value text
+    let resolve_value = |value: &str, objects: &HashMap<u32, Object>| -> Option<String> {
+        let value = value.trim();
+        if let Some(num) = parse_ref(value) {
+            let body = objects.get(&num)?.dict.trim().to_string();
+            if body.starts_with('[') {
+                return Some(body);
+            }
+            return top_first_value(&body, "D");
+        }
+        if value.starts_with("<<") {
+            return top_first_value(value, "D");
+        }
+        Some(value.to_string())
+    };
+    // Name tree: alternating (key) value pairs; values are
+    // arrays, dicts or references (name_tree_pairs only
+    // carries refs/inline dicts, so scan pairs directly).
+    if let Some(names) = top_subdict(catalog, "Names", objects) {
+        if let Some(tree) = top_subdict(&names, "Dests", objects) {
+            fn walk(
+                dict: &str,
+                objects: &HashMap<u32, Object>,
+                visited: &mut HashSet<u32>,
+                raw: &mut Vec<(String, String)>,
+                depth: usize,
+            ) {
+                if depth > 16 || raw.len() >= 4096 {
+                    return;
+                }
+                if let Some(arr) = array_text(dict, "Names") {
+                    let mut rest = arr.trim();
+                    while !rest.is_empty() && raw.len() < 4096 {
+                        let Some(stripped) = rest.strip_prefix('(') else {
+                            break;
+                        };
+                        let bytes: Vec<u8> = stripped.chars().map(|c| c as u32 as u8).collect();
+                        let (key_bytes, used) = read_literal(&bytes, 0);
+                        let key = decode_pdf_string(&key_bytes);
+                        rest = stripped[used.min(stripped.len())..].trim_start();
+                        // Value: array, dict, or reference.
+                        let value = if rest.starts_with('[') || rest.starts_with("<<") {
+                            let (open, close) = if rest.starts_with('[') {
+                                (b'[', b']')
+                            } else {
+                                (b'<', b'>')
+                            };
+                            let b = rest.as_bytes();
+                            let mut d = 0i32;
+                            let mut i = 0;
+                            while i < b.len() {
+                                match b[i] {
+                                    b'(' => {
+                                        let rb: Vec<u8> =
+                                            rest[i + 1..].chars().map(|c| c as u32 as u8).collect();
+                                        let (_, u) = read_literal(&rb, 0);
+                                        i += 1 + u;
+                                        continue;
+                                    }
+                                    x if x == open => d += 1,
+                                    x if x == close => {
+                                        d -= 1;
+                                        if d == 0 {
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                i += 1;
+                            }
+                            let end = (i + if close == b'>' { 2 } else { 1 }).min(rest.len());
+                            let v = rest[..end].to_string();
+                            rest = rest[end..].trim_start();
+                            v
+                        } else if let Some((num, used)) = parse_ref_len(rest) {
+                            let v = format!("{num} 0 R");
+                            rest = rest[used..].trim_start();
+                            v
+                        } else {
+                            break;
+                        };
+                        raw.push((key, value));
+                    }
+                }
+                for kid in dict_ref_list(dict, "Kids") {
+                    if visited.insert(kid) {
+                        if let Some(obj) = objects.get(&kid) {
+                            walk(&obj.dict, objects, visited, raw, depth + 1);
+                        }
+                    }
+                }
+            }
+            walk(&tree, objects, &mut HashSet::new(), &mut raw, 0);
+        }
+    }
+    // Legacy /Dests dict: /Name value entries.
+    if let Some(dests) = top_subdict(catalog, "Dests", objects) {
+        let mut rest = dests.trim();
+        while raw.len() < MAX_DESTS {
+            let Some(slash) = rest.find('/') else { break };
+            rest = &rest[slash + 1..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, '/' | '<' | '>' | '[' | '('))
+                .collect();
+            if name.is_empty() {
+                break;
+            }
+            rest = rest[name.len()..].trim_start();
+            // Reuse first_value shape by faking a key prefix.
+            let fake = format!("/V {rest}");
+            let Some(value) = first_value(&fake, "V") else {
+                break;
+            };
+            // first_value stops at whitespace for refs; a
+            // reference value needs its full `N G R`.
+            let value = if let Some((num, used)) = parse_ref_len(rest) {
+                let v = format!("{num} 0 R");
+                rest = rest[used..].trim_start();
+                v
+            } else {
+                rest = rest[value.len().min(rest.len())..].trim_start();
+                value
+            };
+            if !raw.iter().any(|(n, _)| n == &name) {
+                raw.push((name, value));
+            }
+        }
+    }
+    let mut out: Vec<(String, Option<usize>)> = raw
+        .into_iter()
+        .map(|(name, value)| {
+            let page = resolve_value(&value, objects)
+                .and_then(|v| dest_value_page(&v, page_index, &HashMap::new()));
+            (name, page)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
+    out.truncate(MAX_DESTS);
+    out
+}
+
+/// `/PageLabels` number tree: `/Nums [pageIndex <<...>> ...]`
+/// with `/Kids` subtrees; range dicts may be references.
+fn page_label_ranges(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<PageLabelRange> {
+    let Some(tree) = top_subdict(catalog, "PageLabels", objects) else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    fn walk(
+        dict: &str,
+        objects: &HashMap<u32, Object>,
+        visited: &mut HashSet<u32>,
+        ranges: &mut Vec<PageLabelRange>,
+        depth: usize,
+    ) {
+        if depth > 16 || ranges.len() >= 4096 {
+            return;
+        }
+        if let Some(nums) = array_text(dict, "Nums") {
+            let mut rest = nums.trim();
+            while !rest.is_empty() && ranges.len() < 4096 {
+                let token: String = rest.chars().take_while(|c| !c.is_whitespace()).collect();
+                let Ok(start_page) = token.parse::<usize>() else {
+                    break;
+                };
+                rest = rest[token.len()..].trim_start();
+                let range_dict = if rest.starts_with("<<") {
+                    let fake = format!("/V {rest}");
+                    let Some(v) = first_value(&fake, "V") else {
+                        break;
+                    };
+                    rest = rest[v.len().min(rest.len())..].trim_start();
+                    v.trim_start_matches("<<")
+                        .trim_end_matches(">>")
+                        .to_string()
+                } else if let Some((num, used)) = parse_ref_len(rest) {
+                    rest = rest[used..].trim_start();
+                    match objects.get(&num) {
+                        Some(o) => o.dict.clone(),
+                        None => continue,
+                    }
+                } else {
+                    break;
+                };
+                let style = top_name(&range_dict, "S").and_then(|s| match s.as_str() {
+                    "D" => Some(PageLabelStyle::Decimal),
+                    "R" => Some(PageLabelStyle::RomanUpper),
+                    "r" => Some(PageLabelStyle::RomanLower),
+                    "A" => Some(PageLabelStyle::AlphaUpper),
+                    "a" => Some(PageLabelStyle::AlphaLower),
+                    _ => None,
+                });
+                ranges.push(PageLabelRange {
+                    start_page,
+                    style,
+                    prefix: top_string(&range_dict, "P").unwrap_or_default(),
+                    start_number: dict_int(&range_dict, "St").filter(|n| *n > 0).unwrap_or(1)
+                        as u32,
+                });
+            }
+        }
+        for kid in dict_ref_list(dict, "Kids") {
+            if visited.insert(kid) {
+                if let Some(obj) = objects.get(&kid) {
+                    walk(&obj.dict, objects, visited, ranges, depth + 1);
+                }
+            }
+        }
+    }
+    walk(&tree, objects, &mut HashSet::new(), &mut ranges, 0);
+    ranges.sort_by_key(|r| r.start_page);
+    ranges.dedup_by_key(|r| r.start_page);
+    ranges
+}
+
+/// Link annotations from every page's `/Annots` (references
+/// and inline dicts). Capped; malformed links are kept with
+/// an `Unresolved` target so the count stays honest.
+fn link_annotations(
+    page_objects: &[u32],
+    objects: &HashMap<u32, Object>,
+    page_index: &HashMap<u32, usize>,
+    named: &HashMap<String, Option<usize>>,
+) -> Vec<LinkAnnotation> {
+    const MAX_LINKS: usize = 10_000;
+    let mut out = Vec::new();
+    for (page, page_obj) in page_objects.iter().enumerate() {
+        if out.len() >= MAX_LINKS {
+            break;
+        }
+        let Some(page_dict) = objects.get(page_obj).map(|o| o.dict.clone()) else {
+            continue;
+        };
+        let mut annot_dicts: Vec<String> = dict_ref_list(&page_dict, "Annots")
+            .into_iter()
+            .filter_map(|n| objects.get(&n).map(|o| o.dict.clone()))
+            .collect();
+        if annot_dicts.is_empty() {
+            if let Some(single) = dict_ref(&page_dict, "Annots") {
+                if let Some(o) = objects.get(&single) {
+                    annot_dicts.push(o.dict.clone());
+                }
+            }
+        }
+        // Inline annot dicts inside the /Annots array.
+        if let Some(arr) = array_text(&page_dict, "Annots") {
+            let mut rest = arr.trim();
+            while let Some(at) = rest.find("<<") {
+                let fake = format!("/V {}", &rest[at..]);
+                let Some(v) = first_value(&fake, "V") else {
+                    break;
+                };
+                annot_dicts.push(
+                    v.trim_start_matches("<<")
+                        .trim_end_matches(">>")
+                        .to_string(),
+                );
+                rest = rest[at + v.len().min(rest.len() - at)..].trim_start();
+            }
+        }
+        for dict in annot_dicts {
+            if out.len() >= MAX_LINKS {
+                break;
+            }
+            if top_name(&dict, "Subtype").as_deref() != Some("Link") {
+                continue;
+            }
+            let rect_nums = dict_float_array(&dict, "Rect", objects).unwrap_or_default();
+            let rect = if rect_nums.len() >= 4 {
+                [
+                    rect_nums[0].min(rect_nums[2]),
+                    rect_nums[1].min(rect_nums[3]),
+                    rect_nums[0].max(rect_nums[2]),
+                    rect_nums[1].max(rect_nums[3]),
+                ]
+            } else {
+                [0.0, 0.0, 0.0, 0.0]
+            };
+            let quad_points = dict_float_array(&dict, "QuadPoints", objects)
+                .map(|nums| {
+                    nums.chunks_exact(8)
+                        .take(64)
+                        .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+                        .collect()
+                })
+                .unwrap_or_default();
+            let target = link_target(&dict, objects, page_index, named);
+            out.push(LinkAnnotation {
+                page,
+                rect,
+                quad_points,
+                contents: top_string(&dict, "Contents"),
+                target,
+            });
+        }
+    }
+    out
+}
+
+fn link_target(
+    dict: &str,
+    objects: &HashMap<u32, Object>,
+    page_index: &HashMap<u32, usize>,
+    named: &HashMap<String, Option<usize>>,
+) -> LinkTarget {
+    // Explicit /Dest wins over /A when both are present
+    // (ISO 32000 Table 173: Dest is ignored if A present in
+    // some readers; producers rarely write both — prefer the
+    // action when it exists to match Acrobat).
+    if let Some(action) = top_subdict(dict, "A", objects) {
+        let kind = top_name(&action, "S").unwrap_or_default();
+        match kind.as_str() {
+            "GoTo" => {
+                if let Some(d) = top_first_value(&action, "D") {
+                    if let Some(page) = dest_value_page(&d, page_index, named) {
+                        return LinkTarget::Page(page);
+                    }
+                    let name = d.trim().trim_start_matches('/').trim_matches(['(', ')']);
+                    return LinkTarget::NamedUnresolved(name.to_string());
+                }
+                return LinkTarget::Unresolved("GoTo action without /D".into());
+            }
+            "URI" => {
+                return match top_string(&action, "URI") {
+                    Some(uri) => LinkTarget::Uri(uri),
+                    None => LinkTarget::Unresolved("URI action without /URI".into()),
+                };
+            }
+            "GoToR" | "GoToE" => {
+                let file = top_string(&action, "F")
+                    .or_else(|| {
+                        top_subdict(&action, "F", objects)
+                            .and_then(|f| dict_string(&f, "F").or_else(|| dict_string(&f, "UF")))
+                    })
+                    .unwrap_or_else(|| "(unnamed file)".into());
+                let destination = top_first_value(&action, "D")
+                    .map(|d| d.trim().trim_matches(['[', ']']).trim().to_string())
+                    .unwrap_or_else(|| "first page".into());
+                return LinkTarget::Remote { file, destination };
+            }
+            "" => return LinkTarget::Unresolved("action without /S".into()),
+            other => return LinkTarget::Action(other.to_string()),
+        }
+    }
+    if let Some(dest) = top_first_value(dict, "Dest") {
+        if let Some(page) = dest_value_page(&dest, page_index, named) {
+            return LinkTarget::Page(page);
+        }
+        let name = dest.trim().trim_start_matches('/').trim_matches(['(', ')']);
+        return LinkTarget::NamedUnresolved(name.to_string());
+    }
+    LinkTarget::Unresolved("no /Dest and no /A".into())
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Text of the first `<tag ...>text</tag>` (or its first
+/// `rdf:li` child for Alt/Seq/Bag containers).
+fn xmp_element(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let at = xml.find(&open)?;
+    let after = &xml[at + open.len()..];
+    let gt = after.find('>')?;
+    if after[..gt].ends_with('/') {
+        return None;
+    }
+    let body = &after[gt + 1..];
+    let close = format!("</{tag}>");
+    let end = body.find(&close)?;
+    let inner = &body[..end];
+    if let Some(li) = inner.find("<rdf:li") {
+        let li_after = &inner[li..];
+        let li_gt = li_after.find('>')?;
+        let li_body = &li_after[li_gt + 1..];
+        let li_end = li_body.find("</rdf:li>")?;
+        let text = xml_unescape(li_body[..li_end].trim());
+        return (!text.is_empty()).then_some(text);
+    }
+    let text = xml_unescape(inner.trim());
+    (!text.is_empty() && !text.contains('<')).then_some(text)
+}
+
+fn xmp_list(xml: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}");
+    let Some(at) = xml.find(&open) else {
+        return Vec::new();
+    };
+    let after = &xml[at..];
+    let close = format!("</{tag}>");
+    let Some(end) = after.find(&close) else {
+        return Vec::new();
+    };
+    let inner = &after[..end];
+    let mut out = Vec::new();
+    let mut rest = inner;
+    while let Some(li) = rest.find("<rdf:li") {
+        let li_after = &rest[li..];
+        let Some(gt) = li_after.find('>') else { break };
+        let body = &li_after[gt + 1..];
+        let Some(li_end) = body.find("</rdf:li>") else {
+            break;
+        };
+        let text = xml_unescape(body[..li_end].trim());
+        if !text.is_empty() {
+            out.push(text);
+        }
+        rest = &body[li_end + 9..];
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
+}
+
+/// Catalog `/Metadata` XMP packet, decoded (FlateDecode or
+/// raw) and capped; a packet that does not decode or parse
+/// yields `None`, never fabricated fields.
+fn xmp_metadata(catalog: &str, objects: &HashMap<u32, Object>) -> Option<XmpMetadata> {
+    let num = top_ref(catalog, "Metadata")?;
+    let obj = objects.get(&num)?;
+    let raw = obj.stream.as_ref()?;
+    let bytes = decode_stream_strict_capped(&obj.dict, raw, 4 * 1024 * 1024).ok()?;
+    let xml = String::from_utf8_lossy(&bytes);
+    if !xml.contains("xmpmeta") && !xml.contains("RDF") {
+        return None;
+    }
+    let cap = |s: Option<String>| s.map(|v| v.chars().take(4096).collect());
+    let xmp = XmpMetadata {
+        title: cap(xmp_element(&xml, "dc:title")),
+        creators: xmp_list(&xml, "dc:creator"),
+        description: cap(xmp_element(&xml, "dc:description")),
+        keywords: cap(xmp_element(&xml, "pdf:Keywords")),
+        producer: cap(xmp_element(&xml, "pdf:Producer")),
+        create_date: cap(xmp_element(&xml, "xmp:CreateDate")),
+        modify_date: cap(xmp_element(&xml, "xmp:ModifyDate")),
+        metadata_date: cap(xmp_element(&xml, "xmp:MetadataDate")),
+    };
+    (!xmp.is_empty()).then_some(xmp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sample::sample_pdf;
+
+    #[test]
+    fn page_label_styles_and_lookup() {
+        let ranges = vec![
+            PageLabelRange {
+                start_page: 0,
+                style: Some(PageLabelStyle::RomanLower),
+                prefix: String::new(),
+                start_number: 1,
+            },
+            PageLabelRange {
+                start_page: 2,
+                style: Some(PageLabelStyle::Decimal),
+                prefix: "A-".into(),
+                start_number: 1,
+            },
+            PageLabelRange {
+                start_page: 4,
+                style: None,
+                prefix: "Plate ".into(),
+                start_number: 1,
+            },
+            PageLabelRange {
+                start_page: 5,
+                style: Some(PageLabelStyle::AlphaUpper),
+                prefix: String::new(),
+                start_number: 27,
+            },
+        ];
+        let labels = page_labels(&ranges, 7);
+        assert_eq!(labels, ["i", "ii", "A-1", "A-2", "Plate ", "AA", "BB"]);
+        assert_eq!(page_for_label(&labels, "II"), Some(1));
+        assert_eq!(page_for_label(&labels, "a-2"), Some(3));
+        assert_eq!(page_for_label(&labels, "nope"), None);
+        assert_eq!(page_labels(&[], 3), ["1", "2", "3"]);
+        assert_eq!(roman(1994), "MCMXCIV");
+    }
+
+    #[test]
+    fn links_sample_labels_dests_links_properties() {
+        let scan = scan(&crate::sample::links_sample_pdf());
+        assert!(scan.complete, "{:?}", scan.error);
+        assert_eq!(
+            page_labels(&scan.page_label_ranges, 4),
+            ["i", "ii", "1", "2"]
+        );
+        assert_eq!(
+            scan.named_destinations,
+            vec![
+                ("chapter-one".to_string(), Some(2)),
+                ("chapter-two".to_string(), Some(3)),
+                ("preface".to_string(), Some(1)),
+            ]
+        );
+        // Outline destinations written as names resolve.
+        let pages: Vec<Option<usize>> = scan.outline.iter().map(|o| o.page).collect();
+        assert_eq!(pages, [Some(1), Some(2)]);
+        assert_eq!(scan.links.len(), 5);
+        assert!(scan.links.iter().all(|l| l.page == 0));
+        assert_eq!(scan.links[0].target, LinkTarget::Page(2));
+        assert_eq!(
+            scan.links[0].contents.as_deref(),
+            Some("Jump to chapter one")
+        );
+        assert_eq!(
+            scan.links[1].target,
+            LinkTarget::Uri("https://crabbyfiles.com".into())
+        );
+        assert!(
+            matches!(&scan.links[2].target, LinkTarget::Remote { file, .. } if file == "companion.pdf")
+        );
+        assert_eq!(
+            scan.links[3].target,
+            LinkTarget::Action("JavaScript".into())
+        );
+        assert_eq!(
+            scan.links[4].target,
+            LinkTarget::NamedUnresolved("no-such-place".into())
+        );
+        let p = &scan.properties;
+        assert_eq!(
+            p.subject.as_deref(),
+            Some("Page labels, links and properties")
+        );
+        assert_eq!(p.producer.as_deref(), Some("crabby-pdf sample generator"));
+        assert_eq!(
+            p.creation_date.as_deref(),
+            Some("2026-12-17 21:00:00 -05:00")
+        );
+        assert_eq!(p.language.as_deref(), Some("en"));
+        assert_eq!(p.page_mode.as_deref(), Some("UseOutlines"));
+        let xmp = p.xmp.as_ref().expect("xmp packet parsed");
+        assert_eq!(xmp.title.as_deref(), Some("Crabby Navigation Sample"));
+        assert_eq!(xmp.creators, ["Crabby suite", "Leap-2 QA"]);
+        assert_eq!(
+            xmp.keywords.as_deref(),
+            Some("navigation; links; page labels")
+        );
+    }
+
+    #[test]
+    fn pdf_date_formatting_keeps_precision_and_verbatim_garbage() {
+        assert_eq!(format_pdf_date("D:20261217"), "2026-12-17");
+        assert_eq!(
+            format_pdf_date("D:20261217210000Z"),
+            "2026-12-17 21:00:00 UTC"
+        );
+        assert_eq!(format_pdf_date("not a date"), "not a date");
+        assert_eq!(format_pdf_date("D:2026"), "2026");
+    }
+
+    #[test]
+    fn libreoffice_producer_link_annotation_parses() {
+        // Real producer file: LibreOffice writes a /Link annot
+        // for the document hyperlink (see fixtures README).
+        let bytes = include_bytes!("../tests/fixtures/libreoffice-producer.pdf");
+        let scan = scan(bytes);
+        assert!(
+            scan.links
+                .iter()
+                .any(|l| matches!(l.target, LinkTarget::Uri(_))),
+            "expected a URI link, got {:?}",
+            scan.links.iter().map(|l| &l.target).collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn name_tree_truncated_inline_filespec_no_panic() {
