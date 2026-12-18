@@ -76,18 +76,39 @@ pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::
 /// Oversize is proven by reading cap+1 bytes, not by trusting
 /// metadata.
 pub(crate) fn read_bounded_text(path: &std::path::Path) -> Result<String, String> {
+    read_bounded_text_capped(path, MAX_TEXT_FILE_BYTES)
+}
+
+/// [`read_bounded_text`] with a caller-chosen cap, for sysfs/proc
+/// attribute files that are a few bytes on a real system: a
+/// planted fifo/huge attr under a probe root must refuse (the
+/// caller's existing unreadable-attr fallback), never hang the
+/// wizard probe or load whole.
+pub(crate) fn read_bounded_text_capped(path: &std::path::Path, cap: u64) -> Result<String, String> {
     use std::io::Read;
     let mut buf = Vec::new();
     open_regular_file(path)
-        .and_then(|f| f.take(MAX_TEXT_FILE_BYTES + 1).read_to_end(&mut buf))
+        .and_then(|f| f.take(cap + 1).read_to_end(&mut buf))
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    if buf.len() as u64 > MAX_TEXT_FILE_BYTES {
+    if buf.len() as u64 > cap {
         return Err(format!(
-            "{} is larger than {MAX_TEXT_FILE_BYTES} bytes; refusing",
+            "{} is larger than {cap} bytes; refusing",
             path.display()
         ));
     }
     String::from_utf8(buf).map_err(|_| format!("{} is not valid UTF-8", path.display()))
+}
+
+/// Directory entries capped during iteration, for probe roots
+/// (`/sys/block`, `/sys/bus/pci/devices`, `/dev/disk/by-*`, ...):
+/// a planted huge listing must not stall the probe or exhaust
+/// memory before the caller truncates. Real probe roots hold at
+/// most a few hundred entries.
+pub(crate) fn capped_dir_entries(path: &std::path::Path, cap: usize) -> Vec<std::fs::DirEntry> {
+    match std::fs::read_dir(path) {
+        Ok(rd) => rd.flatten().take(cap).collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 pub use configgen::{build_config_bundle, BootloaderKind, ConfigBundle, LocaleProfile};
@@ -102,7 +123,7 @@ pub use png::{encode_png_argb, encode_png_rgba};
 
 #[cfg(test)]
 mod bounded_read_tests {
-    use super::read_bounded_text;
+    use super::{capped_dir_entries, read_bounded_text, read_bounded_text_capped};
 
     #[test]
     fn bounded_text_refuses_oversized_and_non_regular() {
@@ -127,6 +148,34 @@ mod bounded_read_tests {
                 .success());
             assert!(read_bounded_text(&fifo).is_err());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capped_attr_read_and_listing_bounds() {
+        let dir = std::env::temp_dir().join(format!("crabby-capped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let attr = dir.join("vendor");
+        std::fs::write(&attr, "0x8086\n").unwrap();
+        assert_eq!(read_bounded_text_capped(&attr, 4096).unwrap(), "0x8086\n");
+        std::fs::write(&attr, vec![b'x'; 4097]).unwrap();
+        assert!(read_bounded_text_capped(&attr, 4096).is_err());
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo-attr");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert!(read_bounded_text_capped(&fifo, 4096).is_err());
+        }
+        for i in 0..10 {
+            std::fs::write(dir.join(format!("entry-{i}")), "x").unwrap();
+        }
+        assert_eq!(capped_dir_entries(&dir, 4).len(), 4);
+        assert!(capped_dir_entries(&dir.join("missing"), 4).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
