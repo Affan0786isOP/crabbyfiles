@@ -7,6 +7,29 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail Leap-1 (2026-12-17)
+- **Manifest/listing**: hand-written long description (owner
+  to confirm), .eml/mbox associations stay proposed with
+  nothing claimed by default, generated listing/website JSON
+  and `apps/mail/README.md`; Linux desktop MimeType aligned.
+- **i18n/CLI**: strict `--locale en|es|fr|de` (unsupported
+  tags error; env stays lenient) wired to GUI and headless
+  render, `--version`/`-V`; empty-state, compose and setup
+  button chrome localized en/es/fr/de (visible + a11y);
+  header/reading-pane geometry is locale-aware and wraps
+  instead of overlapping or clipping long labels (fr trio
+  in gallery, 1901 to 1904).
+- **Persistence**: a corrupt/unreadable mailbox is preserved
+  byte-identical (`.corrupt`, never overwriting an earlier
+  backup) before any fresh seed is saved, and left untouched
+  if the backup fails; saves are unique-temp, fsynced, 0600
+  on Unix.
+- **Agent verbs**: audit pins 21 `mail.*` verbs — sensitive
+  metadata/body reads out of `readonly`, all 12 mutations
+  confirmation-gated, queue behind its own opt-in,
+  send/permanent-delete/sync unavailable even under `*`
+  (`mail_registry` test). Catalog stays 392.
+
 ### Media/PDF hardening bundle (2026-12-17)
 - **Media**: subtitle NaN/inf/negative timestamps rejected
   (SRT/VTT/ASS, `total_cmp` sorts — hostile sidecar no longer
