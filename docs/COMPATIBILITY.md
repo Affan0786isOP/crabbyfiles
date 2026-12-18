@@ -217,8 +217,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   symlink/non-file refused); `profile list|resolve` are read-only
   and never create the file, `add-template` copies a template in
   under an optional new id/name, `remove` edits the store only.
-  Resolution prints provenance and launches nothing; wiring a
-  resolved profile into `run`/`open` is still owed.
+  Resolution prints provenance and launches nothing on its
+  own; `run`/`open --profile-store` apply the resolved
+  profile as described above.
 - **`.exe` association** (`association.rs`): decision function for
   double-clicking a Windows program — structural classification
   (a renamed text file is rejected), per-extension handler table
