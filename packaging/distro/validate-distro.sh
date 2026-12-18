@@ -253,6 +253,22 @@ for _id, bin_, name, _group, cats, comment, nodisp, generic, mime, kw, args, _pk
     # crabby-shell is hidden in the ISO (it is the session).
     assert (kv.get("NoDisplay") == "true") == (nodisp == "true" or bin_ == "crabby-shell"), bin_
     assert kv.get("MimeType", "") == mime, bin_
+    # Per-app icon parity with linux/install.sh: suite SVG (with the
+    # asset-name mapping) staged under the binary name and named in
+    # Icon=, else the shared crabbyfiles icon.
+    asset = {"crabby-devmgr": "crabby-device-manager",
+             "crabby-diskmgr": "crabby-disk-management",
+             "crabby-eventviewer": "crabby-event-viewer",
+             "crabby-wm": "crabby-window-management"}.get(bin_, bin_)
+    root = pathlib.Path(sys.argv[1]).resolve().parents[1]
+    if (root / "assets/icons/suite" / f"{asset}.svg").is_file():
+        assert kv["Icon"] == bin_, (bin_, kv.get("Icon"))
+        staged = (inc / "usr/share/icons/hicolor/scalable/apps"
+                  / f"{bin_}.svg")
+        assert staged.read_bytes() == (
+            root / "assets/icons/suite" / f"{asset}.svg").read_bytes(), bin_
+    else:
+        assert kv["Icon"] == "crabbyfiles", (bin_, kv.get("Icon"))
 skel = (inc / "etc/skel/.config/mimeapps.list").read_text()
 mirror = (inc / "usr/share/applications/mimeapps.list").read_text()
 assert skel == mirror, "system mimeapps.list must mirror skel"
@@ -439,7 +455,7 @@ python3 "$DISTRO/check-persistence.py" >/dev/null \
 python3 "$DISTRO/check-persistence.py" \
   "$DISTRO/fixtures/persistence/persistence.conf" >/dev/null \
   || err "persistence checker rejected the fixture home-only conf"
-for bad in root-union bind outside-home duplicate malformed empty traversal; do
+for bad in root-union bind outside-home duplicate malformed empty traversal mixed; do
   if python3 "$DISTRO/check-persistence.py" \
       "$DISTRO/fixtures/persistence/$bad.conf" >/dev/null 2>&1; then
     err "persistence checker accepted fixtures/persistence/$bad.conf"
@@ -453,7 +469,20 @@ sh "$PERSIST_SETUP" --plan | grep -q 'REFUSED' \
 if sh "$PERSIST_SETUP" --yes >/dev/null 2>&1; then
   err "persistence setup wrapper accepted --yes (must not exist)"
 fi
-echo "persistence: fixture conf ok, 7 bad fixtures rejected, setup refused (dry-run)"
+# Full-union scope: explicit flag accepts exactly '/ union',
+# rejects the home-only conf and the mixed conf.
+python3 "$DISTRO/check-persistence.py" --full-union \
+  "$DISTRO/fixtures/persistence/root-union.conf" >/dev/null \
+  || err "full-union checker rejected '/ union'"
+if python3 "$DISTRO/check-persistence.py" --full-union \
+    "$DISTRO/fixtures/persistence/persistence.conf" >/dev/null 2>&1; then
+  err "full-union checker accepted the home-only conf"
+fi
+if python3 "$DISTRO/check-persistence.py" --full-union \
+    "$DISTRO/fixtures/persistence/mixed.conf" >/dev/null 2>&1; then
+  err "full-union checker accepted the mixed conf"
+fi
+echo "persistence: fixture conf ok, 8 bad fixtures rejected, full-union scope gated, setup refused (dry-run)"
 
 # --- guest persistence probe (fixture home, no poweroff) ---
 # Exercises the exact script the QEMU harness drives in-guest:

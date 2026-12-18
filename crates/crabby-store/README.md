@@ -73,6 +73,26 @@ header for the honest scope).
   and symlinks are never deleted or followed. CLI exits nonzero
   when a current install needs attention.
 
+## Update scheduling (Leap-4)
+
+`src/schedule.rs` decides *when* an already-accepted update
+runs on this device (the channel layer decides whether it may
+be taken): manual/notify/download-only/auto-install modes,
+weekly maintenance windows in local wall-clock time (including
+windows wrapping past midnight, with next-opening lookup),
+metered-connection and low-battery deferral, download-only
+while the user is active, snooze, a per-session download byte
+cap that never starves the first security update, a security
+defer deadline after which window/metered/battery/snooze stops
+applying (disk space still gates), exponential retry backoff
+with stable per-app jitter, and a deterministic queue plan
+(security first, then oldest release) with byte/throughput
+estimates. The policy round-trips through a strict bounded
+text format for host persistence. It is a pure planner over
+caller-supplied clock/offset/conditions: it downloads and
+installs nothing, probes no OS state, and is not yet wired
+into the GUI, CLI or agent verbs.
+
 ## Agent API
 
 `src/agent.rs` is a semantic agent facade (suite pattern):

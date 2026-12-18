@@ -7,6 +7,6 @@ Comment=Disks, partitions and volumes
 Exec=crabby-diskmgr
 Icon=crabby-diskmgr
 Terminal=false
-Categories=System;
+Categories=System;Filesystem;Utility;
 Keywords=crabby;disk;partitions;volumes;storage;drives;format;
 StartupNotify=true

@@ -14,6 +14,7 @@
 
 use crate::library::Library;
 use crate::playlist::RecentlyPlayed;
+use crate::settings::MediaSettings;
 use crate::subtitles::SubtitleSelection;
 use crate::track::Track;
 
@@ -266,6 +267,15 @@ pub struct Player {
     /// Played track ids, oldest first; powers shuffle-aware previous.
     history: Vec<u64>,
     pub subtitles: SubtitleSelection,
+    /// Leap-3 settings (speed/crossfade/EQ/normalize/sleep/
+    /// subtitle prefs) — one validated object shared with the
+    /// Settings view, persistence and agent verbs.
+    pub settings: MediaSettings,
+    /// A-B loop points (secs) for the current track.
+    pub ab_loop: Option<(f64, f64)>,
+    /// Sleep timer remaining (secs of playing time); `None`
+    /// = off. Counts down only while Playing.
+    pub sleep_remaining_secs: Option<f64>,
     pub output: OutputBackend,
     rng: Rng,
 }
@@ -290,6 +300,9 @@ impl Player {
             muted: false,
             history: Vec::new(),
             subtitles: SubtitleSelection::off(),
+            settings: MediaSettings::default(),
+            ab_loop: None,
+            sleep_remaining_secs: None,
             output: OutputBackend::Stub(StubOutput::default()),
             rng: Rng::new(shuffle_seed),
         }
@@ -390,7 +403,9 @@ impl Player {
         // restored/paused track shows its CC selection (and cue
         // at the restored position) without pressing play.
         self.subtitles = match self.current(library) {
-            Some(track) => SubtitleSelection::auto(&track.subtitles, "en"),
+            Some(track) => {
+                SubtitleSelection::auto(&track.subtitles, &self.settings.subtitle_lang.clone())
+            }
             None => SubtitleSelection::off(),
         };
     }
@@ -456,9 +471,11 @@ impl Player {
         while let Some(id) = self.current_id() {
             if let Some(track) = library.get(id) {
                 self.position_secs = 0.0;
+                self.ab_loop = None;
                 self.state = PlaybackState::Playing;
                 self.output.start(track);
-                self.subtitles = SubtitleSelection::auto(&track.subtitles, "en");
+                self.subtitles =
+                    SubtitleSelection::auto(&track.subtitles, &self.settings.subtitle_lang.clone());
                 if self.history.last() != Some(&id) {
                     self.history.push(id);
                 }
@@ -600,6 +617,19 @@ impl Player {
         if self.state != PlaybackState::Playing {
             return false;
         }
+        // Sleep timer counts playing time; expiry pauses (the
+        // fade gain for the sink chain is dsp::sleep_fade_gain).
+        if let Some(remaining) = self.sleep_remaining_secs {
+            if dt_secs.is_finite() && dt_secs > 0.0 {
+                let left = remaining - dt_secs;
+                if left <= 0.0 {
+                    self.sleep_remaining_secs = None;
+                    self.pause();
+                    return true;
+                }
+                self.sleep_remaining_secs = Some(left);
+            }
+        }
         // Backend error (e.g. Opus not synthesized, device failure):
         // stop rather than churn through the queue.
         if self.output.error().is_some() {
@@ -621,7 +651,13 @@ impl Player {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return false;
         }
-        self.position_secs += dt_secs;
+        self.position_secs += dt_secs * f64::from(self.settings.playback_speed);
+        if let Some((a, b)) = self.ab_loop {
+            if self.position_secs >= b {
+                self.seek(library, a);
+                return false;
+            }
+        }
         let Some(duration) = self.current(library).and_then(|t| t.duration_secs) else {
             return false; // unknown duration: plays until user acts
         };
@@ -684,6 +720,54 @@ impl Player {
         self.muted = !self.muted;
         self.output
             .set_volume(if self.muted { 0.0 } else { self.volume });
+    }
+
+    /// Apply validated settings; arms/clears the sleep timer
+    /// from `sleep_timer_mins` and re-picks subtitles for the
+    /// current track under the new language preference.
+    pub fn apply_settings(&mut self, library: &Library, settings: MediaSettings) {
+        self.settings = settings.validated();
+        self.sleep_remaining_secs = if self.settings.sleep_timer_mins > 0 {
+            Some(f64::from(self.settings.sleep_timer_mins) * 60.0)
+        } else {
+            None
+        };
+        if let Some(track) = self.current(library) {
+            let lang = self.settings.subtitle_lang.clone();
+            self.subtitles = SubtitleSelection::auto(&track.subtitles, &lang);
+        }
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        self.settings.playback_speed = speed;
+        self.settings = self.settings.clone().validated();
+    }
+
+    /// Set/clear the A-B loop. Invalid ranges (non-finite,
+    /// b <= a) clear it and return false.
+    pub fn set_ab_loop(&mut self, a: Option<f64>, b: Option<f64>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) if a.is_finite() && b.is_finite() && a >= 0.0 && b > a => {
+                self.ab_loop = Some((a, b));
+                true
+            }
+            _ => {
+                self.ab_loop = None;
+                false
+            }
+        }
+    }
+
+    /// Effective sink volume: user volume x sleep fade.
+    pub fn effective_volume(&self) -> f32 {
+        if self.muted {
+            return 0.0;
+        }
+        let fade = self
+            .sleep_remaining_secs
+            .map(|r| crate::dsp::sleep_fade_gain(r, 10.0))
+            .unwrap_or(1.0);
+        self.volume * fade
     }
 
     /// 0.0..=1.0 progress, `None` when duration is unknown.
@@ -845,5 +929,31 @@ mod tests {
         assert_eq!(p.output.volume(), 0.0);
         p.toggle_mute();
         assert_eq!(p.output.volume(), 1.0);
+    }
+
+    #[test]
+    fn speed_ab_loop_and_sleep_timer() {
+        let (lib, ids) = library_with(&[100.0]);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(3);
+        p.play_queue(&lib, ids, 0, &mut recent, 0);
+        p.set_speed(2.0);
+        p.tick(&lib, 5.0, &mut recent, 5);
+        assert_eq!(p.position_secs, 10.0);
+        p.set_speed(f32::NAN);
+        assert_eq!(p.settings.playback_speed, 1.0);
+        assert!(p.set_ab_loop(Some(10.0), Some(12.0)));
+        p.seek(&lib, 11.5);
+        p.tick(&lib, 1.0, &mut recent, 6);
+        assert_eq!(p.position_secs, 10.0);
+        assert!(!p.set_ab_loop(Some(12.0), Some(10.0)));
+        assert_eq!(p.ab_loop, None);
+        let mut s = MediaSettings::default();
+        s.sleep_timer_mins = 1;
+        p.apply_settings(&lib, s);
+        assert_eq!(p.sleep_remaining_secs, Some(60.0));
+        p.tick(&lib, 61.0, &mut recent, 67);
+        assert_eq!(p.state, PlaybackState::Paused);
+        assert_eq!(p.sleep_remaining_secs, None);
     }
 }

@@ -321,11 +321,13 @@ impl App {
             );
             p.push_clip(body);
             let next_dir = self.columns.get(ci + 1).map(|c| &c.dir);
-            let first = (col.scroll / COL_ROW_H).floor().max(0.0) as usize;
-            let count = (body.height() / COL_ROW_H).ceil() as usize + 1;
-            for ri in first..(first + count).min(col.entries.len()) {
+            // Virtualized window (core viewport): O(visible) paint
+            // for huge columns, clamped scroll, overscan rows.
+            let window = Viewport::new(col.entries.len(), 1, COL_ROW_H, body.height())
+                .visible_window(col.scroll);
+            for ri in window.items.clone() {
                 let entry = &col.entries[ri];
-                let y = body.top() + ri as f32 * COL_ROW_H - col.scroll;
+                let y = body.top() + ri as f32 * COL_ROW_H - window.scroll;
                 let on_path = next_dir == Some(&entry.path);
                 let selected = is_current && self.tab_ref().selected.contains(&entry.path);
                 let row = Rect::new(
@@ -397,13 +399,13 @@ impl App {
                 }
             }
             p.pop_clip();
-            // Scrollbar
+            // Scrollbar (core viewport thumb geometry: minimum
+            // grabbable size even at 100k rows)
             let total = col.entries.len() as f32 * COL_ROW_H;
             if total > body.height() {
-                let thumb_h = (body.height() * body.height() / total).max(24.0);
-                let max_scroll = total - body.height();
-                let thumb_y = body.top()
-                    + (body.height() - thumb_h) * (col.scroll / max_scroll).clamp(0.0, 1.0);
+                let vp = Viewport::new(col.entries.len(), 1, COL_ROW_H, body.height());
+                let (thumb_h, thumb_off) = vp.scrollbar_thumb(col.scroll, body.height());
+                let thumb_y = body.top() + thumb_off;
                 p.rounded_rect(
                     Rect::new(rect.right() - 7.0, thumb_y, 4.0, thumb_h),
                     2.0,
@@ -615,9 +617,9 @@ impl App {
         for (ci, rect) in cols {
             if rect.contains(self.hover) {
                 let body_h = rect.height() - 30.0;
-                let max = (self.columns[ci].entries.len() as f32 * COL_ROW_H - body_h).max(0.0);
+                let vp = Viewport::new(self.columns[ci].entries.len(), 1, COL_ROW_H, body_h);
                 self.columns[ci].scroll =
-                    (self.columns[ci].scroll + delta_y * COL_ROW_H).clamp(0.0, max);
+                    vp.clamp_scroll(self.columns[ci].scroll + delta_y * COL_ROW_H);
                 return true;
             }
         }
@@ -632,12 +634,8 @@ impl App {
             };
             let body_h = (self.content_rect(w, h).height() - 30.0).max(COL_ROW_H);
             if let Some(col) = self.columns.last_mut() {
-                let y = anchor as f32 * COL_ROW_H;
-                if y < col.scroll {
-                    col.scroll = y;
-                } else if y + COL_ROW_H > col.scroll + body_h {
-                    col.scroll = y + COL_ROW_H - body_h;
-                }
+                let vp = Viewport::new(col.entries.len(), 1, COL_ROW_H, body_h);
+                col.scroll = vp.ensure_visible(col.scroll, anchor);
             }
         }
     }
@@ -880,53 +878,48 @@ impl App {
                 p.rounded_rect(tile, 10.0, t.surface_selected);
                 p.border(tile, 10.0, 2.0, t.accent);
             }
-            // Thumbnail (cached, decoded on a worker thread) or icon
-            // placeholder while the decode is in flight.
-            if !self.film_thumbs.borrow().contains_key(&e.path) {
-                let mut pending = self.thumb_pending.borrow_mut();
-                if pending.insert(e.path.clone()) {
-                    let _ = self.thumb_tx.send(ThumbJob::Film(e.clone()));
-                }
-            }
-            let thumbs = self.film_thumbs.borrow();
-            let thumb = thumbs.get(&e.path).and_then(|t| t.as_ref());
-            if let Some(img) = thumb {
-                let avail_w = tile.width() - 12.0;
-                let avail_h = 62.0;
-                let scale = (avail_w / img.width as f32)
-                    .min(avail_h / img.height as f32)
-                    .min(1.0);
-                let dw = img.width as f32 * scale;
-                let dh = img.height as f32 * scale;
-                Self::blit(
-                    p,
-                    img,
-                    tile.center().x - dw / 2.0,
-                    tile.top() + 6.0 + (avail_h - dh) / 2.0,
-                    dw,
-                    dh,
-                );
-            } else {
-                crate::icons::entry(
-                    p,
-                    Rect::new(tile.center().x - 21.0, tile.top() + 12.0, 42.0, 42.0),
-                    e.kind,
-                    e.is_dir,
-                    t,
-                );
-                if !e.is_dir && !e.extension.is_empty() {
-                    let label = format!(".{}", e.extension);
-                    let tw = text.width(&label, 10.5);
-                    text.draw(
+            // Thumbnail (LRU-cached, decoded on a worker thread,
+            // bounded pending queue) or icon placeholder while the
+            // decode is in flight / for non-images.
+            self.with_thumb(e, |thumb| {
+                if let Some(img) = thumb {
+                    let avail_w = tile.width() - 12.0;
+                    let avail_h = 62.0;
+                    let scale = (avail_w / img.width as f32)
+                        .min(avail_h / img.height as f32)
+                        .min(1.0);
+                    let dw = img.width as f32 * scale;
+                    let dh = img.height as f32 * scale;
+                    Self::blit(
                         p,
-                        &label,
-                        tile.center().x - tw / 2.0,
-                        tile.top() + 66.0,
-                        10.5,
-                        t.text_muted,
+                        img,
+                        tile.center().x - dw / 2.0,
+                        tile.top() + 6.0 + (avail_h - dh) / 2.0,
+                        dw,
+                        dh,
                     );
+                } else {
+                    crate::icons::entry(
+                        p,
+                        Rect::new(tile.center().x - 21.0, tile.top() + 12.0, 42.0, 42.0),
+                        e.kind,
+                        e.is_dir,
+                        t,
+                    );
+                    if !e.is_dir && !e.extension.is_empty() {
+                        let label = format!(".{}", e.extension);
+                        let tw = text.width(&label, 10.5);
+                        text.draw(
+                            p,
+                            &label,
+                            tile.center().x - tw / 2.0,
+                            tile.top() + 66.0,
+                            10.5,
+                            t.text_muted,
+                        );
+                    }
                 }
-            }
+            });
             let name = text.fit(&e.name, 11.0, tile.width() - 8.0);
             let tw = text.width(&name, 11.0);
             text.draw(

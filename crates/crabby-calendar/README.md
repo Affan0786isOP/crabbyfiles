@@ -179,3 +179,15 @@ create/update title/location/description fields are capped. Create never overwri
 import or invitation verb. Library facade only, not a network
 service or MCP endpoint, until a suite agent bus with caller
 authentication exists.
+
+
+## Leap-4 continued: VJOURNAL (2026-12-18)
+
+`src/journal.rs`: RFC 5545 journal entries — bounded
+parse/write in a VCALENDAR (DRAFT/FINAL/CANCELLED, multiple
+DESCRIPTION blocks, TZID preserved, categories, organizer/
+attendees/url/related-to, unknown properties and nested
+components preserved verbatim), publish/cancel lifecycle,
+date/search/category queries and writing streaks. Honest
+limits: library model only — no GUI surface, no CalDAV
+journal-collection wiring, no real-server proof yet.

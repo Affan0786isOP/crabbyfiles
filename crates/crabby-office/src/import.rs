@@ -2393,7 +2393,17 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     j += "_xlws.".len();
                 }
                 let implemented = [
-                    "XLOOKUP", "XMATCH", "MAXIFS", "MINIFS", "TEXTJOIN", "IFS", "IFNA",
+                    "XLOOKUP",
+                    "XMATCH",
+                    "MAXIFS",
+                    "MINIFS",
+                    "TEXTJOIN",
+                    "IFS",
+                    "IFNA",
+                    "ISOWEEKNUM",
+                    "DAYS",
+                    "NETWORKDAYS.INTL",
+                    "WORKDAY.INTL",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));

@@ -5,10 +5,11 @@
 //!                    [--step welcome|location|keyboard|partitions|
 //!                            users|summary|install|finished]
 //!                    [--render out.png]
-//!   crabby-installer --first-boot [--fb-step welcome|appearance|
+//!   crabby-installer --first-boot [--fb-step welcome|locale|appearance|
 //!                    defaults|privacy|updates|done] [--render out.png]
 //!   crabby-installer --dry-run-plan [--json]
 //!   crabby-installer --persistence-plan
+//!   crabby-installer --persistence-status   (read-only status probe)
 //!   crabby-installer --check-persistence [persistence.conf]
 //!   crabby-installer --first-boot-plan
 //!   crabby-installer --config-bundle
@@ -37,7 +38,9 @@ use crabby_installer::model::{
     derive_username, password_strength, InstallerState, PartitionMode, Progress, RootFs, Step,
     KEYBOARDS, LANGUAGES, TIMEZONES,
 };
-use crabby_installer::persistence::{check_conf, Encryption, PersistencePlan, TEMPLATE_CONF};
+use crabby_installer::persistence::{
+    check_conf, status_from_facts, Encryption, PersistencePlan, TEMPLATE_CONF,
+};
 use crabby_installer::{encode_png_argb, UpdateChannel};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -235,6 +238,9 @@ impl App {
             "fb:recent" => self.fb.recent_files = !self.fb.recent_files,
             "fb:clipboard" => self.fb.clipboard_history = !self.fb.clipboard_history,
             "fb:agent" => self.fb.agent_access = !self.fb.agent_access,
+            "fb:locale-language" => self.fb.cycle_locale("language"),
+            "fb:locale-keyboard" => self.fb.cycle_locale("keyboard"),
+            "fb:locale-timezone" => self.fb.cycle_locale("timezone"),
             "fb:updates-stable" => self.fb.updates = UpdateChannel::Stable,
             "fb:updates-manual" => self.fb.updates = UpdateChannel::Manual,
             _ => {
@@ -1725,7 +1731,7 @@ fn draw_firstboot(
             );
             for (i, line) in text
                 .wrap(
-                    "A few choices and you are done: appearance, default apps, privacy and updates. This runs once for your home folder; you can change everything later in Settings.",
+                    "A few choices and you are done: language and region, appearance, default apps, privacy and updates. This runs once for your home folder; you can change everything later in Settings.",
                     13.5,
                     cw - 180.0,
                     4,
@@ -1734,6 +1740,50 @@ fn draw_firstboot(
                 .enumerate()
             {
                 text.draw_center(p, line, card.center().x, y + 226.0 + i as f32 * 20.0, 13.5, pal.muted, false);
+            }
+        }
+        FirstBootStep::Locale => {
+            text.draw(
+                p,
+                "Saved to your user settings. System locale and keymap apply is not wired yet; tap a row to change it.",
+                x,
+                y + 6.0,
+                13.0,
+                pal.muted,
+            );
+            y += 52.0;
+            let rows: [(&str, String, &str); 3] = [
+                (
+                    "Language",
+                    app.fb.language_choice().0.to_string(),
+                    "fb:locale-language",
+                ),
+                (
+                    "Keyboard",
+                    app.fb.keyboard_choice().0.to_string(),
+                    "fb:locale-keyboard",
+                ),
+                (
+                    "Time zone",
+                    app.fb.timezone_choice().1.to_string(),
+                    "fb:locale-timezone",
+                ),
+            ];
+            for (label, detail, id) in rows {
+                let r = Rect::new(x, y, cw, 58.0);
+                row(
+                    text,
+                    p,
+                    r,
+                    label,
+                    &detail,
+                    false,
+                    pal,
+                    app.hover,
+                    &mut app.hits,
+                    id,
+                );
+                y += 72.0;
             }
         }
         FirstBootStep::Appearance => {
@@ -2010,6 +2060,7 @@ struct Args {
     dry_run_plan: bool,
     json: bool,
     persistence_plan: bool,
+    persistence_status: bool,
     check_persistence: Option<Option<String>>,
     first_boot_plan: bool,
     config_bundle: bool,
@@ -2037,6 +2088,7 @@ fn parse_args() -> Result<Args, String> {
         dry_run_plan: false,
         json: false,
         persistence_plan: false,
+        persistence_status: false,
         check_persistence: None,
         first_boot_plan: false,
         config_bundle: false,
@@ -2062,6 +2114,7 @@ fn parse_args() -> Result<Args, String> {
             "--dry-run-plan" => a.dry_run_plan = true,
             "--json" => a.json = true,
             "--persistence-plan" => a.persistence_plan = true,
+            "--persistence-status" => a.persistence_status = true,
             "--first-boot-plan" => a.first_boot_plan = true,
             "--config-bundle" | "--bootloader-config" => a.config_bundle = true,
             "--install-manifest" => a.install_manifest = true,
@@ -2317,7 +2370,11 @@ fn main() {
             plan.size_gib,
             plan.encryption.label()
         );
+        println!("scope: {}", plan.scope.label());
         println!("persistence.conf: {:?}", plan.persistence_conf().trim());
+        for step in plan.luks_dry_run_steps() {
+            println!("  luks dry-run: {step}");
+        }
         println!("persistent boot params: {}", plan.boot_params());
         println!(
             "default boot params:    {}",
@@ -2327,6 +2384,19 @@ fn main() {
             println!("  {}. {step}", i + 1);
         }
         println!("execute: {}", plan.execute_real().unwrap_err());
+        return;
+    }
+    if args.persistence_status {
+        // Read-only probe: cmdline + mounts + label presence.
+        // Never mounts, unlocks or writes anything.
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let label_present =
+            std::path::Path::new("/dev/disk/by-label/persistence").exists();
+        println!(
+            "{}",
+            status_from_facts(&cmdline, &mounts, label_present).render()
+        );
         return;
     }
     if let Some(file) = &args.check_persistence {

@@ -212,9 +212,15 @@ pub use lock::{
     JOB_LOCK_NAME, LEGACY_DAEMON_LOCK_NAME,
 };
 pub mod planning;
+pub mod timeline;
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
     CatchUpPolicy, DueAssessment, DueState, GfsDecision, GfsPolicy,
+};
+pub use timeline::{
+    ChainHealth, Churn, ChurnEntry, ChurnKind, DeletedFile, FileVersion, QuotaForecast,
+    SnapshotGrowth, Timeline, TimelineRestoreAction, TimelineRestoreKind, TimelineRestorePlan,
+    MAX_TIMELINE_RESULTS, MAX_TIMELINE_SNAPSHOTS,
 };
 
 pub const MANIFEST_VERSION: u32 = 1;

@@ -7,6 +7,6 @@ Comment=Standard, scientific and programmer modes
 Exec=crabby-calculator
 Icon=crabby-calculator
 Terminal=false
-Categories=Utility;
+Categories=Utility;Calculator;
 Keywords=crabby;math;arithmetic;convert;units;scientific;programmer;
 StartupNotify=true
