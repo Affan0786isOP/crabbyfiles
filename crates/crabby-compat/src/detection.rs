@@ -165,6 +165,54 @@ fn is_executable_file(p: &Path) -> bool {
     }
 }
 
+/// Refuse a directory path whose existing components include a
+/// symlink or a non-directory. Socket binds and config writes
+/// below such a path would land in the link target, not where
+/// the spelled path says. macOS's canonical `/tmp`, `/var`,
+/// and `/etc` links to `/private/*` are exempt so temp-dir
+/// paths keep working there; the exemption is spelled-path
+/// only and the canonical target must match exactly.
+pub(crate) fn refuse_symlinked_dir_components(dir: &Path, what: &str) -> Result<(), String> {
+    for component in dir.ancestors() {
+        if component.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(component) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let canonical_ok = matches!(component.to_str(), Some("/tmp" | "/var" | "/etc"))
+                    && std::fs::canonicalize(component)
+                        .map(|c| c == Path::new("/private").join(component.file_name().unwrap()))
+                        .unwrap_or(false);
+                if !canonical_ok {
+                    return Err(format!(
+                        "{what} {} passes through symlinked component {}; refusing",
+                        dir.display(),
+                        component.display()
+                    ));
+                }
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!(
+                    "{what} {} passes through non-directory {}; refusing",
+                    dir.display(),
+                    component.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "{what} {} does not exist; create it first",
+                    component.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!("cannot inspect {}: {e}", component.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn child_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = match std::fs::read_dir(dir) {
         Ok(rd) => rd

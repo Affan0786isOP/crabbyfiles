@@ -314,7 +314,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   `guest-agent check <capture.bin>` CLI). The host-side
   transport now exists (`guest_transport.rs`,
   `guest-agent serve <socket-path>`): a 0600 Unix socket,
-  existing path refused, frame length refused from the
+  existing path and symlinked parent components refused
+  (same plain-parent guard on the virtiofsd socket and the
+  Looking Glass config dirs/temp path), frame length refused from the
   header before allocation, every frame session-validated,
   one best-effort `Error` frame on violation, message cap,
   socket removed on exit — proven against a fake guest over
