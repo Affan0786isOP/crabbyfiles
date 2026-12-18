@@ -9,6 +9,11 @@
 //!
 //! Honesty: extension rows are stored preferences until a backend
 //! applies them — their descriptions say so, every write is
+//! confirmation-gated; devices button rows are the exception:
+//! confirming runs the allowlisted device backend executor
+//! (bluetoothctl scan, CUPS/SANE discovery, v4l2 probe, udisks
+//! eject) and reports its parsed outcome instead of storing a
+//! "requested" override. Every other write is
 //! confirmation-gated by the shell, and confirmed writes persist
 //! as `ext.<module>.<row-id>` overrides in the shared settings
 //! file via the merge-save in [`crate::settings`], never by
@@ -1462,6 +1467,83 @@ fn apply_dispatched_write(
 
 // ---------- confirmation-gated writes ----------
 
+/// Map a devices button row to its backend effect, resolving
+/// the target device from the live snapshot. `None` for rows
+/// that are not executable device actions.
+fn device_effect_for(row: &Row) -> Option<settings_devices::Effect> {
+    let native = row.id.strip_prefix("ext.devices.")?;
+    let snap = settings_devices::snapshot();
+    let first_id = |devices: &[settings_devices::Device]| {
+        devices
+            .first()
+            .map(|d| d.id.clone())
+            .unwrap_or_else(|| "default".into())
+    };
+    match native {
+        "bluetooth.scan" => {
+            Some(settings_devices::Effect::RequestBluetoothScan { timeout_secs: 10 })
+        }
+        "printers.add" => Some(settings_devices::Effect::CupsAddPrinter),
+        "scanners.scan" => Some(settings_devices::Effect::SaneScan {
+            id: first_id(&snap.scanners),
+        }),
+        "cameras.preview" => Some(settings_devices::Effect::CameraPreview {
+            id: first_id(&snap.cameras),
+        }),
+        "pens.calibrate" => Some(settings_devices::Effect::PenCalibrate {
+            id: first_id(&snap.pens),
+        }),
+        "usb.eject" => {
+            let target = snap
+                .usb_devices
+                .iter()
+                .find(|d| d.kind == settings_devices::DeviceKind::Storage)
+                .or_else(|| snap.usb_devices.first())
+                .map(|d| d.id.clone())
+                .unwrap_or_else(|| "default".into());
+            Some(settings_devices::Effect::EjectUsb { id: target })
+        }
+        _ => None,
+    }
+}
+
+/// Execute a confirmed devices button through the backend
+/// executor and report its honest outcome. Scan output lands
+/// in ~/Pictures with a timestamped name (created on demand
+/// only when a SANE device actually scans).
+fn apply_device_button(row: &Row) -> Option<Result<String, String>> {
+    let effect = device_effect_for(row)?;
+    let timeout = match &effect {
+        settings_devices::Effect::RequestBluetoothScan { timeout_secs } => {
+            std::time::Duration::from_secs(u64::from(*timeout_secs) + 5)
+        }
+        settings_devices::Effect::SaneScan { .. } => std::time::Duration::from_secs(60),
+        _ => std::time::Duration::from_secs(15),
+    };
+    let runner = crate::settings_backends::SystemRunner { timeout };
+    let pictures = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join("Pictures"))
+        .unwrap_or_else(|| std::path::PathBuf::from("Pictures"));
+    let scan_output = pictures.join(format!(
+        "crabby-scan-{}.png",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    ));
+    if matches!(effect, settings_devices::Effect::SaneScan { .. }) {
+        let _ = std::fs::create_dir_all(&pictures);
+    }
+    let outcome = settings_devices::execute_effect(
+        &effect,
+        &runner,
+        std::path::Path::new("/sys"),
+        Some(&scan_output),
+    );
+    let _ = crate::settings_bundle::record_history(&row.id, &outcome.message);
+    Some(Ok(format!("{}: {}", row.label, outcome.message)))
+}
+
 /// Every extension write confirms first: these are stored
 /// preferences, and the dialog says exactly that.
 pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
@@ -1477,6 +1559,13 @@ pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
                 "This changes the shared {core_id} setting and applies it through the core backend, exactly like the core Settings row."
             ),
             "Apply",
+        ),
+        None if device_effect_for(row).is_some() => (
+            format!(
+                "This runs the device backend for {} now (allowlisted unprivileged tool: bluetoothctl / CUPS / SANE / v4l2-ctl / libinput / udisksctl) and reports what it actually did. Nothing is stored as a preference.",
+                row.label
+            ),
+            "Run",
         ),
         None if applet_module_of(&row.id)
             .map(settings_applet_backends::has_backend)
@@ -1537,6 +1626,11 @@ pub fn apply_write(
 ) -> Result<String, String> {
     if let Some(core_id) = core_dispatch_target(&row.id) {
         return apply_dispatched_write(row, core_id, action, choice_value);
+    }
+    if action == Action::Press {
+        if let Some(result) = apply_device_button(row) {
+            return result;
+        }
     }
     let value = match (&row.kind, action) {
         (RowKind::Toggle { on, locked }, Action::Toggle) => {
@@ -1608,6 +1702,30 @@ pub fn apply_write(
                 },
             );
         }
+    }
+    if row.id == "ext.devices.bluetooth.discoverable" {
+        // Real backend: bluetoothctl discoverable on/off.
+        let on = value == "on";
+        let runner = crate::settings_backends::SystemRunner {
+            timeout: std::time::Duration::from_secs(10),
+        };
+        use crate::settings_backends::CommandRunner as _;
+        let argv: Vec<String> = vec![
+            "bluetoothctl".into(),
+            "discoverable".into(),
+            if on { "on".into() } else { "off".into() },
+        ];
+        let suffix = match runner.run(&argv) {
+            Ok(out) if out.success && !out.stdout.contains("Failed") => {
+                " (applied via bluetoothctl)".to_string()
+            }
+            Ok(out) => format!(
+                " (stored; bluetoothctl did not confirm: {})",
+                out.stdout.trim().lines().last().unwrap_or("no output")
+            ),
+            Err(e) => format!(" (stored; bluetoothctl unavailable: {e})"),
+        };
+        return Ok(format!("{} stored as {value}{suffix}", row.label));
     }
     Ok(format!(
         "{} stored as {value} (no backend applies it yet)",

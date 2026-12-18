@@ -9,9 +9,12 @@
 //!
 //! Honest limits: suite apps/settings/system-actions are
 //! catalogs and OS installed apps are enumerated read-only
-//! (`installed_apps`: .desktop/.app/Start Menu, never executed);
-//! executing any of them explains the missing shell hookup
-//! instead of pretending, files are a bounded live scan of a home subset
+//! (`installed_apps`: .desktop/.app/Start Menu); executing any
+//! of them returns a validated `agent::HostPlan` that the
+//! overlay host spawns/opens (sibling/PATH program, gio launch,
+//! xdg-open, crabby-shell settings page, loginctl/systemctl
+//! system actions) and reports honestly when no program is
+//! installed, files are a bounded live scan of a home subset
 //! by default or the persistent CrabbyFiles index with
 //! operator/content search when opted in (`file_search`,
 //! `--index`/`--index-cache`; synchronous at open), index
@@ -42,8 +45,8 @@ pub mod smart_folder;
 pub mod unit_convert;
 
 pub use agent::{
-    ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,
-    FederationView, ForgetPlanView, IndexMaintenanceView, ResultView, RootPlanView,
+    host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,
+    FederationView, ForgetPlanView, HostPlan, IndexMaintenanceView, ResultView, RootPlanView,
     SmartFolderMatchView, SmartFolderView,
 };
 pub use explain::{
