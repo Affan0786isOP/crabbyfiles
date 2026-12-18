@@ -950,6 +950,12 @@ impl Shell {
                 Ok(s) => s,
                 Err(e) => format!("Could not store setting: {e}"),
             };
+            if settings_registry::core_dispatch_target(&row.id).is_some() {
+                self.settings = Settings::load();
+                self.theme = theme_for(&self.settings.theme);
+                self.settings.publish_density();
+                self.snapshot = settings::snapshot();
+            }
             return;
         }
         if let Some(cat) = pending.reset_category {
@@ -5022,14 +5028,34 @@ fn settings_rows(shell: &Shell) -> Vec<settings::Row> {
         rows.extend(settings_registry::category_rows(shell.category));
         rows
     } else {
-        settings_search_hits(shell)
-            .into_iter()
-            .map(|hit| {
-                let mut row = hit.row;
-                row.desc = format!("{} - {}", hit.category.label(), row.desc);
-                row
-            })
-            .collect()
+        // Core pages first: searching "firewall" or "sistema"
+        // lands on the page (with its honest backend status),
+        // then ranked row hits below it.
+        let mut rows: Vec<settings::Row> =
+            crabby_shell::settings_core::search_pages(&shell.settings_query)
+                .into_iter()
+                .take(6)
+                .map(|page| settings::Row {
+                    id: format!("page.{}", page.id),
+                    label: page.title.to_string(),
+                    desc: format!(
+                        "{} - {}",
+                        page.bundle
+                            .label_lang(Lang::from_id(&shell.settings.language)),
+                        page.status.label()
+                    ),
+                    kind: settings::RowKind::Button {
+                        label: "Open".into(),
+                        danger: false,
+                    },
+                })
+                .collect();
+        rows.extend(settings_search_hits(shell).into_iter().map(|hit| {
+            let mut row = hit.row;
+            row.desc = format!("{} - {}", hit.category.label(), row.desc);
+            row
+        }));
+        rows
     }
 }
 
@@ -6381,6 +6407,15 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 if !rr.contains(pt) || row.id.ends_with(".__header") {
                     continue;
                 }
+                if let Some(page_id) = row.id.strip_prefix("page.") {
+                    if let Some(page) =
+                        crabby_shell::settings_core::page_by_id(page_id)
+                    {
+                        let link = crabby_shell::settings_core::deep_link(page);
+                        shell.open_settings_link(&link);
+                    }
+                    return;
+                }
                 // A search hit deep-links to its category and row.
                 if searching {
                     if let Some(hit) = settings_search_hits(shell)
@@ -6802,18 +6837,42 @@ fn settings_cli(args: &[String]) -> i32 {
             }
         },
         Some("pages") => {
-            for page in settings_registry::PAGES {
+            // The 42 core pages (settings_core catalog) with
+            // honest backend status; `--ext` lists the 19
+            // registered extension modules instead.
+            if args.get(1).copied() == Some("--ext") {
+                for page in settings_registry::PAGES {
+                    println!(
+                        "{}\t{}\t{}\t{} rows\tsettings://{}/ext.{}",
+                        page.module,
+                        page.title,
+                        page.category.label(),
+                        settings_registry::module_rows(page).len(),
+                        page.category.label().to_ascii_lowercase().replace(' ', "-"),
+                        page.module
+                    );
+                }
+                return 0;
+            }
+            let problems = crabby_shell::settings_core::audit_catalog();
+            for page in crabby_shell::settings_core::CORE_PAGES {
                 println!(
-                    "{}\t{}\t{}\t{} rows\tsettings://{}/ext.{}",
-                    page.module,
+                    "{}\t{}\t{}\t{}\t{}",
+                    page.id,
+                    page.bundle.label(),
                     page.title,
-                    page.category.label(),
-                    settings_registry::module_rows(page).len(),
-                    page.category.label().to_ascii_lowercase().replace(' ', "-"),
-                    page.module
+                    page.status.label(),
+                    crabby_shell::settings_core::deep_link(page)
                 );
             }
-            0
+            if problems.is_empty() {
+                0
+            } else {
+                for problem in &problems {
+                    eprintln!("catalog problem: {problem}");
+                }
+                1
+            }
         }
         Some("search") => match args.get(1) {
             Some(query) => {
