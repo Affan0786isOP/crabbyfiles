@@ -2438,6 +2438,11 @@ pub struct SuiteHostOptions {
     /// registers those adapters unwired (`*.status` is
     /// `not_available`, never fabricated).
     pub auth_status: Option<crate::auth_status::SharedAuthStatusProvider>,
+    /// Host opt-in: let `search.query` enumerate the OS
+    /// installed-apps inventory. Default off (software-list
+    /// disclosure); file search is always scoped to the
+    /// policy roots regardless.
+    pub allow_search_installed_apps: bool,
     pub now_unix: i64,
 }
 
@@ -2449,6 +2454,13 @@ pub fn register_suite(
     registry: &mut crate::bus::Registry,
     options: SuiteHostOptions,
 ) -> Result<(), BusError> {
+    // Derive the search scope before the policy moves into
+    // the files facade: search sees exactly the granted roots.
+    let search_scope = crate::shell_apps::SearchScope::from_policy(
+        &options.policy,
+        options.allow_search_installed_apps,
+        options.now_unix,
+    );
     registry.register(Box::new(FilesApp::new(
         &options.actor,
         options.policy,
@@ -2477,7 +2489,7 @@ pub fn register_suite(
     registry.register(Box::new(OfficeApp::demo()));
     crate::ttev::register_ttev(registry, &ttev);
     crate::apps_p1::register_p1(registry, &options.p1);
-    crate::shell_apps::register_shell_suite(registry, &options.actor);
+    crate::shell_apps::register_shell_suite(registry, &options.actor, &search_scope);
     match options.auth_status {
         Some(provider) => crate::auth_status::register_auth_status(registry, provider),
         None => crate::auth_status::register_auth_status_unavailable(registry),

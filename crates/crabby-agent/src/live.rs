@@ -198,6 +198,13 @@ pub fn register_live_suite(
 ) -> Result<LiveReport, BusError> {
     let mut report = LiveReport::default();
 
+    // Search scope from the same policy, before it moves into
+    // the files facade (see apps::register_suite).
+    let search_scope = crate::shell_apps::SearchScope::from_policy(
+        &options.policy,
+        options.allow_search_installed_apps,
+        options.now_unix,
+    );
     registry.register(Box::new(FilesApp::new(
         &options.actor,
         options.policy,
@@ -443,7 +450,7 @@ pub fn register_live_suite(
         &p1.store_channel,
     )));
 
-    crate::shell_apps::register_shell_suite_live(registry, &options.actor);
+    crate::shell_apps::register_shell_suite_live(registry, &options.actor, &search_scope);
     // Auth/login/lock status facades (read-only; credential and
     // unlock verbs are never grantable). No host provider is
     // wired into the live host yet, so status is honestly

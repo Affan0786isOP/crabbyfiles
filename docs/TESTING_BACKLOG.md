@@ -717,6 +717,23 @@ app, the testing still owed before the app can be called done.
 - [ ] Performance/RAM on real hardware (VM/CI numbers are not
       real-hardware proof)
 
+## Leap 4 shared/agent/search/security (2026-12-17, chief)
+
+- [ ] End gate: crabby-search + crabby-agent + crabby-security
+      test suites (new: installed-apps parsers/scan, file-scan
+      sensitive/symlink/deny exclusion, search quota/expiry,
+      bus search host-scoping + readonly denial, security grant
+      expiry) — compile-checked only at landing, not run
+- [ ] Real Windows Start Menu + macOS /Applications enumeration
+      proof on hardware (Linux .desktop path is unit-tested;
+      .lnk/.url name-only, binary Info.plist fallback)
+- [ ] Search overlay Light/Dark/Glass screenshot trio with the
+      Installed apps provider strip/results; gallery recount
+- [ ] Agent adversarial pass: search.query under readonly/*/
+      explicit grants, --allow-search-installed-apps on/off,
+      Deny-root carve-out inside a granted root, expired
+      security scope through the bus
+
 ## Device Manager bundle (2026-12-17)
 - [ ] Real Bluetooth adapter + driver-version sysfs proof on
       hardware with hci devices (VM may expose none)

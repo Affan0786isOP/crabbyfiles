@@ -12,8 +12,21 @@
 //!   `can_read_clipboard`; sensitive-looking entries stay
 //!   masked even then unless `can_read_sensitive`.
 //! - Library facade only, not a network endpoint.
+//! - Session bounds: a shared `SessionQuota` (request/mutation
+//!   caps + grant expiry, `crabby-agent-types`) is enforced on
+//!   query/execute/undo, query text and result limits are
+//!   capped, and the in-memory audit ring is bounded — a
+//!   runaway caller cannot loop or grow state without limit.
+
+use crabby_agent_types::SessionQuota;
 
 use crate::model::{Category, Engine, ItemAction, ScoredItem, SourceStatus};
+
+/// Bounds enforced regardless of host configuration.
+pub const MAX_QUERY_CHARS: usize = 512;
+pub const MAX_QUERY_LIMIT: usize = 100;
+pub const MAX_EXECUTE_ID_CHARS: usize = 1_024;
+pub const MAX_AUDIT_ENTRIES: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -90,6 +103,9 @@ enum Undo {
 pub struct AgentApi {
     pub engine: Engine,
     pub permissions: AgentPermissions,
+    quota: SessionQuota,
+    requests_done: u64,
+    mutations_done: u64,
     audit: Vec<AuditEntry>,
     undo_stack: Vec<Undo>,
 }
@@ -99,12 +115,45 @@ impl AgentApi {
         Self {
             engine,
             permissions,
+            quota: SessionQuota::default(),
+            requests_done: 0,
+            mutations_done: 0,
             audit: Vec::new(),
             undo_stack: Vec::new(),
         }
     }
 
+    /// Tighten (or, with `SessionQuota::unlimited`, explicitly
+    /// lift) the session caps. Host-only: an agent argument can
+    /// never reach this.
+    pub fn with_quota(mut self, quota: SessionQuota) -> Self {
+        self.quota = quota;
+        self
+    }
+
+    pub fn quota(&self) -> SessionQuota {
+        self.quota
+    }
+
+    /// Charge one request against the quota. Refusals still
+    /// charge a request (probing the cap is not free), matching
+    /// the core file facade.
+    fn charge(&mut self, mutating: bool, now: i64) -> Result<(), String> {
+        let verdict = self
+            .quota
+            .check(self.requests_done, self.mutations_done, mutating, now);
+        self.requests_done = self.requests_done.saturating_add(1);
+        if mutating && verdict.is_ok() {
+            self.mutations_done = self.mutations_done.saturating_add(1);
+        }
+        verdict.map_err(|e| e.to_string())
+    }
+
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            // Bounded ring: oldest dropped, never unbounded growth.
+            self.audit.drain(..self.audit.len() - MAX_AUDIT_ENTRIES + 1);
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -139,18 +188,25 @@ impl AgentApi {
 
     /// Ranked query. Clipboard results are withheld entirely
     /// without `can_read_clipboard`.
-    pub fn query(&self, text: &str, limit: usize, now: i64) -> Result<Vec<ResultView>, String> {
+    pub fn query(&mut self, text: &str, limit: usize, now: i64) -> Result<Vec<ResultView>, String> {
+        self.charge(false, now)?;
         if !self.permissions.can_query {
             return Err("permission denied: agent may not query search".into());
         }
+        if text.chars().count() > MAX_QUERY_CHARS {
+            return Err(format!(
+                "invalid input: query exceeds {MAX_QUERY_CHARS} characters"
+            ));
+        }
+        let limit = limit.clamp(1, MAX_QUERY_LIMIT);
         Ok(self
             .engine
-            .search(text, None, limit.max(1) * 2, now)
+            .search(text, None, limit * 2, now)
             .iter()
             .filter(|r| {
                 self.permissions.can_read_clipboard || r.item.category != Category::Clipboard
             })
-            .take(limit.max(1))
+            .take(limit)
             .map(|r| self.view(r))
             .collect())
     }
@@ -209,6 +265,28 @@ impl AgentApi {
     /// every successful execute, including catalog items the
     /// user/agent intended to open.
     pub fn execute(&mut self, id: &str, confirmed: bool, now: i64) -> Result<Execution, String> {
+        if let Err(e) = self.charge(true, now) {
+            self.log(
+                now,
+                "execute",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if id.chars().count() > MAX_EXECUTE_ID_CHARS {
+            self.log(
+                now,
+                "execute",
+                "refused: id too long".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "invalid input: result id exceeds {MAX_EXECUTE_ID_CHARS} characters"
+            ));
+        }
         if !self.permissions.can_execute {
             self.log(
                 now,
@@ -331,6 +409,16 @@ impl AgentApi {
     }
 
     pub fn undo(&mut self, now: i64) -> Result<String, String> {
+        if let Err(e) = self.charge(true, now) {
+            self.log(
+                now,
+                "undo",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
         if !self.permissions.can_execute {
             self.log(
                 now,
@@ -419,6 +507,42 @@ mod tests {
         assert!(api.execute("actions:empty-trash", false, NOW).is_err());
         let exec = api.execute("actions:empty-trash", true, NOW).unwrap();
         assert!(!exec.wired); // confirmed, but still not wired
+    }
+
+    #[test]
+    fn quota_expiry_and_caps_are_enforced() {
+        let quota = SessionQuota {
+            max_requests: 3,
+            max_mutations: 1,
+            expires_at_unix: None,
+        };
+        let mut limited = api(AgentPermissions {
+            can_execute: true,
+            ..AgentPermissions::default()
+        })
+        .with_quota(quota);
+        assert!(limited.query("terminal", 5, NOW).is_ok());
+        assert!(limited.execute("apps:terminal", false, NOW).is_ok());
+        // Mutation cap: second execute refused and audited.
+        let err = limited.execute("apps:terminal", false, NOW).unwrap_err();
+        assert!(err.contains("quota"), "{err}");
+        // Request cap: 3 charged, the next query refuses.
+        let err = limited.query("terminal", 5, NOW).unwrap_err();
+        assert!(err.contains("quota"), "{err}");
+
+        let mut expired = api(AgentPermissions::default()).with_quota(SessionQuota {
+            expires_at_unix: Some(NOW),
+            ..SessionQuota::default()
+        });
+        let err = expired.query("terminal", 5, NOW).unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+
+        let mut capped = api(AgentPermissions::default());
+        let long = "x".repeat(MAX_QUERY_CHARS + 1);
+        assert!(capped.query(&long, 5, NOW).is_err());
+        // Limit is clamped, not an error and not unbounded.
+        let results = capped.query("", usize::MAX, NOW).unwrap();
+        assert!(results.len() <= MAX_QUERY_LIMIT);
     }
 
     #[test]

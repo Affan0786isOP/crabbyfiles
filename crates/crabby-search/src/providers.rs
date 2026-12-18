@@ -3,10 +3,12 @@
 //!
 //! - Files can be a **live scan** of a bounded home subset
 //!   (real names/sizes/mtimes) or a labelled demo fixture.
-//! - Apps/settings/actions are **catalogs**: the entries are
-//!   real Crabby suite destinations, but launching them needs
-//!   the shell integration that does not exist yet, so
-//!   executing explains that instead of pretending.
+//! - Suite apps/settings/actions are **catalogs**: the entries
+//!   are real Crabby suite destinations, but launching them
+//!   needs the shell integration that does not exist yet, so
+//!   executing explains that instead of pretending. OS
+//!   installed apps are enumerated read-only beside the
+//!   catalog (`crate::installed_apps`).
 //! - Calculator is fully real (own evaluator, copy works).
 //! - Clipboard reads the real Crabby Clipboard store when
 //!   one is supplied (`--clipboard-store`); without it, it is
@@ -184,7 +186,7 @@ impl Provider for AppsProvider {
         SourceStatus::Catalog
     }
     fn note(&self) -> String {
-        "Crabby suite catalog; OS installed-apps scan and launching need shell integration".into()
+        "Crabby suite catalog; launching needs shell integration (OS installed apps are enumerated separately)".into()
     }
     fn items(&self, _query: &str) -> Vec<SearchItem> {
         APPS.iter()
@@ -922,9 +924,31 @@ impl FilesProvider {
     /// skipping hidden entries and build/VCS noise. Reads
     /// names and metadata only, never file contents.
     pub fn scan(roots: &[PathBuf], max_depth: usize, max_entries: usize, now_unix: i64) -> Self {
+        Self::scan_scoped(roots, &[], max_depth, max_entries, now_unix)
+    }
+
+    /// Like [`FilesProvider::scan`], plus deny carve-outs:
+    /// anything at or under a `deny_roots` path (compared
+    /// canonically) is excluded, so an agent host can scope
+    /// search to its granted roots without leaking a nested
+    /// `Deny` subtree's file names. The walk itself also skips
+    /// credential-named entries (`crabby_agent_types`) and
+    /// never follows symlinks, so a planted link cannot widen
+    /// the scan beyond the roots.
+    pub fn scan_scoped(
+        roots: &[PathBuf],
+        deny_roots: &[PathBuf],
+        max_depth: usize,
+        max_entries: usize,
+        now_unix: i64,
+    ) -> Self {
+        let deny: Vec<PathBuf> = deny_roots
+            .iter()
+            .filter_map(|d| std::fs::canonicalize(d).ok())
+            .collect();
         let mut entries = Vec::new();
         for root in roots {
-            walk(root, 0, max_depth, max_entries, &mut entries);
+            walk(root, 0, max_depth, max_entries, &deny, &mut entries);
             if entries.len() >= max_entries {
                 break;
             }
@@ -976,7 +1000,14 @@ impl FilesProvider {
     }
 }
 
-fn walk(dir: &Path, depth: usize, max_depth: usize, max_entries: usize, out: &mut Vec<FileEntry>) {
+fn walk(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    max_entries: usize,
+    deny: &[PathBuf],
+    out: &mut Vec<FileEntry>,
+) {
     if depth > max_depth || out.len() >= max_entries {
         return;
     }
@@ -995,12 +1026,28 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, max_entries: usize, out: &mu
             .unwrap_or_default();
         if name.starts_with('.')
             || matches!(name.as_str(), "target" | "node_modules" | "__pycache__")
+            || crabby_agent_types::is_sensitive_file_name(&name)
         {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&path) else {
+        // Symlinks are never listed or descended: following one
+        // could escape the scan roots (or cycle), and listing
+        // its name would leak an out-of-root target's existence
+        // through an agent query.
+        let Ok(link_meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
+        if link_meta.file_type().is_symlink() {
+            continue;
+        }
+        if !deny.is_empty() {
+            match std::fs::canonicalize(&path) {
+                Ok(canon) if deny.iter().any(|d| canon.starts_with(d)) => continue,
+                Ok(_) => {}
+                Err(_) => continue,
+            }
+        }
+        let meta = link_meta;
         let modified_unix = meta
             .modified()
             .ok()
@@ -1014,7 +1061,7 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, max_entries: usize, out: &mu
             modified_unix,
         });
         if meta.is_dir() {
-            walk(&path, depth + 1, max_depth, max_entries, out);
+            walk(&path, depth + 1, max_depth, max_entries, deny, out);
         }
     }
 }
@@ -1165,6 +1212,7 @@ pub fn live_providers_with_clipboard(
     };
     vec![
         Box::new(AppsProvider),
+        Box::new(crate::installed_apps::InstalledAppsProvider::system()),
         Box::new(files),
         Box::new(SettingsProvider),
         Box::new(ActionsProvider),
@@ -1207,6 +1255,7 @@ pub fn live_providers_indexed_with_clipboard(
     };
     Ok(vec![
         Box::new(AppsProvider),
+        Box::new(crate::installed_apps::InstalledAppsProvider::system()),
         Box::new(files),
         Box::new(SettingsProvider),
         Box::new(ActionsProvider),
@@ -1573,5 +1622,49 @@ mod tests {
             "{}",
             injected.note()
         );
+    }
+
+    #[test]
+    fn file_scan_skips_sensitive_symlinks_and_deny_roots() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-search-scan-test-{}", std::process::id()));
+        let root = base.join("root");
+        let vault = root.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(root.join("report.txt"), "x").unwrap();
+        std::fs::write(root.join("credentials.json"), "{}").unwrap();
+        std::fs::write(root.join("key.pem"), "x").unwrap();
+        std::fs::write(vault.join("inside.txt"), "x").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc", root.join("escape")).unwrap();
+            std::os::unix::fs::symlink(root.join("report.txt"), root.join("alias.txt")).unwrap();
+        }
+        let provider = FilesProvider::scan_scoped(
+            std::slice::from_ref(&root),
+            std::slice::from_ref(&vault),
+            3,
+            4000,
+            NOW,
+        );
+        let names: Vec<String> = provider
+            .entries
+            .iter()
+            .map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n == "report.txt"), "{names:?}");
+        for banned in [
+            "credentials.json",
+            "key.pem",
+            "inside.txt",
+            "escape",
+            "alias.txt",
+        ] {
+            assert!(
+                !names.iter().any(|n| n == banned),
+                "{banned} leaked: {names:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
