@@ -33,6 +33,7 @@ use crabby_login::model::{
     CredentialKind, DemoAuthenticator, EntryFeedback, GreeterController, GreeterPhase,
     LocalePicker, PowerAction, PowerMenu, PowerPhase, SubmitResult, UnavailableAuthenticator,
 };
+use crabby_login::persist::GreeterPrefs;
 use crabby_login::time::{
     civil_from_unix, discover_offset_min, format_countdown, format_date_long, format_time,
     OffsetSource,
@@ -74,6 +75,26 @@ impl TimeSource {
     }
 }
 
+/// Greeter prefs location: `CRABBY_LOGIN_PREFS` override, else
+/// the Crabby config dir. Demo renders never touch the real file.
+fn greeter_prefs_path(demo: bool) -> Option<std::path::PathBuf> {
+    if let Ok(path) = std::env::var("CRABBY_LOGIN_PREFS") {
+        if !path.is_empty() {
+            return Some(std::path::PathBuf::from(path));
+        }
+    }
+    if demo {
+        return None;
+    }
+    let home = std::env::var("HOME").ok()?;
+    let config = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(home).join(".config"));
+    Some(config.join("crabby-login").join("greeter-prefs.txt"))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum SeedState {
     Greeter,
@@ -103,6 +124,11 @@ struct App {
     /// Simulated Caps Lock state (labelled in the UI; the
     /// preview does not sense the real keyboard state).
     caps_lock: bool,
+    /// Remembered greeter choices (last user/session, locale,
+    /// keyboard, accessibility), persisted; preview never
+    /// records a sign-in it did not perform.
+    prefs: GreeterPrefs,
+    prefs_path: Option<std::path::PathBuf>,
     /// When the last entry was rejected, for the shake.
     shake_started: Option<Instant>,
 }
@@ -149,9 +175,18 @@ impl App {
             };
             (users, users_source, sessions, sessions_source)
         };
-        let locale = std::env::var("LANG")
-            .map(|l| LocalePicker::from_lang(&l))
+        let prefs_path = greeter_prefs_path(demo);
+        let prefs = prefs_path
+            .as_ref()
+            .map(|path| GreeterPrefs::load_from(path))
             .unwrap_or_default();
+        let locale = if prefs.locale_code.is_some() || prefs.keyboard_code.is_some() {
+            prefs.locale_picker()
+        } else {
+            std::env::var("LANG")
+                .map(|l| LocalePicker::from_lang(&l))
+                .unwrap_or_default()
+        };
         let mut app = Self {
             kind,
             hover: Point::new(-10.0, -10.0),
@@ -169,7 +204,9 @@ impl App {
             hour12: true,
             controller: GreeterController::new(users, sessions, users_source, sessions_source),
             locale,
-            a11y: AccessibilitySettings::default(),
+            a11y: prefs.accessibility,
+            prefs,
+            prefs_path,
             power: PowerMenu {
                 phase: PowerPhase::Idle,
                 other_sessions: 1,
@@ -179,6 +216,23 @@ impl App {
             caps_lock: false,
             shake_started: None,
         };
+        // Remembered user/session selection (missing remembered
+        // entries fall back to index 0 and say so in status).
+        let user_idx = app.prefs.user_index(&app.controller.users);
+        let session_idx = app.prefs.session_index(&app.controller.sessions);
+        if app.prefs.remembered_user_missing(&app.controller.users)
+            || app
+                .prefs
+                .remembered_session_missing(&app.controller.sessions)
+        {
+            app.status = format!(
+                "{} Remembered greeter choice is no longer available; first entry selected.",
+                app.status
+            );
+        }
+        app.controller.selected_user = user_idx.min(app.controller.users.len().saturating_sub(1));
+        app.controller.selected_session =
+            session_idx.min(app.controller.sessions.len().saturating_sub(1));
         app.seed(seed, now);
         app
     }
@@ -244,6 +298,25 @@ impl App {
                     "Preview only: does not log you in (demo stub, verifies nothing)",
                 );
                 self.controller.submit(&mut auth, now);
+            }
+        }
+    }
+
+    /// Persist remembered greeter choices. Selection/locale/
+    /// accessibility only: the preview never records a sign-in.
+    fn save_prefs(&mut self) {
+        if let Some(user) = self.controller.current_user() {
+            self.prefs.last_user = Some(user.username.clone());
+        }
+        if let Some(session) = self.controller.current_session() {
+            self.prefs.last_session = Some(session.id.clone());
+        }
+        self.prefs.locale_code = Some(self.locale.locale().code.to_string());
+        self.prefs.keyboard_code = Some(self.locale.keyboard().code.to_string());
+        self.prefs.accessibility = self.a11y;
+        if let Some(path) = &self.prefs_path {
+            if let Err(e) = self.prefs.save_to(path) {
+                self.status = format!("Could not save greeter preferences: {e}");
             }
         }
     }
@@ -334,6 +407,7 @@ impl App {
         if let Some(n) = id.strip_prefix("user:") {
             if let Ok(i) = n.parse::<usize>() {
                 if self.controller.select_user(i) {
+                    self.save_prefs();
                     self.status = format!(
                         "Selected {}. Entry cleared; lockout counters are per user.",
                         self.controller
@@ -348,6 +422,7 @@ impl App {
         if let Some(n) = id.strip_prefix("session:") {
             if let Ok(i) = n.parse::<usize>() {
                 if self.controller.select_session(i) {
+                    self.save_prefs();
                     let s = self.controller.current_session();
                     self.status = format!(
                         "Session: {} ({}){}",
@@ -421,6 +496,7 @@ impl App {
             }
             "locale-prev" => {
                 self.locale.cycle_locale(false);
+                self.save_prefs();
                 self.status = format!(
                     "Language model: {} ({}). Not applied to the OS in this preview.",
                     self.locale.locale().name,
@@ -429,6 +505,7 @@ impl App {
             }
             "locale-next" => {
                 self.locale.cycle_locale(true);
+                self.save_prefs();
                 self.status = format!(
                     "Language model: {} ({}). Not applied to the OS in this preview.",
                     self.locale.locale().name,
@@ -437,6 +514,7 @@ impl App {
             }
             "kb-prev" => {
                 self.locale.cycle_keyboard(false);
+                self.save_prefs();
                 self.status = format!(
                     "Keyboard model: {} ({}). Layout is not applied in this preview.",
                     self.locale.keyboard().name,
@@ -445,27 +523,43 @@ impl App {
             }
             "kb-next" => {
                 self.locale.cycle_keyboard(true);
+                self.save_prefs();
                 self.status = format!(
                     "Keyboard model: {} ({}). Layout is not applied in this preview.",
                     self.locale.keyboard().name,
                     self.locale.keyboard().code
                 );
             }
-            "a11y-large" => self.a11y.large_text = !self.a11y.large_text,
-            "a11y-contrast" => self.a11y.high_contrast = !self.a11y.high_contrast,
-            "a11y-motion" => self.a11y.reduce_motion = !self.a11y.reduce_motion,
-            "a11y-announce" => self.a11y.announcements = !self.a11y.announcements,
+            "a11y-large" => {
+                self.a11y.large_text = !self.a11y.large_text;
+                self.save_prefs();
+            }
+            "a11y-contrast" => {
+                self.a11y.high_contrast = !self.a11y.high_contrast;
+                self.save_prefs();
+            }
+            "a11y-motion" => {
+                self.a11y.reduce_motion = !self.a11y.reduce_motion;
+                self.save_prefs();
+            }
+            "a11y-announce" => {
+                self.a11y.announcements = !self.a11y.announcements;
+                self.save_prefs();
+            }
             "a11y-reader" => {
                 self.a11y.screen_reader = !self.a11y.screen_reader;
+                self.save_prefs();
                 self.status =
                     "Screen reader toggle is a model only; no reader is started here.".into();
             }
             "a11y-osk" => {
                 self.a11y.on_screen_keyboard = !self.a11y.on_screen_keyboard;
+                self.save_prefs();
                 self.status = "On-screen keyboard toggle is a model only in this preview.".into();
             }
             "a11y-magnifier" => {
                 self.a11y.magnifier = !self.a11y.magnifier;
+                self.save_prefs();
                 self.status = "Magnifier toggle is a model only in this preview.".into();
             }
             "power-cancel" => {

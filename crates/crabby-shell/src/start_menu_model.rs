@@ -316,6 +316,12 @@ impl StartPins {
         Ok(())
     }
 
+    pub fn folder(&self, folder_id: &str) -> Option<&PinFolder> {
+        self.folders.iter().find(|f| f.id == folder_id)
+    }
+    pub fn folder_id_of(&self, app_id: &str) -> Option<String> {
+        self.folder_of(app_id).map(|fi| self.folders[fi].id.clone())
+    }
     pub fn grid(&self) -> Vec<GridCell> {
         self.order
             .iter()
@@ -608,6 +614,16 @@ impl Recommended {
     }
     pub fn is_blocked(&self, id: &str) -> bool {
         self.blocked.contains(id)
+    }
+    pub fn is_dismissed(&self, id: &str) -> bool {
+        self.dismissed.contains(id)
+    }
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.dismissed.clear();
     }
     /// Top items for the Recommended section, best frecency first.
     /// `exclude` drops already-pinned apps so Start never shows the

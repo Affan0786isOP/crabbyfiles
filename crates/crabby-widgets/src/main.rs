@@ -41,6 +41,7 @@ use crabby_widgets::time::{discover_offset_min, OffsetSource};
 use crabby_widgets::weather::{StubWeatherProvider, WeatherProvider, WeatherState};
 use crabby_widgets::{
     default_store_path, encode_png_argb, load_board_or_recover, save_board, BoardLoad,
+    RefreshScheduler,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -95,6 +96,9 @@ struct App {
     suite_paths: SuitePaths,
     suite: SuiteData,
     last_suite_refresh: Instant,
+    /// Board refresh scheduler: per-widget intervals, error
+    /// backoff, visibility pausing, freshness labelling.
+    scheduler: RefreshScheduler,
 }
 
 impl App {
@@ -178,9 +182,15 @@ impl App {
             suite: SuiteData::default(),
             suite_paths,
             last_suite_refresh: Instant::now(),
+            scheduler: RefreshScheduler::new(),
         };
+        app.scheduler.sync_board(&app.board);
         app.suite = load_suite_data(&app.suite_paths, app.now_unix(), app.offset_min);
         app.refresh_snapshot(true);
+        let now = app.now_unix();
+        for w in &app.board.widgets {
+            app.scheduler.record_success(w.id, now);
+        }
         app
     }
 
@@ -215,26 +225,60 @@ impl App {
         self.last_snapshot = Instant::now();
     }
 
-    /// Refresh live readouts once a second; returns whether
-    /// anything changed (so the window can skip redraws).
+    /// Scheduler-driven refresh: only due widgets re-read their
+    /// source (system/battery/network share one snapshot; notes/
+    /// calendar share suite data; clock/calendar are always-on
+    /// when hidden). Failures back off in the scheduler instead
+    /// of retrying every tick. Returns whether anything changed.
     fn tick(&mut self) -> bool {
+        let now = self.now_unix();
+        // A modal dialog pauses non-always-on refresh.
+        self.scheduler.set_visible(self.dialog == Dialog::None);
+        let due = self.scheduler.due(now);
+        if due.is_empty() {
+            return false;
+        }
+        let kinds: Vec<(u64, WidgetKind)> = due
+            .iter()
+            .filter_map(|id| self.board.get(*id).map(|w| (*id, w.kind)))
+            .collect();
         let mut changed = false;
-        if self.last_snapshot.elapsed() >= Duration::from_secs(1) {
+        if kinds.iter().any(|(_, k)| {
+            matches!(
+                k,
+                WidgetKind::System | WidgetKind::Battery | WidgetKind::Network
+            )
+        }) {
             self.refresh_snapshot(false);
             changed = true;
         }
-        // Sibling suite data (notes/clock/calendar) is
-        // re-read periodically so edits in those apps show
-        // up without restarting the board.
-        if self.last_suite_refresh.elapsed() >= Duration::from_secs(30) {
-            self.suite = load_suite_data(&self.suite_paths, self.now_unix(), self.offset_min);
+        if kinds
+            .iter()
+            .any(|(_, k)| matches!(k, WidgetKind::Notes | WidgetKind::Calendar))
+        {
+            self.suite = load_suite_data(&self.suite_paths, now, self.offset_min);
             self.last_suite_refresh = Instant::now();
+            changed = true;
+        }
+        for (id, kind) in kinds {
+            // Honest failure: a system widget with no readable
+            // snapshot records failure (backoff), not success.
+            let failed = matches!(kind, WidgetKind::System)
+                && self.snapshot.memory.is_none()
+                && self.cpu_percent.is_none();
+            if failed {
+                self.scheduler
+                    .record_failure(id, now, "system snapshot unavailable");
+            } else {
+                self.scheduler.record_success(id, now);
+            }
             changed = true;
         }
         changed
     }
 
     fn persist(&mut self) {
+        self.scheduler.sync_board(&self.board);
         if let Some(path) = &self.store_path.clone() {
             if let Err(e) = save_board(&self.board, path) {
                 self.status = format!("Could not save board: {e}");
@@ -387,6 +431,10 @@ impl App {
                 "card" => {
                     self.selected = Some(wid);
                     self.focus = None;
+                    // Selecting a card requests a refresh now
+                    // (clears backoff; freshness stays honest
+                    // until the refresh actually succeeds).
+                    self.scheduler.force_due(wid);
                 }
                 "w-move-left" | "w-move-right" => {
                     let delta = if verb == "w-move-left" { -1 } else { 1 };
@@ -739,9 +787,10 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
         .iter()
         .filter(|wd| wd.kind.refresh_interval_secs().is_some())
         .count();
+    let (fresh, stale, failed, _static) = app.scheduler.summary(app.now_unix());
     text.draw(
         p,
-        &format!("{live} live sources · layout saved per board"),
+        &format!("{live} live sources · {fresh} fresh · {stale} stale · {failed} failed"),
         BOARD_PAD + 262.0 + text.width(&count, 12.5) + 18.0,
         y + 22.0,
         12.5,

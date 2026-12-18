@@ -83,13 +83,15 @@ use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
 use crabby_shell::core::{
     approvals_path, desktop_layout_path, launch_history_path, shortcuts_path, spatial_next,
     taskbar_capacity, taskbar_overflow, ApprovalDecision, ApprovalInbox, ApprovalRequest,
-    ApprovalRisk, Chord, DesktopLayout, LaunchHistory, Panel, PanelState, ShellAction, ShellLocale,
-    ShortcutEditSession, ShortcutRegistry, TaskbarItem,
+    ApprovalRisk, Chord, DesktopLayout, FocusRing, LaunchHistory, Panel, PanelState, ShellAction,
+    ShellLocale, ShortcutEditSession, ShortcutRegistry, TaskbarItem,
 };
 use crabby_shell::desktop::{self, DesktopEntry, EntryKind, MenuItem, SortMode, SysSnapshot};
 use crabby_shell::layer_taskbar::{
     crop_taskbar_strip, requested as layer_taskbar_requested, TaskbarAction, TaskbarLayer,
 };
+use crabby_shell::lock_screen_policy::{lock_policy_path, LockPolicy, PreviewMode};
+use crabby_shell::notification_center_model::ToastQueue;
 use crabby_shell::quick_settings_model::{
     self as quick_model, Availability, FooterAction, PanelContext, SliderKey, SliderKind, TileKind,
     TileLayout,
@@ -105,6 +107,9 @@ use crabby_shell::settings::{
 };
 use crabby_shell::settings_bundle::{self, AppletActivation, Chrome, Lang};
 use crabby_shell::settings_registry;
+use crabby_shell::start_menu_model::{
+    recommended_path, start_pins_path, GridCell, RecentKind, Recommended, StartLayout, StartPins,
+};
 use crabby_shell::workspaces::WorkspaceManager;
 use crabby_shell::*;
 use crabby_suite_ui::chrome;
@@ -228,6 +233,10 @@ enum CtxTarget {
     Pinned(usize),
     Clock,
     Start,
+    /// Start pinned-grid cell (app exec id or folder id).
+    StartCell(String),
+    /// Start Recommended row (app exec id).
+    Recommended(String),
 }
 
 struct CtxMenu {
@@ -280,7 +289,10 @@ struct Shell {
     alt_tab: Option<crabby_shell::workspaces::AltTabSession>,
     service_events: Option<std::sync::mpsc::Receiver<ServiceEvent>>,
     service_cmds: Option<std::sync::mpsc::Sender<ServiceCommand>>,
-    toast: Option<(u64, Instant)>,
+    /// Banner queue (notification_center_model::ToastQueue):
+    /// coalescing, capped visible stack, critical preemption,
+    /// DND suppression. The single-toast slot is gone.
+    toasts: ToastQueue,
     capture_rx: Option<std::sync::mpsc::Receiver<Result<CaptureOutcome, String>>>,
     next_window_id: u64,
     settings: Settings,
@@ -332,7 +344,22 @@ struct Shell {
     desktop_drag: Option<DesktopDrag>,
     /// Taskbar overflow flyout (pins that do not fit).
     taskbar_overflow_open: bool,
-    taskbar_overflow_sel: usize,
+    /// Roving keyboard focus over the overflow flyout rows
+    /// (core::FocusRing; Home/End/PageUp/PageDown/typeahead).
+    taskbar_overflow_focus: FocusRing,
+    /// Start pinned grid + folders (start_menu_model::StartPins),
+    /// persisted; seeded from taskbar pins on first run.
+    start_pins: StartPins,
+    /// Start Recommended store (dismiss/block/frecency),
+    /// persisted; migrated from launch history on first run.
+    start_recommended: Recommended,
+    /// Open Start folder id, when the grid shows folder contents.
+    start_folder_open: Option<String>,
+    /// Roving keyboard focus over the Start grid cells.
+    start_focus: FocusRing,
+    /// Lock-screen policy (lock_screen_policy), edited from
+    /// Settings Personalization shell rows, persisted.
+    lock_policy: LockPolicy,
     /// Persisted Quick Settings tile layout (edit mode writes
     /// `quick-settings-tiles.txt` atomically via the model).
     quick_layout: TileLayout,
@@ -445,7 +472,7 @@ impl Shell {
             alt_tab: None,
             service_events: None,
             service_cmds: None,
-            toast: None,
+            toasts: ToastQueue::new(),
             capture_rx: None,
             next_window_id: 1000,
             theme,
@@ -496,7 +523,12 @@ impl Shell {
             desktop_layout: DesktopLayout::load_from(&desktop_layout_path(&data_dir())),
             desktop_drag: None,
             taskbar_overflow_open: std::env::var("CRABBY_SHELL_OVERFLOW").as_deref() == Ok("1"),
-            taskbar_overflow_sel: 0,
+            taskbar_overflow_focus: FocusRing::new(0, 1),
+            start_pins: StartPins::load_from(&start_pins_path(&data_dir())),
+            start_recommended: Recommended::load_from(&recommended_path(&data_dir())),
+            start_folder_open: None,
+            start_focus: FocusRing::new(0, 6),
+            lock_policy: LockPolicy::load_from(&lock_policy_path(&data_dir())),
             quick_layout: {
                 let mut layout = TileLayout::load_from(&quick_model::tile_layout_path(&data_dir()));
                 // QA seed only; not persisted until a real edit.
@@ -533,6 +565,8 @@ impl Shell {
         s.refresh_procs();
         s.refresh_desktop();
         s.refresh_sys();
+        s.seed_start_stores();
+        s.sync_panels();
         {
             let (y, mo, d, ..) = civil_from_unix(unix_now(), tz_offset());
             s.cal_year = y;
@@ -642,6 +676,149 @@ impl Shell {
             .desktop_layout
             .save_to(&desktop_layout_path(&data_dir()));
     }
+    fn persist_start_pins(&mut self) {
+        if let Err(e) = self.start_pins.save_to(&start_pins_path(&data_dir())) {
+            self.status = format!("Could not save Start pins: {e}");
+        }
+    }
+    fn persist_start_recommended(&mut self) {
+        if let Err(e) = self
+            .start_recommended
+            .save_to(&recommended_path(&data_dir()))
+        {
+            self.status = format!("Could not save Recommended: {e}");
+        }
+    }
+    fn persist_lock_policy(&mut self) {
+        if let Err(e) = self.lock_policy.save_to(&lock_policy_path(&data_dir())) {
+            self.status = format!("Could not save lock policy: {e}");
+        }
+    }
+    /// First-run seeding: Start pins start from the taskbar pins
+    /// (then diverge independently); Recommended migrates the
+    /// launch-history frecency so nothing learned is lost.
+    fn seed_start_stores(&mut self) {
+        if self.start_pins.pins().is_empty() {
+            for (name, exec) in self.config.pinned.clone() {
+                let _ = self.start_pins.pin(&exec, &name);
+            }
+            // A fresh Start grid should look like Start, not a
+            // taskbar copy: seed the everyday suite apps too
+            // (user unpins/groups from here; never re-seeded).
+            for exec in [
+                "crabby-notes",
+                "crabby-calendar",
+                "crabby-mail",
+                "crabby-media",
+                "crabby-image-viewer",
+                "crabby-paint",
+                "crabby-pdf",
+                "crabby-office",
+                "crabby-archive",
+                "crabby-calculator",
+                "crabby-clock",
+                "crabby-store",
+            ] {
+                if let Some(app) = self.apps.iter().find(|a| a.exec == exec) {
+                    let (exec, name) = (app.exec.clone(), app.name.clone());
+                    let _ = self.start_pins.pin(&exec, &name);
+                }
+            }
+            if !self.start_pins.pins().is_empty() {
+                self.persist_start_pins();
+            }
+        }
+        if self.start_recommended.item_count() == 0 {
+            let records: Vec<_> = self.launch_history.records().to_vec();
+            for rec in records {
+                if let Some(app) = self.apps.iter().find(|a| a.exec == rec.exec) {
+                    let (exec, name) = (app.exec.clone(), app.name.clone());
+                    for _ in 0..rec.count.min(50) {
+                        self.start_recommended.record_open(
+                            &exec,
+                            &name,
+                            RecentKind::App,
+                            rec.last_unix,
+                        );
+                    }
+                }
+            }
+            if self.start_recommended.item_count() > 0 {
+                self.persist_start_recommended();
+            }
+        }
+        // QA seed: group the first two Start pins into a folder.
+        if std::env::var("CRABBY_SHELL_START_FOLDER").as_deref() == Ok("1")
+            && self.start_pins.folders().is_empty()
+            && self.start_pins.pins().len() >= 2
+        {
+            let a = self.start_pins.pins()[0].app_id.clone();
+            let b = self.start_pins.pins()[1].app_id.clone();
+            if let Ok(fid) = self.start_pins.group(&a, &b) {
+                let _ = self.start_pins.rename_folder(&fid, "Everyday");
+            }
+        }
+    }
+    /// PanelState is the flyout source of truth: every view
+    /// change goes through here so exclusivity, modal gating
+    /// and Escape/focus-restore agree with what is drawn.
+    fn set_view(&mut self, view: View) {
+        self.view = view;
+        self.sync_panels();
+    }
+    fn sync_panels(&mut self) {
+        let flyout = match self.view {
+            View::Launcher => Some(Panel::Start),
+            View::Search => Some(Panel::Search),
+            View::Quick => Some(Panel::QuickSettings),
+            View::Notifications => Some(Panel::Notifications),
+            View::Calendar => Some(Panel::Calendar),
+            View::Tasks => Some(Panel::TaskView),
+            View::Approvals => Some(Panel::ApprovalInbox),
+            // Control/Utilities/Clipboard/Calculator are windowed
+            // panels, not flyouts; Desktop is the base surface.
+            View::Desktop
+            | View::Control
+            | View::Utilities
+            | View::Clipboard
+            | View::Calculator => None,
+        };
+        // Rebuild: flyout (exclusive) + transients + modal on top.
+        let mut panels = PanelState::new();
+        if let Some(f) = flyout {
+            panels.open(f);
+        }
+        if self.taskbar_overflow_open {
+            panels.open(Panel::TaskbarOverflow);
+        }
+        if self.context_menu.is_some() {
+            panels.open(Panel::ContextMenu);
+        }
+        if self.alt_tab.is_some() {
+            panels.open(Panel::AltTab);
+        }
+        if self.pending_confirm.is_some() {
+            panels.open(Panel::ConfirmDialog);
+        }
+        self.panels = panels;
+    }
+    fn set_overflow(&mut self, open: bool) {
+        self.taskbar_overflow_open = open;
+        if open {
+            self.taskbar_overflow_focus.select(0);
+        }
+        self.sync_panels();
+    }
+    /// Offer a notification to the banner queue (DND-aware).
+    fn offer_toast(&mut self, id: u64) {
+        self.toasts.do_not_disturb = self.settings.do_not_disturb;
+        if let Some(n) = self.notifications.get(id).cloned() {
+            let _ = self.toasts.offer(&n, unix_now());
+        }
+    }
+    fn toast_active(&self) -> bool {
+        !self.toasts.visible().is_empty()
+    }
 
     fn quick_context(&self) -> PanelContext {
         PanelContext::from_snapshot(&self.snapshot)
@@ -685,12 +862,12 @@ impl Shell {
     }
     fn quick_open_tile_settings(&mut self, kind: TileKind) {
         if self.open_settings_link(&kind.deep_link()) {
-            self.view = View::Control;
+            self.set_view(View::Control);
         } else {
             self.category = kind.category();
             self.settings_query.clear();
             self.settings_scroll = 0;
-            self.view = View::Control;
+            self.set_view(View::Control);
             self.status = format!("{} settings", kind.label());
         }
     }
@@ -748,7 +925,7 @@ impl Shell {
     fn quick_footer(&mut self, action: FooterAction) {
         match action {
             FooterAction::OpenSettings => {
-                self.view = View::Control;
+                self.set_view(View::Control);
             }
             // No reviewed session-lock / shutdown backend exists
             // in the shell host yet; both stay honest instead of
@@ -763,7 +940,7 @@ impl Shell {
                 self.category = Category::Power;
                 self.settings_query.clear();
                 self.settings_scroll = 0;
-                self.view = View::Control;
+                self.set_view(View::Control);
                 self.status = "Power settings (shutdown is not run from Quick Settings)".into();
             }
         }
@@ -837,14 +1014,13 @@ impl Shell {
             self.search.set_query(query);
         }
         self.search_scroll = 0;
-        self.panels.open(Panel::Search);
-        self.view = View::Search;
+        self.set_view(View::Search);
         self.status = "Search apps, settings, actions and recents".into();
     }
     fn close_search(&mut self) {
         self.search.close();
         self.search_scroll = 0;
-        self.view = View::Desktop;
+        self.set_view(View::Desktop);
     }
     fn persist_search_history(&mut self) {
         if let Err(e) = self
@@ -894,10 +1070,10 @@ impl Shell {
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "Desktop item".into());
                         open_path(self, &path, &name);
-                        self.view = View::Desktop;
+                        self.set_view(View::Desktop);
                     } else {
                         self.status = "That desktop item is no longer there".into();
-                        self.view = View::Desktop;
+                        self.set_view(View::Desktop);
                     }
                 } else if let Some(app) = suite_app_by_id(&id) {
                     let (name, exec) = (app.name.to_string(), app.exec.to_string());
@@ -906,19 +1082,19 @@ impl Shell {
                     self.launch_app(&app);
                 } else {
                     self.status = format!("\"{id}\" is no longer installed");
-                    self.view = View::Desktop;
+                    self.set_view(View::Desktop);
                 }
             }
             SearchIntent::OpenSetting { link } => {
                 if self.open_settings_link(&link) {
-                    self.view = View::Control;
+                    self.set_view(View::Control);
                 } else {
-                    self.view = View::Control;
+                    self.set_view(View::Control);
                     self.status = format!("Settings page for {link} is unavailable");
                 }
             }
             SearchIntent::RunShellAction { action } => match action {
-                ShellAction::ToggleStart => self.view = View::Launcher,
+                ShellAction::ToggleStart => self.set_view(View::Launcher),
                 ShellAction::AltTab | ShellAction::AltTabReverse => {
                     self.alt_tab = self
                         .workspaces
@@ -926,47 +1102,50 @@ impl Shell {
                     if self.alt_tab.is_none() {
                         self.status = "No windows yet. Launch an app first.".into();
                     }
-                    self.view = View::Desktop;
+                    self.set_view(View::Desktop);
                 }
                 ShellAction::WorkspacePrev => {
                     self.workspaces.switch_relative(-1);
                     self.status = format!("Workspace {}", self.workspaces.current() + 1);
-                    self.view = View::Desktop;
+                    self.set_view(View::Desktop);
                 }
                 ShellAction::WorkspaceNext => {
                     self.workspaces.switch_relative(1);
                     self.status = format!("Workspace {}", self.workspaces.current() + 1);
-                    self.view = View::Desktop;
+                    self.set_view(View::Desktop);
                 }
                 ShellAction::Workspace(n) => {
                     self.workspaces
                         .switch_workspace((n.saturating_sub(1)) as usize);
                     self.status = format!("Workspace {}", self.workspaces.current() + 1);
-                    self.view = View::Desktop;
+                    self.set_view(View::Desktop);
                 }
                 ShellAction::RefreshDesktop => {
                     self.refresh_desktop();
                     self.refresh_sys();
                     self.status = "Desktop refreshed".into();
-                    self.view = View::Desktop;
+                    self.set_view(View::Desktop);
                 }
             },
             SearchIntent::OpenPanel { panel } => match panel {
-                Panel::Start => self.view = View::Launcher,
+                Panel::Start => self.set_view(View::Launcher),
                 Panel::Search => self.open_search(""),
-                Panel::QuickSettings => self.view = View::Quick,
+                Panel::QuickSettings => self.set_view(View::Quick),
                 Panel::Notifications => self.launch("Notifications", "@notifications"),
-                Panel::Calendar => self.view = View::Calendar,
+                Panel::Calendar => self.set_view(View::Calendar),
                 Panel::Widgets => self.launch("Widgets", "crabby-widgets"),
                 // Task View is the Tasks surface in this shell.
                 Panel::TaskView => {
-                    self.view = View::Tasks;
+                    self.set_view(View::Tasks);
                     self.refresh_procs();
                 }
                 Panel::ApprovalInbox => self.launch("Agent approvals", "@approvals"),
-                Panel::AltTab | Panel::ContextMenu | Panel::ConfirmDialog => {
+                Panel::AltTab
+                | Panel::ContextMenu
+                | Panel::ConfirmDialog
+                | Panel::TaskbarOverflow => {
                     self.status = "That panel opens from its own shortcut".into();
-                    self.view = View::Desktop;
+                    self.set_view(View::Desktop);
                 }
             },
             SearchIntent::RunQuery { query } => {
@@ -1121,6 +1300,50 @@ impl Shell {
             },
             CtxTarget::Clock => desktop::clock_menu(),
             CtxTarget::Start => desktop::start_menu_items(),
+            CtxTarget::StartCell(key) => {
+                if let Some(fid) = key.strip_prefix("folder:") {
+                    let name = self
+                        .start_pins
+                        .folder(fid)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| "Folder".into());
+                    vec![
+                        MenuItem::new("start_open", format!("Open {name}")),
+                        MenuItem::new("start_ungroup", "Ungroup folder"),
+                        MenuItem::separator(),
+                        MenuItem::new("start_move_left", "Move left"),
+                        MenuItem::new("start_move_right", "Move right"),
+                        MenuItem::new("start_layout", "Cycle Start layout"),
+                    ]
+                } else {
+                    let in_folder = self.start_pins.folder_id_of(key).is_some();
+                    let mut items = vec![
+                        MenuItem::new("start_open", "Open"),
+                        MenuItem::new("start_unpin", "Unpin from Start"),
+                    ];
+                    if in_folder {
+                        items.push(MenuItem::new("start_remove_folder", "Remove from folder"));
+                    } else {
+                        items.push(MenuItem::new(
+                            "start_group_next",
+                            "Group with next pinned app",
+                        ));
+                        items.push(MenuItem::new("start_move_left", "Move left"));
+                        items.push(MenuItem::new("start_move_right", "Move right"));
+                    }
+                    items.push(MenuItem::separator());
+                    items.push(MenuItem::new("pin", "Pin to taskbar"));
+                    items.push(MenuItem::new("start_layout", "Cycle Start layout"));
+                    items
+                }
+            }
+            CtxTarget::Recommended(_) => vec![
+                MenuItem::new("start_open", "Open"),
+                MenuItem::new("start_pin", "Pin to Start"),
+                MenuItem::separator(),
+                MenuItem::new("rec_dismiss", "Remove from Recommended"),
+                MenuItem::new("rec_block", "Never show in Recommended"),
+            ],
         };
         let d = crabby_suite_ui::current_density();
         let row_h = menu_row_h();
@@ -1132,6 +1355,7 @@ impl Shell {
             rect: Rect::new(mx, my, menu_w, menu_h),
             target,
         });
+        self.sync_panels();
     }
     fn persist_notifications(&self) {
         let _ = self.notifications.save_to(&notifications_path());
@@ -1164,7 +1388,7 @@ impl Shell {
                     self.notifications.upsert(n);
                 }
             } else {
-                self.toast = Some((id, Instant::now()));
+                self.offer_toast(id);
             }
             self.persist_notifications();
         }
@@ -1182,41 +1406,45 @@ impl Shell {
             let _ = self
                 .launch_history
                 .save_to(&launch_history_path(&data_dir()));
+            if !exec.starts_with('@') {
+                self.start_recommended
+                    .record_open(exec, name, RecentKind::App, unix_now());
+                self.persist_start_recommended();
+            }
         }
         match exec {
             "@tasks" => {
-                self.view = View::Tasks;
+                self.set_view(View::Tasks);
                 self.refresh_procs();
             }
-            "@control" => self.view = View::Control,
-            "@launcher" => self.view = View::Launcher,
+            "@control" => self.set_view(View::Control),
+            "@launcher" => self.set_view(View::Launcher),
             "@search" => self.open_search(""),
             "@notifications" => {
-                self.view = View::Notifications;
+                self.set_view(View::Notifications);
                 self.notifications.mark_all_read();
             }
             "@clipboard" => {
-                self.view = View::Clipboard;
+                self.set_view(View::Clipboard);
                 self.want_clipboard_read = true;
             }
-            "@calculator" => self.view = View::Calculator,
-            "@quick" => self.view = View::Quick,
-            "@calendar" => self.view = View::Calendar,
+            "@calculator" => self.set_view(View::Calculator),
+            "@quick" => self.set_view(View::Quick),
+            "@calendar" => self.set_view(View::Calendar),
             "@approvals" => {
                 let expired = self.approvals.expire_due(unix_now());
                 if !expired.is_empty() {
                     self.persist_approvals();
                 }
-                self.panels.open(Panel::ApprovalInbox);
-                self.view = View::Approvals;
+                self.set_view(View::Approvals);
             }
             "@screenshot" => {
                 self.pending_screenshot = Some(CaptureMode::FullScreen);
-                self.view = View::Desktop;
+                self.set_view(View::Desktop);
             }
             "@screenshot-window" => {
                 self.pending_screenshot = Some(CaptureMode::ActiveWindow);
-                self.view = View::Desktop;
+                self.set_view(View::Desktop);
             }
             _ => {
                 let argv = exec_argv(exec);
@@ -1235,7 +1463,7 @@ impl Shell {
                         self.workspaces.add_window(wid, name, &argv[0], Some(ws));
                         self.status = format!("Launched {name}");
                         self.notify(&format!("Launched {name}"), "", Urgency::Low);
-                        self.view = View::Desktop;
+                        self.set_view(View::Desktop);
                     }
                     Err(e) => {
                         // Standalone suite binary not installed yet:
@@ -1460,6 +1688,8 @@ impl Shell {
             "shell.clear_launch_history" => {
                 let n = self.launch_history.len();
                 self.launch_history.clear();
+                self.start_recommended.clear();
+                self.persist_start_recommended();
                 self.status = match self
                     .launch_history
                     .save_to(&launch_history_path(&data_dir()))
@@ -2672,8 +2902,11 @@ fn draw_taskbar_overflow(
             fly.width() - 16.0,
             42.0,
         );
-        if row == shell.taskbar_overflow_sel || r.contains(shell.hover) {
+        if row == shell.taskbar_overflow_focus.index || r.contains(shell.hover) {
             p.rounded_rect(r, 10.0, tok.hover);
+        }
+        if row == shell.taskbar_overflow_focus.index {
+            p.border(r, 10.0, 1.6, tok.accent.with_alpha(200));
         }
         let (icon, tile) = suite_app_by_exec(exec)
             .map(|a| (a.icon, a.tile_rgb))
@@ -2712,7 +2945,7 @@ fn draw_desktop_icons(
     let bh = bar_h(shell);
     let s = desktop_cell_scale();
     // Keep icons clear of the widget stack on the right.
-    let widget_x = widget_cards(w, h, bh, shell.toast.is_some())
+    let widget_x = widget_cards(w, h, bh, shell.toast_active())
         .first()
         .map(|(_, r)| r.x())
         .unwrap_or(w);
@@ -2923,7 +3156,7 @@ fn draw_widget_stack(
     }
     let (clock, date) = now_clock(shell);
     let (ty, tmo, td, ..) = civil_from_unix(unix_now(), tz_offset());
-    for (id, r) in widget_cards(w, h, bar_h(shell), shell.toast.is_some()) {
+    for (id, r) in widget_cards(w, h, bar_h(shell), shell.toast_active()) {
         widget_card_bg(shell, p, r, tok);
         match id {
             "clock" => {
@@ -3791,7 +4024,10 @@ fn workspace_chip_rect(i: usize, w: f32, h: f32, bh: f32, count: usize) -> Rect 
     )
 }
 fn toast_rect(w: f32) -> Rect {
-    Rect::new(w - 396.0, 16.0, 380.0, 120.0)
+    toast_rect_at(w, 0)
+}
+fn toast_rect_at(w: f32, slot: usize) -> Rect {
+    Rect::new(w - 396.0, 16.0 + slot as f32 * 130.0, 380.0, 120.0)
 }
 fn toast_action_rects(r: Rect, n: usize) -> Vec<Rect> {
     (0..n.min(3))
@@ -3805,85 +4041,94 @@ fn toast_action_rects(r: Rect, n: usize) -> Vec<Rect> {
         })
         .collect()
 }
-/// Notification toast (top-right) for the newest alert; action
-/// buttons invoke the sender's actions over D-Bus.
+/// Notification banners (top-right stack): the ToastQueue
+/// decides which show (coalesced bursts, critical preemption,
+/// DND); action buttons invoke the sender's actions over D-Bus.
 fn draw_toast(shell: &Shell, text: &Text, p: &mut Painter, w: f32) {
     if shell.view == View::Notifications {
         return; // the panel itself is the notification surface
     }
-    let Some((id, since)) = shell.toast else {
-        return;
-    };
-    if since.elapsed() > Duration::from_secs(8) {
-        return;
-    }
-    let Some(n) = shell.notifications.get(id) else {
-        return;
-    };
-    let r = toast_rect(w);
-    p.shadow(
-        r,
-        14.0,
-        Point::new(0.0, 8.0),
-        20.0,
-        Color::BLACK.with_alpha(110),
-    );
-    p.glass_panel(r, 14.0, panel_bg(shell), 8.0);
-    p.border(r, 14.0, 1.0, fg_a(shell, 56));
-    if n.urgency == Urgency::Critical {
-        p.rounded_rect(
-            Rect::new(r.x(), r.y() + 12.0, 4.0, r.height() - 24.0),
-            2.0,
-            Color::rgb(0xdc, 0x26, 0x26),
+    for (slot, toast) in shell.toasts.visible().iter().enumerate() {
+        let Some(n) = shell.notifications.get(toast.notification_id) else {
+            continue;
+        };
+        let r = toast_rect_at(w, slot);
+        p.shadow(
+            r,
+            14.0,
+            Point::new(0.0, 8.0),
+            20.0,
+            Color::BLACK.with_alpha(110),
         );
-    }
-    text.draw(
-        p,
-        &text.fit(&n.app, 12.0, r.width() - 32.0),
-        r.x() + 16.0,
-        r.y() + 22.0,
-        12.0,
-        fg_a(shell, 170),
-    );
-    text.draw(
-        p,
-        &text.fit(&n.title, 16.0, r.width() - 32.0),
-        r.x() + 16.0,
-        r.y() + 44.0,
-        16.0,
-        fg(shell),
-    );
-    if !n.body.is_empty() {
+        p.glass_panel(r, 14.0, panel_bg(shell), 8.0);
+        p.border(r, 14.0, 1.0, fg_a(shell, 56));
+        if n.urgency == Urgency::Critical {
+            p.rounded_rect(
+                Rect::new(r.x(), r.y() + 12.0, 4.0, r.height() - 24.0),
+                2.0,
+                Color::rgb(0xdc, 0x26, 0x26),
+            );
+        }
         text.draw(
             p,
-            &text.fit(&n.body, 13.0, r.width() - 32.0),
+            &text.fit(&n.app, 12.0, r.width() - 32.0),
             r.x() + 16.0,
-            r.y() + 64.0,
-            13.0,
-            fg_a(shell, 190),
+            r.y() + 22.0,
+            12.0,
+            fg_a(shell, 170),
         );
-    }
-    for (i, action) in n.actions.iter().take(3).enumerate() {
-        let br = toast_action_rects(r, n.actions.len())[i];
-        let primary = action.id == "default";
-        p.rounded_rect(
-            br,
-            8.0,
-            if primary {
-                accent(shell)
-            } else {
-                fg_a(shell, 34)
-            },
-        );
-        let label = text.fit(&action.label, 13.0, br.width() - 12.0);
+        // Coalesced summary carries the "+N more" count.
         text.draw(
             p,
-            &label,
-            br.center().x - text.width(&label, 13.0) / 2.0,
-            br.center().y + 5.0,
-            13.0,
-            if primary { Color::WHITE } else { fg(shell) },
+            &text.fit(&toast.summary(), 16.0, r.width() - 32.0),
+            r.x() + 16.0,
+            r.y() + 44.0,
+            16.0,
+            fg(shell),
         );
+        if !n.body.is_empty() {
+            text.draw(
+                p,
+                &text.fit(&n.body, 13.0, r.width() - 32.0),
+                r.x() + 16.0,
+                r.y() + 64.0,
+                13.0,
+                fg_a(shell, 190),
+            );
+        }
+        if slot == 0 && shell.toasts.queued_len() > 0 {
+            let more = format!("+{} queued", shell.toasts.queued_len());
+            text.draw(
+                p,
+                &more,
+                r.right() - 16.0 - text.width(&more, 11.5),
+                r.y() + 22.0,
+                11.5,
+                fg_a(shell, 150),
+            );
+        }
+        for (i, action) in n.actions.iter().take(3).enumerate() {
+            let br = toast_action_rects(r, n.actions.len())[i];
+            let primary = action.id == "default";
+            p.rounded_rect(
+                br,
+                8.0,
+                if primary {
+                    accent(shell)
+                } else {
+                    fg_a(shell, 34)
+                },
+            );
+            let label = text.fit(&action.label, 13.0, br.width() - 12.0);
+            text.draw(
+                p,
+                &label,
+                br.center().x - text.width(&label, 13.0) / 2.0,
+                br.center().y + 5.0,
+                13.0,
+                if primary { Color::WHITE } else { fg(shell) },
+            );
+        }
     }
 }
 fn alt_tab_rect(w: f32, h: f32, count: usize) -> Rect {
@@ -4292,7 +4537,7 @@ fn handle_quick_key(shell: &mut Shell, key: Key, modifiers: platform::Modifiers)
                 shell.quick_focus = QuickFocus::Tile(0);
                 shell.status = "Quick Settings layout saved".into();
             } else {
-                shell.view = View::Desktop;
+                shell.set_view(View::Desktop);
             }
             true
         }
@@ -4479,30 +4724,26 @@ fn clip_row_rect(body: Rect, i: usize) -> Rect {
     )
 }
 
-/// Recommended apps for Start's right pane: recently launched
-/// first, then everyday suite picks, de-duplicated.
+/// Recommended apps for Start's right pane: the persisted
+/// Recommended store (frecency, dismiss/block honored, pinned
+/// excluded), then everyday suite picks that are not dismissed
+/// or blocked. Layout mode caps how many rows show.
 fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
+    let limit = shell.start_pins.layout.visible_recommended().clamp(2, 6);
     let mut out: Vec<LauncherApp> = Vec::new();
     let push = |app: &LauncherApp, out: &mut Vec<LauncherApp>| {
         if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
             out.push(app.clone());
         }
     };
-    // Persisted frecency first (exec-keyed, survives restarts),
-    // then this session's launches, then the everyday picks.
-    let pinned: Vec<&str> = shell
-        .config
-        .pinned
+    let pinned: std::collections::BTreeSet<String> = shell
+        .start_pins
+        .pins()
         .iter()
-        .map(|(_, e)| e.as_str())
+        .map(|p| p.app_id.clone())
         .collect();
-    for record in shell.launch_history.ranked(unix_now(), 6, &pinned) {
-        if let Some(app) = shell.apps.iter().find(|a| a.exec == record.exec) {
-            push(app, &mut out);
-        }
-    }
-    for name in &shell.launched {
-        if let Some(app) = shell.apps.iter().find(|a| &a.name == name) {
+    for item in shell.start_recommended.top(unix_now(), limit, &pinned) {
+        if let Some(app) = shell.apps.iter().find(|a| a.exec == item.id) {
             push(app, &mut out);
         }
     }
@@ -4514,20 +4755,147 @@ fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
         "crabby-settings",
         "crabby-store",
         "crabby-browser",
+        "crabby-mail",
+        "crabby-media",
+        "crabby-paint",
+        "crabby-pdf",
+        "crabby-office",
+        "crabby-archive",
+        "crabby-backup",
+        "crabby-clock",
+        "crabby-widgets",
+        "crabby-text-editor",
+        "crabby-image-viewer",
+        "crabby-calculator",
+        "crabby-clipboard",
+        "crabby-task-manager",
+        "crabby-devmgr",
+        "crabby-diskmgr",
+        "crabby-services",
+        "crabby-security",
+        "crabby-firewall",
     ] {
+        if out.len() >= limit {
+            break;
+        }
         if let Some(app) = shell
             .apps
             .iter()
             .find(|a| suite_app_by_exec(&a.exec).is_some_and(|s| s.id == id))
         {
-            push(app, &mut out);
-        }
-        if out.len() >= 6 {
-            break;
+            if !pinned.contains(&app.exec)
+                && !shell.start_recommended.is_blocked(&app.exec)
+                && !shell.start_recommended.is_dismissed(&app.exec)
+            {
+                push(app, &mut out);
+            }
         }
     }
-    out.truncate(6);
+    out.truncate(limit);
     out
+}
+
+/// One Start pinned-grid cell as drawn/clicked.
+#[derive(Clone)]
+enum StartCellView {
+    Back,
+    App(LauncherApp),
+    Folder {
+        id: String,
+        name: String,
+        apps: Vec<LauncherApp>,
+    },
+}
+
+/// Pinned mode: empty query + All chip shows the persisted
+/// StartPins grid (folders included); typing or a category
+/// chip shows the full launcher list as before.
+fn start_pinned_mode(shell: &Shell) -> bool {
+    shell.query.is_empty() && shell.filter == LauncherFilter::All
+}
+
+fn start_cells(shell: &Shell) -> Vec<StartCellView> {
+    let app_for = |exec: &str, label: &str| -> LauncherApp {
+        shell
+            .apps
+            .iter()
+            .find(|a| a.exec == exec)
+            .cloned()
+            .unwrap_or_else(|| LauncherApp {
+                name: label.to_string(),
+                description: String::new(),
+                exec: exec.to_string(),
+                category_label: "Pinned".into(),
+                category: None,
+                keywords: String::new(),
+                icon: SuiteIcon::Generic,
+                tile_rgb: 0x64748b,
+                fallback: None,
+                source: AppSource::Installed,
+            })
+    };
+    if let Some(fid) = &shell.start_folder_open {
+        if let Some(folder) = shell.start_pins.folder(fid) {
+            let mut cells = vec![StartCellView::Back];
+            for exec in &folder.app_ids {
+                let label = shell
+                    .start_pins
+                    .pins()
+                    .iter()
+                    .find(|p| &p.app_id == exec)
+                    .map(|p| p.label.clone())
+                    .unwrap_or_else(|| exec.clone());
+                cells.push(StartCellView::App(app_for(exec, &label)));
+            }
+            return cells;
+        }
+    }
+    shell
+        .start_pins
+        .grid()
+        .into_iter()
+        .map(|cell| match cell {
+            GridCell::App(pin) => StartCellView::App(app_for(&pin.app_id, &pin.label)),
+            GridCell::Folder(folder) => StartCellView::Folder {
+                apps: folder
+                    .app_ids
+                    .iter()
+                    .map(|exec| {
+                        let label = shell
+                            .start_pins
+                            .pins()
+                            .iter()
+                            .find(|p| &p.app_id == exec)
+                            .map(|p| p.label.clone())
+                            .unwrap_or_else(|| exec.clone());
+                        app_for(exec, &label)
+                    })
+                    .collect(),
+                id: folder.id,
+                name: folder.name,
+            },
+        })
+        .collect()
+}
+
+fn activate_start_cell(shell: &mut Shell, cell: &StartCellView) {
+    match cell {
+        StartCellView::Back => {
+            shell.start_folder_open = None;
+            shell.start_focus.select(0);
+            shell.selected = 0;
+        }
+        StartCellView::Folder { id, name, .. } => {
+            shell.start_folder_open = Some(id.clone());
+            shell.start_focus.select(0);
+            shell.selected = 0;
+            shell.status = format!("{name} folder");
+        }
+        StartCellView::App(app) => {
+            let app = app.clone();
+            shell.launch_app(&app);
+        }
+    }
 }
 
 // ---------- Search overlay layout (shared by draw + click) ----------
@@ -5001,80 +5369,230 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
             if on { Color::WHITE } else { tok.muted },
         );
     }
+    let pinned_mode = start_pinned_mode(shell);
+    let heading = if let Some(fid) = &shell.start_folder_open {
+        shell
+            .start_pins
+            .folder(fid)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| "Pinned".into())
+    } else if pinned_mode {
+        "Pinned".to_string()
+    } else {
+        "All apps".to_string()
+    };
     text.draw(
         p,
-        "Pinned",
+        &heading,
         body.x() + 4.0,
         body.y() + 122.0,
         14.0,
         tok.muted,
     );
-    // Pinned grid: transparent cells, hover/selected plate only.
-    let apps = launcher_apps(&shell.apps, shell.filter, &shell.query);
-    let per_page = launcher_per_page(body);
-    let pages = apps.len().div_ceil(per_page).max(1);
-    let page = shell.page.min(pages - 1);
-    for (i, app) in apps.iter().skip(page * per_page).take(per_page).enumerate() {
-        let cell = launcher_cell(body, i);
-        if cell.bottom() > body.bottom() + 6.0 {
-            continue;
+    if pinned_mode {
+        // Persisted StartPins grid: apps and folders, layout
+        // mode caps visible rows (rest reachable by paging keys
+        // via selection; count line says how many exist).
+        let cells = start_cells(shell);
+        let per_page = launcher_per_page(body);
+        let visible_cap = shell
+            .start_pins
+            .layout
+            .visible_pins()
+            .min(per_page)
+            .max(launcher_cols(body));
+        let page = shell.page.min(cells.len().div_ceil(per_page).max(1) - 1);
+        for (i, cell) in cells
+            .iter()
+            .skip(page * per_page)
+            .take(visible_cap.min(per_page))
+            .enumerate()
+        {
+            let rect = launcher_cell(body, i);
+            if rect.bottom() > body.bottom() + 6.0 {
+                continue;
+            }
+            let sel = page * per_page + i == shell.selected;
+            if sel {
+                p.rounded_rect(rect, 14.0, tok.selected);
+                p.border(rect, 14.0, 1.6, tok.accent.with_alpha(200));
+            } else if rect.contains(shell.hover) {
+                p.rounded_rect(rect, 14.0, tok.hover);
+            }
+            match cell {
+                StartCellView::Back => {
+                    text.draw(
+                        p,
+                        "<",
+                        rect.center().x - 5.0,
+                        rect.y() + 34.0,
+                        22.0,
+                        tok.text,
+                    );
+                    let label = "Back";
+                    text.draw(
+                        p,
+                        label,
+                        rect.center().x - text.width(label, 12.5) / 2.0,
+                        rect.y() + 62.0,
+                        12.5,
+                        tok.text,
+                    );
+                }
+                StartCellView::App(app) => {
+                    draw_app_tile(
+                        p,
+                        text,
+                        app.icon,
+                        app.tile_rgb,
+                        &app.name,
+                        Point::new(rect.center().x, rect.y() + 26.0),
+                        44.0,
+                    );
+                    let label = text.fit(&app.name, 12.5, rect.width() - 6.0);
+                    text.draw(
+                        p,
+                        &label,
+                        rect.center().x - text.width(&label, 12.5) / 2.0,
+                        rect.y() + 62.0,
+                        12.5,
+                        tok.text,
+                    );
+                }
+                StartCellView::Folder { name, apps, .. } => {
+                    // Folder plate with up to four mini tiles.
+                    let plate = Rect::new(rect.center().x - 24.0, rect.y() + 4.0, 48.0, 44.0);
+                    p.rounded_rect(
+                        plate,
+                        12.0,
+                        if tok.kind == ThemeKind::Light {
+                            tok.surface2
+                        } else {
+                            tok.hover
+                        },
+                    );
+                    p.border(plate, 12.0, 1.2, tok.accent.with_alpha(140));
+                    for (j, app) in apps.iter().take(4).enumerate() {
+                        let cx = plate.x() + 13.0 + (j % 2) as f32 * 22.0;
+                        let cy = plate.y() + 12.0 + (j / 2) as f32 * 20.0;
+                        draw_app_tile(
+                            p,
+                            text,
+                            app.icon,
+                            app.tile_rgb,
+                            &app.name,
+                            Point::new(cx, cy),
+                            18.0,
+                        );
+                    }
+                    let label = text.fit(
+                        &format!("{name} ({})", apps.len()),
+                        12.5,
+                        rect.width() - 6.0,
+                    );
+                    text.draw(
+                        p,
+                        &label,
+                        rect.center().x - text.width(&label, 12.5) / 2.0,
+                        rect.y() + 62.0,
+                        12.5,
+                        tok.text,
+                    );
+                }
+            }
         }
-        let sel = page * per_page + i == shell.selected;
-        if sel {
-            p.rounded_rect(cell, 14.0, tok.selected);
-            p.border(cell, 14.0, 1.4, tok.accent.with_alpha(180));
-        } else if cell.contains(shell.hover) {
-            p.rounded_rect(cell, 14.0, tok.hover);
-        }
-        draw_app_tile(
-            p,
-            text,
-            app.icon,
-            app.tile_rgb,
-            &app.name,
-            Point::new(cell.center().x, cell.y() + 26.0),
-            44.0,
-        );
-        let label = text.fit(&app.name, 12.5, cell.width() - 6.0);
-        text.draw(
-            p,
-            &label,
-            cell.center().x - text.width(&label, 12.5) / 2.0,
-            cell.y() + 62.0,
-            12.5,
-            tok.text,
-        );
-    }
-    if apps.is_empty() {
-        text.draw(
-            p,
-            "No apps match your search.",
-            body.x() + 4.0,
-            body.y() + 170.0,
-            15.0,
-            tok.muted,
-        );
-    }
-    // Paging dots + count, bottom of the pinned pane.
-    let footer_y = body.bottom() + 2.0;
-    text.draw(
-        p,
-        &format!("{} apps", apps.len()),
-        body.x() + 4.0,
-        footer_y + 14.0,
-        12.0,
-        tok.faint,
-    );
-    if pages > 1 {
-        for i in 0..pages {
-            let c = Point::new(
-                body.center().x + (i as f32 - (pages - 1) as f32 / 2.0) * 16.0,
-                footer_y + 10.0,
+        if cells.is_empty() {
+            text.draw(
+                p,
+                "No pinned apps. Right-click an app to pin it to Start.",
+                body.x() + 4.0,
+                body.y() + 170.0,
+                14.0,
+                tok.muted,
             );
-            if i == page {
-                p.rounded_rect(Rect::new(c.x - 8.0, c.y - 3.0, 16.0, 6.0), 3.0, tok.accent);
-            } else {
-                p.circle(c, 3.0, tok.faint);
+        }
+        let footer_y = body.bottom() + 2.0;
+        text.draw(
+            p,
+            &format!(
+                "{} pinned · {} folder(s) · {} layout",
+                shell.start_pins.pins().len(),
+                shell.start_pins.folders().len(),
+                shell.start_pins.layout.as_str()
+            ),
+            body.x() + 4.0,
+            footer_y + 14.0,
+            12.0,
+            tok.faint,
+        );
+    } else {
+        // Pinned grid: transparent cells, hover/selected plate only.
+        let apps = launcher_apps(&shell.apps, shell.filter, &shell.query);
+        let per_page = launcher_per_page(body);
+        let pages = apps.len().div_ceil(per_page).max(1);
+        let page = shell.page.min(pages - 1);
+        for (i, app) in apps.iter().skip(page * per_page).take(per_page).enumerate() {
+            let cell = launcher_cell(body, i);
+            if cell.bottom() > body.bottom() + 6.0 {
+                continue;
+            }
+            let sel = page * per_page + i == shell.selected;
+            if sel {
+                p.rounded_rect(cell, 14.0, tok.selected);
+                p.border(cell, 14.0, 1.4, tok.accent.with_alpha(180));
+            } else if cell.contains(shell.hover) {
+                p.rounded_rect(cell, 14.0, tok.hover);
+            }
+            draw_app_tile(
+                p,
+                text,
+                app.icon,
+                app.tile_rgb,
+                &app.name,
+                Point::new(cell.center().x, cell.y() + 26.0),
+                44.0,
+            );
+            let label = text.fit(&app.name, 12.5, cell.width() - 6.0);
+            text.draw(
+                p,
+                &label,
+                cell.center().x - text.width(&label, 12.5) / 2.0,
+                cell.y() + 62.0,
+                12.5,
+                tok.text,
+            );
+        }
+        if apps.is_empty() {
+            text.draw(
+                p,
+                "No apps match your search.",
+                body.x() + 4.0,
+                body.y() + 170.0,
+                15.0,
+                tok.muted,
+            );
+        }
+        // Paging dots + count, bottom of the pinned pane.
+        let footer_y = body.bottom() + 2.0;
+        text.draw(
+            p,
+            &format!("{} apps", apps.len()),
+            body.x() + 4.0,
+            footer_y + 14.0,
+            12.0,
+            tok.faint,
+        );
+        if pages > 1 {
+            for i in 0..pages {
+                let c = Point::new(
+                    body.center().x + (i as f32 - (pages - 1) as f32 / 2.0) * 16.0,
+                    footer_y + 10.0,
+                );
+                if i == page {
+                    p.rounded_rect(Rect::new(c.x - 8.0, c.y - 3.0, 16.0, 6.0), 3.0, tok.accent);
+                } else {
+                    p.circle(c, 3.0, tok.faint);
+                }
             }
         }
     }
@@ -6909,6 +7427,77 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             danger: false,
         },
     });
+    // Start layout + lock-screen policy (persisted shell stores).
+    rows.push(settings::Row {
+        id: "shell.start_layout".into(),
+        label: "Start layout".into(),
+        desc: format!(
+            "Start layout: {} ({} pinned, {} folder(s))",
+            shell.start_pins.layout.as_str(),
+            shell.start_pins.pins().len(),
+            shell.start_pins.folders().len()
+        ),
+        kind: RowKind::Button {
+            label: "Change".into(),
+            danger: false,
+        },
+    });
+    let lock = &shell.lock_policy;
+    let idle_label = if lock.idle_timeout_secs == 0 {
+        "never".to_string()
+    } else {
+        format!("{} min", lock.idle_timeout_secs / 60)
+    };
+    for (id, label, desc) in [
+        (
+            "shell.lock_idle",
+            "Auto-lock after idle",
+            format!("Lock screen: auto-lock {idle_label} (stored policy; compositor enforces)"),
+        ),
+        (
+            "shell.lock_on_sleep",
+            "Lock on sleep",
+            format!(
+                "Lock screen: lock on sleep {}",
+                if lock.lock_on_sleep { "on" } else { "off" }
+            ),
+        ),
+        (
+            "shell.lock_preview",
+            "Lock-screen notification previews",
+            format!("Lock screen: previews {}", lock.preview_mode.as_str()),
+        ),
+        (
+            "shell.lock_widgets",
+            "Widgets on lock screen",
+            format!(
+                "Lock screen: widgets {}",
+                if lock.widgets_on_lock {
+                    "shown"
+                } else {
+                    "hidden"
+                }
+            ),
+        ),
+    ] {
+        rows.push(settings::Row {
+            id: id.into(),
+            label: label.into(),
+            desc,
+            kind: RowKind::Button {
+                label: "Change".into(),
+                danger: false,
+            },
+        });
+    }
+    if let Some(warning) = lock.warnings().first() {
+        rows.push(settings::Row {
+            id: "shell.lock_warning".into(),
+            label: "Lock policy warning".into(),
+            desc: warning.clone(),
+            kind: RowKind::Info("Check".into()),
+        });
+    }
     rows.push(settings::Row {
         id: "shell.clear_launch_history".into(),
         label: "Clear Recommended history".into(),
@@ -7710,6 +8299,140 @@ fn open_path(shell: &mut Shell, path: &std::path::Path, name: &str) {
 }
 
 fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
+    // Start pinned-grid / Recommended actions.
+    if id.starts_with("start_") || id.starts_with("rec_") {
+        let key = match &target {
+            CtxTarget::StartCell(k) | CtxTarget::Recommended(k) => k.clone(),
+            _ => return,
+        };
+        match id {
+            "start_open" => {
+                if let Some(fid) = key.strip_prefix("folder:") {
+                    shell.start_folder_open = Some(fid.to_string());
+                    shell.start_focus.select(0);
+                    shell.selected = 0;
+                } else if let Some(app) = shell.apps.iter().find(|a| a.exec == key).cloned() {
+                    shell.launch_app(&app);
+                }
+            }
+            "start_pin" => {
+                if let Some(app) = shell.apps.iter().find(|a| a.exec == key).cloned() {
+                    match shell.start_pins.pin(&app.exec, &app.name) {
+                        Ok(()) => {
+                            shell.persist_start_pins();
+                            shell.status = format!("Pinned {} to Start", app.name);
+                        }
+                        Err(e) => shell.status = e,
+                    }
+                }
+            }
+            "start_unpin" => match shell.start_pins.unpin(&key) {
+                Ok(()) => {
+                    if shell
+                        .start_folder_open
+                        .as_deref()
+                        .is_some_and(|fid| shell.start_pins.folder(fid).is_none())
+                    {
+                        shell.start_folder_open = None;
+                    }
+                    shell.persist_start_pins();
+                    shell.status = "Unpinned from Start".into();
+                }
+                Err(e) => shell.status = e,
+            },
+            "start_group_next" => {
+                let pins: Vec<String> = shell
+                    .start_pins
+                    .pins()
+                    .iter()
+                    .filter(|p| shell.start_pins.folder_id_of(&p.app_id).is_none())
+                    .map(|p| p.app_id.clone())
+                    .collect();
+                let next = pins
+                    .iter()
+                    .position(|p| p == &key)
+                    .and_then(|i| pins.get(i + 1).cloned())
+                    .or_else(|| pins.first().cloned());
+                match next {
+                    Some(target_exec) if target_exec != key => {
+                        match shell.start_pins.group(&key, &target_exec) {
+                            Ok(fid) => {
+                                let _ = shell.start_pins.rename_folder(&fid, "Folder");
+                                shell.persist_start_pins();
+                                shell.status = "Grouped into a Start folder".into();
+                            }
+                            Err(e) => shell.status = e,
+                        }
+                    }
+                    _ => shell.status = "Pin another app first to make a folder".into(),
+                }
+            }
+            "start_ungroup" => {
+                if let Some(fid) = key.strip_prefix("folder:") {
+                    match shell.start_pins.ungroup(fid) {
+                        Ok(()) => {
+                            shell.start_folder_open = None;
+                            shell.persist_start_pins();
+                            shell.status = "Folder ungrouped".into();
+                        }
+                        Err(e) => shell.status = e,
+                    }
+                }
+            }
+            "start_remove_folder" => match shell.start_pins.remove_from_folder(&key) {
+                Ok(()) => {
+                    shell.persist_start_pins();
+                    shell.status = "Removed from folder".into();
+                }
+                Err(e) => shell.status = e,
+            },
+            "start_move_left" | "start_move_right" => {
+                let cells = start_cells(shell);
+                let pos = cells.iter().position(|c| match c {
+                    StartCellView::App(app) => app.exec == key,
+                    StartCellView::Folder { id, .. } => format!("folder:{id}") == key,
+                    StartCellView::Back => false,
+                });
+                if let Some(from) = pos {
+                    let to = if id == "start_move_left" {
+                        from.saturating_sub(1)
+                    } else {
+                        (from + 1).min(cells.len().saturating_sub(1))
+                    };
+                    match shell.start_pins.move_cell(from, to) {
+                        Ok(()) => {
+                            shell.persist_start_pins();
+                            shell.selected = to;
+                            shell.start_focus.select(to);
+                            shell.status = "Moved in Start".into();
+                        }
+                        Err(e) => shell.status = e,
+                    }
+                }
+            }
+            "start_layout" => {
+                shell.start_pins.layout = match shell.start_pins.layout {
+                    StartLayout::Balanced => StartLayout::MorePins,
+                    StartLayout::MorePins => StartLayout::MoreRecommendations,
+                    StartLayout::MoreRecommendations => StartLayout::Balanced,
+                };
+                shell.persist_start_pins();
+                shell.status = format!("Start layout: {}", shell.start_pins.layout.as_str());
+            }
+            "rec_dismiss" => {
+                shell.start_recommended.dismiss(&key);
+                shell.persist_start_recommended();
+                shell.status = "Removed from Recommended".into();
+            }
+            "rec_block" => {
+                shell.start_recommended.block(&key);
+                shell.persist_start_recommended();
+                shell.status = "Will not show in Recommended".into();
+            }
+            _ => {}
+        }
+        return;
+    }
     if let Some(mode) = SortMode::from_id(id) {
         shell.desktop_sort = mode;
         shell.refresh_desktop();
@@ -7767,34 +8490,34 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
         }
         "personalize" => {
             shell.category = Category::Personalization;
-            shell.view = View::Control;
+            shell.set_view(View::Control);
         }
         "display" => {
             shell.category = Category::Display;
-            shell.view = View::Control;
+            shell.set_view(View::Control);
         }
         "time_settings" => {
             shell.category = Category::TimeLanguage;
-            shell.view = View::Control;
+            shell.set_view(View::Control);
         }
-        "settings" => shell.view = View::Control,
+        "settings" => shell.set_view(View::Control),
         "power" => {
             shell.category = Category::Power;
-            shell.view = View::Control;
+            shell.set_view(View::Control);
         }
         "open_files" => {
             let dir = desktop::desktop_dir();
             open_path(shell, &dir, "Desktop");
         }
-        "launcher" => shell.view = View::Launcher,
+        "launcher" => shell.set_view(View::Launcher),
         "search" => shell.open_search(""),
         "tasks" => {
-            shell.view = View::Tasks;
+            shell.set_view(View::Tasks);
             shell.refresh_procs();
         }
-        "calendar" => shell.view = View::Calendar,
+        "calendar" => shell.set_view(View::Calendar),
         "notifications" => shell.launch("Notifications", "@notifications"),
-        "quick" => shell.view = View::Quick,
+        "quick" => shell.set_view(View::Quick),
         "open" => match target {
             CtxTarget::Suite(i) => shell.open_suite_icon(i),
             CtxTarget::File(i) => shell.open_entry(i),
@@ -7823,6 +8546,11 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
                         Some(app) => shell.pin_app(&app.name.clone(), &app.exec.clone()),
                         None => shell.status = "Only app launchers can be pinned".into(),
                     }
+                }
+            }
+            CtxTarget::StartCell(exec) | CtxTarget::Recommended(exec) => {
+                if let Some(app) = shell.apps.iter().find(|a| a.exec == exec).cloned() {
+                    shell.pin_app(&app.name, &app.exec);
                 }
             }
             _ => {}
@@ -7943,6 +8671,41 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         shell.context_menu = None;
         return;
     }
+    if shell.view == View::Launcher {
+        let menu = start_menu_rect(w, h, bh);
+        for (i, app) in recommended_apps(shell).iter().enumerate() {
+            if recommended_rect(menu, i).contains(pt) {
+                shell.open_context_menu(CtxTarget::Recommended(app.exec.clone()), x, y, w, h);
+                return;
+            }
+        }
+        if start_pinned_mode(shell) {
+            let body = launcher_body(menu);
+            let per_page = launcher_per_page(body);
+            let page = shell.page;
+            for (i, cell) in start_cells(shell)
+                .iter()
+                .skip(page * per_page)
+                .take(per_page)
+                .enumerate()
+            {
+                if launcher_cell(body, i).contains(pt) {
+                    let key = match cell {
+                        StartCellView::App(app) => Some(app.exec.clone()),
+                        StartCellView::Folder { id, .. } => Some(format!("folder:{id}")),
+                        StartCellView::Back => None,
+                    };
+                    if let Some(key) = key {
+                        shell.selected = page * per_page + i;
+                        shell.open_context_menu(CtxTarget::StartCell(key), x, y, w, h);
+                    }
+                    return;
+                }
+            }
+        }
+        shell.context_menu = None;
+        return;
+    }
     if shell.view != View::Desktop {
         shell.context_menu = None;
         return;
@@ -7993,50 +8756,55 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
-    // Toast: action buttons invoke, body click = default action
-    // (or dismiss when the sender offered none).
-    if let Some((id, since)) = shell.toast {
-        if since.elapsed() <= Duration::from_secs(8) && toast_rect(w).contains(pt) {
-            let actions = shell
-                .notifications
-                .get(id)
-                .map(|n| n.actions.clone())
-                .unwrap_or_default();
-            let mut invoked = None;
-            for (i, action) in actions.iter().take(3).enumerate() {
-                if toast_action_rects(toast_rect(w), actions.len())[i].contains(pt) {
-                    invoked = Some(action.id.clone());
-                }
+    // Toast stack: action buttons invoke, body click = default
+    // action (or dismiss when the sender offered none). Closing
+    // one promotes the next queued banner.
+    let toast_hit = shell
+        .toasts
+        .visible()
+        .iter()
+        .enumerate()
+        .find(|(slot, _)| toast_rect_at(w, *slot).contains(pt))
+        .map(|(slot, t)| (slot, t.notification_id));
+    if let Some((slot, id)) = toast_hit {
+        let r = toast_rect_at(w, slot);
+        let actions = shell
+            .notifications
+            .get(id)
+            .map(|n| n.actions.clone())
+            .unwrap_or_default();
+        let mut invoked = None;
+        for (i, action) in actions.iter().take(3).enumerate() {
+            if toast_action_rects(r, actions.len())[i].contains(pt) {
+                invoked = Some(action.id.clone());
             }
-            if invoked.is_none() {
-                invoked = actions
-                    .iter()
-                    .find(|a| a.id == "default")
-                    .map(|a| a.id.clone());
-            }
-            shell.toast = None;
-            match invoked {
-                Some(action) => {
-                    shell.service_send(ServiceCommand::InvokeAction {
-                        id: id as u32,
-                        action,
-                    });
-                    // Local mirror: server Closed event also lands,
-                    // but resident notifications stay.
-                    if !shell.notifications.get(id).is_some_and(|n| n.resident) {
-                        shell.notifications.dismiss(id);
-                        shell.persist_notifications();
-                    }
-                    shell.status = "Notification action sent".into();
-                }
-                None => {
-                    shell.service_send(ServiceCommand::Dismiss { id: id as u32 });
+        }
+        if invoked.is_none() {
+            invoked = actions
+                .iter()
+                .find(|a| a.id == "default")
+                .map(|a| a.id.clone());
+        }
+        shell.toasts.dismiss(id, unix_now());
+        match invoked {
+            Some(action) => {
+                shell.service_send(ServiceCommand::InvokeAction {
+                    id: id as u32,
+                    action,
+                });
+                if !shell.notifications.get(id).is_some_and(|n| n.resident) {
                     shell.notifications.dismiss(id);
                     shell.persist_notifications();
                 }
+                shell.status = "Notification action sent".into();
             }
-            return;
+            None => {
+                shell.service_send(ServiceCommand::Dismiss { id: id as u32 });
+                shell.notifications.dismiss(id);
+                shell.persist_notifications();
+            }
         }
+        return;
     }
     // Alt-Tab overlay rows commit on click.
     if let Some(session) = shell.alt_tab.clone() {
@@ -8077,11 +8845,11 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if start_rect(h, bh).contains(pt) {
-        shell.view = if shell.view == View::Launcher {
+        shell.set_view(if shell.view == View::Launcher {
             View::Desktop
         } else {
             View::Launcher
-        };
+        });
         return;
     }
     if search_rect(h, bh).contains(pt) {
@@ -8093,23 +8861,23 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     if show_desktop_rect(w, h, bh).contains(pt) {
-        shell.view = View::Desktop;
+        shell.set_view(View::Desktop);
         return;
     }
     if clock_rect(w, h, bh).contains(pt) {
-        shell.view = if shell.view == View::Calendar {
+        shell.set_view(if shell.view == View::Calendar {
             View::Desktop
         } else {
             View::Calendar
-        };
+        });
         return;
     }
     if status_rect(w, h, bh).contains(pt) {
-        shell.view = if shell.view == View::Quick {
+        shell.set_view(if shell.view == View::Quick {
             View::Desktop
         } else {
             View::Quick
-        };
+        });
         return;
     }
     for (i, exec) in ["@notifications", "@clipboard", "@calculator", "@screenshot"]
@@ -8126,7 +8894,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 ][i]
                 && i < 3
             {
-                shell.view = View::Desktop;
+                shell.set_view(View::Desktop);
             } else {
                 shell.launch("Tray", exec);
             }
@@ -8142,21 +8910,20 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 let row = ((pt.y - fly.y() - 8.0) / 46.0).floor() as i32;
                 if row >= 0 && (row as usize) < overflow_pins.len() {
                     let (name, exec) = shell.config.pinned[overflow_pins[row as usize]].clone();
-                    shell.taskbar_overflow_open = false;
+                    shell.set_overflow(false);
                     shell.launch(&name, &exec);
                 }
                 return;
             }
         }
-        shell.taskbar_overflow_open = false;
+        shell.set_overflow(false);
         if chevron.is_some_and(|c| c.contains(pt)) {
             return;
         }
     }
     if let Some(chev) = chevron {
         if chev.contains(pt) {
-            shell.taskbar_overflow_open = true;
-            shell.taskbar_overflow_sel = 0;
+            shell.set_overflow(true);
             return;
         }
     }
@@ -8169,12 +8936,12 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     }
     if shell.view == View::Desktop {
         if shell.widgets_on {
-            for (id, card) in widget_cards(w, h, bh, shell.toast.is_some()) {
+            for (id, card) in widget_cards(w, h, bh, shell.toast_active()) {
                 if card.contains(pt) {
                     match id {
-                        "clock" | "calendar" => shell.view = View::Calendar,
+                        "clock" | "calendar" => shell.set_view(View::Calendar),
                         "system" => {
-                            shell.view = View::Tasks;
+                            shell.set_view(View::Tasks);
                             shell.refresh_procs();
                         }
                         _ => shell.launch("Notifications", "@notifications"),
@@ -8219,7 +8986,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     if shell.view == View::Launcher {
         let menu = start_menu_rect(w, h, bh);
         if !menu.contains(pt) {
-            shell.view = View::Desktop;
+            shell.set_view(View::Desktop);
             return;
         }
         let body0 = launcher_body(menu);
@@ -8231,12 +8998,12 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         }
         let (user_r, settings_r, power_r) = start_footer_rects(menu);
         if settings_r.contains(pt) || user_r.contains(pt) {
-            shell.view = View::Control;
+            shell.set_view(View::Control);
             return;
         }
         if power_r.contains(pt) {
             shell.category = Category::Power;
-            shell.view = View::Control;
+            shell.set_view(View::Control);
             return;
         }
         for (i, app) in recommended_apps(shell).iter().enumerate() {
@@ -8255,6 +9022,27 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 shell.page = 0;
                 return;
             }
+        }
+        if start_pinned_mode(shell) {
+            let per_page = launcher_per_page(body);
+            let cells = start_cells(shell);
+            let page = shell.page.min(cells.len().div_ceil(per_page).max(1) - 1);
+            for (i, cell) in cells
+                .iter()
+                .skip(page * per_page)
+                .take(per_page)
+                .enumerate()
+            {
+                if launcher_cell(body, i).contains(pt) {
+                    shell.selected = page * per_page + i;
+                    shell.start_focus.set_len(cells.len());
+                    shell.start_focus.select(shell.selected);
+                    let cell = cell.clone();
+                    activate_start_cell(shell, &cell);
+                    return;
+                }
+            }
+            return;
         }
         let apps: Vec<LauncherApp> = launcher_apps(&shell.apps, shell.filter, &shell.query)
             .into_iter()
@@ -8315,14 +9103,14 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     }
     let r = panel_rect_for(shell, w, h, bh);
     if !r.contains(pt) {
-        shell.view = View::Desktop;
+        shell.set_view(View::Desktop);
         return;
     }
     for (btn, br) in os::window_button_rects(r) {
         if br.contains(pt) {
             match btn {
                 os::WindowButton::Close | os::WindowButton::Minimize => {
-                    shell.view = View::Desktop;
+                    shell.set_view(View::Desktop);
                 }
                 os::WindowButton::Maximize => {
                     shell.panel_maximized = !shell.panel_maximized;
@@ -8337,7 +9125,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     {
         let tr = panel_tab_rect(r, i);
         if tr.contains(pt) {
-            shell.view = *view;
+            shell.set_view(*view);
             if *view == View::Tasks {
                 shell.refresh_procs();
             }
@@ -8452,6 +9240,47 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 "Press a key combination for {} (Esc cancels, Delete unbinds)",
                                 action.label()
                             );
+                        } else if row.id == "shell.start_layout" {
+                            shell.start_pins.layout = match shell.start_pins.layout {
+                                StartLayout::Balanced => StartLayout::MorePins,
+                                StartLayout::MorePins => StartLayout::MoreRecommendations,
+                                StartLayout::MoreRecommendations => StartLayout::Balanced,
+                            };
+                            shell.persist_start_pins();
+                            shell.status =
+                                format!("Start layout: {}", shell.start_pins.layout.as_str());
+                        } else if row.id.starts_with("shell.lock_") {
+                            match row.id.as_str() {
+                                "shell.lock_idle" => {
+                                    shell.lock_policy.idle_timeout_secs =
+                                        match shell.lock_policy.idle_timeout_secs {
+                                            0 => 300,
+                                            300 => 900,
+                                            900 => 1800,
+                                            1800 => 3600,
+                                            _ => 0,
+                                        };
+                                }
+                                "shell.lock_on_sleep" => {
+                                    shell.lock_policy.lock_on_sleep =
+                                        !shell.lock_policy.lock_on_sleep;
+                                }
+                                "shell.lock_preview" => {
+                                    shell.lock_policy.preview_mode =
+                                        match shell.lock_policy.preview_mode {
+                                            PreviewMode::HideAll => PreviewMode::ShowSenderOnly,
+                                            PreviewMode::ShowSenderOnly => PreviewMode::ShowAll,
+                                            PreviewMode::ShowAll => PreviewMode::HideAll,
+                                        };
+                                }
+                                "shell.lock_widgets" => {
+                                    shell.lock_policy.widgets_on_lock =
+                                        !shell.lock_policy.widgets_on_lock;
+                                }
+                                _ => {}
+                            }
+                            shell.persist_lock_policy();
+                            shell.status = "Lock policy saved (stored; compositor enforces)".into();
                         } else if row.id == "shell.reset_shortcuts" {
                             shell.pending_confirm = Some(PendingConfirm {
                                 id: row.id.clone(),
@@ -8588,7 +9417,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     shell.query.clear();
                     shell.selected = 0;
                     shell.page = 0;
-                    shell.view = View::Launcher;
+                    shell.set_view(View::Launcher);
                     return;
                 }
             }
@@ -8605,7 +9434,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     shell.service_send(ServiceCommand::Dismiss { id: n.id as u32 });
                 }
                 shell.notifications.clear();
-                shell.toast = None;
+                shell.toasts.clear();
                 shell.persist_notifications();
                 return;
             }
@@ -8752,7 +9581,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 if r.contains(pt) {
                     let link = first.deep_link.clone();
                     if shell.open_settings_link(&link) {
-                        shell.view = View::Control;
+                        shell.set_view(View::Control);
                     }
                     return;
                 }
@@ -8816,7 +9645,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 if row.contains(pt) {
                     shell.pending_clipboard_set = Some(e.clone());
                     shell.status = "Copied to clipboard".into();
-                    shell.view = View::Desktop;
+                    shell.set_view(View::Desktop);
                     return;
                 }
             }
@@ -9648,7 +10477,7 @@ fn main() {
                 Err(_) | Ok("desktop") | Ok("alttab")
             )
         {
-            shell.toast = Some((900, Instant::now()));
+            shell.offer_toast(900);
         }
     }
     if let Ok(path) = std::env::var("CRABBY_SHELL_RENDER") {
@@ -10114,28 +10943,56 @@ fn main() {
                         execute_menu(&mut shell, "trash", CtxTarget::File(i));
                     }
                 }
-                Key::Up | Key::Down if shell.taskbar_overflow_open => {
+                Key::Up | Key::Down | Key::Home | Key::End | Key::PageUp | Key::PageDown
+                    if shell.taskbar_overflow_open =>
+                {
                     let (_, overflow, _) =
                         taskbar_pin_layout(&shell, w as f32, h as f32, bar_h(&shell));
-                    if !overflow.is_empty() {
-                        shell.taskbar_overflow_sel = if key == Key::Down {
-                            (shell.taskbar_overflow_sel + 1) % overflow.len()
-                        } else {
-                            (shell.taskbar_overflow_sel + overflow.len() - 1) % overflow.len()
-                        };
+                    shell.taskbar_overflow_focus.set_len(overflow.len());
+                    match key {
+                        Key::Down => {
+                            shell.taskbar_overflow_focus.next();
+                        }
+                        Key::Up => {
+                            shell.taskbar_overflow_focus.prev();
+                        }
+                        Key::Home => {
+                            shell.taskbar_overflow_focus.home();
+                        }
+                        Key::End => {
+                            shell.taskbar_overflow_focus.end();
+                        }
+                        Key::PageDown => {
+                            shell.taskbar_overflow_focus.page_down(4);
+                        }
+                        _ => {
+                            shell.taskbar_overflow_focus.page_up(4);
+                        }
                     }
+                }
+                Key::Char(c) if shell.taskbar_overflow_open && c.is_alphanumeric() => {
+                    let (_, overflow, _) =
+                        taskbar_pin_layout(&shell, w as f32, h as f32, bar_h(&shell));
+                    let labels: Vec<&str> = overflow
+                        .iter()
+                        .map(|i| shell.config.pinned[*i].0.as_str())
+                        .collect();
+                    shell.taskbar_overflow_focus.set_len(labels.len());
+                    shell
+                        .taskbar_overflow_focus
+                        .typeahead(&labels, &c.to_string());
                 }
                 Key::Enter if shell.taskbar_overflow_open => {
                     let (_, overflow, _) =
                         taskbar_pin_layout(&shell, w as f32, h as f32, bar_h(&shell));
-                    if let Some(i) = overflow.get(shell.taskbar_overflow_sel) {
+                    if let Some(i) = overflow.get(shell.taskbar_overflow_focus.index) {
                         let (name, exec) = shell.config.pinned[*i].clone();
-                        shell.taskbar_overflow_open = false;
+                        shell.set_overflow(false);
                         shell.launch(&name, &exec);
                     }
                 }
                 Key::Escape if shell.taskbar_overflow_open => {
-                    shell.taskbar_overflow_open = false;
+                    shell.set_overflow(false);
                 }
                 key if shell.pending_confirm.is_some()
                     && matches!(key, Key::Enter | Key::Escape) =>
@@ -10194,7 +11051,11 @@ fn main() {
                     shell.settings_query.clear();
                     shell.settings_scroll = 0;
                 }
-                Key::Escape => shell.view = View::Desktop,
+                Key::Escape
+                    if !(shell.view == View::Launcher && shell.start_folder_open.is_some()) =>
+                {
+                    shell.set_view(View::Desktop)
+                }
                 Key::PageDown if shell.view == View::Control => {
                     shell.settings_scroll += 8;
                 }
@@ -10253,6 +11114,19 @@ fn main() {
                 }
                 Key::Backspace if shell.view == View::Calculator => shell.calc.press("⌫"),
                 Key::Enter if shell.view == View::Calculator => shell.calc.press("="),
+                Key::Escape
+                    if shell.view == View::Launcher && shell.start_folder_open.is_some() =>
+                {
+                    shell.start_folder_open = None;
+                    shell.selected = 0;
+                    shell.start_focus.select(0);
+                }
+                Key::Enter if shell.view == View::Launcher && start_pinned_mode(&shell) => {
+                    let cells = start_cells(&shell);
+                    if let Some(cell) = cells.get(shell.selected).cloned() {
+                        activate_start_cell(&mut shell, &cell);
+                    }
+                }
                 Key::Enter if shell.view == View::Launcher => {
                     let apps: Vec<LauncherApp> =
                         launcher_apps(&shell.apps, shell.filter, &shell.query)
@@ -10264,23 +11138,60 @@ fn main() {
                         shell.launch_app(&app);
                     }
                 }
+                Key::Home | Key::End if shell.view == View::Launcher => {
+                    let count = if start_pinned_mode(&shell) {
+                        start_cells(&shell).len()
+                    } else {
+                        launcher_apps(&shell.apps, shell.filter, &shell.query).len()
+                    };
+                    shell.start_focus.set_len(count);
+                    shell.start_focus.select(shell.selected);
+                    if key == Key::Home {
+                        shell.start_focus.home();
+                    } else {
+                        shell.start_focus.end();
+                    }
+                    shell.selected = shell.start_focus.index;
+                    let body = launcher_body(start_menu_rect(w as f32, h as f32, bar_h(&shell)));
+                    shell.page = shell.selected / launcher_per_page(body).max(1);
+                }
                 Key::Down | Key::Right | Key::Left | Key::Up | Key::PageDown | Key::PageUp
                     if shell.view == View::Launcher =>
                 {
                     let body = launcher_body(start_menu_rect(w as f32, h as f32, bar_h(&shell)));
                     let (cols, per_page) = (launcher_cols(body), launcher_per_page(body));
-                    let count = launcher_apps(&shell.apps, shell.filter, &shell.query).len();
+                    let count = if start_pinned_mode(&shell) {
+                        start_cells(&shell).len()
+                    } else {
+                        launcher_apps(&shell.apps, shell.filter, &shell.query).len()
+                    };
                     if count > 0 {
-                        let delta: i32 = match key {
-                            Key::Down => cols as i32,
-                            Key::Up => -(cols as i32),
-                            Key::Right => 1,
-                            Key::Left => -1,
-                            Key::PageDown => per_page as i32,
-                            _ => -(per_page as i32),
-                        };
-                        shell.selected =
-                            (shell.selected as i32 + delta).clamp(0, count as i32 - 1) as usize;
+                        // FocusRing grid movement (clamped rows,
+                        // wrapping left/right within the grid).
+                        shell.start_focus.set_len(count);
+                        shell.start_focus.set_cols(cols);
+                        shell.start_focus.select(shell.selected.min(count - 1));
+                        match key {
+                            Key::Down => {
+                                shell.start_focus.down();
+                            }
+                            Key::Up => {
+                                shell.start_focus.up();
+                            }
+                            Key::Right => {
+                                shell.start_focus.next();
+                            }
+                            Key::Left => {
+                                shell.start_focus.prev();
+                            }
+                            Key::PageDown => {
+                                shell.start_focus.page_down(per_page / cols.max(1));
+                            }
+                            _ => {
+                                shell.start_focus.page_up(per_page / cols.max(1));
+                            }
+                        }
+                        shell.selected = shell.start_focus.index;
                         shell.page = shell.selected / per_page;
                     }
                 }
@@ -10289,8 +11200,19 @@ fn main() {
             _ => {}
         }
         // Drain notification-server events into the UI mirror.
-        if let Some(rx) = &shell.service_events {
-            while let Ok(event) = rx.try_recv() {
+        // Collect first: offering toasts mutates the shell.
+        let service_events: Vec<ServiceEvent> = match &shell.service_events {
+            Some(rx) => {
+                let mut events = Vec::new();
+                while let Ok(event) = rx.try_recv() {
+                    events.push(event);
+                }
+                events
+            }
+            None => Vec::new(),
+        };
+        {
+            for event in service_events {
                 match event {
                     ServiceEvent::Posted {
                         notification,
@@ -10299,16 +11221,14 @@ fn main() {
                         let id = notification.id;
                         shell.notifications.upsert(notification);
                         if !suppressed {
-                            shell.toast = Some((id, Instant::now()));
+                            shell.offer_toast(id);
                         }
                         shell.persist_notifications();
                         dirty = true;
                     }
                     ServiceEvent::Closed { id, .. } => {
                         shell.notifications.dismiss(u64::from(id));
-                        if shell.toast.is_some_and(|(tid, _)| tid == u64::from(id)) {
-                            shell.toast = None;
-                        }
+                        shell.toasts.dismiss(u64::from(id), unix_now());
                         shell.persist_notifications();
                         dirty = true;
                     }
@@ -10402,6 +11322,11 @@ fn main() {
             });
             dirty = true;
         }
+        // Banner queue expiry/promotion (critical sticky).
+        if shell.toasts.expire(unix_now(), 8) > 0 {
+            dirty = true;
+        }
+        shell.sync_panels();
         if shell.view == View::Desktop
             && shell.last_desktop_refresh.elapsed() > Duration::from_secs(5)
         {
@@ -10686,12 +11611,14 @@ mod layout_tests {
 
     #[test]
     fn leap7_shortcut_capture_surface() {
-        // Rows: every bindable action plus reset/clear, all
-        // shell-owned ids, capturing state reflected.
+        // Rows: every bindable action plus reset/clear, Start
+        // layout and lock-policy rows, all shell-owned ids,
+        // capturing state reflected.
         let mut shell = Shell::new(View::Control);
         shell.category = Category::Personalization;
+        shell.lock_policy = LockPolicy::default();
         let rows = shell_settings_rows(&shell);
-        assert_eq!(rows.len(), ShellAction::all().len() + 3);
+        assert_eq!(rows.len(), ShellAction::all().len() + 8);
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows
             .iter()
@@ -10896,7 +11823,7 @@ mod layout_tests {
         assert_eq!(shell.view, View::Control);
         assert_eq!(shell.category, Category::Network);
         // Escape leaves edit mode before leaving the panel.
-        shell.view = View::Quick;
+        shell.set_view(View::Quick);
         shell.quick_edit = true;
         assert!(handle_quick_key(
             &mut shell,
@@ -11067,5 +11994,99 @@ mod layout_tests {
             .results
             .iter()
             .any(|r| r.kind == search_model::ResultKind::App)));
+    }
+
+    #[test]
+    fn lane5_panels_toasts_start_and_lock_wiring() {
+        let mut shell = Shell::new(View::Desktop);
+        // PanelState is the flyout source: view changes and
+        // transients stack exclusively, modal on top.
+        shell.set_view(View::Launcher);
+        assert_eq!(shell.panels.top(), Some(Panel::Start));
+        shell.set_view(View::Quick);
+        assert_eq!(shell.panels.stack(), &[Panel::QuickSettings]);
+        shell.set_overflow(true);
+        assert_eq!(shell.panels.top(), Some(Panel::TaskbarOverflow));
+        shell.set_overflow(false);
+        shell.set_view(View::Desktop);
+        assert!(shell.panels.stack().is_empty());
+
+        // Banner queue: coalescing + cap + promotion, not a
+        // single toast slot.
+        shell.settings.do_not_disturb = false;
+        let now = unix_now();
+        for i in 0..5u64 {
+            let id = shell.notifications.push(
+                if i < 2 { "mail" } else { "chat" },
+                &format!("msg {i}"),
+                "",
+                Urgency::Normal,
+                now,
+            );
+            shell.offer_toast(id);
+        }
+        assert!(shell.toast_active());
+        assert!(shell.toasts.visible().len() <= 3);
+        let first = shell.toasts.visible()[0].notification_id;
+        shell.toasts.dismiss(first, now);
+        assert!(shell.toasts.visible().len() <= 3);
+        // Toast stack geometry never overlaps.
+        assert_eq!(toast_rect(1280.0), toast_rect_at(1280.0, 0));
+        for slot in 0..3 {
+            assert!(toast_rect_at(1280.0, slot).bottom() <= toast_rect_at(1280.0, slot + 1).y());
+        }
+
+        // Start pins/folders/Recommended are the drawn model.
+        shell.start_pins = StartPins::new();
+        shell.start_pins.pin("crabby-terminal", "Terminal").unwrap();
+        shell.start_pins.pin("crabby-notes", "Notes").unwrap();
+        shell.start_pins.pin("crabbyfiles", "Files").unwrap();
+        let fid = shell
+            .start_pins
+            .group("crabby-terminal", "crabby-notes")
+            .unwrap();
+        shell.start_pins.rename_folder(&fid, "Everyday").unwrap();
+        let cells = start_cells(&shell);
+        assert!(cells.iter().any(|c| matches!(
+            c,
+            StartCellView::Folder { name, apps, .. } if name == "Everyday" && apps.len() == 2
+        )));
+        shell.start_folder_open = Some(fid);
+        let folder_cells = start_cells(&shell);
+        assert!(matches!(folder_cells[0], StartCellView::Back));
+        assert_eq!(folder_cells.len(), 3);
+        shell.start_folder_open = None;
+        // Recommended excludes pinned and honors block/dismiss.
+        shell.start_recommended = Recommended::new();
+        shell
+            .start_recommended
+            .record_open("crabby-browser", "Browser", RecentKind::App, now);
+        shell
+            .start_recommended
+            .record_open("crabby-terminal", "Terminal", RecentKind::App, now);
+        let rec = recommended_apps(&shell);
+        assert!(rec.iter().any(|a| a.exec == "crabby-browser"));
+        assert!(!rec.iter().any(|a| a.exec == "crabby-terminal"));
+        shell.start_recommended.block("crabby-browser");
+        assert!(!recommended_apps(&shell)
+            .iter()
+            .any(|a| a.exec == "crabby-browser"));
+
+        // Lock policy rows are present in Personalization shell rows.
+        let rows = shell_settings_rows(&shell);
+        for id in [
+            "shell.start_layout",
+            "shell.lock_idle",
+            "shell.lock_on_sleep",
+            "shell.lock_preview",
+            "shell.lock_widgets",
+        ] {
+            assert!(rows.iter().any(|r| r.id == id), "{id}");
+        }
+        // FocusRing overflow navigation wraps and typeaheads.
+        let mut ring = FocusRing::new(3, 1);
+        assert_eq!(ring.prev(), Some(2));
+        assert_eq!(ring.home(), Some(0));
+        assert_eq!(ring.typeahead(&["Alpha", "Beta", "Alpine"], "alp"), Some(2));
     }
 }

@@ -41,6 +41,7 @@ pub enum Panel {
     ContextMenu,
     ConfirmDialog,
     ApprovalInbox,
+    TaskbarOverflow,
 }
 
 impl Panel {
@@ -57,6 +58,7 @@ impl Panel {
             Panel::ContextMenu => "context-menu",
             Panel::ConfirmDialog => "confirm",
             Panel::ApprovalInbox => "approvals",
+            Panel::TaskbarOverflow => "taskbar-overflow",
         }
     }
     pub fn from_id(id: &str) -> Option<Panel> {
@@ -72,6 +74,7 @@ impl Panel {
             Panel::ContextMenu,
             Panel::ConfirmDialog,
             Panel::ApprovalInbox,
+            Panel::TaskbarOverflow,
         ]
         .into_iter()
         .find(|p| p.id() == id)
@@ -97,7 +100,10 @@ impl Panel {
     }
     /// Transient panels stack over a flyout and dismiss first.
     pub fn is_transient(self) -> bool {
-        matches!(self, Panel::AltTab | Panel::ContextMenu)
+        matches!(
+            self,
+            Panel::AltTab | Panel::ContextMenu | Panel::TaskbarOverflow
+        )
     }
 }
 
@@ -367,6 +373,23 @@ impl FocusRing {
     pub fn set_len(&mut self, len: usize) {
         self.len = len;
         self.clamp();
+    }
+    /// Select an index directly (mouse hover/click syncing the
+    /// keyboard ring); clamps into range, None when empty.
+    pub fn select(&mut self, index: usize) -> Option<usize> {
+        if self.len == 0 {
+            self.index = 0;
+            return None;
+        }
+        self.index = index.min(self.len - 1);
+        Some(self.index)
+    }
+    pub fn set_cols(&mut self, cols: usize) {
+        self.cols = cols.max(1);
+        self.clamp();
+    }
+    pub fn current(&self) -> Option<usize> {
+        (self.len > 0).then_some(self.index.min(self.len - 1))
     }
     pub fn next(&mut self) -> Option<usize> {
         if self.len == 0 {
@@ -1769,6 +1792,7 @@ pub fn shell_a11y_tree(
             Panel::AltTab => "Alt-Tab",
             Panel::ContextMenu => "Menu",
             Panel::ConfirmDialog => "Confirm",
+            Panel::TaskbarOverflow => "More apps",
         };
         root = root.child(
             ShellA11yNode::new(

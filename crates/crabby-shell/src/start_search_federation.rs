@@ -1037,6 +1037,7 @@ fn panel_label(panel: Panel) -> &'static str {
         Panel::AltTab => "Alt-Tab",
         Panel::ContextMenu => "Context Menu",
         Panel::ConfirmDialog => "Confirmation",
+        Panel::TaskbarOverflow => "More apps",
         Panel::ApprovalInbox => "Agent Approvals",
     }
 }
