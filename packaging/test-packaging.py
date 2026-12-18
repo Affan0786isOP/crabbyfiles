@@ -681,6 +681,22 @@ def test_macos(rows, tmp):
     check(proc.returncode != 0 and not list(out2.glob("*.app")),
           "macos: missing shell binary fails preflight, no bundles")
 
+    # Strict args: repeated/empty/conflicting flags refuse rc2
+    # before any bundle work, never silently last-win.
+    for args, label in (
+            (["--suite=all", "--suite=apps"], "repeated --suite"),
+            (["--apps=terminal", "--apps=paint"], "repeated --apps"),
+            (["--apps="], "empty --apps"),
+            (["--bin-dir="], "empty --bin-dir"),
+            (["--out=/tmp/a", "--out=/tmp/b"], "repeated --out"),
+            ([str(bins / "crabbyfiles"), "/tmp/a", "--out=/tmp/b"],
+             "positional out conflicts with --out"),
+            (["--suite=all", "--help"], "--help with other args"),
+            (["--bogus"], "unknown option")):
+        proc = run(["sh", "packaging/macos/make-app.sh", *args])
+        check(proc.returncode == 2,
+              f"macos: {label} refused rc2")
+
 
 
 def test_portable_zips(rows, tmp):
@@ -751,12 +767,17 @@ def test_portable_zips(rows, tmp):
                           for n in entries),
               "macos zip: --apps=terminal stages core + terminal only")
 
-    # Refusals write no zip.
-    for args, label in ((["--bogus"], "unknown option"),
+    # Refusals write no zip. Strict-args refusals are rc2.
+    for args, label, rc in ((["--bogus"], "unknown option", 2),
+                        (["--suite=all", "--apps=terminal"],
+                         "repeated suite/apps selection", 2),
+                        (["--apps="], "empty --apps", 2),
+                        (["--suite=all", "--help"],
+                         "--help with other args", 2),
                         ([str(bins / "crabbyfiles"), "ppc64"],
-                         "unsupported arch")):
+                         "unsupported arch", None)):
         proc = run(["sh", mac, *args])
-        check(proc.returncode != 0,
+        check(proc.returncode == rc if rc else proc.returncode != 0,
               f"macos zip: {label} refused")
 
     # Windows zip (cross script, SKIP_BUILD): exe + DLL side by
