@@ -1446,6 +1446,46 @@ app, the testing still owed before the app can be called done.
       glass + remote light visually checked; gallery
       2003 -> 2054 exact); backend wiring proof per
       module stays owed above
+- [ ] Applet native rows: rendered Light/Dark/Glass pass
+      over the 17 applet pages with native rows; backend
+      wiring proof per module stays owed above
+- [x] Applet file backends round 1 (2026-12-18, glint):
+      `settings_applet_backends` guarded per-module state
+      files for the 16 text-form applet modules (graphics_diag
+      report-only), override merge + parser validation, row
+      overlay under overrides, honest applied/stored-only
+      suffixes; external syncs env -> environment.d, hidden
+      fonts -> fontconfig reject conf, scheduler -> systemd
+      user units (written, not enabled); color state-only
+      (colord not driven). crabby-shell 746 lib + 13 bin
+      tests (8 new incl. symlink/fifo victim-intact)
+- [x] Applet backends round 2 consumers (2026-12-18,
+      glint): `settings_applet_consumers` — config-editor
+      materializes non-protected tree to
+      `crabby/config-tree.txt` + `load_config_value` reader
+      (protected never served); power-plans active timeouts
+      synced to `crabby/power-plan.txt` +
+      `effective_timeouts_now` idle-watcher read side
+      (lid/button/processor not applied, said so);
+      explorer-options via `explorer_view_defaults` (toggles
+      + folder memory); charmap copy buffer to 0600
+      clipboard seam (system clipboard not driven); policy
+      via `policy_gate`/`agent_access_allowed` (computer
+      scope wins); family via `family_decision`
+      (bedtime/screen-time/category); troubleshooting
+      observe-only host probes + report file;
+      remote/speech/phone/storage/optimize explicitly
+      state-only in the apply status. Fixture tests incl.
+      symlink victim-intact
+- [ ] Applet backends live-session proof: environment.d at
+      login, fontconfig rejection in a real app, systemd
+      timer enable/fire, colord assignment, agent facade
+      consulting `policy_gate`, login/lock consulting
+      `family_decision` with real usage tracking, shell
+      file views consuming `explorer_view_defaults`, idle
+      watcher consuming `effective_timeouts_now`,
+      per-module rendered proof that backend state shows
+      in the page
 
 ## Compat guest-agent binary (2026-12-18, glint)
 - [x] `crabby-guest-agent` session loop vs fixture host over

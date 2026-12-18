@@ -160,8 +160,39 @@ Extension rows that duplicate a core setting
 against the writable core set, plus spelling aliases) share the
 core value and backend: reads overlay the live core value,
 confirmed writes apply through the core `apply` + effect suffix
-path, and confirmation copy names the shared setting. All other
-extension rows remain stored preferences and say so. The agent
+path, and confirmation copy names the shared setting. The 16
+Control Panel applet modules with a text form (all except the
+report-only Graphics Diagnostic) have file backends
+(`settings_applet_backends`): confirmed writes merge into a
+guarded per-module state file (`<settings dir>/applets/<module>.txt`,
+atomic 0600, symlinked parent/target refused), validated through
+the module's own parser, and rows overlay backend state under
+overrides. Where a real consumer exists the state also syncs
+out: env user scope to `environment.d/50-crabby.conf` (next
+login), hidden fonts to a fontconfig reject conf, scheduler
+tasks to systemd user timer/service units (written, never
+enabled or run from Settings; the enable argv is reported).
+Color assignments persist in backend state only — colord is not
+driven. Round 2 (`settings_applet_consumers`) wires consumers
+for the remaining modules where one can honestly exist offline:
+config-editor materializes the non-protected tree to
+`crabby/config-tree.txt` with a `load_config_value` reader
+(protected subtrees never materialized or served); power-plans
+syncs active-plan timeouts to `crabby/power-plan.txt` for an
+idle watcher (`effective_timeouts_now`), with lid/button/
+processor settings reported not-applied (privileged helper);
+explorer-options is read through `explorer_view_defaults`
+(toggles + per-folder memory); charmap's copy buffer goes to a
+0600 clipboard seam file (system clipboard not driven); policy
+is read through `policy_gate`/`agent_access_allowed` (computer
+scope wins; agent-facade wiring owed); family through
+`family_decision` (bedtime/screen-time/category for login/lock;
+usage tracking owed); troubleshooting runs observe-only host
+probes and writes a probe report. Remote, speech, phone/modem,
+storage spaces, and optimize stay state-only and say so in the
+apply status. Overrides the model parser rejects stay stored-only and
+the apply status counts them. All other extension rows remain
+stored preferences and say so. The agent
 facade reaches ext rows through the existing
 `settings.get/plan_set/set/reset` verbs (no new verbs): every ext
 write needs host confirmation, sensitive ext ids are classified
