@@ -679,6 +679,46 @@ fn validate_abs_no_parent(label: &str, path: &Path) -> Result<(), ExecError> {
     Ok(())
 }
 
+/// Refuse a prefix that is a symlink, or whose existing parent
+/// chain contains one. The shallow-root check is spelled-path
+/// only and `exists()`/`is_dir()` follow links, so a prefix
+/// symlinked to a home/system directory would pass and
+/// Wine/Proton would initialize into the target; a symlinked
+/// parent likewise redirects `create_dir_all`. Prefix
+/// create/delete already refuse symlinked roots/bases
+/// (`prefix.rs`) — launch matches. macOS's canonical
+/// `/tmp`/`/var`/`/etc` links to `/private/*` are exempt so
+/// temp-dir prefixes keep working.
+fn validate_prefix_components(prefix: &Path) -> Result<(), ExecError> {
+    let mut chain: Vec<&Path> = prefix.ancestors().collect();
+    chain.reverse();
+    for component in chain {
+        let Ok(meta) = std::fs::symlink_metadata(component) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let canonical_macos = matches!(component.to_str(), Some("/tmp" | "/var" | "/etc"))
+                && std::fs::canonicalize(component)
+                    .map(|p| p == Path::new("/private").join(component.file_name().unwrap()))
+                    .unwrap_or(false);
+            if !canonical_macos {
+                return Err(ExecError::InvalidPlan(format!(
+                    "prefix {} passes through symlinked component {}; refusing to launch into its target",
+                    prefix.display(),
+                    component.display()
+                )));
+            }
+        } else if component != prefix && !meta.is_dir() {
+            return Err(ExecError::InvalidPlan(format!(
+                "prefix {} parent {} exists and is not a directory",
+                prefix.display(),
+                component.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl CommandPlan {
     /// Full validation, including that the program exists and is
     /// executable *now*. Called by builders and again by
@@ -779,6 +819,7 @@ impl CommandPlan {
                     prefix.display()
                 )));
             }
+            validate_prefix_components(prefix)?;
         }
         if let Some(disk) = &self.disk_image {
             validate_abs_no_parent("disk image", disk)?;
@@ -1239,6 +1280,10 @@ pub fn execute(plan: &CommandPlan, mode: ExecMode) -> Result<ExecOutcome, ExecEr
                     prefix.display()
                 ));
             }
+            // Re-check after creation: a component swapped for a
+            // symlink between validate and create must not send
+            // Wine/Proton into the link target.
+            validate_prefix_components(prefix)?;
         }
     }
 
@@ -1746,6 +1791,51 @@ mod tests {
             execute(&cmd, ExecMode::Execute),
             Err(ExecError::Unavailable(_))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_prefix_and_parent_are_refused() {
+        let dir = fixture_dir("exec-prefix-symlink");
+        let fake = dir.join("bin/wine");
+        make_exe(&fake, "#!/bin/sh\nexit 0\n");
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "keep").unwrap();
+        let mut cmd = plan_native_launch(fake.clone(), &[], None, None).unwrap();
+        // Prefix itself a symlink into the victim: refused, and
+        // execute must not create/initialize anything there.
+        let linked = dir.join("compat/game-prefix");
+        std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&victim, &linked).unwrap();
+        cmd.prefix = Some(linked);
+        cmd.create_prefix_dir = true;
+        assert!(matches!(
+            execute(&cmd, ExecMode::Execute),
+            Err(ExecError::InvalidPlan(_))
+        ));
+        // Dangling symlinked prefix: exists() is false, still refused.
+        let dangling = dir.join("compat/dangling-prefix");
+        std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).unwrap();
+        cmd.prefix = Some(dangling);
+        assert!(matches!(cmd.validate(), Err(ExecError::InvalidPlan(_))));
+        // Symlinked parent component with a not-yet-created prefix.
+        let linked_parent = dir.join("linked-parent");
+        std::os::unix::fs::symlink(&victim, &linked_parent).unwrap();
+        cmd.prefix = Some(linked_parent.join("game-prefix"));
+        assert!(matches!(
+            execute(&cmd, ExecMode::Execute),
+            Err(ExecError::InvalidPlan(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        assert!(!victim.join("game-prefix").exists());
+        // A plain prefix still validates.
+        cmd.prefix = Some(dir.join("compat/plain-prefix"));
+        assert!(cmd.validate().is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
