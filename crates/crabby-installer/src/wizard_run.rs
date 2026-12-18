@@ -34,7 +34,7 @@
 //! consumed by the transport call and never stored on the
 //! run, logged, or rendered.
 
-use crate::helper::{HelperRequest, Secret};
+use crate::helper::{HelperRequest, Secret, MAX_SECRET_BYTES};
 use crate::helper_client::{
     invoke, preflight, HelperEvent, HelperInvocation, HelperMode, HelperOutcome,
 };
@@ -596,6 +596,14 @@ impl WizardRun {
     /// `run_execute` / `cancel`; a terminal phase offers only
     /// returning to Summary (a new run must be prepared).
     pub fn install_step_view(&self) -> InstallStepView {
+        self.install_step_view_with(None)
+    }
+
+    /// [`Self::install_step_view`] plus the LUKS passphrase
+    /// entry state. The entry lives in the GUI, never on the
+    /// run; the view carries only masked lengths and a status
+    /// line, so a screenshot can never show the passphrase.
+    pub fn install_step_view_with(&self, entry: Option<&PassphraseEntry>) -> InstallStepView {
         let completed = self.progress.completed_jobs();
         let jobs = self
             .progress
@@ -692,6 +700,23 @@ impl WizardRun {
                 RunPhase::AwaitingConfirmation | RunPhase::Ready { .. }
             ),
             secret_required: self.secret_required(),
+            passphrase: if self.secret_required() && matches!(self.phase, RunPhase::Ready { .. }) {
+                Some(PassphraseView::from_entry(entry))
+            } else {
+                None
+            },
+            execute_blocked: if self.secret_required()
+                && matches!(self.phase, RunPhase::Ready { .. })
+                && !entry.map(|e| e.ready()).unwrap_or(false)
+            {
+                Some(
+                    entry
+                        .map(|e| e.status().message())
+                        .unwrap_or("Enter the LUKS passphrase to execute."),
+                )
+            } else {
+                None
+            },
             primary_action: primary,
             secondary_action: secondary,
         }
@@ -738,8 +763,205 @@ pub struct InstallStepView {
     /// True only before dispatch (the helper is one-shot).
     pub cancel_available: bool,
     pub secret_required: bool,
+    /// Masked passphrase-entry state, present only when the
+    /// plan encrypts and the run is Ready (execute reachable).
+    pub passphrase: Option<PassphraseView>,
+    /// Why Execute must not dispatch yet (passphrase missing,
+    /// too short, or mismatched). The GUI shows this instead
+    /// of burning the one-shot run on a secret refusal.
+    pub execute_blocked: Option<&'static str>,
     pub primary_action: Option<(&'static str, &'static str)>,
     pub secondary_action: Option<(&'static str, &'static str)>,
+}
+
+/// Which passphrase field keyboard input goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassphraseField {
+    Passphrase,
+    Confirm,
+}
+
+/// Readiness of a [`PassphraseEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassphraseStatus {
+    Empty,
+    TooShort,
+    Mismatch,
+    Ready,
+}
+
+impl PassphraseStatus {
+    pub fn message(&self) -> &'static str {
+        match self {
+            PassphraseStatus::Empty => "Enter the LUKS passphrase to execute.",
+            PassphraseStatus::TooShort => "LUKS passphrase must be at least 8 characters.",
+            PassphraseStatus::Mismatch => "LUKS passphrases do not match.",
+            PassphraseStatus::Ready => {
+                "Passphrase ready; it is sent only to the helper on execute."
+            }
+        }
+    }
+}
+
+/// Minimum LUKS passphrase length, matching the user-password
+/// floor in the wizard model.
+pub const MIN_PASSPHRASE_CHARS: usize = 8;
+
+/// GUI-side LUKS passphrase entry (passphrase + confirm).
+///
+/// The entry is deliberately not `Clone`, its `Debug` shows
+/// lengths only, and buffers are overwritten on clear/drop.
+/// The only way out is [`Self::take_secret`], which consumes
+/// and clears both fields; the resulting [`Secret`] goes
+/// straight to the transport. Nothing here is rendered,
+/// logged, or persisted.
+pub struct PassphraseEntry {
+    passphrase: Vec<u8>,
+    confirm: Vec<u8>,
+}
+
+impl Default for PassphraseEntry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PassphraseEntry {
+    pub fn new() -> Self {
+        Self {
+            passphrase: Vec::new(),
+            confirm: Vec::new(),
+        }
+    }
+
+    fn buffer(&mut self, field: PassphraseField) -> &mut Vec<u8> {
+        match field {
+            PassphraseField::Passphrase => &mut self.passphrase,
+            PassphraseField::Confirm => &mut self.confirm,
+        }
+    }
+
+    /// Append one typed character. Control characters (incl.
+    /// newline/NUL, which the secret contract refuses) are
+    /// ignored; input stops at the secret byte cap.
+    pub fn push_char(&mut self, field: PassphraseField, c: char) {
+        if c.is_control() {
+            return;
+        }
+        let buf = self.buffer(field);
+        if buf.len() + c.len_utf8() <= MAX_SECRET_BYTES {
+            let mut tmp = [0u8; 4];
+            buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+        }
+    }
+
+    /// Remove the last character (whole UTF-8 scalar).
+    pub fn backspace(&mut self, field: PassphraseField) {
+        let buf = self.buffer(field);
+        while let Some(b) = buf.pop() {
+            if b & 0xC0 != 0x80 {
+                break;
+            }
+        }
+    }
+
+    /// Overwrite and empty both fields.
+    pub fn clear(&mut self) {
+        for buf in [&mut self.passphrase, &mut self.confirm] {
+            for b in buf.iter_mut() {
+                *b = 0;
+            }
+            buf.clear();
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.passphrase.is_empty() && self.confirm.is_empty()
+    }
+
+    /// Character count of a field, for masked rendering.
+    pub fn char_len(&self, field: PassphraseField) -> usize {
+        let buf = match field {
+            PassphraseField::Passphrase => &self.passphrase,
+            PassphraseField::Confirm => &self.confirm,
+        };
+        String::from_utf8_lossy(buf).chars().count()
+    }
+
+    pub fn status(&self) -> PassphraseStatus {
+        if self.passphrase.is_empty() && self.confirm.is_empty() {
+            PassphraseStatus::Empty
+        } else if self.char_len(PassphraseField::Passphrase) < MIN_PASSPHRASE_CHARS {
+            PassphraseStatus::TooShort
+        } else if self.passphrase != self.confirm {
+            PassphraseStatus::Mismatch
+        } else {
+            PassphraseStatus::Ready
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.status() == PassphraseStatus::Ready
+    }
+
+    /// Consume the entry into a [`Secret`] for the transport.
+    /// Refuses (keeping the entry for correction) unless the
+    /// status is Ready; on success both fields are cleared.
+    pub fn take_secret(&mut self) -> Result<Secret, &'static str> {
+        if !self.ready() {
+            return Err(self.status().message());
+        }
+        let bytes = self.passphrase.clone();
+        self.clear();
+        Secret::from_bytes(bytes).map_err(|_| "LUKS passphrase was not accepted.")
+    }
+}
+
+impl std::fmt::Debug for PassphraseEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PassphraseEntry")
+            .field(
+                "passphrase_chars",
+                &self.char_len(PassphraseField::Passphrase),
+            )
+            .field("confirm_chars", &self.char_len(PassphraseField::Confirm))
+            .finish()
+    }
+}
+
+impl Drop for PassphraseEntry {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Masked passphrase-entry state for the rendered Install
+/// step: lengths and status only, never the secret itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassphraseView {
+    pub passphrase_chars: usize,
+    pub confirm_chars: usize,
+    pub status: PassphraseStatus,
+    pub ready: bool,
+}
+
+impl PassphraseView {
+    fn from_entry(entry: Option<&PassphraseEntry>) -> Self {
+        match entry {
+            Some(e) => Self {
+                passphrase_chars: e.char_len(PassphraseField::Passphrase),
+                confirm_chars: e.char_len(PassphraseField::Confirm),
+                status: e.status(),
+                ready: e.ready(),
+            },
+            None => Self {
+                passphrase_chars: 0,
+                confirm_chars: 0,
+                status: PassphraseStatus::Empty,
+                ready: false,
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1016,6 +1238,111 @@ mod tests {
         assert_eq!(view.headline, "Cancelled before dispatch");
         assert!(!view.cancel_available);
         assert_eq!(view.primary_action, Some(("run:back", "Back to Summary")));
+    }
+
+    fn entry_with(passphrase: &str, confirm: &str) -> PassphraseEntry {
+        let mut e = PassphraseEntry::new();
+        for c in passphrase.chars() {
+            e.push_char(PassphraseField::Passphrase, c);
+        }
+        for c in confirm.chars() {
+            e.push_char(PassphraseField::Confirm, c);
+        }
+        e
+    }
+
+    #[test]
+    fn passphrase_entry_status_and_take_secret() {
+        let mut e = PassphraseEntry::new();
+        assert_eq!(e.status(), PassphraseStatus::Empty);
+        assert!(e.take_secret().is_err());
+        assert!(e.is_empty());
+
+        let mut e = entry_with("short", "short");
+        assert_eq!(e.status(), PassphraseStatus::TooShort);
+        assert!(e.take_secret().is_err());
+        // Refusal keeps the entry for correction.
+        assert_eq!(e.char_len(PassphraseField::Passphrase), 5);
+
+        let mut e = entry_with("correct-horse-9", "correct-horse-8");
+        assert_eq!(e.status(), PassphraseStatus::Mismatch);
+        assert!(e.take_secret().is_err());
+
+        let mut e = entry_with("correct-horse-9", "correct-horse-9");
+        assert_eq!(e.status(), PassphraseStatus::Ready);
+        assert!(e.ready());
+        // Debug never carries the secret.
+        assert!(!format!("{e:?}").contains("correct"));
+        let secret = e.take_secret().unwrap();
+        assert_eq!(secret.len(), "correct-horse-9".len());
+        // Taking consumes and clears both fields.
+        assert!(e.is_empty());
+        assert_eq!(e.status(), PassphraseStatus::Empty);
+    }
+
+    #[test]
+    fn passphrase_entry_input_guards() {
+        let mut e = PassphraseEntry::new();
+        for c in ['a', '\n', '\r', '\0', '\t', 'b'] {
+            e.push_char(PassphraseField::Passphrase, c);
+        }
+        assert_eq!(e.char_len(PassphraseField::Passphrase), 2);
+        // Backspace removes a whole multi-byte scalar.
+        e.push_char(PassphraseField::Passphrase, 'é');
+        assert_eq!(e.char_len(PassphraseField::Passphrase), 3);
+        e.backspace(PassphraseField::Passphrase);
+        assert_eq!(e.char_len(PassphraseField::Passphrase), 2);
+        e.backspace(PassphraseField::Confirm);
+        assert_eq!(e.char_len(PassphraseField::Confirm), 0);
+        e.clear();
+        assert!(e.is_empty());
+    }
+
+    #[test]
+    fn install_step_view_passphrase_gating() {
+        // Encrypting plan: Ready view carries masked entry
+        // state and blocks execute until the entry is ready.
+        let mut state = ready_state();
+        state.encrypt_root = true;
+        let mut run = WizardRun::prepare(&state).unwrap();
+        assert!(run.secret_required());
+        // Not Ready yet: no entry surface, no execute block.
+        let view = run.install_step_view_with(None);
+        assert!(view.passphrase.is_none());
+        assert!(view.execute_blocked.is_none());
+
+        let device = run.manifest().disk_device.clone();
+        let digest = run.manifest().digest_hex.clone();
+        run.confirm(&device, &digest).unwrap();
+
+        let view = run.install_step_view_with(None);
+        let pv = view.passphrase.as_ref().expect("entry surface when Ready");
+        assert_eq!(pv.status, PassphraseStatus::Empty);
+        assert!(!pv.ready);
+        assert!(view.execute_blocked.is_some());
+
+        let entry = entry_with("correct-horse-9", "correct-horse-8");
+        let view = run.install_step_view_with(Some(&entry));
+        assert_eq!(
+            view.passphrase.as_ref().unwrap().status,
+            PassphraseStatus::Mismatch
+        );
+        assert!(view.execute_blocked.unwrap().contains("do not match"));
+
+        let entry = entry_with("correct-horse-9", "correct-horse-9");
+        let view = run.install_step_view_with(Some(&entry));
+        let pv = view.passphrase.as_ref().unwrap();
+        assert!(pv.ready);
+        assert_eq!(pv.passphrase_chars, 15);
+        assert!(view.execute_blocked.is_none());
+        // The view can never carry the secret itself.
+        assert!(!format!("{view:?}").contains("correct"));
+
+        // Non-encrypting plan: no entry surface at all.
+        let run = confirmed();
+        let view = run.install_step_view_with(Some(&entry));
+        assert!(view.passphrase.is_none());
+        assert!(view.execute_blocked.is_none());
     }
 
     #[test]

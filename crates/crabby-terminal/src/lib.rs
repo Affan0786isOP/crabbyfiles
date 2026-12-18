@@ -9,13 +9,17 @@
 //! embedded pane's fixed-shell spawn is not.
 
 pub mod agent;
+pub mod announce;
 pub mod bookmarks;
 pub mod capabilities;
 pub mod color_scheme;
 pub mod compose;
 pub mod history_analytics;
+pub mod host_osc;
 pub mod i18n;
+pub mod input;
 pub mod keybindings;
+pub mod keyboard;
 pub mod links;
 pub mod osc52;
 pub mod panes;
