@@ -30,13 +30,23 @@ param(
     [string]$IsccPath = ""
 )
 $ErrorActionPreference = "Stop"
+# -Force only gates the stub overwrite below; alone it would be
+# silently ignored while a real build runs.
+if ($Force -and -not $StubBinaries) {
+    throw "-Force only applies with -StubBinaries (it permits overwriting real binaries with stubs)."
+}
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Iss = Join-Path $Root "packaging\windows\crabbyfiles.iss"
 $ReleaseDir = Join-Path $Root "target\release"
 $Marker = Join-Path $ReleaseDir ".crabby-stub-binaries"
 
 function Find-Iscc {
-    if ($IsccPath) { return $IsccPath }
+    if ($IsccPath) {
+        if (-not (Test-Path $IsccPath -PathType Leaf)) {
+            throw "-IsccPath '$IsccPath' is not an existing file."
+        }
+        return $IsccPath
+    }
     $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     $candidates = @(
@@ -56,6 +66,10 @@ $Binaries = Get-Content $Catalog |
     Where-Object { $_ -and -not $_.StartsWith("#") -and -not $_.StartsWith("id`t") } |
     ForEach-Object { ($_ -split "`t")[1] }
 if ($Binaries.Count -eq 0) { throw "no binaries parsed from $Catalog" }
+
+# Resolve ISCC before the stub copy overwrites target/release:
+# a bad -IsccPath must fail before real binaries are replaced.
+$Iscc = Find-Iscc
 
 if ($StubBinaries) {
     $existing = Join-Path $ReleaseDir "crabbyfiles.exe"
@@ -94,7 +108,6 @@ if ($missing.Count -gt 0) {
         ". Build the suite first (cargo build --release, -p list in the .iss header) or pass -StubBinaries.")
 }
 
-$Iscc = Find-Iscc
 Write-Host "ISCC: $Iscc"
 & $Iscc $Iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
@@ -105,7 +118,15 @@ $IssText = Get-Content $Iss -Raw
 if ($IssText -notmatch '#define AppVersion "([^"]+)"') {
     throw "could not parse AppVersion from $Iss"
 }
-$SetupName = "crabbyfiles-$($Matches[1])-setup.exe"
+# AppVersion names a file under dist\; a path-shaped value must
+# never traverse out of it (same plain-version rule as
+# package-zip.ps1).
+$AppVersion = $Matches[1]
+if ($AppVersion.Length -gt 64 -or
+    $AppVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$') {
+    throw "invalid AppVersion '$AppVersion' in $Iss (want e.g. 0.2.0 or 0.2.0-rc1)"
+}
+$SetupName = "crabbyfiles-$AppVersion-setup.exe"
 $SetupPath = Join-Path $Root "dist\$SetupName"
 if (-not (Test-Path $SetupPath)) {
     throw "ISCC succeeded but $SetupPath was not produced"
@@ -118,6 +139,9 @@ Write-Host "SHA256SUMS.txt line: $Hash  $($Setup.Name)"
 
 if ($SmokeTest) {
     $base = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+    if (-not $base) {
+        throw "-SmokeTest needs RUNNER_TEMP or TEMP set for its install dir."
+    }
     $Dir = Join-Path $base "crabby-install-smoke"
     if (Test-Path $Dir) { Remove-Item $Dir -Recurse -Force }
 

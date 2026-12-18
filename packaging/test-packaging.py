@@ -1035,6 +1035,31 @@ def test_workflow_wiring():
                    "crabby-agent-host.exe",
                    "full excludes opt-in shell layer"]:
         check(needle in script, f"build-installer.ps1 contains {needle!r}")
+    # Strict combos/paths: -Force alone is refused (it only gates
+    # the stub overwrite), -IsccPath must be an existing file and
+    # ISCC resolves before the stub copy overwrites
+    # target/release, AppVersion is a plain version before it
+    # names a dist\ path, and -SmokeTest needs a temp base.
+    for needle in ["-Force only applies with -StubBinaries",
+                   "is not an existing file",
+                   "invalid AppVersion",
+                   "-SmokeTest needs RUNNER_TEMP or TEMP"]:
+        check(needle in script, f"build-installer.ps1 contains {needle!r}")
+    check(0 <= script.index("$Iscc = Find-Iscc")
+          < script.index("Copy-Item $stubSource"),
+          "build-installer.ps1 resolves ISCC before stub copy")
+    version_re = re.compile(
+        r"^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$")
+    check(r"'^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'"
+          in script,
+          "build-installer.ps1 AppVersion uses plain-version regex")
+    for good in ("0.2.0", "0.2.0-rc1", "1.0.0+build.5"):
+        check(bool(version_re.match(good)) and len(good) <= 64,
+              f"AppVersion shape accepts {good!r}")
+    for bad in ("../../etc", "0.2", "v0.2.0", "0.2.0/x", "0.2.0\\x",
+                "0.2.0 ", ""):
+        check(not version_re.match(bad),
+              f"AppVersion shape refuses {bad!r}")
     distro_wf = (ROOT / ".github/workflows/distro-iso.yml").read_text()
     check("qemu-boot-test.sh" in distro_wf and "qemu-system-x86" in distro_wf,
           "distro-iso.yml runs the QEMU boot test after building the ISO")
