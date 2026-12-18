@@ -25,8 +25,10 @@ case "$sums_name" in
     exit 2 ;;
 esac
 sums="$dir/$sums_name"
-if [ ! -f "$sums" ]; then
-  echo "verify-release: $sums not found" >&2
+# The sums file must be a regular file inside the release dir: a
+# symlinked sums file would verify against content outside it.
+if [ -L "$sums" ] || [ ! -f "$sums" ]; then
+  echo "verify-release: $sums not found or not a regular file" >&2
   exit 2
 fi
 
@@ -67,6 +69,13 @@ while IFS= read -r line || [ -n "$line" ]; do
   esac
   entries=$((entries + 1))
   listed="$listed $name"
+  # A symlinked (or non-regular) asset is not in the release dir:
+  # hashing through the link would pass a dir that ships dangling.
+  if [ -L "$dir/$name" ]; then
+    echo "SYMLINK  $name"
+    fail=1
+    continue
+  fi
   if [ ! -f "$dir/$name" ]; then
     echo "MISSING  $name"
     fail=1
@@ -87,7 +96,23 @@ if [ "$entries" -eq 0 ]; then
 fi
 
 for path in "$dir"/*; do
-  [ -f "$path" ] || continue
+  # Symlinks (even dangling) and non-regular entries are present in
+  # the dir and must be accounted for, never silently skipped.
+  if [ -L "$path" ]; then
+    base=$(basename "$path")
+    [ "$base" = "$sums_name" ] && continue
+    case " $listed " in
+      *" $base "*) ;;
+      *) echo "UNLISTED $base (symlink not in $sums_name)"; fail=1 ;;
+    esac
+    continue
+  fi
+  [ -e "$path" ] || continue
+  if [ ! -f "$path" ]; then
+    echo "UNLISTED $(basename "$path") (not a regular file)"
+    fail=1
+    continue
+  fi
   base=$(basename "$path")
   [ "$base" = "$sums_name" ] && continue
   case " $listed " in

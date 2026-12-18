@@ -101,6 +101,37 @@ class VerifyReleaseTests(unittest.TestCase):
             proc = self.run_args(str(self.dir), name)
             self.assertEqual(proc.returncode, 2, name)
 
+    def test_symlinked_sums_refused(self):
+        outside = Path(self.tmp.name).parent / "outside-sums.txt"
+        # Place the real sums outside the release dir and link in.
+        rel = self.dir / "rel"
+        rel.mkdir()
+        for name in ("a.zip", "b.exe"):
+            (rel / name).write_bytes((self.dir / name).read_bytes())
+        outside.write_bytes(self.good().encode())
+        try:
+            (rel / "SHA256SUMS.txt").symlink_to(outside)
+            proc = subprocess.run(["sh", str(SCRIPT), str(rel)],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2)
+        finally:
+            outside.unlink(missing_ok=True)
+
+    def test_symlinked_listed_asset_fails(self):
+        (self.dir / "a.zip").unlink()
+        (self.dir / "a.zip").symlink_to(self.dir / "b.exe")
+        # Hash matches b.exe content via a sums entry for a.zip.
+        text = f"{self.hashes['b.exe']}  a.zip\n{self.hashes['b.exe']}  b.exe\n"
+        proc = self.run_verify(text)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("SYMLINK  a.zip", proc.stdout)
+
+    def test_dangling_unlisted_symlink_fails(self):
+        (self.dir / "stray.zip").symlink_to(self.dir / "nope.zip")
+        proc = self.run_verify(self.good())
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("UNLISTED stray.zip", proc.stdout)
+
     def test_explicit_bare_sums_name_passes(self):
         proc = self.run_args(str(self.dir), "SHA256SUMS.txt")
         self.assertEqual(proc.returncode, 0)
