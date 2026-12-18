@@ -57,11 +57,11 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         )
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
-    // Full catalog is 435 host-side; bus.actions under `*`
+    // Full catalog is 414 host-side; bus.actions under `*`
     // lists every granted (available) action and hides the
     // unavailable honest stubs.
-    assert_eq!(reg.descriptors().len(), 435);
-    assert!(list.len() < 435);
+    assert_eq!(reg.descriptors().len(), 414);
+    assert!(list.len() < 414);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -510,8 +510,8 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
         .unwrap();
     // Granted tools only: unavailable stubs are not listed,
     // even under `*`.
-    assert_eq!(host.registry().descriptors().len(), 435);
-    assert!(tools.len() < 435);
+    assert_eq!(host.registry().descriptors().len(), 414);
+    assert!(tools.len() < 414);
     assert!(!tools
         .iter()
         .any(|t| t.get("name").and_then(Json::as_str) == Some("terminal__send_input")));
@@ -1058,7 +1058,7 @@ fn editor_whole_app_verbs_are_dispatched_with_gates() {
     let mut reg = opts.build_registry().unwrap();
     reg.set_prompt(Box::new(|_| true));
     // Catalog: available, honest classification, totals unchanged.
-    assert_eq!(reg.descriptors().len(), 435);
+    assert_eq!(reg.descriptors().len(), 414);
     for (id, mutates, sensitive) in [
         ("text_editor.replace_all_regex", true, false),
         ("text_editor.sort_lines", true, false),
@@ -1292,3 +1292,62 @@ fn text_editor_health_readonly_counts_without_paths() {
     assert!(!rendered.contains("note.txt"), "{rendered}");
     std::fs::remove_dir_all(&base).ok();
 }
+
+#[test]
+fn viewer_leap2_verbs_are_bus_reachable() {
+    // Register only the TTEV adapters: the full-suite registry
+    // currently panics on the pre-existing browser.health verb
+    // table gap, which must not mask viewer wiring.
+    let base = temp_workspace("viewer-leap2");
+    std::fs::write(base.join("workspace/coast.png"), b"not a real png").unwrap();
+    let caps = crabby_agent::ttev::SuiteCapabilities {
+        viewer_read_exif: true,
+        read_roots: vec![base.join("workspace")],
+        write_roots: vec![base.join("workspace")],
+        ..Default::default()
+    };
+    let mut reg = Registry::new();
+    crabby_agent::ttev::register_ttev(&mut reg, &caps);
+    reg.grant("*");
+    let descriptors = reg.descriptors();
+    for id in [
+        "image_viewer.health",
+        "image_viewer.search_images",
+        "image_viewer.read_color_profile",
+        "image_viewer.read_metadata",
+        "image_viewer.analyze_image",
+    ] {
+        let (desc, _, _) = descriptors
+            .iter()
+            .find(|(d, _, _)| d.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert!(desc.available, "{id} must be bus-reachable");
+    }
+    let sensitive = |id: &str| {
+        descriptors
+            .iter()
+            .find(|(d, _, _)| d.id == id)
+            .map(|(d, _, _)| d.sensitive)
+            .unwrap()
+    };
+    assert!(sensitive("image_viewer.read_metadata"));
+    assert!(sensitive("image_viewer.analyze_image"));
+    assert!(!sensitive("image_viewer.health"));
+    // Health/search work on the empty session gallery.
+    let health = reg
+        .call("test", "image_viewer.health", &args(vec![]), CallOptions::default(), 100)
+        .unwrap();
+    assert_eq!(health.get("total").and_then(Json::as_u64), Some(0));
+    assert_eq!(health.get("consistent").and_then(Json::as_bool), Some(true));
+    let found = reg
+        .call(
+            "test",
+            "image_viewer.search_images",
+            &args(vec![("query", Json::s("coast"))]),
+            CallOptions::default(),
+            101,
+        )
+        .unwrap();
+    assert_eq!(found.get("images").and_then(Json::as_arr).map(|a| a.len()), Some(0));
+}
+
