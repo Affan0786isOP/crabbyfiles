@@ -1170,6 +1170,19 @@ for bad_work in "//etc/crabby-build" "/tmp/../etc/crabby-build" \
 done
 [ ! -e "$ISO_TMP/victim/config" ] \
   || err "build-iso.sh staged the profile through a symlinked workdir"
+# cp -r merges into a pre-existing config tree: a symlinked
+# subcomponent at a profile path refuses rc2, while the
+# profile's own systemd wants symlink (re-run shape) passes the
+# guard and fails later at the missing-lb check (rc1), never rc2.
+mkdir -p "$ISO_TMP/mergework/config"
+ln -s "$ISO_TMP/victim" "$ISO_TMP/mergework/config/hooks"
+sh "$DISTRO/build-iso.sh" "$ISO_TMP/mergework" >/dev/null 2>&1
+[ "$?" = "2" ] || err "build-iso.sh accepted symlinked config/hooks merge target"
+mkdir -p "$ISO_TMP/rerunwork/config/includes.chroot/etc/systemd/system/multi-user.target.wants"
+ln -s ../crabby-boot-smoke.service \
+  "$ISO_TMP/rerunwork/config/includes.chroot/etc/systemd/system/multi-user.target.wants/crabby-boot-smoke.service"
+sh "$DISTRO/build-iso.sh" "$ISO_TMP/rerunwork" >/dev/null 2>&1
+[ "$?" != "2" ] || err "build-iso.sh refused re-run workdir with profile wants symlink"
 rm -rf "$ISO_TMP"
 set -e
 echo "build-iso strict: extra args/system workdir/bad SKIP_CARGO/spelled+symlinked workdir refused rc2"

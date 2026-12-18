@@ -19,6 +19,8 @@ case "${SKIP_CARGO:-}" in
   *) echo "SKIP_CARGO must be unset, 0, or 1 (got: $SKIP_CARGO)" >&2; exit 2 ;;
 esac
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+PROFILE="$ROOT/packaging/distro/live-build"
+MANIFEST="$ROOT/packaging/suite-apps.tsv"
 WORK="${1:-$ROOT/target/distro-build}"
 # The workdir gets mkdir -p, a profile copy, and `lb build` run
 # inside it (as root in CI): never a system directory, and never
@@ -33,7 +35,9 @@ case "$WORK" in
 esac
 case "$WORK" in
   /*) ;;
-  *) WORK="$PWD/$WORK" ;;
+  # pwd -P, not $PWD: a stale or logical PWD would judge (and
+  # create) the workdir somewhere other than where it resolves.
+  *) WORK="$(pwd -P)/$WORK" ;;
 esac
 case "$WORK" in
   /|/bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|\
@@ -61,11 +65,27 @@ done
 if [ -L "$WORK/config" ]; then
   echo "refusing symlinked profile destination: $WORK/config" >&2; exit 2
 fi
+# cp -r merges into a pre-existing $WORK/config tree: a symlinked
+# subcomponent at any path the profile copy descends into or
+# overwrites (config/hooks -> /etc/...) would be written through.
+# Refuse a symlinked counterpart for every profile dir/regular
+# file. The profile's own symlink (systemd wants) is exempt, so
+# re-running into the same workdir still works.
+if [ -d "$WORK/config" ]; then
+  _bad="$(find "$PROFILE/config" \( -type d -o -type f \) -print |
+    while IFS= read -r _src; do
+      _rel=${_src#"$PROFILE/config"}
+      if [ -L "$WORK/config$_rel" ]; then
+        echo "$WORK/config$_rel"
+      fi
+    done)"
+  if [ -n "$_bad" ]; then
+    echo "refusing symlinked profile merge target: $_bad" >&2; exit 2
+  fi
+fi
 if [ -e "$WORK" ] && [ ! -d "$WORK" ]; then
   echo "build workdir exists and is not a directory: $WORK" >&2; exit 2
 fi
-PROFILE="$ROOT/packaging/distro/live-build"
-MANIFEST="$ROOT/packaging/suite-apps.tsv"
 
 command -v lb >/dev/null || { echo "live-build not installed (apt install live-build xorriso squashfs-tools)"; exit 1; }
 [ -f "$MANIFEST" ] || { echo "missing $MANIFEST"; exit 1; }
