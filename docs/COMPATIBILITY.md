@@ -424,6 +424,14 @@ refuse to launch, and `assoc decide` stays decision-only.
   holding the pipe hanging capture. Evidence is a fake-client
   fixture; nothing reloads tmpfiles or installs the guest
   host service, and no real Looking Glass run is verified.
+  It only pays off with a passed-through GPU. The IVSHMEM device is also wired into
+  the VM spec/plan (`--looking-glass WxH:/abs/shm-path` on
+  `vm-plan`/`vm-run`/`vm registry add`, persisted as a
+  registry `looking-glass` line; unset plans no surface):
+  the plan emits the memory-backend-file + ivshmem-plain
+  fragments sized from the spec resolution and names the
+  prepare step, but the file must still be prepared at that
+  exact size before QEMU starts.
   It only pays off with a passed-through GPU.
 - Emulated TPM has a guarded `swtpm` supervisor (`swtpm.rs`,
   CLI `tpm plan|serve --socket PATH --state-dir DIR
