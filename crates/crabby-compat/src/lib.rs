@@ -37,6 +37,7 @@ pub mod looking_glass;
 pub mod prefix;
 pub mod probe;
 pub mod profile;
+pub mod spice;
 mod textfmt;
 pub mod vfio;
 pub mod vm;
@@ -87,6 +88,7 @@ pub use profile::{
     apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode, DllOverride,
     ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
 };
+pub use spice::{plan_spice, SpiceDisplay, SpiceListen, SpicePlan, SpiceRequest};
 pub use vfio::{
     plan_passthrough, probe_iommu_groups, IommuGroup, PassthroughPlan, PassthroughRequest,
     PciAddress, PciDevice, VfioStep,
