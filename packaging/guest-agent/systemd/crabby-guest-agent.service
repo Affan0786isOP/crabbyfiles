@@ -1,5 +1,5 @@
 [Unit]
-Description=CrabbyFiles guest agent (seamless VM windows/clipboard)
+Description=CrabbyFiles guest agent (seamless VM windows/clipboard/file transfer)
 Documentation=https://github.com/crabbyfiles/crabbyfiles/blob/main/docs/COMPATIBILITY.md
 After=graphical-session.target
 PartOf=graphical-session.target
@@ -8,9 +8,13 @@ PartOf=graphical-session.target
 Type=simple
 # Seam files live in the private runtime dir the sync unit
 # maintains; caps are offered only for configured seams.
+# File-transfer dirs are persistent (received files must
+# survive logout), under the user's data dir; the receiver
+# refuses symlinked components and never overwrites.
 RuntimeDirectory=crabby-guest
 RuntimeDirectoryMode=0700
-ExecStart=/usr/local/bin/crabby-guest-agent --windows-feed %t/crabby-guest/windows.feed --clipboard-file %t/crabby-guest/clipboard.seam --reconnect-secs 5 --execute
+ExecStartPre=/usr/bin/mkdir -p %h/.local/share/crabby/guest-agent/files-inbox %h/.local/share/crabby/guest-agent/files-outbox
+ExecStart=/usr/local/bin/crabby-guest-agent --windows-feed %t/crabby-guest/windows.feed --clipboard-file %t/crabby-guest/clipboard.seam --file-inbox %h/.local/share/crabby/guest-agent/files-inbox --file-outbox %h/.local/share/crabby/guest-agent/files-outbox --reconnect-secs 5 --execute
 Restart=on-failure
 RestartSec=5
 # The agent only reads/writes its seam files and the
@@ -19,7 +23,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%t/crabby-guest
+ReadWritePaths=%t/crabby-guest %h/.local/share/crabby/guest-agent
 
 [Install]
 WantedBy=graphical-session.target

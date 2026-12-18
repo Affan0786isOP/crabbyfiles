@@ -23,15 +23,29 @@
 //! seam directory configured (`outbox`/`inbox` name lists,
 //! see [`crate::drag_drop`]) the daemon announces outbox
 //! offers and records inbound host offers to the inbox —
-//! names only, never materialized as files. Evidence is
-//! fixture hosts over real sockets; no live guest channel
+//! names only, never materialized as files. File transfer
+//! follows the same model, with contents: with a file inbox
+//! directory configured the daemon stores host->guest files
+//! there under their offered base name (size- and
+//! digest-verified, never overwriting an existing name);
+//! with a file outbox directory it offers regular files
+//! appearing there guest->host and renames each to
+//! `<name>.sent` only after the host confirms storage —
+//! never deleting a file and never overwriting a `.sent`
+//! name. Dotfiles and `.part`/`.sent` names are skipped, so
+//! writers should stage under such a name and rename into
+//! place. The file-transfer cap is offered only when at
+//! least one of the two directories is configured. Evidence
+//! is fixture hosts over real sockets; no live guest channel
 //! has been verified.
 
+use crate::file_transfer::{FileReceiver, FileSender};
 use crate::guest_agent::{
-    caps, check_clipboard_payload, AgentMessage, ClipboardFormat, MAX_TITLE_BYTES, MAX_WINDOWS,
+    caps, check_clipboard_payload, check_drag_name, AgentMessage, ClipboardFormat, MAX_FILE_BYTES,
+    MAX_TITLE_BYTES, MAX_WINDOWS,
 };
 use crate::guest_agent_client::{read_frame, write_frame, ClientSession, FrameReadError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -64,6 +78,16 @@ pub const MAX_QUEUED_INBOUND_MESSAGES: usize = 64;
 /// `--handshake-secs`) and always capped by `max_runtime`.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Cap on outbox directory entries examined per poll, so a
+/// planted tree with millions of entries cannot make the
+/// session loop collect (and stat) them all.
+pub const MAX_OUTBOX_ENTRIES: usize = 256;
+
+/// File chunks streamed per session-loop iteration after the
+/// host accepts an outbox offer. Bounded so inbound host
+/// messages stay responsive during a large send.
+pub const FILE_CHUNK_BURST: usize = 16;
+
 #[derive(Clone, Debug)]
 pub struct GuestAgentConfig {
     pub agent_name: String,
@@ -78,6 +102,19 @@ pub struct GuestAgentConfig {
     /// `inbox` name lists (see [`crate::drag_drop`]).
     /// `None` = drag-drop cap not offered.
     pub drag_drop_dir: Option<PathBuf>,
+    /// File-transfer inbox directory: host->guest files are
+    /// stored here under their offered base name, never
+    /// overwriting. `None` = host file offers are aborted
+    /// (the cap is still offered when the outbox is set).
+    pub file_inbox_dir: Option<PathBuf>,
+    /// File-transfer outbox directory: regular files
+    /// appearing here are offered guest->host, then renamed
+    /// `<name>.sent` once the host confirms storage.
+    /// `None` = nothing is offered.
+    pub file_outbox_dir: Option<PathBuf>,
+    /// Per-file size ceiling in both directions (the
+    /// protocol hard cap still applies on top).
+    pub file_max_bytes: u64,
     pub heartbeat_interval: Duration,
     pub poll_interval: Duration,
     /// Wait for the host hello-ack. Capped by `max_runtime`
@@ -96,6 +133,9 @@ impl Default for GuestAgentConfig {
             windows_feed: None,
             clipboard_file: None,
             drag_drop_dir: None,
+            file_inbox_dir: None,
+            file_outbox_dir: None,
+            file_max_bytes: MAX_FILE_BYTES,
             heartbeat_interval: Duration::from_secs(5),
             poll_interval: Duration::from_millis(250),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
@@ -115,6 +155,9 @@ pub fn offered_caps(config: &GuestAgentConfig) -> u32 {
     }
     if config.drag_drop_dir.is_some() {
         offered |= caps::DRAG_DROP;
+    }
+    if config.file_inbox_dir.is_some() || config.file_outbox_dir.is_some() {
+        offered |= caps::FILE_TRANSFER;
     }
     offered
 }
@@ -328,6 +371,15 @@ pub struct GuestAgentReport {
     pub clipboard_received: u64,
     pub drag_offers_sent: u64,
     pub drag_offers_received: u64,
+    /// Outbox files the host confirmed stored (`FileStored`).
+    pub files_sent: usize,
+    /// Host->guest files verified and stored in the inbox.
+    pub files_received: usize,
+    /// Failed or refused file transfers in either direction
+    /// (refused offers, chunk/digest failures, host aborts,
+    /// unreadable outbox files), including a `.sent` rename
+    /// that could not be done after a confirmed send.
+    pub file_errors: usize,
     /// Drag-drop seam error transitions (subset of
     /// `feed_errors`): unreadable/invalid outbox list, or
     /// an inbox record that could not be written.
@@ -547,6 +599,162 @@ enum Inbound {
     Failed(String),
 }
 
+/// An abort reason safe to put on the wire: truncated to
+/// 200 chars, with control/bidi characters (which the
+/// protocol refuses in text fields, and which a configured
+/// path could contain) replaced, so reporting a failure can
+/// never itself fail the send.
+fn abort_reason(reason: &str) -> String {
+    reason
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(200)
+        .collect()
+}
+
+/// One outbound (guest->host) send in flight. At most one
+/// exists at a time; `offered` is false while the offer is
+/// still pending (e.g. waiting out the concurrent-transfer
+/// cap), so the file is hashed once, not on every poll.
+struct OutboundSend {
+    transfer_id: u32,
+    path: PathBuf,
+    name: String,
+    sender: FileSender,
+    offered: bool,
+    accepted: bool,
+    complete_sent: bool,
+}
+
+/// First transfer id at or after `start` not held by an
+/// inbound receiver (ids are unique across both directions;
+/// the session validator still has the final say).
+fn next_free_transfer_id(start: u32, receivers: &BTreeMap<u32, FileReceiver>) -> u32 {
+    let mut id = if start == 0 { 1 } else { start };
+    while receivers.contains_key(&id) {
+        id = id.wrapping_add(1);
+        if id == 0 {
+            id = 1;
+        }
+    }
+    id
+}
+
+/// The next outbox file to offer: the first (by name, for
+/// determinism) regular file that is not a dotfile, not a
+/// `.part`/`.sent` staging or done name, not already sent
+/// or failed this session, and whose name passes the
+/// protocol base-name rule. Symlinks and non-regular files
+/// are skipped, never followed. The listing is capped at
+/// [`MAX_OUTBOX_ENTRIES`] entries examined.
+fn scan_file_outbox(
+    dir: &Path,
+    sent: &BTreeSet<String>,
+    failed: &BTreeSet<String>,
+) -> Result<Option<PathBuf>, String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot list file outbox {}: {e}", dir.display()))?;
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.take(MAX_OUTBOX_ENTRIES) {
+        let Ok(entry) = entry else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.')
+            || name.ends_with(".sent")
+            || name.ends_with(".part")
+            || sent.contains(&name)
+            || failed.contains(&name)
+            || check_drag_name(&name).is_err()
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        candidates.push((name, path));
+    }
+    candidates.sort();
+    Ok(candidates.into_iter().next().map(|(_, path)| path))
+}
+
+/// Rename a confirmed-sent outbox file to `<name>.sent`
+/// (or `<name>.<transfer_id>.sent` when that name is taken).
+/// Never overwrites and never deletes the payload: the
+/// publish is a hard link that fails if the target exists,
+/// with an existence-check + rename fallback for
+/// filesystems without hard links. If both names are taken
+/// the file is left in place and an error returned; the
+/// caller still records it sent for this session.
+fn rename_sent_file(path: &Path, transfer_id: u32) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{} has no usable file name", path.display()))?;
+    for candidate in [format!("{name}.sent"), format!("{name}.{transfer_id}.sent")] {
+        let target = path.with_file_name(&candidate);
+        match std::fs::hard_link(path, &target) {
+            Ok(()) => {
+                return std::fs::remove_file(path).map_err(|e| {
+                    format!(
+                        "sent file is linked as {} but the outbox name {} \
+                         could not be removed: {e}",
+                        target.display(),
+                        path.display()
+                    )
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    continue;
+                }
+                return std::fs::rename(path, &target).map_err(|e| {
+                    format!(
+                        "cannot rename sent file {} to {}: {e}",
+                        path.display(),
+                        target.display()
+                    )
+                });
+            }
+        }
+    }
+    Err(format!(
+        "both .sent names for {} already exist; leaving the file in place",
+        path.display()
+    ))
+}
+
+/// A configured file inbox/outbox must already exist as a
+/// plain directory with no symlinked component, checked
+/// before the handshake so a bad seam fails fast (same rule
+/// as the drag-drop seam).
+fn validate_file_dir(dir: &Path, what: &str) -> Result<(), String> {
+    crate::detection::refuse_symlinked_dir_components(dir, what)?;
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("cannot stat {what} {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("{what} {} is not a plain directory", dir.display()));
+    }
+    Ok(())
+}
+
 /// Run one guest-agent session over an already-connected
 /// stream split into reader/writer halves (Unix socket
 /// `try_clone`, virtio-serial device `try_clone`, or a test
@@ -611,6 +819,17 @@ where
             Err(_) if !outbox.exists() => drag_state = Vec::new(),
             Err(e) => return Err(e),
         }
+    }
+
+    // File seams fail fast too: both directories must
+    // already exist as plain directories, so a planted
+    // symlink cannot redirect stored files or offered
+    // contents.
+    if let Some(dir) = &config.file_inbox_dir {
+        validate_file_dir(dir, "file inbox directory")?;
+    }
+    if let Some(dir) = &config.file_outbox_dir {
+        validate_file_dir(dir, "file outbox directory")?;
     }
 
     let offered = offered_caps(config);
@@ -699,6 +918,9 @@ where
         clipboard_received: 0,
         drag_offers_sent: 0,
         drag_offers_received: 0,
+        files_sent: 0,
+        files_received: 0,
+        file_errors: 0,
         drag_drop_errors: 0,
         feed_errors: 0,
         windows_feed_errors: 0,
@@ -775,6 +997,18 @@ where
         last_drag_sent = drag_state.clone();
     }
 
+    // File-transfer state: inbound receivers by transfer id,
+    // at most one outbound send, and the names already sent
+    // or failed this session (a failed file is not retried
+    // until the next session; a sent file left in place by a
+    // failed `.sent` rename is not re-offered).
+    let mut file_receivers: BTreeMap<u32, FileReceiver> = BTreeMap::new();
+    let mut outbound_send: Option<OutboundSend> = None;
+    let mut sent_files: BTreeSet<String> = BTreeSet::new();
+    let mut failed_files: BTreeSet<String> = BTreeSet::new();
+    let mut next_transfer_id: u32 = 1;
+    let mut outbox_error_tracker = SeamErrorTracker::default();
+
     let mut heartbeat_seq: u64 = 0;
     let mut next_heartbeat = Instant::now() + config.heartbeat_interval;
     // Send the first heartbeat promptly so the host sees
@@ -799,7 +1033,19 @@ where
                 break;
             }
         }
-        match rx.recv_timeout(config.poll_interval) {
+        // While an accepted outbox send still has chunks to
+        // stream, wake promptly between bursts instead of
+        // waiting out the full poll interval; inbound is
+        // still checked every iteration.
+        let streaming = outbound_send
+            .as_ref()
+            .is_some_and(|active| active.accepted && !active.complete_sent);
+        let wait = if streaming {
+            config.poll_interval.min(Duration::from_millis(5))
+        } else {
+            config.poll_interval
+        };
+        match rx.recv_timeout(wait) {
             Ok(Inbound::Message(msg)) => {
                 let is_shutdown = matches!(msg, AgentMessage::Shutdown { .. });
                 let is_error = matches!(msg, AgentMessage::Error { .. });
@@ -836,6 +1082,149 @@ where
                                         report.feed_errors += 1;
                                     }
                                 }
+                            }
+                        }
+                    }
+                    // File transfer. `accept_inbound` above has
+                    // already validated direction, caps, ids,
+                    // offsets, and sizes; what remains is the
+                    // storage/send bookkeeping. Every reply
+                    // goes through `send`, so outbound state is
+                    // validated the same way.
+                    AgentMessage::FileOffer {
+                        transfer_id,
+                        name,
+                        size,
+                        sha256,
+                        ..
+                    } => {
+                        let reply = match &config.file_inbox_dir {
+                            Some(inbox) => match FileReceiver::begin(
+                                inbox,
+                                *transfer_id,
+                                name,
+                                *size,
+                                *sha256,
+                                config.file_max_bytes,
+                            ) {
+                                Ok(receiver) => {
+                                    file_receivers.insert(*transfer_id, receiver);
+                                    AgentMessage::FileAccept {
+                                        transfer_id: *transfer_id,
+                                    }
+                                }
+                                Err(reason) => {
+                                    report.file_errors += 1;
+                                    AgentMessage::FileAbort {
+                                        transfer_id: *transfer_id,
+                                        reason: abort_reason(&reason),
+                                    }
+                                }
+                            },
+                            None => {
+                                report.file_errors += 1;
+                                AgentMessage::FileAbort {
+                                    transfer_id: *transfer_id,
+                                    reason: "no file inbox configured".into(),
+                                }
+                            }
+                        };
+                        send(&mut writer, &mut session, &reply)?;
+                    }
+                    AgentMessage::FileChunk {
+                        transfer_id,
+                        offset,
+                        data,
+                    } => {
+                        let failure = match file_receivers.get_mut(transfer_id) {
+                            Some(receiver) => receiver.write_chunk(*offset, data).err(),
+                            None => Some(format!("no active receiver for transfer {transfer_id}")),
+                        };
+                        if let Some(reason) = failure {
+                            if let Some(receiver) = file_receivers.remove(transfer_id) {
+                                receiver.abort();
+                            }
+                            report.file_errors += 1;
+                            send(
+                                &mut writer,
+                                &mut session,
+                                &AgentMessage::FileAbort {
+                                    transfer_id: *transfer_id,
+                                    reason: abort_reason(&reason),
+                                },
+                            )?;
+                        }
+                    }
+                    AgentMessage::FileComplete { transfer_id } => {
+                        let reply = match file_receivers.remove(transfer_id) {
+                            Some(receiver) => match receiver.finish() {
+                                Ok(_) => {
+                                    report.files_received += 1;
+                                    AgentMessage::FileStored {
+                                        transfer_id: *transfer_id,
+                                    }
+                                }
+                                Err(reason) => {
+                                    report.file_errors += 1;
+                                    AgentMessage::FileAbort {
+                                        transfer_id: *transfer_id,
+                                        reason: abort_reason(&reason),
+                                    }
+                                }
+                            },
+                            None => {
+                                report.file_errors += 1;
+                                AgentMessage::FileAbort {
+                                    transfer_id: *transfer_id,
+                                    reason: format!(
+                                        "no active receiver for transfer {transfer_id}"
+                                    ),
+                                }
+                            }
+                        };
+                        send(&mut writer, &mut session, &reply)?;
+                    }
+                    AgentMessage::FileAbort { transfer_id, .. } => {
+                        // Host killed a transfer: drop the
+                        // inbound receiver (temp file removed)
+                        // or mark the outbound file failed for
+                        // this session, leaving it in place.
+                        if let Some(receiver) = file_receivers.remove(transfer_id) {
+                            receiver.abort();
+                            report.file_errors += 1;
+                        } else if outbound_send
+                            .as_ref()
+                            .is_some_and(|active| active.transfer_id == *transfer_id)
+                        {
+                            let done = outbound_send.take().unwrap();
+                            failed_files.insert(done.name);
+                            report.file_errors += 1;
+                        }
+                    }
+                    AgentMessage::FileAccept { transfer_id } => {
+                        if let Some(active) = outbound_send.as_mut() {
+                            if active.transfer_id == *transfer_id {
+                                // Streaming happens in the
+                                // outbox poll below, this same
+                                // iteration.
+                                active.accepted = true;
+                            }
+                        }
+                    }
+                    AgentMessage::FileStored { transfer_id } => {
+                        if outbound_send
+                            .as_ref()
+                            .is_some_and(|active| active.transfer_id == *transfer_id)
+                        {
+                            let done = outbound_send.take().unwrap();
+                            // Record sent before the rename: if
+                            // the rename cannot be done the file
+                            // stays in place but is not
+                            // re-offered this session.
+                            sent_files.insert(done.name);
+                            report.files_sent += 1;
+                            if rename_sent_file(&done.path, *transfer_id).is_err() {
+                                report.file_errors += 1;
                             }
                         }
                     }
@@ -1017,6 +1406,145 @@ where
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if negotiated & caps::FILE_TRANSFER != 0 {
+            if let Some(outbox) = &config.file_outbox_dir {
+                // Pick the next file to offer (one active
+                // send at a time). An unreadable/oversize
+                // file is marked failed for this session and
+                // counted, never retried in a hot loop.
+                if outbound_send.is_none() {
+                    match scan_file_outbox(outbox, &sent_files, &failed_files) {
+                        Ok(Some(path)) => {
+                            outbox_error_tracker.record_ok();
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            match FileSender::open(&path, config.file_max_bytes) {
+                                Ok(sender) => {
+                                    outbound_send = Some(OutboundSend {
+                                        transfer_id: next_free_transfer_id(
+                                            next_transfer_id,
+                                            &file_receivers,
+                                        ),
+                                        path,
+                                        name,
+                                        sender,
+                                        offered: false,
+                                        accepted: false,
+                                        complete_sent: false,
+                                    });
+                                }
+                                Err(_) => {
+                                    failed_files.insert(name);
+                                    report.file_errors += 1;
+                                }
+                            }
+                        }
+                        Ok(None) => outbox_error_tracker.record_ok(),
+                        Err(_) => {
+                            // Outbox became unreadable mid-
+                            // session: count the transition,
+                            // keep the session alive.
+                            if outbox_error_tracker.record_error() {
+                                report.file_errors += 1;
+                            }
+                        }
+                    }
+                }
+
+                // Offer the pending send. The id is refreshed
+                // against inbound receivers first (the host
+                // may have taken the pending id); a collision
+                // the session validator still reports is
+                // bumped and retried once, then the file is
+                // marked failed. Hitting the concurrent cap
+                // is transient: the send stays pending and is
+                // retried next poll without re-hashing.
+                if outbound_send.as_ref().is_some_and(|active| !active.offered) {
+                    let mut offer_result = {
+                        let active = outbound_send.as_mut().unwrap();
+                        active.transfer_id =
+                            next_free_transfer_id(active.transfer_id, &file_receivers);
+                        let offer = active.sender.offer(active.transfer_id, true);
+                        send(&mut writer, &mut session, &offer)
+                    };
+                    if matches!(&offer_result, Err(e) if e.contains("already in use")) {
+                        let active = outbound_send.as_mut().unwrap();
+                        active.transfer_id = next_free_transfer_id(
+                            active.transfer_id.wrapping_add(1),
+                            &file_receivers,
+                        );
+                        let offer = active.sender.offer(active.transfer_id, true);
+                        offer_result = send(&mut writer, &mut session, &offer);
+                    }
+                    match offer_result {
+                        Ok(()) => {
+                            let active = outbound_send.as_mut().unwrap();
+                            active.offered = true;
+                            next_transfer_id = active.transfer_id.wrapping_add(1);
+                            if next_transfer_id == 0 {
+                                next_transfer_id = 1;
+                            }
+                        }
+                        Err(e) if e.contains("concurrent-transfer cap") => {}
+                        Err(e) if e.contains("already in use") => {
+                            let done = outbound_send.take().unwrap();
+                            failed_files.insert(done.name);
+                            report.file_errors += 1;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+
+                // Stream an accepted send in bounded bursts
+                // so inbound stays responsive; complete as
+                // soon as the sender is exhausted (including
+                // a zero-length file, which has no chunks).
+                let mut stream_failure: Option<String> = None;
+                if let Some(active) = outbound_send.as_mut() {
+                    if active.offered && active.accepted && !active.complete_sent {
+                        for _ in 0..FILE_CHUNK_BURST {
+                            match active.sender.next_chunk(active.transfer_id) {
+                                Some(Ok(chunk)) => {
+                                    send(&mut writer, &mut session, &chunk)?;
+                                }
+                                Some(Err(reason)) => {
+                                    stream_failure = Some(reason);
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                        if stream_failure.is_none() && active.sender.is_exhausted() {
+                            let complete = AgentMessage::FileComplete {
+                                transfer_id: active.transfer_id,
+                            };
+                            send(&mut writer, &mut session, &complete)?;
+                            active.complete_sent = true;
+                        }
+                    }
+                }
+                if let Some(reason) = stream_failure {
+                    // The file changed under the sender: abort
+                    // the transfer, mark the file failed for
+                    // this session, leave it in place.
+                    let done = outbound_send.take().unwrap();
+                    failed_files.insert(done.name);
+                    report.file_errors += 1;
+                    send(
+                        &mut writer,
+                        &mut session,
+                        &AgentMessage::FileAbort {
+                            transfer_id: done.transfer_id,
+                            reason: abort_reason(&reason),
+                        },
+                    )?;
                 }
             }
         }
@@ -1242,6 +1770,31 @@ mod tests {
             offered_caps(&full),
             caps::HEARTBEAT | caps::WINDOWS | caps::CLIPBOARD | caps::DRAG_DROP
         );
+        // Either file directory alone offers file transfer.
+        let inbox_only = GuestAgentConfig {
+            file_inbox_dir: Some(PathBuf::from("/tmp/file-inbox")),
+            ..GuestAgentConfig::default()
+        };
+        assert_eq!(
+            offered_caps(&inbox_only),
+            caps::HEARTBEAT | caps::FILE_TRANSFER
+        );
+        let outbox_only = GuestAgentConfig {
+            file_outbox_dir: Some(PathBuf::from("/tmp/file-outbox")),
+            ..GuestAgentConfig::default()
+        };
+        assert_eq!(
+            offered_caps(&outbox_only),
+            caps::HEARTBEAT | caps::FILE_TRANSFER
+        );
+        assert_eq!(GuestAgentConfig::default().file_max_bytes, MAX_FILE_BYTES);
+    }
+
+    #[test]
+    fn abort_reasons_are_truncated_and_sanitized() {
+        let reason = abort_reason(&format!("bad\u{1b}[31m{}\npath", "x".repeat(300)));
+        assert_eq!(reason.chars().count(), 200);
+        assert!(!reason.chars().any(|c| c.is_control()));
     }
 
     #[cfg(unix)]
@@ -1527,6 +2080,328 @@ mod tests {
         assert_eq!(report.drag_offers_sent, 2);
         assert_eq!(report.drag_offers_received, 1);
         assert_eq!(report.drag_drop_errors, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn file_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-guest-agent-{tag}-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn host_read_msg(stream: &mut std::os::unix::net::UnixStream) -> AgentMessage {
+        use crate::guest_agent::decode_frame;
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).unwrap();
+        let len = u32::from_le_bytes(header) as usize;
+        let mut buf = header.to_vec();
+        buf.resize(4 + len, 0);
+        stream.read_exact(&mut buf[4..]).unwrap();
+        decode_frame(&buf).unwrap().0
+    }
+
+    #[cfg(unix)]
+    fn host_send_msg(stream: &mut std::os::unix::net::UnixStream, msg: &AgentMessage) {
+        use crate::guest_agent::encode_message;
+        stream.write_all(&encode_message(msg).unwrap()).unwrap();
+    }
+
+    /// Read until a non-heartbeat message arrives (bounded,
+    /// so a broken daemon fails the test instead of hanging).
+    #[cfg(unix)]
+    fn host_read_non_heartbeat(stream: &mut std::os::unix::net::UnixStream) -> AgentMessage {
+        for _ in 0..100 {
+            match host_read_msg(stream) {
+                AgentMessage::Heartbeat { .. } => {}
+                other => return other,
+            }
+        }
+        panic!("only heartbeats from the daemon");
+    }
+
+    #[cfg(unix)]
+    fn host_handshake(
+        host_read: &mut std::os::unix::net::UnixStream,
+        host_write: &mut std::os::unix::net::UnixStream,
+        expected_caps: u32,
+    ) {
+        host_read
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        match host_read_msg(host_read) {
+            AgentMessage::Hello { caps: offered, .. } => assert_eq!(offered, expected_caps),
+            other => panic!("expected hello, got {}", other.describe()),
+        }
+        host_send_msg(
+            host_write,
+            &AgentMessage::HelloAck {
+                version: PROTOCOL_VERSION,
+                caps: expected_caps,
+                clipboard_max_bytes: 0,
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_inbox_session_against_fake_host() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = file_test_dir("file-inbox");
+        let inbox = dir.join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        // Over one chunk, so the transfer takes several.
+        let data: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+
+        let (host, guest) = UnixStream::pair().unwrap();
+        let config = GuestAgentConfig {
+            file_inbox_dir: Some(inbox.clone()),
+            heartbeat_interval: Duration::from_millis(50),
+            poll_interval: Duration::from_millis(10),
+            max_runtime: Some(Duration::from_secs(10)),
+            ..GuestAgentConfig::default()
+        };
+        let guest_reader = guest.try_clone().unwrap();
+        let agent = std::thread::spawn(move || run_guest_agent(guest_reader, guest, &config));
+        let mut host_read = host.try_clone().unwrap();
+        let mut host_write = host;
+        host_handshake(
+            &mut host_read,
+            &mut host_write,
+            caps::HEARTBEAT | caps::FILE_TRANSFER,
+        );
+
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::FileOffer {
+                transfer_id: 42,
+                guest_to_host: false,
+                name: "hello.bin".into(),
+                size: data.len() as u64,
+                sha256: crate::file_transfer::sha256(&data),
+            },
+        );
+        match host_read_non_heartbeat(&mut host_read) {
+            AgentMessage::FileAccept { transfer_id: 42 } => {}
+            other => panic!("expected file-accept, got {}", other.describe()),
+        }
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let end = (offset + 100_000).min(data.len());
+            host_send_msg(
+                &mut host_write,
+                &AgentMessage::FileChunk {
+                    transfer_id: 42,
+                    offset: offset as u64,
+                    data: data[offset..end].to_vec(),
+                },
+            );
+            offset = end;
+        }
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::FileComplete { transfer_id: 42 },
+        );
+        match host_read_non_heartbeat(&mut host_read) {
+            AgentMessage::FileStored { transfer_id: 42 } => {}
+            other => panic!("expected file-stored, got {}", other.describe()),
+        }
+        assert_eq!(std::fs::read(inbox.join("hello.bin")).unwrap(), data);
+        assert_eq!(
+            std::fs::read_dir(&inbox).unwrap().count(),
+            1,
+            "no temp file left behind"
+        );
+
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::Shutdown {
+                reason: "test done".into(),
+            },
+        );
+        let report = agent.join().unwrap().unwrap();
+        assert_eq!(report.end_reason, EndReason::HostShutdown);
+        assert_eq!(report.files_received, 1);
+        assert_eq!(report.files_sent, 0);
+        assert_eq!(report.file_errors, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_outbox_session_against_fake_host() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = file_test_dir("file-outbox");
+        let outbox = dir.join("outbox");
+        std::fs::create_dir(&outbox).unwrap();
+        let data: Vec<u8> = (0..300_000).map(|i| (i % 253) as u8).collect();
+        std::fs::write(outbox.join("payload.bin"), &data).unwrap();
+        // Staging/done names are never offered.
+        std::fs::write(outbox.join(".hidden"), b"no").unwrap();
+        std::fs::write(outbox.join("skip.part"), b"no").unwrap();
+        std::fs::write(outbox.join("old.txt.sent"), b"no").unwrap();
+
+        let (host, guest) = UnixStream::pair().unwrap();
+        let config = GuestAgentConfig {
+            file_outbox_dir: Some(outbox.clone()),
+            heartbeat_interval: Duration::from_millis(50),
+            poll_interval: Duration::from_millis(10),
+            max_runtime: Some(Duration::from_secs(10)),
+            ..GuestAgentConfig::default()
+        };
+        let guest_reader = guest.try_clone().unwrap();
+        let agent = std::thread::spawn(move || run_guest_agent(guest_reader, guest, &config));
+        let mut host_read = host.try_clone().unwrap();
+        let mut host_write = host;
+        host_handshake(
+            &mut host_read,
+            &mut host_write,
+            caps::HEARTBEAT | caps::FILE_TRANSFER,
+        );
+
+        let transfer_id = match host_read_non_heartbeat(&mut host_read) {
+            AgentMessage::FileOffer {
+                transfer_id,
+                guest_to_host: true,
+                name,
+                size,
+                sha256,
+            } => {
+                assert_eq!(name, "payload.bin");
+                assert_eq!(size, data.len() as u64);
+                assert_eq!(sha256, crate::file_transfer::sha256(&data));
+                transfer_id
+            }
+            other => panic!("expected file-offer, got {}", other.describe()),
+        };
+        host_send_msg(&mut host_write, &AgentMessage::FileAccept { transfer_id });
+
+        let mut reassembled: Vec<u8> = Vec::new();
+        let mut completed = false;
+        for _ in 0..100 {
+            if completed {
+                break;
+            }
+            match host_read_msg(&mut host_read) {
+                AgentMessage::FileChunk {
+                    transfer_id: id,
+                    offset,
+                    data: chunk,
+                } => {
+                    assert_eq!(id, transfer_id);
+                    assert_eq!(offset, reassembled.len() as u64);
+                    reassembled.extend_from_slice(&chunk);
+                }
+                AgentMessage::FileComplete { transfer_id: id } => {
+                    assert_eq!(id, transfer_id);
+                    completed = true;
+                }
+                AgentMessage::Heartbeat { .. } => {}
+                other => panic!("unexpected {}", other.describe()),
+            }
+        }
+        assert!(completed, "daemon completed the send");
+        assert_eq!(reassembled, data);
+        assert_eq!(
+            crate::file_transfer::sha256(&reassembled),
+            crate::file_transfer::sha256(&data)
+        );
+
+        host_send_msg(&mut host_write, &AgentMessage::FileStored { transfer_id });
+        // The daemon renames to .sent once storage is
+        // confirmed; poll briefly instead of sleeping blind.
+        let sent_path = outbox.join("payload.bin.sent");
+        for _ in 0..200 {
+            if sent_path.exists() && !outbox.join("payload.bin").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(&sent_path).unwrap(), data);
+        assert!(!outbox.join("payload.bin").exists(), "renamed, not copied");
+
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::Shutdown {
+                reason: "test done".into(),
+            },
+        );
+        let report = agent.join().unwrap().unwrap();
+        assert_eq!(report.end_reason, EndReason::HostShutdown);
+        assert_eq!(report.files_sent, 1);
+        assert_eq!(report.files_received, 0);
+        assert_eq!(report.file_errors, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_offer_without_inbox_is_aborted() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = file_test_dir("file-no-inbox");
+        let outbox = dir.join("outbox");
+        std::fs::create_dir(&outbox).unwrap();
+
+        let (host, guest) = UnixStream::pair().unwrap();
+        // Outbox only: the cap is negotiated, but there is
+        // nowhere to store a host->guest file.
+        let config = GuestAgentConfig {
+            file_outbox_dir: Some(outbox),
+            heartbeat_interval: Duration::from_millis(50),
+            poll_interval: Duration::from_millis(10),
+            max_runtime: Some(Duration::from_secs(10)),
+            ..GuestAgentConfig::default()
+        };
+        let guest_reader = guest.try_clone().unwrap();
+        let agent = std::thread::spawn(move || run_guest_agent(guest_reader, guest, &config));
+        let mut host_read = host.try_clone().unwrap();
+        let mut host_write = host;
+        host_handshake(
+            &mut host_read,
+            &mut host_write,
+            caps::HEARTBEAT | caps::FILE_TRANSFER,
+        );
+
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::FileOffer {
+                transfer_id: 7,
+                guest_to_host: false,
+                name: "nope.bin".into(),
+                size: 3,
+                sha256: crate::file_transfer::sha256(b"abc"),
+            },
+        );
+        match host_read_non_heartbeat(&mut host_read) {
+            AgentMessage::FileAbort {
+                transfer_id: 7,
+                reason,
+            } => assert!(
+                reason.contains("no file inbox configured"),
+                "reason: {reason}"
+            ),
+            other => panic!("expected file-abort, got {}", other.describe()),
+        }
+
+        host_send_msg(
+            &mut host_write,
+            &AgentMessage::Shutdown {
+                reason: "test done".into(),
+            },
+        );
+        let report = agent.join().unwrap().unwrap();
+        assert_eq!(report.end_reason, EndReason::HostShutdown);
+        assert_eq!(report.files_received, 0);
+        assert_eq!(report.files_sent, 0);
+        assert_eq!(report.file_errors, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

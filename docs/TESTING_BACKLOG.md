@@ -1025,6 +1025,14 @@ app, the testing still owed before the app can be called done.
       reviewed; findings fixed with regression tests (see
       docs/DISTRO_HELPER.md "Security review" — residual
       TOCTOU/disk-identity items recorded there)
+- [x] Helper implementation + security review landed
+      (#559-#593): validation/IPC/audit/polkit staging,
+      sandbox execution backend, GUI polkit client,
+      wizard-to-helper bridge, LUKS passphrase field, and
+      the security review above are in tree with offline
+      tests. Still owed and kept unchecked below: the real
+      execution backend, a real polkit daemon run, and
+      gates 3 (QEMU install harness) / 5 (real hardware)
 - [ ] Helper real execution backend; `execute_real` stays
       refused until gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
@@ -1596,3 +1604,29 @@ app, the testing still owed before the app can be called done.
       host drop target inside a live guest (fixture hosts
       only so far); service-unit loop bridging real drag
       start/drop events to the seam
+- [x] Guest-agent file transfer (2026-12-18, glint):
+      protocol kinds 12-17 + `FILE_TRANSFER` cap
+      (offer = base name/size/SHA-256, accept before
+      chunks, in-order chunks, digest+size verify before
+      `FileStored`), sender/receiver endpoints (existing
+      plain inbox dir, `.part` O_EXCL 0600, no-overwrite
+      final name, symlink-refused sender), host
+      `guest-agent serve --file-inbox/--send-file/
+      --file-max-mib`, client `--caps file` +
+      `--send-file/--file-inbox/--file-max-mib` (dry-run
+      plan), daemon `--file-inbox/--file-outbox/
+      --file-max-mib` with `.sent` rename on host
+      confirmation, packaged unit file dirs + checker
+      pins; fixture-file and socket-host evidence,
+      strict-arg unit tests. No live guest channel yet
+- [ ] Live guest channel file transfer: host <-> agent
+      inside a real QEMU guest, both directions, incl.
+      abort/overwrite-refusal against a real inbox
+- [ ] Virtio-serial wiring proof for the guest-agent
+      channel (chardev + virtserialport fragments are
+      plan-level; no QEMU run has carried the protocol)
+- [ ] Windows guest agent (daemon is Linux/Unix only;
+      Windows seamless guests have no Crabby agent)
+- [ ] Large-file soak at the 512 MiB protocol ceiling
+      (chunk/message caps, timeouts, memory) over a
+      socket host, then over a live guest channel

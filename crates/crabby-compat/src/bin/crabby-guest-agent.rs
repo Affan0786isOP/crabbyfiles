@@ -18,7 +18,7 @@ use crabby_compat::clipboard_bridge::{
     ClipboardTool,
 };
 use crabby_compat::drag_drop::{read_drag_inbox, write_drag_outbox};
-use crabby_compat::guest_agent::caps;
+use crabby_compat::guest_agent::{caps, MAX_FILE_BYTES};
 use crabby_compat::guest_agent_daemon::{
     offered_caps, probe_environment, run_guest_agent, EndReason, GuestAgentConfig,
     DEFAULT_DEVICE_PATH,
@@ -41,6 +41,8 @@ usage:
   crabby-guest-agent [--socket PATH | --device PATH] [--name NAME]
                      [--windows-feed FILE] [--clipboard-file FILE]
                      [--drag-drop-dir DIR]
+                     [--file-inbox DIR] [--file-outbox DIR]
+                     [--file-max-mib N]
                      [--heartbeat-secs N] [--poll-ms N] [--max-secs N]
                      [--handshake-secs N] [--reconnect-secs N] [--execute]
   crabby-guest-agent --probe
@@ -68,6 +70,15 @@ usage:
                        enables the clipboard cap
   --drag-drop-dir DIR  drag-drop seam directory (outbox/inbox
                        name lists); enables the drag-drop cap
+  --file-inbox DIR     receive host files into this existing
+                       directory (never overwriting); enables
+                       the file-transfer cap
+  --file-outbox DIR    offer regular files placed in this
+                       directory to the host (renamed .sent
+                       once stored); enables the file cap
+  --file-max-mib N     per-file size cap in MiB (default 512,
+                       the protocol ceiling; needs an inbox
+                       and/or outbox)
   --heartbeat-secs N   heartbeat interval (default 5)
   --poll-ms N          seam poll interval (default 250)
   --max-secs N         stop cleanly after N seconds (default: run on)
@@ -116,7 +127,9 @@ prints the names without writing; --execute writes atomically
 
 Without seams only the heartbeat cap is offered: this build has
 no display protocol, and the agent never invents windows,
-clipboard contents, or drag offers.";
+clipboard contents, or drag offers. File transfer is likewise
+opt-in: the file cap is offered only with --file-inbox and/or
+--file-outbox configured.";
 
 struct Args {
     socket: Option<PathBuf>,
@@ -156,8 +169,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         };
         match arg {
             "--socket" | "--device" | "--name" | "--windows-feed" | "--clipboard-file"
-            | "--drag-drop-dir" | "--heartbeat-secs" | "--poll-ms" | "--max-secs"
-            | "--handshake-secs" | "--reconnect-secs" => {
+            | "--drag-drop-dir" | "--file-inbox" | "--file-outbox" | "--file-max-mib"
+            | "--heartbeat-secs" | "--poll-ms" | "--max-secs" | "--handshake-secs"
+            | "--reconnect-secs" => {
                 if seen.contains(&arg) {
                     return Err(format!("{arg} given twice"));
                 }
@@ -168,6 +182,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     "--windows-feed" => "--windows-feed",
                     "--clipboard-file" => "--clipboard-file",
                     "--drag-drop-dir" => "--drag-drop-dir",
+                    "--file-inbox" => "--file-inbox",
+                    "--file-outbox" => "--file-outbox",
+                    "--file-max-mib" => "--file-max-mib",
                     "--heartbeat-secs" => "--heartbeat-secs",
                     "--poll-ms" => "--poll-ms",
                     "--max-secs" => "--max-secs",
@@ -182,6 +199,18 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     "--windows-feed" => out.config.windows_feed = Some(PathBuf::from(v)),
                     "--clipboard-file" => out.config.clipboard_file = Some(PathBuf::from(v)),
                     "--drag-drop-dir" => out.config.drag_drop_dir = Some(PathBuf::from(v)),
+                    "--file-inbox" => out.config.file_inbox_dir = Some(PathBuf::from(v)),
+                    "--file-outbox" => out.config.file_outbox_dir = Some(PathBuf::from(v)),
+                    "--file-max-mib" => {
+                        let mib = parse_positive(&v, arg)?;
+                        if mib > MAX_FILE_BYTES / (1024 * 1024) {
+                            return Err(format!(
+                                "{arg} is over the {} MiB protocol ceiling, got {mib}",
+                                MAX_FILE_BYTES / (1024 * 1024)
+                            ));
+                        }
+                        out.config.file_max_bytes = mib * 1024 * 1024;
+                    }
                     "--heartbeat-secs" => {
                         out.config.heartbeat_interval =
                             Duration::from_secs(parse_positive(&v, arg)?)
@@ -216,6 +245,17 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other:?}")),
         }
         i += 1;
+    }
+    if seen.contains(&"--file-max-mib")
+        && out.config.file_inbox_dir.is_none()
+        && out.config.file_outbox_dir.is_none()
+    {
+        return Err("--file-max-mib needs --file-inbox and/or --file-outbox".into());
+    }
+    if out.config.file_inbox_dir.is_some()
+        && out.config.file_inbox_dir == out.config.file_outbox_dir
+    {
+        return Err("--file-inbox and --file-outbox must be different directories".into());
     }
     if out.socket.is_some() && out.device.is_some() {
         return Err("--socket and --device are mutually exclusive".into());
@@ -258,6 +298,9 @@ fn caps_label(caps_bits: u32) -> String {
     }
     if caps_bits & caps::HEARTBEAT != 0 {
         names.push("heartbeat");
+    }
+    if caps_bits & caps::FILE_TRANSFER != 0 {
+        names.push("file-transfer");
     }
     if names.is_empty() {
         "none".into()
@@ -1128,6 +1171,25 @@ fn main() -> ExitCode {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "none (drag-drop cap not offered)".into())
         );
+        println!(
+            "file inbox: {}",
+            args.config
+                .file_inbox_dir
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none (host files not received)".into())
+        );
+        println!(
+            "file outbox: {}",
+            args.config
+                .file_outbox_dir
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none (no files offered to host)".into())
+        );
+        if args.config.file_inbox_dir.is_some() || args.config.file_outbox_dir.is_some() {
+            println!("file max bytes: {}", args.config.file_max_bytes);
+        }
         println!("re-run with --execute to serve the session");
         return ExitCode::SUCCESS;
     }
@@ -1150,7 +1212,7 @@ fn main() -> ExitCode {
                 println!(
                     "session ended: {} (negotiated caps {}, heartbeats {}, \
                      window messages {}, clipboard sent {}, received {}, \
-                     windows-feed error transitions {}, clipboard error transitions {}, drag offers sent {}, received {}, drag-drop error transitions {})",
+                     windows-feed error transitions {}, clipboard error transitions {}, drag offers sent {}, received {}, drag-drop error transitions {}, files sent {}, received {}, file error transitions {})",
                     report.end_reason.label(),
                     caps_label(report.negotiated_caps),
                     report.heartbeats_sent,
@@ -1162,6 +1224,9 @@ fn main() -> ExitCode {
                     report.drag_offers_sent,
                     report.drag_offers_received,
                     report.drag_drop_errors,
+                    report.files_sent,
+                    report.files_received,
+                    report.file_errors,
                 );
                 if report.end_reason == EndReason::HostShutdown
                     || report.end_reason == EndReason::MaxRuntime
@@ -1318,6 +1383,58 @@ mod tests {
             args.config.drag_drop_dir.as_deref(),
             Some(std::path::Path::new("/tmp/drag"))
         );
+    }
+
+    #[test]
+    fn file_transfer_args_parse_and_refuse() {
+        let args = parse_args(&[
+            "--file-inbox".into(),
+            "/tmp/in".into(),
+            "--file-outbox".into(),
+            "/tmp/out".into(),
+            "--file-max-mib".into(),
+            "16".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            args.config.file_inbox_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/in"))
+        );
+        assert_eq!(
+            args.config.file_outbox_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/out"))
+        );
+        assert_eq!(args.config.file_max_bytes, 16 * 1024 * 1024);
+        for bad in [
+            vec![
+                "--file-inbox".into(),
+                "/tmp/in".into(),
+                "--file-inbox".into(),
+                "/tmp/in2".into(),
+            ],
+            vec!["--file-outbox".into()],
+            vec!["--file-max-mib".into(), "16".into()],
+            vec![
+                "--file-inbox".into(),
+                "/tmp/in".into(),
+                "--file-max-mib".into(),
+                "0".into(),
+            ],
+            vec![
+                "--file-inbox".into(),
+                "/tmp/in".into(),
+                "--file-max-mib".into(),
+                "513".into(),
+            ],
+            vec![
+                "--file-inbox".into(),
+                "/tmp/same".into(),
+                "--file-outbox".into(),
+                "/tmp/same".into(),
+            ],
+        ] {
+            assert!(parse_args(&bad).is_err(), "must refuse {bad:?}");
+        }
     }
 
     #[test]

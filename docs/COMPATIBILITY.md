@@ -426,8 +426,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   check mirrors it, and `guest-agent client --focus-clear`
   scripts it.
   Honest capability model: heartbeat is always real; windows,
-  clipboard, and drag-drop caps are offered only with their
-  operator seams configured (`--windows-feed` file an external
+  clipboard, drag-drop, and file-transfer caps are offered
+  only with their operator seams configured (`--windows-feed` file an external
   enumerator maintains, `--clipboard-file` a guest clipboard
   bridge syncs, `--drag-drop-dir` directory holding
   `outbox`/`inbox` name lists) because this pure-std build has
@@ -446,7 +446,45 @@ refuse to launch, and `assoc decide` stays decision-only.
   validated against exactly what the daemon will announce and
   written atomically at 0600 with symlinked parent/target
   refusal; the consumer prints recorded inbox names and
-  creates nothing. The feed
+  creates nothing. File-content transfer is a separate
+  negotiated capability (`caps::FILE_TRANSFER`, kinds 12-17:
+  `FileOffer`/`FileAccept`/`FileChunk`/`FileComplete`/
+  `FileAbort`/`FileStored`; `file_transfer.rs` endpoints,
+  wired through the host transport, the guest client, and
+  the daemon). An offer carries one base name (never a
+  path), the exact size, and the SHA-256; no chunk flows
+  until the receiver accepts, and it may abort instead —
+  policy is opt-in per direction, with a per-file cap at or
+  below the 512 MiB protocol ceiling, chunks of at most
+  256 KiB strictly in order, and at most 4 concurrent
+  transfers. The receiver writes only into an
+  operator-configured inbox directory that already exists
+  as a plain directory (no symlinked component): bytes land
+  in a `.crabby-xfer-*.part` temp file (`O_EXCL`, 0600) and
+  the final name appears only after exact size and digest
+  verify, via a hard link that refuses to overwrite an
+  existing file; any failure removes the temp file, so
+  nothing partial is ever visible under the offered name,
+  and `FileStored` is sent only after verification. The
+  sender reads only a regular file (symlinks refused),
+  hashes it streaming before offering, and detects it
+  changing size mid-send; contents are never printed.
+  Surfaces: host `guest-agent serve --file-inbox DIR
+  [--send-file PATH]... [--file-max-mib N]`, guest-side
+  `guest-agent client --caps ...,file [--send-file PATH]
+  [--file-inbox DIR] [--file-max-mib N]` (dry run prints the
+  file plan without connecting), and the daemon's
+  `--file-inbox DIR` / `--file-outbox DIR` /
+  `--file-max-mib N` — outbox files are offered to the host
+  and renamed `.sent` only once the host confirms storage;
+  the packaged systemd user unit points both at
+  `~/.local/share/crabby/guest-agent/files-{inbox,outbox}`.
+  `guest-agent check` validates captures containing file
+  kinds under a permissive file policy. Evidence is fixture
+  files and socketpair/socket hosts only: no live guest
+  channel has carried a file, the virtio-serial wiring is
+  still plan-level, and there is no Windows guest agent.
+  The feed
   file itself now has in-tree producers
   (`window_feed.rs` + `x11_enum.rs` + `wayland_enum.rs`, CLI
   `crabby-guest-agent feed --from
