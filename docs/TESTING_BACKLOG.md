@@ -969,10 +969,15 @@ app, the testing still owed before the app can be called done.
       re-probing/identity/refusals, one-request socket IPC,
       audit log, auth_admin policy staged in live image;
       installer 112 tests, validate-distro OK
+- [x] Helper SO_PEERCRED peer checks + secret-fd plumbing
+      (2026-12-18, glint): exact-match allow-uid/PKEXEC_UID
+      policy before request read, peer in audit log, LUKS
+      secret only on inherited fd (redacted, bounded,
+      secret-missing/secret-unexpected refusals); installer
+      114 tests + 3 helper e2e, offline
 - [ ] Helper execution backend + GUI polkit invocation +
-      secret-fd plumbing + SO_PEERCRED peer checks + security
-      review; `execute_real` stays refused until gates 3/5
-      pass
+      security review; `execute_real` stays refused until
+      gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
       dual-boot alongside shrink vs real Windows partition,
       Secure Boot story, driver/firmware verdicts on real

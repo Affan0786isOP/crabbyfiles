@@ -22,11 +22,17 @@ disk: destructive execution is still refused in code
 real-hardware gate and prototype-build refusals), and the only
 execution-shaped path remains the file-backed-image sandbox
 (`sandbox.rs`, `--sandbox-image`). Gates 3 (QEMU install test)
-and 5 (real hardware) remain unmet; the execution backend,
-GUI invocation via polkit, secret-fd plumbing and
-peer-credential (`SO_PEERCRED`) checks — which need a libc
-binding this pure-std build does not carry — are owed before
-any destructive job can run.
+and 5 (real hardware) remain unmet; the execution backend
+and GUI invocation via polkit are owed before any
+destructive job can run. Peer-credential (`SO_PEERCRED`)
+checks and secret-fd plumbing are implemented: socket peers
+must match `--allow-uid` (or `PKEXEC_UID` under polkit)
+exactly, checked before the request is read and recorded
+in the audit log; a LUKS passphrase arrives only on an
+inherited `--secret-fd`, is held in a redacted in-memory
+wrapper, and execution refuses without it
+(`secret-missing`) or with one the plan does not need
+(`secret-unexpected`).
 
 ## Why a helper at all
 
