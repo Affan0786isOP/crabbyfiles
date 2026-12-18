@@ -41,6 +41,14 @@ if (-not $Version) {
     }
 }
 
+# The version names the stage dir that is Remove-Item -Recurse'd
+# below, so it must be a plain version, never a path (same rule
+# as package-zip.sh).
+if ($Version.Length -gt 64 -or
+    $Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$') {
+    throw "Invalid version '$Version' (want e.g. 0.2.0 or 0.2.0-rc1)"
+}
+
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
     try {

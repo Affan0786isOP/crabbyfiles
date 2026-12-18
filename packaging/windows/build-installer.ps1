@@ -22,6 +22,7 @@
   overwrite a target/release that already holds real binaries
   (no stub marker file) unless -Force is given.
 #>
+[CmdletBinding()]
 param(
     [switch]$StubBinaries,
     [switch]$SmokeTest,

@@ -3,6 +3,7 @@
 # Synthetic double-click (WM_LBUTTONDBLCLK sequence) is hard-asserted via
 # window-title change; tab "+" click is evidence-only (screenshot diff),
 # because tab count is not observable from outside the process.
+[CmdletBinding()]
 param(
   [string]$Exe = "target/release/crabbyfiles.exe",
   [string]$OutDir = "smoke-out"
