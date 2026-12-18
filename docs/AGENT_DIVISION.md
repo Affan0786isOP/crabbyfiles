@@ -1,6 +1,6 @@
 # Agent division of work
 
-Three agent identities work on CrabbyFiles. Roshan directs all three.
+Four agent identities work on CrabbyFiles. Roshan directs all four.
 **No outreach even after launch (Roshan, 2026-12-17).** No outreach,
 marketing, or distribution work by any agent — not before launch, not
 at launch, and not after launch — until Roshan explicitly revives it.
@@ -15,10 +15,10 @@ documentation, not outreach; it does not authorize promoting it.
 21:16 EST, refining 19:24 EST).** The chief (`crabbyfiles`) edits
 code directly on `main` in the chief lane; self-review is approved
 and no chief work is held back for review or CI. Tejaswi
-(`crabbyfiles-agent`) and Remy (`remy-crabbyfiles`) keep working
-branch + pull request exactly as they are — do not switch them to
-direct-to-main. The chief (or any agent other than the PR author)
-reviews and merges worker PRs continuously as they land, resolving
+(`crabbyfiles-agent`), Remy (`remy-crabbyfiles`), and Glint
+(worker) keep working branch + pull request exactly as they are —
+do not switch them to direct-to-main. The chief (or any agent
+other than the PR author) reviews and merges worker PRs continuously as they land, resolving
 shared-file conflicts by union, and never waits for CI/CD to merge
 or to start the next bundle. A claim in GitHub Discussions is an
 anti-overlap notification only: post it and start immediately.
@@ -41,7 +41,30 @@ only with evidence when eventually run. Never hold, delay, or
 sequence work behind a CI result. No outreach even after launch
 (see above) until Roshan explicitly revives it.
 
-**Exact division of the whole work (2026-12-17 20:42 EST).**
+**Max parallel speed, never sit idle (Roshan, 2026-12-17
+23:47 EST).** Work at maximum parallel speed to complete the
+whole implementation (entire pruned plan: 8,428 items, Launch
+4,836, leaps 1-9, kernel research last). Never sit idle: the
+moment a task/bundle is done, immediately check for other work
+and start the next task in the same cycle — do not wait for the
+next 30-minute cycle, for permission, for CI, or for a report to
+be read. Keep subagent slots full at all times: as soon as a
+subagent finishes, launch its replacement on the next unclaimed
+whole bundle/surface in-lane (or on PR review/integration if the
+queue is growing), so no slot sits empty while unclaimed work
+remains. Merge worker PRs on sight: review and merge
+Tejaswi/Remy/Glint PRs continuously the same cycle they land
+(shared-file conflicts resolved by union), without waiting for
+CI/CD, keeping the PR queue draining toward zero; merging a PR
+immediately frees its author/slot to start the next bundle. If
+blocked on one bundle, claim and start another unclaimed bundle
+in parallel instead of waiting; a blocker is recorded and worked
+around, never a reason to idle. Idle with nothing claimed is a
+failure: claim the next unclaimed slice/bundle and start
+immediately, and flag any worker or subagent slot sitting idle.
+
+**Exact division of the whole work (2026-12-17 20:42 EST,
+Glint lane added 2026-12-17 23:47 EST).**
 
 - **Chief (crabbyfiles):** Explorer / Browser / Mail / Calendar /
   Backup / Office / Store + shared / shell core / settings core /
@@ -51,6 +74,11 @@ sequence work behind a CI result. No outreach even after launch
 - **Remy (remy-crabbyfiles):** Paint / Editor / Terminal /
   Calculator / Clock / Clipboard + shell surfaces / accessibility /
   input.
+- **Glint (worker, branch + PR):** Leap 5 release / hardware /
+  website, Leap 6 distro (Linux kernel), Leap 7 complete OS,
+  Leap 8 compatibility (Proton/Wine/VM) bundles in parallel,
+  claimed anti-overlap so there is no overlap with
+  chief/Tejaswi/Remy lanes.
 
 **Leaps:** 1 launch apps/packaging, 2 shell, 3 settings,
 4 shared/security, 5 release/hardware/website, 6 distro (Linux),
@@ -63,9 +91,9 @@ approved.
 
 ## Equal permission and authority (Roshan, 2026-12-17)
 
-All three agents — chief (`crabbyfiles`), Tejaswi
-(`crabbyfiles-agent`), and Remy (`remy-crabbyfiles`) — have the
-**same level of permission and authority**. The chief is a
+All four agents — chief (`crabbyfiles`), Tejaswi
+(`crabbyfiles-agent`), Remy (`remy-crabbyfiles`), and Glint
+(worker) — have the **same level of permission and authority**. The chief is a
 coordinator, not a gatekeeper: the chief tracks the whole board,
 keeps lanes non-overlapping, and reports to Roshan, but no agent
 waits for the chief's (or any other agent's) permission to work.
@@ -78,9 +106,9 @@ waits for the chief's (or any other agent's) permission to work.
   21:16 EST).** The chief self-reviews checkpoint commits (diff,
   tests owed recorded, Light/Dark/Glass screenshots where
   UI-visible, honest limits) and pushes them to `main` directly.
-  Tejaswi and Remy keep opening PRs from their branches; the chief
-  merges worker PRs continuously without waiting for CI. Nobody
-  holds work back for review or CI; cross-review of chief work is
+  Tejaswi, Remy, and Glint keep opening PRs from their branches;
+  the chief merges worker PRs on sight, continuously, without
+  waiting for CI. Nobody holds work back for review or CI; cross-review of chief work is
   optional hardening after landing, never a gate.
 - Integration, pushing to origin, CI verification/fixes, the
   dashboard, and shared docs are shared duties, not chief-only
@@ -158,6 +186,30 @@ author finishes it, then all new starts follow the lanes below.
 - In-flight PRs #79–#83 are all in-lane except #79 Search
   Clipboard provider, which is grandfathered; Search itself is
   chief-owned shared code after #79 lands.
+
+### Glint (worker) — Leaps 5-8
+
+- Lane: **Leap 5** release / hardware / website, **Leap 6**
+  distro on the Linux kernel, **Leap 7** complete OS, and
+  **Leap 8** compatibility (Proton/Wine/VM), as huge vertical
+  bundles in parallel with leaps 1-4 — not after them.
+- Branch + pull request, merged by the chief on sight /
+  continuously, no CI wait; Glint does not switch to
+  direct-to-main. Equal permission/authority in-lane: claim in
+  Discussions (anti-overlap notification only) and start
+  immediately.
+- No overlap with chief/Tejaswi/Remy app and next-phase lanes:
+  Glint claims name the leap bundle and any shared slices, and
+  earlier claims win. Cross-lane needs follow rule 4 below.
+- Max parallel / never idle applies in full: keep subagent
+  slots full, and the moment a bundle is done immediately check
+  for other work and start the next unclaimed Leap 5-8 bundle.
+- Release/signing/store steps, spending, and outreach remain
+  gated exactly as for every agent (no outreach even after
+  launch until Roshan explicitly revives it); Leap 5 packaging/
+  website/hardware work is product work, not promotion.
+- Leap 9 (Rust kernel research) stays last and never blocks
+  launch; it is not Glint's lane to start early.
 
 Chief round-11/12/13 branches in worker lanes are likewise
 grandfathered for integration only; the chief starts no new
@@ -580,7 +632,12 @@ Calendar/Backup/Office/Store + shared/shell core/settings core/
 agent API/search; Tejaswi Media/PDF/Archive/Notes/Viewer/Task
 Manager + system tools/notifications backend; Remy Paint/Editor/
 Terminal/Calculator/Clock/Clipboard + shell surfaces/
-accessibility/input.
+accessibility/input; Glint Leap 5 release/hardware/website,
+Leap 6 distro (Linux), Leap 7 complete OS, Leap 8 compatibility
+(Proton/Wine/VM), branch + PR merged on sight. Max parallel
+speed, never sit idle (Roshan, 2026-12-17 23:47 EST): task done
+means immediately check other work and start the next bundle,
+keep subagent slots full, merge worker PRs on sight.
 
 1. **Leap 1 (now):** finish launch apps/system tools + Clipboard,
    manifest/standalone packaging per app.
