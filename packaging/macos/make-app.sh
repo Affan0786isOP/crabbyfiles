@@ -33,9 +33,6 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
 CATALOG="$ROOT/packaging/suite-apps.tsv"
-VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
-    "$ROOT/crates/app/Cargo.toml" | head -n 1)
-[ -n "$VERSION" ] || VERSION=0.2.0
 
 BIN="" OUT="" BIN_DIR="" SUITE="" APPS=""
 # Strict args: a repeated flag, an empty =value, a positional
@@ -65,6 +62,32 @@ for arg in "$@"; do
 done
 BIN=${BIN:-"$ROOT/target/release/crabbyfiles"}
 OUT=${OUT:-"$ROOT/dist"}
+
+# Bounded regular-file read into BOUNDED_TEXT: a fifo or other
+# non-regular file in the tree must refuse, never hang the
+# packager, and an oversize file must refuse whole rather than
+# parse a truncated prefix (a catalog row or version line past
+# the cap must not silently disappear). Reads cap+1 bytes as
+# the oversize proof. Symlink to a regular file still followed,
+# as before. Loaded after arg parsing so --help never touches
+# the tree.
+bounded_read() { # $1 = path, $2 = cap bytes; sets BOUNDED_TEXT
+    if [ ! -f "$1" ]; then
+        echo "error: not a regular file: $1" >&2; exit 1
+    fi
+    BOUNDED_TEXT=$(head -c "$(($2 + 1))" "$1") || {
+        echo "error: cannot read: $1" >&2; exit 1; }
+    _bytes=$(printf '%s' "$BOUNDED_TEXT" | wc -c)
+    if [ "$_bytes" -gt "$2" ]; then
+        echo "error: file exceeds $2 bytes, refusing: $1" >&2; exit 1
+    fi
+}
+bounded_read "$ROOT/crates/app/Cargo.toml" 65536
+VERSION=$(printf '%s\n' "$BOUNDED_TEXT" | sed -n \
+    's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+[ -n "$VERSION" ] || VERSION=0.2.0
+bounded_read "$CATALOG" 262144
+CATALOG_TEXT=$BOUNDED_TEXT
 [ -n "$OUT" ] || { echo "output dir must not be empty" >&2; exit 1; }
 if [ -z "$BIN_DIR" ]; then BIN_DIR=$(dirname "$BIN"); fi
 
@@ -148,8 +171,9 @@ selected() {
 if [ -n "$APPS" ]; then
     old_ifs=$IFS; IFS=,
     for id in $APPS; do
-        awk -F '\t' -v id="$id" '$1 == id { found=1 } END { exit !found }' \
-            "$CATALOG" || { echo "error: unknown app id '$id'" >&2; exit 1; }
+        printf '%s\n' "$CATALOG_TEXT" | awk -F '\t' -v id="$id" \
+            '$1 == id { found=1 } END { exit !found }' \
+            || { echo "error: unknown app id '$id'" >&2; exit 1; }
     done
     IFS=$old_ifs
 fi
@@ -164,7 +188,7 @@ while IFS="$(printf '\037')" read -r id binary display group categories \
         missing="$missing $binary($BIN_DIR/$binary)"
     fi
 done <<EOF
-$(tr '\t' '\037' < "$CATALOG")
+$(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')
 EOF
 if [ -n "$missing" ]; then
     echo "error: missing binaries, no bundles written:$missing" >&2
@@ -193,8 +217,26 @@ make_icns() { # $1 = destination .icns path
         rm -rf "$(dirname "$ICONSET")"
     elif command -v python3 >/dev/null 2>&1; then
         ROOT="$ROOT" ICNS="$1" python3 - <<'PY'
-import os, struct
+import os, stat, struct, sys
 root, out = os.environ["ROOT"], os.environ["ICNS"]
+def read_icon(path):
+    # Non-blocking open + fstat: a fifo swapped in after the
+    # lexists check must refuse, never hang; cap+1 proves size.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            sys.exit("error: icon is not a regular file: " + path)
+        data = b""
+        while len(data) <= 4194304:
+            chunk = os.read(fd, 4194305 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(fd)
+    if len(data) > 4194304:
+        sys.exit("error: icon exceeds 4194304 bytes: " + path)
+    return data
 entries = [
     (b"icp4", "assets/icons/crabbyfiles-16.png"),
     (b"icp5", "assets/icons/crabbyfiles-32.png"),
@@ -210,13 +252,16 @@ entries = [
 body = b""
 for typ, rel in entries:
     path = os.path.join(root, rel)
-    if not os.path.isfile(path):
+    if not os.path.lexists(path):
         continue
-    data = open(path, "rb").read()
+    data = read_icon(path)
     assert data[:8] == b"\x89PNG\r\n\x1a\n", rel
     body += typ + struct.pack(">I", len(data) + 8) + data
 assert body, "no icon PNGs found"
-open(out, "wb").write(b"icns" + struct.pack(">I", len(body) + 8) + body)
+fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+             | getattr(os, "O_NOFOLLOW", 0), 0o644)
+with os.fdopen(fd, "wb") as handle:
+    handle.write(b"icns" + struct.pack(">I", len(body) + 8) + body)
 PY
     else
         echo "warning: no iconutil or python3; bundle has no icon" >&2
@@ -255,7 +300,7 @@ while IFS="$(printf '\037')" read -r id binary display group categories \
         make_bundle "$id" "$binary" "$display" "$BIN_DIR/$binary"
     fi
 done <<EOF
-$(tr '\t' '\037' < "$CATALOG")
+$(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')
 EOF
 
 echo "note: unsigned/unnotarized. For distribution: codesign --deep --options runtime \\"
