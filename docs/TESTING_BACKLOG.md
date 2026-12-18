@@ -189,6 +189,30 @@ app, the testing still owed before the app can be called done.
       trio recaptured), visually inspected (fixed history
       overflow, footer overlap, EN retention label), gallery
       1675 to 1687, Backup 42 to 54, refs == disk
+- [x] Leap-1 end gate (2026-12-17): `cargo fmt -p
+      crabby-backup -p crabby-agent`; `cargo test -p
+      crabby-backup` 113 lib + 14 bin passed (one selective-
+      restore hardlink cross-check failure found and fixed at
+      the gate); agent targeted `suite_actions_and_registry_
+      listing` + `per_app_smoke_via_registry_dispatch` passed
+      (catalog 396); manifest validator 19/19 clean; CLI smoke
+      `--version` + strict `--locale ja` refused exit 2; fr
+      Light/Dark/Glass trio rendered (`backup-locale-fr-*`,
+      main render state) and visually inspected (detail-label
+      overlap fixed), gallery 1901 to 1904 exact refs == disk.
+      Not pushed / no PR this cycle (main CI gate priority);
+      workspace-wide test + CI owed at integration.
+- [ ] Leap-1 (2026-12-17) owed: live-host agent grant UX for
+      backup.health/compare/gc_plan/retention_plan over the bus
+      (facade + descriptor wiring unit-covered; host session /
+      confirmation-token flow not exercised end to end);
+      manifest generated-JSON drift check in CI; real es/fr/de
+      system-locale rendering + font coverage (fr trio is
+      headless render only); multi-million-file manifest parse
+      timing on a real large profile (linear-time rewrite is
+      unit-covered, not benchmarked at 2M+ records); oversize
+      manifest/history refusal at the real caps (512 MiB /
+      4 MiB tail unit-covered at reduced scale)
 - [ ] Restore fidelity: mode/mtime, hard links, symlinks,
       path-aware excludes, directory metadata — restore onto a
       clean tree and diff

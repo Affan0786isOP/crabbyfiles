@@ -1,0 +1,51 @@
+{
+  "generated_from": "apps/backup/app.toml",
+  "name": "Crabby Backup",
+  "package_id": "crabby-backup",
+  "crate_name": "crabby-backup",
+  "version": "0.2.0",
+  "tag_prefix": "backup-v",
+  "update_channel": "backup-stable",
+  "short_description": "Local snapshot backups with incremental diff, verify and restore \u2014 no account, no cloud required.",
+  "long_description_status": "hand-written",
+  "keywords": [
+    "backup",
+    "snapshot",
+    "restore",
+    "incremental",
+    "deduplication",
+    "verify",
+    "encrypted export",
+    "retention"
+  ],
+  "category": "backup",
+  "license": "MIT",
+  "homepage": "https://crabbyfiles.com",
+  "page_url": "https://crabbyfiles.com/apps/backup",
+  "support_url": "https://github.com/crabbyfiles/crabbyfiles/issues",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "file_associations": {
+    "status": "proposed-owner-confirm",
+    "extensions": [],
+    "mime_types": [],
+    "default_for": []
+  },
+  "icon_master": "assets/icons/suite/crabby-backup.svg",
+  "honest_limits": [
+    "Local snapshots only; no hosted/cloud backup service.",
+    "No compression or network destinations; a snapshot folder alone is not self-contained without its chunk store.",
+    "No installed OS scheduler: a host must call the daemon tick periodically; schedule times are UTC.",
+    "Manifests are digest-chained but unsigned; snapshot folders are plain, encryption is the .crabenc export layer.",
+    "Not yet released as a standalone download."
+  ],
+  "owner_todo": [
+    "Confirm accent color (proposal).",
+    "Decide default handler claims per platform (default_for is empty; .crabenc association is proposed only).",
+    "Approve signing route before any store listing submission."
+  ],
+  "long_description": "Crabby Backup is the Crabby suite local snapshot backup app on the shared pure-Rust UI engine, with no account and no cloud required. Jobs back up chosen folders to a destination you control: each run hashes sources with SHA-256, stores only new content in a deduplicated content-addressed chunk store, and writes a plain-text manifest you can read in any editor, digest-chained to its parent snapshot. Symlinks, hard links, empty directories, directory modes and mtimes, and path-aware exclude patterns with re-include rules are preserved; verify re-hashes every chunk and file, restore is plan-first with conflict policies (skip, keep both, fail, overwrite) and refuses symlink or out-of-target destinations, and retention plus chunk garbage collection are plan-first and never run implicitly. Encrypted .crabenc exports seal a file with PBKDF2-HMAC-SHA256 and chunked ChaCha20-Poly1305. Chrome is localized en/es/fr/de, and agents get confirmation-gated semantic verbs with separate overwrite, prune and job-management grants. Honest limits: local destinations only with no hosted or cloud backup service, no compression or network destinations, no installed OS scheduler (a host must call the daemon tick), manifests are digest-chained but unsigned, snapshot folders themselves are plain (encryption is the export layer), and it is not yet released as a standalone download."
+}

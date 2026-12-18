@@ -4177,6 +4177,18 @@ impl SemanticApp for BackupApp {
                         ("policy", "string", false),
                     ],
                 ),
+                verb("health", false, &[("job_id", "string", true)]),
+                verb(
+                    "compare",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("from_snapshot_id", "string", true),
+                        ("to_snapshot_id", "string", true),
+                    ],
+                ),
+                verb("gc_plan", false, &[("job_id", "string", true)]),
+                verb("retention_plan", false, &[("job_id", "string", true)]),
                 destructive("run_backup", &[("job_id", "string", true)]),
                 destructive("execute_restore", &[]),
                 destructive("execute_restore_overwrite", &[]),
@@ -4327,6 +4339,152 @@ impl SemanticApp for BackupApp {
                     ("ok", Json::Num(report.ok as f64)),
                     ("missing", strs_json(&report.missing)),
                     ("corrupt", strs_json(&report.corrupt)),
+                ]))
+            }
+            "health" => {
+                let h = self
+                    .api
+                    .health(arg_str(args, "job_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&h.job_id)),
+                    ("enabled", Json::Bool(h.enabled)),
+                    ("due_state", Json::s(&h.due_state)),
+                    ("due_label", Json::s(&h.due_label)),
+                    ("missed_occurrences", Json::Num(h.missed_occurrences as f64)),
+                    (
+                        "next_run_unix",
+                        h.next_run_unix
+                            .map(|v| Json::Num(v as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "last_success_unix",
+                        h.last_success_unix
+                            .map(|v| Json::Num(v as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("snapshots", Json::Num(h.snapshots as f64)),
+                    (
+                        "latest_snapshot_id",
+                        h.latest_snapshot_id
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("latest_files", Json::Num(h.latest_files as f64)),
+                    ("latest_bytes", Json::Num(h.latest_bytes as f64)),
+                    ("chain_sound", Json::Bool(h.chain_sound)),
+                    ("chain_issues", Json::Num(h.chain_issues as f64)),
+                    ("chain_warnings", Json::Num(h.chain_warnings as f64)),
+                ]))
+            }
+            "compare" => {
+                let diff = self
+                    .api
+                    .compare(
+                        arg_str(args, "job_id")?,
+                        arg_str(args, "from_snapshot_id")?,
+                        arg_str(args, "to_snapshot_id")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                // Counts + summary only: full path lists can be
+                // millions long; agents narrow via restore plans.
+                ok_read(Json::obj(vec![
+                    ("from_id", Json::s(&diff.from_id)),
+                    ("to_id", Json::s(&diff.to_id)),
+                    ("added", Json::Num(diff.added.len() as f64)),
+                    ("changed", Json::Num(diff.changed.len() as f64)),
+                    ("deleted", Json::Num(diff.deleted.len() as f64)),
+                    ("unchanged", Json::Num(diff.unchanged as f64)),
+                    (
+                        "added_empty_dirs",
+                        Json::Num(diff.added_empty_dirs.len() as f64),
+                    ),
+                    (
+                        "deleted_empty_dirs",
+                        Json::Num(diff.deleted_empty_dirs.len() as f64),
+                    ),
+                    ("added_links", Json::Num(diff.added_links.len() as f64)),
+                    ("changed_links", Json::Num(diff.changed_links.len() as f64)),
+                    ("deleted_links", Json::Num(diff.deleted_links.len() as f64)),
+                    ("changed_dirs", Json::Num(diff.changed_dirs.len() as f64)),
+                    ("added_bytes", Json::Num(diff.added_bytes as f64)),
+                    ("changed_bytes", Json::Num(diff.changed_bytes as f64)),
+                    ("deleted_bytes", Json::Num(diff.deleted_bytes as f64)),
+                    ("net_bytes", Json::Num(diff.net_bytes as f64)),
+                    ("identical", Json::Bool(diff.is_identical())),
+                    ("summary", Json::s(diff.summary())),
+                ]))
+            }
+            "gc_plan" => {
+                let plan = self
+                    .api
+                    .gc_plan(arg_str(args, "job_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&plan.job_id)),
+                    (
+                        "snapshots_scanned",
+                        Json::Num(plan.snapshots_scanned as f64),
+                    ),
+                    (
+                        "referenced_chunks",
+                        Json::Num(plan.referenced_chunks as f64),
+                    ),
+                    (
+                        "unreferenced_chunks",
+                        Json::Num(plan.unreferenced.len() as f64),
+                    ),
+                    (
+                        "reclaimable_bytes",
+                        Json::Num(plan.reclaimable_bytes as f64),
+                    ),
+                    (
+                        "missing_referenced",
+                        Json::Num(plan.missing_referenced.len() as f64),
+                    ),
+                    (
+                        "invalid_entries",
+                        Json::Num(plan.invalid_entries.len() as f64),
+                    ),
+                    ("summary", Json::s(plan.summary())),
+                    (
+                        "note",
+                        Json::s("plan only, nothing deleted; GC execute is a local CLI/GUI action"),
+                    ),
+                ]))
+            }
+            "retention_plan" => {
+                let decisions = self
+                    .api
+                    .retention_plan(arg_str(args, "job_id")?, now)
+                    .map_err(classify)?;
+                let items: Vec<Json> = decisions
+                    .iter()
+                    .map(|d| {
+                        Json::obj(vec![
+                            ("snapshot_id", Json::s(&d.snapshot_id)),
+                            ("created_unix", Json::Num(d.created_unix as f64)),
+                            ("keep", Json::Bool(d.keep)),
+                            (
+                                "reasons",
+                                Json::Arr(d.reasons.iter().map(|r| Json::s(*r)).collect()),
+                            ),
+                        ])
+                    })
+                    .collect();
+                let prune = decisions.iter().filter(|d| !d.keep).count();
+                ok_read(Json::obj(vec![
+                    ("decisions", Json::Arr(items)),
+                    ("prunable", Json::Num(prune as f64)),
+                    (
+                        "note",
+                        Json::s(
+                            "GFS default plan only, nothing deleted; apply_retention prunes behind its grant",
+                        ),
+                    ),
                 ]))
             }
             "plan_restore" => {

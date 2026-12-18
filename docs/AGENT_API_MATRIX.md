@@ -39,7 +39,7 @@ Legend: ● agent-exposed · ◐ partial · — none · n/a engine crate.
 | `crabby-agent` (bus) | ● registry + MCP stdio + IPC, 339 actions, host-token gate on both transports | — | ● undo ids | bus/host/ttev/p1/shell suites |
 | `crabby-agent-types` | n/a shared vocabulary crate (zero deps) | ● | n/a | 5 |
 | `crabby-archive` | ● `src/agent.rs` | — | ◐ note | 15 |
-| `crabby-backup` | ● `src/agent.rs` | — | ◐ note | 15 |
+| `crabby-backup` | ● `src/agent.rs` (17 bus verbs incl. health/compare/gc_plan/retention_plan) | — | ◐ note | 15 |
 | `crabby-browser` | ● `src/agent.rs` | — | ◐ note | 52 |
 | `crabby-calculator` | ● evaluate/convert/clear_history/set_memory | ● | ◐ note | 19 |
 | `crabby-calendar` | ● `src/agent.rs` | — | ◐ note | 28 |
