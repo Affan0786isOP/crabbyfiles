@@ -433,10 +433,21 @@ refuse to launch, and `assoc decide` stays decision-only.
   written atomically at 0600 with symlinked parent/target
   refusal; the consumer prints recorded inbox names and
   creates nothing. The feed
-  file itself now has an in-tree producer
-  (`window_feed.rs`, CLI `crabby-guest-agent feed --from
-  wmctrl|sway|hyprland [--input FILE] [--out FILE]
-  [--execute]`): strict parsers for `wmctrl -l` (no focus
+  file itself now has in-tree producers
+  (`window_feed.rs` + `x11_enum.rs`, CLI
+  `crabby-guest-agent feed --from
+  wmctrl|sway|hyprland|x11 [--input FILE] [--display DISPLAY]
+  [--out FILE] [--execute]`): a native X11/EWMH enumerator
+  speaking the wire protocol over the display socket (pure
+  std, no spawn, no libX11; local displays only, TCP refused
+  by name; `MIT-MAGIC-COOKIE-1` from `$XAUTHORITY`, never
+  printed; `_NET_CLIENT_LIST` + `_NET_ACTIVE_WINDOW` for real
+  focus, `_NET_WM_NAME`/`WM_NAME` titles, hidden and
+  desktop/dock windows skipped, bounded timed reads; no
+  EWMH client list is an error naming the gap, not an empty
+  desktop; evidence is a fixture X server in the unit tests,
+  no live guest X session verified) and strict parsers for
+  piped `wmctrl -l` (no focus
   field exists, so none is invented), `swaymsg -t get_tree`
   (scratchpad skipped), and `hyprctl clients -j`
   (hidden/unmapped skipped, 64-bit addresses fold to the
@@ -481,8 +492,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   (`graphical-session.target`, never root). Evidence is
   fake-tool fixture cycles in `test-packaging.py`; a live
   guest run stays owed. What
-  remains owed: a native display-protocol enumerator/clipboard
-  inside the guest (replacing the seams) and live verification
+  remains owed: a native Wayland enumerator and native
+  clipboard inside the guest (the X11 enumerator above
+  replaces the piped seam on X11 guests), and live verification
   — no live guest channel has been verified; evidence is the
   daemon against fixture hosts and the real host-side
   `guest-agent serve` over a Unix socket. Snapshot reconciliation against a
