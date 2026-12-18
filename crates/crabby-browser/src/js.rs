@@ -11273,7 +11273,12 @@ mod tests {
             main();
             </script></body>"#
         );
-        let (doc, report) = run(&html);
+        // Local page origin: a public page fetching loopback
+        // is refused by the private-network guard (engine
+        // tests cover that), so this fixture runs as a local
+        // page like a dev server would serve it.
+        let mut doc = parse_html(&html, &format!("http://127.0.0.1:{port}/page.html"));
+        let report = run_document_scripts(&mut doc);
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         let text = doc.plain_text();
         assert!(

@@ -502,7 +502,7 @@ fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<String>)> {
                 "chunk GC refused: unexpected entry {name:?} in snapshots folder"
             ));
         }
-        let text = fs::read_to_string(dir.join(crate::MANIFEST_NAME)).map_err(|e| {
+        let text = crate::read_manifest_text(&dir).map_err(|e| {
             BackupError::Invalid(format!(
                 "chunk GC refused: snapshot {name:?} manifest unreadable ({e}); referenced chunks unknowable"
             ))

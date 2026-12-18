@@ -271,7 +271,7 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0x0284c7,
         category: Internet,
         keywords: "web internet tabs bookmarks history downloads",
-        mime_types: "",
+        mime_types: "text/html;application/xhtml+xml;",
         desktop_categories: "",
         pinned_default: true,
         fallback: None,

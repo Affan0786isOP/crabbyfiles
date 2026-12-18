@@ -352,3 +352,44 @@ session (the GUI renders it; the facade does not fetch pages).
 cap), atomic save to the Downloads folder, audited. Library facade only, not a network service
 or MCP endpoint, the suite agent bus (`crabby-agent`) is the
 transport layer.
+
+## Leap-1 finalization (2026-12-17)
+
+- **Manifest**: `apps/browser/app.toml` carries a hand-written
+  long description (honest limits included);
+  `apps/browser/generated/` listing/website JSON is generated
+  from it (`app_manifest.py check` 19/0/0). Associations stay
+  proposed, not registered; no default-handler claim. The
+  Linux desktop file declares `MimeType=text/html;
+  application/xhtml+xml;` so the app can be chosen for HTML
+  files; it does not claim default-handler status.
+- **CLI**: `crabby-browser --version` / `-V` prints
+  `crabby-browser <crate version>`; `--lang TAG` selects the
+  chrome language (also `CRABBY_LANG` / `LANG`).
+- **i18n (honest partial)**: 63 chrome keys in en/es/fr/de/ar
+  (`src/i18n.rs`) covering tab strip, toolbar, menu, internal
+  page titles, find bar, settings rows, theme labels,
+  accessibility labels and common status strings. Deeper text
+  (dialog bodies, engine/error/status detail, page content)
+  falls back to English. Arabic sets RTL tab order; full
+  mirrored chrome layout is not done (see GAPS.md).
+- **Agent verbs** (16, via `crates/crabby-agent`
+  `apps_p1.rs` over `src/agent.rs`): `browser.list_tabs`,
+  `browser.list_bookmarks`, `browser.list_downloads`,
+  `browser.privacy_settings`, `browser.search_history`,
+  `browser.top_sites`, `browser.open_tab`,
+  `browser.navigate_active`, `browser.close_tab`,
+  `browser.add_bookmark`, `browser.remove_bookmark`,
+  `browser.cancel_download`, `browser.remove_history_entry`,
+  `browser.clear_data`, `browser.start_download`, and
+  `browser.set_privacy_settings` (listed, never grantable:
+  privacy settings are user-only). Writes are
+  confirmation-gated; history reads need their own grant and
+  are always audited.
+- **Download security**: agent `start_download` is public
+  http/https only -- `file:`/`data:` and loopback/private/
+  link-local hosts are refused even with confirmation (SSRF
+  guard, so an agent call cannot copy a local file into
+  Downloads or reach an internal service), with a 32 MiB cap
+  and atomic save. User-initiated GUI downloads are
+  unaffected and keep executable-type warnings.

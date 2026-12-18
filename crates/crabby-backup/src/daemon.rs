@@ -361,11 +361,16 @@ pub fn save_jobs_file(path: &Path, jobs: &[BackupJob]) -> Result<()> {
     for _ in 0..16 {
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tmp = path.with_extension(format!("tmp-{}-{n}", std::process::id()));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            // Jobs file names the user's source/destination
+            // paths: owner-only from creation, not umask-default.
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
             Ok(f) => {
                 file = Some(f);
                 break;

@@ -193,11 +193,17 @@ temp directories:
   byte counts; the callback returning `false` cancels between
   files, removes the `.partial-` folder, records the failure in
   history, and leaves written chunks for plan-first GC.
-- **i18n** (`src/i18n.rs`) — message catalog (en/es/de/fr) over
-  foundation locale fallback + CLDR plurals for the window
-  chrome, editor and status lines; `$CRABBY_BACKUP_LOCALE`,
-  else `$LANG`, else English. RTL locales are detected but the
-  layout is not yet mirrored.
+- **i18n** (`src/i18n.rs`) — 161-label message catalog
+  (en/es/fr/de) over foundation locale fallback + CLDR plurals
+  for the window chrome, panels, detail/stat cards, restore
+  and health dialogs, editor, status lines and AT labels.
+  `--locale <tag>` is strict (shipped catalogs only, error
+  otherwise) and beats `$CRABBY_BACKUP_LOCALE` /
+  `$CRABBY_LOCALE` / `$LANG`, which fall back leniently.
+  `--version` prints the crate version. RTL locales are
+  detected but the layout is not yet mirrored. Long
+  diagnostic detail (manifest/verify/chain summaries, job
+  schedule/retention labels, demo data) stays English.
 - **Retention pruning** — pure decision function plus an apply step
   that only removes manifest-bearing snapshot folders directly under
   the job's `snapshots/` directory (empty directories inside go
@@ -270,6 +276,20 @@ cargo run -p crabby-backup -- --once
 cargo test -p crabby-backup
 ```
 
+## Leap-1 finalization (2026-12-17)
+
+Manifest completion (`apps/backup/app.toml` hand-written long
+description + generated listing/website JSON), i18n depth
+above, the four read verbs above, and restore-safety
+hardening: manifest parsing is linear-time (hash-set duplicate
+and namespace-contradiction checks; the previous pairwise
+scans were quadratic on multi-million-file snapshots) with
+bounded manifest/history reads, `execute_restore` cross-checks
+every action (files and empty dirs included) against the
+snapshot manifest and snapshot id, history appends refuse a
+planted symlink and the jobs file is created owner-only.
+See `GAPS.md` for the honest-limits list.
+
 ## Honest limits / not yet
 
 - No OS scheduler registration or installed service: a host
@@ -312,11 +332,15 @@ cargo test -p crabby-backup
 ## Agent API
 
 `src/agent.rs` is a semantic agent facade (suite pattern):
-default read-only jobs/snapshots/history/verify/restore-plan;
-backup/restore/prune control with confirmation, plus
-create/update/enable/delete job behind a separate
-`can_manage_jobs` grant (deny-by-default on the agent bus,
-not wired there yet; delete removes no snapshot data). Restore is
+default read-only jobs/snapshots/history/verify/restore-plan
+plus health (due state, latest snapshot, chain soundness),
+compare (manifest diff counts/summary), gc-plan and
+retention-plan (both plan-only, delete nothing; GC execute is
+deliberately not an agent verb); backup/restore/prune control
+with confirmation, plus create/update/enable/delete job
+behind a separate `can_manage_jobs` grant (deny-by-default on
+the agent bus; delete removes no snapshot data). 17 `backup.*`
+verbs are wired on the bus. Restore is
 two-step (plan is stored inside the facade, executed once,
 never agent-fabricated), `Overwrite` restore needs a separate
 `can_overwrite` grant, and retention pruning needs a separate

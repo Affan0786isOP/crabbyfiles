@@ -160,10 +160,10 @@
 //! invokes periodically. It is not an installed OS service by
 //! itself, and retention is never run implicitly.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -215,6 +215,44 @@ pub use planning::{
 pub const MANIFEST_VERSION: u32 = 1;
 pub const MANIFEST_NAME: &str = "manifest.txt";
 pub const HISTORY_NAME: &str = "history.log";
+/// Largest manifest [`read_manifest_text`] will load. Generous
+/// (a multi-million-file snapshot manifest is legitimately
+/// large) but bounded, so a hostile or runaway `manifest.txt`
+/// is refused by size instead of being read into memory whole.
+pub const MAX_MANIFEST_BYTES: u64 = 512 * 1024 * 1024;
+/// Most records one manifest may carry. Above any real snapshot
+/// this suite produces; a spliced manifest past it is refused
+/// rather than parsed into unbounded vectors.
+pub const MAX_MANIFEST_RECORDS: usize = 16_000_000;
+/// Largest tail of `history.log` [`load_history`] reads. The log
+/// is append-only and unbounded on disk; readers only ever show
+/// recent entries, so the read is bounded to the newest bytes.
+pub const MAX_HISTORY_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read a snapshot's manifest text with the size bound above.
+/// Every manifest consumer (list/verify/plan/compare/GC/restore
+/// preflight) goes through here so the bound cannot be bypassed
+/// by picking a different entry point.
+pub fn read_manifest_text(snapshot_dir: &Path) -> Result<String> {
+    let path = snapshot_dir.join(MANIFEST_NAME);
+    let mut bytes = Vec::new();
+    fs::File::open(&path)
+        .map_err(|e| BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display())))?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return invalid(format!(
+            "manifest in {} is larger than {MAX_MANIFEST_BYTES} bytes; refusing to load it",
+            snapshot_dir.display()
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        BackupError::Invalid(format!(
+            "manifest in {} is not valid UTF-8",
+            snapshot_dir.display()
+        ))
+    })
+}
 
 // ---------------------------------------------------------------- errors
 
@@ -774,6 +812,22 @@ impl SnapshotManifest {
     }
 
     pub fn from_text(text: &str) -> Result<Self> {
+        if text.len() as u64 > MAX_MANIFEST_BYTES {
+            return invalid(format!(
+                "manifest is larger than {MAX_MANIFEST_BYTES} bytes; refusing to parse it"
+            ));
+        }
+        // Duplicate detection is hash-set based: the previous
+        // linear scan per record made parsing quadratic, which
+        // a multi-million-file snapshot (or a hostile manifest)
+        // turns into a hang. Semantics are unchanged.
+        let mut seen_empty_dirs: HashSet<String> = HashSet::new();
+        let mut seen_links: HashSet<String> = HashSet::new();
+        let mut seen_dirs: HashSet<String> = HashSet::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut seen_chunks: HashSet<(String, usize)> = HashSet::new();
+        let mut seen_modes: HashSet<String> = HashSet::new();
+        let mut seen_hardlinks: HashSet<String> = HashSet::new();
         // Singleton records seen so far; a second header/snapshot/job/
         // created/parent line means a hand-edited or spliced manifest,
         // and silently taking the last one would hide that.
@@ -799,6 +853,11 @@ impl SnapshotManifest {
             files: Vec::new(),
         };
         for (lineno, line) in text.lines().enumerate() {
+            if lineno >= MAX_MANIFEST_RECORDS {
+                return invalid(format!(
+                    "manifest has more than {MAX_MANIFEST_RECORDS} records; refusing to parse it"
+                ));
+            }
             if line.is_empty() {
                 continue;
             }
@@ -862,7 +921,7 @@ impl SnapshotManifest {
                     }
                     let rel_path = unescape(parts[1]);
                     check_rel_path(&rel_path)?;
-                    if m.empty_dirs.contains(&rel_path) {
+                    if !seen_empty_dirs.insert(rel_path.clone()) {
                         return Err(bad(&format!("duplicate empty-dir record {rel_path:?}")));
                     }
                     m.empty_dirs.push(rel_path);
@@ -887,7 +946,7 @@ impl SnapshotManifest {
                     {
                         return Err(bad("symlink target is empty, over-long or NUL-bearing"));
                     }
-                    if m.symlinks.iter().any(|l| l.rel_path == rel_path) {
+                    if !seen_links.insert(rel_path.clone()) {
                         return Err(bad(&format!("duplicate symlink record {rel_path:?}")));
                     }
                     m.symlinks.push(SymlinkEntry {
@@ -922,7 +981,7 @@ impl SnapshotManifest {
                         }
                         Some(mode)
                     };
-                    if m.dirs.iter().any(|d| d.rel_path == rel_path) {
+                    if !seen_dirs.insert(rel_path.clone()) {
                         return Err(bad(&format!("duplicate dir record {rel_path:?}")));
                     }
                     m.dirs.push(DirEntry {
@@ -940,7 +999,7 @@ impl SnapshotManifest {
                     if !is_sha256_hex(parts[4]) {
                         return Err(bad("sha256 is not 64 hex digits"));
                     }
-                    if m.files.iter().any(|f| f.rel_path == rel_path) {
+                    if !seen_files.insert(rel_path.clone()) {
                         return Err(bad(&format!("duplicate file record {rel_path:?}")));
                     }
                     m.files.push(FileEntry {
@@ -967,10 +1026,7 @@ impl SnapshotManifest {
                     if len as usize > dedup::CHUNK_MAX_LEN {
                         return Err(bad("chunk len exceeds the format maximum"));
                     }
-                    if chunk_records
-                        .iter()
-                        .any(|(rel, i, _)| *rel == rel_path && *i == index)
-                    {
+                    if !seen_chunks.insert((rel_path.clone(), index)) {
                         return Err(bad(&format!(
                             "duplicate chunk record {rel_path:?} #{index}"
                         )));
@@ -1003,7 +1059,7 @@ impl SnapshotManifest {
                     if mode > 0o7777 {
                         return Err(bad("mode exceeds 07777"));
                     }
-                    if mode_records.iter().any(|(rel, _)| *rel == rel_path) {
+                    if !seen_modes.insert(rel_path.clone()) {
                         return Err(bad(&format!("duplicate mode record {rel_path:?}")));
                     }
                     mode_records.push((rel_path, mode));
@@ -1016,7 +1072,7 @@ impl SnapshotManifest {
                     check_rel_path(&rel_path)?;
                     let primary = unescape(parts[2]);
                     check_rel_path(&primary)?;
-                    if hardlink_records.iter().any(|(rel, _)| *rel == rel_path) {
+                    if !seen_hardlinks.insert(rel_path.clone()) {
                         return Err(bad(&format!("duplicate hardlink record {rel_path:?}")));
                     }
                     hardlink_records.push((rel_path, primary));
@@ -1027,13 +1083,28 @@ impl SnapshotManifest {
         if m.version == 0 || m.snapshot_id.is_empty() || m.job_id.is_empty() {
             return invalid("manifest is missing its header");
         }
+        if m.snapshot_id.len() > 256
+            || m.job_id.len() > 256
+            || m.job_name.len() > 1024
+            || m.sources.len() > 1024
+            || m.sources.iter().any(|src| src.len() > 8192)
+            || m.parent_id.as_ref().is_some_and(|id| id.len() > 256)
+        {
+            return invalid("manifest header field is over-long; refusing to parse it");
+        }
         // Attach chunk records: every record must name a recorded
         // file, indices must be exactly 0..n-1, lengths must sum
         // to the file size, and a zero-length chunk is only the
         // sole chunk of an empty file. Anything else is a spliced
         // or hand-edited manifest, rejected rather than guessed.
+        let file_index: HashMap<String, usize> = m
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.rel_path.clone(), i))
+            .collect();
         for (rel_path, index, chunk) in chunk_records {
-            let Some(file) = m.files.iter_mut().find(|f| f.rel_path == rel_path) else {
+            let Some(file) = file_index.get(&rel_path).map(|&i| &mut m.files[i]) else {
                 return invalid(format!(
                     "manifest chunk record for unknown file {rel_path:?}"
                 ));
@@ -1064,7 +1135,7 @@ impl SnapshotManifest {
             }
         }
         for (rel_path, mode) in mode_records {
-            let Some(file) = m.files.iter_mut().find(|f| f.rel_path == rel_path) else {
+            let Some(file) = file_index.get(&rel_path).map(|&i| &mut m.files[i]) else {
                 return invalid(format!(
                     "manifest mode record for unknown file {rel_path:?}"
                 ));
@@ -1086,17 +1157,17 @@ impl SnapshotManifest {
                     "manifest hardlink {rel_path:?} primary {primary:?} does not sort first"
                 ));
             }
-            if hardlink_records.iter().any(|(rel, _)| rel == primary) {
+            if seen_hardlinks.contains(primary) {
                 return invalid(format!(
                     "manifest hardlink {rel_path:?} primary {primary:?} is itself a secondary"
                 ));
             }
-            let Some(file) = m.files.iter().find(|f| f.rel_path == *rel_path) else {
+            let Some(file) = file_index.get(rel_path).map(|&i| &m.files[i]) else {
                 return invalid(format!(
                     "manifest hardlink record for unknown file {rel_path:?}"
                 ));
             };
-            let Some(primary_file) = m.files.iter().find(|f| f.rel_path == *primary) else {
+            let Some(primary_file) = file_index.get(primary).map(|&i| &m.files[i]) else {
                 return invalid(format!(
                     "manifest hardlink {rel_path:?} names unknown primary {primary:?}"
                 ));
@@ -1114,92 +1185,92 @@ impl SnapshotManifest {
             }
         }
         for (rel_path, primary) in hardlink_records {
-            let file = m
-                .files
-                .iter_mut()
-                .find(|f| f.rel_path == rel_path)
-                .expect("checked above");
+            let file = &mut m.files[file_index[&rel_path]];
             file.hardlink_of = Some(primary);
         }
-        // An empty-dir record must not contradict the file list: the
-        // same path cannot be both, a directory claimed empty cannot
-        // hold a recorded file, and nothing can live under a file.
+        // Namespace contradictions, checked with path sets and
+        // ancestor sets instead of pairwise scans (quadratic on
+        // large snapshots). One path is exactly one thing, and
+        // nothing lives under a file or a link; files, links and
+        // empty directories living under a recorded directory is
+        // the normal case, not a contradiction. An empty-dir
+        // claimed empty cannot hold a recorded file/link, and a
+        // link cannot live under (or hold) an empty-dir record.
+        fn ancestors(path: &str) -> Vec<&str> {
+            let mut out = Vec::new();
+            let mut rest = path;
+            while let Some((parent, _)) = rest.rsplit_once('/') {
+                out.push(parent);
+                rest = parent;
+            }
+            out
+        }
+        let file_paths: HashSet<&str> = m.files.iter().map(|f| f.rel_path.as_str()).collect();
+        let link_paths: HashSet<&str> = m.symlinks.iter().map(|l| l.rel_path.as_str()).collect();
+        let empty_paths: HashSet<&str> = m.empty_dirs.iter().map(String::as_str).collect();
+        let mut file_ancestors: HashSet<&str> = HashSet::new();
+        for f in &m.files {
+            file_ancestors.extend(ancestors(&f.rel_path));
+        }
+        let mut link_ancestors: HashSet<&str> = HashSet::new();
+        for l in &m.symlinks {
+            link_ancestors.extend(ancestors(&l.rel_path));
+        }
         for dir in &m.empty_dirs {
-            for f in &m.files {
-                if f.rel_path == *dir
-                    || f.rel_path.starts_with(&format!("{dir}/"))
-                    || dir.starts_with(&format!("{}/", f.rel_path))
-                {
-                    return invalid(format!(
-                        "manifest empty-dir {dir:?} contradicts file record {:?}",
-                        f.rel_path
-                    ));
-                }
+            if file_paths.contains(dir.as_str()) || file_ancestors.contains(dir.as_str()) {
+                return invalid(format!(
+                    "manifest empty-dir {dir:?} contradicts a file record"
+                ));
+            }
+            if ancestors(dir)
+                .iter()
+                .any(|a| file_paths.contains(a) || link_paths.contains(a))
+            {
+                return invalid(format!(
+                    "manifest empty-dir {dir:?} lives under a file or symlink record"
+                ));
+            }
+            if link_paths.contains(dir.as_str()) || link_ancestors.contains(dir.as_str()) {
+                return invalid(format!(
+                    "manifest empty-dir {dir:?} contradicts a symlink record"
+                ));
             }
         }
-        // A symlink record must not contradict the rest of the
-        // namespace: one path is exactly one thing, and nothing
-        // lives under a link (the scan never follows one), just
-        // as nothing lives under a file.
         for link in &m.symlinks {
-            for f in &m.files {
-                if f.rel_path == link.rel_path
-                    || f.rel_path.starts_with(&format!("{}/", link.rel_path))
-                    || link.rel_path.starts_with(&format!("{}/", f.rel_path))
-                {
-                    return invalid(format!(
-                        "manifest symlink {:?} contradicts file record {:?}",
-                        link.rel_path, f.rel_path
-                    ));
-                }
+            if file_paths.contains(link.rel_path.as_str())
+                || file_ancestors.contains(link.rel_path.as_str())
+                || ancestors(&link.rel_path)
+                    .iter()
+                    .any(|a| file_paths.contains(a))
+            {
+                return invalid(format!(
+                    "manifest symlink {:?} contradicts a file record",
+                    link.rel_path
+                ));
             }
-            for dir in &m.empty_dirs {
-                if *dir == link.rel_path
-                    || link.rel_path.starts_with(&format!("{dir}/"))
-                    || dir.starts_with(&format!("{}/", link.rel_path))
-                {
-                    return invalid(format!(
-                        "manifest symlink {:?} contradicts empty-dir {dir:?}",
-                        link.rel_path
-                    ));
-                }
-            }
-            for other in &m.symlinks {
-                if other.rel_path != link.rel_path
-                    && other.rel_path.starts_with(&format!("{}/", link.rel_path))
-                {
-                    return invalid(format!(
-                        "manifest symlink {:?} lives under symlink {:?}",
-                        other.rel_path, link.rel_path
-                    ));
-                }
+            if empty_paths.contains(link.rel_path.as_str())
+                || link_ancestors.contains(link.rel_path.as_str())
+                || ancestors(&link.rel_path)
+                    .iter()
+                    .any(|a| empty_paths.contains(a) || link_paths.contains(a))
+            {
+                return invalid(format!(
+                    "manifest symlink {:?} contradicts an empty-dir or symlink record",
+                    link.rel_path
+                ));
             }
         }
-        // A dir record must not contradict the rest of the
-        // namespace: one path is exactly one thing, and nothing
-        // lives under a file or a link. Files, links and empty
-        // directories living under a recorded directory is the
-        // normal case, not a contradiction.
         for dir in &m.dirs {
-            for f in &m.files {
-                if f.rel_path == dir.rel_path
-                    || dir.rel_path.starts_with(&format!("{}/", f.rel_path))
-                {
-                    return invalid(format!(
-                        "manifest dir {:?} contradicts file record {:?}",
-                        dir.rel_path, f.rel_path
-                    ));
-                }
-            }
-            for link in &m.symlinks {
-                if link.rel_path == dir.rel_path
-                    || dir.rel_path.starts_with(&format!("{}/", link.rel_path))
-                {
-                    return invalid(format!(
-                        "manifest dir {:?} contradicts symlink {:?}",
-                        dir.rel_path, link.rel_path
-                    ));
-                }
+            if file_paths.contains(dir.rel_path.as_str())
+                || link_paths.contains(dir.rel_path.as_str())
+                || ancestors(&dir.rel_path)
+                    .iter()
+                    .any(|a| file_paths.contains(a) || link_paths.contains(a))
+            {
+                return invalid(format!(
+                    "manifest dir {:?} contradicts a file or symlink record",
+                    dir.rel_path
+                ));
             }
         }
         m.empty_dirs.sort();
@@ -1213,12 +1284,18 @@ impl SnapshotManifest {
 /// A snapshot-relative path must stay inside the snapshot: no
 /// absolute paths, no `..`, no backslashes, no empty components.
 pub fn check_rel_path(rel: &str) -> Result<()> {
-    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains(':') {
+    if rel.is_empty()
+        || rel.len() > 8192
+        || rel.chars().any(char::is_control)
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains(':')
+    {
         return invalid(format!("unsafe relative path {rel:?}"));
     }
     if rel
         .split('/')
-        .any(|c| c.is_empty() || c == "." || c == "..")
+        .any(|c| c.is_empty() || c == "." || c == ".." || c.len() > 1024)
     {
         return invalid(format!("unsafe relative path {rel:?}"));
     }
@@ -2015,10 +2092,34 @@ impl HistoryEntry {
 
 pub fn append_history(job_dir: &Path, entry: &HistoryEntry) -> Result<()> {
     fs::create_dir_all(job_dir)?;
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(job_dir.join(HISTORY_NAME))?;
+    // A planted symlink at the job dir or at history.log must
+    // not redirect appends outside the job folder.
+    if fs::symlink_metadata(job_dir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return invalid(format!(
+            "refusing to append history: {} is not a real directory",
+            job_dir.display()
+        ));
+    }
+    let path = job_dir.join(HISTORY_NAME);
+    if let Ok(md) = fs::symlink_metadata(&path) {
+        if md.file_type().is_symlink() || !md.is_file() {
+            return invalid(format!(
+                "refusing to append history: {} is not a regular file",
+                path.display()
+            ));
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&path)?;
     f.write_all(entry.to_line().as_bytes())?;
     Ok(())
 }
@@ -2026,8 +2127,36 @@ pub fn append_history(job_dir: &Path, entry: &HistoryEntry) -> Result<()> {
 /// Oldest first. Malformed lines are skipped, never fatal: a history
 /// log must not be able to brick the app.
 pub fn load_history(job_dir: &Path) -> Vec<HistoryEntry> {
-    let Ok(text) = fs::read_to_string(job_dir.join(HISTORY_NAME)) else {
+    // Bounded tail read: a runaway or hostile history.log cannot
+    // force an unbounded allocation on every GUI frame / agent
+    // call. Only the newest entries survive the bound, which is
+    // what every reader displays; a partial first line from the
+    // seek is dropped.
+    let path = job_dir.join(HISTORY_NAME);
+    let Ok(mut file) = fs::File::open(&path) else {
         return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(MAX_HISTORY_READ_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_HISTORY_READ_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let text = if start > 0 {
+        match text.find('\n') {
+            Some(i) => &text[i + 1..],
+            None => "",
+        }
+    } else {
+        &text
     };
     text.lines().filter_map(HistoryEntry::from_line).collect()
 }
@@ -2063,7 +2192,7 @@ pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
         {
             continue;
         }
-        if let Ok(text) = fs::read_to_string(dir.join(MANIFEST_NAME)) {
+        if let Ok(text) = read_manifest_text(&dir) {
             if let Ok(manifest) = SnapshotManifest::from_text(&text) {
                 out.push(SnapshotInfo {
                     id: manifest.snapshot_id.clone(),
@@ -2542,9 +2671,7 @@ impl VerifyReport {
 /// files are hashed under `files/`), and walk `files/` for
 /// content the manifest does not list as plain.
 pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
-    let text = fs::read_to_string(snapshot_dir.join(MANIFEST_NAME)).map_err(|e| {
-        BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display()))
-    })?;
+    let text = read_manifest_text(snapshot_dir)?;
     let manifest = SnapshotManifest::from_text(&text)?;
     let mut report = VerifyReport {
         snapshot_id: manifest.snapshot_id.clone(),
@@ -3138,9 +3265,7 @@ pub fn plan_restore(
     target_root: &Path,
     policy: ConflictPolicy,
 ) -> Result<RestorePlan> {
-    let text = fs::read_to_string(snapshot_dir.join(MANIFEST_NAME)).map_err(|e| {
-        BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display()))
-    })?;
+    let text = read_manifest_text(snapshot_dir)?;
     let manifest = SnapshotManifest::from_text(&text)?;
     let store = dedup::store_for_snapshot(snapshot_dir);
     let mut actions = Vec::new();
@@ -4239,16 +4364,70 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             _ => {}
         }
     }
-    // Preflight symlinks and directory metadata the same way,
-    // plus one check files do not need: every link / dir-meta
-    // action must match a record in the snapshot's own manifest
-    // exactly, so a fabricated plan cannot plant an arbitrary
-    // link or stamp arbitrary modes/times on arbitrary folders.
-    if !plan.links.is_empty() || !plan.dir_meta.is_empty() {
-        let text = fs::read_to_string(plan.snapshot_dir.join(MANIFEST_NAME)).map_err(|e| {
-            BackupError::NotFound(format!("manifest in {}: {e}", plan.snapshot_dir.display()))
-        })?;
+    // Preflight symlinks and directory metadata the same way.
+    // Every action in the plan -- files and empty directories
+    // included, not only links/dir-meta -- must match a record
+    // in the snapshot's own manifest exactly, so a fabricated
+    // or stale plan cannot restore bytes, links, modes or times
+    // the snapshot does not record. (Selective plans are a
+    // subset and pass; the snapshot id must match too.)
+    {
+        let text = read_manifest_text(&plan.snapshot_dir)?;
         let manifest = SnapshotManifest::from_text(&text)?;
+        if manifest.snapshot_id != plan.snapshot_id {
+            return invalid(format!(
+                "restore refused: plan is for snapshot {:?} but {} records {:?}; re-plan",
+                plan.snapshot_id,
+                plan.snapshot_dir.display(),
+                manifest.snapshot_id
+            ));
+        }
+        let manifest_files: HashMap<&str, &FileEntry> = manifest
+            .files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), f))
+            .collect();
+        for a in &plan.actions {
+            match manifest_files.get(a.rel_path.as_str()) {
+                Some(rec)
+                    if rec.size == a.size
+                        && rec.sha256_hex == a.sha256_hex
+                        && rec.chunks == a.chunks
+                        && rec.mode == a.mode
+                        // Planning legitimately clears hardlink_of
+                        // when the primary is not restored (selective
+                        // restore / blocked primary): the secondary
+                        // then copies its own verified bytes. A
+                        // different primary is never legitimate.
+                        && (a.hardlink_of.is_none() || rec.hardlink_of == a.hardlink_of) => {}
+                _ => {
+                    return invalid(format!(
+                        "restore refused: file {:?} is not recorded in the snapshot manifest as planned",
+                        a.rel_path
+                    ))
+                }
+            }
+        }
+        let manifest_links: HashMap<&str, &SymlinkEntry> = manifest
+            .symlinks
+            .iter()
+            .map(|l| (l.rel_path.as_str(), l))
+            .collect();
+        let manifest_dirs: HashMap<&str, &DirEntry> = manifest
+            .dirs
+            .iter()
+            .map(|d| (d.rel_path.as_str(), d))
+            .collect();
+        let manifest_empty: HashSet<&str> =
+            manifest.empty_dirs.iter().map(String::as_str).collect();
+        for d in &plan.empty_dirs {
+            if !manifest_empty.contains(d.rel_path.as_str()) {
+                return invalid(format!(
+                    "restore refused: empty directory {:?} is not recorded in the snapshot manifest",
+                    d.rel_path
+                ));
+            }
+        }
         for (i, l) in plan.links.iter().enumerate() {
             check_rel_path(&l.rel_path)?;
             if l.target.is_empty()
@@ -4260,7 +4439,7 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     l.rel_path
                 ));
             }
-            match manifest.get_link(&l.rel_path) {
+            match manifest_links.get(l.rel_path.as_str()).copied() {
                 Some(rec) if rec.target == l.target && rec.target_kind == l.target_kind => {}
                 _ => {
                     return invalid(format!(
@@ -4376,7 +4555,7 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     d.rel_path
                 ));
             }
-            match manifest.get_dir(&d.rel_path) {
+            match manifest_dirs.get(d.rel_path.as_str()).copied() {
                 Some(rec) if rec.modified_unix == d.modified_unix && rec.mode == d.mode => {}
                 _ => {
                     return invalid(format!(
@@ -4852,6 +5031,12 @@ pub struct Args {
     pub render: Option<String>,
     pub once: bool,
     pub help: bool,
+    /// `--version` / `-V`: print version and exit.
+    pub version: bool,
+    /// `--locale <tag>`: strict UI locale (en/es/fr/de catalogs);
+    /// canonical tag, validated at parse time. Beats
+    /// `$CRABBY_BACKUP_LOCALE` / `$CRABBY_LOCALE` / `$LANG`.
+    pub locale: Option<String>,
     /// `--daemon-once <jobs-file>`: run due jobs once, exit.
     pub daemon_once: Option<String>,
     /// `--skip-missed`: overdue jobs wait for next occurrence.
@@ -4911,6 +5096,21 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
+            "--version" | "-V" => a.version = true,
+            "--locale" => {
+                let v = it.next().ok_or_else(|| {
+                    BackupError::Invalid("--locale needs a tag (en|es|fr|de)".into())
+                })?;
+                a.locale = Some(
+                    crate::i18n::parse_locale_tag(&v)
+                        .map(|l| l.tag())
+                        .ok_or_else(|| {
+                            BackupError::Invalid(format!(
+                                "unsupported locale {v:?} (shipped catalogs: en, es, fr, de)"
+                            ))
+                        })?,
+                );
+            }
             "--once" => a.once = true,
             "--list-jobs" => a.list_jobs = true,
             "--skip-missed" => a.skip_missed = true,
@@ -5028,6 +5228,18 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                         .ok_or_else(|| BackupError::Invalid(format!("unknown theme {v:?}")))?,
                 );
             }
+            other if other.starts_with("--locale=") => {
+                let v = &other["--locale=".len()..];
+                a.locale = Some(
+                    crate::i18n::parse_locale_tag(v)
+                        .map(|l| l.tag())
+                        .ok_or_else(|| {
+                            BackupError::Invalid(format!(
+                                "unsupported locale {v:?} (shipped catalogs: en, es, fr, de)"
+                            ))
+                        })?,
+                );
+            }
             other if other.starts_with("--render=") => {
                 a.render = Some(other["--render=".len()..].to_string());
             }
@@ -5054,6 +5266,12 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    editor-edit|editor-error|backup-progress
                    picks the state)
   --once           Print the demo job list to stdout and exit
+  --locale <tag>   UI locale, strict: en, es, fr or de catalogs
+                   (fr-FR / de_DE.UTF-8 forms accepted; anything
+                   else is an error, never a silent fallback).
+                   Beats $CRABBY_BACKUP_LOCALE / $CRABBY_LOCALE /
+                   $LANG, which fall back leniently
+  --version        Print version and exit
   --daemon-once <jobs-file>
                    Run every due job from the jobs file once and
                    exit (for OS scheduler / shell service ticks;
@@ -6461,6 +6679,20 @@ mod tests {
         assert_eq!(a.excludes, vec!["target", "!/build/keep.txt"]);
         assert!(parse_args(["--exclude"].into_iter().map(String::from)).is_err());
         assert!(HELP.contains("--exclude"));
+        let a = parse_args(
+            ["--locale", "fr-FR", "--version"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.locale.as_deref(), Some("fr-FR"));
+        assert!(a.version);
+        let a = parse_args(["--locale=de_DE.UTF-8", "-V"].into_iter().map(String::from)).unwrap();
+        assert_eq!(a.locale.as_deref(), Some("de-DE"));
+        assert!(a.version);
+        assert!(parse_args(["--locale", "ja-JP"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--locale"].into_iter().map(String::from)).is_err());
+        assert!(HELP.contains("--locale") && HELP.contains("--version"));
         let png = encode_png_argb(&[0xffff_0000, 0xff00_ff00], 2, 1);
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert!(png.windows(4).any(|w| w == b"IDAT"));
@@ -7673,5 +7905,92 @@ mod hardlink_tests {
         assert_eq!(scan.files.len(), 1);
         assert_eq!(scan.files[0].0.rel_path, "0-docs/sub/b.txt");
         assert_eq!(scan.files[0].0.hardlink_of, None);
+    }
+
+    #[test]
+    fn leap1_manifest_caps_and_rel_path_bounds() {
+        // Over-long rel path / component / control chars refused.
+        assert!(check_rel_path(&"a".repeat(8193)).is_err());
+        assert!(check_rel_path(&format!("0-docs/{}", "a".repeat(1025))).is_err());
+        assert!(check_rel_path("0-docs/a\u{7}b").is_err());
+        assert!(check_rel_path("0-docs/ok.txt").is_ok());
+        // Header field caps.
+        let text = format!(
+            "crabby-backup-manifest\t1\nsnapshot\t{}\njob\tdocs\tDocs\ncreated\t1\nparent\t-\n",
+            "x".repeat(257)
+        );
+        assert!(SnapshotManifest::from_text(&text).is_err());
+    }
+
+    #[test]
+    fn leap1_history_tail_bound_and_symlink_refusal() {
+        let tmp = TempDir::new("history-leap1");
+        let job_dir = tmp.path().join("job");
+        fs::create_dir_all(&job_dir).unwrap();
+        // Oversize history: only the bounded tail is read, the
+        // newest entry survives, no unbounded allocation.
+        let mut big = String::new();
+        for i in 0..200_000u64 {
+            big.push_str(
+                &HistoryEntry {
+                    unix: i,
+                    job_id: "docs".into(),
+                    event: HistoryEvent::BackupCompleted,
+                    snapshot_id: format!("snap-{i}"),
+                    files: 1,
+                    bytes: 1,
+                    message: "x".repeat(40),
+                }
+                .to_line(),
+            );
+        }
+        assert!(big.len() as u64 > MAX_HISTORY_READ_BYTES);
+        fs::write(job_dir.join(HISTORY_NAME), &big).unwrap();
+        let loaded = load_history(&job_dir);
+        assert!(!loaded.is_empty() && loaded.len() < 200_000);
+        assert_eq!(loaded.last().unwrap().snapshot_id, "snap-199999");
+        #[cfg(unix)]
+        {
+            // Planted symlink history.log: append refused, victim
+            // untouched.
+            let victim = tmp.path().join("victim.txt");
+            fs::write(&victim, "keep me").unwrap();
+            fs::remove_file(job_dir.join(HISTORY_NAME)).unwrap();
+            std::os::unix::fs::symlink(&victim, job_dir.join(HISTORY_NAME)).unwrap();
+            let entry = HistoryEntry {
+                unix: 1,
+                job_id: "docs".into(),
+                event: HistoryEvent::BackupCompleted,
+                snapshot_id: "s".into(),
+                files: 0,
+                bytes: 0,
+                message: "evil".into(),
+            };
+            assert!(append_history(&job_dir, &entry).is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        }
+    }
+
+    #[test]
+    fn leap1_fabricated_file_action_refused_by_manifest_crosscheck() {
+        let tmp = TempDir::new("fabricated-leap1");
+        let src = tmp.path().join("docs");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        let job = BackupJob::new("Docs", vec![src], tmp.path().join("backups"));
+        let report = run_backup(&job, 1_700_000_000).unwrap();
+        let target = tmp.path().join("restore");
+        let mut plan =
+            plan_restore(&report.snapshot_dir, &target, ConflictPolicy::SkipExisting).unwrap();
+        // Tamper with the planned hash: structurally plausible,
+        // but not what the manifest records.
+        plan.actions[0].sha256_hex = "0".repeat(64);
+        assert!(execute_restore(&plan).is_err());
+        assert!(!target.join("0-docs/a.txt").exists());
+        // Snapshot-id mismatch also refused.
+        let mut plan =
+            plan_restore(&report.snapshot_dir, &target, ConflictPolicy::SkipExisting).unwrap();
+        plan.snapshot_id = "19990101-000000".into();
+        assert!(execute_restore(&plan).is_err());
     }
 }

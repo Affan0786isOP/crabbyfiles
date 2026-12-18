@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use crabby_backup::i18n::{locale_from_env, tr, tr_count, BackupLocale};
+use crabby_backup::i18n::{locale_from_env, parse_locale_tag, tr, tr_count, BackupLocale};
 use crabby_backup::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -213,7 +213,7 @@ fn demo_views() -> Vec<JobView> {
         .collect()
 }
 
-fn real_view(job: BackupJob) -> JobView {
+fn real_view(job: BackupJob, locale: &BackupLocale) -> JobView {
     let snapshots = list_snapshots(&job);
     let history = load_history(&job.job_dir());
     let last = snapshots.last();
@@ -223,9 +223,9 @@ fn real_view(job: BackupJob) -> JobView {
             .any(|e| e.event == HistoryEvent::Verified && e.snapshot_id == snap.id)
     });
     let status = if !job.enabled {
-        "Disabled".to_string()
+        tr(locale, "job.disabled", &[])
     } else if verified {
-        "Verified OK".to_string()
+        tr(locale, "job.verified_ok", &[])
     } else {
         let last_success = last_success_from_history(&history, &job.id);
         assess_job(&job, last_success, now_unix(), 3600).label()
@@ -250,10 +250,10 @@ fn real_view(job: BackupJob) -> JobView {
     JobView {
         last_run: last
             .map(|snap| format_unix(snap.manifest.created_unix)[..16].to_string())
-            .unwrap_or_else(|| "Never".into()),
+            .unwrap_or_else(|| tr(locale, "job.never", &[])),
         last_snapshot: last
             .map(|snap| snap.id.clone())
-            .unwrap_or_else(|| "none yet".into()),
+            .unwrap_or_else(|| tr(locale, "job.none_yet", &[])),
         files: last.map(|snap| snap.manifest.files.len()).unwrap_or(0),
         links: last.map(|snap| snap.manifest.symlinks.len()).unwrap_or(0),
         size_bytes: last.map(|snap| snap.manifest.total_bytes()).unwrap_or(0),
@@ -389,33 +389,46 @@ struct App {
 
 impl App {
     fn with_jobs_path(kind: ThemeKind, jobs_path: Option<PathBuf>) -> Self {
+        Self::with_jobs_path_locale(kind, jobs_path, locale_from_env())
+    }
+
+    fn with_jobs_path_locale(
+        kind: ThemeKind,
+        jobs_path: Option<PathBuf>,
+        locale: BackupLocale,
+    ) -> Self {
         let mut real = false;
         let mut jobs = demo_views();
-        let mut status =
-            "Demo jobs shown. Run demo backup writes only to your temp folder.".to_string();
+        let mut status = tr(&locale, "status.demo_shown", &[]);
         if let Some(path) = &jobs_path {
             if path.is_file() {
                 match load_jobs_file(path) {
                     Ok(loaded) if !loaded.is_empty() => {
-                        jobs = loaded.into_iter().map(real_view).collect();
+                        jobs = loaded.into_iter().map(|j| real_view(j, &locale)).collect();
                         real = true;
-                        status = format!(
-                            "Real jobs from {}. Back up, Verify and Restore act on the selected job.",
-                            path.display()
+                        status = tr(
+                            &locale,
+                            "status.real_jobs",
+                            &[("path", &path.display().to_string())],
                         );
                     }
                     Ok(_) => {
-                        status = format!(
-                            "Jobs file {} is empty; demo jobs shown. Add one with --add-job.",
-                            path.display()
+                        status = tr(
+                            &locale,
+                            "status.jobs_empty",
+                            &[("path", &path.display().to_string())],
                         );
                     }
                     Err(e) => {
                         // Fail closed and say so: never silently
                         // fall back as if the file did not exist.
-                        status = format!(
-                            "Jobs file {} could not be loaded ({e}); demo jobs shown, nothing real will run.",
-                            path.display()
+                        status = tr(
+                            &locale,
+                            "status.jobs_error",
+                            &[
+                                ("path", &path.display().to_string()),
+                                ("error", &e.to_string()),
+                            ],
                         );
                     }
                 }
@@ -440,7 +453,7 @@ impl App {
             a11y,
             a11y_shared: ui::A11yShared::new(),
             pending_focus: None,
-            locale: locale_from_env(),
+            locale,
             editor: None,
             backup_task: None,
             async_backup: false,
@@ -527,7 +540,8 @@ impl App {
         };
         if let Ok(loaded) = load_jobs_file(&path) {
             if !loaded.is_empty() {
-                self.jobs = loaded.into_iter().map(real_view).collect();
+                let locale = self.locale.clone();
+                self.jobs = loaded.into_iter().map(|j| real_view(j, &locale)).collect();
                 self.selected = self
                     .jobs
                     .iter()
@@ -546,7 +560,8 @@ impl App {
         };
         match load_jobs_file(&path) {
             Ok(loaded) if !loaded.is_empty() => {
-                self.jobs = loaded.into_iter().map(real_view).collect();
+                let locale = self.locale.clone();
+                self.jobs = loaded.into_iter().map(|j| real_view(j, &locale)).collect();
                 self.real = true;
                 self.selected = select_id
                     .and_then(|id| self.jobs.iter().position(|j| j.job.id == id))
@@ -564,8 +579,7 @@ impl App {
 
     fn open_editor_new(&mut self) {
         if self.jobs_path.is_none() {
-            self.status =
-                "No jobs file location known; pass --jobs <path> to create real jobs.".into();
+            self.status = tr(&self.locale, "status.no_jobs_location", &[]);
             return;
         }
         self.editor = Some(EditorState::blank());
@@ -574,7 +588,7 @@ impl App {
 
     fn open_editor_edit(&mut self) {
         if !self.real {
-            self.status = "Demo jobs cannot be edited. Create a real job with New job.".into();
+            self.status = tr(&self.locale, "status.demo_no_edit", &[]);
             return;
         }
         self.editor = Some(EditorState::from_job(&self.selected_job()));
@@ -656,7 +670,7 @@ impl App {
 
     fn toggle_selected_enabled(&mut self) {
         if !self.real {
-            self.status = "Demo jobs cannot be enabled or disabled.".into();
+            self.status = tr(&self.locale, "status.demo_no_toggle", &[]);
             return;
         }
         let Some(path) = self.jobs_path.clone() else {
@@ -673,7 +687,13 @@ impl App {
                 self.reload_jobs(Some(&updated.id));
                 self.status = tr(&self.locale, key, &[("name", &updated.name)]);
             }
-            Err(e) => self.status = format!("Could not update {}: {e}", job.name),
+            Err(e) => {
+                self.status = tr(
+                    &self.locale,
+                    "status.update_failed",
+                    &[("name", &job.name), ("error", &e.to_string())],
+                )
+            }
         }
     }
 
@@ -760,14 +780,17 @@ impl App {
         match result {
             Ok(report) => {
                 if task.demo {
-                    self.status = format!(
-                        "Real demo snapshot {}: {} copied, {} deduplicated, {} empty dirs, {} symlinks ({})",
-                        report.snapshot_id,
-                        report.copied_files,
-                        report.fully_deduped_files,
-                        report.empty_dirs,
-                        report.symlinks,
-                        report.diff.summary()
+                    self.status = tr(
+                        &self.locale,
+                        "status.demo_snapshot_done",
+                        &[
+                            ("id", &report.snapshot_id),
+                            ("copied", &report.copied_files.to_string()),
+                            ("deduped", &report.fully_deduped_files.to_string()),
+                            ("empty", &report.empty_dirs.to_string()),
+                            ("links", &report.symlinks.to_string()),
+                            ("diff", &report.diff.summary()),
+                        ],
                     );
                     self.demo_summary = Some(format!(
                         "{} - {} files, {}",
@@ -777,15 +800,18 @@ impl App {
                     ));
                     self.demo_snapshot = Some(report.snapshot_dir);
                 } else {
-                    self.status = format!(
-                        "Snapshot {} for {}: {} copied, {} deduplicated, {} empty dirs, {} symlinks ({})",
-                        report.snapshot_id,
-                        task.job_name,
-                        report.copied_files,
-                        report.fully_deduped_files,
-                        report.empty_dirs,
-                        report.symlinks,
-                        report.diff.summary()
+                    self.status = tr(
+                        &self.locale,
+                        "status.snapshot_done",
+                        &[
+                            ("id", &report.snapshot_id),
+                            ("name", &task.job_name),
+                            ("copied", &report.copied_files.to_string()),
+                            ("deduped", &report.fully_deduped_files.to_string()),
+                            ("empty", &report.empty_dirs.to_string()),
+                            ("links", &report.symlinks.to_string()),
+                            ("diff", &report.diff.summary()),
+                        ],
                     );
                     self.refresh_real();
                 }
@@ -798,7 +824,11 @@ impl App {
                 );
             }
             Err(e) => {
-                self.status = format!("Backup of {} failed: {e}", task.job_name);
+                self.status = tr(
+                    &self.locale,
+                    "status.backup_failed",
+                    &[("name", &task.job_name), ("error", &e)],
+                );
             }
         }
         changed
@@ -823,6 +853,19 @@ impl App {
         } else {
             Self::demo_root().join("restore")
         }
+    }
+
+    fn policy_label(&self, policy: ConflictPolicy) -> String {
+        tr(
+            &self.locale,
+            match policy {
+                ConflictPolicy::SkipExisting => "policy.skip",
+                ConflictPolicy::KeepBoth => "policy.keep_both",
+                ConflictPolicy::FailOnConflict => "policy.fail",
+                ConflictPolicy::Overwrite => "policy.overwrite",
+            },
+            &[],
+        )
     }
 
     fn theme_name(kind: ThemeKind) -> &'static str {
@@ -877,7 +920,7 @@ impl App {
             self.hits.push_semantic(
                 editor_cycle_rect(w, h),
                 "editor-schedule-cycle",
-                HitMeta::button("Cycle schedule kind"),
+                HitMeta::button(tr(&self.locale, "editor.cycle", &[])),
             );
             self.hits.push_semantic(
                 editor_enabled_rect(w, h),
@@ -890,7 +933,7 @@ impl App {
                 self.hits.push_semantic(
                     Rect::new(d.x() + 24.0, d.bottom() - 96.0, d.width() - 48.0, 32.0),
                     "editor-error",
-                    HitMeta::button(format!("Error: {error}"))
+                    HitMeta::button(tr(&self.locale, "editor.error", &[("error", error)]))
                         .role(ui::Role::Label)
                         .disabled(true),
                 );
@@ -922,7 +965,7 @@ impl App {
             self.hits.push_semantic(
                 d,
                 "health-dialog",
-                HitMeta::button("Backup health dialog")
+                HitMeta::button(tr(&self.locale, "a11y.health_dialog", &[]))
                     .role(ui::Role::Dialog)
                     .disabled(true),
             );
@@ -935,14 +978,18 @@ impl App {
                     (d.height() - 120.0).max(24.0),
                 ),
                 "health-summary",
-                HitMeta::button(format!("Backup health: {summary}"))
-                    .role(ui::Role::Label)
-                    .disabled(true),
+                HitMeta::button(tr(
+                    &self.locale,
+                    "a11y.health_summary",
+                    &[("summary", &summary)],
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
             );
             self.hits.push_semantic(
                 health_close_rect(d),
                 "health-close",
-                HitMeta::button("Close health").shortcut("Esc"),
+                HitMeta::button(tr(&self.locale, "a11y.close_health", &[])).shortcut("Esc"),
             );
             return;
         }
@@ -951,7 +998,7 @@ impl App {
             self.hits.push_semantic(
                 d,
                 "restore-dialog",
-                HitMeta::button("Restore plan dialog")
+                HitMeta::button(tr(&self.locale, "a11y.restore_dialog", &[]))
                     .role(ui::Role::Dialog)
                     .disabled(true),
             );
@@ -959,9 +1006,9 @@ impl App {
                 self.hits.push_semantic(
                     policy_rows(w, h)[i],
                     format!("policy:{i}"),
-                    HitMeta::button(policy.label())
+                    HitMeta::button(self.policy_label(*policy))
                         .role(ui::Role::RadioButton)
-                        .group("Conflict policy")
+                        .group(tr(&self.locale, "a11y.conflict_group", &[]))
                         .selected(*policy == self.policy)
                         .checked(*policy == self.policy),
                 );
@@ -969,24 +1016,32 @@ impl App {
             self.hits.push_semantic(
                 Rect::new(d.x() + 24.0, d.y() + 292.0, d.width() - 48.0, 52.0),
                 "restore-summary",
-                HitMeta::button(format!("Restore plan: {}", self.restore_plan_summary()))
-                    .role(ui::Role::Label)
-                    .disabled(true),
+                HitMeta::button(tr(
+                    &self.locale,
+                    "a11y.restore_summary",
+                    &[("summary", &self.restore_plan_summary())],
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
             );
             let (execute, close) = restore_dialog_buttons(w, h);
             self.hits.push_semantic(
                 execute,
                 "restore-execute",
-                HitMeta::button(if self.real {
-                    "Restore to folder"
-                } else {
-                    "Restore to temp folder"
-                }),
+                HitMeta::button(tr(
+                    &self.locale,
+                    if self.real {
+                        "dialog.restore_folder"
+                    } else {
+                        "dialog.restore_temp"
+                    },
+                    &[],
+                )),
             );
             self.hits.push_semantic(
                 close,
                 "restore-close",
-                HitMeta::button("Close restore plan").shortcut("Esc"),
+                HitMeta::button(tr(&self.locale, "a11y.close_restore", &[])).shortcut("Esc"),
             );
             return;
         }
@@ -995,17 +1050,21 @@ impl App {
             .iter()
             .enumerate()
         {
-            let label = match kind {
-                ThemeKind::Light => "Light theme",
-                ThemeKind::Dark => "Dark theme",
-                ThemeKind::Glass => "Glass theme",
-            };
+            let label = tr(
+                &self.locale,
+                match kind {
+                    ThemeKind::Light => "a11y.theme_light",
+                    ThemeKind::Dark => "a11y.theme_dark",
+                    ThemeKind::Glass => "a11y.theme_glass",
+                },
+                &[],
+            );
             self.hits.push_semantic(
                 l.theme_btns[i],
                 format!("theme:{}", Self::theme_name(*kind)),
                 HitMeta::button(label)
                     .role(ui::Role::RadioButton)
-                    .group("Theme")
+                    .group(tr(&self.locale, "a11y.theme_group", &[]))
                     .selected(self.pal.kind == *kind)
                     .checked(self.pal.kind == *kind),
             );
@@ -1013,11 +1072,15 @@ impl App {
         self.hits.push_semantic(
             l.run_btn,
             "run-backup",
-            HitMeta::button(if self.real {
-                "Back up now"
-            } else {
-                "Run demo backup"
-            })
+            HitMeta::button(tr(
+                &self.locale,
+                if self.real {
+                    "action.backup_now"
+                } else {
+                    "action.run_demo"
+                },
+                &[],
+            ))
             .access_key('b'),
         );
         for (slot, row) in l.job_rows.iter().enumerate() {
@@ -1026,32 +1089,35 @@ impl App {
             self.hits.push_semantic(
                 *row,
                 format!("job:{i}"),
-                HitMeta::button(format!(
-                    "{} backup job, {}, {}, last run {}, snapshot {}, {} files, {}",
-                    view.job.name,
-                    view.status,
-                    view.job.schedule.label(),
-                    view.last_run,
-                    view.last_snapshot,
-                    view.files,
-                    human_bytes(view.size_bytes)
+                HitMeta::button(tr(
+                    &self.locale,
+                    "a11y.job_row",
+                    &[
+                        ("name", &view.job.name),
+                        ("status", &view.status),
+                        ("schedule", &view.job.schedule.label()),
+                        ("last", &view.last_run),
+                        ("snapshot", &view.last_snapshot),
+                        ("files", &view.files.to_string()),
+                        ("size", &human_bytes(view.size_bytes)),
+                    ],
                 ))
                 .role(ui::Role::ListItem)
-                .group("Backup jobs")
+                .group(tr(&self.locale, "a11y.jobs_group", &[]))
                 .selected(i == self.selected),
             );
         }
         self.hits.push_semantic(
             l.prev_jobs_btn,
             "jobs-prev",
-            HitMeta::button("Previous jobs page")
+            HitMeta::button(tr(&self.locale, "a11y.prev_page", &[]))
                 .access_key('p')
                 .disabled(self.job_scroll == 0),
         );
         self.hits.push_semantic(
             l.next_jobs_btn,
             "jobs-next",
-            HitMeta::button("Next jobs page")
+            HitMeta::button(tr(&self.locale, "a11y.next_page", &[]))
                 .access_key('n')
                 .disabled(self.job_scroll >= self.max_job_scroll()),
         );
@@ -1059,22 +1125,29 @@ impl App {
             self.hits.push_semantic(
                 l.detail,
                 "job-detail",
-                HitMeta::button(format!(
-                    "Selected job {}: {}, sources {}, destination {}, schedule {}, retention {}, snapshot {}, {} files, {}",
-                    view.job.name,
-                    view.status,
-                    view.job
-                        .sources
-                        .iter()
-                        .map(|s| s.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    view.job.destination.display(),
-                    view.job.schedule.label(),
-                    view.job.retention.label(),
-                    view.last_snapshot,
-                    view.files,
-                    human_bytes(view.size_bytes)
+                HitMeta::button(tr(
+                    &self.locale,
+                    "a11y.selected_job",
+                    &[
+                        ("name", &view.job.name),
+                        ("status", &view.status),
+                        (
+                            "sources",
+                            &view
+                                .job
+                                .sources
+                                .iter()
+                                .map(|s| s.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        ),
+                        ("destination", &view.job.destination.display().to_string()),
+                        ("schedule", &view.job.schedule.label()),
+                        ("retention", &view.job.retention.label()),
+                        ("snapshot", &view.last_snapshot),
+                        ("files", &view.files.to_string()),
+                        ("size", &human_bytes(view.size_bytes)),
+                    ],
                 ))
                 .role(ui::Role::Label)
                 .disabled(true),
@@ -1083,26 +1156,30 @@ impl App {
         self.hits.push_semantic(
             l.backup_btn,
             "backup-now",
-            HitMeta::button(if self.real {
-                "Back up selected job now"
-            } else {
-                "Back up now (demo)"
-            }),
+            HitMeta::button(tr(
+                &self.locale,
+                if self.real {
+                    "a11y.backup_selected"
+                } else {
+                    "action.backup_demo"
+                },
+                &[],
+            )),
         );
         self.hits.push_semantic(
             l.verify_btn,
             "verify",
-            HitMeta::button("Verify snapshot").access_key('v'),
+            HitMeta::button(tr(&self.locale, "action.verify", &[])).access_key('v'),
         );
         self.hits.push_semantic(
             l.restore_btn,
             "restore-open",
-            HitMeta::button("Restore plan").access_key('r'),
+            HitMeta::button(tr(&self.locale, "action.restore_plan", &[])).access_key('r'),
         );
         self.hits.push_semantic(
             l.health_btn,
             "health-open",
-            HitMeta::button("Health and compare")
+            HitMeta::button(tr(&self.locale, "a11y.health", &[]))
                 .access_key('h')
                 .shortcut("H"),
         );
@@ -1138,11 +1215,17 @@ impl App {
             self.hits.push_semantic(
                 Rect::new(24.0, h - 44.0, (w - 220.0).max(80.0), 32.0),
                 "backup-progress",
-                HitMeta::button(format!(
-                    "Backup progress {} percent, {} of {} files",
-                    (progress.fraction() * 100.0).round() as i64,
-                    progress.files_done,
-                    progress.files_total
+                HitMeta::button(tr(
+                    &self.locale,
+                    "a11y.progress",
+                    &[
+                        (
+                            "percent",
+                            &((progress.fraction() * 100.0).round() as i64).to_string(),
+                        ),
+                        ("done", &progress.files_done.to_string()),
+                        ("total", &progress.files_total.to_string()),
+                    ],
                 ))
                 .role(ui::Role::ProgressBar)
                 .disabled(true),
@@ -1156,7 +1239,7 @@ impl App {
         self.hits.push_semantic(
             Rect::new(24.0, h - 36.0, (w - 360.0).max(80.0), 28.0),
             "status",
-            HitMeta::button(format!("Status: {}", self.status))
+            HitMeta::button(tr(&self.locale, "a11y.status", &[("status", &self.status)]))
                 .role(ui::Role::StatusBar)
                 .disabled(true),
         );
@@ -1217,7 +1300,7 @@ impl App {
             "cancel-backup" => {
                 if let Some(task) = &self.backup_task {
                     task.cancel.store(true, Ordering::SeqCst);
-                    self.status = "Cancelling backup...".into();
+                    self.status = tr(&self.locale, "status.cancelling", &[]);
                 }
             }
             "run-backup" | "backup-now" => self.run_backup_action(),
@@ -1229,7 +1312,7 @@ impl App {
             }
             "health-open" => {
                 self.health_dialog = true;
-                self.status = "Health: chain, compare and retention plan. Esc closes.".into();
+                self.status = tr(&self.locale, "status.health_open", &[]);
                 self.pending_focus = Some("health-close".into());
             }
             "jobs-prev" => self.page_selection(-1),
@@ -1604,19 +1687,28 @@ impl App {
         let job = self.selected_job();
         match run_backup(&job, now_unix()) {
             Ok(report) => {
-                self.status = format!(
-                    "Snapshot {} for {}: {} copied, {} deduplicated, {} empty dirs, {} symlinks ({})",
-                    report.snapshot_id,
-                    job.name,
-                    report.copied_files,
-                    report.fully_deduped_files,
-                    report.empty_dirs,
-                    report.symlinks,
-                    report.diff.summary()
+                self.status = tr(
+                    &self.locale,
+                    "status.snapshot_done",
+                    &[
+                        ("id", &report.snapshot_id),
+                        ("name", &job.name),
+                        ("copied", &report.copied_files.to_string()),
+                        ("deduped", &report.fully_deduped_files.to_string()),
+                        ("empty", &report.empty_dirs.to_string()),
+                        ("links", &report.symlinks.to_string()),
+                        ("diff", &report.diff.summary()),
+                    ],
                 );
                 self.refresh_real();
             }
-            Err(e) => self.status = format!("Backup of {} failed: {e}", job.name),
+            Err(e) => {
+                self.status = tr(
+                    &self.locale,
+                    "status.backup_failed",
+                    &[("name", &job.name), ("error", &e.to_string())],
+                )
+            }
         }
     }
 
@@ -1669,7 +1761,11 @@ impl App {
             Ok(())
         })();
         if let Err(e) = setup {
-            self.status = format!("Demo setup failed: {e}");
+            self.status = tr(
+                &self.locale,
+                "status.demo_setup_failed",
+                &[("error", &e.to_string())],
+            );
             return false;
         }
         true
@@ -1684,14 +1780,17 @@ impl App {
         let job = BackupJob::new("Documents", vec![src], root.join("backups"));
         match run_backup(&job, now) {
             Ok(report) => {
-                self.status = format!(
-                    "Real demo snapshot {}: {} copied, {} deduplicated, {} empty dirs, {} symlinks ({})",
-                    report.snapshot_id,
-                    report.copied_files,
-                    report.fully_deduped_files,
-                    report.empty_dirs,
-                    report.symlinks,
-                    report.diff.summary()
+                self.status = tr(
+                    &self.locale,
+                    "status.demo_snapshot_done",
+                    &[
+                        ("id", &report.snapshot_id),
+                        ("copied", &report.copied_files.to_string()),
+                        ("deduped", &report.fully_deduped_files.to_string()),
+                        ("empty", &report.empty_dirs.to_string()),
+                        ("links", &report.symlinks.to_string()),
+                        ("diff", &report.diff.summary()),
+                    ],
                 );
                 self.demo_summary = Some(format!(
                     "{} - {} files, {}",
@@ -1701,22 +1800,36 @@ impl App {
                 ));
                 self.demo_snapshot = Some(report.snapshot_dir);
             }
-            Err(e) => self.status = format!("Demo backup failed: {e}"),
+            Err(e) => {
+                self.status = tr(
+                    &self.locale,
+                    "status.demo_backup_failed",
+                    &[("error", &e.to_string())],
+                )
+            }
         }
     }
 
     fn verify_action(&mut self) {
         match self.active_snapshot() {
             None => {
-                self.status = if self.real {
-                    "No snapshot yet for this job. Back up now first, then Verify.".into()
-                } else {
-                    "Run demo backup first, then Verify checks that snapshot.".into()
-                }
+                self.status = tr(
+                    &self.locale,
+                    if self.real {
+                        "status.verify_no_snapshot"
+                    } else {
+                        "status.verify_run_demo"
+                    },
+                    &[],
+                )
             }
             Some(dir) => match verify_snapshot(&dir) {
                 Ok(r) => {
-                    self.status = format!("Verify {}: {}", r.snapshot_id, r.summary());
+                    self.status = tr(
+                        &self.locale,
+                        "status.verify_result",
+                        &[("id", &r.snapshot_id), ("summary", &r.summary())],
+                    );
                     if self.real && r.is_healthy() {
                         let job = self.selected_job();
                         let _ = append_history(
@@ -1734,31 +1847,46 @@ impl App {
                         self.refresh_real();
                     }
                 }
-                Err(e) => self.status = format!("Verify failed: {e}"),
+                Err(e) => {
+                    self.status = tr(
+                        &self.locale,
+                        "status.verify_failed",
+                        &[("error", &e.to_string())],
+                    )
+                }
             },
         }
     }
 
     fn restore_plan_summary(&self) -> String {
         match self.active_snapshot() {
-            None => {
+            None => tr(
+                &self.locale,
                 if self.real {
-                    "No snapshot yet for this job. Back up now first; the restore plan is then computed against the restore folder shown here.".into()
+                    "status.plan_no_snapshot"
                 } else {
-                    "No demo snapshot yet. Run demo backup first; the plan is then computed against a temp restore folder.".into()
-                }
-            }
+                    "status.plan_no_demo"
+                },
+                &[],
+            ),
             Some(dir) => {
                 let target = self.restore_target();
                 match plan_restore(&dir, &target, self.policy) {
-                    Ok(plan) => format!(
-                        "Snapshot {} -> {} : {} ({} to write)",
-                        plan.snapshot_id,
-                        target.display(),
-                        plan.summary(),
-                        human_bytes(plan.writable_bytes())
+                    Ok(plan) => tr(
+                        &self.locale,
+                        "status.plan_summary",
+                        &[
+                            ("id", &plan.snapshot_id),
+                            ("target", &target.display().to_string()),
+                            ("summary", &plan.summary()),
+                            ("bytes", &human_bytes(plan.writable_bytes())),
+                        ],
                     ),
-                    Err(e) => format!("Plan failed: {e}"),
+                    Err(e) => tr(
+                        &self.locale,
+                        "status.plan_failed",
+                        &[("error", &e.to_string())],
+                    ),
                 }
             }
         }
@@ -1785,51 +1913,76 @@ impl App {
         if snapshots.is_empty() {
             return if self.real {
                 vec![
-                    format!("No snapshots yet for {}.", job.name),
-                    "Back up now (twice for a compare), then reopen Health.".into(),
-                    format!("Snapshots will land in {}.", job.snapshots_dir().display()),
+                    tr(&self.locale, "health.no_snapshots", &[("name", &job.name)]),
+                    tr(&self.locale, "health.backup_twice", &[]),
+                    tr(
+                        &self.locale,
+                        "health.snapshots_land",
+                        &[("path", &job.snapshots_dir().display().to_string())],
+                    ),
                 ]
             } else {
                 vec![
-                    "No demo snapshots yet.".into(),
-                    "Run demo backup (twice for a compare), then reopen Health.".into(),
-                    "Nothing outside the temp folder is read.".into(),
+                    tr(&self.locale, "health.no_demo", &[]),
+                    tr(&self.locale, "health.run_demo_twice", &[]),
+                    tr(&self.locale, "health.temp_only", &[]),
                 ]
             };
         }
-        let mut lines = vec![format!(
-            "{} snapshot(s) for {} in {}",
-            snapshots.len(),
-            job.name,
-            job.snapshots_dir().display()
+        let mut lines = vec![tr(
+            &self.locale,
+            "health.snapshots_for",
+            &[
+                ("count", &snapshots.len().to_string()),
+                ("name", &job.name),
+                ("path", &job.snapshots_dir().display().to_string()),
+            ],
         )];
         let chain = integrity::verify_chain(&job);
-        lines.push(format!("Chain: {}", chain.summary()));
+        lines.push(tr(
+            &self.locale,
+            "health.chain",
+            &[("summary", &chain.summary())],
+        ));
         for issue in chain.issues.iter().take(3) {
-            lines.push(format!("Issue {}: {}", issue.snapshot_id, issue.detail));
+            lines.push(tr(
+                &self.locale,
+                "health.issue",
+                &[("id", &issue.snapshot_id), ("detail", &issue.detail)],
+            ));
         }
         for warning in chain.warnings.iter().take(2) {
-            lines.push(format!(
-                "Warning {}: {}",
-                warning.snapshot_id, warning.detail
+            lines.push(tr(
+                &self.locale,
+                "health.warning",
+                &[("id", &warning.snapshot_id), ("detail", &warning.detail)],
             ));
         }
         if snapshots.len() >= 2 {
             let a = &snapshots[snapshots.len() - 2];
             let b = &snapshots[snapshots.len() - 1];
             match compare_snapshots(&a.dir, &b.dir) {
-                Ok(diff) => lines.push(format!("Compare: {}", diff.summary())),
-                Err(e) => lines.push(format!("Compare failed: {e}")),
+                Ok(diff) => lines.push(tr(
+                    &self.locale,
+                    "health.compare",
+                    &[("summary", &diff.summary())],
+                )),
+                Err(e) => lines.push(tr(
+                    &self.locale,
+                    "health.compare_failed",
+                    &[("error", &e.to_string())],
+                )),
             }
         } else {
-            lines.push(
+            lines.push(tr(
+                &self.locale,
                 if self.real {
-                    "Compare needs two snapshots; back up again."
+                    "health.compare_needs_two"
                 } else {
-                    "Compare needs two snapshots; run demo backup again."
-                }
-                .into(),
-            );
+                    "health.compare_needs_two_demo"
+                },
+                &[],
+            ));
         }
         let stamps: Vec<(String, u64)> = snapshots
             .iter()
@@ -1837,44 +1990,68 @@ impl App {
             .collect();
         let decisions = plan_gfs_retention(&stamps, &GfsPolicy::default(), now_unix());
         let keep = decisions.iter().filter(|d| d.keep).count();
-        lines.push(format!(
-            "Retention (GFS default): keep {keep}, prune {} (plan only, nothing deleted)",
-            decisions.len() - keep
+        lines.push(tr(
+            &self.locale,
+            "health.retention",
+            &[
+                ("keep", &keep.to_string()),
+                ("prune", &(decisions.len() - keep).to_string()),
+            ],
         ));
         let last = snapshots.last().map(|s| s.manifest.created_unix);
         let due = assess_job(&job, last, now_unix(), 3600);
-        lines.push(format!("Schedule: {:?}", due.state));
-        lines.push("Encrypted exports (.crabenc) are inspected, never decrypted here.".into());
+        lines.push(tr(
+            &self.locale,
+            "health.schedule",
+            &[("state", &format!("{:?}", due.state))],
+        ));
+        lines.push(tr(&self.locale, "health.exports", &[]));
         lines
     }
 
     fn execute_restore_action(&mut self) {
         let Some(dir) = self.active_snapshot() else {
-            self.status = if self.real {
-                "No snapshot to restore yet.".into()
-            } else {
-                "Run demo backup first.".into()
-            };
+            self.status = tr(
+                &self.locale,
+                if self.real {
+                    "status.restore_no_snapshot"
+                } else {
+                    "status.restore_run_demo"
+                },
+                &[],
+            );
             return;
         };
         let target = self.restore_target();
         match plan_restore(&dir, &target, self.policy).and_then(|p| execute_restore(&p)) {
             Ok(r) => {
-                self.status = format!(
-                    "Restored to {}: {} copied, {} overwritten, {} renamed, {} skipped, {} metadata-only, {} empty dirs created, {} symlinks created, {} directory metadata applied",
-                    target.display(),
-                    r.copied,
-                    r.overwritten,
-                    r.renamed,
-                    r.skipped,
-                    r.metadata_updated,
-                    r.empty_dirs_created,
-                    r.links_created + r.links_replaced + r.links_renamed,
-                    r.dir_metadata_applied
+                self.status = tr(
+                    &self.locale,
+                    "status.restored",
+                    &[
+                        ("target", &target.display().to_string()),
+                        ("copied", &r.copied.to_string()),
+                        ("overwritten", &r.overwritten.to_string()),
+                        ("renamed", &r.renamed.to_string()),
+                        ("skipped", &r.skipped.to_string()),
+                        ("metadata", &r.metadata_updated.to_string()),
+                        ("empty", &r.empty_dirs_created.to_string()),
+                        (
+                            "links",
+                            &(r.links_created + r.links_replaced + r.links_renamed).to_string(),
+                        ),
+                        ("dirmeta", &r.dir_metadata_applied.to_string()),
+                    ],
                 );
                 self.dialog = false;
             }
-            Err(e) => self.status = format!("Restore refused: {e}"),
+            Err(e) => {
+                self.status = tr(
+                    &self.locale,
+                    "status.restore_refused",
+                    &[("error", &e.to_string())],
+                )
+            }
         }
     }
 }
@@ -2271,7 +2448,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
         text.draw_right(
             &mut p,
-            "Exports seal as .crabenc (ChaCha20-Poly1305)",
+            &tr(&app.locale, "footer.exports", &[]),
             w - 24.0,
             h - 18.0,
             12.5,
@@ -2346,7 +2523,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = &app.pal;
     panel(app, p, l.jobs_panel);
-    text.draw(p, "BACKUP JOBS", 40.0, 120.0, 12.0, pal.faint);
+    text.draw(
+        p,
+        &tr(&app.locale, "panel.jobs", &[]),
+        40.0,
+        120.0,
+        12.0,
+        pal.faint,
+    );
     text.draw_right(
         p,
         &tr_count(&app.locale, "jobs.count", app.jobs.len()),
@@ -2398,7 +2582,11 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             12.5,
             pal.muted,
         );
-        let dest = format!("to {}", demo.job.destination.display());
+        let dest = tr(
+            &app.locale,
+            "jobs.to",
+            &[("path", &demo.job.destination.display().to_string())],
+        );
         text.draw(
             p,
             &text.fit(&dest, 12.0, r.width() - 32.0),
@@ -2409,7 +2597,14 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw(
             p,
-            &format!("{} files - {}", demo.files, human_bytes(demo.size_bytes)),
+            &tr(
+                &app.locale,
+                "jobs.files_size",
+                &[
+                    ("files", &demo.files.to_string()),
+                    ("size", &human_bytes(demo.size_bytes)),
+                ],
+            ),
             x + 18.0,
             r.y() + 94.0,
             12.0,
@@ -2426,7 +2621,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text,
         p,
         l.prev_jobs_btn,
-        "Previous",
+        &tr(&app.locale, "jobs.previous", &[]),
         app.job_scroll > 0,
     );
     button_enabled(
@@ -2434,12 +2629,20 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text,
         p,
         l.next_jobs_btn,
-        "Next",
+        &tr(&app.locale, "jobs.next", &[]),
         app.job_scroll < app.max_job_scroll(),
     );
     text.draw_center(
         p,
-        &format!("{first}-{last} of {total}"),
+        &tr(
+            &app.locale,
+            "jobs.range",
+            &[
+                ("first", &first.to_string()),
+                ("last", &last.to_string()),
+                ("total", &total.to_string()),
+            ],
+        ),
         l.jobs_panel.center().x,
         l.prev_jobs_btn.center().y + 5.0,
         12.5,
@@ -2459,9 +2662,13 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     let jobs_hint = match (&app.jobs_path, app.real) {
-        (Some(path), true) => format!("Jobs file: {}", path.display()),
-        (Some(_), false) => "Add a real job: crabby-backup --add-job <name> ...".to_string(),
-        (None, _) => "Add a job: crabby-backup --add-job <name> ...".to_string(),
+        (Some(path), true) => tr(
+            &app.locale,
+            "jobs.file_hint",
+            &[("path", &path.display().to_string())],
+        ),
+        (Some(_), false) => tr(&app.locale, "jobs.add_real", &[]),
+        (None, _) => tr(&app.locale, "jobs.add", &[]),
     };
     text.draw(
         p,
@@ -2474,17 +2681,23 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // How-it-works card under the job list.
     let card = Rect::new(24.0, 558.0, 300.0, 138.0);
     panel(app, p, card);
-    text.draw(p, "HOW IT WORKS", 40.0, 584.0, 12.0, pal.faint);
-    for (i, line) in [
-        "Each run hashes sources (SHA-256),",
-        "copies only added + changed files,",
-        "deduplicates the rest by chunk,",
-        "manifest you can read in any editor.",
-    ]
-    .iter()
-    .enumerate()
-    {
-        text.draw(p, line, 40.0, 608.0 + i as f32 * 20.0, 12.5, pal.muted);
+    text.draw(
+        p,
+        &tr(&app.locale, "panel.how", &[]),
+        40.0,
+        584.0,
+        12.0,
+        pal.faint,
+    );
+    for (i, key) in ["how.1", "how.2", "how.3", "how.4"].iter().enumerate() {
+        text.draw(
+            p,
+            &tr(&app.locale, key, &[]),
+            40.0,
+            608.0 + i as f32 * 20.0,
+            12.5,
+            pal.muted,
+        );
     }
 }
 
@@ -2512,7 +2725,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw_right(
         p,
-        &format!("Snapshot {}", demo.last_snapshot),
+        &tr(
+            &app.locale,
+            "detail.snapshot",
+            &[("id", &demo.last_snapshot)],
+        ),
         r.right() - 20.0,
         r.y() + 38.0,
         12.5,
@@ -2526,49 +2743,64 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         .map(|s| s.display().to_string())
         .collect::<Vec<_>>()
         .join("   ");
-    let rows: [(&str, String); 7] = [
-        ("Sources", sources),
-        ("Destination", demo.job.destination.display().to_string()),
-        ("Schedule", demo.job.schedule.label()),
+    let rows: [(String, String); 7] = [
+        (tr(&app.locale, "detail.sources", &[]), sources),
         (
-            "Retention",
-            format!(
-                "{}   -   excludes {}",
-                demo.job.retention.label(),
-                demo.job.excludes.join(", ")
+            tr(&app.locale, "detail.destination", &[]),
+            demo.job.destination.display().to_string(),
+        ),
+        (
+            tr(&app.locale, "detail.schedule", &[]),
+            demo.job.schedule.label(),
+        ),
+        (
+            tr(&app.locale, "detail.retention", &[]),
+            tr(
+                &app.locale,
+                "detail.retention_value",
+                &[
+                    ("retention", &demo.job.retention.label()),
+                    ("excludes", &demo.job.excludes.join(", ")),
+                ],
             ),
         ),
         (
-            "Integrity",
-            format!(
-                "SHA-256 manifest - verify re-hashes files, {} symlink(s) preserved as links",
-                demo.links
+            tr(&app.locale, "detail.integrity", &[]),
+            tr(
+                &app.locale,
+                "detail.integrity_value",
+                &[("links", &demo.links.to_string())],
             ),
         ),
         (
-            "Compare",
-            format!(
-                "vs previous snapshot: +{} added, ~{} changed, -{} deleted, links +{} ~{} -{} · selective restore estimates first",
-                demo.diff.added.len(),
-                demo.diff.changed.len(),
-                demo.diff.deleted.len(),
-                demo.diff.added_links.len(),
-                demo.diff.changed_links.len(),
-                demo.diff.deleted_links.len()
+            tr(&app.locale, "detail.compare", &[]),
+            tr(
+                &app.locale,
+                "detail.compare_value",
+                &[
+                    ("added", &demo.diff.added.len().to_string()),
+                    ("changed", &demo.diff.changed.len().to_string()),
+                    ("deleted", &demo.diff.deleted.len().to_string()),
+                    ("la", &demo.diff.added_links.len().to_string()),
+                    ("lc", &demo.diff.changed_links.len().to_string()),
+                    ("ld", &demo.diff.deleted_links.len().to_string()),
+                ],
             ),
         ),
         (
-            "Next run",
+            tr(&app.locale, "detail.next_run", &[]),
             demo.job
                 .schedule
                 .next_after(now_unix())
                 .map(format_unix)
-                .unwrap_or_else(|| "Manual only".into()),
+                .unwrap_or_else(|| tr(&app.locale, "detail.manual_only", &[])),
         ),
     ];
     for (i, (label, value)) in rows.iter().enumerate() {
         let y = r.y() + 62.0 + i as f32 * 21.0;
-        text.draw(p, label, x, y, 12.5, pal.faint);
+        // Long locale labels (fr "Prochaine exécution") must not
+        // run into the value column.
+        text.draw(p, &text.fit(label, 12.5, 112.0), x, y, 12.5, pal.faint);
         text.draw(
             p,
             &text.fit(value, 13.5, r.width() - 150.0),
@@ -2580,12 +2812,21 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 
     // Stat cards.
-    let stats: [(&str, String); 4] = [
-        ("FILES", format!("{}", demo.files)),
-        ("SNAPSHOT SIZE", human_bytes(demo.size_bytes)),
-        ("LAST RUN", demo.last_run.to_string()),
+    let stats: [(String, String); 4] = [
         (
-            "LAST DIFF",
+            tr(&app.locale, "stat.files", &[]),
+            format!("{}", demo.files),
+        ),
+        (
+            tr(&app.locale, "stat.size", &[]),
+            human_bytes(demo.size_bytes),
+        ),
+        (
+            tr(&app.locale, "stat.last_run", &[]),
+            demo.last_run.to_string(),
+        ),
+        (
+            tr(&app.locale, "stat.last_diff", &[]),
             format!(
                 "+{}  ~{}  -{}",
                 demo.diff.added.len(),
@@ -2619,10 +2860,21 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = &app.pal;
     let r = l.history;
     panel(app, p, r);
-    text.draw(p, "HISTORY", r.x() + 20.0, r.y() + 32.0, 12.0, pal.faint);
+    text.draw(
+        p,
+        &tr(&app.locale, "panel.history", &[]),
+        r.x() + 20.0,
+        r.y() + 32.0,
+        12.0,
+        pal.faint,
+    );
     text.draw_right(
         p,
-        if app.real { "history.log" } else { "demo log" },
+        &if app.real {
+            "history.log".to_string()
+        } else {
+            tr(&app.locale, "history.demo_log", &[])
+        },
         r.right() - 20.0,
         r.y() + 32.0,
         12.0,
@@ -2658,7 +2910,7 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     if history_rows.is_empty() {
         text.draw(
             p,
-            "No history yet. Back up now writes the first entry.",
+            &tr(&app.locale, "history.empty", &[]),
             r.x() + 20.0,
             r.y() + 72.0,
             13.0,
@@ -2707,7 +2959,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.border(d, 16.0, 1.0, pal.border);
     text.draw(
         p,
-        "Restore plan",
+        &tr(&app.locale, "dialog.restore_title", &[]),
         d.x() + 24.0,
         d.y() + 42.0,
         19.0,
@@ -2715,7 +2967,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     text.draw(
         p,
-        "Choose what happens when a target file already exists.",
+        &tr(&app.locale, "dialog.restore_choose", &[]),
         d.x() + 24.0,
         d.y() + 68.0,
         13.0,
@@ -2723,7 +2975,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     text.draw(
         p,
-        "CONFLICT POLICY",
+        &tr(&app.locale, "dialog.policy", &[]),
         d.x() + 24.0,
         d.y() + 100.0,
         11.5,
@@ -2744,7 +2996,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         }
         text.draw(
             p,
-            policy.label(),
+            &app.policy_label(*policy),
             r.x() + 40.0,
             r.center().y + 5.0,
             13.5,
@@ -2784,17 +3036,28 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
     }
     let (execute_btn, close_btn) = restore_dialog_buttons(w, h);
-    button(app, text, p, close_btn, "Close", false);
+    button(
+        app,
+        text,
+        p,
+        close_btn,
+        &tr(&app.locale, "action.close", &[]),
+        false,
+    );
     button(
         app,
         text,
         p,
         execute_btn,
-        if app.real {
-            "Restore to folder"
-        } else {
-            "Restore to temp folder"
-        },
+        &tr(
+            &app.locale,
+            if app.real {
+                "dialog.restore_folder"
+            } else {
+                "dialog.restore_temp"
+            },
+            &[],
+        ),
         true,
     );
 }
@@ -2816,7 +3079,7 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.border(d, 16.0, 1.0, pal.border);
     text.draw(
         p,
-        "Backup health",
+        &tr(&app.locale, "dialog.health_title", &[]),
         d.x() + 24.0,
         d.y() + 42.0,
         19.0,
@@ -2824,7 +3087,7 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     text.draw_right(
         p,
-        "Esc to close",
+        &tr(&app.locale, "dialog.esc_close", &[]),
         d.right() - 24.0,
         d.y() + 42.0,
         12.0,
@@ -2845,7 +3108,14 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
         ly += 25.0;
     }
-    button(app, text, p, health_close_rect(d), "Close", false);
+    button(
+        app,
+        text,
+        p,
+        health_close_rect(d),
+        &tr(&app.locale, "action.close", &[]),
+        false,
+    );
 }
 
 fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -2877,7 +3147,7 @@ fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     text.draw_right(
         p,
-        "Esc to cancel",
+        &tr(&app.locale, "dialog.esc_cancel", &[]),
         d.right() - 24.0,
         d.y() + 40.0,
         12.0,
@@ -2886,7 +3156,7 @@ fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     if let Some(id) = &editor.editing_id {
         text.draw(
             p,
-            &format!("id {id} (kept when renamed; snapshots stay attached)"),
+            &tr(&app.locale, "editor.id_note", &[("id", id)]),
             d.x() + 24.0,
             d.y() + 62.0,
             12.0,
@@ -3084,6 +3354,9 @@ fn print_once(jobs_path: Option<PathBuf>) {
 /// with `CRABBY_BACKUP_RENDER_HEALTH`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenderState {
+    /// Plain main window, no dialog, no demo backup run
+    /// (locale screenshot QA).
+    Main,
     Health,
     RestorePlan,
     RestoreEmpty,
@@ -3099,6 +3372,7 @@ enum RenderState {
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
     match v {
+        "main" => Some(RenderState::Main),
         "health" => Some(RenderState::Health),
         "restore-plan" => Some(RenderState::RestorePlan),
         "restore-empty" => Some(RenderState::RestoreEmpty),
@@ -3119,6 +3393,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
 /// the temp demo folder, exactly like "Run demo backup".
 fn apply_render_state(app: &mut App, state: RenderState) {
     match state {
+        RenderState::Main => {}
         RenderState::Health => {
             if !app.real {
                 // Two real demo snapshots (temp folder) so Health
@@ -3258,9 +3533,13 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 let path = root.join("broken-jobs.txt");
                 let _ = std::fs::write(&path, "job broken\nfrobnicate yes\n");
                 if let Err(e) = load_jobs_file(&path) {
-                    app.status = format!(
-                        "Jobs file {} could not be loaded ({e}); demo jobs shown, nothing real will run.",
-                        path.display()
+                    app.status = tr(
+                        &app.locale,
+                        "status.jobs_error",
+                        &[
+                            ("path", &path.display().to_string()),
+                            ("error", &e.to_string()),
+                        ],
                     );
                     app.jobs_path = Some(path);
                 }
@@ -3281,6 +3560,17 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    if args.version {
+        println!("crabby-backup {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    // --locale was validated strictly at parse time; env
+    // locales fall back leniently inside locale_from_env.
+    let locale = args
+        .locale
+        .as_deref()
+        .and_then(parse_locale_tag)
+        .unwrap_or_else(locale_from_env);
     let jobs_path = args
         .jobs
         .as_ref()
@@ -3686,7 +3976,7 @@ fn main() {
         ThemeChoice::Dark => ThemeKind::Dark,
         ThemeChoice::Glass => ThemeKind::Glass,
     };
-    let mut app = App::with_jobs_path(kind, jobs_path);
+    let mut app = App::with_jobs_path_locale(kind, jobs_path, locale);
     let text = Text::load();
 
     if let Some(path) = args
@@ -3858,6 +4148,7 @@ mod gui_wiring_tests {
     }
     #[test]
     fn render_state_names_parse_and_unknown_is_none() {
+        assert_eq!(parse_render_state("main"), Some(RenderState::Main));
         assert_eq!(parse_render_state("health"), Some(RenderState::Health));
         assert_eq!(
             parse_render_state("restore-plan"),

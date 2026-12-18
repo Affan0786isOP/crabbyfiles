@@ -1,0 +1,48 @@
+{
+  "generated_from": "apps/browser/app.toml",
+  "name": "Crabby Browser",
+  "package_id": "crabby-browser",
+  "crate_name": "crabby-browser",
+  "version": "0.2.0",
+  "tag_prefix": "browser-v",
+  "update_channel": "browser-stable",
+  "short_description": "A tabbed browser on Crabby's own pure-Rust engine \u2014 no webview, no Chromium, reader fallback built in.",
+  "long_description_status": "hand-written",
+  "keywords": [
+    "browser",
+    "rust",
+    "lightweight"
+  ],
+  "category": "web-browser",
+  "license": "MIT",
+  "homepage": "https://crabbyfiles.com",
+  "page_url": "https://crabbyfiles.com/apps/browser",
+  "support_url": "https://github.com/crabbyfiles/crabbyfiles/issues",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "file_associations": {
+    "status": "proposed-owner-confirm",
+    "extensions": [
+      "html",
+      "htm"
+    ],
+    "mime_types": [
+      "text/html"
+    ],
+    "default_for": []
+  },
+  "icon_master": "assets/icons/suite/crabby-browser.svg",
+  "honest_limits": [
+    "Own HTML/CSS engine slice, not a full web platform: complex sites will not render like Chrome/Firefox.",
+    "JS is a subset interpreter; many web apps will not run.",
+    "Not yet released as a standalone download."
+  ],
+  "owner_todo": [
+    "Confirm accent color (proposal).",
+    "Decide whether to claim http/https default-handler status in listings."
+  ],
+  "long_description": "Crabby Browser is a tabbed browser built on Crabby's own pure-Rust engine and UI stack: no webview, no Chromium, no frameworks, and no telemetry. It has the everyday chrome you expect -- tabs with restore-closed and per-site zoom memory, an address bar with search fallback, history, bookmarks with Netscape HTML import/export, real downloads, find-in-page, a reader view with persisted preferences, print preview with Save as PDF, tracking protection, HTTPS-only mode, and clear-browsing-data controls. Agents get the same browser through 16 confirmation-gated semantic verbs (tabs, bookmarks, history search, downloads, clear-data); privacy settings are never agent-writable. Download security: agent downloads are public-only, with an SSRF guard refusing private, loopback and link-local targets, a size cap, atomic saves and executable-type warnings. Honest limits: the HTML/CSS engine is an own slice, not the full web platform, and JavaScript is a subset interpreter, so complex sites and many web apps will not render or run like they do in Chrome or Firefox -- this is not Chrome/Firefox parity. Chrome localization covers the main surfaces in five languages with English fallback for deeper text. It is part of the Crabby suite and is not yet released as a standalone download."
+}

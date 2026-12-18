@@ -11969,6 +11969,195 @@ pub fn is_blocked_link(url: &str) -> bool {
     lower.starts_with("javascript:") || lower.starts_with("vbscript:") || lower.starts_with("data:")
 }
 
+/// Address space of a URL host, for SSRF / Private Network
+/// Access style guards. `Public` is least private.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AddressSpace {
+    Loopback = 0,
+    Private = 1,
+    Public = 2,
+}
+
+fn ipv4_space(ip: std::net::Ipv4Addr) -> AddressSpace {
+    let o = ip.octets();
+    if o[0] == 127 || ip.is_unspecified() {
+        return AddressSpace::Loopback;
+    }
+    if ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || o[0] == 0 // 0.0.0.0/8 "this host"
+        || (o[0] == 100 && (64..128).contains(&o[1])) // CGNAT 100.64/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmarking
+        || o[0] >= 240
+    // reserved
+    {
+        return AddressSpace::Private;
+    }
+    AddressSpace::Public
+}
+
+fn ip_space(ip: std::net::IpAddr) -> AddressSpace {
+    match ip {
+        std::net::IpAddr::V4(v4) => ipv4_space(v4),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return AddressSpace::Loopback;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ipv4_space(v4);
+            }
+            let seg = v6.segments();
+            if (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (seg[0] & 0xfe00) == 0xfc00 // unique-local fc00::/7
+                || (seg[0] & 0xff00) == 0xff00 // multicast
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+            // documentation
+            {
+                return AddressSpace::Private;
+            }
+            AddressSpace::Public
+        }
+    }
+}
+
+/// Parse inet_aton-style IPv4 spellings browsers/resolvers
+/// accept (`2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`)
+/// so a guard cannot be bypassed by respelling loopback.
+fn parse_aton_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parse_part = |part: &str| -> Option<u32> {
+        if part.is_empty() {
+            return None;
+        }
+        let (digits, radix) =
+            if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+                (hex, 16)
+            } else if part.len() > 1 && part.starts_with('0') {
+                (part, 8)
+            } else {
+                (part, 10)
+            };
+        if digits.is_empty() {
+            return None;
+        }
+        u32::from_str_radix(digits, radix).ok()
+    };
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    // Only numeric-looking hosts take this path.
+    if !parts.iter().all(|p| {
+        p.bytes().all(|b| b.is_ascii_alphanumeric())
+            && p.bytes().next().is_some_and(|b| b.is_ascii_digit())
+    }) {
+        return None;
+    }
+    let values: Vec<u32> = parts.iter().map(|p| parse_part(p)).collect::<Option<_>>()?;
+    let last_bits = 8 * (4 - values.len() as u32 + 1);
+    if values[..values.len() - 1].iter().any(|v| *v > 255)
+        || *values.last().unwrap() >= (1u64 << last_bits) as u32 && last_bits < 32
+    {
+        return None;
+    }
+    let mut addr: u32 = 0;
+    for (i, v) in values.iter().enumerate() {
+        if i + 1 == values.len() {
+            addr |= v;
+        } else {
+            addr |= v << (24 - 8 * i as u32);
+        }
+    }
+    Some(std::net::Ipv4Addr::from(addr))
+}
+
+/// Classify a URL host without DNS. Hostnames that are not
+/// IP literals are `Public` unless they are loopback names
+/// (`localhost`, `*.localhost`) or mDNS (`.local`); DNS
+/// rebinding for agent downloads is checked separately at
+/// connect time in `fetch_download` hops.
+pub fn host_address_space(host: &str) -> AddressSpace {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+    let host = host.split('%').next().unwrap_or(host); // IPv6 zone
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
+        return AddressSpace::Loopback;
+    }
+    if host.ends_with(".local") {
+        return AddressSpace::Private;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip_space(ip);
+    }
+    if let Some(v4) = parse_aton_ipv4(host) {
+        return ipv4_space(v4);
+    }
+    AddressSpace::Public
+}
+
+/// Validate an agent-download URL: http/https on a public
+/// host only. `file:`/`data:`/loopback/private/link-local
+/// (incl. cloud metadata 169.254.169.254) are refused so a
+/// confirmed-but-prompt-injected agent call cannot copy a
+/// local file or reach an internal service into Downloads.
+/// Returns the normalized URL on success.
+pub fn validate_download_url(url: &str) -> Result<String, String> {
+    let parsed = parse_absolute(url.trim())
+        .ok_or_else(|| format!("download refused: not a valid URL: {url}"))?;
+    if !matches!(parsed.scheme.as_str(), "http" | "https") {
+        return Err(format!(
+            "download refused: {} URLs are not downloadable by an agent (http/https only)",
+            parsed.scheme
+        ));
+    }
+    if host_address_space(&parsed.host) != AddressSpace::Public {
+        return Err(format!(
+            "download refused: {} is not a public host (loopback/private/link-local downloads are refused for agents)",
+            parsed.host
+        ));
+    }
+    Ok(parsed.display())
+}
+
+/// Redirect guard shared by every fetch kind: only http/https
+/// targets, never an https->http downgrade (which would
+/// defeat HTTPS-only and leak cookies/headers in cleartext),
+/// and never to a more-private address space than the current
+/// hop (public -> private/loopback and private -> loopback
+/// are the SSRF shape; localhost -> localhost dev redirects
+/// keep working).
+pub fn redirect_refusal(current_url: &str, next_url: &str) -> Option<String> {
+    let current = parse_absolute(current_url)?;
+    let next = match parse_absolute(next_url) {
+        Some(next) => next,
+        None => return Some("redirect to a non-http(s) URL was refused".into()),
+    };
+    if !matches!(next.scheme.as_str(), "http" | "https") {
+        return Some(format!("redirect to a {} URL was refused", next.scheme));
+    }
+    if current.scheme == "https" && next.scheme == "http" {
+        return Some(
+            "redirect from https to http was refused (downgrade would defeat HTTPS-only)".into(),
+        );
+    }
+    if host_address_space(&next.host) < host_address_space(&current.host) {
+        return Some(format!(
+            "redirect to non-public host {} was refused",
+            next.host
+        ));
+    }
+    None
+}
+
+fn same_origin(a: &crate::url::ParsedUrl, b: &crate::url::ParsedUrl) -> bool {
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
 /// Resolve `href` against `base`. Returns None for fragment-only
 /// links to the same document handled by caller? No: fragment
 /// links resolve to base+fragment so the UI can note them.
@@ -12110,7 +12299,13 @@ pub struct Fetched {
     pub headers: Vec<(String, String)>,
     /// Reason phrase from the status line ("OK", "Not Found"...).
     pub status_text: String,
+    /// Bytes hit the download cap (32 MiB for documents):
+    /// a download of this response must be refused, never
+    /// saved partial.
     pub truncated: bool,
+    /// Rendered text hit the 2 MiB page cap while `bytes`
+    /// still holds the full (<=32 MiB) download payload.
+    pub body_truncated: bool,
     /// Served from the HTTP cache (fresh, or revalidated by 304).
     pub from_cache: bool,
 }
@@ -12230,6 +12425,9 @@ pub fn set_document_cookie(url: &str, value: &str) -> bool {
 struct RequestContext {
     top_level_host: Option<String>,
     top_level_navigation: bool,
+    /// Agent downloads: every hop must stay on a public host
+    /// (literal and, when resolvable without a proxy, DNS).
+    require_public: bool,
 }
 
 impl RequestContext {
@@ -12237,6 +12435,7 @@ impl RequestContext {
         RequestContext {
             top_level_host: None,
             top_level_navigation: true,
+            require_public: false,
         }
     }
     fn subresource(top_level_url: Option<&str>) -> Self {
@@ -12245,6 +12444,7 @@ impl RequestContext {
                 .and_then(|u| parse_absolute(u))
                 .map(|u| u.host),
             top_level_navigation: false,
+            require_public: false,
         }
     }
 }
@@ -12345,6 +12545,21 @@ pub fn fetch(url: &str) -> FetchResult<Fetched> {
     )
 }
 
+/// Fetch an agent-requested download: public http/https only
+/// (see [`validate_download_url`]), every redirect hop stays
+/// public and never downgrades https->http, and resolved
+/// addresses are checked public when no proxy is in play
+/// (DNS-rebinding guard; a proxy resolves remotely and the
+/// literal-host guard still applies). Cookies are recomputed
+/// per hop by the jar, so a cross-origin redirect never
+/// carries the previous origin's cookies.
+pub fn fetch_download(url: &str) -> FetchResult<Fetched> {
+    let url = validate_download_url(url).map_err(FetchError::Unsupported)?;
+    let mut ctx = RequestContext::navigation();
+    ctx.require_public = true;
+    fetch_kind(&url, FetchKind::Document, &HttpRequest::get(), &ctx)
+}
+
 /// Top-level navigation initiated from another page (link
 /// click): SameSite=Strict cookies are withheld cross-site,
 /// Lax cookies are sent on the GET, as in real browsers.
@@ -12352,6 +12567,7 @@ pub fn fetch_from(url: &str, initiator_url: &str) -> FetchResult<Fetched> {
     let ctx = RequestContext {
         top_level_host: parse_absolute(initiator_url).map(|u| u.host),
         top_level_navigation: true,
+        require_public: false,
     };
     fetch_kind(url, FetchKind::Document, &HttpRequest::get(), &ctx)
 }
@@ -12444,6 +12660,29 @@ fn fetch_kind(
     }
     let parsed = parse_absolute(url)
         .ok_or_else(|| FetchError::Unsupported(format!("not a valid URL: {url}")))?;
+    // A public page must not read local files or private
+    // services through subresource / fetch() loads (the
+    // response would be readable by page script). Top-level
+    // navigation by the user is not restricted here; agent
+    // downloads go through fetch_download's stricter policy.
+    if !ctx.top_level_navigation {
+        if let Some(top_host) = &ctx.top_level_host {
+            let top_space = host_address_space(top_host);
+            if parsed.scheme == "file" && top_space == AddressSpace::Public {
+                return Err(FetchError::Unsupported(
+                    "file: subresource load from a web page was refused".into(),
+                ));
+            }
+            if matches!(parsed.scheme.as_str(), "http" | "https")
+                && host_address_space(&parsed.host) < top_space
+            {
+                return Err(FetchError::Unsupported(format!(
+                    "subresource load of non-public host {} from a public page was refused",
+                    parsed.host
+                )));
+            }
+        }
+    }
     match parsed.scheme.as_str() {
         "file" => {
             if !request.is_get() {
@@ -12526,6 +12765,7 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
     if bytes.len() > cap {
         return Err(FetchError::TooLarge);
     }
+    let body_is_truncated = bytes.len() > MAX_BODY_BYTES;
     Ok(Fetched {
         final_url: url.to_string(),
         status: 200,
@@ -12543,7 +12783,12 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
         {
             String::new()
         } else {
-            decode_body(&bytes, charset_of(&meta_lower))
+            // Render text caps at the page limit; `bytes`
+            // keeps the full download payload.
+            decode_body(
+                &bytes[..bytes.len().min(MAX_BODY_BYTES)],
+                charset_of(&meta_lower),
+            )
         },
         bytes,
         is_html: is_html && kind != FetchKind::FetchApi,
@@ -12557,6 +12802,12 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
         )],
         status_text: "OK".into(),
         truncated: false,
+        body_truncated: kind == FetchKind::Document
+            && matches!(
+                mime,
+                "" | "text/plain" | "text/html" | "application/xhtml+xml"
+            )
+            && body_is_truncated,
         from_cache: false,
     })
 }
@@ -12615,6 +12866,7 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
             headers: vec![("content-type".into(), "text/html".into())],
             status_text: "OK".into(),
             truncated: entries.len() > 500,
+            body_truncated: entries.len() > 500,
             from_cache: false,
         });
     }
@@ -12667,13 +12919,14 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
         body: if kind == FetchKind::Binary || !textual {
             String::new()
         } else {
-            decode_body(bytes, None)
+            decode_body(&bytes[..bytes.len().min(MAX_BODY_BYTES)], None)
         },
         bytes: bytes.to_vec(),
         is_html,
         headers: vec![("content-type".into(), content_type)],
         status_text: "OK".into(),
         truncated,
+        body_truncated: textual && bytes.len() > MAX_BODY_BYTES,
         from_cache: false,
     })
 }
@@ -12999,13 +13252,22 @@ fn fetched_from_parts(
         mime,
         "" | "text/html" | "application/xhtml+xml" | "text/plain" | "text/markdown"
     ) || mime.starts_with("text/");
+    // Document bytes are the download payload: textual
+    // downloads (text/csv, text/plain attachment, ...) get
+    // the same 32 MiB cap as binary ones. Only the rendered
+    // text view caps at the 2 MiB page limit, reported
+    // separately as body_truncated so a 3 MiB text download
+    // is saved whole instead of failing with a wrong
+    // "larger than 32 MiB" error.
     let cap = match kind {
         FetchKind::Binary => MAX_IMAGE_BYTES,
-        FetchKind::Document if !textual => MAX_DOWNLOAD_BYTES,
+        FetchKind::Document => MAX_DOWNLOAD_BYTES,
         _ => MAX_BODY_BYTES,
     };
     let truncated = body.len() > cap;
     let body_bytes = &body[..body.len().min(cap)];
+    let body_truncated = kind == FetchKind::Document && textual && body.len() > MAX_BODY_BYTES;
+    let render_bytes = &body_bytes[..body_bytes.len().min(MAX_BODY_BYTES)];
     Ok(Fetched {
         final_url: url.to_string(),
         status,
@@ -13017,7 +13279,7 @@ fn fetched_from_parts(
         body: if kind == FetchKind::Binary || (kind == FetchKind::Document && !textual) {
             String::new()
         } else {
-            decode_body(body_bytes, charset_of(&content_type))
+            decode_body(render_bytes, charset_of(&content_type))
         },
         bytes: body_bytes.to_vec(),
         is_html,
@@ -13028,6 +13290,7 @@ fn fetched_from_parts(
             status_text.to_string()
         },
         truncated,
+        body_truncated,
         from_cache,
     })
 }
@@ -13117,6 +13380,34 @@ fn fetch_http_via_ctx(
     let secure = parsed.scheme == "https";
     let port = parsed.port.unwrap_or(if secure { 443 } else { 80 });
     let now = crate::netstate::now_unix();
+    if ctx.require_public {
+        // Every hop, not just the first: a redirect target
+        // was already literal-checked by redirect_refusal,
+        // this catches a public name resolving private
+        // (rebinding). With a proxy the proxy resolves, so
+        // only the literal guard applies. The check and the
+        // connect resolve separately (TOCTOU window noted in
+        // TESTING_BACKLOG); TLS hostname verification still
+        // applies on https hops.
+        if host_address_space(&parsed.host) != AddressSpace::Public {
+            return Err(FetchError::Unsupported(format!(
+                "download refused: {} is not a public host",
+                parsed.host
+            )));
+        }
+        if proxy.is_none() {
+            if let Ok(addrs) = (parsed.host.as_str(), port).to_socket_addrs() {
+                for addr in addrs {
+                    if ip_space(addr.ip()) != AddressSpace::Public {
+                        return Err(FetchError::Unsupported(format!(
+                            "download refused: {} resolves to a non-public address",
+                            parsed.host
+                        )));
+                    }
+                }
+            }
+        }
+    }
 
     // HTTP cache: fresh GET entries never touch the network;
     // stale ones revalidate with their validators.
@@ -13302,9 +13593,24 @@ fn fetch_http_via_ctx(
                     "redirect to a blocked scheme was refused".into(),
                 ));
             }
+            if let Some(refusal) = redirect_refusal(url, &next) {
+                return Err(FetchError::Unsupported(refusal));
+            }
+            // Credentials never cross origins on a redirect:
+            // Authorization (and any proxy authorization a
+            // caller planted in custom headers) is stripped
+            // when scheme/host/port changes. Cookies are not
+            // carried either: the jar recomputes the Cookie
+            // header for the new target on the next hop, and
+            // Secure cookies are withheld from http targets
+            // (downgrade redirects are refused above anyway).
+            let cross_origin = match (parse_absolute(url), parse_absolute(&next)) {
+                (Some(a), Some(b)) => !same_origin(&a, &b),
+                _ => true,
+            };
             // 303 always becomes GET; 301/302 turn POST into GET
             // (browser behavior); 307/308 preserve method + body.
-            let next_request = if response.status == 303
+            let mut next_request = if response.status == 303
                 || (matches!(response.status, 301 | 302) && !request.is_get_or_head())
             {
                 // Body dropped; custom headers survive (content-*
@@ -13316,6 +13622,12 @@ fn fetch_http_via_ctx(
             } else {
                 request.clone()
             };
+            if cross_origin {
+                next_request.headers.retain(|(name, _)| {
+                    !name.eq_ignore_ascii_case("authorization")
+                        && !name.eq_ignore_ascii_case("proxy-authorization")
+                });
+            }
             return fetch_http_via_ctx(&next, redirects + 1, proxy, kind, &next_request, ctx);
         }
     }
@@ -13805,6 +14117,178 @@ mod tests {
         assert_eq!(resolve_url(base, "mailto:a@example.com"), None);
         assert!(is_blocked_link("data:text/html,hi"));
         assert!(!is_blocked_link("https://example.com/"));
+    }
+
+    #[test]
+    fn host_address_space_hostile_spellings() {
+        for host in [
+            "localhost",
+            "app.localhost",
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+            "0.0.0.0",
+            "::1",
+            "::ffff:127.0.0.1",
+            "",
+        ] {
+            assert_eq!(host_address_space(host), AddressSpace::Loopback, "{host}");
+        }
+        for host in [
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "printer.local",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert_eq!(host_address_space(host), AddressSpace::Private, "{host}");
+        }
+        for host in ["example.com", "8.8.8.8", "2606:4700:4700::1111"] {
+            assert_eq!(host_address_space(host), AddressSpace::Public, "{host}");
+        }
+    }
+
+    #[test]
+    fn download_url_validation_refuses_local_and_private() {
+        for url in [
+            "file:///home/user/.ssh/id_rsa",
+            "FILE:///etc/passwd",
+            "data:text/plain,hello",
+            "javascript:alert(1)",
+            "http://127.0.0.1:8080/admin",
+            "http://2130706433/admin",
+            "http://0x7f000001/admin",
+            "https://[::1]/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "https://localhost/",
+            "https://user@127.0.0.1/",
+        ] {
+            assert!(validate_download_url(url).is_err(), "{url}");
+            assert!(fetch_download(url).is_err(), "{url}");
+        }
+        assert_eq!(
+            validate_download_url("https://example.com/report.pdf").unwrap(),
+            "https://example.com/report.pdf"
+        );
+    }
+
+    #[test]
+    fn redirect_refusal_matrix() {
+        // Public -> private/loopback (SSRF shape) refused,
+        // however spelled.
+        for next in [
+            "http://127.0.0.1/admin",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://192.168.1.1/",
+            "https://2130706433/",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+        ] {
+            assert!(
+                redirect_refusal("https://example.com/dl", next).is_some(),
+                "{next}"
+            );
+        }
+        // https -> http downgrade refused even public->public.
+        assert!(redirect_refusal("https://example.com/", "http://example.com/").is_some());
+        // Private -> loopback refused; same-space and
+        // less-private hops keep working (local dev).
+        assert!(redirect_refusal("http://192.168.1.5/", "http://127.0.0.1/").is_some());
+        assert!(
+            redirect_refusal("http://127.0.0.1:3000/old", "http://127.0.0.1:3000/new").is_none()
+        );
+        assert!(redirect_refusal("https://example.com/a", "https://cdn.example.com/b").is_none());
+        assert!(redirect_refusal("http://example.com/a", "https://example.com/b").is_none());
+    }
+
+    #[test]
+    fn public_page_cannot_load_private_or_file_subresources() {
+        let err =
+            fetch_subresource_from("http://127.0.0.1:9/x.js", "https://example.com/").unwrap_err();
+        assert!(err.to_string().contains("refused"), "{err}");
+        let err = fetch_subresource_from("file:///etc/passwd", "https://example.com/").unwrap_err();
+        assert!(err.to_string().contains("refused"), "{err}");
+    }
+
+    #[test]
+    fn textual_download_keeps_full_bytes_past_page_cap() {
+        // 3 MiB text/csv attachment: bytes whole (32 MiB
+        // download cap), rendered body capped at 2 MiB,
+        // truncated (download refusal) NOT set.
+        let body = vec![b'a'; 3 * 1024 * 1024];
+        let headers = vec![
+            ("content-type".to_string(), "text/csv".to_string()),
+            (
+                "content-disposition".to_string(),
+                "attachment; filename=\"data.csv\"".to_string(),
+            ),
+        ];
+        let fetched = fetched_from_parts(
+            "https://example.com/data.csv",
+            200,
+            "OK",
+            &headers,
+            &body,
+            FetchKind::Document,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fetched.bytes.len(), body.len());
+        assert!(!fetched.truncated);
+        assert!(fetched.body_truncated);
+        assert_eq!(fetched.body.len(), MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn cross_origin_redirect_strips_authorization() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let source = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source_port = source.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = source.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).unwrap();
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/final\r\nContent-Length: 0\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            let (mut stream, _) = target.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok",
+            );
+            request
+        });
+        let mut request = HttpRequest::get();
+        request
+            .headers
+            .push(("Authorization".into(), "Bearer secret-token".into()));
+        let fetched = fetch_api(
+            &format!("http://127.0.0.1:{source_port}/start"),
+            &format!("http://127.0.0.1:{source_port}/"),
+            &request,
+        )
+        .unwrap();
+        assert_eq!(fetched.body, "ok");
+        let second = server.join().unwrap();
+        assert!(
+            !second.to_ascii_lowercase().contains("authorization"),
+            "credentials crossed origins: {second}"
+        );
+        assert!(!second.contains("secret-token"), "{second}");
     }
 
     #[test]

@@ -1,0 +1,56 @@
+# Crabby Backup — honest gaps
+
+What exists (all in `crates/crabby-backup`, pure Rust audited
+deps only, no C/frameworks/webview, no telemetry, no emojis):
+local snapshot jobs with path-aware excludes, content-defined
+chunk deduplication, plain-text digest-chained manifests,
+symlink/hard-link/empty-dir/dir-metadata preservation, verify
+(re-hash), plan-first restore with conflict policies and
+manifest cross-checked execution, selective restore, compare,
+GFS retention planning, plan-first chunk GC, scheduling due
+assessment, daemon tick, per-job inter-process lock with
+plan/confirm break, encrypted `.crabenc` exports, in-window job
+editor, progress/cancel, en/es/fr/de chrome (161 labels),
+strict `--locale`, `--version`, and confirmation-gated agent
+verbs (`backup.*`, 17 on the bus) with separate overwrite /
+prune / job-management grants.
+
+Honest limits / not yet:
+
+- **Local only.** No hosted/cloud backup service, no network
+  destinations, no compression. A snapshot folder alone is not
+  self-contained: move the whole `<job-id>/` folder including
+  `chunks/`, or chunked files verify as missing.
+- **No installed scheduler/service.** A host (shell service,
+  cron, Task Scheduler) must call `--daemon-once` periodically.
+  Schedule times are UTC. No OS scheduler registration.
+- **Unsigned manifests.** Digest-chained (tamper-evident), not
+  signed: a writer who rewrites every manifest defeats the
+  chain. Snapshot folders are plain; encryption is the
+  `.crabenc` export layer only (PBKDF2-HMAC-SHA256, not
+  memory-hard; no recovery key).
+- **Dedup is per job.** Two jobs backing up the same content
+  each keep their own chunk store. Chunk existence is trusted
+  by size at ingest; Verify re-hashes every chunk, which is
+  where store bit-rot is caught. GC execute is CLI/GUI only,
+  deliberately not an agent verb.
+- **Metadata limits.** Ownership and xattrs are not recorded;
+  directory mtimes are not applied on Windows; hard-link
+  detection is Unix-only; non-UTF-8 link targets and special
+  files are skipped and counted; setuid/setgid are recorded
+  but never applied. Exclude patterns are one list for all of
+  a job's sources and match case-sensitively everywhere.
+- **GUI limits.** No folder picker (paths typed or AT SetText);
+  editor caret is end-of-field only, no selection model;
+  cancellation is checked between files, so one huge file
+  ingests to completion first. RTL locales are detected but
+  the layout is not mirrored. Not verified with a real screen
+  reader, real Windows/Mac filesystems, or high-DPI.
+- **Agent limits.** Library facade + in-process bus adapter
+  only, not a network endpoint; job management is deny-by-
+  default on the bus until a host opts in; compare returns
+  counts/summary, not full path lists.
+- **Not released standalone.** Manifest/listing are generated
+  (`apps/backup/`), accent and `.crabenc` association are
+  proposals pending owner confirmation, signing/store steps
+  need Roshan's approval. No outreach/distribution.

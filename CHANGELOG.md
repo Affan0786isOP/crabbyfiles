@@ -7,6 +7,47 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail Leap-1 (2026-12-17)
+- **Manifest/listing**: hand-written long description (owner
+  to confirm), .eml/mbox associations stay proposed with
+  nothing claimed by default, generated listing/website JSON
+  and `apps/mail/README.md`; Linux desktop MimeType aligned.
+- **i18n/CLI**: strict `--locale en|es|fr|de` (unsupported
+  tags error; env stays lenient) wired to GUI and headless
+  render, `--version`/`-V`; empty-state, compose and setup
+  button chrome localized en/es/fr/de (visible + a11y);
+  header/reading-pane geometry is locale-aware and wraps
+  instead of overlapping or clipping long labels (fr trio
+  in gallery, 1901 to 1904).
+- **Persistence**: a corrupt/unreadable mailbox is preserved
+  byte-identical (`.corrupt`, never overwriting an earlier
+  backup) before any fresh seed is saved, and left untouched
+  if the backup fails; saves are unique-temp, fsynced, 0600
+  on Unix.
+- **Agent verbs**: audit pins 21 `mail.*` verbs — sensitive
+  metadata/body reads out of `readonly`, all 12 mutations
+  confirmation-gated, queue behind its own opt-in,
+  send/permanent-delete/sync unavailable even under `*`
+  (`mail_registry` test). Catalog stays 392.
+### Backup Leap-1 finalization (2026-12-17)
+- **Manifest**: hand-written long description, expanded
+  keywords/honest limits, generated listing/website JSON
+  (`apps/backup/generated/`); validator clean.
+- **i18n**: catalog 44 to 161 labels en/es/fr/de (panels,
+  detail/stat cards, restore/health dialogs, editor, status,
+  AT labels), strict `--locale <tag>` (error on unshipped
+  catalog, beats env), `--version`.
+- **Agent**: `backup.health` / `backup.compare` /
+  `backup.gc_plan` / `backup.retention_plan` read verbs
+  (audited, plan-only where destructive; catalog 392 to 396,
+  17 backup verbs on the bus).
+- **Restore-safety hardening**: linear-time bounded manifest
+  parse (hash-set duplicate/namespace checks, size/record/
+  header/path caps, bounded manifest reads at every entry
+  point), `execute_restore` manifest cross-check for every
+  action plus snapshot id, bounded history tail read,
+  symlink-refusing history append, owner-only jobs file.
+
 ### Media/PDF hardening bundle (2026-12-17)
 - **Media**: subtitle NaN/inf/negative timestamps rejected
   (SRT/VTT/ASS, `total_cmp` sorts — hostile sidecar no longer
@@ -32,6 +73,21 @@ version (currently 0.2.0, pre-release; packaging prep on
   0600 + parent-dir sync; scanned pages capped at 100,000
   with honest `scan.error`.
 
+### Browser Leap-1 finalization (chief, 2026-12-17)
+- **Browser**: manifest hand-written long description +
+  generated listing/website JSON (check 19/0/0), honest
+  no-default-handler associations. Chrome i18n depth: 41 new
+  keys (63 total) en/es/fr/de/ar wired through menu, a11y
+  labels, page titles, find bar, settings rows, theme labels
+  and status strings; deeper text stays English, mirrored RTL
+  chrome owed. `crabby-browser --version`/`-V` added; desktop
+  file declares HTML MIME types without claiming default
+  handler. Agent surface documented (16 `browser.*` verbs,
+  `set_privacy_settings` never grantable; agent downloads
+  public-only with SSRF guard). `crates/crabby-browser/GAPS.md`
+  added; About version line now reads the crate version (was
+  stale 0.1.3). Not standalone-released; engine/JS remain an
+  own slice, not Chrome/Firefox parity.
 ### Tasks / export hardening (2026-12-17)
 - **Startup scans bounded**: XDG/LaunchAgent/Windows folder
   scans cap entries per folder (1024) and items examined,

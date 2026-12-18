@@ -1,0 +1,30 @@
+{
+  "generated_from": "apps/calendar/app.toml",
+  "name": "Crabby Calendar",
+  "slug": "calendar",
+  "tier": 2,
+  "pitch": "Month, week, day and agenda views with recurrence, reminders and ICS import/export.",
+  "category": "calendar",
+  "accent": "#0E9594",
+  "icon_master": "assets/icons/suite/crabby-calendar.svg",
+  "path": "/apps/calendar",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/calendar",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-calendar",
+  "honest_limits": [
+    "No hosted sync service; ICS import/export and CalDAV bookkeeping are the interchange paths.",
+    "CalDAV and real-client interop are not yet proven against live servers.",
+    "Not yet released as a standalone download.",
+    "Chrome is localized en/es/fr/de (258 labels: toolbar, sidebar, editor, dialogs, short statuses); long diagnostic detail and core-generated descriptions remain English pending native-speaker review.",
+    "Sub-daily recurrence frequencies (HOURLY/MINUTELY/SECONDLY) are not modelled; BYHOUR/BYMINUTE/BYSECOND times of day on daily-or-coarser rules are."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby Calendar is the Crabby suite calendar on the shared pure-Rust UI engine: month, week, day, agenda and year views over a local-first store with atomic saves (owner-only on Unix), and no account and no telemetry. Recurrence follows RFC 5545 RRULE semantics, including BYDAY, BYSETPOS and BYWEEKNO, with exception dates and per-occurrence overrides; reminders carry VALARM triggers, including absolute triggers and repeat. ICS import and export round-trip VTIMEZONE definitions so named zones keep their daylight-saving rules instead of collapsing to a fixed offset. CalDAV sync bookkeeping is built in \u2014 discovery, ETags, dirty tracking and sync tokens, with conditional writes so a conflict surfaces instead of silently overwriting \u2014 and agent verbs for querying and changing events are permission-scoped, with confirmation required for state-changing calls. Honest limits: there is no hosted sync service, CalDAV and real-client interop are not yet proven against live servers, and it is not yet released as a standalone download."
+}
