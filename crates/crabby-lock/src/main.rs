@@ -24,12 +24,29 @@ use std::time::{Duration, Instant};
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_lock::encode_png_argb;
 use crabby_lock::model::{
-    caps_lock_hint, format_media_time, preview_notification, relative_age, shake_offset_ms,
-    AccessibilitySettings, AutoLockPolicy, BatteryState, BatteryStatus, CredentialKind,
-    DemoAuthenticator, EntryFeedback, LockController, LockNotification, LockPhase, MediaSession,
-    NetworkKind, NetworkStatus, NotificationPrivacy, PlaybackState, SubmitResult,
-    UnavailableAuthenticator, UserAccount,
+    caps_lock_hint, format_media_time, load_family_gate, preview_notification, relative_age,
+    shake_offset_ms, AccessibilitySettings, AutoLockPolicy, BatteryState, BatteryStatus,
+    CredentialKind, DemoAuthenticator, EntryFeedback, FamilyGate, LockController, LockNotification,
+    LockPhase, MediaSession, NetworkKind, NetworkStatus, NotificationPrivacy, PlaybackState,
+    SubmitResult, UnavailableAuthenticator, UserAccount,
 };
+
+/// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set.
+/// A load failure is a printed warning and no gate — never a
+/// crash, and the preview still does not lock any session.
+fn family_gate_from_env() -> Option<FamilyGate> {
+    let path = std::env::var("CRABBY_FAMILY_GATE_FILE").ok()?;
+    if path.is_empty() {
+        return None;
+    }
+    match load_family_gate(std::path::Path::new(&path)) {
+        Ok(gate) => Some(gate),
+        Err(e) => {
+            eprintln!("crabby-lock: warning: ignoring family gate file {path}: {e}");
+            None
+        }
+    }
+}
 use crabby_lock::time::{
     civil_from_unix, discover_offset_min, format_countdown, format_date_long, format_time,
     OffsetSource,
@@ -195,6 +212,13 @@ impl App {
             caps_lock: false,
             shake_started: None,
         };
+        app.controller
+            .set_family_gate(family_gate_from_env(), offset_min);
+        if let Some(reason) = app.controller.family_blocked_reason(now) {
+            app.status = format!("Family limits: {reason}");
+            app.controller.announcement =
+                format!("{reason} This preview does not lock your session.");
+        }
         app.seed(seed, now);
         app
     }
@@ -316,6 +340,9 @@ impl App {
             SubmitResult::NoUserSelected => "No user selected.".into(),
             SubmitResult::AlreadyUnlockedDemo => {
                 "Already unlocked (demo). This preview does not lock your session.".into()
+            }
+            SubmitResult::FamilyBlocked { reason } => {
+                format!("Family limits: {reason}")
             }
         };
     }

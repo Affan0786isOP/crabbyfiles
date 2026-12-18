@@ -29,10 +29,28 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_login::discover::{discover_sessions, discover_users};
 use crabby_login::encode_png_argb;
 use crabby_login::model::{
-    caps_lock_hint, sample_sessions, sample_users, shake_offset_ms, AccessibilitySettings,
-    CredentialKind, DemoAuthenticator, EntryFeedback, GreeterController, GreeterPhase,
-    LocalePicker, PowerAction, PowerMenu, PowerPhase, SubmitResult, UnavailableAuthenticator,
+    caps_lock_hint, load_family_gate, sample_sessions, sample_users, shake_offset_ms,
+    AccessibilitySettings, CredentialKind, DemoAuthenticator, EntryFeedback, FamilyGate,
+    GreeterController, GreeterPhase, LocalePicker, PowerAction, PowerMenu, PowerPhase,
+    SubmitResult, UnavailableAuthenticator,
 };
+
+/// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set.
+/// A load failure is a printed warning and no gate — never a
+/// crash, and the preview still does not log anyone in.
+fn family_gate_from_env() -> Option<FamilyGate> {
+    let path = std::env::var("CRABBY_FAMILY_GATE_FILE").ok()?;
+    if path.is_empty() {
+        return None;
+    }
+    match load_family_gate(std::path::Path::new(&path)) {
+        Ok(gate) => Some(gate),
+        Err(e) => {
+            eprintln!("crabby-login: warning: ignoring family gate file {path}: {e}");
+            None
+        }
+    }
+}
 use crabby_login::time::{
     civil_from_unix, discover_offset_min, format_countdown, format_date_long, format_time,
     OffsetSource,
@@ -179,6 +197,12 @@ impl App {
             caps_lock: false,
             shake_started: None,
         };
+        app.controller
+            .set_family_gate(family_gate_from_env(), offset_min);
+        if let Some(reason) = app.controller.family_blocked_reason(now) {
+            app.status = format!("Family limits: {reason}");
+            app.controller.announcement = format!("{reason} Preview only: does not log you in.");
+        }
         app.seed(seed, now);
         app
     }
@@ -305,6 +329,9 @@ impl App {
             SubmitResult::NoUserSelected => "No user selected.".into(),
             SubmitResult::AlreadySignedInDemo => {
                 "Already signed in (demo). Preview only: does not log you in.".into()
+            }
+            SubmitResult::FamilyBlocked { reason } => {
+                format!("Family limits: {reason}")
             }
         };
     }

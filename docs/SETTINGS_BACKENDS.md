@@ -222,8 +222,16 @@ round 3 adds `family_usage` guarded daily accounting feeding
 `family_decision_now`, fail-closed on corrupt state; round 5
 adds the `family_session` watcher model — tick accrual at
 whole-minute write cadence, warn/block transition events,
-corrupt-state accrual retained; live-session observation +
-login/lock enforcement owed); troubleshooting runs observe-only host
+corrupt-state accrual retained; round 9 adds the family-gate
+seam: `crabby-shell family-gate --child NAME [--publish]`
+publishes the `family_decision_now` verdict to a guarded
+strict-format `applets/family-gate.txt` (atomic 0600, symlink
+refusal), crabby-auth carries the shared bounded parser +
+fail-closed stale evaluation, and crabby-login/crabby-lock
+consult it via `CRABBY_FAMILY_GATE_FILE`, refusing the model
+auth attempt with the family reason before lockout/authenticator
+(both remain previews — no secure-lock claim; a real greeter/
+session-lock consumer and live-session observation stay owed); troubleshooting runs observe-only host
 probes and writes a probe report. Remote, speech, phone/modem,
 storage spaces, and optimize stay state-only and say so in the
 apply status; round 4 adds guarded planning/probe models for

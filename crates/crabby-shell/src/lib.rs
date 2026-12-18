@@ -10,6 +10,7 @@ pub mod config_watch;
 pub mod core;
 pub mod desktop;
 pub mod desktop_icon_layout;
+pub mod family_gate;
 pub mod family_session;
 pub mod family_usage;
 pub mod idle_actuators;
