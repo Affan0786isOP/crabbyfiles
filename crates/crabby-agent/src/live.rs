@@ -334,6 +334,7 @@ pub fn register_live_suite(
             profile.privacy,
             p1.allow_history,
         )
+        .with_reading_list(profile.reading_list)
         .with_profile_dir(paths.browser_profile.clone()),
     ));
 
