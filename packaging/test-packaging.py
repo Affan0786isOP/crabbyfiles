@@ -1401,6 +1401,20 @@ def test_checker_strict_args(tmp):
 
 
 def main():
+    if len(sys.argv) != 1:
+        print("usage: test-packaging.py (no arguments; a typoed "
+              "flag must not silently run the whole suite)",
+              file=sys.stderr)
+        return 2
+    # Pin own strict args: any argument refuses rc2 instead of
+    # silently running the whole suite (refusal precedes the suite,
+    # so this subprocess returns immediately).
+    proc = subprocess.run(
+        [sys.executable, str(pathlib.Path(__file__).resolve()),
+         "--bogus"], text=True, capture_output=True)
+    check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+          f"test-packaging.py --bogus refused rc2 "
+          f"(got {proc.returncode})")
     rows = catalog()
     check(len(rows) == 40, f"catalog has 40 rows (got {len(rows)})")
     with tempfile.TemporaryDirectory(prefix="crabby-packaging-") as td:
