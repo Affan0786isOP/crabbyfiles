@@ -25,3 +25,30 @@ sudo
 live-boot
 live-config
 live-config-systemd
+# Driver firmware + microcode (build-iso.sh already enables the
+# non-free-firmware archive area; without these packages a bound
+# iwlwifi/amdgpu/etc. driver still has no blob to load, so real
+# Wi-Fi/GPU/audio hardware would come up dead). Package names are
+# Debian trixie; presence is validator-checked, function on real
+# hardware is NOT verified (no green ISO/hardware run yet).
+# crabby-installer --probe-hardware maps bound drivers to these.
+firmware-linux-free
+firmware-iwlwifi
+firmware-realtek
+firmware-atheros
+firmware-brcm80211
+firmware-amd-graphics
+firmware-misc-nonfree
+firmware-sof-signed
+intel-microcode
+amd64-microcode
+# Wi-Fi/Bluetooth/audio userspace the firmware above feeds:
+# NetworkManager needs wpasupplicant for WPA, bluez for
+# Bluetooth, PipeWire/WirePlumber for any sound at all.
+wpasupplicant
+bluez
+pipewire
+pipewire-pulse
+pipewire-alsa
+wireplumber
+alsa-utils
