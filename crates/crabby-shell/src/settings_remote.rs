@@ -522,3 +522,114 @@ mod tests {
         assert!(s.to_text().len() <= MAX_TEXT_BYTES);
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl RemoteSettings {
+    /// Native Settings rows. Scalar ids match the serialized
+    /// text keys. Remote desktop is off by default and enabling
+    /// it with no allowed users is refused by validation — the
+    /// rows say so instead of implying a live server.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_info, row_toggle};
+        let d = &self.desktop;
+        let a = &self.assistance;
+        vec![
+            row_toggle(
+                "remote.desktop.enabled",
+                "Remote desktop",
+                "Allow remote connections to this device; off by default, stored preference until a backend serves it",
+                d.enabled,
+            ),
+            row_toggle(
+                "remote.desktop.require_network_level_auth",
+                "Network Level Authentication",
+                "Require authentication before a session is created; turning this off is not recommended",
+                d.require_network_level_auth,
+            ),
+            row_info(
+                "remote.desktop.port",
+                "Port",
+                "Port the remote desktop backend would listen on",
+                d.port.to_string(),
+            ),
+            row_info(
+                "remote.desktop.allowed_users",
+                "Allowed users",
+                "Accounts allowed to connect; enabling remote desktop with none is refused",
+                format!("{} accounts", d.allowed_users.len()),
+            ),
+            row_toggle(
+                "remote.desktop.clipboard_redirection",
+                "Clipboard redirection",
+                "Share the clipboard with the remote session; stored preference",
+                d.clipboard_redirection,
+            ),
+            row_toggle(
+                "remote.desktop.drive_redirection",
+                "Drive redirection",
+                "Share local drives with the remote session; stored preference",
+                d.drive_redirection,
+            ),
+            row_info(
+                "remote.desktop.session_time_limit_mins",
+                "Session time limit",
+                "Hard cap on one session",
+                d.session_time_limit_mins
+                    .map(|m| format!("{m} minutes"))
+                    .unwrap_or_else(|| "No cap".into()),
+            ),
+            row_info(
+                "remote.desktop.idle_disconnect_mins",
+                "Idle disconnect",
+                "Disconnect after this much inactivity",
+                d.idle_disconnect_mins
+                    .map(|m| format!("{m} minutes"))
+                    .unwrap_or_else(|| "Never".into()),
+            ),
+            row_toggle(
+                "remote.assistance.enabled",
+                "Remote assistance",
+                "Allow invitation-based assistance sessions; stored preference",
+                a.enabled,
+            ),
+            row_toggle(
+                "remote.assistance.require_password",
+                "Assistance password",
+                "Require a password on assistance invitations",
+                a.require_password,
+            ),
+            row_info(
+                "remote.assistance.invitation_expiry_hours",
+                "Invitation expiry",
+                "How long an assistance invitation stays usable",
+                format!("{} hours", a.invitation_expiry_hours),
+            ),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_keys_and_default_off() {
+        let rows = RemoteSettings::default().rows();
+        for id in [
+            "remote.desktop.enabled",
+            "remote.desktop.require_network_level_auth",
+            "remote.assistance.enabled",
+        ] {
+            assert!(rows.iter().any(|r| r.id == id), "missing {id}");
+        }
+        let enabled = rows
+            .iter()
+            .find(|r| r.id == "remote.desktop.enabled")
+            .unwrap();
+        assert!(matches!(
+            enabled.kind,
+            crate::settings::RowKind::Toggle { on: false, .. }
+        ));
+    }
+}

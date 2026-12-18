@@ -613,3 +613,89 @@ mod tests {
         assert!(SpeechSettings::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl SpeechSettings {
+    /// Native Settings rows. Scalar ids match the serialized
+    /// text keys. The recognition engine is honestly absent:
+    /// profiles and calibration state exist, dictation does not
+    /// run until a backend provides it.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_info, row_toggle};
+        let mut rows = vec![
+            row_toggle(
+                "speech.enabled",
+                "Speech recognition",
+                "Master switch; stored preference — no recognition engine is bundled yet",
+                self.enabled,
+            ),
+            row_toggle(
+                "speech.dictation_enabled",
+                "Dictation",
+                "Type by speaking; needs a recognition backend",
+                self.dictation_enabled,
+            ),
+            row_toggle(
+                "speech.voice_commands_enabled",
+                "Voice commands",
+                "Control the shell by voice; needs a recognition backend",
+                self.voice_commands_enabled,
+            ),
+            row_toggle(
+                "speech.start_on_login",
+                "Start on login",
+                "Start speech services at sign-in; stored preference",
+                self.start_on_login,
+            ),
+            row_toggle(
+                "speech.push_to_talk",
+                "Push to talk",
+                "Only listen while the talk key is held; stored preference",
+                self.push_to_talk,
+            ),
+            row_info(
+                "speech.active_profile",
+                "Active profile",
+                "Speaker profile used for recognition",
+                self.active_profile.clone().unwrap_or_else(|| "None".into()),
+            ),
+            row_info(
+                "speech.profile_count",
+                "Speaker profiles",
+                "Profiles with language and calibration state",
+                format!("{} profiles", self.profiles.len()),
+            ),
+        ];
+        for profile in self.profiles.iter().take(16) {
+            rows.push(row_info(
+                &format!("speech.profile.{}", profile.name),
+                &profile.name,
+                &profile.language_tag,
+                if self.active_profile.as_deref() == Some(profile.name.as_str()) {
+                    "Active".into()
+                } else {
+                    "Inactive".into()
+                },
+            ));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_keys() {
+        let rows = SpeechSettings::default().rows();
+        for id in [
+            "speech.enabled",
+            "speech.dictation_enabled",
+            "speech.active_profile",
+        ] {
+            assert!(rows.iter().any(|r| r.id == id), "missing {id}");
+        }
+    }
+}

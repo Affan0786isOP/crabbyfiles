@@ -437,3 +437,59 @@ mod tests {
         assert!(s.set_preview(&"x".repeat(MAX_PREVIEW_LEN + 1)).is_err());
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl FontsSettings {
+    /// Native Settings rows. Scalar ids match the serialized
+    /// text keys; system faces are hide-only, never removable.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_info, row_toggle};
+        let hidden = self.inventory.faces.iter().filter(|f| !f.enabled).count();
+        let mut rows = vec![
+            row_toggle(
+                "fonts.show_hidden",
+                "Show hidden fonts",
+                "Show hidden faces in the font list; stored preference",
+                self.show_hidden,
+            ),
+            row_info(
+                "fonts.preview",
+                "Preview text",
+                "Sample text used in font previews",
+                self.preview_text.clone(),
+            ),
+            row_info(
+                "fonts.face_count",
+                "Installed fonts",
+                "System faces can be hidden but not removed",
+                format!("{} faces, {hidden} hidden", self.inventory.faces.len()),
+            ),
+        ];
+        for face in self.inventory.faces.iter().take(32) {
+            rows.push(row_info(
+                &format!("fonts.face.{}.{}", face.family, face.style),
+                &face.family,
+                &face.style,
+                if face.enabled {
+                    "Shown".into()
+                } else {
+                    "Hidden".into()
+                },
+            ));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_keys() {
+        let rows = FontsSettings::default().rows();
+        assert!(rows.iter().any(|r| r.id == "fonts.show_hidden"));
+        assert!(rows.iter().any(|r| r.id == "fonts.preview"));
+    }
+}
