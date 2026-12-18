@@ -240,12 +240,18 @@ pub use retention::{
     PruneAction, PruneDecision, PrunePlan, PrunePolicy, PruneProjection, SafetyGate, SnapshotMeta,
     MAX_POLICY_TEXT_BYTES, MAX_RETENTION_SNAPSHOTS,
 };
+pub mod service;
 pub mod shared_store;
 pub mod timeline;
 pub mod verify_plan;
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
     CatchUpPolicy, DueAssessment, DueState, GfsDecision, GfsPolicy,
+};
+pub use service::{
+    install_stop_signals, local_schedule_label, new_stop_flag, next_after_local, plan_service,
+    stop_signal_received, GapPolicy, OverlapPolicy, ServiceFile, ServiceKind, ServicePlan,
+    TimeZone,
 };
 pub use shared_store::{
     inventory_from_manifests, plan_shared_store, JobChunkInventory, JobSharing, SharedStorePlan,
@@ -5373,6 +5379,18 @@ pub struct Args {
     /// `--daemon-stop-file <path>`: loop exits when this
     /// file appears (checked between and during sleeps).
     pub daemon_stop_file: Option<String>,
+    /// `--service-plan <systemd|launchd|windows>`: print the OS
+    /// service install plan (Leap-19) and exit; writes/installs
+    /// nothing. Needs `--service-exe` and `--service-jobs`.
+    pub service_plan: Option<String>,
+    pub service_exe: Option<String>,
+    pub service_jobs: Option<String>,
+    /// `--service-interval-secs <n>` (default 60).
+    pub service_interval_secs: Option<u64>,
+    /// `--tz-next <schedule-text> --tz <zone>`: print the next
+    /// local-time run of e.g. `daily 02:00` in `us:-05:00`.
+    pub tz_next: Option<String>,
+    pub tz: Option<String>,
     /// `--skip-missed`: overdue jobs wait for next occurrence.
     pub skip_missed: bool,
     /// `--jobs <path>`: jobs file for the GUI / `--once`
@@ -5783,6 +5801,29 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     BackupError::Invalid("--daemon-stop-file needs a path".into())
                 })?);
             }
+            "--service-plan" | "--service-exe" | "--service-jobs" | "--tz-next" | "--tz" => {
+                let flag = arg.clone();
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid(format!("{flag} needs a value")))?;
+                match flag.as_str() {
+                    "--service-plan" => a.service_plan = Some(v),
+                    "--service-exe" => a.service_exe = Some(v),
+                    "--service-jobs" => a.service_jobs = Some(v),
+                    "--tz-next" => a.tz_next = Some(v),
+                    _ => a.tz = Some(v),
+                }
+            }
+            "--service-interval-secs" => {
+                let v = it.next().ok_or_else(|| {
+                    BackupError::Invalid("--service-interval-secs needs a positive integer".into())
+                })?;
+                a.service_interval_secs = Some(v.parse().map_err(|_| {
+                    BackupError::Invalid(format!(
+                        "--service-interval-secs needs a positive integer, got {v:?}"
+                    ))
+                })?);
+            }
             "--theme" => {
                 let v = it
                     .next()
@@ -5873,6 +5914,25 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             return invalid("--daemon-interval-secs must be 1..=86400");
         }
     }
+    if a.service_plan.is_some() && (a.service_exe.is_none() || a.service_jobs.is_none()) {
+        return invalid("--service-plan needs --service-exe <path> and --service-jobs <path>");
+    }
+    if a.service_plan.is_none()
+        && (a.service_exe.is_some()
+            || a.service_jobs.is_some()
+            || a.service_interval_secs.is_some())
+    {
+        return invalid("--service-exe/--service-jobs/--service-interval-secs need --service-plan");
+    }
+    if let Some(kind) = &a.service_plan {
+        crate::service::ServiceKind::parse(kind)?;
+    }
+    if a.tz_next.is_some() != a.tz.is_some() {
+        return invalid("--tz-next <schedule> and --tz <zone> go together");
+    }
+    if let Some(zone) = &a.tz {
+        crate::service::TimeZone::parse(zone)?;
+    }
     Ok(a)
 }
 
@@ -5912,7 +5972,22 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    tick bound or the stop file appears. A
                    failing job backs off exponentially (5m
                    doubling to 6h, persisted). Not an installed
-                   service: a host starts and stops it
+                   service: a host starts and stops it. On Unix
+                   SIGINT/SIGTERM also stop it gracefully between
+                   ticks (a running backup finishes its job)
+  --service-plan <systemd|launchd|windows>
+                   --service-exe <path> --service-jobs <path>
+                   [--service-interval-secs <n>]
+                   Print the OS service install plan (unit /
+                   plist / task XML + install and uninstall
+                   steps) and exit. Plan only: nothing is
+                   written, installed, or run
+  --tz-next <schedule> --tz <zone>
+                   Print the next run of a schedule template
+                   (daily HH:MM, weekly <0-6> HH:MM, monthly
+                   <1-31> HH:MM) read as local wall-clock in a
+                   zone (utc, +05:30, us:-05:00, eu:+01:00),
+                   with US/EU DST gap/overlap handling
   --jobs <path>    Jobs file for the window / --once
                    (default: $CRABBY_BACKUP_JOBS or
                    ~/.config/crabby/backup-jobs.txt)

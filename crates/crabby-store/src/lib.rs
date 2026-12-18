@@ -158,9 +158,10 @@ pub use update_plan::{
     RolloutWave, UpdatePlan, UpdatePlanRow, UpdatePlanStep, VersionRelation, VersionStep,
 };
 pub use version_range::{
-    plan_optional, IncludedApp, InclusionAction, OfferedApp, OptionalPlan, OptionalPolicy,
-    RangedRelation, RelationKind, SkippedApp, VersionRange, MAX_OPTIONAL_APPS,
-    MAX_OPTIONAL_RELATIONS, MAX_RANGE_TEXT_LEN,
+    plan_optional, ranged_relations_from_manifest, signed_range_blockers, IncludedApp,
+    InclusionAction, OfferedApp, OptionalPlan, OptionalPolicy, RangedRelation, RelationKind,
+    SignedRangeRelation, SkippedApp, VersionRange, MAX_OPTIONAL_APPS, MAX_OPTIONAL_RELATIONS,
+    MAX_RANGE_TEXT_LEN,
 };
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
@@ -1375,6 +1376,13 @@ pub struct ManifestEntry {
     /// no conflicts. A conflict is never resolved by removing
     /// the other app automatically.
     pub conflicts_with: Vec<String>,
+    /// Signed ranged relations (`range-depends:` lines,
+    /// Leap-19): required/recommended/optional dependencies
+    /// with a version range, in canonical signed encoding.
+    /// Empty (every manifest signed before this field
+    /// existed) = none, byte-identical canonical bytes.
+    /// See [`version_range::SignedRangeRelation`].
+    pub range_relations: Vec<version_range::SignedRangeRelation>,
 }
 
 /// One signed revocation: an exact version the publisher has
@@ -1400,6 +1408,8 @@ pub const MAX_REVOKE_REASON_CHARS: usize = 200;
 /// manifest can never describe a graph the planner refuses.
 pub const MAX_DEPENDS_PER_APP: usize = deps::MAX_DEPS_PER_APP;
 pub const MAX_CONFLICTS_PER_APP: usize = deps::MAX_DEPS_PER_APP;
+/// Bound on signed `range-depends:` lines per app (Leap-19).
+pub const MAX_RANGE_RELATIONS_PER_APP: usize = deps::MAX_DEPS_PER_APP;
 
 /// One signed delta descriptor: patch `from_version`'s artifact
 /// (identified by hash, not just version) up to the parent entry.
@@ -1826,6 +1836,52 @@ impl Manifest {
                 }
                 conflict_seen.push(conflict.as_str());
             }
+            if e.range_relations.len() > MAX_RANGE_RELATIONS_PER_APP {
+                return invalid(format!(
+                    "too many ranged relations for {} (max {MAX_RANGE_RELATIONS_PER_APP})",
+                    e.app_id
+                ));
+            }
+            let mut range_seen: Vec<&str> = Vec::new();
+            for rel in &e.range_relations {
+                if !app_id_ok(&rel.dependency) {
+                    return invalid(format!(
+                        "bad ranged dependency id {:?} for {}",
+                        rel.dependency, e.app_id
+                    ));
+                }
+                if rel.dependency == e.app_id {
+                    return invalid(format!("{} range-depends on itself", e.app_id));
+                }
+                if range_seen.contains(&rel.dependency.as_str()) {
+                    return invalid(format!(
+                        "duplicate ranged relation {} for {}",
+                        rel.dependency, e.app_id
+                    ));
+                }
+                range_seen.push(rel.dependency.as_str());
+                // One relation per target: a plain depends or a
+                // conflict on the same app would make the
+                // signed intent ambiguous.
+                if dep_seen.contains(&rel.dependency.as_str()) {
+                    return invalid(format!(
+                        "{} both depends on and range-depends on {}",
+                        e.app_id, rel.dependency
+                    ));
+                }
+                if conflict_seen.contains(&rel.dependency.as_str()) {
+                    return invalid(format!(
+                        "{} both conflicts with and range-depends on {}",
+                        e.app_id, rel.dependency
+                    ));
+                }
+                if rel.parsed_range().is_none() {
+                    return invalid(format!(
+                        "ranged relation {} for {} is not a canonical signed range: {:?}",
+                        rel.dependency, e.app_id, rel.range
+                    ));
+                }
+            }
             if e.release_notes.contains(['|', '\n', '\r']) || e.release_notes.chars().count() > 500
             {
                 return invalid(format!(
@@ -1917,6 +1973,23 @@ impl Manifest {
             conflicts.sort();
             for conflict in conflicts {
                 out.push_str(&format!("conflicts: {}|{conflict}\n", e.app_id));
+            }
+            // Emitted only when set (pre-Leap-19 manifests
+            // keep byte-identical canonical bytes), sorted by
+            // dependency id; stripping or weakening a line
+            // (required -> optional, wider range) after
+            // signing breaks the signature.
+            let mut range_rels: Vec<&version_range::SignedRangeRelation> =
+                e.range_relations.iter().collect();
+            range_rels.sort_by(|a, b| a.dependency.cmp(&b.dependency));
+            for rel in range_rels {
+                out.push_str(&format!(
+                    "range-depends: {}|{}|{}|{}\n",
+                    e.app_id,
+                    rel.dependency,
+                    rel.kind.token(),
+                    rel.range
+                ));
             }
             let mut deltas: Vec<&DeltaEntry> = e.deltas.iter().collect();
             deltas.sort_by(|a, b| a.from_version.cmp(&b.from_version));
@@ -2020,6 +2093,7 @@ impl SignedManifest {
         let mut pending_revoked: Vec<(String, RevokedVersion)> = Vec::new();
         let mut pending_depends: Vec<(String, deps::Dependency)> = Vec::new();
         let mut pending_conflicts: Vec<(String, String)> = Vec::new();
+        let mut pending_range: Vec<(String, version_range::SignedRangeRelation)> = Vec::new();
         let mut signature = None;
         for line in lines {
             if line.is_empty() {
@@ -2090,6 +2164,7 @@ impl SignedManifest {
                     revoked: Vec::new(),
                     depends_on: Vec::new(),
                     conflicts_with: Vec::new(),
+                    range_relations: Vec::new(),
                 });
             } else if let Some(v) = line.strip_prefix("floor: ") {
                 let f: Vec<&str> = v.split('|').collect();
@@ -2155,6 +2230,29 @@ impl SignedManifest {
                     return invalid(format!("conflicts line needs 2 fields: {line:?}"));
                 }
                 pending_conflicts.push((f[0].to_string(), f[1].to_string()));
+            } else if let Some(v) = line.strip_prefix("range-depends: ") {
+                let f: Vec<&str> = v.split('|').collect();
+                if f.len() != 4 {
+                    return invalid(format!("range-depends line needs 4 fields: {line:?}"));
+                }
+                let kind = version_range::RelationKind::from_token(f[2]).ok_or_else(|| {
+                    ManifestError::Invalid(format!("bad range-depends kind {:?}", f[2]))
+                })?;
+                // Canonical signed encoding only, as with the
+                // other signed lines.
+                if version_range::VersionRange::parse_signed_text(f[3]).is_none() {
+                    return invalid(format!(
+                        "range-depends range must be canonical signed encoding: {line:?}"
+                    ));
+                }
+                pending_range.push((
+                    f[0].to_string(),
+                    version_range::SignedRangeRelation {
+                        dependency: f[1].to_string(),
+                        kind,
+                        range: f[3].to_string(),
+                    },
+                ));
             } else if let Some(v) = line.strip_prefix("delta: ") {
                 let f: Vec<&str> = v.split('|').collect();
                 if f.len() != 6 {
@@ -2223,6 +2321,12 @@ impl SignedManifest {
                 return invalid(format!("conflict for unknown app {app_id}"));
             };
             entry.conflicts_with.push(conflict);
+        }
+        for (app_id, rel) in pending_range {
+            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+                return invalid(format!("ranged relation for unknown app {app_id}"));
+            };
+            entry.range_relations.push(rel);
         }
         for (app_id, delta) in pending_deltas {
             let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
@@ -3218,6 +3322,7 @@ mod tests {
                     revoked: Vec::new(),
                     depends_on: Vec::new(),
                     conflicts_with: Vec::new(),
+                    range_relations: Vec::new(),
                 },
                 ManifestEntry {
                     app_id: "com.crabbyfiles.terminal".into(),
@@ -3231,6 +3336,7 @@ mod tests {
                     revoked: Vec::new(),
                     depends_on: Vec::new(),
                     conflicts_with: Vec::new(),
+                    range_relations: Vec::new(),
                 },
             ],
         }
@@ -3358,6 +3464,88 @@ mod tests {
             .map(|i| format!("com.example.app{i}"))
             .collect();
         assert!(SignedManifest::sign(bad, &TEST_SEED).is_err());
+    }
+
+    #[test]
+    fn signed_range_depends_roundtrip_tamper_and_gate() {
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        // Absent: no canonical lines (pre-Leap-19 bytes intact).
+        let signed = SignedManifest::sign(demo_manifest(), &TEST_SEED).unwrap();
+        assert!(!signed.to_text().contains("range-depends:"));
+
+        let mut m = demo_manifest();
+        let app_id = m.entries[0].app_id.clone();
+        m.entries[0].range_relations = vec![
+            version_range::SignedRangeRelation::new(
+                "com.example.runtime",
+                version_range::RelationKind::Required,
+                "^1.2.3",
+            )
+            .unwrap(),
+            version_range::SignedRangeRelation::new(
+                "com.example.extras",
+                version_range::RelationKind::Optional,
+                "~2.0.0",
+            )
+            .unwrap(),
+        ];
+        let signed = SignedManifest::sign(m, &TEST_SEED).unwrap();
+        let text = signed.to_text();
+        assert!(
+            text.contains(&format!(
+                "range-depends: {app_id}|com.example.runtime|required|>=1.2.3,<2.0.0\n"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("|optional|>=2.0.0,<2.1.0"));
+        let parsed = SignedManifest::parse(&text).unwrap();
+        parsed.verify(&pubkey).unwrap();
+        assert_eq!(parsed.manifest.entries[0].range_relations.len(), 2);
+        let resigned = SignedManifest::sign(parsed.manifest.clone(), &TEST_SEED).unwrap();
+        assert_eq!(resigned.to_text(), text);
+
+        // Stripping, weakening kind, or widening the range
+        // after signing breaks the signature.
+        for tampered in [
+            text.replace("|required|>=1.2.3,<2.0.0", "|optional|>=1.2.3,<2.0.0"),
+            text.replace(">=1.2.3,<2.0.0", ">=1.0.0,<3.0.0"),
+            text.lines()
+                .filter(|l| !l.starts_with("range-depends:"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        ] {
+            let parsed = SignedManifest::parse(&tampered).unwrap();
+            assert_eq!(parsed.verify(&pubkey), Err(ManifestError::BadSignature));
+        }
+        // Strict parse: non-canonical range, bad kind, unknown
+        // app, duplicate target, depends+range ambiguity.
+        for bad in [
+            format!("range-depends: {app_id}|com.example.x|required|^1.2.3"),
+            format!("range-depends: {app_id}|com.example.x|wanted|*"),
+            "range-depends: com.example.unknown|com.example.x|required|*".to_string(),
+            format!("range-depends: {app_id}|com.example.runtime|optional|*"),
+        ] {
+            // Insert before the signature line.
+            let (body, sig) = text.split_once("signature: ").unwrap();
+            let dup = format!("{body}{bad}\nsignature: {sig}");
+            assert!(SignedManifest::parse(&dup).is_err(), "{bad}");
+        }
+        // Single-app gate: required range blocks, optional not.
+        let entry = &parsed.manifest.entries[0];
+        let blockers = deps::signed_install_blockers(entry, &[]);
+        assert_eq!(blockers.len(), 1, "{blockers:?}");
+        assert!(blockers[0].contains("com.example.runtime"));
+        let ok = vec![("com.example.runtime".to_string(), v("1.9.0"))];
+        assert!(deps::signed_install_blockers(entry, &ok).is_empty());
+        let old = vec![("com.example.runtime".to_string(), v("2.0.0"))];
+        assert_eq!(deps::signed_install_blockers(entry, &old).len(), 1);
+        // Planner relations carry kinds through.
+        let rels = version_range::ranged_relations_from_manifest(&parsed.manifest);
+        assert_eq!(rels.len(), 2);
+        assert!(rels
+            .iter()
+            .any(|r| r.kind == version_range::RelationKind::Optional));
     }
 
     #[test]
@@ -3795,6 +3983,7 @@ mod tests {
             revoked: Vec::new(),
             depends_on: Vec::new(),
             conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
         });
         // Planned local app listed in a signed manifest.
         m.entries.push(ManifestEntry {
@@ -3809,6 +3998,7 @@ mod tests {
             revoked: Vec::new(),
             depends_on: Vec::new(),
             conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
         });
         let merged = merge_remote_catalog(&builtin_catalog(), &m, "Remote store manifest");
         let files = merged.get("com.crabbyfiles.files").unwrap();
@@ -3961,6 +4151,7 @@ mod tests {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             })
             .collect();
         assert!(m.validate().is_err());

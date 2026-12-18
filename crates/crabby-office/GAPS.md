@@ -365,6 +365,17 @@ external dependencies, no telemetry):
   ADDRESS need a host cell the evaluator does not carry and
   are honest `#VALUE!`.
 
+- **Leap-19 dynamic-filter clock re-anchor**: date-kind
+  dynamic filters can be re-anchored to a host-supplied
+  today (`Sheet::reanchor_dynamic_filters`, Data >
+  Re-anchor across workbook tabs, exact changed/current/
+  imported-bounds counts); the filter prompt accepts bare
+  `dynamic:today` anchored to the real UTC date at apply
+  time (anchor stored in the label, explicit `@date` still
+  wins, no-anchor parse still refuses). Anchor is UTC, not
+  host-local — the platform layer exposes no zone here —
+  and re-anchoring is a user action, not automatic on open.
+
 What does **not** exist — no compatibility is claimed:
 
 - **No fidelity claim**: import stays read-only (the

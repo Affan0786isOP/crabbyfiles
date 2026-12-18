@@ -246,9 +246,9 @@ optional/recommended dependency planner over verified offers
 (required blocks, recommended skips with a named reason,
 optional only on opt-in, conflicts/cycles handled, download
 budget drops optional then recommended and never required).
-Ranges are not signed manifest lines yet: a publisher-declared
-range needs a new signed line kind, and GUI/bus wiring is
-still owed. Nothing here downloads or installs.
+Signed ranged lines and GUI wiring landed in Leap-19
+(below); bus wiring is still owed. Nothing here downloads
+or installs.
 
 ## Conditional fetch, mirrors, retryable errors (Leap-18)
 
@@ -276,6 +276,28 @@ facade `remote_status` reports the host-supplied config
 no network; bus registration is still owed. Still no
 production server or pinned key: mirrors/validators only
 matter once a host configures a real manifest URL.
+
+## Signed ranged relations + GUI wiring (Leap-19)
+
+The signed manifest now carries ranged relations:
+`range-depends: <app>|<dependency>|<required|recommended|optional>|<range>`
+inside the signed canonical bytes, range in canonical
+signed encoding (comparators joined by `,`, alternatives
+by `;`, e.g. `>=1.2.3,<2.0.0`; non-canonical spellings
+refused at parse). Emitted only when set, so pre-Leap-19
+manifests keep byte-identical bytes; stripping, weakening
+the kind, or widening the range breaks the signature. One
+relation per target (a plain `depends:` or `conflicts:` on
+the same app is refused as ambiguous), at most 64 per app.
+Required ranged relations gate single-app installs
+(`signed_install_blockers`, so GUI/agent install plans
+refuse with the range named); recommended/optional never
+block a single install and feed `plan_optional` via
+`ranged_relations_from_manifest`. The detail facts panel
+shows a Signed relations row (verified-manifest pinned or
+honestly unavailable, install-gate state included, also in
+the semantic label). Bus registration is still owed;
+nothing here downloads or installs.
 
 ## Tests
 
