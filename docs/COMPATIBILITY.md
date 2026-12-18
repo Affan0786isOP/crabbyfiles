@@ -3,11 +3,13 @@
 Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> | open <program> |
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
-[--win32] | prefix plan-delete <dir> | assoc decide <file> |
+[--win32] | prefix plan-delete <dir> |
+prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
 image inspect <disk> |
 profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
-tools | run <program> [--execute] | vm-run [name] [--execute]`.
+tools | run <program> [--execute] | vm-run [name] [--execute] |
+gaming import <settings.txt> [--program <exe>]`.
 `run`/`vm-run` are dry-run by default; only `--execute` spawns.
 
 ## What is real
@@ -46,9 +48,14 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
 - **Seamless VM subset**: spec validation against host caps
   (KVM, RAM, CPUs, QEMU presence), a QEMU dry-run argv (q35,
   KVM or honest TCG downgrade with warning, QXL + SPICE display,
-  vdagent channel `com.redhat.spice.0`, virtio disk/net, 9p
-  shared folders with read-only support and writable-share
-  warnings), ordered bring-up steps including guest-side ones,
+  vdagent channel `com.redhat.spice.0`, virtio disk/net, shared
+  folders (9p by default; per-folder virtiofs opt-in for Linux
+  guests adds a memfd shared-memory backend, a
+  `vhost-user-fs-pci` device, and a planned `virtiofsd` daemon
+  argv — planned, never spawned here; Windows guests are
+  rejected for virtiofs, no in-box driver) with read-only
+  support and writable-share warnings), ordered bring-up steps
+  including guest-side ones,
   and a state machine where `SeamlessReady` is only reachable
   after the guest agent connects — never assumed at boot.
   Hypervisor capability model covers KVM (probed via `/dev/kvm`),
@@ -138,8 +145,13 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
   tool unavailable), so execution evidence is fixture scripts
   plus native ELF/script launches only. `qemu-img` operations
   (create/snapshot/clone) remain argv plans, not executed.
-  Prefix deletion has no implementation at all in this crate
-  (recursive delete needs confirmation at execution).
+  Prefix deletion is implemented behind explicit confirmation
+  (`prefix delete <dir> --confirm <dir-name>`; without
+  `--confirm` it only prints the plan): the plan is re-run
+  against live state at execution, symlinked roots and
+  foreign/missing/shallow targets are refused, and symlinks
+  inside the tree are unlinked, never followed. Evidence is
+  fixture trees only; no real user prefix has been deleted.
 - Disk-image creation is planning only (`image create`, dry-run:
   qcow2/raw, size bounds, no-overwrite/mislabelled-extension
   refusals; nothing is created). No ISO download, Windows
@@ -153,13 +165,22 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
   and are treated as UTC. Seamless windows/clipboard/
   drag-and-drop need SPICE guest tools (Windows) or spice-vdagent
   (Linux) installed inside the guest.
-- Shared folders use 9p in this subset; virtiofs (needs
-  virtiofsd) is a later step. No GPU passthrough/VFIO, no
-  Looking Glass, snapshot execution.
+- virtiofs shared folders are planned (daemon argv + device),
+  not executed: nothing spawns virtiofsd or QEMU here, and a
+  real Linux-guest mount is unproven. No GPU passthrough/VFIO,
+  no Looking Glass, snapshot execution.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
-- The Settings gaming profiles (`settings_gaming.rs`) are not yet
-  wired to this crate; that integration is a separate step.
+- Settings gaming profiles are importable (`gaming.rs`): the
+  compat-relevant lines of the GamingSettings text form
+  (`compat=`/`game=`/`default_compat_profile_id=`) are parsed and
+  re-validated with the Settings model's rules, then converted to
+  compat settings (default profile = global layer, per-game
+  assignment = file-name profile). Unexpressible fields surface as
+  notes: a native runtime, a version pin (runtime choice here is
+  Proton-only/Wine-only), and the prefix path (compat settings
+  reference a managed prefix id; registering the path is still the
+  caller's step). The shell UI does not call this yet.
 
 ## Screenshots
 
