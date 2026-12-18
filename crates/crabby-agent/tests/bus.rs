@@ -294,7 +294,7 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 518-action catalog stays host-side (registry.descriptors;
+    // 574-action catalog stays host-side (registry.descriptors;
     // +4 Viewer Leap-2 verbs health/search_images/read_metadata/
     // analyze_image (read_color_profile was already counted,
     // now bus-reachable), +4 PDF Leap-2 verbs properties/list_links/follow_link/
@@ -323,11 +323,15 @@ fn suite_actions_and_registry_listing() {
     // mail.run_vacation_trigger, calendar.task_dependencies,
     // store.host_conditions) = 504, +1 Leap-8 shell.search_overlay = 505,
     // +13 Leap-8 facade verbs (files checksum x2,
-    // mail.sender_authentication, browser tab groups x10) = 518), and
+    // mail.sender_authentication, browser tab groups x10) = 518,
+    // +18 Leap-9 facade verbs (files duplicates_find, browser
+    // site permissions x5 incl. unavailable set_default_permission,
+    // calendar scheduling x5, backup diff/dry-run x2, shell
+    // privacy x5) = 574), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 518);
-    assert!(list.len() < 518);
+    assert_eq!(reg.descriptors().len(), 574);
+    assert!(list.len() < 574);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -351,7 +355,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (518): auth/login/lock control verbs
+    // Host-side catalog (574): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {

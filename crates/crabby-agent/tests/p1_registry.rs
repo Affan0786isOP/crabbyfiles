@@ -865,7 +865,7 @@ fn archive_convert_dispatches_with_undo() {
         false,
     )));
     let descriptors = registry.descriptors();
-    let (desc, allowed, _) = descriptors
+    let (desc, _allowed, _) = descriptors
         .iter()
         .find(|(d, _, _)| d.id == "archive.convert")
         .expect("archive.convert descriptor");
@@ -1803,4 +1803,235 @@ fn leap8_tab_groups_and_sender_authentication_dispatch() {
         listed.get("groups").and_then(Json::as_arr).map(|a| a.len()),
         Some(0)
     );
+}
+
+#[test]
+fn leap9_site_permissions_scheduling_and_backup_dispatch() {
+    // Leap-9 facade verbs bus-reachable end to end: browser
+    // site permissions x5 (set_default_permission unavailable,
+    // never grantable), calendar scheduling x5, backup
+    // diff_snapshots/restore_dry_run. Sensitive reads stay out
+    // of readonly; tightening-only rules hold at the bus.
+    let mut registry = Registry::new();
+    registry.register(Box::new(BrowserApp::new(
+        crabby_browser::Session::new(),
+        crabby_browser::History::new(),
+        crabby_browser::Bookmarks::new(),
+        crabby_browser::Downloads::new(),
+        crabby_browser::PrivacySettings::default(),
+        false,
+    )));
+    registry.register(Box::new(CalendarApp::new(
+        crabby_calendar::CalendarStore::new(),
+        false,
+    )));
+    registry.register(Box::new(BackupApp::new(Vec::new(), false, false)));
+
+    let desc = |reg: &Registry, id: &str| {
+        reg.descriptors()
+            .into_iter()
+            .find(|(d, _, _)| d.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .0
+    };
+    for id in [
+        "browser.list_site_permissions",
+        "browser.site_permission",
+        "calendar.find_meeting_slots",
+        "calendar.parse_freebusy",
+        "calendar.list_tentative_holds",
+        "backup.diff_snapshots",
+        "backup.restore_dry_run",
+    ] {
+        let d = desc(&registry, id);
+        assert!(d.available && !d.mutates && d.sensitive, "{id}");
+        assert!(!d.requires_confirmation, "{id}");
+    }
+    for id in [
+        "browser.set_site_permission",
+        "browser.reset_site_permission",
+        "calendar.place_tentative_hold",
+        "calendar.release_tentative_hold",
+    ] {
+        let d = desc(&registry, id);
+        assert!(d.available && d.mutates && d.requires_confirmation, "{id}");
+    }
+    let d = desc(&registry, "browser.set_default_permission");
+    assert!(!d.available && d.mutates && d.requires_confirmation);
+
+    registry.grant("readonly");
+    for (id, args) in [
+        ("browser.list_site_permissions", obj(vec![])),
+        ("calendar.list_tentative_holds", obj(vec![])),
+        (
+            "backup.diff_snapshots",
+            obj(vec![
+                ("job_id", Json::s("j")),
+                ("from_snapshot_id", Json::s("a")),
+                ("to_snapshot_id", Json::s("b")),
+            ]),
+        ),
+    ] {
+        let err = call(&mut registry, id, args).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}: {err}");
+    }
+
+    registry.grant("*");
+    registry.set_trust_client_confirmation(true);
+    // Unavailable even under `*`.
+    let err = call(&mut registry, "browser.set_default_permission", obj(vec![])).unwrap_err();
+    assert_eq!(err.code(), "not_available", "{err}");
+
+    // Browser: tighten to block, allow refused, reset works.
+    let set = call(
+        &mut registry,
+        "browser.set_site_permission",
+        obj(vec![
+            ("origin", Json::s("https://meet.example")),
+            ("kind", Json::s("camera")),
+            ("decision", Json::s("block")),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        set.get("permission")
+            .and_then(|p| p.get("decision"))
+            .and_then(Json::as_str),
+        Some("block")
+    );
+    let err = call(
+        &mut registry,
+        "browser.set_site_permission",
+        obj(vec![
+            ("origin", Json::s("https://meet.example")),
+            ("kind", Json::s("camera")),
+            ("decision", Json::s("allow")),
+        ]),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("never delegable"), "{err}");
+    let listed = call(&mut registry, "browser.list_site_permissions", obj(vec![])).unwrap();
+    assert!(listed
+        .get("permissions")
+        .and_then(Json::as_arr)
+        .is_some_and(|rows| rows
+            .iter()
+            .any(|r| { r.get("origin").and_then(Json::as_str) == Some("https://meet.example") })));
+    let reset = call(
+        &mut registry,
+        "browser.reset_site_permission",
+        obj(vec![
+            ("origin", Json::s("https://meet.example")),
+            ("kind", Json::s("camera")),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(reset.get("removed").and_then(Json::as_bool), Some(true));
+
+    // Calendar: hold place/list/release, slots, VFREEBUSY.
+    // 2026-12-21 00:00 UTC = 1797811200.
+    let day = 1_797_811_200i64;
+    let hold = call(
+        &mut registry,
+        "calendar.place_tentative_hold",
+        obj(vec![
+            ("title", Json::s("Planning")),
+            ("organizer", Json::s("organizer@example.com")),
+            ("attendees", Json::Arr(vec![Json::s("alice@example.com")])),
+            ("start_unix", Json::Num((day + 10 * 3600) as f64)),
+            ("end_unix", Json::Num((day + 11 * 3600) as f64)),
+            ("created_unix", Json::Num(day as f64)),
+            ("expires_unix", Json::Num((day + 9 * 3600) as f64)),
+        ]),
+    )
+    .unwrap();
+    let hold_id = hold
+        .get("hold")
+        .and_then(|h| h.get("id"))
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_string();
+    let holds = call(&mut registry, "calendar.list_tentative_holds", obj(vec![])).unwrap();
+    assert_eq!(
+        holds.get("holds").and_then(Json::as_arr).map(|a| a.len()),
+        Some(1)
+    );
+    let slots = call(
+        &mut registry,
+        "calendar.find_meeting_slots",
+        obj(vec![
+            (
+                "attendees",
+                Json::Arr(vec![obj(vec![
+                    ("address", Json::s("alice@example.com")),
+                    ("zone", Json::s("UTC")),
+                ])]),
+            ),
+            ("window_start_unix", Json::Num(day as f64)),
+            ("window_end_unix", Json::Num((day + 86_400) as f64)),
+            ("duration_minutes", Json::Num(60.0)),
+        ]),
+    )
+    .unwrap();
+    assert!(slots
+        .get("slots")
+        .and_then(Json::as_arr)
+        .is_some_and(|a| !a.is_empty()));
+    let fb = call(
+        &mut registry,
+        "calendar.parse_freebusy",
+        obj(vec![(
+            "ics",
+            Json::s(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VFREEBUSY\r\nDTSTAMP:20261220T120000Z\r\nATTENDEE:mailto:alice@example.com\r\nFREEBUSY;FBTYPE=BUSY:20261221T140000Z/20261221T150000Z\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n",
+            ),
+        )]),
+    )
+    .unwrap();
+    assert_eq!(
+        fb.get("components")
+            .and_then(Json::as_arr)
+            .and_then(|a| a[0].get("busy_periods"))
+            .and_then(Json::as_u64),
+        Some(1)
+    );
+    let released = call(
+        &mut registry,
+        "calendar.release_tentative_hold",
+        obj(vec![("id", Json::s(hold_id))]),
+    )
+    .unwrap();
+    assert_eq!(
+        released
+            .get("hold")
+            .and_then(|h| h.get("status"))
+            .and_then(Json::as_str),
+        Some("released")
+    );
+
+    // Backup verbs dispatch (unknown job is a facade error,
+    // not unknown-action); keep_newer policy parses.
+    for (id, args) in [
+        (
+            "backup.diff_snapshots",
+            obj(vec![
+                ("job_id", Json::s("nope")),
+                ("from_snapshot_id", Json::s("a")),
+                ("to_snapshot_id", Json::s("b")),
+            ]),
+        ),
+        (
+            "backup.restore_dry_run",
+            obj(vec![
+                ("job_id", Json::s("nope")),
+                ("snapshot_id", Json::s("a")),
+                ("target_root", Json::s("/tmp")),
+                ("policy", Json::s("keep_newer")),
+            ]),
+        ),
+    ] {
+        let err = call(&mut registry, id, args).unwrap_err();
+        assert_ne!(err.code(), "unknown_action", "{id}: {err}");
+        assert_ne!(err.code(), "invalid_input", "{id}: {err}");
+    }
 }
