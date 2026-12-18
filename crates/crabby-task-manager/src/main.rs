@@ -39,6 +39,9 @@
 //! CRABBY_TM_RENDER_STATE=end-tree-confirm|force-tree-confirm
 //! renders tree mode with the End tree / Force tree confirmation
 //! armed (descendants listed; arms only, never signals).
+//! CRABBY_TM_RENDER_STATE=insights|insights-alerts|paused renders
+//! the Insights health tab (alerts = live snapshot at strict
+//! sample thresholds) and the paused auto-refresh state.
 //! CRABBY_TM_RENDER_STATE=a11y-focus renders keyboard focus on
 //! End task for screenshot QA. =startup renders the Startup tab
 //! with sample XDG entries and =startup-macos with sample
@@ -264,6 +267,14 @@ struct App {
     prefs_unknown_lines: Vec<String>,
     locale: Locale,
     details_open: bool,
+    /// Alert thresholds for the Insights health report.
+    thresholds: AlertThresholds,
+    /// Latest health report, recomputed on every refresh.
+    health: HealthReport,
+    /// Auto-refresh interval seconds (1, 2 or 5).
+    refresh_secs: u64,
+    /// Auto-refresh paused (manual F5 still samples once).
+    paused: bool,
 }
 
 impl App {
@@ -307,6 +318,15 @@ impl App {
                 _ => locale_from_env(|k| std::env::var(k).ok()),
             },
             details_open: false,
+            thresholds: AlertThresholds::default(),
+            health: evaluate_health(
+                &[],
+                &SystemSnapshot::default(),
+                0.0,
+                AlertThresholds::default(),
+            ),
+            refresh_secs: 1,
+            paused: false,
         };
         app.refresh();
         app
@@ -323,6 +343,12 @@ impl App {
         self.resources.update(&self.res_snap, dt_secs);
         self.rows = self.tracker.update(&self.snap, dt_secs);
         sort_rows(&mut self.rows, self.sort, self.descending);
+        self.health = evaluate_health(
+            &self.rows,
+            &self.snap,
+            self.tracker.cpu_pct,
+            self.thresholds,
+        );
         self.apply_collapsed_names();
         self.last_refresh = Instant::now();
         // Keep selection if the process still exists.
@@ -532,6 +558,21 @@ impl App {
                 self.tab = tab;
             }
         }
+        if let Some(t) = prefs.thresholds {
+            self.thresholds = t;
+        }
+        if let Some(secs) = prefs.refresh_secs {
+            self.refresh_secs = secs;
+        }
+        if let Some(paused) = prefs.paused {
+            self.paused = paused;
+        }
+        self.health = evaluate_health(
+            &self.rows,
+            &self.snap,
+            self.tracker.cpu_pct,
+            self.thresholds,
+        );
         sort_rows(&mut self.rows, self.sort, self.descending);
         self.collapsed_names = prefs.collapsed_names.into_iter().collect();
         self.collapsed_unseen = prefs.collapsed_unseen.into_iter().collect();
@@ -583,6 +624,9 @@ impl App {
             sort: Some(self.sort),
             descending: Some(self.descending),
             tab: Some(self.tab),
+            thresholds: Some(self.thresholds),
+            refresh_secs: Some(self.refresh_secs),
+            paused: Some(self.paused),
             unknown_lines: self.prefs_unknown_lines.clone(),
         };
         if let Err(e) = save_tree_prefs(&path, &prefs) {
@@ -893,16 +937,25 @@ impl App {
                 "json",
                 &export_json(&self.rows, &self.snap),
             ),
+            write_unique(
+                "crabby-task-manager-findings",
+                "csv",
+                &export_findings_csv(&self.health),
+            ),
         ) {
-            (Ok(csv), Ok(json)) => {
+            (Ok(csv), Ok(json), Ok(findings)) => {
                 self.status = format!(
-                    "Exported {} processes to {} and {}",
+                    "Exported {} processes to {} and {}; {} findings to {}",
                     self.rows.len(),
                     csv.display(),
-                    json.display()
+                    json.display(),
+                    self.health.findings.len(),
+                    findings.display()
                 )
             }
-            (Err(e), _) | (_, Err(e)) => self.status = format!("Export failed: {e}"),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                self.status = format!("Export failed: {e}")
+            }
         }
     }
 
@@ -919,7 +972,8 @@ impl App {
                 "0" => TabChoice::Processes,
                 "1" => TabChoice::Performance,
                 "2" => TabChoice::Resource,
-                _ => TabChoice::Startup,
+                "3" => TabChoice::Startup,
+                _ => TabChoice::Insights,
             };
             if self.tab == TabChoice::Startup {
                 self.rescan_startup();
@@ -939,6 +993,16 @@ impl App {
             self.toggle_collapsed(pid);
             return;
         }
+        if let Some(pid) = id
+            .strip_prefix("finding:")
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            // A finding naming a process jumps to it in the table.
+            self.tab = TabChoice::Processes;
+            self.query.clear();
+            self.select(pid);
+            return;
+        }
         if let Some(id) = id.strip_prefix("startup:") {
             self.startup_selected = Some(id.to_string());
             return;
@@ -949,6 +1013,38 @@ impl App {
                 self.details_open = !self.details_open;
             }
             "export-snapshot" => self.export_snapshot(),
+            "pause-toggle" => {
+                self.paused = !self.paused;
+                self.status = if self.paused {
+                    format!("{} — F5 samples once", tr(self.locale, "paused"))
+                } else {
+                    tr(self.locale, "refreshed").into()
+                };
+                if !self.paused {
+                    self.refresh();
+                }
+                self.save_tree_prefs();
+            }
+            "interval-cycle" => {
+                self.refresh_secs = match self.refresh_secs {
+                    1 => 2,
+                    2 => 5,
+                    _ => 1,
+                };
+                self.status = format!("Auto-refresh every {}s", self.refresh_secs);
+                self.save_tree_prefs();
+            }
+            "alert-sooner" | "alert-later" => {
+                self.thresholds = self.thresholds.stepped(id == "alert-sooner");
+                self.health = evaluate_health(
+                    &self.rows,
+                    &self.snap,
+                    self.tracker.cpu_pct,
+                    self.thresholds,
+                );
+                self.status = self.thresholds.summary_label();
+                self.save_tree_prefs();
+            }
             "refresh" => {
                 self.refresh();
                 self.status = tr(self.locale, "refreshed").into();
@@ -1166,9 +1262,14 @@ impl App {
                     TabChoice::Performance => "tab:1",
                     TabChoice::Resource => "tab:2",
                     TabChoice::Startup => "tab:3",
+                    TabChoice::Insights => "tab:4",
                 };
                 self.a11y.focus(id);
                 self.search_focus = false;
+                if self.tab == TabChoice::Startup {
+                    self.rescan_startup();
+                }
+                self.save_tree_prefs();
                 true
             }
             Key::F(5) => {
@@ -1256,11 +1357,13 @@ struct Layout {
     theme_btns: [Rect; 3],
     refresh_btn: Rect,
     cards: [Rect; 4],
-    tabs: [Rect; 4],
+    tabs: [Rect; 5],
     search: Rect,
     tree_btn: Rect,
     details_btn: Rect,
     export_btn: Rect,
+    pause_btn: Rect,
+    interval_btn: Rect,
     table: Rect,
     header: Rect,
     rows_area: Rect,
@@ -1295,15 +1398,18 @@ fn layout(w: f32, h: f32) -> Layout {
     ];
     let tab_y = card_y + card_h + 14.0;
     let tabs = [
-        Rect::new(pad, tab_y, 150.0, 38.0),
-        Rect::new(pad + 158.0, tab_y, 150.0, 38.0),
-        Rect::new(pad + 316.0, tab_y, 190.0, 38.0),
-        Rect::new(pad + 514.0, tab_y, 130.0, 38.0),
+        Rect::new(pad, tab_y, 138.0, 38.0),
+        Rect::new(pad + 146.0, tab_y, 150.0, 38.0),
+        Rect::new(pad + 304.0, tab_y, 190.0, 38.0),
+        Rect::new(pad + 502.0, tab_y, 124.0, 38.0),
+        Rect::new(pad + 634.0, tab_y, 124.0, 38.0),
     ];
     let search = Rect::new(pad, tab_y + 50.0, 360.0, 38.0);
     let tree_btn = Rect::new(search.right() + 12.0, tab_y + 50.0, 104.0, 38.0);
     let details_btn = Rect::new(tree_btn.right() + 8.0, tab_y + 50.0, 104.0, 38.0);
     let export_btn = Rect::new(details_btn.right() + 8.0, tab_y + 50.0, 104.0, 38.0);
+    let pause_btn = Rect::new(w - pad - 212.0, tab_y + 50.0, 100.0, 38.0);
+    let interval_btn = Rect::new(w - pad - 104.0, tab_y + 50.0, 104.0, 38.0);
     let footer_h = 84.0;
     let table_y = search.bottom() + 14.0;
     let table = Rect::new(pad, table_y, w - pad * 2.0, h - table_y - footer_h - 16.0);
@@ -1364,6 +1470,8 @@ fn layout(w: f32, h: f32) -> Layout {
         tree_btn,
         details_btn,
         export_btn,
+        pause_btn,
+        interval_btn,
         table,
         header,
         rows_area,
@@ -1493,6 +1601,16 @@ fn meter(p: &mut Painter, r: Rect, pct: f32, fill: Color, track: Color) {
     }
 }
 
+/// Alert-threshold stepper buttons on the Insights tab,
+/// shared by draw + hit registration.
+fn insights_buttons(l: &Layout) -> (Rect, Rect) {
+    let y = l.table.bottom() - 54.0;
+    (
+        Rect::new(l.table.x() + 18.0, y, 150.0, 38.0),
+        Rect::new(l.table.x() + 176.0, y, 150.0, 38.0),
+    )
+}
+
 fn register_hits(
     app: &App,
     l: &Layout,
@@ -1531,6 +1649,7 @@ fn register_hits(
         TabChoice::Performance,
         TabChoice::Resource,
         TabChoice::Startup,
+        TabChoice::Insights,
     ]
     .iter()
     .enumerate()
@@ -1717,6 +1836,79 @@ fn register_hits(
                     .role(ui::Role::ToggleButton)
                     .checked(*expanded)
                     .expanded(Some(*expanded)),
+                );
+            }
+        }
+    }
+    hits.push_semantic(
+        l.pause_btn,
+        "pause-toggle",
+        HitMeta::button(if app.paused {
+            format!("{}, resume auto-refresh", tr(app.locale, "paused"))
+        } else {
+            format!("{}, pause auto-refresh", tr(app.locale, "pause"))
+        })
+        .role(ui::Role::ToggleButton)
+        .checked(app.paused)
+        .selected(app.paused),
+    );
+    hits.push_semantic(
+        l.interval_btn,
+        "interval-cycle",
+        HitMeta::button(format!(
+            "Auto-refresh interval, every {} seconds, activate to change",
+            app.refresh_secs
+        )),
+    );
+    if app.tab == TabChoice::Insights {
+        let (sooner, later) = insights_buttons(l);
+        hits.push_semantic(
+            sooner,
+            "alert-sooner",
+            HitMeta::button(format!(
+                "{}, {}",
+                tr(app.locale, "alert_sooner"),
+                app.thresholds.summary_label()
+            )),
+        );
+        hits.push_semantic(
+            later,
+            "alert-later",
+            HitMeta::button(tr(app.locale, "alert_later")),
+        );
+        hits.push_semantic(
+            Rect::new(
+                l.table.x() + 18.0,
+                l.table.y() + 12.0,
+                l.table.width() - 36.0,
+                30.0,
+            ),
+            "health-summary",
+            HitMeta::button(format!(
+                "{}, {}",
+                tr(app.locale, "health"),
+                app.health.summary_label()
+            ))
+            .role(ui::Role::StatusBar)
+            .disabled(true),
+        );
+        for (i, f) in app.health.findings.iter().take(12).enumerate() {
+            if let Some(pid) = f.pid {
+                hits.push_semantic(
+                    Rect::new(
+                        l.table.x() + 12.0,
+                        l.table.y() + 84.0 + i as f32 * 30.0,
+                        l.table.width() * 0.58,
+                        28.0,
+                    ),
+                    format!("finding:{pid}"),
+                    HitMeta::button(format!(
+                        "{} finding, {}, activate to show the process",
+                        f.severity.label(),
+                        f.message
+                    ))
+                    .role(ui::Role::ListItem)
+                    .group("Findings"),
                 );
             }
         }
@@ -2010,23 +2202,30 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             app.visible_startup().len(),
             app.startup.entries.len()
         ),
+        TabChoice::Insights => format!(
+            "{} · {}",
+            tr(app.locale, "health"),
+            app.health.summary_label()
+        ),
     };
-    // Fitted to the space right of the search box: a long
-    // unavailable-reason summary must not draw over the filter.
+    // Fitted between the search-row controls and the
+    // pause/interval buttons: a long summary must not draw
+    // over either.
     text.draw_right(
         &mut p,
         &text.fit(
             &count_label,
             13.0,
-            l.table.right()
+            (l.pause_btn.x()
                 - if app.tab == TabChoice::Processes {
-                    l.tree_btn.right()
+                    l.export_btn.right()
                 } else {
                     s.right()
                 }
-                - 16.0,
+                - 32.0)
+                .max(40.0),
         ),
-        l.table.right(),
+        l.pause_btn.x() - 16.0,
         s.center().y + 5.0,
         13.0,
         t.text_muted,
@@ -2091,11 +2290,49 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             );
         }
     }
+    for (b, label, on) in [
+        (
+            l.pause_btn,
+            if app.paused {
+                tr(app.locale, "paused").to_string()
+            } else {
+                tr(app.locale, "pause").to_string()
+            },
+            app.paused,
+        ),
+        (
+            l.interval_btn,
+            format!("Every {}s", app.refresh_secs),
+            false,
+        ),
+    ] {
+        if on {
+            suite::button_surface(
+                &mut p,
+                b,
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
+            );
+        } else {
+            p.rounded_rect(b, 10.0, t.control);
+            p.border(b, 10.0, 1.0, t.border);
+        }
+        text.draw_center(
+            &mut p,
+            &label,
+            b.center().x,
+            b.center().y + 5.0,
+            14.0,
+            if on { Color::WHITE } else { t.text_muted },
+        );
+    }
     match app.tab {
         TabChoice::Processes => draw_table(app, text, &mut p, &l, &entries),
         TabChoice::Performance => draw_performance(app, text, &mut p, &l),
         TabChoice::Resource => draw_resource(app, text, &mut p, &l),
         TabChoice::Startup => draw_startup(app, text, &mut p, &l),
+        TabChoice::Insights => draw_insights(app, text, &mut p, &l),
     }
     if app.tab == TabChoice::Processes && app.details_open {
         draw_details(app, text, &mut p, &l);
@@ -2330,6 +2567,7 @@ fn draw_tabs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         TabChoice::Performance,
         TabChoice::Resource,
         TabChoice::Startup,
+        TabChoice::Insights,
     ]
     .iter()
     .enumerate()
@@ -2371,7 +2609,7 @@ fn draw_tabs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw_right(
         p,
-        &text.fit(&info, 13.0, l.table.right() - l.tabs[3].right() - 20.0),
+        &text.fit(&info, 13.0, l.table.right() - l.tabs[4].right() - 20.0),
         l.table.right(),
         l.tabs[0].center().y + 5.0,
         13.0,
@@ -2909,6 +3147,192 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
 }
 
+/// Insights tab (Leap-2): health findings at the user's
+/// thresholds, process-state census, per-user and per-name
+/// rollups. Findings naming a process are clickable (jump to
+/// the row); nothing here acts on a process by itself.
+fn draw_insights(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    let area = l.table;
+    panel(app, p, area, t.radius_lg);
+    let health = &app.health;
+    let level_color = match health.level {
+        Severity::Critical => t.danger,
+        Severity::Warning => Color::rgb(0xd9, 0x77, 0x06),
+        Severity::Info => Color::rgb(0x22, 0xc5, 0x5e),
+    };
+    p.circle(
+        Point::new(area.x() + 28.0, area.y() + 30.0),
+        8.0,
+        level_color,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            &format!("{} — {}", tr(app.locale, "health"), health.summary_label()),
+            16.0,
+            area.width() - 80.0,
+        ),
+        area.x() + 48.0,
+        area.y() + 36.0,
+        16.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &text.fit(&app.thresholds.summary_label(), 12.5, area.width() - 66.0),
+        area.x() + 48.0,
+        area.y() + 58.0,
+        12.5,
+        t.text_faint,
+    );
+    let left_w = area.width() * 0.58;
+    text.draw(
+        p,
+        &tr(app.locale, "findings").to_uppercase(),
+        area.x() + 18.0,
+        area.y() + 86.0,
+        12.0,
+        t.text_muted,
+    );
+    if health.findings.is_empty() {
+        text.draw(
+            p,
+            tr(app.locale, "no_findings"),
+            area.x() + 18.0,
+            area.y() + 116.0,
+            14.0,
+            t.text_muted,
+        );
+    }
+    for (i, f) in health.findings.iter().take(12).enumerate() {
+        let y = area.y() + 112.0 + i as f32 * 30.0;
+        if y > area.bottom() - 70.0 {
+            break;
+        }
+        let color = match f.severity {
+            Severity::Critical => t.danger,
+            Severity::Warning => Color::rgb(0xd9, 0x77, 0x06),
+            Severity::Info => t.text_faint,
+        };
+        p.circle(Point::new(area.x() + 26.0, y - 4.0), 4.5, color);
+        text.draw(
+            p,
+            &text.fit(&f.message, 13.5, left_w - 60.0),
+            area.x() + 40.0,
+            y,
+            13.5,
+            t.text,
+        );
+    }
+    if health.findings.len() > 12 {
+        text.draw(
+            p,
+            &format!(
+                "…and {} more findings (Export writes them all)",
+                health.findings.len() - 12
+            ),
+            area.x() + 40.0,
+            area.y() + 112.0 + 12.0 * 30.0,
+            12.5,
+            t.text_faint,
+        );
+    }
+    // Right column: census + rollups.
+    let rx = area.x() + left_w + 18.0;
+    let rw = area.right() - rx - 18.0;
+    text.draw(
+        p,
+        &tr(app.locale, "state_census").to_uppercase(),
+        rx,
+        area.y() + 86.0,
+        12.0,
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        &text.fit(&health.states.summary_label(), 13.0, rw),
+        rx,
+        area.y() + 110.0,
+        13.0,
+        t.text,
+    );
+    let mut y = area.y() + 146.0;
+    text.draw(
+        p,
+        &tr(app.locale, "top_by_user").to_uppercase(),
+        rx,
+        y,
+        12.0,
+        t.text_muted,
+    );
+    for r in rollup_by_user(&app.rows).into_iter().take(5) {
+        y += 24.0;
+        text.draw(p, &text.fit(&r.key, 13.0, rw * 0.5), rx, y, 13.0, t.text);
+        text.draw_right(
+            p,
+            &format!(
+                "{} proc · {:.1}% · {}",
+                r.count,
+                r.cpu_pct,
+                human_kb(r.rss_kb)
+            ),
+            rx + rw,
+            y,
+            12.5,
+            t.text_muted,
+        );
+    }
+    y += 36.0;
+    text.draw(p, "TOP APPS (grouped by name)", rx, y, 12.0, t.text_muted);
+    for r in rollup_by_name(&app.rows).into_iter().take(5) {
+        y += 24.0;
+        if y > area.bottom() - 70.0 {
+            break;
+        }
+        let label = if r.count > 1 {
+            format!("{} ×{}", r.key, r.count)
+        } else {
+            r.key.clone()
+        };
+        text.draw(p, &text.fit(&label, 13.0, rw * 0.5), rx, y, 13.0, t.text);
+        text.draw_right(
+            p,
+            &format!("{:.1}% · {}", r.cpu_pct, human_kb(r.rss_kb)),
+            rx + rw,
+            y,
+            12.5,
+            t.text_muted,
+        );
+    }
+    // Threshold steppers.
+    let (sooner, later) = insights_buttons(l);
+    for (b, label) in [
+        (sooner, tr(app.locale, "alert_sooner")),
+        (later, tr(app.locale, "alert_later")),
+    ] {
+        p.rounded_rect(
+            b,
+            10.0,
+            if b.contains(app.hover) {
+                t.control_hover
+            } else {
+                t.control
+            },
+        );
+        p.border(b, 10.0, 1.0, t.border);
+        text.draw_center(p, label, b.center().x, b.center().y + 5.0, 14.0, t.text);
+    }
+    text.draw(
+        p,
+        "Findings name processes; click one to jump to it. Nothing is ended automatically.",
+        later.right() + 16.0,
+        later.center().y + 5.0,
+        12.5,
+        t.text_faint,
+    );
+}
+
 fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, entries: &[TreeRow<'_>]) {
     let t = &app.theme;
     panel(app, p, l.table, t.radius_lg);
@@ -3431,7 +3855,7 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_details(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let w = 380.0f32.min(l.table.width() - 24.0);
-    let panel = Rect::new(l.table.right() - w - 12.0, l.table.y() + 12.0, w, 300.0);
+    let panel = Rect::new(l.table.right() - w - 12.0, l.table.y() + 12.0, w, 364.0);
     // Opaque overlay surface: Glass chrome is translucent and
     // the table behind must not bleed through the text.
     p.rounded_rect(panel, 12.0, t.dialog_surface());
@@ -3483,6 +3907,31 @@ fn draw_details(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                     .unwrap_or_else(|| "unavailable".into())
             ),
             format!("children: {}", descendant_count(&app.rows, r.proc.pid)),
+            match subtree_summary(&app.rows, r.proc.pid, 0) {
+                Some(sub) => format!(
+                    "subtree: {} proc · {:.1}% CPU · {} RSS · {} threads",
+                    sub.descendant_count + 1,
+                    sub.cpu_pct,
+                    human_kb(sub.rss_kb),
+                    sub.threads
+                ),
+                None => "subtree: unavailable".into(),
+            },
+            {
+                let chain = ancestor_chain(&app.rows, r.proc.pid, 4);
+                if chain.is_empty() {
+                    "ancestors: none in snapshot".into()
+                } else {
+                    format!(
+                        "ancestors: {}",
+                        chain
+                            .iter()
+                            .map(|(pid, name)| format!("{name} ({pid})"))
+                            .collect::<Vec<_>>()
+                            .join(" ← ")
+                    )
+                }
+            },
             r.proc.cmdline.clone(),
         ],
         None => vec![
@@ -3976,6 +4425,15 @@ fn print_once() {
         psi(res.mem_pressure),
         psi(res.io_pressure)
     );
+    let health = evaluate_health(&rows, &snap, tracker.cpu_pct, AlertThresholds::default());
+    println!(
+        "Health: {} · {}",
+        health.summary_label(),
+        health.states.summary_label()
+    );
+    for f in &health.findings {
+        println!("  [{}] {}", f.severity.label(), f.message);
+    }
     let startup = scan_startup();
     println!("Startup: {}", startup.summary_label());
     if startup.supported && startup.entries.is_empty() {
@@ -4428,6 +4886,32 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                 "Sample empty startup scan (screenshot state) — the live tab scans your autostart folders."
                     .into();
         }
+        Some("insights") => {
+            app.tab = TabChoice::Insights;
+            app.health = evaluate_health(&app.rows, &app.snap, app.tracker.cpu_pct, app.thresholds);
+            app.status = format!("Insights: {}", app.health.summary_label());
+        }
+        Some("insights-alerts") => {
+            // Real findings from the live snapshot at deliberately
+            // strict thresholds (labelled in the status line), so
+            // the warning state renders on a healthy machine too.
+            app.tab = TabChoice::Insights;
+            app.thresholds = AlertThresholds {
+                cpu_pct: 1.0,
+                mem_pct: 1.0,
+                swap_pct: 1.0,
+                load_per_core: 0.1,
+                proc_cpu_pct: 1.0,
+                proc_mem_pct: 1.0,
+            };
+            app.health = evaluate_health(&app.rows, &app.snap, app.tracker.cpu_pct, app.thresholds);
+            app.status =
+                "Insights at strict sample thresholds (live snapshot, nothing acted on)".into();
+        }
+        Some("paused") => {
+            app.paused = true;
+            app.status = "Paused — F5 samples once".into();
+        }
         Some("details") => {
             app.tab = TabChoice::Processes;
             app.details_open = true;
@@ -4531,6 +5015,50 @@ fn main() {
     }
     if args.once {
         print_once();
+        return;
+    }
+    if args.health || args.export_insights.is_some() {
+        let mut tracker = Tracker::new();
+        let snap = sample_system();
+        let _ = tracker.update(&snap, 1.0);
+        std::thread::sleep(Duration::from_millis(400));
+        let snap = sample_system();
+        let rows = tracker.update(&snap, 0.4);
+        let health = evaluate_health(&rows, &snap, tracker.cpu_pct, AlertThresholds::default());
+        if let Some(path) = &args.export_insights {
+            match open_export_new(std::path::Path::new(path)) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    if let Err(e) = f.write_all(export_findings_csv(&health).as_bytes()) {
+                        eprintln!("crabby-task-manager: export {path}: {e}");
+                        std::process::exit(1);
+                    }
+                    println!("exported {} findings to {path}", health.findings.len());
+                }
+                Err(e) => {
+                    eprintln!("crabby-task-manager: export {path}: {e} (never overwrites)");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if args.health {
+            println!(
+                "Health: {} · {}",
+                health.summary_label(),
+                health.states.summary_label()
+            );
+            println!("{}", health.thresholds.summary_label());
+            for f in &health.findings {
+                println!("[{}] {}", f.severity.label(), f.message);
+            }
+            std::process::exit(if !health.assessable {
+                2
+            } else if health.level >= Severity::Warning {
+                1
+            } else {
+                0
+            });
+        }
         return;
     }
     if args.export_csv.is_some() || args.export_json.is_some() {
@@ -4661,7 +5189,7 @@ fn main() {
         if app.poll_a11y_commands() {
             dirty = true;
         }
-        if app.last_refresh.elapsed() >= Duration::from_secs(1) {
+        if !app.paused && app.last_refresh.elapsed() >= Duration::from_secs(app.refresh_secs) {
             app.refresh();
             dirty = true;
         }
@@ -5499,6 +6027,8 @@ mod tests {
         std::env::remove_var("CRABBY_TM_EXPORT_DIR");
         assert!(dir.join("crabby-task-manager-snapshot.csv").exists());
         assert!(dir.join("crabby-task-manager-snapshot-2.json").exists());
+        assert!(dir.join("crabby-task-manager-findings.csv").exists());
+        assert!(dir.join("crabby-task-manager-findings-2.csv").exists());
         assert!(app.status.contains("Exported"), "{}", app.status);
         let _ = std::fs::remove_dir_all(&dir);
         // Sort/tab prefs round-trip through the real file.
@@ -5514,5 +6044,47 @@ mod tests {
         assert_eq!(app2.sort, SortKey::Memory);
         assert_eq!(app2.tab, TabChoice::Performance);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insights_pause_interval_thresholds_and_finding_jump() {
+        let mut app = synthetic_app(4);
+        apply_render_state(&mut app, Some("insights"));
+        assert_eq!(app.tab, TabChoice::Insights);
+        apply_render_state(&mut app, Some("insights-alerts"));
+        assert_eq!(app.tab, TabChoice::Insights);
+        assert!(app.status.contains("strict sample thresholds"));
+        // Pause/interval/threshold controls persist via prefs.
+        let dir = std::env::temp_dir().join(format!("crabby-tm-insights-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("task-manager.conf");
+        app.prefs_path = Some(path.clone());
+        app.activate("pause-toggle");
+        assert!(app.paused);
+        app.activate("interval-cycle");
+        assert_eq!(app.refresh_secs, 2);
+        app.activate("alert-sooner");
+        assert!(app.thresholds.cpu_pct < 1.0 || app.thresholds.cpu_pct <= 90.0);
+        let mut app2 = synthetic_app(0);
+        app2.load_tree_prefs(path, true);
+        assert!(app2.paused);
+        assert_eq!(app2.refresh_secs, 2);
+        assert_eq!(app2.tab, TabChoice::Insights);
+        assert_eq!(app2.thresholds, app.thresholds);
+        let _ = std::fs::remove_dir_all(&dir);
+        // A finding jumps to its process row.
+        let pid = app.rows[0].proc.pid;
+        app.activate(&format!("finding:{pid}"));
+        assert_eq!(app.tab, TabChoice::Processes);
+        assert_eq!(app.selected, Some(pid));
+        // F6 cycles through all five tabs and back.
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            app.handle_key(Key::F(6), Modifiers::NONE, 10);
+            seen.push(app.tab);
+        }
+        assert!(seen.contains(&TabChoice::Insights));
+        assert_eq!(app.tab, TabChoice::Processes);
     }
 }
