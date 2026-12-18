@@ -385,7 +385,24 @@ refuse to launch, and `assoc decide` stays decision-only.
   or the virtio-serial device
   (`/dev/virtio-ports/org.crabbyfiles.guest-agent.0`, char
   device required), dry-run unless `--execute`, `--probe`
-  reports the guest environment, optional bounded reconnect.
+  reports the guest environment, optional bounded reconnect
+  (the reconnect wait is capped by `--max-secs`, as is the
+  `--handshake-secs` hello-ack wait, default 30s). Inbound
+  host messages queue through a bounded channel (64); a
+  flooding host stops the session with an error rather than
+  queueing unboundedly. Seam files are re-read only when
+  their size/mtime stamp changes (a just-modified file is
+  always re-read), seam error counts record transitions
+  into a broken state (windows-feed and clipboard counted
+  separately), the windows feed refuses window id 0 and
+  empty titles, and clipboard seam bytes are announced only
+  as validated text or validated PNG — binary/invalid
+  payloads are skipped and counted, and a file list is never
+  inferred from seam bytes. Protocol gap: there is no
+  unfocus/focus-clear message, so clearing focus while a
+  window stays open announces nothing and the host keeps the
+  last focused window until another window is focused or
+  the focused window closes.
   Honest capability model: heartbeat is always real; windows
   and clipboard caps are offered only with their operator
   seams configured (`--windows-feed` file an external
