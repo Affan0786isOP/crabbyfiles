@@ -67,19 +67,42 @@ fi
 PROFILE="$ROOT/packaging/distro/live-build"
 MANIFEST="$ROOT/packaging/suite-apps.tsv"
 
+# Bounded regular-file catalog load, before the lb check and
+# before anything is built or staged: a fifo catalog would hang
+# the ISO build forever and a huge one would load whole.
+# Oversize refuses whole, never a truncated prefix that could
+# silently drop packages from the build. Same shape as the
+# other packaging scripts' catalog loads.
+bounded_read() { # path cap -> stdout; rc1 unusable/oversize
+  [ -f "$1" ] || return 1
+  _size=$(wc -c < "$1" 2>/dev/null | tr -d ' \t')
+  case "$_size" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$_size" -le "$2" ] || return 1
+  head -c "$2" "$1" 2>/dev/null
+}
+CATALOG_TEXT=$(bounded_read "$MANIFEST" 262144) || {
+  echo "cannot read catalog '$MANIFEST' (missing, not a regular file, or over 262144 bytes)" >&2
+  exit 1
+}
+
 command -v lb >/dev/null || { echo "live-build not installed (apt install live-build xorriso squashfs-tools)"; exit 1; }
-[ -f "$MANIFEST" ] || { echo "missing $MANIFEST"; exit 1; }
 
 # Package list for cargo from the catalog's package column
 # (crabby-agent builds both agent binaries; dedupe packages).
 PKGS=""
+ROWS=0
 while IFS="$(printf '\037')" read -r id _bin _display _group _cats \
     _comment _nodisplay _generic _mime _keywords _args pkg _terminal; do
   case "$id" in ''|'#'*|id) continue ;; esac
+  ROWS=$((ROWS + 1))
   case " $PKGS " in *" -p $pkg "*) ;; *) PKGS="$PKGS -p $pkg" ;; esac
 done <<EOF
-$(tr '\t' '\037' < "$MANIFEST")
+$(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')
 EOF
+if [ "$ROWS" -eq 0 ]; then
+  echo "catalog '$MANIFEST' has no app rows" >&2
+  exit 1
+fi
 
 if [ "${SKIP_CARGO:-}" != "1" ]; then
   echo "== building Crabby suite (release):$PKGS =="
