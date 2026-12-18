@@ -87,6 +87,12 @@
 //!     [--lock-idle-secs N] [--dry-run] [--family-child NAME]
 //!     [--activity-file PATH] [--power-root PATH]
 //!     [--session-kind x11|wayland|unknown]
+//!   crabby-shell session-services --touch-activity
+//!     --activity-file PATH
+//!     (producer mode: advance the seam file's mtime and exit;
+//!     created 0600 if missing, parent must already exist,
+//!     symlinks and non-regular files refused; conflicts with
+//!     every loop flag above)
 //! Honest limits: user activity is only the --activity-file
 //! mtime seam (no input events are read); the family date/hour
 //! use the fixed --tz-offset-secs (no DST/tz database); a
@@ -10399,6 +10405,8 @@ usage: crabby-shell session-services [--once | --max-ticks N]
          [--lock-idle-secs N] [--dry-run] [--family-child NAME]
          [--activity-file PATH] [--power-root PATH]
          [--session-kind x11|wayland|unknown]
+       crabby-shell session-services --touch-activity
+         --activity-file PATH
   --once               run exactly one tick (conflicts with --max-ticks)
   --max-ticks N        stop after N ticks (N >= 1; default: run on)
   --wake-cap-secs N    cap the sleep between ticks (1..=3600, default 60)
@@ -10410,6 +10418,14 @@ usage: crabby-shell session-services [--once | --max-ticks N]
                        and audited, not enforced)
   --activity-file PATH activity seam: a file whose mtime advancing
                        counts as user activity (no input events read)
+  --touch-activity     producer mode: touch the --activity-file seam
+                       (advance its mtime; created 0600 if missing,
+                       parent must already exist, symlinks and
+                       non-regular files refused) and exit; requires
+                       --activity-file and conflicts with every
+                       loop flag (--once/--max-ticks/--wake-cap-secs/
+                       --tz-offset-secs/--lock-idle-secs/--dry-run/
+                       --family-child/--power-root/--session-kind)
   --power-root PATH    power-supply sysfs root
                        (default /sys/class/power_supply)
   --session-kind KIND  x11|wayland|unknown (default: detect from
@@ -10429,6 +10445,10 @@ struct SessionServicesArgs {
     dry_run: bool,
     family_child: Option<String>,
     activity_file: Option<std::path::PathBuf>,
+    /// Producer mode: touch `activity_file` and exit instead
+    /// of running the loop (parse guarantees the file is set
+    /// and no loop flag is present).
+    touch_activity: bool,
     power_root: std::path::PathBuf,
     session_kind: Option<crabby_shell::idle_actuators::SessionKind>,
 }
@@ -10466,6 +10486,7 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     let mut dry_run = false;
     let mut family_child: Option<String> = None;
     let mut activity_file: Option<std::path::PathBuf> = None;
+    let mut touch_activity = false;
     let mut power_root: Option<std::path::PathBuf> = None;
     let mut session_kind: Option<SessionKind> = None;
     let mut i = 0;
@@ -10482,6 +10503,12 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                     return Err("--dry-run given more than once".into());
                 }
                 dry_run = true;
+            }
+            "--touch-activity" => {
+                if touch_activity {
+                    return Err("--touch-activity given more than once".into());
+                }
+                touch_activity = true;
             }
             "--max-ticks" => {
                 if max_ticks.is_some() {
@@ -10585,6 +10612,38 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     if once && max_ticks.is_some() {
         return Err("--once conflicts with --max-ticks".into());
     }
+    if touch_activity {
+        // Producer mode touches the seam and exits; every
+        // loop-shaping flag is meaningless there, so each is
+        // a conflict rather than silently ignored.
+        let conflict = if once {
+            Some("--once")
+        } else if max_ticks.is_some() {
+            Some("--max-ticks")
+        } else if wake_cap_secs.is_some() {
+            Some("--wake-cap-secs")
+        } else if tz_offset_secs.is_some() {
+            Some("--tz-offset-secs")
+        } else if lock_idle_secs.is_some() {
+            Some("--lock-idle-secs")
+        } else if dry_run {
+            Some("--dry-run")
+        } else if family_child.is_some() {
+            Some("--family-child")
+        } else if power_root.is_some() {
+            Some("--power-root")
+        } else if session_kind.is_some() {
+            Some("--session-kind")
+        } else {
+            None
+        };
+        if let Some(flag) = conflict {
+            return Err(format!("--touch-activity conflicts with {flag}"));
+        }
+        if activity_file.is_none() {
+            return Err("--touch-activity requires --activity-file".into());
+        }
+    }
     Ok(SessionServicesArgs {
         max_ticks: if once { Some(1) } else { max_ticks },
         wake_cap_secs: wake_cap_secs.unwrap_or(60),
@@ -10593,10 +10652,120 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
         dry_run,
         family_child,
         activity_file,
+        touch_activity,
         power_root: power_root
             .unwrap_or_else(|| std::path::PathBuf::from("/sys/class/power_supply")),
         session_kind,
     })
+}
+
+/// Producer half of the activity seam: advance `path`'s
+/// mtime so the loop's `SysfsProbe` (which reads mtime only;
+/// content is ignored) counts it as user activity. The file
+/// is truncated and a single byte written, which updates the
+/// mtime even when the file already existed.
+///
+/// Guarded like the settings backends' writes: the parent
+/// directory must already exist (never created here) and no
+/// parent component may be a symlink or a `..` (mirroring
+/// `settings_applet_backends::refuse_symlinked_components`,
+/// which is private to that module), and the target itself
+/// must be missing or a plain regular file — a symlink,
+/// fifo, directory, or device is refused, never followed or
+/// blocked on. A missing file is created `0600` on unix; an
+/// existing file keeps its permissions. On unix the open
+/// also carries `O_NOFOLLOW|O_NONBLOCK`, so a target swapped
+/// for a link or fifo after the stat is refused at open
+/// instead of written through. Parent components are only
+/// stat-checked, not opened fd-relative (std has no
+/// `openat`), so a parent swapped mid-touch is the honest
+/// residual race.
+fn touch_activity_seam(path: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    if path.file_name().is_none() {
+        return Err(format!(
+            "{} does not name a file; refusing to touch it",
+            path.display()
+        ));
+    }
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+    if !parent.as_os_str().is_empty() {
+        let mut cur = std::path::PathBuf::new();
+        for comp in parent.components() {
+            if comp == std::path::Component::ParentDir {
+                return Err(format!(
+                    "{} contains a parent-directory component; refusing",
+                    parent.display()
+                ));
+            }
+            cur.push(comp.as_os_str());
+            match std::fs::symlink_metadata(&cur) {
+                Ok(md) => {
+                    if md.file_type().is_symlink() {
+                        return Err(format!("{} is a symlink; refusing", cur.display()));
+                    }
+                    if !md.is_dir() {
+                        return Err(format!("{} is not a directory; refusing", cur.display()));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!(
+                        "parent directory {} does not exist; refusing to create it",
+                        parent.display()
+                    ));
+                }
+                Err(e) => return Err(format!("could not stat {}: {e}", cur.display())),
+            }
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() {
+                return Err(format!(
+                    "{} is a symlink; refusing to write through it",
+                    path.display()
+                ));
+            }
+            if !md.is_file() {
+                return Err(format!(
+                    "{} is not a regular file; refusing",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("could not stat {}: {e}", path.display())),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        // O_NOFOLLOW|O_NONBLOCK, values platform-specific
+        // (Linux vs macOS/BSD), mirroring
+        // settings_applet_backends::read_bounded_regular.
+        #[cfg(target_os = "linux")]
+        const FLAGS: i32 = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(target_os = "linux"))]
+        const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+        opts.custom_flags(FLAGS);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    let md = file
+        .metadata()
+        .map_err(|e| format!("could not stat {}: {e}", path.display()))?;
+    if !md.is_file() {
+        return Err(format!(
+            "{} is not a regular file; refusing",
+            path.display()
+        ));
+    }
+    file.write_all(b"\n")
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
 }
 
 /// One-token label for a family decision (no spaces, so the
@@ -10697,6 +10866,10 @@ fn print_session_services_tick(report: &crabby_shell::session_services::SessionT
 /// settings file, so `CRABBY_SETTINGS_FILE` isolates the
 /// preferences, family usage record, and audit log together,
 /// and `XDG_CONFIG_HOME` is honoured for the config home.
+/// With `--touch-activity` this is the seam's producer
+/// instead: touch `--activity-file` (see
+/// `touch_activity_seam`), print one confirmation line, and
+/// exit without loading services or running any command.
 /// Honest limits: user activity is only the `--activity-file`
 /// mtime seam (no input events are read), the family
 /// date/hour use the fixed `--tz-offset-secs` (no DST or tz
@@ -10719,6 +10892,26 @@ fn session_services_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if parsed.touch_activity {
+        // Parse guarantees --activity-file is set; the
+        // fallback keeps the usage-error shape (exit 2)
+        // instead of panicking if that ever changes.
+        let Some(path) = parsed.activity_file.as_deref() else {
+            eprintln!("crabby-shell session-services: --touch-activity requires --activity-file");
+            eprintln!("{SESSION_SERVICES_USAGE}");
+            return 2;
+        };
+        return match touch_activity_seam(path) {
+            Ok(()) => {
+                println!("activity seam touched: {}", path.display());
+                0
+            }
+            Err(error) => {
+                eprintln!("crabby-shell session-services: {error}");
+                1
+            }
+        };
+    }
     let roots = crabby_shell::settings_applet_backends::default_roots();
     let on_ac = on_ac_from_sysfs(&parsed.power_root);
     let session_kind = parsed
@@ -12761,5 +12954,250 @@ mod layout_tests {
             .expect("profile apply row");
         assert!(row.label.contains("Evening"));
         assert!(row.desc.contains("Settings profile"));
+    }
+}
+
+#[cfg(test)]
+mod session_services_cli_tests {
+    use super::*;
+
+    fn ss_args(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    fn seam_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-shell-touch-activity-{}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn session_services_touch_activity_parse_ok() {
+        for args in [
+            ss_args(&["--touch-activity", "--activity-file", "/tmp/seam"]),
+            ss_args(&["--activity-file", "/tmp/seam", "--touch-activity"]),
+        ] {
+            let parsed = parse_session_services_args(&args).expect("producer args parse");
+            assert!(parsed.touch_activity);
+            assert_eq!(
+                parsed.activity_file.as_deref(),
+                Some(std::path::Path::new("/tmp/seam"))
+            );
+        }
+        // Loop mode is untouched: no producer flag, seam optional.
+        let parsed = parse_session_services_args(&ss_args(&["--once"])).expect("loop args parse");
+        assert!(!parsed.touch_activity);
+        assert!(parsed.activity_file.is_none());
+    }
+
+    #[test]
+    fn session_services_touch_activity_conflicts_with_loop_flags() {
+        let conflicts: &[&[&str]] = &[
+            &["--once"],
+            &["--max-ticks", "2"],
+            &["--wake-cap-secs", "5"],
+            &["--tz-offset-secs", "0"],
+            &["--lock-idle-secs", "0"],
+            &["--dry-run"],
+            &["--family-child", "kid"],
+            &["--power-root", "/tmp"],
+            &["--session-kind", "x11"],
+        ];
+        for conflict in conflicts {
+            let mut args = ss_args(&["--touch-activity", "--activity-file", "/tmp/seam"]);
+            args.extend(ss_args(conflict));
+            let err = parse_session_services_args(&args)
+                .err()
+                .unwrap_or_else(|| panic!("{conflict:?} must conflict with --touch-activity"));
+            assert!(
+                err.contains("--touch-activity conflicts with"),
+                "{conflict:?}: {err}"
+            );
+            assert!(err.contains(conflict[0]), "{conflict:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn session_services_touch_activity_requires_activity_file_and_no_repeat() {
+        let err = parse_session_services_args(&ss_args(&["--touch-activity"]))
+            .err()
+            .expect("missing --activity-file is an error");
+        assert!(err.contains("requires --activity-file"), "{err}");
+        let err = parse_session_services_args(&ss_args(&[
+            "--touch-activity",
+            "--touch-activity",
+            "--activity-file",
+            "/tmp/seam",
+        ]))
+        .err()
+        .expect("repeated --touch-activity is an error");
+        assert!(err.contains("given more than once"), "{err}");
+    }
+
+    #[test]
+    fn session_services_touch_creates_seam_0600_and_retouch_truncates() {
+        let dir = seam_dir("create");
+        let seam = dir.join("activity");
+        touch_activity_seam(&seam).expect("first touch creates the seam");
+        let md = std::fs::metadata(&seam).unwrap();
+        assert_eq!(md.len(), 1);
+        assert_eq!(std::fs::read(&seam).unwrap(), b"\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(md.permissions().mode() & 0o777, 0o600);
+        }
+        // Age the seam where coreutils touch allows it, so the
+        // retouch must visibly advance the mtime; elsewhere
+        // the truncate + mtime-not-going-backwards checks
+        // still pin the behavior without a slow sleep.
+        std::fs::write(&seam, b"older longer content").unwrap();
+        #[cfg(unix)]
+        let aged = Command::new("touch")
+            .args(["-d", "@1000000000"])
+            .arg(&seam)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        #[cfg(not(unix))]
+        let aged = false;
+        let before = std::fs::metadata(&seam).unwrap().modified().unwrap();
+        touch_activity_seam(&seam).expect("second touch succeeds");
+        let after_md = std::fs::metadata(&seam).unwrap();
+        assert_eq!(after_md.len(), 1, "retouch truncates to one byte");
+        assert!(
+            after_md.modified().unwrap() >= before,
+            "retouch must not move the mtime backwards"
+        );
+        if aged {
+            assert!(
+                after_md.modified().unwrap() > before,
+                "retouch advances an aged seam's mtime"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_services_touch_refuses_missing_parent() {
+        let dir = seam_dir("missing-parent");
+        let seam = dir.join("nope").join("activity");
+        let err = touch_activity_seam(&seam).expect_err("missing parent refused");
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(!dir.join("nope").exists(), "parent is never created");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_services_touch_refuses_directory_target() {
+        let dir = seam_dir("dir-target");
+        let target = dir.join("activity");
+        std::fs::create_dir(&target).unwrap();
+        let err = touch_activity_seam(&target).expect_err("directory target refused");
+        assert!(err.contains("not a regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_services_touch_refuses_symlink_target_and_victim_intact() {
+        let dir = seam_dir("symlink-target");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"victim content").unwrap();
+        let seam = dir.join("activity");
+        std::os::unix::fs::symlink(&victim, &seam).unwrap();
+        let err = touch_activity_seam(&seam).expect_err("symlink target refused");
+        assert!(err.contains("is a symlink"), "{err}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim content");
+        assert!(
+            std::fs::symlink_metadata(&seam)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself is left in place"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_services_touch_refuses_symlinked_parent() {
+        let dir = seam_dir("symlink-parent");
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let linked = dir.join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let err =
+            touch_activity_seam(&linked.join("activity")).expect_err("symlinked parent refused");
+        assert!(err.contains("is a symlink"), "{err}");
+        assert!(!real.join("activity").exists(), "nothing written through");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_services_touch_refuses_fifo_target() {
+        let dir = seam_dir("fifo-target");
+        let seam = dir.join("activity");
+        let status = Command::new("mkfifo").arg(&seam).status();
+        match status {
+            Ok(status) if status.success() => {}
+            _ => {
+                // No mkfifo on this host; the directory and
+                // symlink cases already pin non-regular refusal.
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        }
+        let err = touch_activity_seam(&seam).expect_err("fifo target refused");
+        assert!(err.contains("not a regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_services_touch_cli_exit_codes() {
+        let dir = seam_dir("cli");
+        let seam = dir.join("activity");
+        let seam_arg = seam.to_string_lossy().into_owned();
+        assert_eq!(
+            session_services_cli(&ss_args(&[
+                "--touch-activity",
+                "--activity-file",
+                &seam_arg,
+            ])),
+            0,
+            "successful touch exits 0"
+        );
+        assert!(seam.is_file());
+        assert_eq!(
+            session_services_cli(&ss_args(&["--touch-activity"])),
+            2,
+            "usage error exits 2"
+        );
+        assert_eq!(
+            session_services_cli(&ss_args(&[
+                "--touch-activity",
+                "--activity-file",
+                &seam_arg,
+                "--dry-run",
+            ])),
+            2,
+            "conflicting flags exit 2"
+        );
+        let missing_parent = dir.join("nope").join("activity");
+        assert_eq!(
+            session_services_cli(&ss_args(&[
+                "--touch-activity",
+                "--activity-file",
+                &missing_parent.to_string_lossy(),
+            ])),
+            1,
+            "touch refusal exits 1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
