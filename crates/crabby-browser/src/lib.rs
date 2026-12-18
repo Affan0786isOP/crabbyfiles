@@ -74,8 +74,8 @@ pub mod url;
 pub mod webfonts;
 
 pub use agent::{
-    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    TabView,
+    redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
+    AuditEntry as AgentAuditEntry, BrowserHealth, TabView, MAX_AUDIT_ENTRIES,
 };
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
@@ -83,7 +83,7 @@ pub use autofill::{
 };
 pub use downloads::{
     decide as decide_download, downloads_dir, is_executable_name, parse_content_disposition,
-    save_download, unique_path, DownloadReason, NavigationDisposition,
+    save_download, unique_path, DownloadReason, NavigationDisposition, MAX_SAVE_BYTES,
 };
 pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, cookie_count, decode_entities,

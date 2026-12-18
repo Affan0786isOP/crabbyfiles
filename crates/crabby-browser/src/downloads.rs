@@ -199,10 +199,14 @@ pub fn decide(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    // Multiple Content-Disposition headers: an attachment in
+    // any of them wins (a first inline header must not mask a
+    // later attachment, or vice versa by header order games).
     let disposition = headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-disposition"))
-        .map(|(_, value)| parse_content_disposition(value));
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-disposition"))
+        .map(|(_, value)| parse_content_disposition(value))
+        .reduce(|acc, next| if acc.0 { acc } else { next });
     if let Some((true, suggested)) = &disposition {
         let filename = suggested
             .as_deref()
@@ -279,28 +283,32 @@ fn ensure_extension(filename: String, mime: &str) -> String {
 pub fn is_executable_name(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
     let ext = lower.rsplit('.').next().unwrap_or("");
-    matches!(
+    if matches!(
         ext,
-        "exe"
-            | "msi"
-            | "bat"
-            | "cmd"
-            | "com"
-            | "scr"
-            | "ps1"
-            | "vbs"
-            | "js"
-            | "jar"
-            | "app"
-            | "dmg"
-            | "pkg"
-            | "deb"
-            | "rpm"
-            | "sh"
-            | "run"
-            | "bin"
-    )
+        "exe" | "msi" | "bat" | "cmd" | "com" | "scr" | "ps1" | "psm1" | "vbs" | "vbe"
+            | "js" | "jse" | "wsf" | "wsh" | "hta" | "cpl" | "msc" | "reg" | "lnk" | "url"
+            | "scf" | "pif" | "gadget" | "jar" | "app" | "dmg" | "pkg" | "deb" | "rpm"
+            | "sh" | "bash" | "zsh" | "run" | "bin" | "elf" | "so" | "dll" | "sys" | "ocx"
+            | "inf" | "ins" | "isp" | "lib" | "mde" | "msp" | "nsh" | "sct" | "shb"
+            | "vb" | "vxd" | "wsc" | "workflow" | "action" | "command" | "terminal"
+    ) {
+        return true;
+    }
+    // Double-extension spoof (invoice.pdf.exe handled above;
+    // invoice.exe.pdf is not executable but is dressed to look
+    // like one kind while reading as another): warn when an
+    // executable extension hides mid-name before a document one.
+    let parts: Vec<&str> = lower.split('.').collect();
+    parts.len() > 2
+        && parts[1..parts.len() - 1]
+            .iter()
+            .any(|p| matches!(*p, "exe" | "scr" | "bat" | "cmd" | "ps1" | "vbs" | "jar" | "msi" | "hta" | "lnk"))
 }
+
+/// Hard cap enforced at save time as defense in depth: callers
+/// cap fetches at 32 MiB, and the writer refuses more rather
+/// than filling the disk if a caller forgets.
+pub const MAX_SAVE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The user's downloads directory: `$HOME/Downloads` (created
 /// by [`save_download`] when missing), falling back to the
@@ -348,6 +356,12 @@ pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
 /// fsync + rename, collision-free final name). Returns the
 /// final path. On failure the `.part` file is removed.
 pub fn save_download(dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    if bytes.len() > MAX_SAVE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "download exceeds the 32 MiB save limit; nothing was saved",
+        ));
+    }
     std::fs::create_dir_all(dir)?;
     let clean = sanitize_filename(filename);
     // No-clobber: the .part file is created with create_new
@@ -579,6 +593,28 @@ mod tests {
         let saved = save_download(&dir, "../../evil.sh", b"data").unwrap();
         assert_eq!(saved.parent().unwrap(), dir.as_path());
         assert!(!saved.file_name().unwrap().to_string_lossy().contains('/'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap2_download_safety() {
+        assert!(is_executable_name("setup.hta"));
+        assert!(is_executable_name("shortcut.lnk"));
+        assert!(is_executable_name("invoice.exe.pdf"));
+        assert!(!is_executable_name("invoice.pdf"));
+        // Later attachment header wins over earlier inline.
+        let h = headers(&[
+            ("content-disposition", "inline"),
+            ("content-disposition", "attachment; filename=\"a.zip\""),
+        ]);
+        assert!(matches!(decide("https://x.example/", "text/html", &h, None),
+            NavigationDisposition::Download { filename, .. } if filename == "a.zip"));
+        // Oversize save refused, nothing written.
+        let dir = std::env::temp_dir().join(format!("crabby-browser-oversize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let big = vec![0u8; MAX_SAVE_BYTES + 1];
+        assert!(save_download(&dir, "big.bin", &big).is_err());
+        assert!(!dir.join("big.bin").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
