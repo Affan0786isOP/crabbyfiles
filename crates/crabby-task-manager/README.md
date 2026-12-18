@@ -26,7 +26,11 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
 - **Memory / swap** — used vs total (MemAvailable-based), history
   graph, cache size.
 - **System** — load (1/5/15), uptime, process and thread counts.
-- **Processes** — name + command line, PID, user, state, CPU %
+- **Processes** — name + command line (credential-shaped
+  argv values like `--token=…` are masked `•••` before
+  display, search, export or agent reads; a secret passed
+  positionally with no recognisable key name still shows —
+  masking is a heuristic, not a proof), PID, user, state, CPU %
   (per-core: 100% is one fully busy core), RSS memory, thread count
   and total CPU time. CPU/memory cells get a heat tint. Updates every
   second; sorting is stable so rows don't jitter.
@@ -101,7 +105,9 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
 - **Export** writes CSV + JSON process snapshots, never
   overwriting an earlier snapshot (`-2`, `-3`, … siblings);
   `--export-csv <path>` / `--export-json <path>` do the same
-  headlessly and refuse an existing path.
+  headlessly and refuse an existing path. Export files are
+  owner-only (`0600`) on Unix and carry the same redacted
+  command lines as the display.
 - **i18n**: tabs, actions, confirmations, column headers,
   search prompts, startup enable/disable and short status
   labels in English, French, German and Spanish from the
@@ -109,6 +115,42 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
   `CRABBY_TM_LOCALE` overrides). Longer status sentences and
   OS error text remain English — a documented limit, not
   faked.
+
+## Leap-4 hardening (shared/security vertical)
+
+- **Bounded, race-safe reads everywhere.** `/proc` system and
+  per-process files, `/etc/passwd`, prefs, history and startup
+  entries are read through one capped funnel (`src/bounded.rs`):
+  `O_NONBLOCK` open + `fstat` on the opened handle, so a FIFO
+  or device swapped in at a checked path cannot hang the
+  sampler or a state load, and growth past the cap is refused,
+  never truncated-and-parsed. Symlinks are followed for the
+  user's own config/startup files (dotfiles are legitimate);
+  atomic writers replace a destination symlink itself.
+- **Enumeration and aggregate caps.** One `/proc` scan keeps at
+  most 16,384 processes / 65,536 directory items and reads at
+  most 64 MiB in aggregate (past that, rows list from `stat`
+  alone); fd counts saturate at 65,536; names/users/cmdlines
+  truncate with a visible `…`. Parsers cap lines/rows/fields
+  and saturate hostile counters instead of overflow-panicking
+  (deterministic mutation sweep in the tests).
+- **PID-reuse identity.** Linux rows carry the process start
+  time (`/proc/<pid>/stat` field 22). CPU deltas key on
+  (pid, start), GUI confirmations capture the identity when
+  armed, and kill/suspend/priority/end-tree re-verify
+  pid+name+start immediately before signalling — a reused pid
+  is refused, never signalled. The check-then-signal window is
+  narrowed, not eliminated (no pidfd). Windows/macOS samplers
+  do not map start time yet (`0` = unknown), so only the
+  pid+name check applies there.
+- **Agent bounds.** Audit is a 512-entry ring with a dropped
+  count; agent query/`expected_name` inputs cap at 256 chars;
+  cmdline/Exec values are redacted at the agent boundary and
+  cmdline search matches only the redacted form, so the grant
+  is not a credential oracle.
+- **State files.** Prefs/history loads use the same race-safe
+  capped read; corrupt/oversized/foreign files are still
+  refused and never overwritten, saves stay atomic `0600`.
 
 ## Run
 
@@ -211,6 +253,8 @@ DEFLATE) is in the crate — no image dependencies.
   ancestor chain, findings CSV. Pure snapshot analysis.
 - `src/main.rs` — the window: Light/Dark/Glass themes from the `ui`
   crate, KPI cards, process table, input.
+- `src/bounded.rs` — Leap-4 bounded-input funnel: race-safe
+  capped reads, truncation, cmdline credential redaction.
 
 ## Agent API
 
@@ -224,7 +268,8 @@ separate `can_kill` grant plus explicit confirmation on
 every call and an exact pid+name match against the latest
 snapshot (re-sampled first on a live facade); PID 0/1,
 kernel threads and the task manager itself are refused.
-`health` (threshold findings), `process_tree` (subtree
+Audit is a bounded ring (512, drops counted) and agent
+string inputs are capped. `health` (threshold findings), `process_tree` (subtree
 rollup + ancestors), `resource_summary` (network/disk
 rates, unmeasured = null), `usage_history` (recorded
 per-app usage, names only) and `history_series` (recorded
