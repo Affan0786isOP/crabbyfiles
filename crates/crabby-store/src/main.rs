@@ -2415,6 +2415,13 @@ impl App {
             // Real artifact on disk? Remove exactly that version
             // directory and drop the persisted record. Preview
             // state has no artifact and stays labeled as such.
+            // Leap-17: journal the uninstall before any byte
+            // moves, so a crash mid-removal is recoverable
+            // (--recover-uninstalls). Preview state (no real
+            // artifact) journals nothing.
+            let journaled = version.as_ref().is_some_and(|v| {
+                begin_uninstall_for_installed(&self.home, app_id, v, now_unix()).is_ok()
+            });
             let removed = version
                 .as_ref()
                 .map(|v| uninstall_artifact(&self.home.join("install"), app_id, v));
@@ -2422,12 +2429,22 @@ impl App {
                 Some(Ok(true)) => {
                     self.state.record_uninstall_at(app_id, now_unix());
                     self.persist();
+                    if journaled {
+                        if let Some(v) = &version {
+                            let _ = commit_uninstall(&self.home, app_id, v);
+                        }
+                    }
                     self.status = format!("Uninstalled {name} (verified artifact removed)");
                 }
                 Some(Ok(false)) | None => {
                     if self.state.installed.contains_key(app_id) {
                         self.state.record_uninstall_at(app_id, now_unix());
                         self.persist();
+                        if journaled {
+                            if let Some(v) = &version {
+                                let _ = commit_uninstall(&self.home, app_id, v);
+                            }
+                        }
                         self.status =
                             format!("Uninstalled {name} (record removed; no artifact was on disk)");
                     } else {
@@ -4226,6 +4243,12 @@ Usage:
                journal after an interrupted install: roll forward
                when the artifact verifies, roll back when it does
                not, refuse on a malformed journal or third version)
+  crabby-store --recover-uninstalls [--home <dir>]
+               (Leap-17: reconcile a pending uninstall-transaction
+               journal after an interrupted uninstall: keep the
+               install when removal never started, finish removal
+               when it partially happened, refuse on tampered
+               bytes, a malformed journal or a third version)
   crabby-store --audit-library [--home <dir>] [--reclaim]
                [--manifest-file <signed manifest> --pubkey <64 hex>]
                (re-hash installed/staged artifacts, classify vs
@@ -5152,6 +5175,21 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--recover-uninstalls") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let (report, _state) = recover_uninstalls(&home, now)?;
+            println!("uninstall recovery: {}", report.summary());
+            if matches!(report.outcome, UninstallRecoveryOutcome::Refused(_)) {
+                return Err(report.summary());
+            }
+            return Ok(());
+        }
         if has("--audit-library") {
             let home = arg_value(args, "--home")
                 .map(std::path::PathBuf::from)
@@ -5656,6 +5694,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--apply-delta",
         "--audit-library",
         "--recover-installs",
+        "--recover-uninstalls",
         "--history",
         "--plan-updates",
         "--resolve-install",

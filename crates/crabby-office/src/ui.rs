@@ -3789,9 +3789,12 @@ fn draw_sheets(
             // Covered cells take the anchor's fill so the merged
             // span reads as one cell; borders/text are drawn in
             // the merge pass below.
+            // Effective format: own format overlaid with any
+            // matching conditional-format rule (Leap-17), so
+            // rules paint live as values change.
             let fmt = match merge {
-                Some((anchor, _)) => app.sheet.format(anchor),
-                None => app.sheet.format(addr),
+                Some((anchor, _)) => app.sheet.effective_format(anchor),
+                None => app.sheet.effective_format(addr),
             };
             let value = app.sheet.value(addr);
             if let Some(fill) = fmt.fill {

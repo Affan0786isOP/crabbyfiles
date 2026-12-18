@@ -145,8 +145,10 @@ pub use state::{
     JournalEntry, JournalKind, StoreState, MAX_JOURNAL_ENTRIES, STATE_FILE,
 };
 pub use txn::{
-    begin_install, commit_install, pending_txn, recover_installs, txn_path, InstallTxn,
-    RecoveryOutcome, RecoveryReport, TXN_FILE,
+    begin_install, begin_uninstall, begin_uninstall_for_installed, commit_install,
+    commit_uninstall, pending_txn, pending_uninstall_txn, recover_installs, recover_uninstalls,
+    txn_path, uninstall_txn_path, InstallTxn, RecoveryOutcome, RecoveryReport,
+    UninstallRecoveryOutcome, UninstallRecoveryReport, UninstallTxn, TXN_FILE, UNINSTALL_TXN_FILE,
 };
 pub use update_plan::{
     assess_migration, build_update_plan, channel_switch_report, compare_versions, downgrade_guard,

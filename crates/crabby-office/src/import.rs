@@ -36,7 +36,10 @@ use std::path::Path;
 
 use crabby_core::archive::{list_zip, read_zip_entry, ArchiveError, ZipEntry};
 
-use crate::sheet::{format_number, AutoFilter, Cell, CellAddr, CellFormat, NumFmt, Sheet};
+use crate::sheet::{
+    format_number, AutoFilter, Cell, CellAddr, CellFormat, CondOp, CondRule, CondRuleKind,
+    CondStyle, CondTextOp, NumFmt, Sheet,
+};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, Slide, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{
     Align, Block, CharStyle, Document, ListKind, ParaStyle, Paragraph, Run, Table,
@@ -1660,6 +1663,9 @@ struct XlsxStyles {
     /// cellXfs entries resolved to Crabby cell formats, plus a
     /// flag for date/time number formats (serial conversion).
     formats: Vec<(CellFormat, bool)>,
+    /// Differential formats (`<dxfs>`) for conditional-format
+    /// rules (Leap-17).
+    dxfs: Vec<CondStyle>,
 }
 
 fn builtin_num_fmt(id: i64) -> (NumFmt, bool) {
@@ -1726,6 +1732,7 @@ fn custom_num_fmt(code: &str) -> (NumFmt, bool) {
 fn xlsx_styles(pkg: &Package) -> Result<XlsxStyles> {
     let mut out = XlsxStyles {
         formats: Vec::new(),
+        dxfs: Vec::new(),
     };
     let Some(root) = pkg.xml("xl/styles.xml")? else {
         return Ok(out);
@@ -1794,6 +1801,35 @@ fn xlsx_styles(pkg: &Package) -> Result<XlsxStyles> {
                 },
                 is_date,
             ));
+        }
+    }
+    // Differential formats for conditional formatting. In a
+    // dxf the rendering fill colour is patternFill/bgColor
+    // (Excel quirk); fgColor is accepted as a fallback.
+    if let Some(dxfs) = root.child("dxfs") {
+        for dxf in dxfs.children_named("dxf") {
+            let font = dxf.child("font");
+            let bold = font.and_then(|f| f.child("b")).map(|b| on_off(Some(b)));
+            let italic = font.and_then(|f| f.child("i")).map(|i| on_off(Some(i)));
+            let ink = font
+                .and_then(|f| f.child("color"))
+                .and_then(|c| c.attr("rgb"))
+                .and_then(parse_color);
+            let fill = dxf
+                .child("fill")
+                .and_then(|f| f.child("patternFill"))
+                .and_then(|pf| pf.child("bgColor").or_else(|| pf.child("fgColor")))
+                .and_then(|c| c.attr("rgb"))
+                .and_then(parse_color);
+            out.dxfs.push(CondStyle {
+                fill,
+                ink,
+                bold,
+                italic,
+            });
+            if out.dxfs.len() > 4096 {
+                break;
+            }
         }
     }
     Ok(out)
@@ -2109,10 +2145,6 @@ fn xlsx_sheet(
     total_cells: &mut usize,
 ) -> Result<Sheet> {
     for (local, label) in [
-        (
-            "conditionalFormatting",
-            "conditional formatting not imported",
-        ),
         ("dataValidations", "data validation not imported"),
         ("hyperlinks", "cell hyperlinks not imported (values kept)"),
         ("drawing", "drawings/charts on sheets not imported"),
@@ -2402,6 +2434,134 @@ fn xlsx_sheet(
                 w.push("some AutoFilter criteria (custom/top-10/dynamic) were not imported");
             }
             sheet.set_filter(filter);
+        }
+    }
+    // Conditional formatting (Leap-17): cellIs, containsText
+    // family, top10, duplicate/unique, blanks/errors and
+    // expression rules import for real with their dxf style;
+    // colour scales, data bars, icon sets, time-period and
+    // above-average rules are reported, never faked.
+    {
+        let mut unsupported = false;
+        for cf in root.children_named("conditionalFormatting") {
+            let Some(sqref) = cf.attr("sqref") else {
+                unsupported = true;
+                continue;
+            };
+            // sqref is a space-separated list of ranges.
+            let ranges: Vec<(CellAddr, CellAddr)> = sqref
+                .split_whitespace()
+                .filter_map(|part| {
+                    let part = part.trim_matches('\'');
+                    match part.split_once(':') {
+                        Some((a, b)) => Some((CellAddr::parse(a)?, CellAddr::parse(b)?)),
+                        None => CellAddr::parse(part).map(|a| (a, a)),
+                    }
+                })
+                .collect();
+            if ranges.is_empty() {
+                unsupported = true;
+                continue;
+            }
+            for rule_el in cf.children_named("cfRule") {
+                let formulas: Vec<String> = rule_el
+                    .children_named("formula")
+                    .map(|f| f.text_all().trim().to_string())
+                    .collect();
+                let operator = rule_el.attr("operator").unwrap_or("");
+                let kind = match rule_el.attr("type").unwrap_or("") {
+                    "cellIs" => CondOp::from_xlsx_name(operator).and_then(|op| {
+                        let first = formulas.first()?;
+                        if let Ok(value) = first.parse::<f64>() {
+                            Some(CondRuleKind::CellIs {
+                                op,
+                                value,
+                                value2: formulas.get(1).and_then(|v| v.parse::<f64>().ok()),
+                            })
+                        } else if matches!(op, CondOp::Equal | CondOp::NotEqual)
+                            && first.starts_with('"')
+                            && first.ends_with('"')
+                            && first.len() >= 2
+                        {
+                            Some(CondRuleKind::Text {
+                                op: if op == CondOp::Equal {
+                                    CondTextOp::Equal
+                                } else {
+                                    CondTextOp::NotEqual
+                                },
+                                needle: first[1..first.len() - 1].replace("\"\"", "\""),
+                            })
+                        } else {
+                            None
+                        }
+                    }),
+                    "containsText" => {
+                        let op = match operator {
+                            "containsText" => Some(CondTextOp::Contains),
+                            "notContainsText" => Some(CondTextOp::NotContains),
+                            "beginsWith" => Some(CondTextOp::BeginsWith),
+                            "endsWith" => Some(CondTextOp::EndsWith),
+                            _ => None,
+                        };
+                        op.zip(rule_el.attr("text"))
+                            .map(|(op, needle)| CondRuleKind::Text {
+                                op,
+                                needle: needle.to_string(),
+                            })
+                    }
+                    "top10" => attr_i64(rule_el, "rank").filter(|r| *r > 0).map(|rank| {
+                        CondRuleKind::TopBottom {
+                            top: rule_el.attr("bottom") != Some("1"),
+                            count: rank as u32,
+                            percent: rule_el.attr("percent") == Some("1"),
+                        }
+                    }),
+                    "duplicateValues" => Some(CondRuleKind::Duplicate { unique: false }),
+                    "uniqueValues" => Some(CondRuleKind::Duplicate { unique: true }),
+                    "containsBlanks" => Some(CondRuleKind::Blanks { blank: true }),
+                    "notContainsBlanks" => Some(CondRuleKind::Blanks { blank: false }),
+                    "containsErrors" => Some(CondRuleKind::Errors { error: true }),
+                    "notContainsErrors" => Some(CondRuleKind::Errors { error: false }),
+                    "expression" => formulas
+                        .first()
+                        .filter(|f| !f.is_empty())
+                        .map(|f| CondRuleKind::Formula { formula: f.clone() }),
+                    _ => None,
+                };
+                let style = attr_i64(rule_el, "dxfId")
+                    .and_then(|i| styles.dxfs.get(i as usize).copied())
+                    .unwrap_or_default();
+                let Some(kind) = kind else {
+                    unsupported = true;
+                    continue;
+                };
+                if style.is_empty() {
+                    unsupported = true;
+                    continue;
+                }
+                let priority = attr_i64(rule_el, "priority")
+                    .filter(|p| *p > 0)
+                    .map(|p| p as u32)
+                    .unwrap_or(0);
+                let stop_if_true = rule_el.attr("stopIfTrue") == Some("1");
+                for (lo, hi) in &ranges {
+                    if !sheet.add_cond_rule(CondRule {
+                        lo: *lo,
+                        hi: *hi,
+                        kind: kind.clone(),
+                        style,
+                        priority,
+                        stop_if_true,
+                    }) {
+                        unsupported = true;
+                    }
+                }
+            }
+        }
+        if unsupported {
+            w.push(
+                "some conditional formatting rules (colour scale/data bar/icon set/time period/above average, or unusable style) were not imported",
+            );
         }
     }
     sheet.recalc();

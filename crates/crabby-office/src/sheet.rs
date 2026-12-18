@@ -729,6 +729,197 @@ impl AutoFilter {
     }
 }
 
+/// Differential style a conditional-format rule applies when
+/// it matches (Leap-17): the subset of a cell format Excel's
+/// `<dxf>` carries that this model renders. `None` leaves the
+/// cell's own formatting for that property.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CondStyle {
+    pub fill: Option<u32>,
+    pub ink: Option<u32>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+}
+
+impl CondStyle {
+    pub fn is_empty(&self) -> bool {
+        self.fill.is_none() && self.ink.is_none() && self.bold.is_none() && self.italic.is_none()
+    }
+    /// Overlay `other` (a lower-precedence rule) under `self`:
+    /// properties `self` leaves unset take `other`'s values.
+    fn over(self, other: CondStyle) -> CondStyle {
+        CondStyle {
+            fill: self.fill.or(other.fill),
+            ink: self.ink.or(other.ink),
+            bold: self.bold.or(other.bold),
+            italic: self.italic.or(other.italic),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CondOp {
+    GreaterThan,
+    GreaterThanOrEqual,
+    LessThan,
+    LessThanOrEqual,
+    Equal,
+    NotEqual,
+    Between,
+    NotBetween,
+}
+
+impl CondOp {
+    pub fn xlsx_name(self) -> &'static str {
+        match self {
+            CondOp::GreaterThan => "greaterThan",
+            CondOp::GreaterThanOrEqual => "greaterThanOrEqual",
+            CondOp::LessThan => "lessThan",
+            CondOp::LessThanOrEqual => "lessThanOrEqual",
+            CondOp::Equal => "equal",
+            CondOp::NotEqual => "notEqual",
+            CondOp::Between => "between",
+            CondOp::NotBetween => "notBetween",
+        }
+    }
+    pub fn from_xlsx_name(s: &str) -> Option<Self> {
+        Some(match s {
+            "greaterThan" => CondOp::GreaterThan,
+            "greaterThanOrEqual" => CondOp::GreaterThanOrEqual,
+            "lessThan" => CondOp::LessThan,
+            "lessThanOrEqual" => CondOp::LessThanOrEqual,
+            "equal" => CondOp::Equal,
+            "notEqual" => CondOp::NotEqual,
+            "between" => CondOp::Between,
+            "notBetween" => CondOp::NotBetween,
+            _ => return None,
+        })
+    }
+    fn test(self, v: f64, a: f64, b: Option<f64>) -> bool {
+        match self {
+            CondOp::GreaterThan => v > a,
+            CondOp::GreaterThanOrEqual => v >= a,
+            CondOp::LessThan => v < a,
+            CondOp::LessThanOrEqual => v <= a,
+            CondOp::Equal => v == a,
+            CondOp::NotEqual => v != a,
+            CondOp::Between => b.is_some_and(|b| v >= a.min(b) && v <= a.max(b)),
+            CondOp::NotBetween => b.is_some_and(|b| v < a.min(b) || v > a.max(b)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CondTextOp {
+    Contains,
+    NotContains,
+    BeginsWith,
+    EndsWith,
+    Equal,
+    NotEqual,
+}
+
+impl CondTextOp {
+    pub fn xlsx_name(self) -> &'static str {
+        match self {
+            CondTextOp::Contains => "containsText",
+            CondTextOp::NotContains => "notContainsText",
+            CondTextOp::BeginsWith => "beginsWith",
+            CondTextOp::EndsWith => "endsWith",
+            CondTextOp::Equal => "equal",
+            CondTextOp::NotEqual => "notEqual",
+        }
+    }
+    fn test(self, haystack: &str, needle: &str) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        let h = haystack.to_lowercase();
+        let n = needle.to_lowercase();
+        match self {
+            CondTextOp::Contains => h.contains(&n),
+            CondTextOp::NotContains => !h.contains(&n),
+            CondTextOp::BeginsWith => h.starts_with(&n),
+            CondTextOp::EndsWith => h.ends_with(&n),
+            CondTextOp::Equal => h == n,
+            CondTextOp::NotEqual => h != n,
+        }
+    }
+}
+
+/// What a conditional-format rule tests. Colour scales, data
+/// bars and icon sets are not modelled (import reports them,
+/// never fakes them); every kind here evaluates for real.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CondRuleKind {
+    /// Numeric comparison (Excel `cellIs`); text/blank/error
+    /// cells never match. `value2` is the second bound for
+    /// between/notBetween.
+    CellIs {
+        op: CondOp,
+        value: f64,
+        value2: Option<f64>,
+    },
+    /// Case-insensitive text test on the display value
+    /// (Excel `containsText` family).
+    Text { op: CondTextOp, needle: String },
+    /// Top/bottom N numeric values in the range (ties at the
+    /// threshold all match, as in Excel); `percent` reads
+    /// `count` as a percentage of the numeric cells.
+    TopBottom {
+        top: bool,
+        count: u32,
+        percent: bool,
+    },
+    /// Duplicate (or, with `unique`, unique) non-blank display
+    /// values within the range, case-insensitive.
+    Duplicate { unique: bool },
+    /// Blank (or non-blank) cells.
+    Blanks { blank: bool },
+    /// Error (or non-error) cells.
+    Errors { error: bool },
+    /// Formula expression as typed for the range's top-left
+    /// cell (no leading `=`); relative refs translate per
+    /// cell, `$`-anchored axes stay, exactly like copy/paste.
+    /// Truthy result matches; an error result never matches.
+    Formula { formula: String },
+}
+
+/// One conditional-format rule over a range. Lower `priority`
+/// wins per style property; a matching `stop_if_true` rule
+/// ends evaluation for the cell (Excel semantics).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CondRule {
+    pub lo: CellAddr,
+    pub hi: CellAddr,
+    pub kind: CondRuleKind,
+    pub style: CondStyle,
+    pub priority: u32,
+    pub stop_if_true: bool,
+}
+
+impl CondRule {
+    pub fn reference(&self) -> String {
+        if self.lo == self.hi {
+            self.lo.name()
+        } else {
+            format!("{}:{}", self.lo.name(), self.hi.name())
+        }
+    }
+    pub fn contains(&self, addr: CellAddr) -> bool {
+        addr.col >= self.lo.col
+            && addr.col <= self.hi.col
+            && addr.row >= self.lo.row
+            && addr.row <= self.hi.row
+    }
+}
+
+/// Most conditional-format rules one sheet carries.
+pub const MAX_COND_RULES: usize = 1024;
+/// Largest rule range (cells) evaluation will scan for
+/// top/bottom and duplicate tests.
+pub const MAX_COND_RANGE_CELLS: u64 = 1_000_000;
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
@@ -744,6 +935,9 @@ pub struct Sheet {
     /// Frozen panes: (columns, rows) pinned at top-left.
     pub freeze: (u32, u32),
     pub filter: Option<AutoFilter>,
+    /// Conditional-format rules (Leap-17), kept sorted by
+    /// priority (lower wins).
+    pub cond_rules: Vec<CondRule>,
     pub selected: CellAddr,
     pub dirty: bool,
     cache: HashMap<CellAddr, CellValue>,
@@ -767,6 +961,7 @@ impl Sheet {
             names: BTreeMap::new(),
             freeze: (0, 0),
             filter: None,
+            cond_rules: Vec::new(),
             selected: CellAddr::new(0, 0),
             dirty: false,
             cache: HashMap::new(),
@@ -963,6 +1158,242 @@ impl Sheet {
             .filter(|r| !self.row_hidden(*r))
             .count();
         (visible, total)
+    }
+    /// Add a conditional-format rule. The range is normalized;
+    /// rules past [`MAX_COND_RULES`], ranges past
+    /// [`MAX_COND_RANGE_CELLS`], and empty styles are refused.
+    /// A priority of 0 means "next free priority" (appended
+    /// after every existing rule, as Excel assigns).
+    pub fn add_cond_rule(&mut self, mut rule: CondRule) -> bool {
+        let (lo, hi) = (
+            CellAddr::new(rule.lo.col.min(rule.hi.col), rule.lo.row.min(rule.hi.row)),
+            CellAddr::new(rule.lo.col.max(rule.hi.col), rule.lo.row.max(rule.hi.row)),
+        );
+        rule.lo = lo;
+        rule.hi = hi;
+        let cells = u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1);
+        if self.cond_rules.len() >= MAX_COND_RULES
+            || cells > MAX_COND_RANGE_CELLS
+            || rule.style.is_empty()
+        {
+            return false;
+        }
+        match &rule.kind {
+            CondRuleKind::CellIs { op, value, value2 } => {
+                if !value.is_finite()
+                    || matches!(op, CondOp::Between | CondOp::NotBetween)
+                        != value2.is_some_and(|v| v.is_finite())
+                {
+                    return false;
+                }
+            }
+            CondRuleKind::Text { needle, .. } => {
+                if needle.is_empty() || needle.chars().count() > 1024 {
+                    return false;
+                }
+            }
+            CondRuleKind::TopBottom { count, percent, .. } => {
+                if *count == 0 || (*percent && *count > 100) {
+                    return false;
+                }
+            }
+            CondRuleKind::Formula { formula } => {
+                if formula.trim().is_empty() || formula.len() > 8192 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        if rule.priority == 0 {
+            rule.priority = self
+                .cond_rules
+                .iter()
+                .map(|r| r.priority)
+                .max()
+                .unwrap_or(0)
+                + 1;
+        }
+        self.cond_rules.push(rule);
+        self.cond_rules.sort_by_key(|r| r.priority);
+        self.dirty = true;
+        true
+    }
+    pub fn clear_cond_rules(&mut self) -> usize {
+        let n = self.cond_rules.len();
+        if n > 0 {
+            self.cond_rules.clear();
+            self.dirty = true;
+        }
+        n
+    }
+    /// Remove rules fully inside `lo..=hi` (Excel's "clear
+    /// rules from selected cells" for whole-rule ranges).
+    pub fn remove_cond_rules_in(&mut self, lo: CellAddr, hi: CellAddr) -> usize {
+        let before = self.cond_rules.len();
+        self.cond_rules.retain(|r| {
+            !(r.lo.col >= lo.col && r.hi.col <= hi.col && r.lo.row >= lo.row && r.hi.row <= hi.row)
+        });
+        let removed = before - self.cond_rules.len();
+        if removed > 0 {
+            self.dirty = true;
+        }
+        removed
+    }
+    fn cond_numeric_values(&self, rule: &CondRule) -> Vec<f64> {
+        let mut out = Vec::new();
+        for row in rule.lo.row..=rule.hi.row {
+            for col in rule.lo.col..=rule.hi.col {
+                if let CellValue::Number(n) = self.value(CellAddr::new(col, row)) {
+                    if n.is_finite() {
+                        out.push(n);
+                    }
+                }
+            }
+        }
+        out
+    }
+    /// Does `rule` match the cell at `addr` (which must lie in
+    /// the rule's range)? Evaluates against current values.
+    pub fn cond_rule_matches(&self, rule: &CondRule, addr: CellAddr) -> bool {
+        if !rule.contains(addr) {
+            return false;
+        }
+        let value = self.value(addr);
+        match &rule.kind {
+            CondRuleKind::CellIs {
+                op,
+                value: a,
+                value2,
+            } => match value {
+                CellValue::Number(n) => op.test(n, *a, *value2),
+                _ => false,
+            },
+            CondRuleKind::Text { op, needle } => {
+                let text = value.display();
+                !text.is_empty() && op.test(&text, needle)
+            }
+            CondRuleKind::TopBottom {
+                top,
+                count,
+                percent,
+            } => {
+                let CellValue::Number(n) = value else {
+                    return false;
+                };
+                let mut values = self.cond_numeric_values(rule);
+                if values.is_empty() {
+                    return false;
+                }
+                let want = if *percent {
+                    // Excel: ceil(percent of numeric cells),
+                    // at least one.
+                    ((u64::from(*count) * values.len() as u64).div_ceil(100)).max(1) as usize
+                } else {
+                    *count as usize
+                }
+                .min(values.len());
+                values.sort_by(|a, b| {
+                    if *top {
+                        b.partial_cmp(a)
+                    } else {
+                        a.partial_cmp(b)
+                    }
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let threshold = values[want - 1];
+                if *top {
+                    n >= threshold
+                } else {
+                    n <= threshold
+                }
+            }
+            CondRuleKind::Duplicate { unique } => {
+                let text = value.display();
+                if text.is_empty() {
+                    return false;
+                }
+                let mut seen = 0usize;
+                for row in rule.lo.row..=rule.hi.row {
+                    for col in rule.lo.col..=rule.hi.col {
+                        if self
+                            .value(CellAddr::new(col, row))
+                            .display()
+                            .eq_ignore_ascii_case(&text)
+                        {
+                            seen += 1;
+                            if seen > 1 {
+                                break;
+                            }
+                        }
+                    }
+                    if seen > 1 {
+                        break;
+                    }
+                }
+                if *unique {
+                    seen == 1
+                } else {
+                    seen > 1
+                }
+            }
+            CondRuleKind::Blanks { blank } => (value == CellValue::Empty) == *blank,
+            CondRuleKind::Errors { error } => matches!(value, CellValue::Error(_)) == *error,
+            CondRuleKind::Formula { formula } => {
+                let dcol = i64::from(addr.col) - i64::from(rule.lo.col);
+                let drow = i64::from(addr.row) - i64::from(rule.lo.row);
+                let shifted = translate_formula(formula, dcol, drow);
+                match parse_formula(&shifted) {
+                    Ok(expr) => {
+                        let mut visiting = HashSet::new();
+                        match self.eval(&expr, &mut visiting) {
+                            Ok(v) => v.truthy().unwrap_or(false),
+                            Err(_) => false,
+                        }
+                    }
+                    Err(_) => false,
+                }
+            }
+        }
+    }
+    /// The merged conditional style for a cell: matching rules
+    /// in priority order, first rule wins per property, a
+    /// matching stop-if-true rule ends evaluation. `None`
+    /// when no rule matches.
+    pub fn conditional_style(&self, addr: CellAddr) -> Option<CondStyle> {
+        let mut merged: Option<CondStyle> = None;
+        for rule in &self.cond_rules {
+            if self.cond_rule_matches(rule, addr) {
+                merged = Some(match merged {
+                    None => rule.style,
+                    Some(m) => m.over(rule.style),
+                });
+                if rule.stop_if_true {
+                    break;
+                }
+            }
+        }
+        merged
+    }
+    /// Effective display format for a cell: its own format
+    /// overlaid with any matching conditional style. This is
+    /// what renderers should paint.
+    pub fn effective_format(&self, addr: CellAddr) -> CellFormat {
+        let mut format = self.format(addr);
+        if let Some(cond) = self.conditional_style(addr) {
+            if cond.fill.is_some() {
+                format.fill = cond.fill;
+            }
+            if cond.ink.is_some() {
+                format.ink = cond.ink;
+            }
+            if let Some(b) = cond.bold {
+                format.bold = b;
+            }
+            if let Some(i) = cond.italic {
+                format.italic = i;
+            }
+        }
+        format
     }
     /// The merged range covering `addr`, if any.
     pub fn merge_at(&self, addr: CellAddr) -> Option<(CellAddr, CellAddr)> {
@@ -1363,6 +1794,14 @@ impl Sheet {
                 named.hi.row += 1;
             }
         }
+        for rule in &mut self.cond_rules {
+            if rule.lo.row >= at {
+                rule.lo.row += 1;
+            }
+            if rule.hi.row >= at {
+                rule.hi.row += 1;
+            }
+        }
         self.recalc();
     }
     /// Delete row `at`, shifting cells up. Formula refs below the
@@ -1416,6 +1855,18 @@ impl Sheet {
             }
             if named.hi.row >= at && named.hi.row > named.lo.row {
                 named.hi.row -= 1;
+            }
+            true
+        });
+        self.cond_rules.retain_mut(|rule| {
+            if rule.lo.row == at && rule.hi.row == at {
+                return false;
+            }
+            if rule.lo.row > at {
+                rule.lo.row -= 1;
+            }
+            if rule.hi.row >= at && rule.hi.row > rule.lo.row {
+                rule.hi.row -= 1;
             }
             true
         });
@@ -1473,6 +1924,18 @@ impl Sheet {
             }
             if named.hi.col >= at && named.hi.col > named.lo.col {
                 named.hi.col -= 1;
+            }
+            true
+        });
+        self.cond_rules.retain_mut(|rule| {
+            if rule.lo.col == at && rule.hi.col == at {
+                return false;
+            }
+            if rule.lo.col > at {
+                rule.lo.col -= 1;
+            }
+            if rule.hi.col >= at && rule.hi.col > rule.lo.col {
+                rule.hi.col -= 1;
             }
             true
         });
@@ -3572,6 +4035,57 @@ impl Sheet {
                 }
             }
         }
+        for rule in &self.cond_rules {
+            let flag = |v: Option<bool>| match v {
+                Some(true) => "1",
+                Some(false) => "0",
+                None => "-",
+            };
+            let head = format!(
+                "cond|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                rule.lo.col,
+                rule.lo.row,
+                rule.hi.col,
+                rule.hi.row,
+                rule.priority,
+                rule.stop_if_true as u8,
+                rule.style
+                    .fill
+                    .map(|c| format!("{c:06x}"))
+                    .unwrap_or_default(),
+                rule.style
+                    .ink
+                    .map(|c| format!("{c:06x}"))
+                    .unwrap_or_default(),
+                flag(rule.style.bold),
+                flag(rule.style.italic),
+            );
+            let kind = match &rule.kind {
+                CondRuleKind::CellIs { op, value, value2 } => format!(
+                    "cellis|{}|{}|{}",
+                    op.xlsx_name(),
+                    value,
+                    value2.map(|v| v.to_string()).unwrap_or_default()
+                ),
+                CondRuleKind::Text { op, needle } => {
+                    format!("text|{}|{}", op.xlsx_name(), esc(needle))
+                }
+                CondRuleKind::TopBottom {
+                    top,
+                    count,
+                    percent,
+                } => format!("topbottom|{}|{}|{}", *top as u8, count, *percent as u8),
+                CondRuleKind::Duplicate { unique } => {
+                    format!("duplicate|{}", *unique as u8)
+                }
+                CondRuleKind::Blanks { blank } => format!("blanks|{}", *blank as u8),
+                CondRuleKind::Errors { error } => format!("errors|{}", *error as u8),
+                CondRuleKind::Formula { formula } => {
+                    format!("formula|{}", esc(formula))
+                }
+            };
+            out.push_str(&format!("{head}|{kind}\n"));
+        }
         for named in self.names.values() {
             out.push_str(&format!(
                 "defined|{}|{}|{}|{}|{}\n",
@@ -3677,6 +4191,78 @@ impl Sheet {
                                 }
                             }
                         }
+                    }
+                }
+                Some("cond") => {
+                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
+                    let flag = |i: usize| match f.get(i).map(|v| v.as_str()) {
+                        Some("1") => Some(true),
+                        Some("0") => Some(false),
+                        _ => None,
+                    };
+                    let kind = match f.get(11).map(|v| v.as_str()) {
+                        Some("cellis") => {
+                            CondOp::from_xlsx_name(f.get(12).map(|v| v.as_str()).unwrap_or(""))
+                                .and_then(|op| {
+                                    f.get(13).and_then(|v| v.parse::<f64>().ok()).map(|value| {
+                                        CondRuleKind::CellIs {
+                                            op,
+                                            value,
+                                            value2: f.get(14).and_then(|v| v.parse::<f64>().ok()),
+                                        }
+                                    })
+                                })
+                        }
+                        Some("text") => {
+                            let op = match f.get(12).map(|v| v.as_str()) {
+                                Some("containsText") => Some(CondTextOp::Contains),
+                                Some("notContainsText") => Some(CondTextOp::NotContains),
+                                Some("beginsWith") => Some(CondTextOp::BeginsWith),
+                                Some("endsWith") => Some(CondTextOp::EndsWith),
+                                Some("equal") => Some(CondTextOp::Equal),
+                                Some("notEqual") => Some(CondTextOp::NotEqual),
+                                _ => None,
+                            };
+                            op.zip(f.get(13)).map(|(op, needle)| CondRuleKind::Text {
+                                op,
+                                needle: needle.clone(),
+                            })
+                        }
+                        Some("topbottom") => n(13).map(|count| CondRuleKind::TopBottom {
+                            top: f.get(12).map(|v| v == "1").unwrap_or(true),
+                            count,
+                            percent: f.get(14).map(|v| v == "1").unwrap_or(false),
+                        }),
+                        Some("duplicate") => Some(CondRuleKind::Duplicate {
+                            unique: f.get(12).map(|v| v == "1").unwrap_or(false),
+                        }),
+                        Some("blanks") => Some(CondRuleKind::Blanks {
+                            blank: f.get(12).map(|v| v == "1").unwrap_or(true),
+                        }),
+                        Some("errors") => Some(CondRuleKind::Errors {
+                            error: f.get(12).map(|v| v == "1").unwrap_or(true),
+                        }),
+                        Some("formula") => f.get(12).map(|formula| CondRuleKind::Formula {
+                            formula: formula.clone(),
+                        }),
+                        _ => None,
+                    };
+                    if let (Some(c1), Some(r1), Some(c2), Some(r2), Some(kind)) =
+                        (n(1), n(2), n(3), n(4), kind)
+                    {
+                        sheet.add_cond_rule(CondRule {
+                            lo: CellAddr::new(c1, r1),
+                            hi: CellAddr::new(c2, r2),
+                            kind,
+                            style: CondStyle {
+                                fill: f.get(7).and_then(|v| u32::from_str_radix(v, 16).ok()),
+                                ink: f.get(8).and_then(|v| u32::from_str_radix(v, 16).ok()),
+                                bold: flag(9),
+                                italic: flag(10),
+                            },
+                            priority: n(5).unwrap_or(0),
+                            stop_if_true: f.get(6).map(|v| v == "1").unwrap_or(false),
+                        });
                     }
                 }
                 Some("colw") => {
@@ -6434,5 +7020,155 @@ mod tests {
         assert!(s.clear_filter());
         assert_eq!(s.filter_counts(), (0, 0));
         assert!(!s.row_hidden(2));
+    }
+
+    #[test]
+    fn conditional_formatting_model_evaluation_and_own_format() {
+        let mut s = Sheet::new("Data");
+        for (addr, v) in [
+            ("A1", "North"),
+            ("B1", "10"),
+            ("A2", "South"),
+            ("B2", "20"),
+            ("A3", "north"),
+            ("B3", "30"),
+            ("B4", "30"),
+            ("C1", "=1/0"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        let red = CondStyle {
+            fill: Some(0xFFC7CE),
+            ink: Some(0x9C0006),
+            bold: None,
+            italic: None,
+        };
+        // B1:B4 greater than 15, priority 1.
+        assert!(s.add_cond_rule(CondRule {
+            lo: CellAddr::parse("B1").unwrap(),
+            hi: CellAddr::parse("B4").unwrap(),
+            kind: CondRuleKind::CellIs {
+                op: CondOp::GreaterThan,
+                value: 15.0,
+                value2: None,
+            },
+            style: red,
+            priority: 0,
+            stop_if_true: false,
+        }));
+        // A1:A3 duplicates, bold.
+        assert!(s.add_cond_rule(CondRule {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("A3").unwrap(),
+            kind: CondRuleKind::Duplicate { unique: false },
+            style: CondStyle {
+                bold: Some(true),
+                ..Default::default()
+            },
+            priority: 0,
+            stop_if_true: false,
+        }));
+        // Top 2 of B1:B4 (ties included: 30,30,20 -> threshold 30).
+        assert!(s.add_cond_rule(CondRule {
+            lo: CellAddr::parse("B1").unwrap(),
+            hi: CellAddr::parse("B4").unwrap(),
+            kind: CondRuleKind::TopBottom {
+                top: true,
+                count: 2,
+                percent: false,
+            },
+            style: CondStyle {
+                italic: Some(true),
+                ..Default::default()
+            },
+            priority: 0,
+            stop_if_true: false,
+        }));
+        // Formula rule: $B1>=30 over A1:A4 highlights the label.
+        assert!(s.add_cond_rule(CondRule {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("A4").unwrap(),
+            kind: CondRuleKind::Formula {
+                formula: "$B1>=30".into(),
+            },
+            style: CondStyle {
+                ink: Some(0x006100),
+                ..Default::default()
+            },
+            priority: 0,
+            stop_if_true: false,
+        }));
+        // Errors in C1:C2.
+        assert!(s.add_cond_rule(CondRule {
+            lo: CellAddr::parse("C1").unwrap(),
+            hi: CellAddr::parse("C2").unwrap(),
+            kind: CondRuleKind::Errors { error: true },
+            style: red,
+            priority: 0,
+            stop_if_true: false,
+        }));
+        // Refusals: empty style, bad between, empty needle.
+        assert!(!s.add_cond_rule(CondRule {
+            lo: CellAddr::parse("B1").unwrap(),
+            hi: CellAddr::parse("B1").unwrap(),
+            kind: CondRuleKind::Blanks { blank: true },
+            style: CondStyle::default(),
+            priority: 0,
+            stop_if_true: false,
+        }));
+        assert!(!s.add_cond_rule(CondRule {
+            lo: CellAddr::parse("B1").unwrap(),
+            hi: CellAddr::parse("B1").unwrap(),
+            kind: CondRuleKind::CellIs {
+                op: CondOp::Between,
+                value: 1.0,
+                value2: None,
+            },
+            style: red,
+            priority: 0,
+            stop_if_true: false,
+        }));
+
+        let at = |s: &Sheet, a: &str| s.conditional_style(CellAddr::parse(a).unwrap());
+        assert_eq!(at(&s, "B1"), None, "10 is not > 15, not top-2");
+        let b2 = at(&s, "B2").unwrap();
+        assert_eq!(b2.fill, Some(0xFFC7CE));
+        assert_eq!(b2.italic, None, "20 below top-2 threshold 30");
+        let b3 = at(&s, "B3").unwrap();
+        assert_eq!(b3.fill, Some(0xFFC7CE));
+        assert_eq!(b3.italic, Some(true), "merged from lower priority");
+        assert_eq!(at(&s, "A1").unwrap().bold, Some(true), "North duplicate");
+        assert_eq!(at(&s, "A2"), None, "South unique, B2 < 30");
+        let a3 = at(&s, "A3").unwrap();
+        assert_eq!(a3.bold, Some(true));
+        assert_eq!(a3.ink, Some(0x006100), "formula rule translated to row 3");
+        assert_eq!(at(&s, "C1").unwrap().fill, Some(0xFFC7CE), "error cell");
+        assert_eq!(at(&s, "C2"), None);
+        // Effective format overlays.
+        assert_eq!(
+            s.effective_format(CellAddr::parse("B3").unwrap()).fill,
+            Some(0xFFC7CE)
+        );
+
+        // Own-format round trip keeps every rule and evaluation.
+        let text = s.to_own_format();
+        assert!(text.contains("cond|"), "{text}");
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(back.cond_rules, s.cond_rules);
+        assert_eq!(at(&back, "B3"), at(&s, "B3"));
+
+        // Insert/delete row shifts rule ranges.
+        s.insert_row(0);
+        assert_eq!(s.cond_rules[0].lo, CellAddr::parse("B2").unwrap());
+        s.delete_row(0);
+        assert_eq!(s.cond_rules[0].lo, CellAddr::parse("B1").unwrap());
+        assert_eq!(
+            s.remove_cond_rules_in(
+                CellAddr::parse("A1").unwrap(),
+                CellAddr::parse("A4").unwrap()
+            ),
+            2
+        );
+        assert_eq!(s.clear_cond_rules(), 3);
     }
 }

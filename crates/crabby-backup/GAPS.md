@@ -52,10 +52,27 @@ missing/corrupt chunks into the job chunk store from verified
 donor bytes (healing every snapshot sharing the chunk),
 empty dirs/symlinks recreated (Unix), unlisted content never
 deleted, post-repair verify in the report; exit 1 when not
-fully repaired. GUI/agent wiring still owed.
+fully repaired. GUI/agent wiring still owed. Leap-17:
+interrupted-backup recovery (`src/recovery.rs`, CLI
+`--recover-partials` / `--recover-partials-execute
+<id>[:<token>]`): leftover `.partial-` snapshots classified
+promotable (manifest complete, content re-hashes clean, only
+the rename missing; promoted lock-held and re-verified),
+incomplete / corrupt-manifest (discard-only, exact plan
+token required), or blocked (symlink, id collision, other
+job's manifest, parent-digest mismatch; never touched).
+Manifest now lands atomically (tmp + rename) inside the
+partial. GUI/agent wiring still owed.
 
 Honest limits / not yet:
 
+- **Interrupted runs.** A crash mid-backup leaves a
+  `.partial-` directory; `--recover-partials` classifies it
+  and execute promotes verified partials or discards
+  incomplete ones with the plan token (Leap-17). It cannot
+  resume ingest: an incomplete partial's captured source
+  state is gone, so the next backup re-scans. Chunks from an
+  interrupted run stay unreferenced for plan-first GC.
 - **Local only.** No hosted/cloud backup service, no network
   destinations, no compression. A snapshot folder alone is not
   self-contained: move the whole `<job-id>/` folder including

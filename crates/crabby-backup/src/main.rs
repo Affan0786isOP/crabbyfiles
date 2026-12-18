@@ -3879,6 +3879,8 @@ fn main() {
         || args.drill_record.is_some()
         || args.repair_plan.is_some()
         || args.repair_execute.is_some()
+        || args.recover_partials.is_some()
+        || args.recover_partials_execute.is_some()
     {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
@@ -4083,6 +4085,89 @@ fn main() {
                 Ok(report) => {
                     println!("repair: {}", report.summary());
                     if !report.is_fully_repaired() {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => fail(e),
+            }
+            return;
+        }
+        if args.recover_partials.is_some() || args.recover_partials_execute.is_some() {
+            // Leap-17 interrupted-backup recovery CLI: plan
+            // (read-only classification of leftover .partial-
+            // snapshots) or execute (lock-held promotion of
+            // verified partials; discard only with the exact
+            // plan token; blocked partials never touched).
+            let (job_id, token) = match &args.recover_partials_execute {
+                Some(spec) => match spec.split_once(':') {
+                    Some((id, token)) if !id.is_empty() && !token.is_empty() => {
+                        (id.to_string(), Some(token.to_string()))
+                    }
+                    _ => (spec.clone(), None),
+                },
+                None => (args.recover_partials.clone().unwrap(), None),
+            };
+            let jobs = match load_jobs_file(path) {
+                Ok(jobs) => jobs,
+                Err(e) => fail(e),
+            };
+            let Some(job) = jobs.iter().find(|j| j.id == job_id) else {
+                eprintln!(
+                    "crabby-backup: no job with id {job_id:?} in {}",
+                    path.display()
+                );
+                std::process::exit(2);
+            };
+            let plan = match crabby_backup::plan_partial_recovery(job) {
+                Ok(plan) => plan,
+                Err(e) => fail(e),
+            };
+            println!("partial recovery plan: {}", plan.summary());
+            for partial in &plan.partials {
+                println!(
+                    "  {} [{}] {} entries, {} bytes: {}",
+                    partial.snapshot_id,
+                    partial.class.label(),
+                    partial.entries_on_disk,
+                    partial.bytes_on_disk,
+                    partial.reason
+                );
+            }
+            if args.recover_partials.is_some() {
+                if plan.discardable() > 0 {
+                    println!(
+                        "plan only: nothing promoted or deleted; to execute (promote verified, discard incomplete/corrupt), re-run with --recover-partials-execute {}:{}",
+                        plan.job_id,
+                        plan.confirmation_token()
+                    );
+                } else if plan.promotable() > 0 {
+                    println!(
+                        "plan only: nothing promoted; to promote, re-run with --recover-partials-execute {}",
+                        plan.job_id
+                    );
+                }
+                if plan.blocked() > 0 || plan.discardable() > 0 {
+                    std::process::exit(1);
+                }
+                return;
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            match crabby_backup::execute_partial_recovery(job, &plan, token.as_deref(), now) {
+                Ok(report) => {
+                    println!("partial recovery: {}", report.summary());
+                    for id in &report.promoted {
+                        println!("  promoted: {id}");
+                    }
+                    for id in &report.discarded {
+                        println!("  discarded: {id}");
+                    }
+                    for (id, why) in &report.refused {
+                        println!("  left: {id}: {why}");
+                    }
+                    if !report.is_fully_recovered() {
                         std::process::exit(1);
                     }
                 }

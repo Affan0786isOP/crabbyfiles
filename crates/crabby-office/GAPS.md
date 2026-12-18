@@ -103,7 +103,19 @@ external dependencies, no telemetry):
   imported back with custom/top-10/dynamic criteria reported
   not faked; .ods `table:database-ranges` filter conditions
   exported/imported, ODS freeze panes (settings.xml view
-  config) not yet; GUI ribbon wiring still owed).
+  config) not yet; GUI ribbon wiring still owed),
+  conditional formatting (Leap-17: cellIs incl. between,
+  containsText family, top/bottom N and percent with ties,
+  duplicate/unique, blanks/errors, and per-cell formula
+  rules with relative-ref translation; priority order,
+  stop-if-true, dxf fill/ink/bold/italic merged per
+  property; own-format `cond` records; .xlsx
+  `<conditionalFormatting>` + `<dxfs>` export/import with
+  colour-scale/data-bar/icon-set/time-period/above-average
+  rules reported on import, never faked; grid paints the
+  effective format live; .ods conditional formats
+  (style:map) not yet written or read, GUI rule-editor
+  ribbon wiring still owed).
 - **Slides**: decks of slides (Title / Title+Content /
   Two Column / Section / Blank layouts, applied from the
   inspector cards preserving title/body/notes/shapes), ordered shapes
@@ -149,7 +161,7 @@ external dependencies, no telemetry):
   cached values with a warning); slide order, shape geometry/fills/
   strokes/text, backgrounds, speaker notes. Unsupported parts
   (images, charts, SmartArt, headers/footers, footnotes,
-  comments, transitions, embedded objects, conditional formatting, ...) are listed in the import
+  comments, transitions, embedded objects, ...) are listed in the import
   report's warnings and the UI status line instead of being
   faked; slide pictures become labelled placeholder shapes.
   `crabby-office --open <file>` (or `CRABBY_OFFICE_OPEN`)
@@ -318,8 +330,9 @@ What does **not** exist — no compatibility is claimed:
   files next to it. `.docx` / `.odt` / `.xlsx` /
   `.ods` / `.pptx` / `.odp` export writes only what the Crabby
   models hold — no images, headers/footers, footnotes,
-  comments, hyperlinks, editable chart parts/objects,
-  conditional formatting; the `.pptx`
+  comments, hyperlinks, editable chart parts/objects
+  (Sheets conditional formatting is written to `.xlsx`
+  only, not `.ods`); the `.pptx`
   master/layouts/theme and the `.odp` master page are
   minimal-but-valid (one master, five layouts, Calibri theme
   fonts / one Default master page, Liberation Sans), with no
@@ -383,7 +396,7 @@ What does **not** exist — no compatibility is claimed:
   .xlsx/.ods; no
   charts as
   cell objects (the inspector chart is derived from D2:D7),
-  no pivot tables, conditional formatting, data validation,
+  no pivot tables, data validation,
   array formulas, a date/time cell type
   (imported dates become ISO text).
   Formula range expansion is capped. Range selection exists

@@ -32,7 +32,9 @@ use std::collections::HashMap;
 
 use crabby_core::ZipWriter;
 
-use crate::sheet::{CellAddr, CellFormat, CellValue, NumFmt, Sheet};
+use crate::sheet::{
+    CellAddr, CellFormat, CellValue, CondRuleKind, CondStyle, CondTextOp, NumFmt, Sheet,
+};
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle, Paragraph, Table};
 
 const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
@@ -603,6 +605,8 @@ struct XlsxStyles {
     fonts: Vec<(bool, bool, Option<u32>)>,
     fills: Vec<Option<u32>>,
     xfs: Vec<(u32, usize, usize, bool)>, // numFmtId, fontId, fillId, align_right
+    /// Differential formats for conditional-format rules.
+    dxfs: Vec<CondStyle>,
 }
 
 impl XlsxStyles {
@@ -612,6 +616,7 @@ impl XlsxStyles {
             fonts: vec![(false, false, None)],
             fills: vec![None, None],
             xfs: vec![(0, 0, 0, false)],
+            dxfs: Vec::new(),
         }
     }
 
@@ -645,6 +650,16 @@ impl XlsxStyles {
             None => {
                 self.xfs.push(xf);
                 self.xfs.len() - 1
+            }
+        }
+    }
+
+    fn dxf_index(&mut self, style: CondStyle) -> usize {
+        match self.dxfs.iter().position(|d| *d == style) {
+            Some(i) => i,
+            None => {
+                self.dxfs.push(style);
+                self.dxfs.len() - 1
             }
         }
     }
@@ -714,6 +729,37 @@ impl XlsxStyles {
         out.push_str(
             "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>",
         );
+        if !self.dxfs.is_empty() {
+            // CT_Stylesheet: dxfs follows cellStyles. In a dxf
+            // the fill colour lives in bgColor (Excel quirk:
+            // patternFill with no patternType, bgColor is the
+            // colour that renders).
+            out.push_str(&format!("<dxfs count=\"{}\">", self.dxfs.len()));
+            for dxf in &self.dxfs {
+                out.push_str("<dxf>");
+                if dxf.bold.is_some() || dxf.italic.is_some() || dxf.ink.is_some() {
+                    out.push_str("<font>");
+                    if let Some(b) = dxf.bold {
+                        out.push_str(if b { "<b/>" } else { "<b val=\"0\"/>" });
+                    }
+                    if let Some(i) = dxf.italic {
+                        out.push_str(if i { "<i/>" } else { "<i val=\"0\"/>" });
+                    }
+                    if let Some(ink) = dxf.ink {
+                        out.push_str(&format!("<color rgb=\"FF{:06X}\"/>", ink & 0xFF_FFFF));
+                    }
+                    out.push_str("</font>");
+                }
+                if let Some(fill) = dxf.fill {
+                    out.push_str(&format!(
+                        "<fill><patternFill><bgColor rgb=\"FF{:06X}\"/></patternFill></fill>",
+                        fill & 0xFF_FFFF
+                    ));
+                }
+                out.push_str("</dxf>");
+            }
+            out.push_str("</dxfs>");
+        }
         out.push_str("</styleSheet>");
         out
     }
@@ -948,18 +994,9 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         out.push_str("</row>");
     }
     out.push_str("</sheetData>");
-    if !merges.is_empty() {
-        // CT_Worksheet sequence: mergeCells follows sheetData
-        // (before conditionalFormatting etc., which we never
-        // emit).
-        out.push_str(&format!("<mergeCells count=\"{}\">", merges.len()));
-        for (a, b) in &merges {
-            out.push_str(&format!("<mergeCell ref=\"{}:{}\"/>", a.name(), b.name()));
-        }
-        out.push_str("</mergeCells>");
-    }
+    // CT_Worksheet sequence after sheetData: autoFilter,
+    // mergeCells, conditionalFormatting.
     if let Some(f) = &sheet.filter {
-        // CT_Worksheet: autoFilter follows mergeCells.
         out.push_str(&format!("<autoFilter ref=\"{}\">", f.reference()));
         for (col, (allowed, blanks)) in &f.criteria {
             out.push_str(&format!(
@@ -973,6 +1010,129 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
             out.push_str("</filters></filterColumn>");
         }
         out.push_str("</autoFilter>");
+    }
+    if !merges.is_empty() {
+        out.push_str(&format!("<mergeCells count=\"{}\">", merges.len()));
+        for (a, b) in &merges {
+            out.push_str(&format!("<mergeCell ref=\"{}:{}\"/>", a.name(), b.name()));
+        }
+        out.push_str("</mergeCells>");
+    }
+    // Conditional formatting (Leap-17): one element per rule,
+    // dxf styles deduplicated into styles.xml. Rules reaching
+    // past the Excel grid are dropped, like merges.
+    for rule in &sheet.cond_rules {
+        if rule.hi.col > 16_383 || rule.hi.row > 1_048_575 {
+            continue;
+        }
+        let dxf_id = styles.dxf_index(rule.style);
+        let anchor = rule.lo.name();
+        let quoted = |needle: &str| format!("\"{}\"", needle.replace('"', "\"\""));
+        let (rule_type, mut attrs, formulas): (&str, String, Vec<String>) = match &rule.kind {
+            CondRuleKind::CellIs { op, value, value2 } => {
+                let mut formulas = vec![format!("{value}")];
+                if let Some(v2) = value2 {
+                    formulas.push(format!("{v2}"));
+                }
+                (
+                    "cellIs",
+                    format!(" operator=\"{}\"", op.xlsx_name()),
+                    formulas,
+                )
+            }
+            CondRuleKind::Text { op, needle } => match op {
+                CondTextOp::Equal | CondTextOp::NotEqual => (
+                    "cellIs",
+                    format!(" operator=\"{}\"", op.xlsx_name()),
+                    vec![quoted(needle)],
+                ),
+                _ => {
+                    // Excel's own formula spellings for the
+                    // containsText family, anchored at the
+                    // range's top-left cell.
+                    let q = quoted(needle);
+                    let formula = match op {
+                        CondTextOp::Contains => {
+                            format!("NOT(ISERROR(SEARCH({q},{anchor})))")
+                        }
+                        CondTextOp::NotContains => {
+                            format!("ISERROR(SEARCH({q},{anchor}))")
+                        }
+                        CondTextOp::BeginsWith => {
+                            format!("LEFT({anchor},LEN({q}))={q}")
+                        }
+                        CondTextOp::EndsWith => {
+                            format!("RIGHT({anchor},LEN({q}))={q}")
+                        }
+                        CondTextOp::Equal | CondTextOp::NotEqual => unreachable!(),
+                    };
+                    (
+                        "containsText",
+                        format!(
+                            " operator=\"{}\" text=\"{}\"",
+                            op.xlsx_name(),
+                            esc_attr(needle)
+                        ),
+                        vec![formula],
+                    )
+                }
+            },
+            CondRuleKind::TopBottom {
+                top,
+                count,
+                percent,
+            } => (
+                "top10",
+                format!(
+                    " rank=\"{count}\"{}{}",
+                    if *percent { " percent=\"1\"" } else { "" },
+                    if *top { "" } else { " bottom=\"1\"" }
+                ),
+                Vec::new(),
+            ),
+            CondRuleKind::Duplicate { unique } => (
+                if *unique {
+                    "uniqueValues"
+                } else {
+                    "duplicateValues"
+                },
+                String::new(),
+                Vec::new(),
+            ),
+            CondRuleKind::Blanks { blank } => (
+                if *blank {
+                    "containsBlanks"
+                } else {
+                    "notContainsBlanks"
+                },
+                String::new(),
+                Vec::new(),
+            ),
+            CondRuleKind::Errors { error } => (
+                if *error {
+                    "containsErrors"
+                } else {
+                    "notContainsErrors"
+                },
+                String::new(),
+                Vec::new(),
+            ),
+            CondRuleKind::Formula { formula } => {
+                ("expression", String::new(), vec![formula.clone()])
+            }
+        };
+        if rule.stop_if_true {
+            attrs.push_str(" stopIfTrue=\"1\"");
+        }
+        out.push_str(&format!(
+            "<conditionalFormatting sqref=\"{}\"><cfRule type=\"{rule_type}\" dxfId=\"{dxf_id}\" priority=\"{}\"{attrs}>",
+            rule.reference(),
+            rule.priority
+        ));
+        for formula in &formulas {
+            out.push_str(&format!("<formula>{}</formula>", esc_text(formula)));
+        }
+        out.push_str("</cfRule></conditionalFormatting>");
     }
     out.push_str("</worksheet>");
     out
@@ -6254,5 +6414,114 @@ mod tests {
         assert_eq!(back[0].filter_counts(), (2, 3));
         // ODS freeze is settings.xml view config: not claimed.
         assert_eq!(back[0].freeze, (0, 0));
+    }
+
+    #[test]
+    fn conditional_formatting_round_trip_xlsx() {
+        use crate::sheet::{CondOp, CondRule, CondRuleKind, CondStyle, CondTextOp};
+        let mut sheet = Sheet::new("Data");
+        for (addr, v) in [
+            ("A1", "North"),
+            ("B1", "10"),
+            ("A2", "South"),
+            ("B2", "20"),
+            ("A3", "North"),
+            ("B3", "30"),
+        ] {
+            sheet.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        let red = CondStyle {
+            fill: Some(0xFFC7CE),
+            ink: Some(0x9C0006),
+            bold: Some(true),
+            italic: None,
+        };
+        assert!(sheet.add_cond_rule(CondRule {
+            lo: CellAddr::parse("B1").unwrap(),
+            hi: CellAddr::parse("B3").unwrap(),
+            kind: CondRuleKind::CellIs {
+                op: CondOp::Between,
+                value: 15.0,
+                value2: Some(25.0),
+            },
+            style: red,
+            priority: 0,
+            stop_if_true: true,
+        }));
+        assert!(sheet.add_cond_rule(CondRule {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("A3").unwrap(),
+            kind: CondRuleKind::Text {
+                op: CondTextOp::Contains,
+                needle: "ort".into(),
+            },
+            style: CondStyle {
+                fill: Some(0xC6EFCE),
+                ..Default::default()
+            },
+            priority: 0,
+            stop_if_true: false,
+        }));
+        assert!(sheet.add_cond_rule(CondRule {
+            lo: CellAddr::parse("B1").unwrap(),
+            hi: CellAddr::parse("B3").unwrap(),
+            kind: CondRuleKind::TopBottom {
+                top: false,
+                count: 1,
+                percent: false,
+            },
+            style: CondStyle {
+                italic: Some(true),
+                ..Default::default()
+            },
+            priority: 0,
+            stop_if_true: false,
+        }));
+        assert!(sheet.add_cond_rule(CondRule {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("A3").unwrap(),
+            kind: CondRuleKind::Duplicate { unique: false },
+            style: CondStyle {
+                ink: Some(0x006100),
+                ..Default::default()
+            },
+            priority: 0,
+            stop_if_true: false,
+        }));
+
+        let bytes = export_xlsx(std::slice::from_ref(&sheet), 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(
+            xml.contains("<conditionalFormatting sqref=\"B1:B3\">"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                "type=\"cellIs\" dxfId=\"0\" priority=\"1\" operator=\"between\" stopIfTrue=\"1\""
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<formula>15</formula><formula>25</formula>"),
+            "{xml}"
+        );
+        assert!(xml.contains("type=\"containsText\""), "{xml}");
+        assert!(xml.contains("text=\"ort\""), "{xml}");
+        assert!(
+            xml.contains("type=\"top10\"") && xml.contains("bottom=\"1\""),
+            "{xml}"
+        );
+        assert!(xml.contains("type=\"duplicateValues\""), "{xml}");
+        let styles = part(&bytes, "xl/styles.xml");
+        assert!(styles.contains("<dxfs count=\"4\">"), "{styles}");
+        assert!(styles.contains("<bgColor rgb=\"FFFFC7CE\"/>"), "{styles}");
+
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport xlsx cond");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(back[0].cond_rules, sheet.cond_rules);
+        // Evaluation survives the round trip.
+        let b2 = CellAddr::parse("B2").unwrap();
+        assert_eq!(back[0].conditional_style(b2), sheet.conditional_style(b2));
+        assert_eq!(sheet.conditional_style(b2).unwrap().fill, Some(0xFFC7CE));
     }
 }

@@ -227,6 +227,23 @@ recorded version. One transaction at a time. GUI install
 path wiring to begin/commit is still owed; nothing downloads
 or executes.
 
+## Uninstall transaction journal + recovery (Leap-17)
+
+`src/txn.rs` also journals uninstalls (`uninstall-txn.txt`:
+app, version, pinned SHA-256/size of the installed artifact):
+`begin_uninstall_for_installed` hashes the on-disk artifact
+and journals before any byte moves (the GUI uninstall path
+is wired to begin/commit), `commit_uninstall` clears the
+journal after removal + state save. A surviving journal
+means an interrupted uninstall: `recover_uninstalls` (CLI
+`--recover-uninstalls [--home <dir>]`) keeps the install
+when removal never started (artifact intact, state records
+the version), finishes removal + records the uninstall when
+it partially happened, and refuses (journal kept) on
+tampered bytes with the marker still present, a malformed
+journal, or a third recorded version. One transaction at a
+time across both journals. Nothing downloads or executes.
+
 ## Tests
 
 ```sh

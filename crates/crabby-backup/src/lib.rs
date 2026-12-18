@@ -232,6 +232,11 @@ pub use lock::{
     JOB_LOCK_NAME, LEGACY_DAEMON_LOCK_NAME,
 };
 pub mod planning;
+pub mod recovery;
+pub use recovery::{
+    execute_partial_recovery, plan_partial_recovery, PartialClass, PartialInfo,
+    PartialRecoveryPlan, PartialRecoveryReport, MAX_PARTIAL_ENTRIES_COUNTED, PARTIAL_PREFIX,
+};
 pub mod retention;
 pub use retention::{
     compare_policies, plan_prune, project_prune, GateSeverity, KeepReason, PlanVerdict, PolicyDiff,
@@ -2561,7 +2566,7 @@ pub fn run_backup_with_progress(
     let partial = snapshots_dir.join(format!(".partial-{snapshot_id}"));
     if partial.exists() {
         return invalid(format!(
-            "leftover partial snapshot {} - remove it to retry",
+            "leftover partial snapshot {} - run --recover-partials for this job to classify/promote/discard it",
             partial.display()
         ));
     }
@@ -2722,7 +2727,14 @@ pub fn run_backup_with_progress(
         dirs: scan.dirs.clone(),
         files: current,
     };
-    fs::write(partial.join(MANIFEST_NAME), manifest.to_text())?;
+    // Land the manifest atomically inside the partial (tmp +
+    // rename): a crash mid-write leaves manifest.txt.tmp,
+    // which recovery classifies as an interrupted manifest
+    // write, never a half-written manifest.txt that looks
+    // complete-but-corrupt.
+    let manifest_tmp = partial.join("manifest.txt.tmp");
+    fs::write(&manifest_tmp, manifest.to_text())?;
+    fs::rename(&manifest_tmp, partial.join(MANIFEST_NAME))?;
     let snapshot_dir = snapshots_dir.join(&snapshot_id);
     fs::rename(&partial, &snapshot_dir)?;
 
@@ -5394,6 +5406,16 @@ pub struct Args {
     /// bytes re-hashed, post-repair verify); exit 1 when the
     /// snapshot is still not fully repaired.
     pub repair_execute: Option<String>,
+    /// `--recover-partials <id>`: print the interrupted-backup
+    /// recovery plan for a job (leftover `.partial-` snapshots
+    /// classified promotable / incomplete / corrupt-manifest /
+    /// blocked, Leap-17); writes nothing, exit 1 when any
+    /// partial is blocked or discardable.
+    pub recover_partials: Option<String>,
+    /// `--recover-partials-execute <id>[:<token>]`: promote
+    /// verified partials; discard incomplete/corrupt ones only
+    /// with the exact token from `--recover-partials`.
+    pub recover_partials_execute: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5618,6 +5640,18 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     BackupError::Invalid("--repair-execute needs <job-id>:<snapshot-id>".into())
                 })?);
             }
+            "--recover-partials" => {
+                a.recover_partials = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--recover-partials needs a job id".into())
+                })?);
+            }
+            "--recover-partials-execute" => {
+                a.recover_partials_execute = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid(
+                        "--recover-partials-execute needs <job-id>[:<token>]".into(),
+                    )
+                })?);
+            }
             "--drill-plan" => {
                 a.drill_plan =
                     Some(it.next().ok_or_else(|| {
@@ -5839,6 +5873,21 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    healing for chunked files, empty dirs/symlinks
                    recreated, post-repair verify; exit 1 when not
                    fully repaired
+  --recover-partials <id>
+                   Print the interrupted-backup recovery plan:
+                   leftover .partial- snapshots classified
+                   promotable (manifest complete, content
+                   re-hashes clean; only the rename is missing),
+                   incomplete / corrupt-manifest (discard-only),
+                   or blocked (never touched). Writes nothing;
+                   exit 1 when any partial is not promotable
+  --recover-partials-execute <id>[:<token>]
+                   Execute that plan lock-held: promote verified
+                   partials and re-verify; discard incomplete /
+                   corrupt partials only with the exact token
+                   printed by --recover-partials; blocked
+                   partials are never touched. Exit 1 when
+                   anything is left behind
   --drill-plan <id> [--drill-policy <file>]
                    Print the job's restore-drill plan: cadence
                    from recorded drill history, the rotation-
