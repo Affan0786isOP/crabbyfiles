@@ -39,7 +39,8 @@ crabby-guest-agent — guest-side seamless-VM agent (dry run unless --execute)
 
 usage:
   crabby-guest-agent [--socket PATH | --device PATH] [--name NAME]
-                     [--windows-feed FILE] [--clipboard-file FILE]
+                     [--windows-feed FILE] [--window-control-file FILE]
+                     [--clipboard-file FILE]
                      [--drag-drop-dir DIR]
                      [--file-inbox DIR] [--file-outbox DIR]
                      [--file-max-mib N]
@@ -67,6 +68,12 @@ usage:
                        /dev/virtio-ports/org.crabbyfiles.guest-agent.0)
   --windows-feed FILE  windows seam: id<TAB>title[<TAB>focused] per line;
                        enables the windows cap
+  --window-control-file FILE
+                       window-control seam: validated host focus/close
+                       requests recorded as seq<TAB>focus|close<TAB>id
+                       under a #session header for a bridge to act on;
+                       enables the window-control cap (needs
+                       --windows-feed)
   --clipboard-file F   clipboard seam file synced both ways;
                        enables the clipboard cap
   --drag-drop-dir DIR  drag-drop seam directory (outbox/inbox
@@ -137,7 +144,11 @@ Without seams only the heartbeat cap is offered: this build has
 no display protocol, and the agent never invents windows,
 clipboard contents, or drag offers. File transfer is likewise
 opt-in: the file-transfer and file-resume caps are offered
-only with --file-inbox and/or --file-outbox configured.";
+only with --file-inbox and/or --file-outbox configured. Window
+control is likewise opt-in: the window-control cap is offered
+only with both --windows-feed and --window-control-file, and the
+agent records requests for a bridge — it never focuses or closes
+a window itself.";
 
 struct Args {
     socket: Option<PathBuf>,
@@ -176,9 +187,20 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 .ok_or_else(|| format!("{arg} needs a value"))
         };
         match arg {
-            "--socket" | "--device" | "--name" | "--windows-feed" | "--clipboard-file"
-            | "--drag-drop-dir" | "--file-inbox" | "--file-outbox" | "--file-max-mib"
-            | "--heartbeat-secs" | "--poll-ms" | "--max-secs" | "--handshake-secs"
+            "--socket"
+            | "--device"
+            | "--name"
+            | "--windows-feed"
+            | "--window-control-file"
+            | "--clipboard-file"
+            | "--drag-drop-dir"
+            | "--file-inbox"
+            | "--file-outbox"
+            | "--file-max-mib"
+            | "--heartbeat-secs"
+            | "--poll-ms"
+            | "--max-secs"
+            | "--handshake-secs"
             | "--reconnect-secs" => {
                 if seen.contains(&arg) {
                     return Err(format!("{arg} given twice"));
@@ -188,6 +210,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     "--device" => "--device",
                     "--name" => "--name",
                     "--windows-feed" => "--windows-feed",
+                    "--window-control-file" => "--window-control-file",
                     "--clipboard-file" => "--clipboard-file",
                     "--drag-drop-dir" => "--drag-drop-dir",
                     "--file-inbox" => "--file-inbox",
@@ -205,6 +228,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     "--device" => out.device = Some(PathBuf::from(v)),
                     "--name" => out.config.agent_name = v,
                     "--windows-feed" => out.config.windows_feed = Some(PathBuf::from(v)),
+                    "--window-control-file" => {
+                        out.config.window_control_file = Some(PathBuf::from(v))
+                    }
                     "--clipboard-file" => out.config.clipboard_file = Some(PathBuf::from(v)),
                     "--drag-drop-dir" => out.config.drag_drop_dir = Some(PathBuf::from(v)),
                     "--file-inbox" => out.config.file_inbox_dir = Some(PathBuf::from(v)),
@@ -253,6 +279,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other:?}")),
         }
         i += 1;
+    }
+    if out.config.window_control_file.is_some() && out.config.windows_feed.is_none() {
+        return Err("--window-control-file needs --windows-feed".into());
     }
     if seen.contains(&"--file-max-mib")
         && out.config.file_inbox_dir.is_none()
@@ -312,6 +341,9 @@ fn caps_label(caps_bits: u32) -> String {
     }
     if caps_bits & caps::FILE_RESUME != 0 {
         names.push("file-resume");
+    }
+    if caps_bits & caps::WINDOW_CONTROL != 0 {
+        names.push("window-control");
     }
     if names.is_empty() {
         "none".into()
@@ -1265,6 +1297,14 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|| "none (windows cap not offered)".into())
         );
         println!(
+            "window control file: {}",
+            args.config
+                .window_control_file
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none (window-control cap not offered)".into())
+        );
+        println!(
             "clipboard file: {}",
             args.config
                 .clipboard_file
@@ -1320,12 +1360,15 @@ fn main() -> ExitCode {
             Ok(report) => {
                 println!(
                     "session ended: {} (negotiated caps {}, heartbeats {}, \
-                     window messages {}, clipboard sent {}, received {}, \
+                     window messages {}, window-control requests {}, refused {}, errors {}, clipboard sent {}, received {}, \
                      windows-feed error transitions {}, clipboard error transitions {}, drag offers sent {}, received {}, drag-drop error transitions {}, files sent {}, received {}, file error transitions {}, retained for resume {:?}, sent resumed from {:?})",
                     report.end_reason.label(),
                     caps_label(report.negotiated_caps),
                     report.heartbeats_sent,
                     report.window_messages_sent,
+                    report.window_control_requests,
+                    report.window_control_refused,
+                    report.window_control_errors,
                     report.clipboard_sent,
                     report.clipboard_received,
                     report.windows_feed_errors,
@@ -1755,5 +1798,42 @@ mod tests {
     fn handshake_secs_flag_parses() {
         let args = parse_args(&["--handshake-secs".to_string(), "7".to_string()]).unwrap();
         assert_eq!(args.config.handshake_timeout, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn window_control_args_parse_and_refuse() {
+        let args = parse_args(&[
+            "--windows-feed".into(),
+            "/tmp/feed".into(),
+            "--window-control-file".into(),
+            "/tmp/control".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            args.config.window_control_file.as_deref(),
+            Some(std::path::Path::new("/tmp/control"))
+        );
+        assert!(caps_label(offered_caps(&args.config)).contains("window-control"));
+        for bad in [
+            // Needs --windows-feed.
+            vec!["--window-control-file".into(), "/tmp/control".into()],
+            // Given twice.
+            vec![
+                "--windows-feed".into(),
+                "/tmp/feed".into(),
+                "--window-control-file".into(),
+                "/tmp/control".into(),
+                "--window-control-file".into(),
+                "/tmp/control2".into(),
+            ],
+            // Missing value.
+            vec![
+                "--windows-feed".into(),
+                "/tmp/feed".into(),
+                "--window-control-file".into(),
+            ],
+        ] {
+            assert!(parse_args(&bad).is_err(), "must refuse {bad:?}");
+        }
     }
 }

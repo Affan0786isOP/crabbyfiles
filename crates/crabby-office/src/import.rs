@@ -37,9 +37,9 @@ use std::path::Path;
 use crabby_core::archive::{list_zip, read_zip_entry, ArchiveError, ZipEntry};
 
 use crate::sheet::{
-    format_number, AutoFilter, Cell, CellAddr, CellFormat, CfKind, CfOp, CfRule, CfStyle, CfTextOp,
-    ColourFilter, ColumnFilter, CustomCriterion, DynamicFilter, DynamicFilterKind, FilterOp,
-    NumFmt, Sheet, TopFilter,
+    cf_icon_count, format_number, AutoFilter, Cell, CellAddr, CellFormat, CfKind, CfOp, CfRule,
+    CfStyle, CfTextOp, CfThreshold, CfThresholdKind, ColourFilter, ColumnFilter, CustomCriterion,
+    DynamicFilter, DynamicFilterKind, FilterOp, NumFmt, Sheet, TopFilter, CF_TIME_PERIODS,
 };
 use crate::slides::{Deck, Layout, Shape, ShapeKind, Slide, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{
@@ -1850,6 +1850,14 @@ fn xlsx_styles(pkg: &Package) -> Result<XlsxStyles> {
     Ok(out)
 }
 
+/// One `<cfvo>` threshold element (Leap-21 visual CF).
+fn parse_cfvo(el: &Xml) -> Option<CfThreshold> {
+    let kind = CfThresholdKind::from_token(el.attr("type")?)?;
+    let value = el.attr("val").map(str::to_string);
+    let threshold = CfThreshold { kind, value };
+    threshold.is_valid().then_some(threshold)
+}
+
 /// Excel serial date to ISO text. Handles the 1900 leap-year
 /// bug (serial 60 is the fictitious 1900-02-29) and the 1904
 /// date system. Time fractions become `HH:MM:SS`.
@@ -2542,11 +2550,14 @@ fn xlsx_sheet(
         }
     }
 
-    // Conditional formatting (Leap-20): cellIs, text,
-    // duplicate/unique, top10, above/below-average and
-    // expression rules with dxf styles, priority-ordered.
-    // Colour scales, data bars, icon sets, time-period and
-    // other rule types are reported, not approximated.
+    // Conditional formatting (Leap-20, visual/time Leap-21):
+    // cellIs, text, duplicate/unique, top10, above/below-
+    // average, expression, colour scales, data bars, icon
+    // sets and time-period rules, priority-ordered. Other
+    // rule types are reported, not approximated. Imported
+    // time-period rules carry no anchor (Excel evaluates
+    // against today; this model has no clock) and match
+    // nothing until re-anchored in the UI.
     {
         let mut rules: Vec<(i64, CfRule)> = Vec::new();
         let mut unsupported: Vec<String> = Vec::new();
@@ -2635,6 +2646,70 @@ fn xlsx_sheet(
                         .first()
                         .filter(|f| !f.is_empty())
                         .map(|f| CfKind::Formula(f.clone())),
+                    "colorScale" => (|| {
+                        let el = rule_el.child("colorScale")?;
+                        let thresholds: Vec<CfThreshold> = el
+                            .children_named("cfvo")
+                            .map(parse_cfvo)
+                            .collect::<Option<Vec<_>>>()?;
+                        let colours: Vec<u32> = el
+                            .children_named("color")
+                            .map(|c| c.attr("rgb").and_then(parse_color))
+                            .collect::<Option<Vec<_>>>()?;
+                        if thresholds.len() != colours.len() || !(2..=3).contains(&thresholds.len())
+                        {
+                            return None;
+                        }
+                        Some(CfKind::ColorScale {
+                            stops: thresholds.into_iter().zip(colours).collect(),
+                        })
+                    })(),
+                    "dataBar" => (|| {
+                        let el = rule_el.child("dataBar")?;
+                        let thresholds: Vec<CfThreshold> = el
+                            .children_named("cfvo")
+                            .map(parse_cfvo)
+                            .collect::<Option<Vec<_>>>()?;
+                        if thresholds.len() != 2 {
+                            return None;
+                        }
+                        let colour = el
+                            .child("color")
+                            .and_then(|c| c.attr("rgb"))
+                            .and_then(parse_color)?;
+                        let mut it = thresholds.into_iter();
+                        Some(CfKind::DataBar {
+                            min: it.next()?,
+                            max: it.next()?,
+                            colour,
+                            show_value: !matches!(el.attr("showValue"), Some("0") | Some("false")),
+                        })
+                    })(),
+                    "iconSet" => (|| {
+                        let el = rule_el.child("iconSet")?;
+                        let set = el.attr("iconSet").unwrap_or("3TrafficLights1").to_string();
+                        let count = cf_icon_count(&set)?;
+                        let thresholds: Vec<CfThreshold> = el
+                            .children_named("cfvo")
+                            .map(parse_cfvo)
+                            .collect::<Option<Vec<_>>>()?;
+                        if thresholds.len() != count {
+                            return None;
+                        }
+                        Some(CfKind::IconSet {
+                            set,
+                            thresholds,
+                            reverse: matches!(el.attr("reverse"), Some("1") | Some("true")),
+                            show_value: !matches!(el.attr("showValue"), Some("0") | Some("false")),
+                        })
+                    })(),
+                    "timePeriod" => rule_el
+                        .attr("timePeriod")
+                        .filter(|period| CF_TIME_PERIODS.contains(period))
+                        .map(|period| CfKind::TimePeriod {
+                            period: period.to_string(),
+                            reference_serial: None,
+                        }),
                     other => {
                         unsupported.push(format!(
                             "conditional formatting rule type {other:?} not imported"

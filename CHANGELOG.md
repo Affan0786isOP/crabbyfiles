@@ -20,6 +20,17 @@ version (currently 0.2.0, pre-release; packaging prep on
   Input-device activity capture and live-session proof
   stay owed.
 
+### Guest window-control requests (2026-12-18)
+- **Host focus/close for seamless guest windows**: protocol
+  kinds 19/20 (`WindowFocusRequest`/`WindowCloseRequest`)
+  under the negotiated `WINDOW_CONTROL` cap, known-open
+  validators on both sides, daemon `--window-control-file`
+  seam queue, host `guest-agent serve
+  --focus-window/--close-window`, and sync-loop apply via
+  wmctrl/swaymsg where the feed id maps directly
+  (Hyprland/native-Wayland counted unapplied). Fixture/
+  fake-tool evidence; live-guest proof owed.
+
 ### App-manifest generated-metadata drift gate (2026-12-18)
 - **`app_manifest.py check-generated`**: regenerates all 19
   apps' website/listing JSON in memory and byte-diffs the

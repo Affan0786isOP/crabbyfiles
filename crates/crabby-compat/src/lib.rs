@@ -96,7 +96,11 @@ pub use guest_agent_daemon::{
     DisplayKind, EndReason, GuestAgentConfig, GuestAgentReport, GuestEnvironment, GuestWindow,
     DEFAULT_DEVICE_PATH, DEFAULT_HANDSHAKE_TIMEOUT, MAX_QUEUED_INBOUND_MESSAGES, VIRTIO_PORT_NAME,
 };
-pub use guest_transport::{serve_session, TransportReport, DEFAULT_MAX_MESSAGES};
+pub use guest_transport::{
+    serve_session, serve_session_sequence_with_window_control,
+    serve_session_with_files_and_window_control, ServeWindowControlOptions, TransportReport,
+    WindowControlRequest, DEFAULT_MAX_MESSAGES, MAX_WINDOW_CONTROL_REQUESTS,
+};
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
     RuntimeChoice,

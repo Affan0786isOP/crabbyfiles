@@ -20,6 +20,16 @@
 # executed — the apply plan is validated, then the writer is
 # invoked directly with fixed arguments).
 #
+# Window control: host focus/close requests land in
+# $state_dir/window-control.seam (daemon-written, seq-numbered
+# under a session header). Each cycle applies new requests
+# with wmctrl (wmctrl/x11 feeds, id is the X window id) or
+# swaymsg (sway feed, id is the con_id). Hyprland feed ids
+# are folded hashes and native Wayland handle ids are
+# connection-local, so those requests are counted unapplied,
+# never guessed at. Best effort: the host confirms via the
+# focus/close announcements that follow.
+#
 # Drag-drop is names only: each cycle the agent syncs the
 # watched drop dir ($state_dir/drag-drop/drop — files placed
 # there are offered to the host by base name) into the seam
@@ -45,7 +55,7 @@ usage() {
 usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
                             [--feed wayland|x11|wmctrl|sway|hyprland|none]
                             [--clipboard wayland|x11|xclip|xsel|wl|none]
-                            [--drag-drop watch|none]
+                            [--drag-drop watch|none] [--window-control apply|none]
                             [--interval-ms N] [--agent-bin PATH]
                             [--execute]
 
@@ -66,6 +76,11 @@ usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
   --drag-drop MODE watch (default): sync the watched drop dir
                    drag-drop/drop into the drag-drop seam by
                    name each cycle; none disables it
+  --window-control MODE
+                   apply (default): apply host focus/close
+                   requests from window-control.seam via
+                   wmctrl/swaymsg where the feed id maps
+                   directly; none disables it
   --interval-ms N  loop interval, 100..60000 (default 1000)
   --agent-bin PATH crabby-guest-agent binary (default: PATH lookup)
   --execute        actually sync; without it, print the plan only
@@ -87,6 +102,7 @@ state_dir=
 feed_src=
 clip_tool=
 drag_drop=watch
+window_control=apply
 interval_ms=1000
 agent_bin=${CRABBY_GUEST_AGENT_BIN:-}
 execute=0
@@ -104,7 +120,7 @@ while [ $# -gt 0 ]; do
                 --help|-h) usage; exit 0 ;;
             esac
             ;;
-        --state-dir|--feed|--clipboard|--drag-drop|--interval-ms|--agent-bin)
+        --state-dir|--feed|--clipboard|--drag-drop|--window-control|--interval-ms|--agent-bin)
             seen="$seen $arg"
             [ $# -ge 1 ] || usage_die "$arg needs a value"
             val=$1; shift
@@ -113,6 +129,7 @@ while [ $# -gt 0 ]; do
                 --feed) feed_src=$val ;;
                 --clipboard) clip_tool=$val ;;
                 --drag-drop) drag_drop=$val ;;
+                --window-control) window_control=$val ;;
                 --interval-ms) interval_ms=$val ;;
                 --agent-bin) agent_bin=$val ;;
             esac
@@ -134,6 +151,8 @@ case $clip_tool in ''|wayland|x11|xclip|xsel|wl|none) ;; *)
     usage_die "--clipboard needs wayland, x11, xclip, xsel, wl, or none" ;; esac
 case $drag_drop in watch|none) ;; *)
     usage_die "--drag-drop needs watch or none" ;; esac
+case $window_control in apply|none) ;; *)
+    usage_die "--window-control needs apply or none" ;; esac
 
 # Auto-detect from the session environment. Detection only
 # picks which fixed command runs; nothing from the
@@ -170,6 +189,8 @@ applied_file=$state_dir/clipboard.applied
 refused_file=$state_dir/clipboard.refused
 intake_file=$state_dir/clipboard.intake
 drag_dir=$state_dir/drag-drop
+control_file=$state_dir/window-control.seam
+control_applied_file=$state_dir/window-control.applied
 drop_dir=$drag_dir/drop
 
 if [ "$execute" -eq 0 ]; then
@@ -177,6 +198,7 @@ if [ "$execute" -eq 0 ]; then
     echo "feed: $feed_src -> $feed_file"
     echo "clipboard: $clip_tool <-> $seam_file"
     echo "drag-drop: $drag_drop <-> $drag_dir (drop dir $drop_dir, names only)"
+    echo "window-control: $window_control <- $control_file (feed $feed_src)"
     echo "agent binary: ${agent_bin:-not found on PATH}"
     echo "mode: $mode (interval ${interval_ms}ms)"
     echo "re-run with --execute to sync"
@@ -211,7 +233,7 @@ done
 for f in "$feed_file" "$seam_file" "$applied_file" "$refused_file" "$intake_file" \
          "$state_dir/.feed.raw" "$state_dir/.feed.err" "$state_dir/.apply.err" \
          "$state_dir/.clip.raw" "$state_dir/.clip.err" \
-         "$state_dir/.drag.err" \
+         "$state_dir/.drag.err" "$control_file" "$control_applied_file" \
          "$state_dir/.serve.err"; do
     if [ -L "$f" ]; then die "$f is a symlink; refusing"; fi
     if [ -e "$f" ] && [ ! -f "$f" ]; then die "$f is not a regular file; refusing"; fi
@@ -503,11 +525,112 @@ sync_drag_drop() {
     return 0
 }
 
+
+sync_window_control() {
+    [ "$window_control" = apply ] || return 0
+    [ -f "$control_file" ] || return 0
+    if [ -L "$control_file" ]; then
+        log "window-control seam is a symlink; refusing"
+        return 1
+    fi
+    size=$(wc -c <"$control_file" 2>/dev/null | tr -d ' ')
+    case $size in ''|*[!0-9]*) log "window-control seam unreadable"; return 1 ;; esac
+    if [ "$size" -gt 16384 ]; then
+        log "window-control seam over size cap; refusing whole"
+        return 1
+    fi
+    applied_session=; applied_seq=0
+    if [ -f "$control_applied_file" ] && [ ! -L "$control_applied_file" ]; then
+        read -r applied_session applied_seq <"$control_applied_file" || true
+        case $applied_seq in ''|*[!0-9]*) applied_session=; applied_seq=0 ;; esac
+    fi
+    # Pass 1 validates the whole seam; nothing is applied
+    # from a malformed file. Pass 2 applies new requests.
+    session=; last_seq=0; applied=0; unapplied=0; failed=0
+    for pass in 1 2; do
+        seen_session=; seen_seq=0
+        while IFS= read -r line || [ -n "$line" ]; do
+            case $line in
+                '#session '*)
+                    [ -z "$seen_session" ] || { log "window-control seam malformed; refusing whole"; return 1; }
+                    seen_session=${line#'#session '}
+                    case $seen_session in ''|*[!A-Za-z0-9-]*) log "window-control seam malformed; refusing whole"; return 1 ;; esac
+                    ;;
+                '')
+                    log "window-control seam malformed; refusing whole"; return 1 ;;
+                *)
+                    [ -n "$seen_session" ] || { log "window-control seam malformed; refusing whole"; return 1; }
+                    seq=${line%%	*}; rest=${line#*	}
+                    action=${rest%%	*}; wid=${rest#*	}
+                    case $seq in ''|*[!0-9]*) log "window-control seam malformed; refusing whole"; return 1 ;; esac
+                    case $wid in ''|*[!0-9]*|0) return 1 ;; esac
+                    [ ${#seq} -le 9 ] && [ ${#wid} -le 10 ] || { log "window-control seam malformed; refusing whole"; return 1; }
+                    [ "$wid" -le 4294967295 ] || { log "window-control seam malformed; refusing whole"; return 1; }
+                    case $action in focus|close) ;; *) log "window-control seam malformed; refusing whole"; return 1 ;; esac
+                    [ "$seq" -gt "$seen_seq" ] || { log "window-control seam malformed; refusing whole"; return 1; }
+                    seen_seq=$seq
+                    [ "$pass" -eq 2 ] || continue
+                    [ "$seq" -gt "$applied_seq" ] || continue
+                    case $feed_src in
+                        wmctrl|x11)
+                            hex=$(printf '0x%x' "$wid")
+                            if [ "$action" = focus ]; then
+                                "$wmctrl_bin" -i -a "$hex" >/dev/null 2>&1
+                            else
+                                "$wmctrl_bin" -i -c "$hex" >/dev/null 2>&1
+                            fi
+                            ;;
+                        sway)
+                            if [ "$action" = focus ]; then
+                                "$swaymsg_bin" "[con_id=$wid] focus" >/dev/null 2>&1
+                            else
+                                "$swaymsg_bin" "[con_id=$wid] kill" >/dev/null 2>&1
+                            fi
+                            ;;
+                        *)
+                            unapplied=$((unapplied + 1)); continue ;;
+                    esac
+                    if [ $? -eq 0 ]; then
+                        applied=$((applied + 1))
+                    else
+                        failed=$((failed + 1))
+                    fi
+                    ;;
+            esac
+        done <"$control_file"
+        [ -n "$seen_session" ] || { log "window-control seam malformed; refusing whole"; return 1; }
+        if [ "$pass" -eq 1 ]; then
+            session=$seen_session; last_seq=$seen_seq
+            if [ "$session" != "$applied_session" ]; then
+                applied_seq=0
+            fi
+        fi
+    done
+    # Advance past everything seen this cycle (best effort:
+    # failed/unapplied requests are counted and logged, not
+    # retried forever; the host confirms via announcements).
+    if [ "$session" != "$applied_session" ] || [ "$last_seq" -gt "$applied_seq" ]; then
+        printf '%s %s\n' "$session" "$last_seq" >"$control_applied_file.tmp" \
+            && chmod 600 "$control_applied_file.tmp" \
+            && mv "$control_applied_file.tmp" "$control_applied_file" \
+            || { rm -f "$control_applied_file.tmp"; log "window-control applied-state write failed"; return 1; }
+    fi
+    if [ "$unapplied" -gt 0 ]; then
+        log "window-control: $unapplied request(s) unapplied (feed $feed_src id does not map to a control tool)"
+    fi
+    if [ "$failed" -gt 0 ]; then
+        log "window-control: $failed request(s) failed in control tool"
+        return 1
+    fi
+    return 0
+}
+
 cycle() {
     rc=0
     sync_feed || rc=1
     sync_clipboard || rc=1
     sync_drag_drop || rc=1
+    sync_window_control || rc=1
     return $rc
 }
 

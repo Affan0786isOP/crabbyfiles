@@ -1,5 +1,5 @@
 [Unit]
-Description=CrabbyFiles guest agent (seamless VM windows/clipboard/file transfer, drag-drop names)
+Description=CrabbyFiles guest agent (seamless VM windows/clipboard/file transfer, drag-drop names, window control)
 Documentation=https://github.com/crabbyfiles/crabbyfiles/blob/main/docs/COMPATIBILITY.md
 After=graphical-session.target
 PartOf=graphical-session.target
@@ -15,10 +15,14 @@ Type=simple
 # the watched drop dir (%t/crabby-guest/drag-drop/drop) and
 # received.names lists host offers. Real file-manager drag
 # events are not captured or claimed.
+# Host window focus/close requests are queued by the daemon
+# in %t/crabby-guest/window-control.seam; the sync unit
+# applies them via wmctrl/swaymsg where the feed id maps
+# directly (Hyprland/native-Wayland ids do not).
 RuntimeDirectory=crabby-guest
 RuntimeDirectoryMode=0700
 ExecStartPre=/usr/bin/mkdir -p %h/.local/share/crabby/guest-agent/files-inbox %h/.local/share/crabby/guest-agent/files-outbox
-ExecStart=/usr/local/bin/crabby-guest-agent --windows-feed %t/crabby-guest/windows.feed --clipboard-file %t/crabby-guest/clipboard.seam --file-inbox %h/.local/share/crabby/guest-agent/files-inbox --file-outbox %h/.local/share/crabby/guest-agent/files-outbox --drag-drop-dir %t/crabby-guest/drag-drop --reconnect-secs 5 --execute
+ExecStart=/usr/local/bin/crabby-guest-agent --windows-feed %t/crabby-guest/windows.feed --clipboard-file %t/crabby-guest/clipboard.seam --file-inbox %h/.local/share/crabby/guest-agent/files-inbox --file-outbox %h/.local/share/crabby/guest-agent/files-outbox --drag-drop-dir %t/crabby-guest/drag-drop --window-control-file %t/crabby-guest/window-control.seam --reconnect-secs 5 --execute
 Restart=on-failure
 RestartSec=5
 # The agent only reads/writes its seam files and the
