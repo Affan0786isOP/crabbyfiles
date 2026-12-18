@@ -77,6 +77,12 @@ pub use wiring::{
 
 pub mod agent;
 pub mod i18n;
+pub mod triage;
+pub use triage::{
+    duplicate_groups, followup_subject_key, reply_for, send_later_at, DuplicateGroup, FollowUp,
+    FollowUpQueue, FollowUpState, ScheduledSend, ScheduledSendQueue, SendLaterPreset, SenderList,
+    SenderVerdict,
+};
 pub mod interop;
 
 pub use i18n::{folder_label, tr, Locale};
@@ -1250,6 +1256,14 @@ pub struct MailStore {
     pub pending_expunges: Vec<PendingExpunge>,
     /// Locally snoozed messages (hidden until their deadline).
     pub snoozed: SnoozeQueue,
+    /// Leap-3: drafts scheduled for later send (still drafts
+    /// until the deadline drains them to the Outbox).
+    pub scheduled_sends: ScheduledSendQueue,
+    /// Leap-3: sent mail watched for a reply (follow-up nudge).
+    pub follow_ups: FollowUpQueue,
+    /// Leap-3: sender allow/block list (local verdicts only;
+    /// blocking never deletes or reports mail by itself).
+    pub sender_list: SenderList,
     /// Account shown on launch (multi-account switching).
     /// `None` in older stores: the GUI falls back to the first
     /// configured account, then the first account.
@@ -4627,6 +4641,15 @@ impl MailStore {
             ),
             ("snoozed".into(), Json::Str(self.snoozed.serialize())),
             (
+                "scheduled_sends".into(),
+                Json::Str(self.scheduled_sends.serialize()),
+            ),
+            ("follow_ups".into(), Json::Str(self.follow_ups.serialize())),
+            (
+                "sender_list".into(),
+                Json::Str(self.sender_list.serialize()),
+            ),
+            (
                 "rules".into(),
                 Json::Arr(
                     self.rules
@@ -4931,6 +4954,15 @@ impl MailStore {
         }
         if let Some(text) = j.get("snoozed").and_then(Json::as_str) {
             store.snoozed = SnoozeQueue::deserialize(text);
+        }
+        if let Some(text) = j.get("scheduled_sends").and_then(Json::as_str) {
+            store.scheduled_sends = ScheduledSendQueue::deserialize(text);
+        }
+        if let Some(text) = j.get("follow_ups").and_then(Json::as_str) {
+            store.follow_ups = FollowUpQueue::deserialize(text);
+        }
+        if let Some(text) = j.get("sender_list").and_then(Json::as_str) {
+            store.sender_list = SenderList::deserialize(text);
         }
         for r in j.get("rules").and_then(Json::as_arr).unwrap_or(&[]) {
             store.rules.push(Rule {

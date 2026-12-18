@@ -445,6 +445,69 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "Anhangname enthält",
     ),
     (
+        "send_later",
+        "Send later",
+        "Enviar más tarde",
+        "Envoyer plus tard",
+        "Später senden",
+    ),
+    (
+        "scheduled",
+        "Scheduled",
+        "Programados",
+        "Programmés",
+        "Geplant",
+    ),
+    (
+        "follow_up",
+        "Follow up if no reply",
+        "Recordar si no hay respuesta",
+        "Relancer sans réponse",
+        "Erinnern, falls keine Antwort",
+    ),
+    (
+        "follow_up_due",
+        "No reply yet",
+        "Aún sin respuesta",
+        "Pas encore de réponse",
+        "Noch keine Antwort",
+    ),
+    (
+        "block_sender",
+        "Block sender",
+        "Bloquear remitente",
+        "Bloquer l'expéditeur",
+        "Absender blockieren",
+    ),
+    (
+        "allow_sender",
+        "Allow sender",
+        "Permitir remitente",
+        "Autoriser l'expéditeur",
+        "Absender erlauben",
+    ),
+    (
+        "blocked_senders",
+        "Blocked senders",
+        "Remitentes bloqueados",
+        "Expéditeurs bloqués",
+        "Blockierte Absender",
+    ),
+    (
+        "duplicates",
+        "Possible duplicates",
+        "Posibles duplicados",
+        "Doublons possibles",
+        "Mögliche Duplikate",
+    ),
+    (
+        "cancel_scheduled",
+        "Cancel scheduled send",
+        "Cancelar envío programado",
+        "Annuler l'envoi programmé",
+        "Geplanten Versand abbrechen",
+    ),
+    (
         "rule_archive",
         "Move to Archive",
         "Mover a Archivo",
@@ -684,7 +747,16 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), CATALOG.len(), "duplicate i18n key");
         assert!(CATALOG.len() >= 100, "catalog shrank: {}", CATALOG.len());
-        for key in ["health", "rule_archive", "attachment_too_large", "retry"] {
+        for key in [
+            "health",
+            "rule_archive",
+            "attachment_too_large",
+            "retry",
+            "send_later",
+            "follow_up",
+            "block_sender",
+            "duplicates",
+        ] {
             for locale in [Locale::En, Locale::Es, Locale::Fr, Locale::De] {
                 assert_ne!(tr(locale, key), key, "{key} untranslated");
             }
