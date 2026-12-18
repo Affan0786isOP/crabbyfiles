@@ -794,6 +794,9 @@ def test_workflow_wiring():
     required = ["packaging/**", "crates/*/Cargo.toml",
                 "crates/*/src/main.rs", "crates/*/src/bin/**",
                 "assets/**", "Cargo.toml", "LICENSE", "README.md",
+                # check-release-facts.py pins LICENSE/SECURITY/
+                # CONTRIBUTING claims to each other.
+                "SECURITY.md", "CONTRIBUTING.md",
                 "docs/USER_GUIDE.md", "docs/SHELL_INTEGRATION.md",
                 ".github/workflows/packaging.yml",
                 ".github/workflows/distro-iso.yml",
