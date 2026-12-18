@@ -24,16 +24,28 @@ use crate::guest_agent::{
     PROTOCOL_VERSION,
 };
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 /// Cap on host messages collected during the bounded wait, so a
 /// hostile or broken host cannot stream unbounded frames at the
 /// guest.
 pub const MAX_RECEIVED_MESSAGES: usize = 1024;
+
+/// Guest-side ceiling on one inbound (host -> guest) clipboard
+/// payload, matching the `ClipboardPolicy` cap the host side
+/// enforces. The frame cap alone would allow slightly more;
+/// a host exceeding the policy ceiling is refused, not
+/// truncated.
+pub const MAX_INBOUND_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 /// Guest-side session state: what was offered, what the host
 /// granted, and the lifecycle the guest must keep consistent
@@ -262,11 +274,23 @@ impl ClientSession {
             return Err("host message before the hello handshake completed".into());
         }
         match msg {
-            AgentMessage::Clipboard { guest_to_host, .. } => {
+            AgentMessage::Clipboard {
+                guest_to_host,
+                data,
+                ..
+            } => {
                 self.require_cap(caps::CLIPBOARD, "clipboard")?;
                 if *guest_to_host {
                     return Err("guest->host clipboard is guest-originated, refused inbound".into());
                 }
+                if data.len() > MAX_INBOUND_CLIPBOARD_BYTES {
+                    return Err(format!(
+                        "inbound clipboard payload {} bytes over the guest's \
+                         {MAX_INBOUND_CLIPBOARD_BYTES}-byte ceiling",
+                        data.len()
+                    ));
+                }
+                encode_message(msg)?;
                 Ok(())
             }
             AgentMessage::DragDropOffer { guest_to_host, .. } => {
@@ -297,40 +321,90 @@ pub struct ClientReport {
     pub received: Vec<String>,
 }
 
+/// Why reading a frame failed. A wait timeout is distinguished
+/// by `ErrorKind`, never by matching error text (locale/OS
+/// fragile), and whether it struck mid-frame: a timeout at a
+/// frame boundary is the normal end of a bounded wait, a
+/// timeout with a partial header/body already read is a
+/// truncated host frame and an error.
+#[cfg(unix)]
+#[derive(Debug)]
+enum FrameReadError {
+    Message(String),
+    Timeout { partial: bool },
+}
+
+#[cfg(unix)]
+impl FrameReadError {
+    fn into_message(self) -> String {
+        match self {
+            FrameReadError::Message(m) => m,
+            FrameReadError::Timeout { partial: true } => {
+                "timed out mid-frame (truncated host frame)".into()
+            }
+            FrameReadError::Timeout { partial: false } => "read timed out".into(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
 /// Read one frame, refusing an over-cap declared length from the
 /// header before allocating the body. `Ok(None)` is a clean EOF
 /// at a frame boundary; a partial header/body is an error.
-fn read_frame(stream: &mut UnixStream) -> Result<Option<AgentMessage>, String> {
+#[cfg(unix)]
+fn read_frame(stream: &mut UnixStream) -> Result<Option<AgentMessage>, FrameReadError> {
     let mut header = [0u8; 4];
     let mut filled = 0;
     while filled < 4 {
         match stream.read(&mut header[filled..]) {
             Ok(0) if filled == 0 => return Ok(None),
-            Ok(0) => return Err("connection closed mid-frame-header".into()),
+            Ok(0) => {
+                return Err(FrameReadError::Message(
+                    "connection closed mid-frame-header".into(),
+                ))
+            }
             Ok(n) => filled += n,
-            Err(e) => return Err(format!("read failed: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_timeout(&e) => {
+                return Err(FrameReadError::Timeout {
+                    partial: filled > 0,
+                })
+            }
+            Err(e) => return Err(FrameReadError::Message(format!("read failed: {e}"))),
         }
     }
     let len = u32::from_le_bytes(header) as usize;
     if len == 0 {
-        return Err("zero-length frame".into());
+        return Err(FrameReadError::Message("zero-length frame".into()));
     }
     if len > MAX_FRAME_BYTES {
-        return Err(format!(
+        return Err(FrameReadError::Message(format!(
             "declared frame length {len} is over the {MAX_FRAME_BYTES}-byte cap"
-        ));
+        )));
     }
     let mut buf = Vec::with_capacity(4 + len);
     buf.extend_from_slice(&header);
     buf.resize(4 + len, 0);
-    stream
-        .read_exact(&mut buf[4..])
-        .map_err(|e| format!("connection closed mid-frame: {e}"))?;
-    let (msg, consumed) = decode_frame(&buf)?;
+    stream.read_exact(&mut buf[4..]).map_err(|e| {
+        if is_timeout(&e) {
+            FrameReadError::Timeout { partial: true }
+        } else {
+            FrameReadError::Message(format!("connection closed mid-frame: {e}"))
+        }
+    })?;
+    let (msg, consumed) = decode_frame(&buf).map_err(FrameReadError::Message)?;
     debug_assert_eq!(consumed, buf.len());
     Ok(Some(msg))
 }
 
+#[cfg(unix)]
 fn write_frame(stream: &mut UnixStream, msg: &AgentMessage) -> Result<(), String> {
     let bytes = encode_message(msg)?;
     stream
@@ -346,7 +420,10 @@ fn write_frame(stream: &mut UnixStream, msg: &AgentMessage) -> Result<(), String
 ///
 /// The socket path must already exist and be a socket — the
 /// client never creates it. `timeout` bounds connect-side
-/// reads/writes for the handshake and script.
+/// reads/writes for the handshake and script. `wait` is a
+/// total collection deadline, not a per-read timeout: a host
+/// drip-feeding frames cannot extend it.
+#[cfg(unix)]
 pub fn run_client(
     socket: &Path,
     agent_name: &str,
@@ -375,7 +452,8 @@ pub fn run_client(
         .map_err(|e| format!("cannot set write timeout: {e}"))?;
 
     write_frame(&mut stream, &hello)?;
-    let ack = read_frame(&mut stream)?
+    let ack = read_frame(&mut stream)
+        .map_err(FrameReadError::into_message)?
         .ok_or_else(|| "host closed the connection before hello-ack".to_string())?;
     session.accept_ack(&ack)?;
 
@@ -391,15 +469,20 @@ pub fn run_client(
 
     let mut received = Vec::new();
     if !wait.is_zero() && !session.is_closed() {
-        stream
-            .set_read_timeout(Some(wait))
-            .map_err(|e| format!("cannot set wait timeout: {e}"))?;
+        let deadline = Instant::now() + wait;
         loop {
             if received.len() >= MAX_RECEIVED_MESSAGES {
                 return Err(format!(
                     "host sent over the {MAX_RECEIVED_MESSAGES}-message collection cap"
                 ));
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            stream
+                .set_read_timeout(Some(remaining))
+                .map_err(|e| format!("cannot set wait timeout: {e}"))?;
             match read_frame(&mut stream) {
                 Ok(Some(msg)) => {
                     session.accept_inbound(&msg)?;
@@ -408,16 +491,12 @@ pub fn run_client(
                         break;
                     }
                 }
-                // Clean EOF ends collection; a wait timeout is
-                // the normal "host had nothing more to say".
+                // Clean EOF, or a timeout at a frame boundary,
+                // ends collection normally. A mid-frame timeout
+                // is a truncated host frame: an error.
                 Ok(None) => break,
-                Err(e)
-                    if e.contains("Resource temporarily unavailable")
-                        || e.contains("timed out") =>
-                {
-                    break;
-                }
-                Err(e) => return Err(e),
+                Err(FrameReadError::Timeout { partial: false }) => break,
+                Err(e) => return Err(e.into_message()),
             }
         }
     }
@@ -430,10 +509,26 @@ pub fn run_client(
     })
 }
 
+/// Non-Unix stub: the session validator above is portable,
+/// the Unix-socket transport is not (same treatment as
+/// `qmp_transport::qmp_exec_unix`).
+#[cfg(not(unix))]
+pub fn run_client(
+    _socket: &Path,
+    _agent_name: &str,
+    _offered_caps: u32,
+    _script: &[AgentMessage],
+    _timeout: Duration,
+    _wait: Duration,
+) -> Result<ClientReport, String> {
+    Err("guest-agent client Unix-socket transport is only available on Unix hosts".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::guest_agent::ClipboardFormat;
+    #[cfg(unix)]
     use std::os::unix::net::UnixListener;
 
     fn ack(caps_granted: u32, ceiling: u32) -> AgentMessage {
@@ -588,6 +683,7 @@ mod tests {
         assert!(s.is_closed());
     }
 
+    #[cfg(unix)]
     fn temp_socket(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "crabby-guest-agent-client-{}-{name}",
@@ -599,6 +695,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn client_handshakes_sends_script_and_collects_host_messages() {
         let path = temp_socket("roundtrip");
         let listener = UnixListener::bind(&path).unwrap();
@@ -676,6 +773,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn client_refuses_missing_non_socket_and_hostile_ack() {
         let missing = temp_socket("missing");
         assert!(run_client(
@@ -744,6 +842,100 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("over the"), "{err}");
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn inbound_clipboard_held_to_guest_ceiling() {
+        let mut s = ClientSession::new(caps::CLIPBOARD);
+        s.accept_ack(&ack(caps::CLIPBOARD, 0)).unwrap();
+        let over = AgentMessage::Clipboard {
+            guest_to_host: false,
+            format: ClipboardFormat::Text,
+            data: vec![b'x'; MAX_INBOUND_CLIPBOARD_BYTES + 1],
+        };
+        let err = s.accept_inbound(&over).unwrap_err();
+        assert!(err.contains("ceiling"), "{err}");
+        let at = AgentMessage::Clipboard {
+            guest_to_host: false,
+            format: ClipboardFormat::Text,
+            data: vec![b'x'; MAX_INBOUND_CLIPBOARD_BYTES],
+        };
+        s.accept_inbound(&at).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_timeout_mid_frame_is_an_error_not_clean_end() {
+        let path = temp_socket("midframe");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_frame(&mut stream).unwrap();
+            write_frame(&mut stream, &ack(caps::KNOWN, 0)).unwrap();
+            // Partial header, then stall past the client's wait.
+            stream.write_all(&[0x40, 0x00]).unwrap();
+            std::thread::sleep(Duration::from_millis(900));
+        });
+        let err = run_client(
+            &path,
+            "agent",
+            caps::KNOWN,
+            &[],
+            Duration::from_secs(5),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(err.contains("mid-frame"), "{err}");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_is_a_total_deadline_not_per_read() {
+        let path = temp_socket("dripfeed");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_frame(&mut stream).unwrap();
+            write_frame(&mut stream, &ack(caps::CLIPBOARD, 0)).unwrap();
+            // Drip-feed well inside any per-read wait; only a
+            // total deadline ends collection promptly.
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(100));
+                if write_frame(
+                    &mut stream,
+                    &AgentMessage::Clipboard {
+                        guest_to_host: false,
+                        format: ClipboardFormat::Text,
+                        data: b"drip".to_vec(),
+                    },
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        let report = run_client(
+            &path,
+            "agent",
+            caps::KNOWN,
+            &[],
+            Duration::from_secs(5),
+            Duration::from_millis(450),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "collection ran {:?}, past the total wait deadline",
+            started.elapsed()
+        );
+        assert!(!report.received.is_empty());
+        assert!(report.received.len() < 40);
+        drop(server);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
