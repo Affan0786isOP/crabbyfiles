@@ -104,6 +104,10 @@ Copy-Item (Join-Path $RepoRoot 'docs\SHELL_INTEGRATION.md') (Join-Path $StageDir
 $ZipPath = Join-Path $DistDir "$StageName.zip"
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 Compress-Archive -Path $StageDir -DestinationPath $ZipPath
+# Remove the stage dir like the linux/macos twins: dist\ is
+# the release directory verify-release.sh checks, and a
+# leftover stage dir reads as an unlisted asset there.
+Remove-Item $StageDir -Recurse -Force
 
 Write-Host "Wrote $ZipPath"
 Write-Host "Contents: crabbyfiles.exe, crabby_shell.dll (keep them side by side), LICENSE, README.md, docs\"

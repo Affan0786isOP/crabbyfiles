@@ -125,6 +125,12 @@ unsigned/pre-release until the publish steps are done for real.
       without an opt-in documented there first).
 
 ## Publish
+- [ ] Offline publish-path dry run green on the release commit:
+      `python3 tools/signing/release-dry-run.py` (add
+      `--with-setup` when the installer asset ships) — stub
+      binaries through all three package-zip scripts, exact
+      draft-notes asset names in `dist/`, SHA256SUMS
+      generate/verify round trip, tampered asset refused.
 - [ ] Tag the release commit (`vX.Y.Z`) with clean git history.
 - [ ] Attach binaries/installers + checksums (SHA-256) to the release.
 - [ ] Push to GitHub (public repo: crabbyfiles/crabbyfiles).

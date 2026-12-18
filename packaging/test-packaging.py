@@ -1444,6 +1444,29 @@ def test_portable_zips(rows, tmp):
           "windows-smoke.ps1 guards temp root before fixture mkdir")
 
 
+def test_release_dry_run():
+    """Whole publish path, stub binaries: zip scripts -> exact
+    draft-notes asset names -> SHA256SUMS generate/verify ->
+    tamper refused. Catches asset-name/sums drift the per-script
+    fixtures cannot (e.g. the windows stage dir left in dist/
+    reading as an unlisted asset to verify-release.sh)."""
+    script = ROOT / "tools/signing/release-dry-run.py"
+    for extra in ([], ["--with-setup"]):
+        proc = run([sys.executable, str(script), *extra], timeout=180)
+        check(proc.returncode == 0 and "release-dry-run: OK" in proc.stdout,
+              f"release dry run {' '.join(extra) or '(zips only)'} "
+              f"rc{proc.returncode} ({proc.stderr.strip()})")
+    proc = run([sys.executable, str(script), "--bogus"])
+    check(proc.returncode == 2,
+          f"release dry run --bogus refused rc2 (got {proc.returncode})")
+    # package-zip.ps1 twin: stage dir removed after zipping, so
+    # dist\ holds only release assets (text pin; no pwsh here).
+    ps1 = (ROOT / "packaging/windows/package-zip.ps1").read_text()
+    check(ps1.index("Compress-Archive")
+          < ps1.rindex("Remove-Item $StageDir -Recurse -Force"),
+          "package-zip.ps1 removes stage dir after Compress-Archive")
+
+
 def test_workflow_wiring():
     """Path filter + ISCC/QEMU CI wiring cannot silently rot."""
     import re
@@ -2398,6 +2421,7 @@ def main():
         test_linux(rows, tmp)
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)
+        test_release_dry_run()
     if FAILURES:
         print(f"\ntest-packaging: {len(FAILURES)} FAILURE(S)")
         return 1
