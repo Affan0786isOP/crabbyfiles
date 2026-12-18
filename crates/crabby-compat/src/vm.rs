@@ -385,12 +385,31 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
             v.errors
                 .push(format!("Looking Glass shm path {shown} is not absolute"));
         }
-        if shown.contains(',') || shown.chars().any(|c| c.is_control()) {
+        if shown.contains(',') || shown.chars().any(|c| c.is_control() || c.is_whitespace()) {
             v.errors.push(
-                "Looking Glass shm path must not contain commas or control characters \
-                 (argv safety)"
+                "Looking Glass shm path must not contain commas, whitespace, or \
+                 control characters (argv safety; printed prepare step must \
+                 stay shell-unambiguous)"
                     .into(),
             );
+        }
+        if lg.shm_path.to_str().is_none() {
+            v.errors
+                .push("Looking Glass shm path must be valid UTF-8".into());
+        }
+        if shown.ends_with('/') {
+            v.errors.push(format!(
+                "Looking Glass shm path {shown} names a directory, not a file"
+            ));
+        }
+        if lg
+            .shm_path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            v.errors.push(format!(
+                "Looking Glass shm path {shown} must not contain .. components"
+            ));
         }
         if lg.shm_path.file_name().is_none() {
             v.errors
@@ -1040,6 +1059,21 @@ mod tests {
             },
             LookingGlassVm {
                 shm_path: PathBuf::from("/"),
+                width: 1920,
+                height: 1080,
+            },
+            LookingGlassVm {
+                shm_path: PathBuf::from("/dev/shm/has space"),
+                width: 1920,
+                height: 1080,
+            },
+            LookingGlassVm {
+                shm_path: PathBuf::from("/dev/shm/looking-glass/"),
+                width: 1920,
+                height: 1080,
+            },
+            LookingGlassVm {
+                shm_path: PathBuf::from("/dev/shm/../etc/lg"),
                 width: 1920,
                 height: 1080,
             },

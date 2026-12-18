@@ -85,8 +85,26 @@ fn path_problems(path: &Path) -> Vec<String> {
             "shm path {shown} contains a comma, which QEMU option parsing would split on"
         ));
     }
-    if shown.chars().any(|c| c.is_control()) {
-        problems.push("shm path contains control characters".into());
+    if shown.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        problems.push(
+            "shm path contains whitespace or control characters (printed \
+             prepare steps must stay shell-unambiguous)"
+                .into(),
+        );
+    }
+    if path.to_str().is_none() {
+        problems.push("shm path must be valid UTF-8".into());
+    }
+    if shown.ends_with('/') {
+        problems.push(format!("shm path {shown} names a directory, not a file"));
+    }
+    // A `..` component would let /dev/shm/../etc/... pass the
+    // tmpfs prefix check while landing off tmpfs (Remy, #402).
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        problems.push(format!("shm path {shown} must not contain .. components"));
     }
     if path.file_name().is_none() {
         problems.push(format!("shm path {shown} names no file"));
