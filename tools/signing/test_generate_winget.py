@@ -38,13 +38,14 @@ class WingetGeneratorTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_gen(self, *extra, version="0.1.4", url=URL, installer=None):
+    def run_gen(self, *extra, version="0.1.4", url=URL, installer=None,
+                out=None):
         return gen.main(
             [
                 "--version", version,
                 "--installer-file", str(installer or self.installer),
                 "--installer-url", url,
-                "--out", str(self.out),
+                "--out", str(out if out is not None else self.out),
                 *extra,
             ]
         )
@@ -141,6 +142,40 @@ class WingetGeneratorTests(unittest.TestCase):
                 self.run_gen(*extra)
             self.assertEqual(ctx.exception.code, 2, extra)
         self.assertFalse(self.out.exists())
+
+    def test_refuses_symlinked_manifest_destination(self):
+        # write_text used to follow the link and overwrite the target.
+        victim = self.root / "victim.txt"
+        victim.write_text("VICTIM\n")
+        self.manifest_dir().mkdir(parents=True)
+        (self.manifest_dir() / "RoshanKumarSingh.CrabbyFiles.yaml").symlink_to(
+            victim
+        )
+        self.assertEqual(self.run_gen(), 1)
+        self.assertEqual(victim.read_text(), "VICTIM\n")
+        # Preflighted: no sibling manifest was written either.
+        self.assertEqual(
+            [p.name for p in self.manifest_dir().iterdir()],
+            ["RoshanKumarSingh.CrabbyFiles.yaml"],
+        )
+
+    def test_refuses_symlinked_out_component(self):
+        victim_dir = self.root / "victim-dir"
+        victim_dir.mkdir()
+        link = self.root / "link-out"
+        link.symlink_to(victim_dir, target_is_directory=True)
+        self.assertEqual(self.run_gen(out=link), 1)
+        self.assertEqual(list(victim_dir.iterdir()), [])
+
+    def test_refuses_system_and_spelled_out(self):
+        for bad in ("/etc/winget-out", "//etc/winget-out",
+                    str(self.root / ".." / "out"), "/"):
+            self.assertEqual(self.run_gen(out=bad), 1, bad)
+        self.assertFalse(self.out.exists())
+
+    def test_regeneration_over_regular_files_still_works(self):
+        self.assertEqual(self.run_gen(), 0)
+        self.assertEqual(self.run_gen(), 0)
 
 
 if __name__ == "__main__":

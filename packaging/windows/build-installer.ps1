@@ -40,6 +40,23 @@ $Iss = Join-Path $Root "packaging\windows\crabbyfiles.iss"
 $ReleaseDir = Join-Path $Root "target\release"
 $Marker = Join-Path $ReleaseDir ".crabby-stub-binaries"
 
+# A junction/symlink output or stage directory would redirect the
+# recursive deletes and writes below into its target, so existing
+# destinations must be plain directories (same guard as
+# package-zip.ps1). Checked before anything is deleted or written.
+function Assert-PlainDirectory([string]$Path, [string]$What) {
+    $item = Get-Item -LiteralPath $Path -Force `
+        -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return }
+    if ($item.Attributes -band
+        [System.IO.FileAttributes]::ReparsePoint) {
+        throw "$What is a junction/symlink: $Path (refusing)"
+    }
+    if (-not $item.PSIsContainer) {
+        throw "$What is not a directory: $Path (refusing)"
+    }
+}
+
 function Find-Iscc {
     if ($IsccPath) {
         if (-not (Test-Path $IsccPath -PathType Leaf)) {
@@ -72,6 +89,7 @@ if ($Binaries.Count -eq 0) { throw "no binaries parsed from $Catalog" }
 $Iscc = Find-Iscc
 
 if ($StubBinaries) {
+    Assert-PlainDirectory $ReleaseDir "target release directory"
     $existing = Join-Path $ReleaseDir "crabbyfiles.exe"
     if ((Test-Path $existing) -and -not (Test-Path $Marker) -and -not $Force) {
         throw "$existing exists without a stub marker; refusing to overwrite real binaries (pass -Force to replace)."
@@ -108,6 +126,7 @@ if ($missing.Count -gt 0) {
         ". Build the suite first (cargo build --release, -p list in the .iss header) or pass -StubBinaries.")
 }
 
+Assert-PlainDirectory (Join-Path $Root "dist") "dist directory"
 Write-Host "ISCC: $Iscc"
 & $Iscc $Iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
@@ -143,6 +162,7 @@ if ($SmokeTest) {
         throw "-SmokeTest needs RUNNER_TEMP or TEMP set for its install dir."
     }
     $Dir = Join-Path $base "crabby-install-smoke"
+    Assert-PlainDirectory $Dir "installer smoke directory"
     if (Test-Path $Dir) { Remove-Item $Dir -Recurse -Force }
 
     function Invoke-Silent([string]$Exe, [string[]]$Arguments, [string]$What) {

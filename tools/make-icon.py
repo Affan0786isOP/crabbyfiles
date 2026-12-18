@@ -6,6 +6,8 @@ Ferris, the Rust mascot) on a deep-navy rounded square.
 Usage: python3 tools/make-icon.py [output-dir] [size ...]
 Default output: assets/icons/crabbyfiles-{size}.png
 """
+import os
+import stat
 import struct
 import sys
 import zlib
@@ -129,8 +131,90 @@ def chunk(kind, data):
 def write_png(path, size):
     ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)  # RGBA
     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(render(size), 9)) + chunk(b"IEND", b"")
-    path.write_bytes(png)
+    # O_NOFOLLOW: never write through a symlink at the destination
+    # (check_out_destination preflights, this closes the race).
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(png)
     return len(png)
+
+
+SYSTEM_OUT_PREFIXES = (
+    "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot",
+    "/proc", "/sys", "/dev", "/root", "/opt", "/System", "/Library",
+    "/private/etc",
+)
+
+
+def check_out_destination(raw_out, out, names):
+    """Refuse an output tree that would write through a symlink or
+    into a system directory. Returns a problem string or None.
+
+    write_bytes follows symlinks, so a symlinked icon file (or any
+    symlinked component of the output path) would be overwritten in
+    its target. Every icon destination is preflighted before any
+    directory is created or file written, so a refusal never leaves
+    a partial set. raw_out is None for the default assets/icons
+    directory, where only the destinations themselves are checked
+    (a checkout may legitimately sit under a symlinked parent).
+    """
+    if raw_out is not None:
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_out):
+            return f"output dir {raw_out!r} contains control characters"
+        parts = raw_out.split("/")
+        if "" in parts[1:-1] or "." in parts or ".." in parts:
+            return (
+                f"output dir {raw_out!r} has doubled-slash or dot "
+                "components; spell the output directory plainly"
+            )
+        absolute = out if out.is_absolute() else Path.cwd() / out
+        spelled = str(absolute)
+        if spelled in ("/", "/home", "/var") or any(
+            spelled == prefix or spelled.startswith(prefix + "/")
+            for prefix in SYSTEM_OUT_PREFIXES
+        ):
+            return f"output dir {raw_out!r} is inside a system directory"
+        # Walk every existing component of the destination directory.
+        current = Path(absolute.anchor)
+        for part in absolute.parts[1:]:
+            current = current / part
+            try:
+                mode = os.lstat(current).st_mode
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                return f"cannot stat output path component {current}: {exc}"
+            if stat.S_ISLNK(mode):
+                # macOS ships /tmp and /var as links into /private;
+                # those two, pointing at their canonical targets,
+                # are the OS itself, not a planted redirect.
+                if str(current) in ("/tmp", "/var") and os.readlink(
+                    current
+                ) in ("private/tmp", "private/var", "/private/tmp",
+                      "/private/var"):
+                    continue
+                return (
+                    f"output path component {current} is a symlink; "
+                    "refusing to write icons through it"
+                )
+            if not stat.S_ISDIR(mode):
+                return f"output path component {current} is not a directory"
+    for name in names:
+        dest = out / name
+        try:
+            mode = os.lstat(dest).st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return f"cannot stat icon destination {dest}: {exc}"
+        if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+            return (
+                f"icon destination {dest} exists and is not a "
+                "regular file; refusing to write through it"
+            )
+    return None
 
 
 def main(argv):
@@ -156,6 +240,12 @@ def main(argv):
             return 2
         sizes.append(size)
     sizes = sizes or list(SIZES)
+    problem = check_out_destination(
+        args[0] if args else None, out,
+        [f"crabbyfiles-{size}.png" for size in sizes])
+    if problem:
+        print(f"make-icon: {problem}", file=sys.stderr)
+        return 2
     if out.exists() and not out.is_dir():
         print(f"make-icon: {out} exists and is not a directory",
               file=sys.stderr)

@@ -135,6 +135,35 @@ impl FilesApp {
                 path: path("path")?,
                 new_name: arg_str(args, "new_name")?.to_string(),
             },
+            // Leap-11: read-only batch rename preview. Each row
+            // is {"path": ..., "new_name": <bare name>};
+            // execution stays with the host/GUI journal.
+            "batch_rename_plan" => AgentRequest::BatchRenamePlan {
+                renames: match args.get("renames") {
+                    Some(Json::Arr(rows)) => rows
+                        .iter()
+                        .map(|row| {
+                            let path = row.get("path").and_then(Json::as_str).ok_or_else(|| {
+                                BusError::InvalidInput {
+                                    reason: "each renames row needs a string path".into(),
+                                }
+                            })?;
+                            let new_name =
+                                row.get("new_name").and_then(Json::as_str).ok_or_else(|| {
+                                    BusError::InvalidInput {
+                                        reason: "each renames row needs a string new_name".into(),
+                                    }
+                                })?;
+                            Ok((PathBuf::from(path), new_name.to_string()))
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason: "missing array argument \"renames\"".into(),
+                        })
+                    }
+                },
+            },
             "create_dir" => AgentRequest::CreateDir {
                 path: path("path")?,
             },
@@ -318,6 +347,85 @@ fn response_json(r: &AgentResponse) -> Json {
         AgentResponse::Renamed { from, to } => Json::obj(vec![
             ("from", Json::s(from.to_string_lossy())),
             ("to", Json::s(to.to_string_lossy())),
+        ]),
+        AgentResponse::BatchRenamePlanned { plan } => Json::obj(vec![
+            ("can_execute", Json::Bool(plan.can_execute())),
+            (
+                "summary",
+                Json::obj(vec![
+                    ("ready", Json::Num(plan.summary.ready as f64)),
+                    ("unchanged", Json::Num(plan.summary.unchanged as f64)),
+                    ("blocked", Json::Num(plan.summary.blocked as f64)),
+                    ("skipped", Json::Num(plan.summary.skipped as f64)),
+                    ("suffixed", Json::Num(plan.summary.suffixed as f64)),
+                    ("staged", Json::Num(plan.summary.staged as f64)),
+                ]),
+            ),
+            (
+                "rows",
+                Json::Arr(
+                    plan.rows
+                        .iter()
+                        .map(|r| {
+                            Json::obj(vec![
+                                ("index", Json::Num(r.index as f64)),
+                                ("from", Json::s(r.from.to_string_lossy())),
+                                (
+                                    "requested_to",
+                                    Json::s(r.requested_to.to_string_lossy()),
+                                ),
+                                (
+                                    "final_to",
+                                    r.final_to
+                                        .as_ref()
+                                        .map(|t| Json::s(t.to_string_lossy()))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "issue",
+                                    r.issue
+                                        .as_ref()
+                                        .map(|i| Json::s(i.label()))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                ("suffixed", Json::Bool(r.suffixed)),
+                                ("skipped", Json::Bool(r.skipped)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "steps",
+                Json::Arr(
+                    plan.steps
+                        .iter()
+                        .map(|step| {
+                            Json::obj(vec![
+                                ("from", Json::s(step.from.to_string_lossy())),
+                                ("to", Json::s(step.to.to_string_lossy())),
+                                (
+                                    "kind",
+                                    Json::s(match step.kind {
+                                        crabby_core::opjournal::StepKind::Direct => "direct",
+                                        crabby_core::opjournal::StepKind::StageToTemp => {
+                                            "stage_to_temp"
+                                        }
+                                        crabby_core::opjournal::StepKind::FromTemp => "from_temp",
+                                    }),
+                                ),
+                                ("row", Json::Num(step.row as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Json::s(
+                    "read-only plan preview; nothing renamed - execution stays with the host/GUI journal",
+                ),
+            ),
         ]),
         AgentResponse::CreatedDir { path } => {
             Json::obj(vec![("path", Json::s(path.to_string_lossy()))])
@@ -675,6 +783,14 @@ impl SemanticApp for FilesApp {
                 true,
                 true,
                 p(&[("path", "string", true), ("new_name", "string", true)]),
+            ),
+            desc(
+                "files",
+                "batch_rename_plan",
+                "Preview a batch rename (chains/cycles/collisions validated, ordered steps incl. temp staging); read-only, nothing renamed, execution stays with the host/GUI journal (renames: [{path, new_name}])",
+                false,
+                false,
+                p(&[("renames", "array", true)]),
             ),
             desc(
                 "files",
@@ -3177,6 +3293,15 @@ impl SemanticApp for OfficeApp {
                 true,
                 schema(&[("title", "string", true), ("body", "string", true)]),
             ),
+            desc_sensitive(
+                "office",
+                "history_plan",
+                "Document-history dry run over encoded history entries: keep/prune summary plus crash-recovery candidate; read-only, deletes nothing (sensitive: document history, explicit grant)",
+                schema(&[
+                    ("entries_text", "string", true),
+                    ("now_unix", "integer", false),
+                ]),
+            ),
             desc(
                 "office",
                 "slides_set_notes",
@@ -3229,6 +3354,10 @@ impl SemanticApp for OfficeApp {
             "slides_add" => A::SlideAdd {
                 title: arg_str(args, "title")?.to_string(),
                 body: arg_str(args, "body")?.to_string(),
+            },
+            "history_plan" => A::HistoryPlan {
+                entries_text: arg_str(args, "entries_text")?.to_string(),
+                now_unix: opt_u64(args, "now_unix").unwrap_or(0),
             },
             "slides_set_notes" => A::SlideSetNotes {
                 slide: idx("slide")?,
@@ -3818,11 +3947,57 @@ mod catalog_pin_tests {
             "quicksettings.set_tray_pinned",
             "quicksettings.schedule_status",
             "quicksettings.accessibility_tree",
+            // Leap-11 chief bundles (574 + 27 = 601): explorer
+            // batch rename, browser memory saver (enable /
+            // remove-exception never delegable), mail deferrals,
+            // calendar conflict planner, backup retention dry
+            // run, office history plan, shell settings bundle.
+            "files.batch_rename_plan",
+            "browser.memory_saver_status",
+            "browser.plan_tab_discards",
+            "browser.list_discard_exceptions",
+            "browser.discard_tab",
+            "browser.restore_discarded_tab",
+            "browser.discard_idle_tabs",
+            "browser.protect_site_from_discard",
+            "browser.set_memory_saver_idle_threshold",
+            "browser.disable_memory_saver",
+            "browser.enable_memory_saver",
+            "browser.remove_discard_exception",
+            "mail.plan_deferral",
+            "mail.list_deferrals",
+            "mail.schedule_deferral",
+            "mail.cancel_deferral",
+            "calendar.audit_conflicts",
+            "calendar.calendar_day_loads",
+            "calendar.suggest_conflict_resolutions",
+            "backup.retention_dry_run",
+            "office.history_plan",
+            "shell.export_settings_bundle",
+            "shell.plan_settings_import",
+            "shell.plan_profile_migration",
+            "shell.apply_settings_import",
+            "shell.rollback_settings_import",
+            "shell.apply_profile_migration",
+            // Remy #446 widgets depth (601 + 7 = 608), merged
+            // after the Leap-9/10 catalog wiring.
+            "widgets.board_summary",
+            "widgets.get_layout",
+            "widgets.get_accessibility",
+            "widgets.duplicate_widget",
+            "widgets.add_todo",
+            "widgets.toggle_todo",
+            "widgets.clear_done_todos",
+            // Remy #457 login/lock depth (608 + 4 = 612).
+            "login.accessibility_tree",
+            "login.diagnostics",
+            "lock.accessibility_tree",
+            "lock.diagnostics",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 574; // 518 + 18 Leap-9 + 4 text-editor Leap-4 + 8 clock Leap-4 + 22 Leap-10 + 4 quicksettings depth facade verbs
+    const CATALOG_PIN: usize = 612; // 574 + 27 Leap-11 + 7 widgets #446 + 4 login/lock #457 facade verbs
 }

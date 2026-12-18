@@ -490,6 +490,34 @@ echo $$ > "$STAGE_TMP/home/.config/crabby/.first-boot-lock/pid"
 HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/minbin" CRABBY_CMDLINE_FILE=/dev/null sh "$FB"
 [ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "first-boot fallback ran while the lock owner was alive"
 rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
+# Relative XDG_CONFIG_HOME is invalid per the basedir spec and must
+# be ignored (marker lands under $HOME/.config, nothing under cwd);
+# relative HOME with no absolute XDG skips quietly, creating nothing.
+mkdir -p "$STAGE_TMP/fbcwd"
+( cd "$STAGE_TMP/fbcwd" && HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="relcfg" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB" ) \
+  || err "first-boot relative XDG_CONFIG_HOME run failed"
+[ -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "first-boot relative XDG not ignored (no marker under HOME/.config)"
+[ ! -e "$STAGE_TMP/fbcwd/relcfg" ] || err "first-boot wrote marker/lock under cwd for relative XDG_CONFIG_HOME"
+rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
+( cd "$STAGE_TMP/fbcwd" && HOME="relhome" XDG_CONFIG_HOME="" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB" ) \
+  || err "first-boot relative HOME run failed"
+[ ! -e "$STAGE_TMP/fbcwd/relhome" ] || err "first-boot wrote under cwd for relative HOME"
+[ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "first-boot ran wizard with only a relative HOME"
+# Symlinked lockfile / lock dir are never written or reclaimed
+# through (same rule as the done marker): wizard does not run and
+# the link target is untouched.
+mkdir -p "$STAGE_TMP/home/.config/crabby" "$STAGE_TMP/fbvictim"
+echo keep > "$STAGE_TMP/fbvictim/pid"
+ln -s "$STAGE_TMP/fbvictim/lock-target" "$STAGE_TMP/home/.config/crabby/.first-boot-lockfile"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB"
+[ ! -e "$STAGE_TMP/fbvictim/lock-target" ] || err "first-boot created the symlinked lockfile target"
+[ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "first-boot ran wizard despite symlinked lockfile"
+rm "$STAGE_TMP/home/.config/crabby/.first-boot-lockfile"
+ln -s "$STAGE_TMP/fbvictim" "$STAGE_TMP/home/.config/crabby/.first-boot-lock"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/minbin" CRABBY_CMDLINE_FILE=/dev/null sh "$FB"
+grep -qx keep "$STAGE_TMP/fbvictim/pid" || err "first-boot reclaimed through a symlinked lock dir (victim pid gone/changed)"
+[ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "first-boot ran wizard despite symlinked lock dir"
+rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs" "$STAGE_TMP/fbcwd" "$STAGE_TMP/fbvictim"
 echo "first-boot: once per home, installer preferred, fallback + opt-out + recovery skip + failure retry + stale-lock recovery honored"
 # Shipped live scripts refuse extra/unknown args (rc2), never ignore them.
 PS="$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup"
@@ -592,6 +620,34 @@ fi
 if grep -q 'persistent' "$GRUB_TMP/boot/grub/grub.cfg"; then
   err "boot-menu hook added persistence without a live entry to derive from"
 fi
+# Symlinked tmp/config are never written through: a planted
+# grub.cfg.crabby-tmp symlink must not be truncated, mv-ed over
+# grub.cfg, or receive the derived-entry appends; a symlinked
+# grub.cfg/isolinux cfg is skipped entirely.
+mkdir -p "$GRUB_TMP/boot/grub/themes/crabby"
+cp "$CFG/includes.binary/boot/grub/themes/crabby/theme.txt" \
+   "$GRUB_TMP/boot/grub/themes/crabby/"
+cp "$DISTRO/fixtures/boot-menu/grub.cfg" "$GRUB_TMP/boot/grub/grub.cfg"
+echo victim > "$GRUB_TMP/tmp-victim"
+ln -s "$GRUB_TMP/tmp-victim" "$GRUB_TMP/boot/grub/grub.cfg.crabby-tmp"
+(cd "$GRUB_TMP" && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary")
+[ "$(cat "$GRUB_TMP/tmp-victim")" = victim ] \
+  || err "boot-menu hook wrote through symlinked crabby-tmp"
+[ ! -L "$GRUB_TMP/boot/grub/grub.cfg" ] \
+  || err "boot-menu hook replaced grub.cfg with the tmp symlink"
+if grep -q 'set theme=' "$GRUB_TMP/boot/grub/grub.cfg"; then
+  err "boot-menu hook wired theme despite symlinked crabby-tmp"
+fi
+rm "$GRUB_TMP/boot/grub/grub.cfg" "$GRUB_TMP/boot/grub/grub.cfg.crabby-tmp" \
+  "$GRUB_TMP/isolinux/live.cfg"
+echo victim > "$GRUB_TMP/cfg-victim"
+ln -s "$GRUB_TMP/cfg-victim" "$GRUB_TMP/boot/grub/grub.cfg"
+ln -s "$GRUB_TMP/cfg-victim" "$GRUB_TMP/isolinux/live.cfg"
+(cd "$GRUB_TMP" && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary")
+[ "$(cat "$GRUB_TMP/cfg-victim")" = victim ] \
+  || err "boot-menu hook edited/appended through a symlinked config"
+[ -L "$GRUB_TMP/boot/grub/grub.cfg" ] \
+  || err "boot-menu hook replaced a symlinked grub.cfg"
 rm -rf "$GRUB_TMP"
 echo "grub hook: wires theme once, rebrands, opt-in persistent + recovery entries once, no-op without theme/live entry"
 

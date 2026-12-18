@@ -683,6 +683,44 @@ def test_linux(rows, tmp):
                "refusing" in proc.stderr),
               f"linux: refuses prefix {bad_prefix!r}")
 
+    # Symlinked prefix: spells past the system check and
+    # uninstall would rm through the link into its target.
+    victim = tmp / "prefix-victim"
+    (victim / "bin").mkdir(parents=True)
+    (victim / "bin/crabbyfiles").write_text("precious")
+    link_prefix = tmp / "link-prefix"
+    link_prefix.symlink_to(victim, target_is_directory=True)
+    proc = run(install + ["--list-apps"],
+               env=dict(os.environ, CRABBY_PREFIX=str(link_prefix)))
+    check(proc.returncode == 0 and
+          (victim / "bin/crabbyfiles").read_text() == "precious",
+          "linux: symlinked safe prefix resolves and is allowed")
+    # A link to a safe dir resolves safe and is allowed; the
+    # refusal case is a link (or ancestor link) into a system
+    # dir, plus symlinked components under a real prefix.
+    sys_link = tmp / "sys-link"
+    sys_link.symlink_to("/usr/local", target_is_directory=True)
+    for bad in (str(sys_link), str(sys_link / "crabby")):
+        proc = run(install + ["--uninstall"],
+                   env=dict(os.environ, CRABBY_PREFIX=bad))
+        check(proc.returncode != 0 and "refusing" in proc.stderr,
+              f"linux: refuses symlinked system prefix {bad!r}")
+    sub_prefix = tmp / "sub-link-prefix"
+    (sub_prefix).mkdir()
+    (sub_prefix / "bin").symlink_to(victim / "bin",
+                                    target_is_directory=True)
+    proc = run(install + ["--uninstall"],
+               env=dict(os.environ, CRABBY_PREFIX=str(sub_prefix)))
+    check(proc.returncode != 0 and "symlinked" in proc.stderr and
+          (victim / "bin/crabbyfiles").read_text() == "precious",
+          "linux: refuses symlinked bin component, victim intact")
+    file_prefix = tmp / "file-prefix"
+    file_prefix.write_text("not a dir")
+    proc = run(install + ["--uninstall"],
+               env=dict(os.environ, CRABBY_PREFIX=str(file_prefix)))
+    check(proc.returncode != 0 and "not a directory" in proc.stderr,
+          "linux: refuses non-directory prefix")
+
     # Prefix with spaces and &: Exec lines must quote the path
     # (and sed must not splice the match back in via &).
     space_prefix = tmp / "my files & co"
@@ -961,6 +999,39 @@ def test_portable_zips(rows, tmp):
         check(proc.returncode == 2,
               f"windows zip: {label} refused rc2")
 
+    # A planted dist/ symlink must not redirect the stage
+    # rm -rf into its target (previously deleted the
+    # same-named stage dir inside the victim, rc0); a
+    # symlinked stage dir and a non-directory dist/ refuse
+    # the same way, before anything is removed.
+    win_victim = tmp / "win-zip-victim"
+    (win_victim / stage).mkdir(parents=True)
+    (win_victim / stage / "keep.txt").write_text("keep\n")
+    shutil.rmtree(fix / "dist")
+    (fix / "dist").symlink_to(win_victim, target_is_directory=True)
+    proc = run(["bash", win], env=env)
+    check(proc.returncode == 2,
+          f"windows zip: symlinked dist refused rc2 ({proc.stderr})")
+    check((win_victim / stage / "keep.txt").read_text() == "keep\n",
+          "windows zip: symlinked dist victim stage intact")
+    check(not (win_victim / f"{stage}.zip").exists(),
+          "windows zip: no zip written through symlinked dist")
+    (fix / "dist").unlink()
+    (fix / "dist").mkdir()
+    (fix / "dist" / stage).symlink_to(win_victim / stage,
+                                      target_is_directory=True)
+    proc = run(["bash", win], env=env)
+    check(proc.returncode == 2,
+          "windows zip: symlinked stage dir refused rc2")
+    check((win_victim / stage / "keep.txt").read_text() == "keep\n",
+          "windows zip: symlinked stage victim intact")
+    shutil.rmtree(fix / "dist")
+    (fix / "dist").write_text("not a dir\n")
+    proc = run(["bash", win], env=env)
+    check(proc.returncode == 2,
+          "windows zip: non-directory dist refused rc2")
+    (fix / "dist").unlink()
+
     # The .ps1 twin cannot run here; pin it to the same staged
     # set, version source, and SHA line as the .sh.
     ps1 = (ROOT / "packaging/windows/package-zip.ps1").read_text()
@@ -976,6 +1047,22 @@ def test_portable_zips(rows, tmp):
                    r"'^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'",
                    "$Version.Length -gt 64"):
         check(needle in ps1, f"package-zip.ps1 contains {needle!r}")
+    # Same dist/stage guard as package-zip.sh (#461): the stage
+    # dir is Remove-Item -Recurse'd, so a junction/symlink dist\
+    # or stage dir must throw before anything is built or
+    # removed, not redirect the recursive delete into its target.
+    for needle in ("[System.IO.FileAttributes]::ReparsePoint",
+                   "Assert-PlainDirectory $DistDir",
+                   "Assert-PlainDirectory $StageDir",
+                   "is a junction/symlink",
+                   "is not a directory"):
+        check(needle in ps1, f"package-zip.ps1 contains {needle!r}")
+    check(ps1.index("Assert-PlainDirectory $DistDir")
+          < ps1.index("cargo build --release"),
+          "package-zip.ps1 guards dist before building")
+    check(ps1.index("Assert-PlainDirectory $StageDir")
+          < ps1.index("Remove-Item $StageDir -Recurse"),
+          "package-zip.ps1 guards stage before recursive remove")
     # Every shipped .ps1 is an advanced script: without
     # [CmdletBinding()] an unknown/typoed named parameter silently
     # lands in $args instead of erroring (e.g. -SmokeTest typo
@@ -1007,6 +1094,24 @@ def test_portable_zips(rows, tmp):
     check(smoke.index("$tempBase = $env:RUNNER_TEMP")
           < smoke.index("Join-Path $tempBase"),
           "windows-smoke.ps1 picks temp base before Join-Path")
+    # Destination guard (macos-smoke.sh twin, package-zip.ps1
+    # naming): a junction/symlink -OutDir, log, screenshot, or
+    # crabby-smoke temp root must throw before any mkdir/write/
+    # launch, not append/write through into its target.
+    for needle in ("[System.IO.FileAttributes]::ReparsePoint",
+                   "Assert-PlainDirectory $OutDir",
+                   "Assert-PlainFile $log",
+                   "Assert-PlainDirectory $root",
+                   "Assert-PlainFile $env:CRABBY_SETTINGS_FILE",
+                   "is a junction/symlink"):
+        check(needle in smoke, f"windows-smoke.ps1 contains {needle!r}")
+    check(smoke.index("Assert-PlainDirectory $OutDir")
+          < smoke.index("New-Item -ItemType Directory -Force $OutDir"),
+          "windows-smoke.ps1 guards OutDir before mkdir")
+    check(smoke.index("Assert-PlainDirectory $root")
+          < smoke.index('New-Item -ItemType Directory -Force '
+                          '(Join-Path $fixture "AlphaFolder")'),
+          "windows-smoke.ps1 guards temp root before fixture mkdir")
 
 
 def test_workflow_wiring():
@@ -1111,6 +1216,24 @@ def test_workflow_wiring():
     check(0 <= script.index("$Iscc = Find-Iscc")
           < script.index("Copy-Item $stubSource"),
           "build-installer.ps1 resolves ISCC before stub copy")
+    # Junction/symlink destinations would redirect the stub copy,
+    # the ISCC dist\ output, and the smoke dir recursive delete
+    # into their targets; all refuse before those writes/deletes.
+    for needle in ["Assert-PlainDirectory $ReleaseDir",
+                   'Assert-PlainDirectory (Join-Path $Root "dist")',
+                   "Assert-PlainDirectory $Dir",
+                   "is a junction/symlink", "is not a directory",
+                   "[System.IO.FileAttributes]::ReparsePoint"]:
+        check(needle in script, f"build-installer.ps1 contains {needle!r}")
+    check(script.index("Assert-PlainDirectory $ReleaseDir")
+          < script.index("Copy-Item $stubSource"),
+          "build-installer.ps1 guards release dir before stub copy")
+    check(script.index('Assert-PlainDirectory (Join-Path $Root "dist")')
+          < script.index("& $Iscc $Iss"),
+          "build-installer.ps1 guards dist before ISCC writes it")
+    check(script.index("Assert-PlainDirectory $Dir")
+          < script.index("Remove-Item $Dir -Recurse"),
+          "build-installer.ps1 guards smoke dir before recursive remove")
     version_re = re.compile(
         r"^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$")
     check(r"'^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'"
@@ -1565,6 +1688,41 @@ def test_app_manifest_args():
     proc = run(script + ["check"])
     check(proc.returncode == 0,
           f"app_manifest check still passes (got {proc.returncode})")
+    # Generate destination guard: a symlinked generated/ component
+    # or generated file must refuse before any write, so generate
+    # never overwrites through a link (victim stays intact).
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "app_manifest", ROOT / "tools/app-manifest/app_manifest.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    names = ["website-page.json", "listing-metadata.json"]
+    with tempfile.TemporaryDirectory(prefix="crabby-amguard-") as td:
+        base = pathlib.Path(td)
+        victim = base / "victim"
+        victim.mkdir()
+        (victim / "website-page.json").write_text("keep\n")
+        apps = base / "apps"
+        (apps / "files").mkdir(parents=True)
+        mod.APPS_DIR = apps
+        check(mod.check_generate_destination("files", names) is None,
+              "app_manifest generate guard allows a fresh destination")
+        (apps / "files" / "generated").symlink_to(victim)
+        check(mod.check_generate_destination("files", names) is not None
+              and (victim / "website-page.json").read_text() == "keep\n"
+              and not (victim / "listing-metadata.json").exists(),
+              "app_manifest generate guard refuses symlinked generated/")
+        (apps / "files" / "generated").unlink()
+        (apps / "files" / "generated").mkdir()
+        (apps / "files" / "generated" / "website-page.json").symlink_to(
+            victim / "website-page.json")
+        check(mod.check_generate_destination("files", names) is not None
+              and (victim / "website-page.json").read_text() == "keep\n",
+              "app_manifest generate guard refuses symlinked generated file")
+        (apps / "files" / "generated" / "website-page.json").unlink()
+        (apps / "files" / "generated" / "website-page.json").write_text("{}\n")
+        check(mod.check_generate_destination("files", names) is None,
+              "app_manifest generate guard allows regenerating regular files")
 def test_render_tools_strict(tmp):
     # Screenshot render tools take no arguments (suite takes app
     # names); a typoed flag must refuse rc2 before any cargo build
@@ -1669,11 +1827,69 @@ def test_checker_strict_args(tmp):
               f"strict args rc2: macos-smoke.sh {args}")
     check(not (tmp / "out").exists() and not (tmp / "smoke-out").exists(),
           "macos-smoke refusals created no output directory")
+    # macos-smoke output guard: a symlinked OUT dir or symlinked
+    # log destination was appended/written through into its target.
+    smoke = str(ROOT / ".github/scripts/macos-smoke.sh")
+    victim = tmp / "smoke-victim"
+    victim.mkdir()
+    (victim / "keep.log").write_text("VICTIM\n")
+    link_out = tmp / "smoke-link-out"
+    link_out.symlink_to(victim, target_is_directory=True)
+    proc = run(["bash", smoke, "exe", str(link_out)], cwd=tmp)
+    check(proc.returncode == 2
+          and (victim / "keep.log").read_text() == "VICTIM\n"
+          and not (victim / "macos-smoke.log").exists(),
+          "macos-smoke refuses symlinked OUT dir, victim intact")
+    real_out = tmp / "smoke-real-out"
+    real_out.mkdir()
+    (real_out / "macos-smoke.log").symlink_to(victim / "keep.log")
+    proc = run(["bash", smoke, "exe", str(real_out)], cwd=tmp)
+    check(proc.returncode == 2
+          and (victim / "keep.log").read_text() == "VICTIM\n",
+          "macos-smoke refuses symlinked log, victim intact")
+    for bad_out in ("//etc/smoke", "/etc/smoke"):
+        proc = run(["bash", smoke, "exe", bad_out], cwd=tmp)
+        check(proc.returncode == 2,
+              f"macos-smoke refuses unsafe OUT dir: {bad_out}")
     proc = run([sys.executable, "tools/make-icon.py",
                 str(tmp / "icons"), "16"])
     check(proc.returncode == 0
           and (tmp / "icons/crabbyfiles-16.png").is_file(),
           "make-icon valid invocation still writes the icon")
+    # Output-destination guard: a symlinked icon file or output
+    # dir must not be written through, and system/spelled output
+    # dirs refuse before anything is created.
+    victim = tmp / "icon-victim.png"
+    victim.write_text("victim\n")
+    link_out = tmp / "icon-link-out"
+    link_out.mkdir()
+    (link_out / "crabbyfiles-16.png").symlink_to(victim)
+    proc = run([sys.executable, "tools/make-icon.py",
+                str(link_out), "16", "24"])
+    check(proc.returncode == 2
+          and victim.read_text() == "victim\n"
+          and not (link_out / "crabbyfiles-24.png").exists(),
+          "make-icon refuses symlinked icon destination, "
+          "victim intact, no partial set")
+    victim_dir = tmp / "icon-victim-dir"
+    victim_dir.mkdir()
+    dir_link = tmp / "icon-dir-link"
+    dir_link.symlink_to(victim_dir, target_is_directory=True)
+    proc = run([sys.executable, "tools/make-icon.py",
+                str(dir_link), "16"])
+    check(proc.returncode == 2
+          and not (victim_dir / "crabbyfiles-16.png").exists(),
+          "make-icon refuses symlinked output dir")
+    for bad_out in ("/etc/crabby-icons", "//etc/crabby-icons",
+                    str(tmp / ".." / "icons")):
+        proc = run([sys.executable, "tools/make-icon.py",
+                    bad_out, "16"])
+        check(proc.returncode == 2,
+              f"make-icon refuses output dir {bad_out!r} rc2")
+    proc = run([sys.executable, "tools/make-icon.py",
+                str(tmp / "icons"), "16"])
+    check(proc.returncode == 0,
+          "make-icon regeneration over regular icon still works")
 
 
 def main():

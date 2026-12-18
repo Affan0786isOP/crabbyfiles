@@ -150,6 +150,53 @@ class GenerateSha256SumsTests(unittest.TestCase):
             self.assertNotIn("Traceback", proc.stderr)
         self.assertFalse(self.sums.exists())
 
+    def test_out_destination_guard(self):
+        # --out through a symlinked parent used to write the sums
+        # file into the link target rc0; a //-spelled --out
+        # mkdir-parented and wrote rc0. Both refuse rc2 now, as do
+        # a symlinked existing sums file and a system-path --out,
+        # before any directory is created or file written.
+        base = pathlib.Path(self.tmp.name)
+        victim = base / "victim"
+        victim.mkdir()
+        keep = victim / "keep.txt"
+        keep.write_text("keep\n")
+        linkdir = base / "linkdir"
+        linkdir.symlink_to(victim, target_is_directory=True)
+        proc = self.run_gen("--out", str(linkdir / "SHA256SUMS.txt"),
+                            str(self.zip))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("symlink", proc.stderr)
+        self.assertFalse((victim / "SHA256SUMS.txt").exists())
+        self.assertEqual(keep.read_text(), "keep\n")
+
+        spelled = base / "spelled"
+        proc = self.run_gen(
+            "--out", f"{base}//spelled/SHA256SUMS.txt", str(self.zip))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertFalse(spelled.exists())
+
+        linked_sums = base / "linked-SHA256SUMS.txt"
+        linked_sums.symlink_to(keep)
+        proc = self.run_gen("--out", str(linked_sums), "--force",
+                            str(self.zip))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertEqual(keep.read_text(), "keep\n")
+        self.assertTrue(linked_sums.is_symlink())
+
+        proc = self.run_gen(
+            "--out", "/etc/crabby-sums-probe/SHA256SUMS.txt",
+            str(self.zip))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("system directory", proc.stderr)
+        self.assertFalse(
+            pathlib.Path("/etc/crabby-sums-probe").exists())
+
+        # A plain explicit --out still generates.
+        proc = self.run_gen("--out", str(self.sums), str(self.zip))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.sums.is_file())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

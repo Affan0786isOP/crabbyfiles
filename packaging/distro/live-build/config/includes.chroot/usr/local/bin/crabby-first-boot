@@ -37,9 +37,21 @@ case "${CRABBY_FIRST_BOOT:-1}" in
     exit 2
     ;;
 esac
-# No home and no XDG config dir: nowhere to keep the once-per-home
-# marker, so skip quietly instead of crashing under set -u.
-[ -n "${XDG_CONFIG_HOME:-}" ] || [ -n "${HOME:-}" ] || exit 0
+# Resolve the config base once. Per the XDG basedir spec a relative
+# XDG_CONFIG_HOME is invalid and must be ignored (autostart cwd is
+# unpredictable: honoring it would drop the marker/lock under
+# whatever directory the session happened to start in); a relative
+# HOME is likewise unusable. No absolute base: nowhere to keep the
+# once-per-home marker, so skip quietly instead of crashing.
+case "${XDG_CONFIG_HOME:-}" in
+  /*) CONFIG_BASE=$XDG_CONFIG_HOME ;;
+  *)
+    case "${HOME:-}" in
+      /*) CONFIG_BASE="$HOME/.config" ;;
+      *) exit 0 ;;
+    esac
+    ;;
+esac
 CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
 if [ -r "$CMDLINE_FILE" ]; then
   # Quote-aware exact-token check: a quoted label such as
@@ -73,7 +85,7 @@ if [ -r "$CMDLINE_FILE" ]; then
   set --
 fi
 command -v crabby-installer >/dev/null 2>&1 || command -v crabbyfiles >/dev/null 2>&1 || exit 0
-STATE_DIR="${XDG_CONFIG_HOME:-${HOME:-}/.config}/crabby"
+STATE_DIR="$CONFIG_BASE/crabby"
 DONE="$STATE_DIR/first-boot-done"
 # A symlinked done marker counts as consumed: never write through it.
 if [ -e "$DONE" ] || [ -L "$DONE" ]; then exit 0; fi
@@ -85,11 +97,16 @@ if command -v flock >/dev/null 2>&1; then
   # The kernel drops the flock when this process dies for any reason,
   # so a killed/power-lost run cannot leave a stale lock behind. A
   # leftover .first-boot-lock dir from the old mkdir scheme is simply
-  # ignored here.
+  # ignored here. A symlinked lockfile is never opened: >> would
+  # create/flock the link target (same rule as the done marker).
+  [ -L "$STATE_DIR/.first-boot-lockfile" ] && exit 0
   exec 9>>"$STATE_DIR/.first-boot-lockfile" 2>/dev/null || exit 0
   flock -n 9 || exit 0
 else
   LOCK_DIR="$STATE_DIR/.first-boot-lock"
+  # A symlinked lock dir is never reclaimed through: the pid read,
+  # rm and rmdir below would act inside the link target.
+  [ -L "$LOCK_DIR" ] && exit 0
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     OWNER=$(cat "$LOCK_DIR/pid" 2>/dev/null)
     if [ -z "$OWNER" ]; then
@@ -110,7 +127,8 @@ else
     rmdir "$LOCK_DIR" 2>/dev/null || exit 0
     mkdir "$LOCK_DIR" 2>/dev/null || exit 0
   fi
-  echo $$ > "$LOCK_DIR/pid" 2>/dev/null || true
+  # Never write the pid through a planted symlink.
+  [ -L "$LOCK_DIR/pid" ] || echo $$ > "$LOCK_DIR/pid" 2>/dev/null || true
   trap 'rm -f "$STATE_DIR/.first-boot-lock/pid" 2>/dev/null; rmdir "$STATE_DIR/.first-boot-lock" 2>/dev/null || true' EXIT INT TERM
 fi
 # Re-check under the lock: a caller that started just as the previous

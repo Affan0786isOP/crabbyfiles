@@ -1102,3 +1102,68 @@ app, the testing still owed before the app can be called done.
 - [ ] Text Editor diff/spell/fuzzy/sort-mode (Leap-4, wired
   2026-12-18): Light/Dark/Glass screenshots; real-document proof,
   body-grant refusal for diff/spell.
+
+## Chief Leap-11 bundles + integration catalog wiring (2026-12-18, catalog 574 -> 612)
+- [ ] Explorer Leap-11 batch rename: batch-rename dialog
+      Light/Dark/Glass screenshots (chain/cycle/collision rows,
+      blocked/unchanged states, staged temp steps) plus the
+      operation-journal recovery prompt (interrupted batch,
+      undo/redo states); real-input batch rename on a real
+      folder incl. case-only rename on real Windows and macOS
+      (case-insensitive volumes) and journal recovery with
+      non-Unicode paths on real Windows/macOS
+- [ ] Browser Leap-11 memory saver: discarded-tab affordance
+      Light/Dark/Glass screenshots (discarded tab strip state,
+      restore affordance, exceptions manager, threshold/mode
+      settings); real audible/form-dirty/capture signals from
+      the GUI host (facade evaluations are session-state only),
+      real-input discard/restore/sweep on a live profile, and
+      tightening-only proof (enable/remove-exception refused
+      for agents, lowering threshold refused)
+- [ ] Mail Leap-11 deferrals: snooze and send-later planner
+      dialogs Light/Dark/Glass screenshots (presets, quiet
+      hours/workday adjustments, DST gap/overlap wording);
+      host timezone table proof (real tz transitions supplied
+      by the host, not a fixed offset) and real-input
+      schedule/cancel with GUI drain on tick (draft stays a
+      draft, never shown as sent)
+- [ ] Calendar Leap-11 conflict planner: conflict-audit dialog
+      Light/Dark/Glass screenshots (overlap pairs/clusters,
+      double-booked minutes, outside-working-hours, per-day
+      load, ranked resolutions); real-input audit/suggest on a
+      real multi-calendar store and apply-a-suggestion proof
+      through update_event
+- [ ] Backup Leap-11 retention dry run: retention dry-run panel
+      Light/Dark/Glass screenshots (GFS tier decisions, pinned
+      snapshots, safety gates, blocked verdict, reclaim
+      estimate with unknown-unique count); real-input dry run
+      on real snapshots with a strict policy text (deletes
+      nothing, blocked plan cannot be applied)
+- [ ] Office Leap-11 document history: history panel
+      Light/Dark/Glass screenshots (keep/prune summary,
+      crash-recovery candidate); real-document history proof
+      with encoded entries from a live office session
+- [ ] Shell/Settings Leap-11 bundle migration: settings
+      import/export UI Light/Dark/Glass screenshots (per-page
+      export, import plan with conflicts/refusals, profile
+      migration plan, rollback); real-input export/import/
+      rollback round-trip on a live shell (sensitive keys never
+      exported, audit counts only)
+- [ ] Widgets depth (Remy #446, wired 2026-12-18): board
+      summary/layout/accessibility Light/Dark/Glass screenshots;
+      real-input duplicate/todo add/toggle/clear-done with undo
+- [ ] Login/lock depth (Remy #457, wired 2026-12-18):
+      accessibility tree + diagnostics Light/Dark/Glass
+      screenshots on real greeter/lock surfaces; host provider
+      wiring proof (counts/labels only, no credential material,
+      unlock/sign-in still never available to agents)
+- [ ] Integration catalog wiring (612): agent-host GUI/MCP
+      discovery of the 38 Leap-11/#446/#457 verbs with real
+      grants (readonly excludes sensitive discard-exceptions/
+      deferral-list/retention-dry-run/history-plan/settings-
+      bundle/login-lock reads; unavailable
+      browser.enable_memory_saver and
+      browser.remove_discard_exception never grantable);
+      confirmation-token flow for discard/restore, deferral
+      schedule/cancel, settings apply/rollback, widget todo
+      edits on Win/Mac
