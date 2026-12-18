@@ -25,6 +25,9 @@ gaming import <settings.txt> [--program <exe>] |
   guest-agent channel-plan | qmp plan <command> [tag] [vmstate] |
   qmp check <transcript.txt> |
   qmp exec <socket> <command> [tag] [vmstate] [--execute] |
+  vm control <registry.txt> <name> status|pause|resume|
+  powerdown|quit|snapshot-save|snapshot-load|snapshot-delete
+  [tag] [--execute] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -565,6 +568,19 @@ refuse to launch, and `assoc decide` stays decision-only.
   planned by default; QEMU creates the file at start (parent
   directory must exist) and its filesystem permissions are
   the only access control, since QMP has no authentication.
+  Managed lifecycle sits on top of the saved endpoint:
+  `vm control <registry.txt> <name> status|pause|resume|
+  powerdown|quit|snapshot-save|snapshot-load|snapshot-delete
+  [tag] [--execute]` resolves the registered spec's
+  `qmp-socket` (a spec registered without one is refused with
+  the re-register remedy; nothing is ever signalled by name),
+  dry-runs by default, and on `--execute` runs the same
+  allowlisted QMP exchange as `qmp exec`, printing the parsed
+  `state:`/`running:` for `status`. Snapshot tags are
+  validated by the encoder before the registry is read, and a
+  missing socket reports that QEMU creates it at start and
+  removes it at exit. Evidence is a fixture QMP server in the
+  CLI tests; no live QEMU session verified.
   `vm-run --execute` refuses when a file already sits at the
   QMP or SPICE socket path rather than letting QEMU unlink and
   replace it (plan-time validation only warns), matching the
