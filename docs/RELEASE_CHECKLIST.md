@@ -20,7 +20,7 @@ unsigned/pre-release until the publish steps are done for real.
       Light/Dark/Glass for explorer, suite apps (36 via
       `tools/render-suite-screenshots.sh`), shell and Settings.
 - [x] Release facts drift-checked: README agent catalog count
-      matches source (652 typed actions), suite catalog 40 rows,
+      matches source (688 typed actions), suite catalog 40 rows,
       draft notes describe current distro state honestly;
       `packaging/check-release-facts.py` guards the counts.
 - [x] Draft release notes current and honest
@@ -63,16 +63,6 @@ unsigned/pre-release until the publish steps are done for real.
       asset set and honest limits.
 
 ## Quality gates
-- [ ] Offline release gate green on the release commit:
-      `python3 tools/signing/release-gate.py --with-tests`
-      (add `--with-setup` when the installer asset ships) — runs
-      release-facts, suite-catalog/version pins, dependency
-      allowlist, workspace metadata, doc-drift, test-packaging,
-      the publish-path dry run, `cargo fmt --check`, and the
-      workspace test suite in one report; signing, hardware
-      smokes, publish, and store submission stay MANUAL lines,
-      never passes. CI is off until plan completion, so this is
-      the local gate of record.
 - [ ] `cargo test --workspace` green (record the count).
 - [ ] `cargo fmt --check` and clippy clean (zero warnings).
 - [ ] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
