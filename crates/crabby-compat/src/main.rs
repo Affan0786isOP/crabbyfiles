@@ -1371,10 +1371,18 @@ fn main() -> ExitCode {
                 return usage();
             }
             let mut req = SpiceRequest::default();
+            let mut seen: Vec<&str> = Vec::new();
             let mut i = 2;
             while i < args.len() {
                 let flag = args[i].as_str();
-                let value = args.get(i + 1).cloned();
+                if seen.contains(&flag) {
+                    eprintln!("repeated flag {flag}");
+                    return usage();
+                }
+                seen.push(flag);
+                // A value flag must not swallow the next flag as
+                // its value (e.g. --ticket --no-vdagent).
+                let value = args.get(i + 1).filter(|v| !v.starts_with("--")).cloned();
                 match flag {
                     "--guest" => {
                         match value.as_deref() {
@@ -1435,7 +1443,13 @@ fn main() -> ExitCode {
             match plan_spice(&req) {
                 Ok(plan) => {
                     for fragment in &plan.qemu_fragments {
-                        println!("qemu: {fragment}");
+                        // Never print the ticket: the fragment is
+                        // secret-bearing (see plan warning).
+                        let shown = match fragment.split_once(",password=") {
+                            Some((head, _)) => format!("{head},password=<redacted>"),
+                            None => fragment.clone(),
+                        };
+                        println!("qemu: {shown}");
                     }
                     for step in &plan.steps {
                         println!("  step: {step}");

@@ -135,10 +135,34 @@ pub fn plan_spice(req: &SpiceRequest) -> Result<SpicePlan, Vec<String>> {
             if !path.is_absolute() {
                 errors.push(format!("SPICE unix socket path {s} must be absolute"));
             }
-            if s.contains(',') || s.chars().any(|c| c.is_control()) {
+            if s.contains(',') || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
                 errors.push(format!(
-                    "SPICE unix socket path {s:?} contains a comma or control character"
+                    "SPICE unix socket path {s:?} contains a comma, whitespace, or control \
+                     character (the fragment must stay shell-unambiguous)"
                 ));
+            }
+            // sun_path is 108 bytes including the NUL terminator.
+            if s.len() > 107 {
+                errors.push(format!(
+                    "SPICE unix socket path is {} bytes; sun_path allows at most 107",
+                    s.len()
+                ));
+            }
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    warnings.push(format!(
+                        "SPICE unix socket parent {} does not exist yet; QEMU will fail to \
+                         bind until it is created",
+                        parent.display()
+                    ));
+                }
+            }
+            if path.exists() {
+                warnings.push(
+                    "a file already exists at the SPICE socket path; QEMU may refuse to \
+                     bind over a stale socket"
+                        .into(),
+                );
             }
             if req.ticket.is_some() {
                 warnings.push(
@@ -183,20 +207,36 @@ pub fn plan_spice(req: &SpiceRequest) -> Result<SpicePlan, Vec<String>> {
         SpiceDisplay::Qxl => "-device qxl-vga,vgamem_mb=64".to_string(),
         SpiceDisplay::VirtioGpu => "-device virtio-gpu-pci".to_string(),
     };
+    // Unix mode relies on socket file permissions, so ticketing is
+    // disabled outright rather than left on with no password set
+    // (whether QEMU would accept clients in that combination is
+    // unverified — no QEMU on the build VM; the executor slice
+    // must confirm against a real QEMU).
+    let ticketing = match req.listen {
+        SpiceListen::LoopbackTcp { .. } => "off",
+        SpiceListen::UnixSocket { .. } => "on",
+    };
     let mut spice = format!(
-        "-spice {listen_fragment},disable-ticketing=off,image-compression={}",
+        "-spice {listen_fragment},disable-ticketing={ticketing},image-compression={}",
         req.image_compression
     );
     if let (SpiceListen::LoopbackTcp { .. }, Some(ticket)) = (&req.listen, &req.ticket) {
         spice.push_str(&format!(",password={ticket}"));
-    }
-    if !req.clipboard.enabled {
-        // SPICE has no per-direction clipboard switch; the vdagent
-        // channel carries it. Disabling is expressed by omitting
-        // the channel below, and said out loud here.
         warnings.push(
-            "clipboard disabled: vdagent channel omitted, so dynamic resolution and \
-             file drag-and-drop are also unavailable"
+            "the -spice fragment is secret-bearing (it carries the ticket): do not log \
+             or share the printed plan, and prefer setting the password via the QEMU \
+             monitor at spawn time — QEMU argv is world-readable via /proc"
+                .into(),
+        );
+    }
+    if !req.clipboard.enabled && req.vdagent {
+        // SPICE has no clipboard switch on the vdagent channel;
+        // keep the channel for dynamic resolution/drag-and-drop
+        // and disable clipboard at the client/policy layer.
+        warnings.push(
+            "clipboard disabled by policy: vdagent channel kept for dynamic resolution \
+             and file drag-and-drop, so clipboard must be disabled in the SPICE client \
+             (the channel itself cannot switch it off)"
                 .into(),
         );
     }
@@ -210,20 +250,26 @@ pub fn plan_spice(req: &SpiceRequest) -> Result<SpicePlan, Vec<String>> {
             "Install spice-vdagent inside the Linux guest and enable its service".into()
         }
     }];
-    if req.vdagent && req.clipboard.enabled {
+    if req.vdagent {
         fragments.push("-chardev spicevmc,id=vdagent,name=vdagent".into());
         fragments.push("-device virtserialport,chardev=vdagent,name=com.redhat.spice.0".into());
-        steps.push(format!(
-            "Clipboard sync {} capped at {} bytes by policy; SPICE itself has no \
+        steps.push(if req.clipboard.enabled {
+            format!(
+                "Clipboard sync {} capped at {} bytes by policy; SPICE itself has no \
              per-direction switch, so direction limits are enforced by the host client",
-            match (req.clipboard.host_to_guest, req.clipboard.guest_to_host) {
-                (true, true) => "both directions",
-                (true, false) => "host-to-guest only",
-                (false, true) => "guest-to-host only",
-                (false, false) => "neither direction (channel present for resolution only)",
-            },
-            req.clipboard.max_bytes
-        ));
+                match (req.clipboard.host_to_guest, req.clipboard.guest_to_host) {
+                    (true, true) => "both directions",
+                    (true, false) => "host-to-guest only",
+                    (false, true) => "guest-to-host only",
+                    (false, false) => "neither direction (channel present for resolution only)",
+                },
+                req.clipboard.max_bytes
+            )
+        } else {
+            "Clipboard disabled by policy; vdagent channel present for dynamic \
+             resolution and file drag-and-drop only"
+                .into()
+        });
     }
     steps.push(
         "Connect a SPICE client (remote-viewer) to the planned endpoint; nothing was \
@@ -309,11 +355,43 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_disabled_omits_channel_and_says_so() {
+    fn clipboard_disabled_keeps_channel_and_says_so() {
         let mut req = tcp_req();
         req.clipboard.enabled = false;
         let plan = plan_spice(&req).unwrap();
-        assert_eq!(plan.qemu_fragments.len(), 2);
-        assert!(plan.warnings.iter().any(|w| w.contains("omitted")));
+        // Channel kept for dynamic resolution/drag-and-drop.
+        assert_eq!(plan.qemu_fragments.len(), 4);
+        assert!(plan.warnings.iter().any(|w| w.contains("client")));
+        assert!(plan.steps.iter().any(|s| s.contains("disabled by policy")));
+    }
+
+    #[test]
+    fn review_notes_socket_and_ticket_hardening() {
+        // TCP plan warns the fragment is secret-bearing.
+        let plan = plan_spice(&tcp_req()).unwrap();
+        assert!(plan.warnings.iter().any(|w| w.contains("secret-bearing")));
+        assert!(plan.qemu_fragments[1].contains("disable-ticketing=off"));
+        // Unix mode disables ticketing (socket perms are the gate).
+        let req = SpiceRequest {
+            listen: SpiceListen::UnixSocket {
+                path: PathBuf::from("/tmp/crabby-spice.sock"),
+            },
+            ..SpiceRequest::default()
+        };
+        let plan = plan_spice(&req).unwrap();
+        assert!(plan.qemu_fragments[1].contains("disable-ticketing=on"));
+        // Whitespace and over-long sun_path refused.
+        for bad in [
+            "/tmp/has space.sock".to_string(),
+            format!("/{}.sock", "a".repeat(120)),
+        ] {
+            let req = SpiceRequest {
+                listen: SpiceListen::UnixSocket {
+                    path: PathBuf::from(bad),
+                },
+                ..SpiceRequest::default()
+            };
+            assert!(plan_spice(&req).is_err());
+        }
     }
 }
