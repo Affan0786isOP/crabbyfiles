@@ -1932,6 +1932,354 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
     }
 }
 
+// ---------- convert / repack ----------
+
+/// Preflight for converting (repacking) an opened archive into
+/// a writable format: what would be carried over, and every
+/// reason it cannot be. Computed from the listing alone (no
+/// entry is decoded), so the GUI dialog and the agent facade
+/// can show the same verdict before anything is read or written.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConvertPlan {
+    /// Entry indices that would be carried over (deduplicated,
+    /// archive order).
+    pub indices: Vec<usize>,
+    pub files: usize,
+    pub directories: usize,
+    pub total_unpacked: u64,
+    /// Password-protected entries in the selection. They convert
+    /// only with the password, and the output is NOT encrypted
+    /// (encrypted writing is not offered by policy) — callers
+    /// must surface that before converting.
+    pub encrypted: usize,
+    /// Human-readable refusal reasons; empty means ready.
+    /// Link entries, undecryptable/unknown encryption, unsafe /
+    /// duplicate / case-colliding / Windows-hostile names, and
+    /// cap overruns are all named here, never silently dropped
+    /// or renamed.
+    pub problems: Vec<String>,
+}
+
+impl ConvertPlan {
+    pub fn is_ready(&self) -> bool {
+        self.problems.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        if self.is_ready() {
+            format!(
+                "Ready: {} file(s), {} folder(s), {}{}",
+                self.files,
+                self.directories,
+                format_size(self.total_unpacked),
+                if self.encrypted > 0 {
+                    format!(
+                        "; {} password-protected (output will not be encrypted)",
+                        self.encrypted
+                    )
+                } else {
+                    String::new()
+                }
+            )
+        } else {
+            format!("Cannot convert: {}", self.problems.join("; "))
+        }
+    }
+}
+
+/// What a finished conversion actually did. The output was
+/// reopened and integrity-tested before this report exists, so
+/// `verified_entries` is the reopened listing count, not a hope.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConvertReport {
+    pub files: usize,
+    pub directories: usize,
+    /// Unpacked bytes carried over.
+    pub bytes_in: u64,
+    /// Size of the new archive.
+    pub bytes_out: u64,
+    /// Entries that were decrypted for the conversion (the
+    /// output carries them unencrypted).
+    pub encrypted_decrypted: usize,
+    pub verified_entries: usize,
+    pub warnings: Vec<String>,
+}
+
+impl ConvertReport {
+    pub fn summary(&self, format: CreateFormat) -> String {
+        format!(
+            "Converted {} file(s) and {} folder(s) ({}) to {} ({}, verified by reopening){}",
+            self.files,
+            self.directories,
+            format_size(self.bytes_in),
+            format.label(),
+            format_size(self.bytes_out),
+            if self.encrypted_decrypted > 0 {
+                format!(
+                    " — {} entr{} decrypted; the new archive is NOT password-protected",
+                    self.encrypted_decrypted,
+                    if self.encrypted_decrypted == 1 {
+                        "y was"
+                    } else {
+                        "ies were"
+                    }
+                )
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
+/// Output file name for a conversion: source stem (known archive
+/// extensions stripped, `.tar.gz`-style doubles included) plus
+/// `-converted.<ext>`. Collision handling is the caller's (the
+/// writer itself never overwrites).
+pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
+    let name = display_name.trim_end_matches(" (sample)");
+    let lower = name.to_ascii_lowercase();
+    let mut stem = name;
+    for ext in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz"] {
+        if lower.ends_with(ext) {
+            stem = &name[..name.len() - ext.len()];
+            break;
+        }
+    }
+    if stem.len() == name.len() {
+        if let Some((head, _)) = name.rsplit_once('.') {
+            if !head.is_empty() {
+                stem = head;
+            }
+        }
+    }
+    let stem = if stem.is_empty() { "archive" } else { stem };
+    format!("{stem}-converted.{}", spec.format.extension())
+}
+
+impl ArchiveDoc {
+    /// Whether this entry's encryption can actually be decrypted
+    /// with a password (mirrors the read/extract gates).
+    fn entry_decryptable(&self, entry: &EntryView) -> bool {
+        if !entry.encryption.is_encrypted() {
+            return false;
+        }
+        match self.format {
+            ArchiveFormat::SevenZip | ArchiveFormat::Rar => entry.decryptable,
+            ArchiveFormat::Zip => matches!(
+                zip_entry_encryption(&self.data, entry.index),
+                Ok(ZipEncryption::Traditional | ZipEncryption::WinZipAes)
+            ),
+            _ => false,
+        }
+    }
+
+    /// Listing-only convert preflight for `indices` (`None` =
+    /// every entry). Never decodes, never writes.
+    pub fn convert_plan(&self, indices: Option<&[usize]>) -> ConvertPlan {
+        let mut plan = ConvertPlan::default();
+        if self.probe.needs_other_volumes() {
+            plan.problems.push(
+                "split/multi-disk archive: open the first volume with all volumes present".into(),
+            );
+            return plan;
+        }
+        let wanted: Vec<usize> = match indices {
+            Some(idxs) => idxs.to_vec(),
+            None => (0..self.entries.len()).collect(),
+        };
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut shells: Vec<CreateItem> = Vec::new();
+        for index in wanted {
+            if !seen.insert(index) {
+                continue;
+            }
+            let Some(entry) = self.entries.get(index) else {
+                plan.problems.push(format!("no entry with index {index}"));
+                continue;
+            };
+            plan.indices.push(index);
+            if entry.is_dir {
+                plan.directories += 1;
+            } else {
+                plan.files += 1;
+                plan.total_unpacked = plan.total_unpacked.saturating_add(entry.size);
+            }
+            if entry.is_link {
+                plan.problems.push(format!(
+                    "{} is a link entry; links are never carried into a new archive",
+                    entry.name
+                ));
+            }
+            match &entry.encryption {
+                Encryption::Yes => {
+                    plan.encrypted += 1;
+                    if !self.entry_decryptable(entry) {
+                        plan.problems.push(format!(
+                            "{} is password-protected with encryption that cannot be decrypted here",
+                            entry.name
+                        ));
+                    }
+                }
+                Encryption::Unknown(why) => {
+                    plan.problems.push(format!(
+                        "{}: encryption state unknown ({why}); refusing to guess",
+                        entry.name
+                    ));
+                }
+                Encryption::No => {}
+            }
+            shells.push(CreateItem {
+                archive_name: entry.name.clone(),
+                data: Vec::new(),
+                is_dir: entry.is_dir,
+                modified_unix: entry.modified_unix,
+            });
+        }
+        if plan.indices.is_empty() && plan.problems.is_empty() {
+            plan.problems.push("nothing selected to convert".into());
+        }
+        if plan.indices.len() > MAX_CREATE_ITEMS {
+            plan.problems.push(format!(
+                "more than {MAX_CREATE_ITEMS} entries selected for one archive"
+            ));
+        }
+        if plan.total_unpacked > MAX_CREATE_BYTES {
+            plan.problems.push(format!(
+                "selection unpacks to {}, over the {} in-memory convert cap",
+                format_size(plan.total_unpacked),
+                format_size(MAX_CREATE_BYTES)
+            ));
+        }
+        // Same name rules as create: unsafe, duplicate,
+        // case-colliding, Windows-hostile, file-is-parent names
+        // refuse the whole conversion by name.
+        if !shells.is_empty() {
+            for problem in preflight_create(&shells).problems {
+                plan.problems.push(problem.to_string());
+            }
+        }
+        plan
+    }
+
+    /// Convert the selected entries (`None` = all) into a new
+    /// archive of `spec`'s format, in memory. Every entry is
+    /// decode-verified (CRC + listed size, via
+    /// [`ArchiveDoc::read_entry_with_password`]) before the new
+    /// archive is built, and the built bytes are reopened and
+    /// integrity-tested before success is reported. Entry
+    /// names, directory entries, and modification times carry
+    /// over; permissions, ownership, comments, and encryption
+    /// do not (the output is never encrypted). TAR.GZ at Store
+    /// level is refused rather than mislabeled: that spec would
+    /// produce plain TAR bytes under a `.tar.gz` name.
+    pub fn convert(
+        &self,
+        indices: Option<&[usize]>,
+        spec: CreateSpec,
+    ) -> Result<(Vec<u8>, ConvertReport)> {
+        self.convert_with_password(indices, spec, None)
+    }
+
+    /// [`ArchiveDoc::convert`] with a password for decryptable
+    /// encrypted entries. Without one, encrypted entries refuse
+    /// as password-required (the GUI prompts on that signal).
+    pub fn convert_with_password(
+        &self,
+        indices: Option<&[usize]>,
+        spec: CreateSpec,
+        password: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, ConvertReport)> {
+        if spec.format == CreateFormat::TarGz && !spec.level.compresses() {
+            return Err(ArchiveError::Unsupported(
+                "TAR.GZ at Store level would be plain TAR; pick TAR or a compression level",
+            ));
+        }
+        let plan = self.convert_plan(indices);
+        if !plan.is_ready() {
+            return Err(ArchiveError::UnsafePath(format!(
+                "cannot convert: {}",
+                plan.problems.join("; ")
+            )));
+        }
+        let mut items: Vec<CreateItem> = Vec::with_capacity(plan.indices.len());
+        for &index in &plan.indices {
+            let entry = &self.entries[index];
+            let data = if entry.is_dir {
+                Vec::new()
+            } else {
+                self.read_entry_with_password(index, password)?
+            };
+            items.push(CreateItem {
+                archive_name: entry.name.clone(),
+                data,
+                is_dir: entry.is_dir,
+                modified_unix: entry.modified_unix,
+            });
+        }
+        let bytes = create_archive(spec, &items)?;
+        // Verify before reporting: reopen the exact bytes and
+        // decode-check every entry in them.
+        let reopened = ArchiveDoc::open_bytes(
+            format!("converted.{}", spec.format.extension()),
+            bytes.clone(),
+        )
+        .map_err(|_| ArchiveError::Invalid("converted archive does not reopen"))?;
+        let integrity = reopened.test_integrity();
+        if !integrity.is_clean()
+            || reopened.entries.len() != items.len()
+            || reopened.total_unpacked() != plan.total_unpacked
+        {
+            return Err(ArchiveError::Invalid(
+                "converted archive failed reopen verification",
+            ));
+        }
+        let report = ConvertReport {
+            files: plan.files,
+            directories: plan.directories,
+            bytes_in: plan.total_unpacked,
+            bytes_out: bytes.len() as u64,
+            encrypted_decrypted: plan.encrypted,
+            verified_entries: reopened.entries.len(),
+            warnings: Vec::new(),
+        };
+        Ok((bytes, report))
+    }
+
+    /// Convert and write the result to `out`, which must not
+    /// exist yet and must not be this archive's own path: a
+    /// conversion never overwrites anything, least of all its
+    /// source. A failed write removes the partial file.
+    pub fn convert_to_file(
+        &self,
+        indices: Option<&[usize]>,
+        spec: CreateSpec,
+        out: &Path,
+        password: Option<&[u8]>,
+    ) -> Result<ConvertReport> {
+        if let Some(source) = &self.path {
+            let same = source == out
+                || (source.canonicalize().ok().is_some()
+                    && source.canonicalize().ok() == out.canonicalize().ok());
+            if same {
+                return Err(ArchiveError::Invalid(
+                    "converted archive would overwrite its own source",
+                ));
+            }
+        }
+        let (bytes, report) = self.convert_with_password(indices, spec, password)?;
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out)?;
+        if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(out);
+            return Err(e.into());
+        }
+        Ok(report)
+    }
+}
+
 // ---------- persisted preferences ----------
 
 /// App preferences persisted between runs: create format/level,
@@ -4482,6 +4830,197 @@ mod agent_audit_tests {
             assert_eq!(queue.items.last().unwrap().state, QueueState::Symlink);
             assert_eq!(queue.ready_count(), 1, "symlink never counts as ready");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn convert_items() -> Vec<CreateItem> {
+        vec![
+            CreateItem {
+                archive_name: "docs".into(),
+                data: vec![],
+                is_dir: true,
+                modified_unix: None,
+            },
+            CreateItem {
+                archive_name: "docs/hello.txt".into(),
+                data: b"hello crabby archive ".repeat(30),
+                is_dir: false,
+                modified_unix: None,
+            },
+            CreateItem {
+                archive_name: "data.bin".into(),
+                data: (0..5000u32).map(|i| (i % 251) as u8).collect(),
+                is_dir: false,
+                modified_unix: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn convert_round_trips_every_writable_format() {
+        // ZIP source with a dir, nested file, and mtimes.
+        let mut src_items = convert_items();
+        src_items[1].modified_unix = Some(1_709_251_200);
+        let zip = create_archive(CreateSpec::default(), &src_items).unwrap();
+        let doc = ArchiveDoc::open_bytes("src.zip".into(), zip).unwrap();
+        for format in CreateFormat::all() {
+            let spec = CreateSpec {
+                format,
+                level: CompressionLevel::Normal,
+            };
+            let plan = doc.convert_plan(None);
+            assert!(plan.is_ready(), "{format:?}: {}", plan.summary());
+            assert_eq!((plan.files, plan.directories), (2, 1));
+            let (bytes, report) = doc.convert(None, spec).unwrap();
+            assert_eq!(report.verified_entries, 3, "{format:?}");
+            assert_eq!(report.encrypted_decrypted, 0);
+            let out = ArchiveDoc::open_bytes(converted_name("src.zip", spec), bytes).unwrap();
+            assert!(out.test_integrity().is_clean(), "{format:?}");
+            let hello = out
+                .entries
+                .iter()
+                .find(|e| e.name == "docs/hello.txt")
+                .unwrap();
+            assert_eq!(
+                out.read_entry(hello.index).unwrap(),
+                b"hello crabby archive ".repeat(30),
+                "{format:?}"
+            );
+            // ZIP stores DOS time (2-second granularity, UTC-naive);
+            // the chosen mtime is even so it must survive exactly
+            // in every format that carries one.
+            assert_eq!(hello.modified_unix, Some(1_709_251_200), "{format:?}");
+        }
+        // TAR.GZ at Store would be plain TAR under a .tar.gz
+        // name: refused, not mislabeled.
+        let store_gz = CreateSpec {
+            format: CreateFormat::TarGz,
+            level: CompressionLevel::Store,
+        };
+        assert!(doc.convert(None, store_gz).is_err());
+        assert_eq!(
+            converted_name("a.tar.gz", CreateSpec::default()),
+            "a-converted.zip"
+        );
+        assert_eq!(
+            converted_name(
+                "a.zip (sample)",
+                CreateSpec {
+                    format: CreateFormat::SevenZip,
+                    level: CompressionLevel::Normal
+                }
+            ),
+            "a-converted.7z"
+        );
+    }
+
+    #[test]
+    fn convert_selected_only_and_refusals_are_named() {
+        let doc = sample_archive();
+        let readme = doc
+            .entries
+            .iter()
+            .find(|e| e.name.ends_with("readme.txt"))
+            .unwrap()
+            .index;
+        let (bytes, report) = doc
+            .convert(
+                Some(&[readme, readme]),
+                CreateSpec {
+                    format: CreateFormat::Tar,
+                    level: CompressionLevel::Normal,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.files, 1);
+        let out = ArchiveDoc::open_bytes("x.tar".into(), bytes).unwrap();
+        assert_eq!(out.entries.len(), 1);
+        // Empty selection and bogus index refuse by name.
+        assert!(!doc.convert_plan(Some(&[])).is_ready());
+        let plan = doc.convert_plan(Some(&[9999]));
+        assert!(plan.problems.iter().any(|p| p.contains("9999")), "{plan:?}");
+        // Link entries refuse, named, never silently dropped.
+        let mut linked = doc_with(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        linked.entries[1].is_link = true;
+        let plan = linked.convert_plan(None);
+        assert!(
+            plan.problems
+                .iter()
+                .any(|p| p.contains("b.txt") && p.contains("link")),
+            "{plan:?}"
+        );
+        assert!(linked.convert(None, CreateSpec::default()).is_err());
+        // Duplicate names refuse via create preflight.
+        let mut dup = doc_with(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        dup.entries[1].name = "a.txt".into();
+        assert!(!dup.convert_plan(None).is_ready());
+        // Unknown encryption refuses rather than guessing.
+        let mut unknown = doc_with(&[("a.txt", b"a")]);
+        unknown.entries[0].encryption = Encryption::Unknown("test");
+        assert!(!unknown.convert_plan(None).is_ready());
+    }
+
+    #[test]
+    fn convert_encrypted_needs_password_and_output_is_plain() {
+        // Same Info-ZIP ZipCrypto vector as the GUI tests
+        // (password "crabby-test-password", entry stored.txt).
+        const HEX: &str = "504b03040a0009000000831822585087c1ad280000001c0000000a00000073746f7265642e747874e3e457d16fee93e68b39ed0a0abdbdc572eb1f9f70955b15cffc08d5a7a3d295649bf7fd6bb4f66d504b07085087c1ad280000001c000000504b01021e030a0009000000831822585087c1ad280000001c0000000a0000000000000000000000b0810000000073746f7265642e747874504b0506000000000100010038000000600000000000";
+        let bytes: Vec<u8> = (0..HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&HEX[i..i + 2], 16).unwrap())
+            .collect();
+        let doc = ArchiveDoc::open_bytes("stored.zip".into(), bytes).unwrap();
+        let plan = doc.convert_plan(None);
+        assert!(plan.is_ready(), "{}", plan.summary());
+        assert_eq!(plan.encrypted, 1);
+        assert!(plan.summary().contains("will not be encrypted"));
+        // No password: password-required, nothing produced.
+        let err = doc.convert(None, CreateSpec::default()).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        // Wrong password fails honestly.
+        assert!(doc
+            .convert_with_password(None, CreateSpec::default(), Some(b"wrong"))
+            .is_err());
+        let (out_bytes, report) = doc
+            .convert_with_password(None, CreateSpec::default(), Some(b"crabby-test-password"))
+            .unwrap();
+        assert_eq!(report.encrypted_decrypted, 1);
+        assert!(report
+            .summary(CreateFormat::Zip)
+            .contains("NOT password-protected"));
+        let out = ArchiveDoc::open_bytes("stored-converted.zip".into(), out_bytes).unwrap();
+        assert!(!out.has_encrypted());
+        assert_eq!(
+            out.read_entry(0).unwrap(),
+            b"stored entry contents 12345\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn convert_to_file_never_overwrites() {
+        let dir = tempdir("convert-file");
+        let src = dir.join("src.zip");
+        let zip = create_archive(CreateSpec::default(), &convert_items()).unwrap();
+        fs::write(&src, &zip).unwrap();
+        let doc = ArchiveDoc::open_path(&src).unwrap();
+        let out = dir.join("src-converted.tar.xz");
+        let spec = CreateSpec {
+            format: CreateFormat::TarXz,
+            level: CompressionLevel::Normal,
+        };
+        let report = doc.convert_to_file(None, spec, &out, None).unwrap();
+        assert_eq!(report.verified_entries, 3);
+        assert!(ArchiveDoc::open_path(&out)
+            .unwrap()
+            .test_integrity()
+            .is_clean());
+        // Second run refuses; first output untouched.
+        let before = fs::read(&out).unwrap();
+        assert!(doc.convert_to_file(None, spec, &out, None).is_err());
+        assert_eq!(fs::read(&out).unwrap(), before);
+        // Converting onto its own source refuses; source intact.
+        assert!(doc.convert_to_file(None, spec, &src, None).is_err());
+        assert_eq!(fs::read(&src).unwrap(), zip);
         let _ = fs::remove_dir_all(&dir);
     }
 }

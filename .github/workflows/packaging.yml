@@ -22,6 +22,9 @@
 # crates/platform/src/shell.rs is here because
 # check-shell-integration.py pins the packaged Linux
 # shell-integration copies to its generated templates.
+# crates/crabby-suite-ui/src/icons.rs is here because
+# assets/check-icons.py pins the suite SVG inventory to
+# SUITE_ICONS there. android/**, crates/core/src/nearby.rs and
 # apps/** and tools/app-manifest/** are here because
 # app_manifest.py check pins the 19 standalone manifests,
 # their generated JSON, and the README app table together.
@@ -61,6 +64,7 @@ on:
       - "android/**"
       - "crates/core/src/nearby.rs"
       - "crates/crabby-nearby-jni/**"
+      - "crates/crabby-suite-ui/src/icons.rs"
       - "apps/**"
       - "tools/app-manifest/**"
       - "brand/**"
@@ -91,6 +95,7 @@ on:
       - "android/**"
       - "crates/core/src/nearby.rs"
       - "crates/crabby-nearby-jni/**"
+      - "crates/crabby-suite-ui/src/icons.rs"
       - "apps/**"
       - "tools/app-manifest/**"
       - "brand/**"
@@ -104,6 +109,12 @@ on:
         description: "Also build the full suite (release) and compile the real installer"
         type: boolean
         default: false
+# Least privilege: no job here pushes, releases, or comments;
+# the token only needs to read the checkout (ci.yml already does
+# this). test-packaging.py pins this for every workflow.
+permissions:
+  contents: read
+
 jobs:
   packaging:
     runs-on: ubuntu-24.04
@@ -130,6 +141,8 @@ jobs:
         run: python3 android/check-android.py
       - name: Workspace metadata pin (members/version/license)
         run: python3 packaging/check-workspace.py
+      - name: Icon assets match size/inventory claims
+        run: python3 assets/check-icons.py
       - name: Dependency allowlist parity (ADR 0002, local)
         run: python3 packaging/check-dependencies.py
       - name: Brand kit size/inventory claims

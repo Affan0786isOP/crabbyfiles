@@ -29,7 +29,7 @@
 //! listing, Preview shows a bounded text/hex preview of the
 //! selected entry, the overwrite mode (skip/replace/fail) is
 //! explicit, Ctrl+click multi-selects, queue rows have a remove
-//! control. Keys: E extract all, T test, I inspect, P preview,
+//! control. Keys: E extract all, T test, I inspect, P preview, C convert,
 //! arrows move selection, Ctrl+F focuses the filter.
 //! Keyboard / assistive tech (issue #9): Tab and Shift+Tab move
 //! through every control (command bar, create-queue remove
@@ -55,13 +55,13 @@
 //! keyboard-focus state for screenshots; CRABBY_ARCHIVE_DEMO=1
 //! loads the labeled sample,
 //! queues two sample files, and runs the integrity test;
-//! CRABBY_ARCHIVE_DIALOG=preview|inspect|password|password-error|none
+//! CRABBY_ARCHIVE_DIALOG=preview|inspect|convert|password|password-error|none
 //! (password states preview the first entry, prompting if it is
 //! encrypted; a dummy masked value / rejected attempt is shown
 //! for screenshot QA only), CRABBY_ARCHIVE_FILTER=text,
 //! CRABBY_ARCHIVE_SORT=name|size|modified,
 //! CRABBY_ARCHIVE_FORMAT=zip|tar|tar.gz|7z preselects the create format,
-//! CRABBY_ARCHIVE_RENDER_STATE=filtered|multi-select|no-matches|
+//! CRABBY_ARCHIVE_RENDER_STATE=filtered|multi-select|no-matches|convert|
 //! queue-problems|empty-archive|drag-over drives the sample
 //! into those listing/queue/drop states for screenshot QA.
 //! CRABBY_UI_SCALE=<pct> (shared suite density override) also
@@ -80,10 +80,11 @@ use crabby_archive::password_prompt::{
     password_required, scrub_password, wrong_password, PasswordPrompt,
 };
 use crabby_archive::{
-    analyze_listing, format_label, format_size, load_archive_prefs, looks_like_archive,
-    sample_archive, sample_deb_archive, sample_split_archive, sample_zip64_archive,
-    save_archive_prefs, ArchiveDoc, ArchivePrefs, CreateFormat, CreateSpec, DropQueue,
-    EntryPreview, EntryStatus, EntryView, Overwrite, QueueState, Result as ArchiveResult, SortKey,
+    analyze_listing, converted_name, format_label, format_size, load_archive_prefs,
+    looks_like_archive, sample_archive, sample_deb_archive, sample_split_archive,
+    sample_zip64_archive, save_archive_prefs, ArchiveDoc, ArchivePrefs, ConvertPlan, CreateFormat,
+    CreateSpec, DropQueue, EntryPreview, EntryStatus, EntryView, Overwrite, QueueState,
+    Result as ArchiveResult, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
@@ -225,9 +226,19 @@ impl Text {
 #[derive(Clone)]
 enum Pending {
     Open(PathBuf),
-    Preview { index: usize, name: String },
-    Extract { indices: Vec<usize>, label: String },
+    Preview {
+        index: usize,
+        name: String,
+    },
+    Extract {
+        indices: Vec<usize>,
+        label: String,
+    },
     Test,
+    Convert {
+        indices: Option<Vec<usize>>,
+        label: String,
+    },
 }
 
 struct App {
@@ -246,6 +257,9 @@ struct App {
     prefs: ArchivePrefs,
     status: String,
     inspect: bool,
+    /// Modal convert/repack dialog open; scope toggle inside it.
+    convert_dialog: bool,
+    convert_selected_only: bool,
     filter: String,
     filter_focused: bool,
     sort: SortKey,
@@ -304,6 +318,8 @@ impl App {
             prefs,
             status: tr(Locale::from_env(), "sample_status").into(),
             inspect: false,
+            convert_dialog: false,
+            convert_selected_only: false,
             filter: String::new(),
             filter_focused: false,
             sort,
@@ -392,6 +408,9 @@ impl App {
             Pending::Open(path) => self.try_open(path, Some(&password)),
             Pending::Preview { index, .. } => self.try_preview(*index, Some(&password)),
             Pending::Extract { indices, .. } => self.try_extract(indices, Some(&password)),
+            Pending::Convert { indices, .. } => {
+                self.try_convert(indices.as_deref(), Some(&password))
+            }
             Pending::Test => {
                 let report = self.doc.test_integrity_with_password(Some(&password));
                 let wrong = report.results.iter().any(
@@ -430,6 +449,7 @@ impl App {
                         format!("Preview unavailable for {name}: {e}")
                     }
                     Pending::Extract { .. } => format!("Extract failed: {e}"),
+                    Pending::Convert { .. } => format!("Convert failed: {e}"),
                     Pending::Test => format!("Test failed: {e}"),
                 };
             }
@@ -452,6 +472,9 @@ impl App {
             }
             Pending::Extract { label, .. } => {
                 format!("Extract cancelled — {label} was not extracted; nothing written.")
+            }
+            Pending::Convert { label, .. } => {
+                format!("Convert cancelled — {label} was not converted; nothing written.")
             }
             Pending::Test => "Test cancelled — password-protected entries were not tested.".into(),
         };
@@ -592,6 +615,96 @@ impl App {
             }
             Err(e) => self.status = format!("Create failed: {e}"),
         }
+    }
+    /// Indices the convert dialog would carry over right now.
+    fn convert_indices(&self) -> Option<Vec<usize>> {
+        if self.convert_selected_only {
+            Some(self.selected.clone())
+        } else {
+            None
+        }
+    }
+    fn convert_plan(&self) -> ConvertPlan {
+        self.doc.convert_plan(self.convert_indices().as_deref())
+    }
+    /// Collision-free output path beside the source archive
+    /// (or the working directory for the sample): the writer
+    /// itself never overwrites, this only picks a free name.
+    fn convert_out_path(&self) -> PathBuf {
+        let base = self
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let name = converted_name(&self.doc.display_name, self.spec);
+        let ext = self.spec.format.extension();
+        let stem = name
+            .strip_suffix(&format!(".{ext}"))
+            .unwrap_or(&name)
+            .to_string();
+        let mut out = base.join(&name);
+        let mut n = 1;
+        while out.exists() {
+            out = base.join(format!("{stem}-{n}.{ext}"));
+            n += 1;
+        }
+        out
+    }
+    fn open_convert(&mut self) {
+        if self.doc.entries.is_empty() {
+            self.status = "Nothing to convert — this archive has no entries.".into();
+            return;
+        }
+        if self.return_focus.is_none() {
+            self.return_focus = self.a11y.focused_id().map(str::to_string);
+        }
+        self.inspect = false;
+        self.preview = None;
+        self.convert_dialog = true;
+        self.status =
+            "Convert: pick scope and format. The new archive is verified by reopening; the original is never overwritten. Esc closes."
+                .into();
+    }
+    /// Dialog Convert button: run, prompting for the password
+    /// first when decryptable encrypted entries are in scope.
+    /// The dialog's warning line states the output will not be
+    /// encrypted before the user commits.
+    fn run_convert(&mut self) {
+        let indices = self.convert_indices();
+        match self.try_convert(indices.as_deref(), None) {
+            Ok(()) => {}
+            Err(e) if password_required(&e) => {
+                let plan = self.convert_plan();
+                let label = format!(
+                    "{} entr{}",
+                    plan.indices.len(),
+                    if plan.indices.len() == 1 { "y" } else { "ies" }
+                );
+                let detail = format!(
+                    "{label} in {} include {} password-protected. Enter the archive password to convert. The new {} archive will NOT be password-protected.",
+                    self.doc.display_name,
+                    plan.encrypted,
+                    self.spec.format.label()
+                );
+                self.convert_dialog = false;
+                self.show_prompt(Pending::Convert { indices, label }, detail);
+            }
+            Err(e) => self.status = format!("Convert failed: {e}"),
+        }
+    }
+    fn try_convert(
+        &mut self,
+        indices: Option<&[usize]>,
+        password: Option<&[u8]>,
+    ) -> ArchiveResult<()> {
+        let out = self.convert_out_path();
+        let report = self
+            .doc
+            .convert_to_file(indices, self.spec, &out, password)?;
+        self.convert_dialog = false;
+        self.status = format!("{}: {}", out.display(), report.summary(self.spec.format));
+        Ok(())
     }
     fn drop_files(&mut self, paths: Vec<PathBuf>) {
         self.drag_over = false;
@@ -888,6 +1001,34 @@ impl App {
             "extract-selected" => self.extract(true),
             "test" => self.test(),
             "inspect" => self.open_inspect(),
+            "convert" => self.open_convert(),
+            "convert-scope" => {
+                self.convert_selected_only = !self.convert_selected_only;
+                self.status = if self.convert_selected_only {
+                    format!(
+                        "Convert scope: {} selected entr{}.",
+                        self.selected.len(),
+                        if self.selected.len() == 1 { "y" } else { "ies" }
+                    )
+                } else {
+                    "Convert scope: all entries.".into()
+                };
+            }
+            "convert-format" => {
+                self.spec.format = self.spec.format.next();
+                self.persist_prefs();
+                self.status = format!("Convert to {}.", self.spec.format.label());
+            }
+            "convert-level" => {
+                self.spec.level = self.spec.level.next();
+                self.persist_prefs();
+                self.status = format!("Compression level: {}.", self.spec.level.label());
+            }
+            "convert-run" => self.run_convert(),
+            "convert-cancel" => {
+                self.convert_dialog = false;
+                self.status = "Convert cancelled — nothing written.".into();
+            }
             "format" => {
                 self.spec.format = self.spec.format.next();
                 self.persist_prefs();
@@ -1095,11 +1236,15 @@ impl App {
                 _ => return false,
             }
         }
-        if self.preview.is_some() || self.inspect {
+        if self.preview.is_some() || self.inspect || self.convert_dialog {
             match key {
                 Key::Escape => {
                     self.preview = None;
                     self.inspect = false;
+                    if self.convert_dialog {
+                        self.convert_dialog = false;
+                        self.status = "Convert cancelled — nothing written.".into();
+                    }
                     return true;
                 }
                 Key::Tab => {
@@ -1128,6 +1273,11 @@ impl App {
                     // re-previews; other letters stay inert
                     // behind the dialog.
                     match c.to_ascii_lowercase() {
+                        'c' if self.convert_dialog => {
+                            self.convert_dialog = false;
+                            self.status = "Convert cancelled — nothing written.".into();
+                            return true;
+                        }
                         'i' if self.inspect && self.preview.is_none() => {
                             self.inspect = false;
                             return true;
@@ -1267,6 +1417,10 @@ impl App {
                         self.open_preview();
                         true
                     }
+                    'c' => {
+                        self.open_convert();
+                        true
+                    }
                     _ => false,
                 }
             }
@@ -1282,6 +1436,7 @@ enum Btn {
     ExtractSelected,
     Test,
     Inspect,
+    Convert,
     Format,
     Level,
     Create,
@@ -1328,6 +1483,14 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
         Btn::Inspect,
         tr(app.locale, "inspect").into(),
         84.0,
+        false,
+        0.0,
+        &mut out,
+    );
+    push(
+        Btn::Convert,
+        tr(app.locale, "convert").into(),
+        92.0,
         false,
         14.0,
         &mut out,
@@ -1508,6 +1671,22 @@ fn preview_rect(lines: usize, w: f32, h: f32) -> Rect {
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
+/// Convert dialog geometry shared by draw + registry:
+/// (dialog, scope, format, level, cancel, run).
+fn convert_rects(w: f32, h: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
+    let dw = (w - 80.0).clamp(420.0, 600.0);
+    let dh = 372.0;
+    let d = Rect::new((w - dw) / 2.0, ((h - dh) / 2.0).max(16.0), dw, dh);
+    let row_y = d.y() + 168.0;
+    let scope = Rect::new(d.x() + 24.0, row_y, dw - 48.0, 36.0);
+    let half = (dw - 56.0) / 2.0;
+    let format = Rect::new(d.x() + 24.0, row_y + 46.0, half, 36.0);
+    let level = Rect::new(format.right() + 8.0, row_y + 46.0, half, 36.0);
+    let run = Rect::new(d.right() - 24.0 - 150.0, d.bottom() - 58.0, 150.0, 38.0);
+    let cancel = Rect::new(run.x() - 10.0 - 110.0, d.bottom() - 58.0, 110.0, 38.0);
+    (d, scope, format, level, cancel, run)
+}
+
 /// Visible Close button in inspect/preview dialogs.
 fn dialog_close_rect(d: Rect) -> Rect {
     Rect::new(
@@ -1595,6 +1774,50 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
         );
         return;
     }
+    if app.convert_dialog {
+        let (d, scope, format, level, cancel, run) = convert_rects(w, h);
+        let plan = app.convert_plan();
+        app.hits.push_semantic(
+            d,
+            "convert-dialog",
+            HitMeta::button(format!(
+                "Convert {} to {}: {}",
+                app.doc.display_name,
+                app.spec.format.label(),
+                plan.summary()
+            ))
+            .role(ui::Role::Dialog)
+            .disabled(true),
+        );
+        app.hits.push_semantic(
+            scope,
+            "convert-scope",
+            HitMeta::button(if app.convert_selected_only {
+                format!("Scope: {} selected entries", app.selected.len())
+            } else {
+                "Scope: all entries".to_string()
+            }),
+        );
+        app.hits.push_semantic(
+            format,
+            "convert-format",
+            HitMeta::button(format!("Format: {}", app.spec.format.label())),
+        );
+        app.hits.push_semantic(
+            level,
+            "convert-level",
+            HitMeta::button(format!("Level: {}", app.spec.level.label())),
+        );
+        app.hits
+            .push_semantic(cancel, "convert-cancel", HitMeta::button("Cancel"));
+        app.hits.push_semantic(
+            run,
+            "convert-run",
+            HitMeta::button(format!("Convert to {}", app.spec.format.label()))
+                .disabled(!plan.is_ready()),
+        );
+        return;
+    }
     if app.inspect {
         let d = inspect_rect(app, w, h);
         app.hits.push_semantic(
@@ -1626,6 +1849,13 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
             Btn::Inspect => (
                 "inspect",
                 HitMeta::button(label).access_key('i').shortcut("I"),
+            ),
+            Btn::Convert => (
+                "convert",
+                HitMeta::button(label)
+                    .access_key('c')
+                    .shortcut("C")
+                    .disabled(app.doc.entries.is_empty()),
             ),
             Btn::Format => ("format", HitMeta::button(label)),
             Btn::Level => ("level", HitMeta::button(label)),
@@ -2331,6 +2561,144 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
     }
 
+    if app.convert_dialog {
+        // Modal convert dialog: opaque panel over a dim
+        // backdrop in every theme (Glass included).
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+        let (d, scope, format_b, level_b, cancel, run) = convert_rects(w, h);
+        let plan = app.convert_plan();
+        p.shadow(
+            d,
+            16.0,
+            Point::new(0.0, 6.0),
+            18.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(d, 16.0, pal.paper);
+        p.border(d, 16.0, 1.0, pal.border);
+        p.fill_rect(Rect::new(d.x() + 16.0, d.y(), d.width() - 32.0, 4.0), CRAB);
+        text.draw(
+            &mut p,
+            &text.fit(
+                &format!("{}: {}", tr(app.locale, "convert"), app.doc.display_name),
+                19.0,
+                d.width() - 48.0,
+            ),
+            d.x() + 24.0,
+            d.y() + 42.0,
+            19.0,
+            pal.ink,
+        );
+        let mut ly = d.y() + 70.0;
+        let lines = [
+            format!(
+                "{} ({}) -> {} ({})",
+                format_label(app.doc.format),
+                format_size(app.doc.archive_size),
+                app.spec.format.label(),
+                app.spec.level.label()
+            ),
+            plan.summary(),
+            format!("Writes: {}", app.convert_out_path().display()),
+            "Original archive is never overwritten; output is verified by reopening.".into(),
+        ];
+        for line in &lines {
+            for wrapped in wrap_two(text, line, 13.0, d.width() - 48.0) {
+                text.draw(&mut p, &wrapped, d.x() + 24.0, ly, 13.0, pal.ink);
+                ly += 19.0;
+            }
+        }
+        if plan.encrypted > 0 {
+            // The de-protection warning is part of the commit
+            // decision, painted before Run, never after.
+            let banner = Rect::new(d.x() + 24.0, ly + 2.0, d.width() - 48.0, 34.0);
+            p.rounded_rect(banner, 9.0, pal.danger.with_alpha(28));
+            p.border(banner, 9.0, 1.0, pal.danger.with_alpha(120));
+            text.draw(
+                &mut p,
+                &text.fit(
+                    "Password-protected entries: the new archive will NOT be encrypted.",
+                    12.5,
+                    banner.width() - 24.0,
+                ),
+                banner.x() + 12.0,
+                banner.center().y + 4.5,
+                12.5,
+                pal.ink,
+            );
+        }
+        let controls: [(Rect, String, bool, bool); 5] = [
+            (
+                scope,
+                if app.convert_selected_only {
+                    format!(
+                        "{} ({})",
+                        tr(app.locale, "convert_selected_entries"),
+                        app.selected.len()
+                    )
+                } else {
+                    tr(app.locale, "convert_all_entries").into()
+                },
+                false,
+                false,
+            ),
+            (
+                format_b,
+                format!("{}: {}", tr(app.locale, "format"), app.spec.format.label()),
+                false,
+                false,
+            ),
+            (
+                level_b,
+                format!("{}: {}", tr(app.locale, "level"), app.spec.level.label()),
+                false,
+                false,
+            ),
+            (cancel, "Cancel".into(), false, false),
+            (
+                run,
+                format!("{} {}", tr(app.locale, "convert"), app.spec.format.label()),
+                true,
+                !plan.is_ready(),
+            ),
+        ];
+        for (r, label, primary, disabled) in controls {
+            let style = if primary {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            };
+            let (fg, _) = suite::button_surface(
+                &mut p,
+                r,
+                style,
+                &pal,
+                suite::BtnState {
+                    hover: r.contains(app.hover) && !disabled,
+                    ..Default::default()
+                },
+            );
+            let label = text.fit(&label, 13.0, r.width() - 14.0);
+            let lw = text.width(&label, 13.0);
+            text.draw(
+                &mut p,
+                &label,
+                r.center().x - lw / 2.0,
+                r.center().y + 4.5,
+                13.0,
+                fg,
+            );
+        }
+        text.draw(
+            &mut p,
+            "Enter to convert · Esc to cancel",
+            d.x() + 24.0,
+            d.bottom() - 34.0,
+            11.5,
+            pal.faint,
+        );
+    }
+
     if let Some(prompt) = &app.prompt {
         // Modal password prompt: opaque panel over a dim
         // backdrop in every theme (Glass included), matching
@@ -2512,9 +2880,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         pal.accent.with_alpha(160),
     );
     let keys = if scale_s() > 1.3 {
-        "Tab · E extract · T test · I inspect · P preview"
+        "Tab · E extract · T test · I inspect · P preview · C convert"
     } else {
-        "Tab focus  ·  E extract  ·  T test  ·  I inspect  ·  P preview  ·  Ctrl+F filter"
+        "Tab focus  ·  E extract  ·  T test  ·  I inspect  ·  P preview  ·  C convert  ·  Ctrl+F filter"
     };
     let keys_w = text.width(keys, 12.0);
     let status = text.fit(&app.status, 12.0, (w - keys_w - 42.0).max(80.0));
@@ -2544,6 +2912,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     let modal_focus = if app.prompt.is_some() {
         Some("password-field")
+    } else if app.convert_dialog {
+        // Run when the plan is ready, Cancel when it is not
+        // (Run is disabled then and cannot take focus).
+        Some(if app.convert_plan().is_ready() {
+            "convert-run"
+        } else {
+            "convert-cancel"
+        })
     } else if app.preview.is_some() {
         Some("preview-close")
     } else if app.inspect {
@@ -2602,6 +2978,15 @@ fn click(app: &mut App, x: f32, y: f32, _w: f32, _h: f32, ctrl: bool) {
         }
         return;
     }
+    if app.convert_dialog {
+        // Modal with real controls: only its own buttons
+        // respond; backdrop clicks never dismiss or leak.
+        if let Some(id) = hit {
+            app.a11y.pointer_focus(&id);
+            app.activate(&id);
+        }
+        return;
+    }
     if app.preview.is_some() || app.inspect {
         // Legacy: clicking anywhere dismisses; the Close
         // button is the keyboard/AT path to the same action.
@@ -2652,7 +3037,7 @@ fn parse_args() -> (Theme, Option<PathBuf>, Locale) {
                     "Crabby Archive — archive manager on the Crabby engine\n\
                      Usage: crabby-archive [--theme light|dark|glass] [--locale en|fr|de|es] [ARCHIVE]\n\
                      Keys: Tab/Shift+Tab focus, arrows in lists, Enter/Space activate,\n\
-                     Alt+E/T/I/P/F mnemonics, E extract, T test, I inspect, P preview,\n\
+                     Alt+E/T/I/P/C/F mnemonics, E extract, T test, I inspect, P preview, C convert,\n\
                      Ctrl+F filter, Esc closes dialogs / clears filter."
                 );
                 std::process::exit(0);
@@ -2835,6 +3220,14 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
             app.drag_over = true;
             true
         }
+        Some("convert") => {
+            // Screenshot QA: convert dialog over the sample,
+            // all-entries scope, TAR.XZ target.
+            app.inspect = false;
+            app.spec.format = CreateFormat::TarXz;
+            app.open_convert();
+            true
+        }
         Some("selected") => {
             // Screenshot QA: select the first file entry so the
             // status bar shows its method/detail line.
@@ -2900,6 +3293,7 @@ fn main() {
             app.open_preview();
         }
         Ok("inspect") => app.inspect = true,
+        Ok("convert") => app.open_convert(),
         Ok("password") | Ok("password-error") => {
             // Screenshot QA: preview the first file entry so an
             // encrypted archive raises the real prompt, then show
@@ -3280,6 +3674,88 @@ mod gui_wiring_tests {
         let (name, lines) = app.preview.clone().unwrap();
         assert!(name.ends_with("readme.txt"));
         assert!(lines.iter().any(|l| l.contains("Crabby Archive sample")));
+    }
+
+    #[test]
+    fn convert_dialog_scope_run_and_modal_clicks() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-archive-convert-gui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.doc.path = Some(dir.join("sample-archive.zip"));
+        // C opens the dialog; backdrop clicks do not dismiss.
+        assert!(app.handle_key(Key::Char('c'), Modifiers::NONE));
+        assert!(app.convert_dialog);
+        draw_frame(&mut app);
+        click(&mut app, 20.0, 20.0, 1280.0, 800.0, false);
+        assert!(app.convert_dialog, "modal: backdrop must not dismiss");
+        // Scope toggle to selected (one entry preselected), run.
+        app.activate("convert-scope");
+        assert!(app.convert_selected_only);
+        assert_eq!(app.convert_plan().indices.len(), 1);
+        app.spec.format = CreateFormat::TarXz;
+        app.activate("convert-run");
+        assert!(!app.convert_dialog);
+        let out = dir.join("sample-archive-converted.tar.xz");
+        assert!(out.is_file(), "status: {}", app.status);
+        assert!(
+            app.status.contains("verified by reopening"),
+            "{}",
+            app.status
+        );
+        let converted = ArchiveDoc::open_path(&out).unwrap();
+        assert_eq!(converted.entries.len(), 1);
+        assert!(converted.test_integrity().is_clean());
+        // Esc closes without writing.
+        app.open_convert();
+        assert!(app.convert_dialog);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.convert_dialog);
+        assert!(app.status.contains("nothing written"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_encrypted_prompts_and_warns_output_unencrypted() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-archive-convert-enc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = encrypted_app();
+        app.doc.path = Some(dir.join("stored.zip"));
+        app.open_convert();
+        assert!(app.convert_plan().encrypted == 1);
+        app.activate("convert-run");
+        // Prompt carries the de-protection warning up front.
+        let prompt = app.prompt.as_ref().expect("encrypted convert prompts");
+        assert!(
+            prompt.detail.contains("will NOT be password-protected"),
+            "{}",
+            prompt.detail
+        );
+        assert!(!dir.join("stored-converted.zip").exists());
+        // Wrong password: retry, nothing written.
+        app.prompt.as_mut().unwrap().push_str("wrong");
+        app.submit_prompt();
+        assert!(app.prompt.is_some());
+        assert!(!dir.join("stored-converted.zip").exists());
+        // Correct: converted, plain, status says so.
+        app.prompt
+            .as_mut()
+            .unwrap()
+            .push_str("crabby-test-password");
+        app.submit_prompt();
+        assert!(app.prompt.is_none());
+        let out = dir.join("stored-converted.zip");
+        assert!(out.is_file(), "status: {}", app.status);
+        assert!(
+            app.status.contains("NOT password-protected"),
+            "{}",
+            app.status
+        );
+        assert!(!ArchiveDoc::open_path(&out).unwrap().has_encrypted());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// One drawn frame at screenshot size: registers controls,

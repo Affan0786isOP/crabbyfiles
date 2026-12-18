@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Pin the shipped icon assets to their size/inventory claims.
+
+Installers ship assets/icons/crabbyfiles-<N>.png (Linux hicolor
+sizes, AUR, Nix), assets/icons/crabbyfiles.ico (Windows), and
+assets/icons/suite/crabby-<slug>.svg (per-app desktop icons,
+generated from crates/crabby-suite-ui/src/icons.rs). Nothing
+verified that a re-export kept the claimed size, that the ICO
+still embeds the same PNGs, or that the suite SVG set still
+matches the SUITE_ICONS catalog it is generated from. This
+checker (stdlib only) asserts:
+
+- every crabbyfiles-<N>.png is a real PNG of exactly NxN, and
+  the size set is the documented hicolor ladder;
+- crabbyfiles.ico is a valid ICO whose entries are exactly the
+  PNG ladder up to 256, each entry byte-identical to the
+  corresponding crabbyfiles-<N>.png (512 stays PNG-only);
+- assets/icon.svg and every suite SVG are well-formed XML with
+  a numeric viewBox (suite: 0 0 64 64 per the suite README),
+  no <script>, and no external references (href/src in either
+  quote style, CSS url(...)/@import to http/https/file/data;
+  the xmlns declaration is not a reference);
+- the suite SVG inventory is exactly crabby-<slug>.svg for the
+  slugs in SUITE_ICONS in icons.rs, no missing/extra files.
+
+What this cannot prove: that the artwork matches the runtime
+glyphs (regenerate with gen-suite-icons; visual review), or
+that any OS renders them correctly on real hardware.
+
+Usage: check-icons.py [--root DIR]   (default: repo root)
+Exit 1 listing every problem; exit 2 on bad arguments.
+"""
+import pathlib
+import re
+import struct
+import sys
+import xml.etree.ElementTree as ET
+
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+LADDER = (16, 24, 32, 48, 64, 128, 256, 512)
+
+
+def png_dims(data):
+    if len(data) < 33 or not data.startswith(PNG_SIG) \
+            or data[12:16] != b"IHDR":
+        return None
+    return struct.unpack(">II", data[16:24])
+
+
+def svg_problems(path, rel, want_view_box=None):
+    problems = []
+    try:
+        root_el = ET.parse(path).getroot()
+    except ET.ParseError as e:
+        return [f"{rel}: SVG not well-formed: {e}"]
+    view_box = root_el.get("viewBox")
+    if not view_box:
+        problems.append(f"{rel}: SVG has no viewBox")
+    else:
+        parts = view_box.replace(",", " ").split()
+        try:
+            nums = [float(p) for p in parts]
+            if len(nums) != 4:
+                raise ValueError
+        except ValueError:
+            problems.append(
+                f"{rel}: viewBox {view_box!r} is not four numbers")
+        else:
+            if want_view_box and tuple(nums) != want_view_box:
+                problems.append(
+                    f"{rel}: viewBox {view_box!r}, expected "
+                    f"{' '.join(f'{n:g}' for n in want_view_box)}")
+    text = path.read_text(errors="replace")
+    if "<script" in text.lower():
+        problems.append(f"{rel}: SVG contains <script>")
+    refs = re.findall(r"""(?:href|src)\s*=\s*["']([^"']+)["']""", text)
+    refs += re.findall(r"""url\(\s*["']?([^"')]+)["']?\s*\)""", text)
+    refs += re.findall(r"""@import\s+(?:url\()?\s*["']([^"']+)["']""",
+                       text)
+    for ref in refs:
+        if re.match(r"(?:https?|file|data):", ref.strip()):
+            problems.append(f"{rel}: SVG external reference {ref!r}")
+    return problems
+
+
+def check(root):
+    problems = []
+    icons = root / "assets" / "icons"
+    if not icons.is_dir():
+        return [f"{icons}: missing icons directory"]
+
+    png_bytes = {}
+    for n in LADDER:
+        p = icons / f"crabbyfiles-{n}.png"
+        rel = p.relative_to(root)
+        if not p.is_file():
+            problems.append(f"{rel}: missing from icon ladder")
+            continue
+        data = p.read_bytes()
+        png_bytes[n] = data
+        if png_dims(data) != (n, n):
+            problems.append(
+                f"{rel}: filename claims {n}x{n} but PNG dims are "
+                f"{png_dims(data)}")
+    for p in sorted(icons.glob("crabbyfiles-*.png")):
+        m = re.fullmatch(r"crabbyfiles-(\d+)\.png", p.name)
+        if not m or int(m.group(1)) not in LADDER:
+            problems.append(
+                f"{p.relative_to(root)}: size not in documented "
+                f"ladder {LADDER}")
+
+    ico_path = icons / "crabbyfiles.ico"
+    if not ico_path.is_file():
+        problems.append("assets/icons/crabbyfiles.ico: missing")
+    else:
+        ico = ico_path.read_bytes()
+        if len(ico) < 6 or ico[:4] != b"\x00\x00\x01\x00":
+            problems.append("assets/icons/crabbyfiles.ico: bad header")
+        else:
+            count = struct.unpack("<H", ico[4:6])[0]
+            want = [n for n in LADDER if n <= 256]
+            if count != len(want):
+                problems.append(
+                    f"assets/icons/crabbyfiles.ico: {count} entries, "
+                    f"expected {len(want)} (ladder up to 256)")
+            seen = []
+            for i in range(count):
+                entry = ico[6 + i * 16:22 + i * 16]
+                if len(entry) < 16:
+                    problems.append(
+                        "assets/icons/crabbyfiles.ico: truncated entry")
+                    break
+                size_px = entry[0] or 256
+                seen.append(size_px)
+                if (entry[1] or 256) != size_px:
+                    problems.append(
+                        f"assets/icons/crabbyfiles.ico: entry {i} not "
+                        f"square ({size_px}x{entry[1] or 256})")
+                nbytes, offset = struct.unpack("<II", entry[8:16])
+                data = ico[offset:offset + nbytes]
+                if png_dims(data) != (size_px, size_px):
+                    problems.append(
+                        f"assets/icons/crabbyfiles.ico: entry "
+                        f"{size_px}px embeds PNG dims {png_dims(data)}")
+                elif size_px in png_bytes and data != png_bytes[size_px]:
+                    problems.append(
+                        f"assets/icons/crabbyfiles.ico: entry "
+                        f"{size_px}px differs from "
+                        f"crabbyfiles-{size_px}.png (stale ICO?)")
+            if sorted(seen) != want:
+                problems.append(
+                    f"assets/icons/crabbyfiles.ico: entry sizes "
+                    f"{sorted(seen)}, expected {want}")
+
+    icon_svg = root / "assets" / "icon.svg"
+    if not icon_svg.is_file():
+        problems.append("assets/icon.svg: missing")
+    else:
+        problems += svg_problems(icon_svg, "assets/icon.svg")
+
+    icons_rs = root / "crates/crabby-suite-ui/src/icons.rs"
+    suite = icons / "suite"
+    if not icons_rs.is_file():
+        problems.append(f"{icons_rs.relative_to(root)}: missing")
+    elif not suite.is_dir():
+        problems.append("assets/icons/suite: missing directory")
+    else:
+        text = icons_rs.read_text()
+        m = re.search(r"pub const SUITE_ICONS.*?\n\];", text, re.S)
+        slugs = re.findall(r'slug:\s*"([\w-]+)"', m.group(0)) if m else []
+        if not slugs:
+            problems.append(
+                "crates/crabby-suite-ui/src/icons.rs: no SUITE_ICONS "
+                "slugs parsed")
+        want = {f"crabby-{s}.svg" for s in slugs}
+        have = {p.name for p in suite.glob("*.svg")}
+        for name in sorted(want - have):
+            problems.append(
+                f"assets/icons/suite/{name}: in SUITE_ICONS but "
+                f"missing on disk (regenerate gen-suite-icons)")
+        for name in sorted(have - want):
+            problems.append(
+                f"assets/icons/suite/{name}: on disk but not in "
+                f"SUITE_ICONS (stale generated file?)")
+        for name in sorted(have & want):
+            problems += svg_problems(
+                suite / name, f"assets/icons/suite/{name}",
+                want_view_box=(0, 0, 64, 64))
+    return problems
+
+
+def main(argv):
+    root = pathlib.Path(__file__).resolve().parent.parent
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--root" and i + 1 < len(argv):
+            root = pathlib.Path(argv[i + 1])
+            i += 2
+        else:
+            print(f"check-icons: unknown or incomplete argument "
+                  f"{argv[i]!r} (usage: check-icons.py [--root DIR])")
+            return 2
+    problems = check(root)
+    if problems:
+        print("check-icons: FAIL")
+        for p in problems:
+            print(f"  - {p}")
+        return 1
+    n_suite = len(list((root / "assets/icons/suite").glob("*.svg")))
+    print(f"check-icons: OK ({len(LADDER)} ladder PNGs, ICO entries "
+          f"byte-identical, {n_suite} suite SVGs match SUITE_ICONS)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
