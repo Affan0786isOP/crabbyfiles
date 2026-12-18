@@ -552,6 +552,7 @@ pub enum PlanKind {
     VersionProbe,
     NativeLaunch,
     QemuUserLaunch,
+    QemuImg,
 }
 
 impl PlanKind {
@@ -562,6 +563,7 @@ impl PlanKind {
             Self::VersionProbe => "version probe",
             Self::NativeLaunch => "native launch",
             Self::QemuUserLaunch => "QEMU user-mode launch",
+            Self::QemuImg => "qemu-img image operation",
         }
     }
 }
