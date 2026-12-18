@@ -780,15 +780,26 @@ fn focus_controls(hits: &Hits) -> Vec<FocusControl> {
 /// and Glass (palette `info`), drawn outside the control so
 /// layout never shifts.
 fn draw_focus_ring(app: &App, p: &mut Painter, pal: &Pal) {
-    if !app.keyboard_modality {
-        return;
-    }
     let Some(id) = app.focus.focused_id() else {
         return;
     };
     let Some((r, _, _)) = app.hits.entries().find(|(_, hid, _)| *hid == id) else {
         return;
     };
+    // Focus syncs after the content draw, so the entry text
+    // field's border is (re)drawn here to be right on the
+    // first frame of a step, whatever the modality.
+    if app
+        .focus
+        .focused()
+        .map(|c| c.kind.is_text_entry())
+        .unwrap_or(false)
+    {
+        p.border(r, 10.0, 1.8, CRAB);
+    }
+    if !app.keyboard_modality {
+        return;
+    }
     let outer = Rect::new(r.x() - 3.0, r.y() - 3.0, r.width() + 6.0, r.height() + 6.0);
     p.border(outer, 12.0, 2.4, pal.info);
     let halo = Rect::new(
