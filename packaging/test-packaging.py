@@ -879,6 +879,80 @@ def test_macos(rows, tmp):
     check((victim / "CrabbyFiles.app/keep.txt").read_text() == "keep\n",
           "macos: symlinked --out victim bundle intact")
 
+    # Bounded reads: a fifo catalog/Cargo.toml/icon in the tree
+    # must refuse, never hang the packager; an oversize catalog
+    # refuses whole; --help never touches the tree.
+    fix = tmp / "mac-bound-fixture"
+    (fix / "packaging/macos").mkdir(parents=True)
+    for name in ("make-app.sh", "Info.plist", "Info-suite.plist.in"):
+        shutil.copy(ROOT / "packaging/macos" / name,
+                    fix / "packaging/macos" / name)
+    shutil.copy(ROOT / "packaging/suite-apps.tsv",
+                fix / "packaging/suite-apps.tsv")
+    (fix / "crates/app").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/app/Cargo.toml",
+                fix / "crates/app/Cargo.toml")
+    shutil.copy(ROOT / "LICENSE", fix / "LICENSE")
+    shutil.copytree(ROOT / "assets/icons", fix / "assets/icons")
+    (fix / "brand/logo").mkdir(parents=True)
+    shutil.copy(ROOT / "brand/logo/crabbyfiles-icon-1024.png",
+                fix / "brand/logo/crabbyfiles-icon-1024.png")
+    stub = fix / "crabbyfiles"
+    stub.write_text("#!/bin/sh\nexit 0\n")
+    stub.chmod(0o755)
+    script = str(fix / "packaging/macos/make-app.sh")
+
+    def run_bound(args):
+        try:
+            return subprocess.run(["sh", script, *args], text=True,
+                                  capture_output=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            return None
+
+    catalog_path = fix / "packaging/suite-apps.tsv"
+    catalog_bytes = catalog_path.read_bytes()
+    catalog_path.unlink()
+    os.mkfifo(catalog_path)
+    proc = run_bound([str(stub), f"--out={tmp}/mac-bound-out"])
+    check(proc is not None and proc.returncode == 1
+          and "not a regular file" in proc.stderr,
+          "macos: fifo catalog refused, no hang")
+    catalog_path.unlink()
+    catalog_path.write_bytes(catalog_bytes + b"#" * 262144)
+    proc = run_bound([str(stub), f"--out={tmp}/mac-bound-out"])
+    check(proc is not None and proc.returncode == 1
+          and "exceeds 262144 bytes" in proc.stderr,
+          "macos: oversize catalog refused whole")
+    catalog_path.write_bytes(catalog_bytes)
+    cargo_path = fix / "crates/app/Cargo.toml"
+    cargo_bytes = cargo_path.read_bytes()
+    cargo_path.unlink()
+    os.mkfifo(cargo_path)
+    proc = run_bound(["--help"])
+    check(proc is not None and proc.returncode == 0,
+          "macos: --help works with fifo Cargo.toml")
+    proc = run_bound([str(stub), f"--out={tmp}/mac-bound-out"])
+    check(proc is not None and proc.returncode == 1
+          and "not a regular file" in proc.stderr,
+          "macos: fifo Cargo.toml refused, no hang")
+    cargo_path.unlink()
+    cargo_path.write_bytes(cargo_bytes)
+    icon_path = fix / "assets/icons/crabbyfiles-512.png"
+    icon_bytes = icon_path.read_bytes()
+    icon_path.unlink()
+    os.mkfifo(icon_path)
+    proc = run_bound([str(stub), f"--out={tmp}/mac-bound-out"])
+    check(proc is not None and proc.returncode != 0
+          and "not a regular file" in proc.stderr,
+          "macos: fifo icon refused, no hang")
+    icon_path.unlink()
+    icon_path.write_bytes(icon_bytes)
+    proc = run_bound([str(stub), f"--out={tmp}/mac-bound-out"])
+    check(proc is not None and proc.returncode == 0
+          and (tmp / "mac-bound-out/CrabbyFiles.app/Contents/Resources"
+               / "crabbyfiles.icns").is_file(),
+          "macos: plain fixture tree builds with icns")
+
 
 
 def test_portable_zips(rows, tmp):
