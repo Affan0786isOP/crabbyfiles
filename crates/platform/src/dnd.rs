@@ -47,8 +47,21 @@ pub const OFFERED_TYPES: [&str; 3] = ["text/uri-list", "text/plain;charset=utf-8
 /// the originals, which we don't do yet.
 pub const OFFERED_ACTIONS: [DropAction; 1] = [DropAction::Copy];
 
+/// Caps for drop payloads from another process: a uri-list is a
+/// handful of paths, never an unbounded stream.
+pub const MAX_DROP_PATHS: usize = 4096;
+pub const MAX_URI_LIST_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_DROP_PATH_BYTES: usize = 32 * 1024;
+/// Cap on a mime string stored from a peer (Wayland target event).
+pub const MAX_MIME_BYTES: usize = 256;
+
 pub fn accepts_type(mime: &str) -> bool {
-    ACCEPTED_TYPES.contains(&mime)
+    // Mime types are case-insensitive and may carry parameters
+    // (`text/plain;charset=utf-8`); compare the essence only.
+    let essence = mime.split(';').next().unwrap_or("").trim();
+    ACCEPTED_TYPES
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(essence))
 }
 
 // ---- XDND ClientMessage codecs -------------------------------------------
@@ -172,29 +185,34 @@ pub fn negotiate_action(suggested: Option<DropAction>, ctrl: bool, shift: bool) 
         return DropAction::Copy;
     }
     match suggested {
-        Some(DropAction::Copy) | Some(DropAction::Move) | Some(DropAction::Link) => {
-            suggested.unwrap()
-        }
+        Some(a @ (DropAction::Copy | DropAction::Move | DropAction::Link)) => a,
         _ => DropAction::Copy,
     }
 }
 
-fn percent_decode(s: &str) -> String {
+/// Strict percent-decoding: malformed escapes, non-UTF-8 results
+/// and decoded NUL/control characters reject the whole path
+/// instead of lossily inventing a different one (a path with an
+/// embedded NUL or newline must never reach file operations).
+fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(decoded)
 }
 
 fn percent_encode_path(s: &str) -> String {
@@ -213,22 +231,48 @@ fn percent_encode_path(s: &str) -> String {
 /// Parse a `text/uri-list` payload into local paths. Comments (#) and
 /// non-file URIs are skipped; `file://host/path` with empty/localhost host ok.
 pub fn parse_uri_list(data: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+    if data.len() > MAX_URI_LIST_BYTES {
+        return out;
+    }
     for line in data.lines() {
+        if out.len() >= MAX_DROP_PATHS {
+            break;
+        }
         let line = line.trim_end_matches('\r').trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') || line.len() > MAX_DROP_PATH_BYTES {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("file://") {
-            let path = if let Some(p) = rest.strip_prefix("localhost") {
-                p
-            } else if rest.starts_with('/') {
+        // Raw query/fragment markers are not part of a file path;
+        // a real `?`/`#` in a name arrives percent-encoded.
+        if line.contains(['?', '#']) && !line.starts_with('#') {
+            continue;
+        }
+        let lower = line.get(..7).map(str::to_ascii_lowercase);
+        if lower.as_deref() == Some("file://") {
+            let rest = &line[7..];
+            // Host must be empty or exactly `localhost` followed by
+            // `/` — `file://localhostevil/x` is a remote host, not
+            // a local path (the old prefix strip turned it into the
+            // relative path `evil/x`).
+            let path = if rest.starts_with('/') {
                 rest
+            } else if rest.len() > 9
+                && rest
+                    .get(..9)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("localhost"))
+                && rest.as_bytes()[9] == b'/'
+            {
+                &rest[9..]
             } else {
                 continue; // remote host
             };
-            out.push(PathBuf::from(percent_decode(path)));
-        } else if line.starts_with('/') {
+            if let Some(decoded) = percent_decode(path) {
+                if decoded.starts_with('/') && decoded.len() <= MAX_DROP_PATH_BYTES {
+                    out.push(PathBuf::from(decoded));
+                }
+            }
+        } else if line.starts_with('/') && !line.chars().any(|c| c.is_control()) {
             out.push(PathBuf::from(line)); // plain path fallback (text/plain)
         }
     }
@@ -238,9 +282,21 @@ pub fn parse_uri_list(data: &str) -> Vec<PathBuf> {
 /// Encode local paths as a `text/uri-list` payload (CRLF separated).
 pub fn encode_uri_list(paths: &[PathBuf]) -> String {
     let mut out = String::new();
-    for p in paths {
+    // Only absolute paths can round-trip as file URIs; a relative
+    // path would encode as `file://relative`, which receivers
+    // (correctly) read as a remote host. Skip those, NUL-bearing
+    // and oversize entries, and cap the list.
+    for p in paths.iter().take(MAX_DROP_PATHS) {
+        let text = p.to_string_lossy();
+        if !p.is_absolute() || text.contains('\0') || text.len() > MAX_DROP_PATH_BYTES {
+            continue;
+        }
+        let encoded = percent_encode_path(&text);
+        if out.len() + encoded.len() + 9 > MAX_URI_LIST_BYTES {
+            break;
+        }
         out.push_str("file://");
-        out.push_str(&percent_encode_path(&p.to_string_lossy()));
+        out.push_str(&encoded);
         out.push_str("\r\n");
     }
     out
@@ -483,6 +539,10 @@ impl WaylandDragSource {
         ) {
             return false;
         }
+        // A peer-supplied mime is stored verbatim; cap it and
+        // refuse control characters rather than echoing them into
+        // logs/UI later.
+        let mime = mime.filter(|m| m.len() <= MAX_MIME_BYTES && !m.chars().any(|c| c.is_control()));
         self.target_mime = mime.map(str::to_owned);
         self.phase = if mime.is_some() {
             WaylandDragPhase::Targeted
@@ -527,8 +587,12 @@ impl WaylandDragSource {
         if self.is_terminal() {
             return None;
         }
+        // `dnd_finished` without a drop or a send is a protocol
+        // violation by the compositor/target; report it as not
+        // accepted instead of claiming a drop that never happened.
+        let accepted = self.sent || self.phase == WaylandDragPhase::DropPerformed;
         self.phase = WaylandDragPhase::Finished;
-        Some(true)
+        Some(accepted)
     }
     /// `cancelled`: accepted only when the payload was already
     /// delivered (`send` seen, the pre-v3 success signal) or the
@@ -744,5 +808,49 @@ mod tests {
         assert!(drag.on_drop_performed());
         assert!(!drag.on_action(WAYLAND_ACTION_MOVE));
         assert_eq!(drag.on_cancelled(), Some(true));
+    }
+
+    #[test]
+    fn uri_list_hostile_inputs() {
+        // Remote / lookalike hosts never become local paths.
+        assert!(parse_uri_list("file://evil.example/etc/passwd\r\n").is_empty());
+        assert!(parse_uri_list("file://localhostevil/etc/passwd\r\n").is_empty());
+        assert!(parse_uri_list("file://localhost\r\n").is_empty());
+        assert!(parse_uri_list("file://\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}/etc/passwd\r\n").is_empty());
+        assert_eq!(
+            parse_uri_list("file://LOCALHOST/tmp/a%20b\r\n"),
+            vec![PathBuf::from("/tmp/a b")]
+        );
+        // Malformed escapes / NUL / controls / query reject the line.
+        for bad in [
+            "file:///tmp/%zz\r\n",
+            "file:///tmp/%00etc\r\n",
+            "file:///tmp/%0aetc\r\n",
+            "file:///tmp/a?x=1\r\n",
+            "file:///tmp/%ff%fe\r\n",
+        ] {
+            assert!(parse_uri_list(bad).is_empty(), "{bad:?}");
+        }
+        // Caps: oversize payload and path count.
+        assert!(parse_uri_list(&"x".repeat(MAX_URI_LIST_BYTES + 1)).is_empty());
+        let many = "file:///tmp/a\r\n".repeat(MAX_DROP_PATHS + 50);
+        assert_eq!(parse_uri_list(&many).len(), MAX_DROP_PATHS);
+        // Encode skips relative paths (would read as remote host).
+        let encoded = encode_uri_list(&[PathBuf::from("relative/x"), PathBuf::from("/tmp/ok")]);
+        assert_eq!(parse_uri_list(&encoded), vec![PathBuf::from("/tmp/ok")]);
+        assert!(accepts_type("Text/Plain; charset=utf-8"));
+        assert!(!accepts_type("text/html"));
+    }
+
+    #[test]
+    fn wayland_finished_without_drop_is_not_accepted() {
+        let mut drag = WaylandDragSource::new();
+        assert_eq!(drag.on_finished(), Some(false));
+        let mut drag = WaylandDragSource::new();
+        assert!(drag.on_target(Some(&"x".repeat(MAX_MIME_BYTES + 1))));
+        assert_eq!(drag.target_mime(), None);
+        assert!(drag.on_drop_performed());
+        assert_eq!(drag.on_finished(), Some(true));
+        assert_eq!(drag.on_cancelled(), None); // verdict given once
     }
 }
