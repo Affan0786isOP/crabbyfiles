@@ -111,6 +111,14 @@ pub use sieve::{
     VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
+pub mod contacts;
+pub use contacts::{
+    autocomplete, history_counts, import_contacts, normalize_email, parse_contacts_csv,
+    parse_vcards, plausible_email, suggest_contacts, write_contacts_csv, write_vcards,
+    AddressBook, AutocompleteHit, Contact, ContactEmail, ContactError, ContactGroup,
+    ContactImportReport, ContactPhone, ContactSuggestion, EmailKind, MAX_AUTOCOMPLETE,
+    MAX_CONTACTS, MAX_EMAILS_PER_CONTACT, MAX_GROUPS, MAX_PHONES_PER_CONTACT, MAX_SUGGESTIONS,
+};
 pub mod conversation;
 pub mod deferral;
 pub use deferral::{

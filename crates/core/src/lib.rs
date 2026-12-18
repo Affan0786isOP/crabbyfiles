@@ -69,10 +69,19 @@
 //! - [`preview`]: preview-handler dispatch (image/PDF/audio/video/
 //!   archive/Office/table/structured/text/binary), EXIF/ID3/FLAC/PDF
 //!   metadata, text + hex preview
+//! - [`properties`]: Explorer Properties service (general-tab
+//!   snapshots + selection aggregates, attributes editor with undo,
+//!   embedded-metadata editors ID3v2/FLAC/PNG/JPEG + privacy strip)
 //! - [`watch`]: inotify filesystem watcher (Linux)
+//! - [`watch`]: inotify filesystem watcher (Linux), with the
+//!   honest per-platform backend gate (`native_backend`)
 //! - [`watch_coalesce`]: debounced watch-event coalescing into
 //!   semantic changes, Explorer/index refresh planning, and the
 //!   polling snapshot differ for platforms without a native watcher
+//! - [`watch_snapshot`]: bounded snapshot collection for the
+//!   polling fallback, with the per-OS stable file-id source
+//! - [`watch_session`]: per-window watch session wiring watcher
+//!   or polling + coalescer into UI-tick change batches
 //! - [`trash`]: freedesktop trash spec (files/ + info/.trashinfo)
 //! - [`net`]: HTTP/1.1 + HTTPS (own TLS 1.3) + WebDAV + FTP clients
 //! - [`links`]: Explorer link services (create/inspect symlink +
@@ -116,6 +125,7 @@ pub mod ops;
 pub mod password_prompt;
 pub mod permissions;
 pub mod preview;
+pub mod properties;
 pub mod qr;
 pub mod rar;
 pub mod rename;
@@ -134,6 +144,8 @@ pub mod update;
 pub mod viewport;
 pub mod watch;
 pub mod watch_coalesce;
+pub mod watch_session;
+pub mod watch_snapshot;
 pub mod xz;
 pub mod zipcrypto;
 pub mod zstd;
@@ -246,6 +258,16 @@ pub use permissions::{
     set_unix_mode, symbolic_mode, unix_mode, validate_mode, BatchChmodItem, BatchChmodReport,
     BitState, ChmodChange, ModeAggregate, PermissionsError, PermissionsResult, MODE_MASK,
 };
+pub use properties::{
+    apply_attribute_edits, batch_edit_tags, edit_tags, format_properties_text,
+    format_selection_text, properties_for, properties_for_with_options, read_tags,
+    read_tags_from_bytes, selection_properties, strip_metadata, undo_attribute_edits,
+    validate_tag_value, AttributeEdit, AttributeItemReport, AttributeReport, AttributeUndo,
+    BatchTagReport, FileProperties, FolderTotals, PropertiesError, PropertiesOptions,
+    PropertiesResult, SelectionProperties, StripOptions, StripReport, TagEdit, TagEditOptions,
+    TagEditReport, TagField, TagFormat, TagSet, DEFAULT_FOLDER_SCAN_LIMIT, MAX_TAG_EDIT_BYTES,
+    MAX_TAG_VALUE_CHARS,
+};
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
 pub use rar::{
     extract_rar, extract_rar_volumes, extract_rar_volumes_with_password,
@@ -325,10 +347,18 @@ pub use transfer_plan::{
     MAX_TRANSFER_CHUNK_BYTES, MIN_TRANSFER_CHUNK_BYTES, TRANSFER_SAMPLE_RANGE_BYTES,
 };
 pub use trash::{Trash, TrashItem};
-pub use watch::{WatchError, WatchEvent, WatchKind, Watcher};
+pub use watch::{native_backend, WatchBackend, WatchError, WatchEvent, WatchKind, Watcher};
 pub use watch_coalesce::{
     diff_snapshots as watch_diff_snapshots, plan_refresh, Change, CoalesceStats, Coalescer,
     RawEvent, RawKind, RefreshPlan, SnapshotDiff as WatchSnapshotDiff, SnapshotEntry,
+};
+pub use watch_session::{
+    merge_changes, WatchMode, WatchSession, WatchSessionOptions, WatchSessionStats,
+    DEFAULT_POLL_INTERVAL_MS, DEFAULT_TRUNCATION_RESCAN_COOLDOWN_MS,
+};
+pub use watch_snapshot::{
+    collect_snapshot, file_id_for_metadata, file_id_for_path, mix_file_id, snapshot_entry,
+    CollectedSnapshot, SnapshotEntryError, SnapshotOptions,
 };
 
 pub use net::{
