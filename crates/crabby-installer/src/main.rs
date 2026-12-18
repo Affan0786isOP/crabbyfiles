@@ -2713,8 +2713,14 @@ fn main() {
     if args.persistence_status {
         // Read-only probe: cmdline + mounts + label presence.
         // Never mounts, unlocks or writes anything.
-        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
-        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let cmdline =
+            crabby_installer::read_kernel_text(std::path::Path::new("/proc/cmdline"), 256 * 1024)
+                .unwrap_or_default();
+        let mounts = crabby_installer::read_kernel_text(
+            std::path::Path::new("/proc/mounts"),
+            4 * 1024 * 1024,
+        )
+        .unwrap_or_default();
         let label_present = std::path::Path::new("/dev/disk/by-label/persistence").exists();
         println!(
             "{}",

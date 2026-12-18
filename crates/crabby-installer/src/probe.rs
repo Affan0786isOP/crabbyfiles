@@ -362,16 +362,31 @@ pub struct ProbeResult {
 pub fn probe_live_system() -> ProbeResult {
     #[cfg(target_os = "linux")]
     {
-        let mounts = std::fs::read_to_string("/proc/mounts")
-            .map(|t| parse_mounts(&t))
-            .unwrap_or_default();
+        // Fail closed: without a complete mount table the
+        // boot-medium / running-root / mounted-partition
+        // refusals cannot be proven, so no disk is offerable
+        // (callers keep labelled demo data, never a guess).
+        let mounts = match crate::read_kernel_text(
+            std::path::Path::new("/proc/mounts"),
+            4 * 1024 * 1024,
+        ) {
+            Ok(t) => parse_mounts(&t),
+            Err(e) => {
+                return ProbeResult {
+                    disks: Vec::new(),
+                    note: format!(
+                        "mount table unreadable ({e}); disk probing unavailable, no target offerable"
+                    ),
+                };
+            }
+        };
         let mut facts = Vec::new();
         if let Ok(entries) = std::fs::read_dir("/sys/block") {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let base = format!("/sys/block/{name}");
                 let read = |p: &str| {
-                    std::fs::read_to_string(format!("{base}/{p}"))
+                    crate::read_kernel_text(std::path::Path::new(&format!("{base}/{p}")), 64 * 1024)
                         .unwrap_or_default()
                         .trim()
                         .to_string()
@@ -393,10 +408,13 @@ pub fn probe_live_system() -> ProbeResult {
                 let partition_sizes = partitions
                     .iter()
                     .filter_map(|part| {
-                        std::fs::read_to_string(format!("{base}/{part}/size"))
-                            .ok()
-                            .and_then(|t| t.trim().parse::<u64>().ok())
-                            .map(|sectors| (part.clone(), sectors))
+                        crate::read_kernel_text(
+                            std::path::Path::new(&format!("{base}/{part}/size")),
+                            64 * 1024,
+                        )
+                        .ok()
+                        .and_then(|t| t.trim().parse::<u64>().ok())
+                        .map(|sectors| (part.clone(), sectors))
                     })
                     .collect();
                 facts.push(BlockFacts {
@@ -1083,7 +1101,7 @@ pub fn probe_requirements() -> (crate::model::Requirements, Vec<String>) {
     #[cfg(target_os = "linux")]
     {
         let mut facts = RequirementFacts {
-            ram_gib: std::fs::read_to_string("/proc/meminfo")
+            ram_gib: crate::read_kernel_text(std::path::Path::new("/proc/meminfo"), 256 * 1024)
                 .ok()
                 .and_then(|t| parse_memtotal_gib(&t)),
             uefi: Some(std::path::Path::new("/sys/firmware/efi").is_dir()),
@@ -1095,10 +1113,13 @@ pub fn probe_requirements() -> (crate::model::Requirements, Vec<String>) {
                 if name == "lo" {
                     continue;
                 }
-                let state = std::fs::read_to_string(format!("/sys/class/net/{name}/operstate"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
+                let state = crate::read_kernel_text(
+                    std::path::Path::new(&format!("/sys/class/net/{name}/operstate")),
+                    64 * 1024,
+                )
+                .unwrap_or_default()
+                .trim()
+                .to_string();
                 facts.interfaces.push((name, state));
             }
         }
@@ -1106,17 +1127,23 @@ pub fn probe_requirements() -> (crate::model::Requirements, Vec<String>) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let base = format!("/sys/class/power_supply/{name}");
-                let kind = std::fs::read_to_string(format!("{base}/type"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                let online = std::fs::read_to_string(format!("{base}/online"))
-                    .ok()
-                    .and_then(|s| match s.trim() {
-                        "1" => Some(true),
-                        "0" => Some(false),
-                        _ => None,
-                    });
+                let kind = crate::read_kernel_text(
+                    std::path::Path::new(&format!("{base}/type")),
+                    64 * 1024,
+                )
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+                let online = crate::read_kernel_text(
+                    std::path::Path::new(&format!("{base}/online")),
+                    64 * 1024,
+                )
+                .ok()
+                .and_then(|s| match s.trim() {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                });
                 if !kind.is_empty() {
                     facts.power_supplies.push((kind, online));
                 }

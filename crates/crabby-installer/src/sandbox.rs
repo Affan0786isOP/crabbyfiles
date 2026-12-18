@@ -139,7 +139,18 @@ pub fn execute_sandbox(
     approved_digest: &str,
     image: &Path,
 ) -> Result<SandboxReport, Vec<Refusal>> {
-    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    // Fail closed: an unreadable or oversized mount table
+    // cannot prove the image path is unmounted.
+    let mounts =
+        match crate::read_kernel_text(std::path::Path::new("/proc/mounts"), 4 * 1024 * 1024) {
+            Ok(t) => t,
+            Err(e) => {
+                return Err(vec![refusal(
+                    "mount-table-unreadable",
+                    format!("cannot prove image path is unmounted: {e}"),
+                )]);
+            }
+        };
     execute_sandbox_with_mounts(state, approved_digest, image, &mounts)
 }
 
