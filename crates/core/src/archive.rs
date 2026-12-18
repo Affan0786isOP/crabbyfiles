@@ -2210,6 +2210,12 @@ pub enum ArchiveFormat {
     /// RAR5 or RAR4 (stored and compressed entries readable;
     /// RAR4 compressed is unpack version 29 LZSS).
     Rar,
+    /// `ar` archive (`.a` static libraries, `.deb` packages).
+    Ar,
+    /// cpio archive (newc/odc; initramfs, RPM payloads).
+    Cpio,
+    /// ISO 9660 disc image (primary/Joliet/Rock Ridge names).
+    Iso,
 }
 
 /// Detect the archive format from magic bytes (tar via ustar magic or a
@@ -2232,6 +2238,12 @@ pub fn detect_format(data: &[u8]) -> Option<ArchiveFormat> {
         Some(ArchiveFormat::Bzip2)
     } else if crate::zstd::is_zstd(data) {
         Some(ArchiveFormat::Zstd)
+    } else if crate::containers::is_ar(data) {
+        Some(ArchiveFormat::Ar)
+    } else if crate::containers::is_cpio(data) {
+        Some(ArchiveFormat::Cpio)
+    } else if crate::containers::is_iso(data) {
+        Some(ArchiveFormat::Iso)
     } else if crate::tar::looks_like_tar(data) {
         Some(ArchiveFormat::Tar)
     } else {
@@ -2396,6 +2408,33 @@ pub fn list_archive_with_password(
                 })
                 .collect())
         }
+        Some(format @ (ArchiveFormat::Ar | ArchiveFormat::Cpio | ArchiveFormat::Iso)) => {
+            Ok(list_container(format, data)?
+                .into_iter()
+                .map(|e| ArchiveEntry {
+                    encrypted: false,
+                    decryptable: false,
+                    name: e.name,
+                    size: e.size,
+                    is_dir: e.is_dir,
+                    modified_unix: e.modified_unix,
+                    mode: e.mode,
+                })
+                .collect())
+        }
+        _ => Err(ArchiveError::Unsupported("archive format")),
+    }
+}
+
+/// Entries of an ar/cpio/ISO container (see [`crate::containers`]).
+pub fn list_container(
+    format: ArchiveFormat,
+    data: &[u8],
+) -> Result<Vec<crate::containers::ContainerEntry>> {
+    match format {
+        ArchiveFormat::Ar => crate::containers::list_ar(data),
+        ArchiveFormat::Cpio => crate::containers::list_cpio(data),
+        ArchiveFormat::Iso => crate::containers::list_iso(data),
         _ => Err(ArchiveError::Unsupported("archive format")),
     }
 }
@@ -2459,8 +2498,57 @@ pub fn read_archive_entry_with_password(
         Some(ArchiveFormat::SevenZip) => {
             crate::sevenzip::read_7z_entry_index_with_password(data, index, password)
         }
+        Some(format @ (ArchiveFormat::Ar | ArchiveFormat::Cpio | ArchiveFormat::Iso)) => {
+            let entries = list_container(format, data)?;
+            let entry = entries
+                .get(index)
+                .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            if entry.is_link() {
+                return Err(ArchiveError::Unsupported(
+                    "link entry (target listed, never followed)",
+                ));
+            }
+            crate::containers::read_container_entry(data, entry)
+        }
         _ => Err(ArchiveError::Unsupported("archive format")),
     }
+}
+
+/// Extract an ar/cpio/ISO container with the same containment
+/// rules as every other format: budget checked against declared
+/// sizes before writing, link/special entries refused before
+/// anything is written, contained writes, mtime restoration.
+fn extract_container(format: ArchiveFormat, data: &[u8], dest: &Path) -> Result<ExtractionReport> {
+    let entries = list_container(format, data)?;
+    let mut budget = ExtractionBudget::default();
+    for entry in &entries {
+        budget.check_entry(entry.size, None)?;
+        if entry.is_link() || entry.detail.contains("lists only") {
+            return Err(ArchiveError::UnsafePath(entry.name.clone()));
+        }
+        // Validate every destination before writing anything.
+        safe_join(dest, &entry.name)?;
+    }
+    let dest = prepare_dest(dest)?;
+    let mut written = Vec::new();
+    let mut mtimes = MtimeRestorer::new();
+    for entry in &entries {
+        if entry.is_dir {
+            let path = create_contained_dir(&dest, &entry.name)?;
+            mtimes.dir(&path, entry.modified_unix);
+        } else {
+            let bytes = crate::containers::read_container_entry(data, entry)?;
+            let path = write_contained_file(&dest, &entry.name, &bytes)?;
+            mtimes.file(&path, entry.modified_unix);
+            written.push(path);
+        }
+    }
+    let (mtimes_restored, mtime_warnings) = mtimes.finish();
+    Ok(ExtractionReport {
+        written,
+        mtimes_restored,
+        mtime_warnings,
+    })
 }
 
 /// [`extract_archive_with_report`] discarding the
@@ -2520,6 +2608,9 @@ pub fn extract_archive_with_password_and_report(
         }
         Some(ArchiveFormat::Rar) => {
             crate::rar::extract_rar_with_password_and_report(data, dest, password)
+        }
+        Some(format @ (ArchiveFormat::Ar | ArchiveFormat::Cpio | ArchiveFormat::Iso)) => {
+            extract_container(format, data, dest)
         }
         _ => Err(ArchiveError::Unsupported("archive format")),
     }

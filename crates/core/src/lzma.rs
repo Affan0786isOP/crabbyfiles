@@ -19,7 +19,11 @@
 //!   as 7-Zip's or liblzma's; it is a correct, spec-shaped stream,
 //!   not a ratio claim). With an end marker it is self-terminating;
 //!   without one the decoder must know the unpacked size, which is
-//!   how the 7z writer uses it. There is no LZMA2 encoder.
+//!   how the 7z writer uses it.
+//! - [`encode_lzma2`]: LZMA2 chunk stream over [`encode_lzma`]
+//!   (each compressed chunk resets dictionary/state/properties,
+//!   so chunks are independent; incompressible spans fall back
+//!   to uncompressed chunks and never grow past chunk overhead).
 //!
 //! Corrupt input (bad properties, truncated stream, distance beyond
 //! the dictionary history, end marker before the expected size) is
@@ -1069,6 +1073,86 @@ pub fn decode_lzma2(
     Ok((core.out, pos))
 }
 
+/// Smallest LZMA2 dictionary-size property byte whose dictionary
+/// holds `dict_size` bytes (inverse of [`lzma2_dict_size`]).
+pub fn lzma2_dict_prop(dict_size: u32) -> u8 {
+    (0..=40)
+        .find(|&p| lzma2_dict_size(p).unwrap_or(0) >= dict_size)
+        .unwrap_or(40)
+}
+
+/// Encode `data` as an LZMA2 chunk stream (terminated by the zero
+/// control byte), inverse of [`decode_lzma2`].
+///
+/// Compressed chunks carry reset indicator 3 (dictionary + state
+/// + properties) and are encoded independently with
+/// [`encode_lzma`] (no end marker: the chunk header carries the
+/// unpacked size), so a chunk never references history before
+/// itself — slightly worse ratios than a shared-dictionary
+/// encoder across chunk boundaries, in exchange for bounded,
+/// independently verifiable chunks. A span whose compressed form
+/// would not shrink it is emitted as uncompressed chunks instead,
+/// so output grows by at most the chunk headers. With
+/// `compress == false` everything is uncompressed chunks (the
+/// Store tier: a valid stream, honestly uncompressed).
+pub fn encode_lzma2(data: &[u8], dict_size: u32, compress: bool) -> Result<Vec<u8>> {
+    // Chunk limits from the header fields: unpacked <= 2 MiB
+    // (21 bits; spans here cap at 1 MiB), packed <= 64 KiB
+    // (16 bits), uncompressed chunk payload <= 64 KiB.
+    const MAX_PACKED: usize = 1 << 16;
+    let props = LzmaProps {
+        lc: 3,
+        lp: 0,
+        pb: 2,
+        dict_size: dict_size.max(4096),
+    };
+    let mut out = Vec::with_capacity(data.len() / 2 + 64);
+    let mut pos = 0usize;
+    let mut first = true;
+    while pos < data.len() {
+        let mut emitted = false;
+        if compress {
+            // Largest span (halving from 1 MiB) whose compressed
+            // form fits the 16-bit packed field and shrinks it.
+            let mut span = (data.len() - pos).min(1 << 20);
+            loop {
+                let packed = encode_lzma(&data[pos..pos + span], &props, false)?;
+                if packed.len() <= MAX_PACKED && packed.len() < span {
+                    let unpacked = span - 1;
+                    // Control: LZMA chunk, reset 3, unpacked high bits.
+                    out.push(0xE0 | ((unpacked >> 16) as u8 & 0x1F));
+                    out.extend_from_slice(&((unpacked & 0xFFFF) as u16).to_be_bytes());
+                    out.extend_from_slice(&((packed.len() - 1) as u16).to_be_bytes());
+                    out.push(props.byte());
+                    out.extend_from_slice(&packed);
+                    pos += span;
+                    first = false;
+                    emitted = true;
+                    break;
+                }
+                if span <= 4096 {
+                    break; // fall through to uncompressed chunk
+                }
+                span /= 2;
+            }
+        }
+        if emitted {
+            continue;
+        }
+        let span = (data.len() - pos).min(MAX_PACKED);
+        // 0x01 = uncompressed + dictionary reset (required for
+        // the first chunk); 0x02 = uncompressed, keep dictionary.
+        // A compressed chunk after either resets fully anyway.
+        out.push(if first { 0x01 } else { 0x02 });
+        out.extend_from_slice(&((span - 1) as u16).to_be_bytes());
+        out.extend_from_slice(&data[pos..pos + span]);
+        pos += span;
+        first = false;
+    }
+    out.push(0x00);
+    Ok(out)
+}
+
 fn read_u16be(data: &[u8], pos: usize) -> Result<u16> {
     let bytes = data
         .get(pos..pos + 2)
@@ -1102,6 +1186,52 @@ mod tests {
             v.extend(0..=255u8);
         }
         v
+    }
+
+    #[test]
+    fn lzma2_encode_round_trip() {
+        // Compressible, incompressible (deterministic LCG bytes),
+        // mixed, empty, and multi-chunk (>64 KiB packed cap forces
+        // span halving; >1 MiB forces several chunks).
+        let mut lcg = 0x1234_5678u32;
+        let random: Vec<u8> = (0..200_000)
+            .map(|_| {
+                lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (lcg >> 24) as u8
+            })
+            .collect();
+        let mut mixed = text().repeat(40);
+        mixed.extend_from_slice(&random[..50_000]);
+        mixed.extend_from_slice(&text().repeat(40));
+        for data in [
+            Vec::new(),
+            b"x".to_vec(),
+            text(),
+            bin_data(),
+            random.clone(),
+            mixed,
+            b"abcd".repeat(400_000),
+        ] {
+            for compress in [true, false] {
+                let enc = encode_lzma2(&data, 1 << 23, compress).unwrap();
+                let prop = lzma2_dict_prop(1 << 23);
+                let (dec, used) = decode_lzma2(&enc, Some(prop), Some(data.len() as u64)).unwrap();
+                assert_eq!(dec, data, "compress={compress} len={}", data.len());
+                assert_eq!(used, enc.len());
+                if !compress {
+                    assert!(enc.len() <= data.len() + data.len() / 65536 * 3 + 4);
+                }
+            }
+        }
+        // Compressible data really shrinks; incompressible data
+        // grows by at most chunk headers.
+        let enc = encode_lzma2(&text().repeat(100), 1 << 23, true).unwrap();
+        assert!(enc.len() < text().len());
+        let enc = encode_lzma2(&random, 1 << 23, true).unwrap();
+        assert!(enc.len() <= random.len() + random.len() / 65536 * 3 + 64);
+        assert_eq!(lzma2_dict_prop(4096), 0);
+        assert_eq!(lzma2_dict_prop(1 << 23), 22);
+        assert_eq!(lzma2_dict_prop(u32::MAX), 40);
     }
 
     #[test]
