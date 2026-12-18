@@ -4,9 +4,9 @@
 //! surface: nothing encoded QMP commands, parsed the greeting /
 //! return / error / async-event messages, or modelled the
 //! capability-negotiation handshake. This module is that surface —
-//! planning and validation only. Nothing here opens a socket,
-//! spawns QEMU, or sends a byte; a real transport is still owed,
-//! and no live QMP session has been verified.
+//! planning and validation only; the Unix-socket client transport
+//! lives in [`crate::qmp_transport`]. Nothing here spawns QEMU,
+//! and no live QMP session against real QEMU has been verified.
 //!
 //! Honesty rules:
 //! - Only an allowlist of commands can be encoded. There is no
