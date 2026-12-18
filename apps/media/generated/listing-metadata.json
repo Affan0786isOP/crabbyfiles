@@ -1,0 +1,66 @@
+{
+  "generated_from": "apps/media/app.toml",
+  "name": "Crabby Media",
+  "package_id": "crabby-media",
+  "crate_name": "crabby-media",
+  "version": "0.2.0",
+  "tag_prefix": "media-v",
+  "update_channel": "media-stable",
+  "short_description": "A music and video player with a local library, on Crabby's pure-Rust engine \u2014 no C codec stack.",
+  "long_description_status": "owner-fill-in",
+  "keywords": [
+    "media player",
+    "music player",
+    "video player"
+  ],
+  "category": "media-player",
+  "license": "MIT",
+  "homepage": "https://crabbyfiles.com",
+  "page_url": "https://crabbyfiles.com/apps/media",
+  "support_url": "https://github.com/crabbyfiles/crabbyfiles/issues",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "file_associations": {
+    "status": "proposed-owner-confirm",
+    "extensions": [
+      "mp3",
+      "m4a",
+      "aac",
+      "wav",
+      "flac",
+      "ogg",
+      "opus",
+      "mp4",
+      "mov",
+      "mkv",
+      "webm",
+      "avi"
+    ],
+    "mime_types": [
+      "audio/mpeg",
+      "audio/mp4",
+      "audio/aac",
+      "audio/wav",
+      "audio/flac",
+      "audio/ogg",
+      "video/mp4",
+      "video/quicktime",
+      "video/x-matroska",
+      "video/webm",
+      "video/x-msvideo"
+    ],
+    "default_for": []
+  },
+  "icon_master": "assets/icons/suite/crabby-media.svg",
+  "honest_limits": [
+    "Codec coverage is pure-Rust and narrower than VLC/ffmpeg-based players: Opus SILK/Hybrid PCM, AAC coupling (CCE), and multichannel HE-AAC not synthesized; AAC-LC plays up to 8 channels.",
+    "Windows/macOS audio output backends not yet implemented; Linux ALSA/pipe or decode-only.",
+    "Not yet released as a standalone download."
+  ],
+  "owner_todo": [
+    "Confirm accent color (proposal)."
+  ]
+}
