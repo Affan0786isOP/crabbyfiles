@@ -66,8 +66,9 @@ pub use lint::{
     LintSeverity, MAX_LINT_BLOCKS, MAX_LINT_CHARS, MAX_LINT_FINDINGS, MAX_LINT_POLICY_TEXT_BYTES,
 };
 pub use sheet::{
-    valid_defined_name, AutoFilter, CellAddr, CellValue, ColumnFilter, CustomCriterion, FilterOp,
-    NamedRange, Sheet, SheetClipboard,
+    unix_to_excel_serial, valid_defined_name, AutoFilter, CellAddr, CellValue, ColumnFilter,
+    CustomCriterion, DynamicFilter, DynamicFilterKind, FilterOp, NamedRange, ReanchorReport, Sheet,
+    SheetClipboard,
 };
 pub use slides::{Deck, Shape, ShapeKind, Slide, SlideTiming};
 pub use writer::{Block, Document, DocumentStats, Paragraph, Run};

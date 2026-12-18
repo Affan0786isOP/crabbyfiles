@@ -230,6 +230,11 @@ pub fn signed_install_blockers(
             ));
         }
     }
+    // Leap-19: signed required ranged relations gate the
+    // single-app install the same way.
+    blockers.extend(crate::version_range::signed_range_blockers(
+        entry, installed,
+    ));
     blockers
 }
 
@@ -592,6 +597,7 @@ mod tests {
             revoked: Vec::new(),
             depends_on: Vec::new(),
             conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
         }
     }
 

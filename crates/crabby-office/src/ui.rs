@@ -14,7 +14,9 @@ use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx
 use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
 use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
-use crate::sheet::{AutoFilter, CellAddr, CellValue, NumFmt, Sheet, SheetClipboard};
+use crate::sheet::{
+    unix_to_excel_serial, AutoFilter, CellAddr, CellValue, NumFmt, Sheet, SheetClipboard,
+};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
 
@@ -633,6 +635,64 @@ impl OfficeApp {
         self.status = self.locale.tf("replace.done", &[&n.to_string(), &needle]);
     }
 
+    /// Host clock anchor for dynamic filters (Leap-19):
+    /// today's Excel serial in UTC. The model has no clock;
+    /// the UI supplies it and the anchor is stored in the
+    /// filter label, so `dynamic:today` in the prompt means
+    /// the real today at apply time and stays auditable.
+    /// UTC, not host-local: the platform layer exposes no
+    /// zone here, and the label shows the exact date used.
+    pub fn today_serial() -> Option<i64> {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs() as i64;
+        unix_to_excel_serial(secs, 0)
+    }
+
+    /// Data > Re-anchor filters (Leap-19): move every
+    /// date-kind dynamic filter (this sheet and the other
+    /// workbook tabs) to today, so an imported or
+    /// yesterday-anchored `this-month` window means this
+    /// month again. Reports exact counts; no-op is said.
+    pub fn reanchor_filters(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Re-anchor filters is a Sheets action.".into();
+            return;
+        }
+        let Some(today) = Self::today_serial() else {
+            self.status = "Re-anchor filters: host clock is outside the supported range.".into();
+            return;
+        };
+        self.reanchor_filters_at(today);
+    }
+
+    /// [`Self::reanchor_filters`] with a stated anchor day
+    /// (tests, host-supplied clock).
+    pub fn reanchor_filters_at(&mut self, reference_serial: i64) {
+        let mut total = self.sheet.reanchor_dynamic_filters(reference_serial);
+        for (_, sheet) in &mut self.extra_sheets {
+            let r = sheet.reanchor_dynamic_filters(reference_serial);
+            total.changed += r.changed;
+            total.already_current += r.already_current;
+            total.from_imported_bounds += r.from_imported_bounds;
+            total.not_date_kinds += r.not_date_kinds;
+        }
+        if total.changed > 0 {
+            self.dirty = true;
+        }
+        let (visible, rows) = self.sheet.filter_counts();
+        self.status =
+            if total.changed == 0 && total.already_current == 0 && total.not_date_kinds == 0 {
+                "No dynamic filters to re-anchor.".into()
+            } else {
+                format!(
+                    "Re-anchored to today (UTC): {}. {visible} of {rows} data rows visible.",
+                    total.label()
+                )
+            };
+    }
+
     /// Data > Filter (Leap-17): first press installs an
     /// AutoFilter over the used range (header row 1) when
     /// none exists; with a filter present it opens the
@@ -688,7 +748,7 @@ impl OfficeApp {
         self.open_error = None;
         self.filter_prompt = Some((col, current));
         self.status = format!(
-            "Filter column {}: North,South,(blanks), >100, contains:foo, top:10, colour:FF0000, above-average, dynamic:today@2026-12-18. Enter applies, Esc cancels.",
+            "Filter column {}: North,South,(blanks), >100, contains:foo, top:10, colour:FF0000, above-average, dynamic:today (anchored to today UTC) or dynamic:today@2026-12-18. Enter applies, Esc cancels.",
             CellAddr::col_letters(col)
         );
     }
@@ -700,7 +760,10 @@ impl OfficeApp {
         let Some((col, buf)) = self.filter_prompt.clone() else {
             return;
         };
-        if self.sheet.set_filter_column_text(col, &buf) {
+        if self
+            .sheet
+            .set_filter_column_text_at(col, &buf, Self::today_serial())
+        {
             self.filter_prompt = None;
             self.dirty = true;
             let (visible, total) = self.sheet.filter_counts();
@@ -718,7 +781,7 @@ impl OfficeApp {
             };
         } else {
             self.status = format!(
-                "Filter criterion not understood: {buf:?}. Use values, >100, contains:foo, top:10, colour:FF0000, above-average, or dynamic:today@2026-12-18."
+                "Filter criterion not understood: {buf:?}. Use values, >100, contains:foo, top:10, colour:FF0000, above-average, or dynamic:today / dynamic:today@2026-12-18."
             );
         }
     }
@@ -1650,6 +1713,7 @@ impl OfficeApp {
                     self.status = "No AutoFilter to clear.".into();
                 }
             }
+            (AppMode::Sheets, "reanchor-filters") => self.reanchor_filters(),
             (_, "filter-confirm") => self.confirm_filter(),
             (_, "filter-close") => self.escape(),
             (_, "copy-cells") => {
@@ -2344,6 +2408,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:sort", "Sort", "sort"),
                     b("act:filter", "Filter", "filter"),
                     b("act:clear-filter", "Clear filter", "clear-filter"),
+                    b("act:reanchor-filters", "Re-anchor", "reanchor"),
                     b("act:freeze", "Freeze", "freeze"),
                     b("act:insert-row", "Insert row", "row"),
                     b("act:merge", "Merge", "merge"),
@@ -2661,7 +2726,7 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                 );
             }
         }
-        "filter" | "clear-filter" => {
+        "filter" | "clear-filter" | "reanchor" => {
             // Funnel: wide top narrowing to a stem; clear adds
             // a crab-orange cross.
             p.polygon(
@@ -2675,6 +2740,22 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                 ],
                 ink,
             );
+            if kind == "reanchor" {
+                // Clock badge: re-anchor dynamic filters to today.
+                p.circle(Point::new(cx + 8.0, cy + 7.0), 6.0, CRAB);
+                p.line(
+                    Point::new(cx + 8.0, cy + 7.0),
+                    Point::new(cx + 8.0, cy + 3.5),
+                    1.8,
+                    Color::WHITE,
+                );
+                p.line(
+                    Point::new(cx + 8.0, cy + 7.0),
+                    Point::new(cx + 11.0, cy + 8.5),
+                    1.8,
+                    Color::WHITE,
+                );
+            }
             if kind == "clear-filter" {
                 p.line(
                     Point::new(cx + 4.0, cy + 3.0),
@@ -5329,7 +5410,7 @@ fn draw_open_overlay(
         );
         for (i, line) in text
             .wrap(
-                "Values (North,South,(blanks)), custom (>100, contains:foo), top:10, bottom:10%, colour:FF0000, above-average, dynamic:today@2026-12-18. Empty clears. Enter applies; Esc cancels.",
+                "Values (North,South,(blanks)), custom (>100, contains:foo), top:10, bottom:10%, colour:FF0000, above-average, dynamic:today, dynamic:today@2026-12-18. Empty clears. Enter applies; Esc cancels.",
                 12.5,
                 inner_w,
                 3,
