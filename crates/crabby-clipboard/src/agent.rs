@@ -43,6 +43,11 @@ use crate::model::RetentionPolicy;
 use crate::model::{
     looks_sensitive, masked_preview, AddOutcome, Entry, History, HistoryStats, Source,
 };
+use crate::share::{
+    expand_template, negotiate_format, plan_import_conflicts, redact_entry, ImportCandidate,
+    ImportConflictPolicy, ImportPlan, NegotiatedPayload, RedactionPolicy, RedactionReport,
+    TargetCaps,
+};
 use crate::transform::{parse_pipeline, preview_pipeline, PipelinePreview};
 
 /// Bundle returned by `AgentApi::insights`: detailed report,
@@ -417,6 +422,34 @@ impl AgentApi {
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "redact_preview",
+                description: "Redact personal-data-shaped spans in one entry for sharing (read-only; sensitive entries refused)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "negotiate_format",
+                description: "Negotiate a plain/HTML/RTF/Markdown payload for one entry under target capabilities (read-only; sensitive entries refused)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "expand_template",
+                description: "Expand a snippet template with caller values, built-ins and non-sensitive entry references (read-only; sensitive output refused)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "import_plan",
+                description: "Dry-run import-conflict plan for candidates against history (read-only; sensitive candidates refused, plan carries no candidate text)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason,
             },
             ActionInfo {
                 name: "clear_unpinned",
@@ -1014,6 +1047,144 @@ impl AgentApi {
             );
             e
         })
+    }
+
+    /// Redaction preview for one entry under `policy`:
+    /// personal-data-shaped spans masked for sharing,
+    /// mutating nothing. Read-gated like `list`; sensitive
+    /// entries are refused even for `can_read_sensitive`
+    /// callers, like `pipeline_preview`, and refusals are
+    /// audited with the entry id only, never content.
+    pub fn redact_preview(
+        &mut self,
+        id: u64,
+        policy: RedactionPolicy,
+        now: i64,
+    ) -> Result<RedactionReport, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "redact_preview",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "redact_preview",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        redact_entry(&entry, policy).map_err(|e| {
+            self.log(
+                now,
+                "redact_preview",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Negotiate a share/paste payload for one entry under
+    /// the target's capabilities. Read-gated; sensitive
+    /// entries are refused in every format, refusals
+    /// audited with the entry id only.
+    pub fn negotiate_format(
+        &mut self,
+        id: u64,
+        caps: TargetCaps,
+        now: i64,
+    ) -> Result<NegotiatedPayload, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "negotiate_format",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "negotiate_format",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        negotiate_format(&entry, caps).map_err(|e| {
+            self.log(
+                now,
+                "negotiate_format",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Expand a snippet template (`{{name}}`,
+    /// `{{name|default}}`, built-in date/time,
+    /// `{{entry:ID}}` for non-sensitive entries only).
+    /// Read-gated and length-capped like `list`; the
+    /// expansion is refused if it looks sensitive, and
+    /// refusals are audited without template or values.
+    pub fn expand_template(
+        &mut self,
+        template: &str,
+        values: &[(&str, &str)],
+        now: i64,
+    ) -> Result<String, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "expand_template",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        expand_template(template, values, &self.history, now).map_err(|e| {
+            self.log(
+                now,
+                "expand_template",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Dry-run import-conflict plan: classify candidates
+    /// against history without mutating anything (applying
+    /// is the confirmed `import` control action's job, or
+    /// the library `apply_import_plan`). Read-gated; the
+    /// plan carries indexes/ids only, never candidate
+    /// text, and sensitive candidates are refused before
+    /// any duplicate check.
+    pub fn import_plan(
+        &self,
+        candidates: &[ImportCandidate],
+        policy: ImportConflictPolicy,
+    ) -> Result<ImportPlan, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        plan_import_conflicts(&self.history, candidates, policy)
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
@@ -1661,5 +1832,86 @@ mod tests {
         assert!(denied.explain_query("x").is_err());
         assert!(denied.explain_match(url_id, "x", false).is_err());
         assert!(denied.conversion_report(url_id, now).is_err());
+    }
+
+    #[test]
+    fn share_verbs_are_read_gated_and_refuse_sensitive() {
+        let mut history = History::default();
+        history.add("mail alice@example.com please", Source::Manual, 1);
+        history.add("https://example.com/page", Source::Manual, 2);
+        history.add("api_key = hunter2hunter2hunter2", Source::Captured, 3);
+        let secret_id = history.entries[0].id;
+        let url_id = history.entries[1].id;
+        let mail_id = history.entries[2].id;
+
+        let mut api = AgentApi::new(history.clone(), AgentPermissions::default());
+        let report = api
+            .redact_preview(mail_id, RedactionPolicy::default(), 10)
+            .unwrap();
+        assert!(!report.text.contains("alice@example.com"));
+        let payload = api
+            .negotiate_format(
+                url_id,
+                TargetCaps {
+                    markdown: true,
+                    ..TargetCaps::default()
+                },
+                11,
+            )
+            .unwrap();
+        assert_eq!(payload.format, crate::share::ShareFormat::Markdown);
+        let expanded = api
+            .expand_template("see {{entry:2}}", &[], 12)
+            .unwrap_or_default();
+        // Entry ids are history-assigned; expansion either
+        // resolves the URL entry or honestly refuses, but
+        // never leaks the sensitive entry.
+        assert!(!expanded.contains("hunter2"));
+        let plan = api
+            .import_plan(
+                &[ImportCandidate::new("https://example.com/page")],
+                ImportConflictPolicy::default(),
+            )
+            .unwrap();
+        assert_eq!(plan.exact_duplicates(), 1);
+        // Sensitive refused on both entry surfaces, audited.
+        assert!(api
+            .redact_preview(secret_id, RedactionPolicy::default(), 13)
+            .is_err());
+        assert!(api
+            .negotiate_format(secret_id, TargetCaps::default(), 14)
+            .is_err());
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        for name in [
+            "redact_preview",
+            "negotiate_format",
+            "expand_template",
+            "import_plan",
+        ] {
+            let action = api.actions().into_iter().find(|a| a.name == name).unwrap();
+            assert!(action.allowed, "{name}");
+            assert!(!action.requires_confirmation, "{name}");
+        }
+        // No read permission: every share verb refuses.
+        let mut denied = AgentApi::new(
+            history,
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied
+            .redact_preview(mail_id, RedactionPolicy::default(), 15)
+            .is_err());
+        assert!(denied
+            .negotiate_format(url_id, TargetCaps::default(), 16)
+            .is_err());
+        assert!(denied.expand_template("{{date}}", &[], 17).is_err());
+        assert!(denied
+            .import_plan(
+                &[ImportCandidate::new("x")],
+                ImportConflictPolicy::default()
+            )
+            .is_err());
     }
 }
