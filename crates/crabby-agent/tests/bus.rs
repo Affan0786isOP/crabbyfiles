@@ -294,7 +294,7 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 645-action catalog stays host-side (registry.descriptors;
+    // 663-action catalog stays host-side (registry.descriptors;
     // +4 Viewer Leap-2 verbs health/search_images/read_metadata/
     // analyze_image (read_color_profile was already counted,
     // now bus-reachable), +4 PDF Leap-2 verbs properties/list_links/follow_link/
@@ -332,11 +332,14 @@ fn suite_actions_and_registry_listing() {
     // +4 login/lock #457 = 612, +15 Leap-12 planners and
     // +4 wm depth verbs auto-counted since = 631,
     // +14 Leap-13 planners (shell/search x4 auto-counted
-    // since the 631 pin, dispatch now wired) = 645), and
+    // since the 631 pin, dispatch now wired) = 645,
+    // +18 Leap-14/Paint verbs (p1 x9 + shell/search x5
+    // auto-counted since the 645 pin, dispatch now wired;
+    // files/office/paint x4 new) = 663), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 645);
-    assert!(list.len() < 645);
+    assert_eq!(reg.descriptors().len(), 663);
+    assert!(list.len() < 663);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -360,7 +363,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (645): auth/login/lock control verbs
+    // Host-side catalog (663): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {

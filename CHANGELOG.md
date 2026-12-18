@@ -7,6 +7,76 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Leap-14 planners + agent catalog wiring (2026-12-18)
+- **Explorer transfer-queue planner**: dry-run copy plan
+  for a folder tree into a destination (batch conflict
+  pre-resolution block/skip/staged overwrite/rename-suffix/
+  keep-newer, duplicate destinations blocked, worker-lane
+  scheduling with bandwidth ETAs, checkpoint offsets,
+  per-entry verification plan, confirmation token);
+  read-only, nothing copied, sensitive/denied/hidden
+  excluded on both sides and counted.
+- **Browser site-data planner**: per-origin/per-site usage
+  rollups across six buckets, three-level quota write
+  planning, third-party partition accounting, and cleanup
+  planning (expiry, inactivity purge, clear-on-exit, quota
+  pressure) as counts and bytes only (origins never
+  returned, nothing deleted or written; browser 440
+  tests). Executing a per-site clear stays user-only:
+  `browser.clear_site_data` is catalogued unavailable,
+  never delegable.
+- **Mail outbox + calendar series-split planners**: SMTP
+  reply classification, per-recipient outcome folding,
+  deterministic backoff, and a bounded drain plan
+  (undo window, auth hold, batch/account/domain caps,
+  dead-letter reasons; nothing sent); this-and-following
+  recurring series split with a dry-run plan plus atomic
+  confirmation-gated apply (COUNT/UNTIL truncation,
+  EXDATE/RDATE/override migration, fresh id/UID;
+  mail 306+5, calendar 243+19+3 tests).
+- **Shell notification digest + search smart folders**:
+  scheduled digest release planning (weekday/minute
+  schedules, due window, per-app immediate/digest/exclude,
+  critical bypass, duplicate collapse, caps) and policy
+  validation; typed smart-folder criteria (kind/extension/
+  size/dates/path/tags/hidden/content excerpt) with
+  per-match explanation, presets, and validation over
+  caller-supplied entries (shell 617 tests with 1
+  pre-existing packaging-registry failure, search 114
+  tests; planners only, host presents/executes).
+- **Backup restore-drill, office lint, store offline
+  bundle planners**: drill cadence/rotation/checklist with
+  scratch and duration budgets (facade drill/verification/
+  location history honestly unknown); Writer/Sheets/Slides
+  accessibility and draft-quality lint with score;
+  dependency-closed pinned offline install bundle with
+  manifest freshness and volume packing over the last
+  verified manifest (none loaded = blocked, never
+  simulated; plan only, nothing restored, fixed,
+  downloaded, or installed).
+- **Paint imaging reads** (worker PR #524 audit):
+  `paint.image_stats` (entropy, percentiles, dominant
+  colours) and `paint.wand_probe` (magic-wand region
+  preview) wired read-only; the other worker PRs
+  #518-#523 added no facade verbs (Image Viewer #522 was
+  hardening only).
+- **Agent catalog**: all 16 Leap-14 facade verbs plus the
+  2 Paint verbs wired into the bus (645 to **663**; the
+  p1 nine and shell/search five were auto-counted in
+  descriptors since the 645 pin -- p1 panicked on missing
+  verb-table rows, shell/search carried placeholder
+  mutates/schema -- now wired for real; files/office/paint
+  four are new manual descriptors). Fourteen are read-only
+  planners/reads; `calendar.split_series` is a
+  confirmation-gated atomic mutation,
+  `browser.clear_site_data` is unavailable/never
+  delegable, and the rest change nothing. Sensitive
+  classification for mail outbox drain, calendar
+  series-split plan, shell digest plan, search smart-folder
+  evaluation, backup restore-drill, and office lint, so
+  `readonly` excludes them; site-data verbs return counts
+  only and the asked-about origin is never echoed.
+
 ### Leap-13 planners + agent catalog wiring (2026-12-18)
 - **Explorer organize-by-rules planner**: dry-run move plan
   from caller-supplied rules (extension/name/size/date

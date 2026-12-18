@@ -1349,3 +1349,72 @@ app, the testing still owed before the app can be called done.
       fed by a real enumerator/bridge), reconnect across VM
       snapshot revert; native display-protocol enumerator
       replacing the feed/clipboard seams
+## Chief Leap-14 bundles + integration catalog wiring (2026-12-18, catalog 645 -> 663)
+- [ ] Explorer Leap-14 transfer planner: transfer dialog
+      Light/Dark/Glass screenshots (conflict rows,
+      worker lanes, ETAs, verification plan, blocked/
+      skipped reasons); host-executor wiring proof
+      (confirmed plan executed through the journal with
+      undo, re-validation against changed source and
+      destination trees, resume from validated checkpoints
+      only, no copy released from a blocked plan); real
+      large-tree transfer on real Windows and macOS
+- [ ] Browser Leap-14 site-data planner: site-data panel
+      Light/Dark/Glass screenshots (usage rollups, quota
+      verdicts, cleanup preview, protected/persistence
+      exemptions); host wiring proof (real store inventory
+      feeding entries/policy, confirmed clear_data as the
+      only execution path, clear_site_data stays
+      unavailable under every grant incl. `*`); real
+      profile with partitioned third-party data on Win/Mac
+- [ ] Mail Leap-14 outbox + calendar Leap-14 series split:
+      outbox surface Light/Dark/Glass screenshots (release/
+      hold/defer/dead-letter rows, backoff and wake times);
+      host-executor wiring proof on a real mailbox (drain
+      plan drives the real sender, accepted recipients
+      never re-sent, auth hold respected); series-split
+      surface Light/Dark/Glass (kept/migrated counts,
+      truncation, override migration) with real timezone
+      input and confirmation flow on Win/Mac
+- [ ] Shell Leap-14 digest + search Leap-14 smart folders:
+      digest surface Light/Dark/Glass screenshots (due
+      sections, held items, bypass/exclusion counts);
+      host wiring proof (real local clock/timezone feeding
+      weekday/minute, due digest presented once, timer
+      armed for next release, bodies never shown);
+      smart-folder surface Light/Dark/Glass (criteria
+      editor, presets, match explanations, caps) with host
+      wiring proof (real index/filesystem entries feeding
+      evaluation, no directory created by evaluating)
+- [ ] Backup Leap-14 drill / office lint / store offline
+      bundle planners: drill panel Light/Dark/Glass
+      (due state, selected point, checklist, budgets) with
+      host wiring proof (real drill/verification/location
+      history feeding the planner, rehearsal restore into
+      scratch on real hardware); lint surface
+      Light/Dark/Glass (findings by kind/location, score)
+      with host wiring proof (fixes are confirmed edits
+      with undo, lint itself fixes nothing); offline-bundle
+      surface Light/Dark/Glass (items, volumes, blockers,
+      fingerprint) with real signed-manifest bundle
+      carried to an offline machine and contents verified
+      exact-match on Win/Mac
+- [ ] Paint Leap-5 imaging reads: image-stats/wand-probe
+      surfaces Light/Dark/Glass screenshots (dominant
+      colours, percentiles, wand bounds/perimeter); host
+      wiring proof on a real canvas (probe preview matches
+      the confirmed fill region exactly, stats match the
+      histogram surface)
+- [ ] Integration catalog wiring (663): agent-host GUI/MCP
+      discovery of the 18 Leap-14/Paint verbs with real
+      grants (readonly excludes sensitive outbox/series-
+      split-plan/digest/smart-folder/drill/lint reads;
+      split_series confirmation flow; clear_site_data
+      unavailable under `*`); real Windows/Mac/hardware/
+      network/mailbox proof for every planner surface
+      above (VM/headless evidence only so far)
+- [ ] Pre-existing failure on the Leap-14 base (not
+      introduced by catalog wiring):
+      suite::packaged_desktop_files_match_registry
+      (shell run: 617 tests, this 1 failure); fix the
+      packaging registry drift and re-run

@@ -117,6 +117,11 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Window titles are withheld at the bus.
                 | "assess_session_health"
                 | "plan_session_restore"
+                // Leap-14 digest plan carries notification
+                // ids/apps/truncated titles, like
+                // list_notifications. (validate_digest_policy
+                // is caller-supplied policy only, plain read.)
+                | "plan_notification_digest"
         ) | ("notifications", "list" | "search")
             | ("wm", "list_windows")
             // search.query returns file names/paths and (when
@@ -131,6 +136,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 "search",
                 "query" | "facets" | "query_grouped" | "federation_plan"
                     | "plan_index_maintenance"
+                    // Leap-14 smart-folder evaluation returns
+                    // matched paths/names, like query.
+                    // (presets/validate are definitions only.)
+                    | "evaluate_smart_folder"
             )
             | (
                 "eventviewer",
@@ -500,6 +509,234 @@ fn index_policy_arg(args: &Json) -> crabby_search::MaintenancePolicy {
     policy
 }
 
+/// Leap-14 digest policy/clock from bus args: defaults are the
+/// facade policy (weekday 08:00 + daily 18:00) and a clock read
+/// as UTC from `now` unless the host supplies local weekday /
+/// minute_of_day (no timezone database at the bus).
+fn digest_args(
+    args: &Json,
+    now: i64,
+) -> Result<(crabby_shell::DigestPolicy, crabby_shell::DigestClock), BusError> {
+    let mut policy = crabby_shell::DigestPolicy::default();
+    if let Some(v) = args.get("enabled").and_then(Json::as_bool) {
+        policy.enabled = v;
+    }
+    if let Some(Json::Arr(rows)) = args.get("schedules") {
+        policy.schedules = rows
+            .iter()
+            .map(|row| {
+                let mut schedule = crabby_shell::DigestSchedule::new(
+                    opt_str(row, "id").unwrap_or(""),
+                    0,
+                    0,
+                    opt_u64(row, "weekday_mask").unwrap_or(0b0111_1111) as u8,
+                );
+                schedule.minute_of_day =
+                    opt_u64(row, "minute_of_day").unwrap_or(0).min(65_535) as u16;
+                schedule.enabled = opt_bool(row, "enabled", true);
+                schedule
+            })
+            .collect();
+    }
+    if let Some(Json::Arr(rows)) = args.get("app_rules") {
+        let mut rules = Vec::new();
+        for row in rows {
+            let app =
+                row.get("app")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "each app_rules row needs a string app".into(),
+                    })?;
+            let mode_id = opt_str(row, "mode").unwrap_or("digest");
+            let mode = crabby_shell::AppDigestMode::from_id(mode_id).ok_or_else(|| {
+                BusError::InvalidInput {
+                    reason: format!(
+                        "unknown app digest mode {mode_id:?} (immediate|digest|exclude)"
+                    ),
+                }
+            })?;
+            rules.push(crabby_shell::AppDigestRule {
+                app: app.to_string(),
+                mode,
+            });
+        }
+        policy.app_rules = rules;
+    }
+    if let Some(v) = args.get("critical_bypass").and_then(Json::as_bool) {
+        policy.critical_bypass = v;
+    }
+    if let Some(v) = args.get("include_read").and_then(Json::as_bool) {
+        policy.include_read = v;
+    }
+    if let Some(n) = opt_u64(args, "max_items") {
+        policy.max_items = n as usize;
+    }
+    if let Some(n) = opt_u64(args, "max_per_app") {
+        policy.max_per_app = n as usize;
+    }
+    if let Some(n) = opt_u64(args, "due_window_mins") {
+        policy.due_window_mins = n.min(u64::from(u32::MAX)) as u32;
+    }
+    // Default clock: `now` read as UTC (1970-01-01 was a
+    // Thursday, index 3 with Monday = 0).
+    let days = now.div_euclid(86_400);
+    let weekday_index = (days + 3).rem_euclid(7) as usize;
+    let weekday = match opt_str(args, "weekday") {
+        Some(name) => match name {
+            "monday" => crabby_shell::settings_notifications::Weekday::Monday,
+            "tuesday" => crabby_shell::settings_notifications::Weekday::Tuesday,
+            "wednesday" => crabby_shell::settings_notifications::Weekday::Wednesday,
+            "thursday" => crabby_shell::settings_notifications::Weekday::Thursday,
+            "friday" => crabby_shell::settings_notifications::Weekday::Friday,
+            "saturday" => crabby_shell::settings_notifications::Weekday::Saturday,
+            "sunday" => crabby_shell::settings_notifications::Weekday::Sunday,
+            other => {
+                return Err(BusError::InvalidInput {
+                    reason: format!("unknown weekday {other:?} (monday..sunday)"),
+                })
+            }
+        },
+        None => crabby_shell::settings_notifications::Weekday::ALL[weekday_index],
+    };
+    let clock = crabby_shell::DigestClock {
+        now_unix: args.get("now_unix").and_then(Json::as_i64).unwrap_or(now),
+        weekday,
+        minute_of_day: opt_u64(args, "minute_of_day")
+            .map(|n| n.min(65_535) as u16)
+            .unwrap_or_else(|| (now.rem_euclid(86_400) / 60) as u16),
+    };
+    Ok((policy, clock))
+}
+
+/// Leap-14 smart-folder definition from bus args: structured
+/// criteria rows {kind, value|values|number|flag}; unknown
+/// kinds are refused, never dropped.
+fn smart_folder_arg(args: &Json) -> Result<crabby_search::SmartFolder, BusError> {
+    use crabby_search::{Criterion, FileKind, MatchMode, SmartSort};
+    let mut criteria = Vec::new();
+    if let Some(Json::Arr(rows)) = args.get("criteria") {
+        for row in rows {
+            let kind =
+                row.get("kind")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "each criteria row needs a string kind".into(),
+                    })?;
+            let text = || -> Result<String, BusError> {
+                row.get("value")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: format!("criterion {kind:?} needs a string value"),
+                    })
+            };
+            let number = || -> Result<u64, BusError> {
+                opt_u64(row, "number").ok_or_else(|| BusError::InvalidInput {
+                    reason: format!("criterion {kind:?} needs an integer number"),
+                })
+            };
+            criteria.push(match kind {
+                "name-contains" => Criterion::NameContains(text()?),
+                "name-starts-with" => Criterion::NameStartsWith(text()?),
+                "path-contains" => Criterion::PathContains(text()?),
+                "path-under" => Criterion::PathUnder(text()?),
+                "tag" => Criterion::Tag(text()?),
+                "content-contains" => Criterion::ContentContains(text()?),
+                "extension-in" => Criterion::ExtensionIn(strs_arg(row, "values")),
+                "kind-in" => {
+                    let mut kinds = Vec::new();
+                    for id in strs_arg(row, "values") {
+                        kinds.push(FileKind::from_id(&id).ok_or_else(|| {
+                            BusError::InvalidInput {
+                                reason: format!("unknown file kind {id:?}"),
+                            }
+                        })?);
+                    }
+                    Criterion::KindIn(kinds)
+                }
+                "size-at-least" => Criterion::SizeAtLeast(number()?),
+                "size-at-most" => Criterion::SizeAtMost(number()?),
+                "modified-within-days" => {
+                    Criterion::ModifiedWithinDays(number()?.min(u64::from(u32::MAX)) as u32)
+                }
+                "created-within-days" => {
+                    Criterion::CreatedWithinDays(number()?.min(u64::from(u32::MAX)) as u32)
+                }
+                "modified-before" => {
+                    Criterion::ModifiedBefore(row.get("number").and_then(Json::as_i64).ok_or_else(
+                        || BusError::InvalidInput {
+                            reason: "criterion \"modified-before\" needs an integer number".into(),
+                        },
+                    )?)
+                }
+                "hidden" => Criterion::Hidden(opt_bool(row, "flag", true)),
+                other => {
+                    return Err(BusError::InvalidInput {
+                        reason: format!("unknown smart-folder criterion kind {other:?}"),
+                    })
+                }
+            });
+        }
+    }
+    let mut folder = crabby_search::SmartFolder::new(opt_str(args, "name").unwrap_or(""), criteria);
+    folder.description = opt_str(args, "description").unwrap_or("").to_string();
+    if let Some(mode) = opt_str(args, "match_mode") {
+        folder.match_mode = MatchMode::from_id(mode).ok_or_else(|| BusError::InvalidInput {
+            reason: format!("unknown match_mode {mode:?} (all|any)"),
+        })?;
+    }
+    if let Some(sort) = opt_str(args, "sort") {
+        folder.sort = SmartSort::from_id(sort).ok_or_else(|| BusError::InvalidInput {
+            reason: format!(
+                "unknown sort {sort:?} (modified-desc|created-desc|size-desc|name-asc)"
+            ),
+        })?;
+    }
+    if let Some(n) = opt_u64(args, "limit") {
+        folder.limit = n as usize;
+    }
+    Ok(folder)
+}
+
+/// Leap-14 caller-supplied file entries for smart-folder
+/// evaluation; the facade walks no filesystem.
+fn smart_entries_arg(args: &Json) -> Result<Vec<crabby_search::FileEntry>, BusError> {
+    let mut entries = Vec::new();
+    if let Some(Json::Arr(rows)) = args.get("entries") {
+        for row in rows {
+            let path =
+                row.get("path")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "each entries row needs a string path".into(),
+                    })?;
+            let mut entry = crabby_search::FileEntry::new(
+                path,
+                opt_u64(row, "size_bytes").unwrap_or(0),
+                row.get("modified_unix").and_then(Json::as_i64).unwrap_or(0),
+            );
+            if let Some(name) = opt_str(row, "name") {
+                entry.name = name.to_string();
+            }
+            if let Some(kind) = opt_str(row, "kind") {
+                entry.kind = crabby_search::FileKind::from_id(kind).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: format!("unknown file kind {kind:?}"),
+                    }
+                })?;
+            }
+            entry.created_unix = row.get("created_unix").and_then(Json::as_i64);
+            entry.tags = strs_arg(row, "tags");
+            if let Some(hidden) = row.get("hidden").and_then(Json::as_bool) {
+                entry.hidden = hidden;
+            }
+            entry.content_excerpt = opt_str(row, "content_excerpt").map(str::to_string);
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
 // ---------------------------------------------------------------- shell
 
 fn layout_view_json(v: &crabby_shell::agent::LayoutView) -> Json {
@@ -814,15 +1051,6 @@ impl SemanticApp for ShellApp {
             .api
             .actions()
             .iter()
-            // Leap-14 digest facade verbs have no adapter
-            // dispatch yet: not advertised until wired (the
-            // catalog pin counts only dispatchable verbs).
-            .filter(|a| {
-                !matches!(
-                    a.name,
-                    "plan_notification_digest" | "validate_digest_policy"
-                )
-            })
             .map(|a| {
                 let (mutates, input) = match a.name {
                     "list_notifications" | "list_apps" => (false, schema(&[])),
@@ -998,6 +1226,26 @@ impl SemanticApp for ShellApp {
                             ("workspace_count", "integer", false),
                             ("installed_apps", "array", false),
                             ("running_apps", "array", false),
+                        ]),
+                    ),
+                    // Leap-14 notification digest planners:
+                    // read-only (plan sensitive: titles/apps;
+                    // validate is caller policy only). Clock
+                    // defaults to now read as UTC.
+                    "plan_notification_digest" | "validate_digest_policy" => (
+                        false,
+                        schema(&[
+                            ("enabled", "boolean", false),
+                            ("schedules", "array", false),
+                            ("app_rules", "array", false),
+                            ("critical_bypass", "boolean", false),
+                            ("include_read", "boolean", false),
+                            ("max_items", "integer", false),
+                            ("max_per_app", "integer", false),
+                            ("due_window_mins", "integer", false),
+                            ("now_unix", "integer", false),
+                            ("weekday", "string", false),
+                            ("minute_of_day", "integer", false),
                         ]),
                     ),
                     _ => (true, schema(&[])),
@@ -1485,6 +1733,163 @@ impl SemanticApp for ShellApp {
                     ]),
                     "plan only; host has not executed the restore waves, nothing launched or moved",
                 )
+            }
+            "plan_notification_digest" => {
+                let (policy, clock) = digest_args(args, now)?;
+                let plan = self
+                    .api
+                    .plan_notification_digest(&policy, &clock)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("summary", Json::s(plan.summary())),
+                    ("valid", Json::Bool(plan.valid)),
+                    ("errors", strings(&plan.errors)),
+                    ("due_now", Json::Bool(plan.due_now)),
+                    (
+                        "due_schedule",
+                        plan.due_schedule
+                            .as_ref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "next_release_in_secs",
+                        plan.next_release_in_secs
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "sections",
+                        Json::Arr(
+                            plan.sections
+                                .iter()
+                                .map(|section| {
+                                    Json::obj(vec![
+                                        ("app", Json::s(&section.app)),
+                                        ("summary", Json::s(section.summary())),
+                                        ("overflow", Json::Num(section.overflow as f64)),
+                                        (
+                                            "items",
+                                            Json::Arr(
+                                                section
+                                                    .items
+                                                    .iter()
+                                                    .map(|item| {
+                                                        Json::obj(vec![
+                                                            (
+                                                                "id",
+                                                                Json::Num(item.id as f64),
+                                                            ),
+                                                            ("app", Json::s(&item.app)),
+                                                            (
+                                                                "title",
+                                                                Json::s(&item.title),
+                                                            ),
+                                                            (
+                                                                "urgency",
+                                                                Json::s(match item.urgency {
+                                                                    crabby_shell::Urgency::Low => {
+                                                                        "low"
+                                                                    }
+                                                                    crabby_shell::Urgency::Normal => {
+                                                                        "normal"
+                                                                    }
+                                                                    crabby_shell::Urgency::Critical => {
+                                                                        "critical"
+                                                                    }
+                                                                }),
+                                                            ),
+                                                            (
+                                                                "created_unix",
+                                                                Json::Num(
+                                                                    item.created_unix as f64,
+                                                                ),
+                                                            ),
+                                                            (
+                                                                "repeats",
+                                                                Json::Num(
+                                                                    item.repeats as f64,
+                                                                ),
+                                                            ),
+                                                        ])
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "deliver_now",
+                        Json::Arr(
+                            plan.deliver_now
+                                .iter()
+                                .map(|id| Json::Num(*id as f64))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "held",
+                        Json::Arr(
+                            plan.held
+                                .iter()
+                                .map(|h| {
+                                    Json::obj(vec![
+                                        ("id", Json::Num(h.id as f64)),
+                                        ("app", Json::s(&h.app)),
+                                        (
+                                            "release_in_secs",
+                                            h.release_in_secs
+                                                .map(|n| Json::Num(n as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "excluded",
+                        Json::Arr(
+                            plan.excluded
+                                .iter()
+                                .map(|(reason, count)| {
+                                    Json::obj(vec![
+                                        ("reason", Json::s(reason.id())),
+                                        ("count", Json::Num(*count as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("truncated_input", Json::Num(plan.truncated_input as f64)),
+                    ("critical_held", Json::Num(plan.critical_held as f64)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only notification digest plan over the center (clock defaults to now read as UTC unless weekday/minute_of_day supplied); ids/apps/truncated titles only, bodies never included, nothing marked read or presented - the host presents a due digest and arms the timer",
+                        ),
+                    ),
+                ]))
+            }
+            "validate_digest_policy" => {
+                let (policy, clock) = digest_args(args, now)?;
+                let errors = self
+                    .api
+                    .validate_digest_policy(&policy, &clock)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("valid", Json::Bool(errors.is_empty())),
+                    ("errors", strings(&errors)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only digest policy/clock validation; all problems at once, nothing changed",
+                        ),
+                    ),
+                ]))
             }
             "privacy_overview" => {
                 let kinds = self.api.privacy_overview(now).map_err(err)?;
@@ -2981,18 +3386,6 @@ impl SemanticApp for SearchApp {
             .api
             .actions()
             .iter()
-            // Leap-14 smart-folder facade verbs have no
-            // adapter dispatch yet: not advertised until
-            // wired (the catalog pin counts only
-            // dispatchable verbs).
-            .filter(|a| {
-                !matches!(
-                    a.name,
-                    "evaluate_smart_folder"
-                        | "list_smart_folder_presets"
-                        | "validate_smart_folder"
-                )
-            })
             .map(|a| {
                 let (mutates, input) = match a.name {
                     "query" => (
@@ -3055,6 +3448,33 @@ impl SemanticApp for SearchApp {
                             ("defer_rebuild_when_active", "boolean", false),
                             ("min_free_disk_permille_of_index", "integer", false),
                             ("exclusion_patterns", "array", false),
+                        ]),
+                    ),
+                    // Leap-14 smart-folder verbs: read-only
+                    // (evaluate sensitive: matched paths/names;
+                    // presets/validate definitions only).
+                    "evaluate_smart_folder" => (
+                        false,
+                        schema(&[
+                            ("name", "string", false),
+                            ("description", "string", false),
+                            ("match_mode", "string", false),
+                            ("criteria", "array", false),
+                            ("sort", "string", false),
+                            ("limit", "integer", false),
+                            ("entries", "array", false),
+                        ]),
+                    ),
+                    "list_smart_folder_presets" => (false, schema(&[])),
+                    "validate_smart_folder" => (
+                        false,
+                        schema(&[
+                            ("name", "string", false),
+                            ("description", "string", false),
+                            ("match_mode", "string", false),
+                            ("criteria", "array", false),
+                            ("sort", "string", false),
+                            ("limit", "integer", false),
                         ]),
                     ),
                     _ => (true, schema(&[])),
@@ -3476,6 +3896,105 @@ impl SemanticApp for SearchApp {
                         "note",
                         Json::s(
                             "read-only index health over caller-supplied root statistics (none supplied = no roots); counts and notes only",
+                        ),
+                    ),
+                ]))
+            }
+            "evaluate_smart_folder" => {
+                let folder = smart_folder_arg(args)?;
+                let entries = smart_entries_arg(args)?;
+                let v = self
+                    .api
+                    .evaluate_smart_folder(&folder, &entries, now)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("summary", Json::s(&v.summary)),
+                    ("valid", Json::Bool(v.valid)),
+                    ("errors", strings(&v.errors)),
+                    (
+                        "matches",
+                        Json::Arr(
+                            v.matches
+                                .iter()
+                                .map(|m| {
+                                    Json::obj(vec![
+                                        ("path", Json::s(&m.path)),
+                                        ("name", Json::s(&m.name)),
+                                        ("kind", Json::s(&m.kind)),
+                                        ("size_bytes", Json::Num(m.size_bytes as f64)),
+                                        (
+                                            "modified_unix",
+                                            Json::Num(m.modified_unix as f64),
+                                        ),
+                                        ("matched", strings(&m.matched)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("matched_total", Json::Num(v.matched_total as f64)),
+                    ("scanned", Json::Num(v.scanned as f64)),
+                    ("truncated_entries", Json::Num(v.truncated_entries as f64)),
+                    ("invalid_entries", Json::Num(v.invalid_entries as f64)),
+                    (
+                        "counts_by_kind",
+                        Json::Arr(
+                            v.counts_by_kind
+                                .iter()
+                                .map(|(kind, count)| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(kind)),
+                                        ("count", Json::Num(*count as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("total_size_bytes", Json::Num(v.total_size_bytes as f64)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only smart-folder evaluation over caller-supplied entries (none supplied = nothing scanned); walks no filesystem, opens no index, creates nothing, invalid definitions fail closed",
+                        ),
+                    ),
+                ]))
+            }
+            "list_smart_folder_presets" => {
+                let presets = self.api.list_smart_folder_presets(now).map_err(err)?;
+                read(Json::obj(vec![
+                    (
+                        "presets",
+                        Json::Arr(
+                            presets
+                                .iter()
+                                .map(|(name, description, criteria)| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(name)),
+                                        ("description", Json::s(description)),
+                                        ("criteria", strings(criteria)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only built-in smart-folder presets; definitions only, evaluating one still needs caller-supplied entries",
+                        ),
+                    ),
+                ]))
+            }
+            "validate_smart_folder" => {
+                let folder = smart_folder_arg(args)?;
+                let errors = self.api.validate_smart_folder(&folder, now).map_err(err)?;
+                read(Json::obj(vec![
+                    ("valid", Json::Bool(errors.is_empty())),
+                    ("errors", strings(&errors)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only smart-folder validation; all problems at once, nothing changed",
                         ),
                     ),
                 ]))

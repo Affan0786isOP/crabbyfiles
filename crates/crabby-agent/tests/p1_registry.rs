@@ -280,7 +280,11 @@ fn every_facade_action_registered_exactly_once() {
     // mail retention/storage x2, calendar transitions x1,
     // backup coverage x1, store rollout/promotion x2):
     // measured 269.
-    assert_eq!(actual.len(), 269);
+    // +9 Leap-14 facade verbs (browser site-data x4 incl.
+    // never-delegable clear_site_data, mail outbox x1,
+    // calendar series split x2, backup drill x1, store
+    // offline bundle x1): measured 278.
+    assert_eq!(actual.len(), 278);
 }
 
 #[test]
