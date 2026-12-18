@@ -821,7 +821,11 @@ def test_workflow_wiring():
                 "crates/ui/src/plugin.rs",
                 "crates/ui/src/plugin_wasm.rs",
                 # check-brand.py pins brand size/inventory claims.
-                "brand/**"]
+                "brand/**",
+                # test_qa_matrix pins QA_MATRIX CI inventory
+                # to ci.yml jobs/runners/timeouts.
+                "docs/QA_MATRIX.md",
+                ".github/workflows/ci.yml"]
     for path in required:
         check(f'"{path}"' in wf, f"packaging path filter covers {path}")
     check("validate-iss.py" in wf and
@@ -913,6 +917,61 @@ def test_workflow_paths():
         "paths: ['docs/NO_SUCH_*.md']") ==
         ["docs/NO_SUCH_*.md", "packaging/no-such-checker.py"],
         "workflow path pin catches missing path + dead glob")
+
+
+def qa_matrix_problems(ci_text, doc_text):
+    """docs/QA_MATRIX.md CI inventory vs ci.yml: every job's name,
+    runner, and timeout must match the doc table, and every job
+    must declare a timeout. The inventory staled once already
+    (3-OS build matrix + 30-min timeouts long after ci.yml moved
+    to a Linux-only build and 45/60-min timeouts)."""
+    jobs = {}
+    for m in re.finditer(
+            r"^  [\w-]+:\n(?:    #.*\n)*    name: (.+)\n"
+            r"    runs-on: (\S+)\n"
+            r"(?:    timeout-minutes: (\d+)\n)?", ci_text, re.M):
+        jobs[m.group(1).strip()] = (m.group(2), m.group(3))
+    rows = {}
+    for m in re.finditer(
+            r"^\| ([^|]+) \| ([\w-]+), (\d+) min timeout \|",
+            doc_text, re.M):
+        rows[m.group(1).strip()] = (m.group(2), m.group(3))
+    problems = []
+    for name, (runner, timeout) in sorted(jobs.items()):
+        if timeout is None:
+            problems.append(f"ci.yml job {name!r} has no "
+                            "timeout-minutes")
+        if rows.get(name) != (runner, timeout):
+            problems.append(
+                f"QA_MATRIX row for {name!r} is "
+                f"{rows.get(name)}, ci.yml says "
+                f"{(runner, timeout)}")
+    for name in sorted(rows):
+        if name not in jobs:
+            problems.append(f"QA_MATRIX lists job {name!r} "
+                            "absent from ci.yml")
+    return problems
+
+
+def test_qa_matrix():
+    problems = qa_matrix_problems(
+        (ROOT / ".github/workflows/ci.yml").read_text(),
+        (ROOT / "docs/QA_MATRIX.md").read_text())
+    check(not problems,
+          "QA_MATRIX CI inventory matches ci.yml jobs/runners/"
+          "timeouts"
+          + (f" ({'; '.join(problems)})" if problems else ""))
+    # The guard itself: stale timeout + phantom job + missing
+    # timeout are all caught.
+    fixture = qa_matrix_problems(
+        "jobs:\n  a:\n    name: A\n    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 45\n  b:\n    name: B\n"
+        "    runs-on: macos-latest\n",
+        "| A | ubuntu-latest, 30 min timeout | x |\n"
+        "| Ghost | ubuntu-latest, 10 min timeout | x |\n")
+    check(len(fixture) == 4,
+          "QA_MATRIX pin catches stale/phantom/untimed jobs "
+          f"(got {len(fixture)} problems)")
 
 
 REQUIRED_IGNORES = [".env", ".env.*", "*.p12", "*.pfx",
@@ -1026,6 +1085,7 @@ def main():
         test_checker(rows, tmp)
         test_workflow_wiring()
         test_workflow_paths()
+        test_qa_matrix()
         test_gitignore_secrets()
         test_gitattributes(tmp)
         test_linux(rows, tmp)

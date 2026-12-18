@@ -45,19 +45,16 @@ the newest). Permissions: `contents: read`.
 
 | Job | Runner | What it proves |
 |---|---|---|
-| Test (Linux) | ubuntu-latest | `cargo fmt --check`, full `cargo test --workspace`, dependency allowlist vs `Cargo.lock` (ADR 0002, exact pins), `cargo audit --deny warnings`, quarantined rustls prototype fmt+tests+allowlist+audit (one documented ignore, RUSTSEC-2024-0436) |
-| Build (matrix) | ubuntu/windows/macos | release binary per OS uploaded as artifact; Windows also builds `crabby_shell.dll` |
-| Test + GUI smoke (Windows) | windows-latest, 30 min timeout | full workspace tests, release build, `.github/scripts/windows-smoke.ps1` |
-| Test + GUI smoke (macOS) | macos-latest (arm64), 30 min timeout | full workspace tests, release build, `.github/scripts/macos-smoke.sh` |
-| Nix flake build | ubuntu-latest, 30 min timeout | `nix build .#crabbyfiles` incl. workspace tests in checkPhase; asserts installed layout (bin, .desktop, icons, LICENSE) |
+| Test (Linux) | ubuntu-latest, 45 min timeout | `cargo fmt --check`, full `cargo test --workspace`, dependency allowlist vs `Cargo.lock` (ADR 0002, exact pins), `cargo audit --deny warnings`, quarantined rustls prototype fmt+tests+allowlist+audit (one documented ignore, RUSTSEC-2024-0436) |
+| Build (ubuntu-latest) | ubuntu-latest, 30 min timeout | Linux release binary uploaded as artifact (Windows/macOS binaries are uploaded by their test+smoke jobs, which already build them) |
+| Test + GUI smoke (Windows) | windows-latest, 60 min timeout | full workspace tests, release build + `crabby_shell.dll`, `.github/scripts/windows-smoke.ps1` |
+| Test + GUI smoke (macOS) | macos-latest, 60 min timeout | full workspace tests, release build, `.github/scripts/macos-smoke.sh` |
+| Nix flake build | ubuntu-latest, 60 min timeout | `nix build .#crabbyfiles` incl. workspace tests in checkPhase; asserts installed layout (bin, .desktop, icons, LICENSE) |
 
 Gaps vs `docs/RELEASE_CHECKLIST.md`: clippy is required by the
-checklist ("zero warnings") but **not run in CI**; the Linux and
-build-matrix jobs have no `timeout-minutes`; there is no Linux GUI
-smoke (X11/Wayland launch is only ever verified manually/by
-screenshot); no screenshot/golden-image comparison in CI; the build
-matrix duplicates the Windows/macOS release builds already done in
-the smoke jobs (see flake risks).
+checklist ("zero warnings") but **not run in CI**; there is no Linux
+GUI smoke (X11/Wayland launch is only ever verified manually/by
+screenshot); no screenshot/golden-image comparison in CI.
 
 ### GUI smoke: what is actually asserted
 
@@ -83,16 +80,14 @@ synthetic click/double-click test on macOS.
 
 ## Flake / false-red risks
 
-1. **Two macOS jobs per run (live risk).** The build matrix and the
-   macOS test+smoke job both need a `macos-latest` arm64 runner.
-   On 2026-12-15 a run went red solely because the second macOS job
-   was never acquired (hosted-runner capacity) while all code jobs
-   passed. Fix: one macOS job per run — upload the macOS (and
-   Windows) release artifact from the test+smoke job that already
-   builds it, keep a Linux-only build job. (A branch implementing
-   exactly this, `ci-repo-fix`, existed at audit time; land it
-   rather than re-deriving.) Same logic removes the duplicate
-   Windows build.
+1. **Two macOS jobs per run (resolved).** The old build matrix and
+   the macOS test+smoke job both needed a `macos-latest` arm64
+   runner; on 2026-12-15 a run went red solely because the second
+   macOS job was never acquired (hosted-runner capacity). Fixed:
+   one macOS job per run — the macOS (and Windows) release artifact
+   is uploaded from the test+smoke job that already builds it, and
+   the build job is Linux-only. Keep it that way; a second
+   same-OS job reintroduces the capacity false-red.
 2. **Timing/sleep-based tests.** The opqueue race was fixed, but
    the area remains sleep-adjacent (`opqueue.rs` test sleeps,
    `index.rs` 1 ms sleep, `nearby_net.rs` 120 ms sleep). Any new
