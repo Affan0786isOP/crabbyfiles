@@ -451,20 +451,234 @@ pub fn patch_mimeapps(existing: &str, desktop_id: &str) -> String {
     out
 }
 
+/// Pure transform: remove `desktop_id` from the default/added
+/// lists for Crabby's associated MIME types, preserving unrelated
+/// lines, sections, and other handlers for the same type. A line
+/// left with no handlers is dropped.
+pub fn unpatch_mimeapps(existing: &str, desktop_id: &str) -> String {
+    let mimes: Vec<&str> = ASSOCIATED_EXTENSIONS.iter().map(|(_, m)| *m).collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_section = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_section = matches!(trimmed, "[Default Applications]" | "[Added Associations]");
+            lines.push(line.to_string());
+            continue;
+        }
+        if in_section {
+            if let Some((mime, ids)) = trimmed.split_once('=') {
+                let mime = mime.trim();
+                if mimes.contains(&mime) {
+                    let kept: Vec<&str> = ids
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty() && *id != desktop_id)
+                        .collect();
+                    if !kept.is_empty() {
+                        lines.push(format!("{mime}={};", kept.join(";")));
+                    }
+                    continue;
+                }
+            }
+        }
+        lines.push(line.to_string());
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// What is actually installed in a config directory right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssociationStatus {
+    /// `applications/crabby-compat.desktop` exists.
+    pub desktop_present: bool,
+    /// The desktop file is recognizably Crabby's entry (our name
+    /// and MIME types), not a foreign file with the same name.
+    pub desktop_is_ours: bool,
+    /// The `Exec=` line of the desktop file, when present.
+    pub exec_line: Option<String>,
+    /// Current default handler per associated MIME type.
+    pub defaults: Vec<(String, Option<String>)>,
+}
+
+impl AssociationStatus {
+    /// Fully installed: our desktop file present and Crabby is
+    /// the default for every associated MIME type.
+    pub fn installed(&self) -> bool {
+        self.desktop_is_ours
+            && self
+                .defaults
+                .iter()
+                .all(|(_, d)| d.as_deref() == Some(DESKTOP_ID))
+    }
+}
+
+/// Read-only status for a config directory. Creates nothing.
+pub fn association_status(config_dir: &Path) -> AssociationStatus {
+    let desktop_path = config_dir.join("applications").join(DESKTOP_ID);
+    let entry = std::fs::read_to_string(&desktop_path).ok();
+    let desktop_present = entry.is_some() || std::fs::symlink_metadata(&desktop_path).is_ok();
+    let exec_line = entry.as_ref().and_then(|text| {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix("Exec=").map(str::to_string))
+    });
+    let desktop_is_ours = entry.as_ref().is_some_and(|text| {
+        text.contains("Name=Crabby Compatibility")
+            && text.contains("application/x-ms-dos-executable")
+    });
+    let mut mimes: Vec<&str> = Vec::new();
+    for (_, mime) in ASSOCIATED_EXTENSIONS {
+        if !mimes.contains(mime) {
+            mimes.push(mime);
+        }
+    }
+    let defaults = mimes
+        .iter()
+        .map(|mime| {
+            (
+                mime.to_string(),
+                current_default(std::slice::from_ref(&config_dir.to_path_buf()), mime),
+            )
+        })
+        .collect();
+    AssociationStatus {
+        desktop_present,
+        desktop_is_ours,
+        exec_line,
+        defaults,
+    }
+}
+
+fn refuse_symlink_or_nonfile(path: &Path, what: &str) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to write {what} through a symlink: {}",
+                    path.display()
+                ),
+            ));
+        }
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{what} exists and is not a file: {}", path.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Atomic write (temp + rename, 0644 on Unix): a crash mid-write
+/// must not leave a truncated desktop entry or mimeapps.list.
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "association".to_string());
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
+}
+
 /// Install the association into a caller-supplied config directory
 /// (e.g. `~/.config` after user confirmation, or a fixture dir in
 /// tests). Returns the files written. This is the one place in
 /// the crate that writes outside its own text stores, and it only
-/// writes under `config_dir`.
+/// writes under `config_dir`. The exec target must exist and be
+/// executable — an association pointing at a missing binary
+/// breaks double-click silently — and symlinked targets are
+/// refused rather than written through.
 pub fn install_association(config_dir: &Path, exec_path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let meta = std::fs::metadata(exec_path).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("exec target {} is not usable: {e}", exec_path.display()),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("exec target {} is not a file", exec_path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("exec target {} is not executable", exec_path.display()),
+            ));
+        }
+    }
     let apps_dir = config_dir.join("applications");
     std::fs::create_dir_all(&apps_dir)?;
     let desktop_path = apps_dir.join(DESKTOP_ID);
-    std::fs::write(&desktop_path, render_desktop_entry(exec_path))?;
     let mimeapps_path = config_dir.join("mimeapps.list");
+    refuse_symlink_or_nonfile(&desktop_path, "desktop entry")?;
+    refuse_symlink_or_nonfile(&mimeapps_path, "mimeapps.list")?;
+    write_atomic(&desktop_path, &render_desktop_entry(exec_path))?;
     let existing = std::fs::read_to_string(&mimeapps_path).unwrap_or_default();
-    std::fs::write(&mimeapps_path, patch_mimeapps(&existing, DESKTOP_ID))?;
+    write_atomic(&mimeapps_path, &patch_mimeapps(&existing, DESKTOP_ID))?;
     Ok(vec![desktop_path, mimeapps_path])
+}
+
+/// Remove Crabby's association from a config directory: our
+/// desktop file (refused if a foreign file holds the name) and
+/// our entries in `mimeapps.list`, preserving unrelated defaults
+/// and other handlers. Returns the paths changed. Missing pieces
+/// are fine — uninstalling twice is a no-op, not an error.
+pub fn uninstall_association(config_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut changed = Vec::new();
+    let desktop_path = config_dir.join("applications").join(DESKTOP_ID);
+    if std::fs::symlink_metadata(&desktop_path).is_ok() {
+        let status = association_status(config_dir);
+        if !status.desktop_is_ours {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is not Crabby's desktop entry; refusing to remove it",
+                    desktop_path.display()
+                ),
+            ));
+        }
+        std::fs::remove_file(&desktop_path)?;
+        changed.push(desktop_path);
+    }
+    let mimeapps_path = config_dir.join("mimeapps.list");
+    if let Ok(existing) = std::fs::read_to_string(&mimeapps_path) {
+        let patched = unpatch_mimeapps(&existing, DESKTOP_ID);
+        if patched != existing {
+            refuse_symlink_or_nonfile(&mimeapps_path, "mimeapps.list")?;
+            write_atomic(&mimeapps_path, &patched)?;
+            changed.push(mimeapps_path);
+        }
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -570,7 +784,14 @@ mod tests {
         let config = home.join("config");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("mimeapps.list"), existing).unwrap();
-        let written = install_association(&config, Path::new("/usr/bin/crabby-compat")).unwrap();
+        let exec = home.join("crabby-compat");
+        std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let written = install_association(&config, &exec).unwrap();
         assert_eq!(written.len(), 2);
         assert_eq!(
             current_default(
@@ -581,7 +802,67 @@ mod tests {
             Some(DESKTOP_ID)
         );
         let entry = std::fs::read_to_string(config.join("applications").join(DESKTOP_ID)).unwrap();
-        assert!(entry.contains("Exec=/usr/bin/crabby-compat open %f"));
+        assert!(entry.contains(&format!("Exec={} open %f", exec.display())));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn install_status_uninstall_round_trip() {
+        let home = fixture_dir("assoc-roundtrip");
+        let config = home.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("mimeapps.list"),
+            "[Default Applications]\ntext/plain=editor.desktop;\napplication/x-msi=old.desktop;crabby-compat.desktop;\n",
+        )
+        .unwrap();
+        let exec = home.join("crabby-compat");
+        std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Missing / non-executable exec targets are refused and
+        // write nothing.
+        assert!(install_association(&config, &home.join("nope")).is_err());
+        let plain = home.join("plain");
+        std::fs::write(&plain, "x").unwrap();
+        #[cfg(unix)]
+        assert!(install_association(&config, &plain).is_err());
+        assert!(!association_status(&config).installed());
+
+        install_association(&config, &exec).unwrap();
+        let status = association_status(&config);
+        assert!(status.installed(), "{status:?}");
+        assert!(status
+            .exec_line
+            .as_deref()
+            .is_some_and(|l| l.contains("open %f")));
+
+        let changed = uninstall_association(&config).unwrap();
+        assert_eq!(changed.len(), 2);
+        let status = association_status(&config);
+        assert!(!status.desktop_present);
+        assert!(!status.installed());
+        let mimeapps = std::fs::read_to_string(config.join("mimeapps.list")).unwrap();
+        assert!(
+            mimeapps.contains("text/plain=editor.desktop;"),
+            "{mimeapps}"
+        );
+        assert!(!mimeapps.contains(DESKTOP_ID), "{mimeapps}");
+        // The pre-existing other handler for x-msi was replaced at
+        // install time (patch semantics); uninstall does not
+        // resurrect it, and a second uninstall is a no-op.
+        assert!(uninstall_association(&config).unwrap().is_empty());
+
+        // A foreign desktop file with our name is never removed.
+        let apps = config.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(apps.join(DESKTOP_ID), "[Desktop Entry]\nName=Other\n").unwrap();
+        assert!(uninstall_association(&config).is_err());
+        assert!(apps.join(DESKTOP_ID).exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 }
