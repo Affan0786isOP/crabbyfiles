@@ -692,8 +692,55 @@ case "$(probe "$BASE crabby.persistprobe=write crabby.persisttoken=tok-1")" in
   CRABBY_PERSIST_FAIL:*) ;;
   *) err "probe write accepted a boot without the persistence param" ;;
 esac
+# Symlink safety: the probe runs as root against a
+# user-controlled persisted home, so a planted symlink at the
+# marker, the done file, or a .config component must be
+# refused, never followed -- and a dangling marker link counts
+# as present on the absent boot.
+probe_in() { # home cmdline -> stdout marker
+  printf '%s\n' "$2" > "$PROBE_TMP/cmdline"
+  CRABBY_SMOKE_CMDLINE_FILE="$PROBE_TMP/cmdline" \
+  CRABBY_PERSIST_HOME="$1" \
+  CRABBY_SMOKE_SERIAL="$PROBE_TMP/serial" \
+  CRABBY_SMOKE_NO_POWEROFF=1 \
+    sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null
+}
+mkdir -p "$PROBE_TMP/linkhome" "$PROBE_TMP/outside"
+printf 'victim\n' > "$PROBE_TMP/outside/victim"
+ln -s "$PROBE_TMP/outside/victim" "$PROBE_TMP/linkhome/.crabby-persistence-probe"
+case "$(probe_in "$PROBE_TMP/linkhome" "$BASE crabby.persistprobe=write crabby.persisttoken=tok-1 persistence")" in
+  CRABBY_PERSIST_FAIL:*symlinked-probe-path*) ;;
+  *) err "probe write followed a symlinked marker" ;;
+esac
+[ "$(cat "$PROBE_TMP/outside/victim")" = "victim" ] \
+  || err "probe write overwrote the marker symlink target"
+mkdir -p "$PROBE_TMP/linkhome2/.config/crabby"
+printf 'victim\n' > "$PROBE_TMP/outside/victim2"
+ln -s "$PROBE_TMP/outside/victim2" \
+  "$PROBE_TMP/linkhome2/.config/crabby/first-boot-done"
+case "$(probe_in "$PROBE_TMP/linkhome2" "$BASE crabby.persistprobe=write crabby.persisttoken=tok-1 persistence")" in
+  CRABBY_PERSIST_FAIL:*symlinked-probe-path*) ;;
+  *) err "probe write followed a symlinked first-boot-done" ;;
+esac
+[ "$(cat "$PROBE_TMP/outside/victim2")" = "victim" ] \
+  || err "probe write truncated the first-boot-done symlink target"
+mkdir -p "$PROBE_TMP/linkhome3" "$PROBE_TMP/outside/config"
+ln -s "$PROBE_TMP/outside/config" "$PROBE_TMP/linkhome3/.config"
+case "$(probe_in "$PROBE_TMP/linkhome3" "$BASE crabby.persistprobe=write crabby.persisttoken=tok-1 persistence")" in
+  CRABBY_PERSIST_FAIL:*symlinked-probe-path*) ;;
+  *) err "probe write followed a symlinked .config" ;;
+esac
+[ ! -e "$PROBE_TMP/outside/config/crabby" ] \
+  || err "probe write created directories through the .config symlink"
+mkdir -p "$PROBE_TMP/linkhome4"
+ln -s "$PROBE_TMP/outside/no-such-target" \
+  "$PROBE_TMP/linkhome4/.crabby-persistence-probe"
+case "$(probe_in "$PROBE_TMP/linkhome4" "$BASE crabby.persistprobe=absent crabby.persisttoken=tok-1")" in
+  CRABBY_PERSIST_FAIL:*) ;;
+  *) err "probe absent missed a dangling marker symlink" ;;
+esac
 rm -rf "$PROBE_TMP"
-echo "persistence probe: absent/write/check ok, wrong-token and param misuse refused"
+echo "persistence probe: absent/write/check ok, wrong-token and param misuse refused, symlinked probe paths refused"
 
 # --- QEMU persistence harness: dry-run image construction ---
 # Proves the labelled ext4 fixture image builds and reads back

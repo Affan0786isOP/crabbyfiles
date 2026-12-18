@@ -154,6 +154,21 @@ if [ -n "$PROBE_MODE" ]; then
   # Diagnosis for the serial log: what live-boot actually mounted.
   grep -i persistence /proc/mounts 2>/dev/null | sed 's/^/persist mount: /' || true
 
+  # This service runs as root and the persisted home is
+  # user-controlled, so a symlink planted at the marker, the
+  # done file, or either .config component must never be
+  # followed: write would overwrite/truncate the link target
+  # outside the home, and check would read a token planted
+  # outside the persisted volume. Refuse symlinked components
+  # in every mode; in absent mode a dangling link still counts
+  # as present (-e alone follows links and misses it).
+  for component in "$MARKER_FILE" "$DONE_FILE" \
+                   "$PROBE_HOME/.config" "$PROBE_HOME/.config/crabby"; do
+    if [ -L "$component" ]; then
+      PFAIL="$PFAIL symlinked-probe-path:${component#"$PROBE_HOME"/};"
+    fi
+  done
+
   if [ -z "$PFAIL" ]; then
     case "$PROBE_MODE" in
       write)
@@ -166,9 +181,14 @@ if [ -n "$PROBE_MODE" ]; then
         : > "$DONE_FILE" 2>/dev/null || PFAIL="$PFAIL write-first-boot-done;"
         # This service runs as root; hand the probe files to the
         # live user so the persisted home stays user-owned.
+        # Symlinked components were refused above; re-check each
+        # path so chown never follows a link either.
         if id crabby >/dev/null 2>&1; then
-          chown crabby "$MARKER_FILE" "$DONE_FILE" \
-            "$PROBE_HOME/.config" "$PROBE_HOME/.config/crabby" 2>/dev/null || true
+          for component in "$MARKER_FILE" "$DONE_FILE" \
+                           "$PROBE_HOME/.config" \
+                           "$PROBE_HOME/.config/crabby"; do
+            [ -L "$component" ] || chown crabby "$component" 2>/dev/null || true
+          done
         fi
         ;;
       check)
@@ -178,8 +198,12 @@ if [ -n "$PROBE_MODE" ]; then
         [ -e "$DONE_FILE" ] || PFAIL="$PFAIL first-boot-done-missing;"
         ;;
       absent)
-        [ ! -e "$MARKER_FILE" ] || PFAIL="$PFAIL marker-present-without-persistence;"
-        [ ! -e "$DONE_FILE" ] || PFAIL="$PFAIL first-boot-done-present-without-persistence;"
+        if [ -e "$MARKER_FILE" ] || [ -L "$MARKER_FILE" ]; then
+          PFAIL="$PFAIL marker-present-without-persistence;"
+        fi
+        if [ -e "$DONE_FILE" ] || [ -L "$DONE_FILE" ]; then
+          PFAIL="$PFAIL first-boot-done-present-without-persistence;"
+        fi
         ;;
     esac
   fi
