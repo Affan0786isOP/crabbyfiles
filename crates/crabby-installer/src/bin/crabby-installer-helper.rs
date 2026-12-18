@@ -16,9 +16,10 @@
 
 use crabby_installer::helper::{
     append_audit_log, audit_line, event_line, execution_gate_refusals, parse_manifest,
-    parse_request, refuse_symlinked_dir_components, validate_request, ParsedManifest,
-    MAX_REQUEST_BYTES,
+    parse_request, refuse_symlinked_dir_components, validate_binding, validate_request,
+    ParsedManifest, MAX_REQUEST_BYTES,
 };
+use crabby_installer::helper_exec::execute_sandbox;
 use crabby_installer::manifest::Refusal;
 use crabby_installer::probe::probe_live_system;
 use std::io::Read;
@@ -35,6 +36,7 @@ const USAGE: &str = "usage: crabby-installer-helper (--validate | --execute) \
 enum Mode {
     Validate,
     Execute,
+    ExecuteSandbox,
 }
 
 #[derive(Debug)]
@@ -43,6 +45,8 @@ struct Args {
     request: Option<PathBuf>,
     socket: Option<PathBuf>,
     audit_log: Option<PathBuf>,
+    sandbox_image: Option<PathBuf>,
+    target_root: Option<PathBuf>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -50,6 +54,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut request: Option<PathBuf> = None;
     let mut socket: Option<PathBuf> = None;
     let mut audit_log: Option<PathBuf> = None;
+    let mut sandbox_image: Option<PathBuf> = None;
+    let mut target_root: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -66,16 +72,20 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             Ok(())
         };
         match arg.as_str() {
-            "--validate" | "--execute" => {
+            "--validate" | "--execute" | "--execute-sandbox" => {
                 if mode.is_some() {
-                    return Err("exactly one of --validate/--execute".into());
+                    return Err("exactly one of --validate/--execute/--execute-sandbox".into());
                 }
-                mode = Some(if arg == "--validate" {
-                    Mode::Validate
-                } else {
-                    Mode::Execute
+                mode = Some(match arg.as_str() {
+                    "--validate" => Mode::Validate,
+                    "--execute" => Mode::Execute,
+                    _ => Mode::ExecuteSandbox,
                 });
+                if arg == "--execute-sandbox" {
+                    take_value(&mut sandbox_image, "--execute-sandbox")?;
+                }
             }
+            "--target-root" => take_value(&mut target_root, "--target-root")?,
             "--request" => take_value(&mut request, "--request")?,
             "--socket" => take_value(&mut socket, "--socket")?,
             "--audit-log" => take_value(&mut audit_log, "--audit-log")?,
@@ -86,11 +96,20 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     if request.is_some() && socket.is_some() {
         return Err("--request and --socket are mutually exclusive".into());
     }
+    let mode = mode.ok_or("exactly one of --validate/--execute/--execute-sandbox is required")?;
+    if mode == Mode::ExecuteSandbox && target_root.is_none() {
+        return Err("--execute-sandbox requires --target-root <dir>".into());
+    }
+    if mode != Mode::ExecuteSandbox && target_root.is_some() {
+        return Err("--target-root is only valid with --execute-sandbox".into());
+    }
     Ok(Args {
-        mode: mode.ok_or("exactly one of --validate/--execute is required")?,
+        mode,
         request,
         socket,
         audit_log,
+        sandbox_image,
+        target_root,
     })
 }
 
@@ -173,6 +192,18 @@ fn helper_uid() -> Option<u32> {
     line.split_whitespace().nth(2)?.parse().ok()
 }
 
+/// Fresh machine-id from the OS entropy source, bounded
+/// read. No fallback invention: without entropy the sandbox
+/// execution refuses.
+fn draw_machine_id() -> Result<String, String> {
+    let mut buf = [0u8; 16];
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("entropy source /dev/urandom: {e}"))?;
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("entropy source /dev/urandom: {e}"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn run(args: Args) -> (String, u8) {
     let mut events = String::new();
     let (request_text, respond): (String, Option<Box<dyn FnOnce(&str)>>) =
@@ -216,10 +247,18 @@ fn run(args: Args) -> (String, u8) {
         Ok(req) => match parse_manifest(&req.manifest_text) {
             Err(rs) => refusals.extend(rs),
             Ok(parsed) => {
-                // The helper re-probes itself; GUI probe data
-                // is display data, not evidence.
-                let probed = probe_live_system();
-                refusals.extend(validate_request(&req, &parsed, &probed.disks));
+                if args.mode == Mode::ExecuteSandbox {
+                    // The sandbox image is not the probed
+                    // disk: envelope binding still applies,
+                    // probe identity does not (and is not
+                    // claimed).
+                    refusals.extend(validate_binding(&req, &parsed));
+                } else {
+                    // The helper re-probes itself; GUI probe
+                    // data is display data, not evidence.
+                    let probed = probe_live_system();
+                    refusals.extend(validate_request(&req, &parsed, &probed.disks));
+                }
                 manifest = Some(parsed);
             }
         },
@@ -235,15 +274,37 @@ fn run(args: Args) -> (String, u8) {
         if args.mode == Mode::Execute {
             refusals.extend(execution_gate_refusals());
         }
+        if args.mode == Mode::ExecuteSandbox {
+            match draw_machine_id() {
+                Ok(machine_id) => {
+                    let image = args.sandbox_image.as_ref().expect("sandbox image parsed");
+                    let root = args.target_root.as_ref().expect("target root parsed");
+                    match execute_sandbox(m, image, root, &machine_id) {
+                        Ok(outcome) => {
+                            for event in &outcome.events {
+                                events.push_str(event);
+                            }
+                        }
+                        Err(rs) => refusals.extend(rs),
+                    }
+                }
+                Err(e) => refusals.push(Refusal {
+                    code: "machine-id-entropy",
+                    message: e,
+                }),
+            }
+        }
     }
     for r in &refusals {
         events.push_str(&event_line("refused", &[("code", r.code)]));
         eprintln!("refused [{}] {}", r.code, r.message);
     }
-    let verdict = if refusals.is_empty() {
-        "validated"
-    } else {
+    let verdict = if !refusals.is_empty() {
         "refused"
+    } else if args.mode == Mode::ExecuteSandbox {
+        "sandbox-executed"
+    } else {
+        "validated"
     };
     events.push_str(&event_line("finished", &[("verdict", verdict)]));
 
@@ -317,5 +378,23 @@ mod tests {
         assert!(parse_args(&args(&["--validate", "--request", "--execute"])).is_err());
         assert!(parse_args(&args(&["--validate", "--request", "a", "--request", "b"])).is_err());
         assert!(parse_args(&args(&["--validate", "--request", "a", "--socket", "b"])).is_err());
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target"
+        ]))
+        .is_ok());
+        assert!(parse_args(&args(&["--execute-sandbox", "disk.img"])).is_err());
+        assert!(parse_args(&args(&["--validate", "--target-root", "target"])).is_err());
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "a.img",
+            "--execute-sandbox",
+            "b.img",
+            "--target-root",
+            "t"
+        ]))
+        .is_err());
     }
 }
