@@ -650,6 +650,7 @@ fi
 grep -q '\[redacted\]' "$HARNESS_TMP/driver-echo.log" \
   || err "serial driver echo redaction missing from log"
 # Argument validation: fd 0/1/2, non-positive timeout/prompts.
+set +e
 for bad in "--passphrase-fd 0" "--passphrase-fd 2" "--timeout -5" \
            "--timeout inf" "--max-prompts 0"; do
   # shellcheck disable=SC2086
@@ -658,6 +659,7 @@ for bad in "--passphrase-fd 0" "--passphrase-fd 2" "--timeout -5" \
       -- true >/dev/null 2>&1
   [ "$?" = "2" ] || err "serial driver bad args not rc2: $bad"
 done
+set -e
 rm -rf "$HARNESS_TMP"
 echo "persistence harness: dry-run image ok, --luks refuses without ISO, serial driver fixture ok"
 
