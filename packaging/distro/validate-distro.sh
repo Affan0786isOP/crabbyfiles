@@ -150,7 +150,12 @@ for crate in crates:
         found.update(rs.stem for rs in bindir.glob("*.rs"))
     for b in found:
         targets[b] = pkg
-missing = sorted(set(targets) - set(bins))
+# Non-catalog binaries, mirroring check-suite-catalog.py
+# exclusions: the compat guest agent runs inside a VM guest,
+# and the installer helper is invoked via polkit on the live
+# image (staged by stage-suite.sh, no desktop entry).
+excluded = {"crabby-guest-agent", "crabby-installer-helper"}
+missing = sorted(set(targets) - set(bins) - excluded)
 extra = sorted(set(bins) - set(targets))
 assert not missing, f"binaries missing from catalog (left out of ISO): {missing}"
 assert not extra, f"catalog binaries with no workspace target: {extra}"
@@ -295,6 +300,22 @@ grep -qx 'Exec=crabby-installer' \
 grep -q 'prototype' \
   "$CFG/includes.chroot/usr/share/applications/crabby-installer-live.desktop" \
   || err "live installer desktop entry must say prototype"
+# Gate 1 polkit policy: the destructive step always
+# re-authenticates an admin; auth_admin_keep and yes are refused
+# shapes (live autologin must not imply install rights).
+POLICY="$CFG/includes.chroot/usr/share/polkit-1/actions/org.crabbyfiles.installer.policy"
+[ -f "$POLICY" ] || err "missing polkit policy $POLICY"
+grep -q 'id="org.crabbyfiles.installer.execute"' "$POLICY" \
+  || err "polkit policy lacks org.crabbyfiles.installer.execute action"
+grep -q '/usr/local/bin/crabby-installer-helper' "$POLICY" \
+  || err "polkit policy does not pin the helper exec path"
+for _slot in allow_any allow_inactive allow_active; do
+  grep -q "<$_slot>auth_admin</$_slot>" "$POLICY" \
+    || err "polkit $_slot must be exactly auth_admin"
+done
+if grep -qE 'auth_admin_keep|>yes<' "$POLICY"; then
+  err "polkit policy grants auth_admin_keep/yes for the destructive step"
+fi
 
 # --- shell syntax ---
 for f in "$DISTRO/build-iso.sh" "$DISTRO/validate-distro.sh" "$DISTRO/stage-suite.sh" \
@@ -374,7 +395,7 @@ STAGE_TMP=$(mktemp -d)
 trap 'rm -rf "$STAGE_TMP"' EXIT INT TERM
 mkdir -p "$STAGE_TMP/release" "$STAGE_TMP/includes.chroot"
 cp -r "$CFG/includes.chroot/." "$STAGE_TMP/includes.chroot/"
-for bin in $BINS; do
+for bin in $BINS crabby-installer-helper; do
   printf '#!/bin/sh\nexit 0\n' > "$STAGE_TMP/release/$bin"
   chmod 755 "$STAGE_TMP/release/$bin"
 done
@@ -434,6 +455,11 @@ skel = _text(inc / "etc/skel/.config/mimeapps.list")
 mirror = _text(inc / "usr/share/applications/mimeapps.list")
 assert skel == mirror, "system mimeapps.list must mirror skel"
 assert (inc / "usr/share/icons/hicolor/256x256/apps/crabbyfiles.png").is_file()
+# The polkit helper ships beside the suite, executable, with no
+# desktop entry (it is not a launchable app).
+helper = inc / "usr/local/bin/crabby-installer-helper"
+assert helper.stat().st_mode & 0o111, "helper not staged executable"
+assert not (inc / "usr/share/applications/crabby-installer-helper.desktop").exists()
 print(f"dry-run staging: {len(rows)} binaries + desktop entries staged, mimeapps mirrored")
 PY
 else

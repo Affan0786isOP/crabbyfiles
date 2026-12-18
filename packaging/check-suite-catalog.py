@@ -89,6 +89,9 @@ EXCLUDED_BINARIES = {
     # Compat guest-side agent: runs inside a VM guest over the
     # virtio-serial channel, never as a host suite app.
     "crabby-guest-agent": "VM guest agent, not a host suite app",
+    # Privileged installer helper: invoked via polkit by the
+    # installer GUI on the live image, never a launchable app.
+    "crabby-installer-helper": "polkit installer helper, not a suite app",
 }
 
 # Checked-in packaging/linux/suite/*.desktop files that are not

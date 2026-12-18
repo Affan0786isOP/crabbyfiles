@@ -1,15 +1,32 @@
 # Privileged installer helper — design (gate 1)
 
-Status: **design only** (2026-12-17, Leap 6). The helper described
-here is **not implemented and not shipped**. Nothing in this
-document authorises writing a real disk: `execute_real` in
-`crates/crabby-installer/src/manifest.rs` still refuses in code,
-and the only execution path that exists is the file-backed-image
-sandbox (`sandbox.rs`, `--sandbox-image`), which can only write
-inert layout metadata into a pre-sized regular file. This doc is
-gate 1 of `docs/DISTRO_INSTALLER.md` ("Gates before a real
-install"); gates 3 (QEMU install test) and 5 (real hardware)
-remain unmet regardless of this design.
+Status: **validation/IPC/audit/polkit implemented**
+(2026-12-18, gate 1). `crates/crabby-installer/src/helper.rs`
+is the validation core and
+`crates/crabby-installer/src/bin/crabby-installer-helper.rs`
+the binary: strict sealed-manifest parsing (unknown/duplicate
+keys refuse even with a recomputed digest), the job
+allowlist/order/destructive-flag table, partition-geometry and
+generated-file containment checks, typed-device/approved-digest
+binding, helper-side target re-probing with identity match and
+the probe refusal rules, one-request Unix-socket IPC (plus
+request-file/stdin), a structured progress-event stream, and
+an append-only audit log with symlink guards. The polkit
+policy ships in the live image
+(`org.crabbyfiles.installer.policy`, `auth_admin` in every
+slot, never `auth_admin_keep`/`yes`) and `stage-suite.sh`
+stages the helper binary beside the suite; `validate-distro.sh`
+pins both. Nothing in this document authorises writing a real
+disk: destructive execution is still refused in code
+(`--execute` validates, then enumerates the QEMU gate,
+real-hardware gate and prototype-build refusals), and the only
+execution-shaped path remains the file-backed-image sandbox
+(`sandbox.rs`, `--sandbox-image`). Gates 3 (QEMU install test)
+and 5 (real hardware) remain unmet; the execution backend,
+GUI invocation via polkit, secret-fd plumbing and
+peer-credential (`SO_PEERCRED`) checks — which need a libc
+binding this pure-std build does not carry — are owed before
+any destructive job can run.
 
 ## Why a helper at all
 
@@ -180,12 +197,18 @@ real partitioning, or booting; the QEMU install harness
 
 ## Honest limits
 
-- **The helper is not implemented or shipped in this slice.**
-  No polkit policy, no socket, no privileged binary exists.
-  `execute_real` still refuses unconditionally, and preflight
-  still reports `helper-missing`.
-- This design has not been security-reviewed, and the polkit
-  action names above are proposals, not registered policy.
+- **Destructive execution is not implemented.** The helper
+  validates, audits and refuses; it runs no job. `execute_real`
+  still refuses unconditionally, and GUI preflight still
+  reports `helper-missing` until the GUI invokes the helper
+  under polkit authorisation (owed wiring).
+- Peer-credential checking on the socket is owed (no libc
+  binding in this pure-std build); the current boundary is the
+  0600 socket in a caller-owned directory plus polkit, and
+  validation trusts nothing from the caller either way.
+- This implementation has not been security-reviewed. The
+  polkit action is shipped in the live image but has never
+  been exercised against a real polkit daemon.
 - Secure Boot, dual-boot shrink safety, LUKS recovery, and
   interrupted-install recovery are out of scope here and
   remain gates 4–5 work.
