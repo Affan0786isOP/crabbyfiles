@@ -7,6 +7,7 @@
 //! layout engine; the UI labels it as such.
 
 use crate::library::{html_unescape, Bookmarks, Downloads, History};
+use crate::reading_list::ReadingList;
 use crate::url::SearchEngine;
 
 // ---------------- find in page ----------------
@@ -548,45 +549,102 @@ pub struct Suggestion {
     pub url: String,
     pub title: String,
     pub bookmarked: bool,
+    /// Saved for later in the reading list.
+    pub reading: bool,
+    /// Reading-list item not yet read (implies `reading`).
+    pub unread: bool,
     pub visit_count: u32,
 }
 
-/// Address-bar dropdown: bookmarks first, then history by visit
-/// count, substring match on URL/title, deduped by URL.
+/// Address-bar dropdown: bookmarks first, then unread
+/// reading-list items, then read ones, then history by visit
+/// count. Token-AND match on URL/title (reading items also
+/// match tags/notes), deduped by URL with source flags
+/// merged, so a page that is bookmarked, saved for later
+/// and visited appears once with all three facts.
+pub fn suggestions_with_reading(
+    query: &str,
+    history: &History,
+    bookmarks: &Bookmarks,
+    reading: &ReadingList,
+    limit: usize,
+) -> Vec<Suggestion> {
+    if query.trim().is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<Suggestion> = Vec::new();
+    let push = |out: &mut Vec<Suggestion>, candidate: Suggestion| match out
+        .iter_mut()
+        .find(|s| s.url == candidate.url)
+    {
+        Some(existing) => {
+            existing.bookmarked |= candidate.bookmarked;
+            existing.reading |= candidate.reading;
+            existing.unread |= candidate.unread;
+            existing.visit_count = existing.visit_count.max(candidate.visit_count);
+        }
+        None => out.push(candidate),
+    };
+    for b in bookmarks.search(query) {
+        push(
+            &mut out,
+            Suggestion {
+                url: b.url.clone(),
+                title: b.title.clone(),
+                bookmarked: true,
+                reading: false,
+                unread: false,
+                visit_count: 0,
+            },
+        );
+    }
+    // Unread first: saved-and-not-yet-read is the strongest
+    // "take me back there" signal after a bookmark.
+    let mut reading_hits = reading.search(query);
+    reading_hits.sort_by_key(|i| !i.is_unread());
+    for item in reading_hits {
+        push(
+            &mut out,
+            Suggestion {
+                url: item.url.clone(),
+                title: item.title.clone(),
+                bookmarked: false,
+                reading: true,
+                unread: item.is_unread(),
+                visit_count: 0,
+            },
+        );
+    }
+    let mut from_history: Vec<Suggestion> = history
+        .search(query)
+        .into_iter()
+        .map(|e| Suggestion {
+            url: e.url.clone(),
+            title: e.title.clone(),
+            bookmarked: false,
+            reading: false,
+            unread: false,
+            visit_count: e.visit_count,
+        })
+        .collect();
+    from_history.sort_by_key(|s| std::cmp::Reverse(s.visit_count));
+    for candidate in from_history {
+        push(&mut out, candidate);
+    }
+    out.truncate(limit);
+    out
+}
+
+/// Bookmarks + history only; prefer
+/// [`suggestions_with_reading`] where the reading list is
+/// available (the address bar).
 pub fn suggestions(
     query: &str,
     history: &History,
     bookmarks: &Bookmarks,
     limit: usize,
 ) -> Vec<Suggestion> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<Suggestion> = Vec::new();
-    for b in bookmarks.search(&q) {
-        out.push(Suggestion {
-            url: b.url.clone(),
-            title: b.title.clone(),
-            bookmarked: true,
-            visit_count: 0,
-        });
-    }
-    let mut from_history: Vec<Suggestion> = history
-        .search(&q)
-        .into_iter()
-        .filter(|e| !out.iter().any(|s| s.url == e.url))
-        .map(|e| Suggestion {
-            url: e.url.clone(),
-            title: e.title.clone(),
-            bookmarked: false,
-            visit_count: e.visit_count,
-        })
-        .collect();
-    from_history.sort_by(|a, b| b.visit_count.cmp(&a.visit_count));
-    out.extend(from_history);
-    out.truncate(limit);
-    out
+    suggestions_with_reading(query, history, bookmarks, &ReadingList::new(), limit)
 }
 
 #[cfg(test)]
@@ -744,5 +802,49 @@ mod tests {
             ReaderPrefs::from_config_string("junk"),
             ReaderPrefs::default()
         );
+    }
+
+    #[test]
+    fn leap6_suggestions_include_reading_list_merged() {
+        let mut h = History::new();
+        h.record("https://crabbyfiles.com/", "CrabbyFiles", 1);
+        h.record("https://crabbyfiles.com/", "CrabbyFiles", 2);
+        h.record("https://example.com/crab", "Crab page", 3);
+        let mut b = Bookmarks::new();
+        b.add("CrabbyFiles home", "https://crabbyfiles.com/", "", 1);
+        let mut r = crate::reading_list::ReadingList::new();
+        // Same page bookmarked + saved + visited: one row,
+        // all flags merged.
+        r.save("https://crabbyfiles.com/", "CrabbyFiles", &[], "", 5)
+            .unwrap();
+        let read_id = r
+            .save("https://read.example/crab", "Read crab", &["crab"], "", 6)
+            .unwrap();
+        r.mark_read(read_id, 7);
+        r.save(
+            "https://unread.example/x",
+            "Later",
+            &["crab"],
+            "crab note",
+            8,
+        )
+        .unwrap();
+        let s = suggestions_with_reading("crab", &h, &b, &r, 10);
+        assert_eq!(s.len(), 4);
+        assert!(s[0].bookmarked && s[0].reading && s[0].unread);
+        assert_eq!(s[0].visit_count, 2);
+        // Unread reading before read reading before history.
+        assert_eq!(s[1].url, "https://unread.example/x");
+        assert!(s[1].reading && s[1].unread);
+        assert_eq!(s[2].url, "https://read.example/crab");
+        assert!(s[2].reading && !s[2].unread);
+        assert_eq!(s[3].url, "https://example.com/crab");
+        assert!(!s[3].reading && !s[3].bookmarked);
+        // Token-AND across reading tags/notes.
+        assert_eq!(
+            suggestions_with_reading("crab note", &h, &b, &r, 10).len(),
+            1
+        );
+        assert!(suggestions_with_reading("crab", &h, &b, &r, 0).is_empty());
     }
 }

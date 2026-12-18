@@ -15,10 +15,18 @@
 //! Wired end to end since Leap-5: shell UI
 //! (`crabby://reading-list`, menu save-for-later), profile
 //! persistence (reading block in profile.txt), and agent
-//! verbs. Nothing here fetches or renders a page; opening an
-//! item navigates the shell like any other link.
+//! verbs. Leap-6 adds the editor backend (title/tags/note
+//! update), token-AND search with tag/read filters and sort
+//! orders, and Netscape HTML import/export (tags, notes and
+//! read state round-trip; Chrome/Firefox bookmark files
+//! import as unread items). Nothing here fetches or renders
+//! a page; opening an item navigates the shell like any
+//! other link.
 
-use crate::library::{clean_display_text, storable_url};
+use crate::library::{
+    clean_display_text, html_escape, matches_tokens, parse_netscape_links, query_tokens,
+    storable_url, stored_host,
+};
 
 pub const MAX_READING_ITEMS: usize = 5_000;
 pub const MAX_TAGS_PER_ITEM: usize = 16;
@@ -43,23 +51,41 @@ impl ReadingItem {
         self.read_unix.is_none()
     }
     /// Host portion for display/grouping, empty for file URLs
-    /// without a host.
+    /// without a host. IPv6 literals keep their brackets.
     pub fn host(&self) -> &str {
-        let rest = self.url.split("://").nth(1).unwrap_or("");
-        let host = rest.split(['/', '?', '#', ':']).next().unwrap_or("");
-        host
+        stored_host(&self.url)
     }
 }
 
 fn clean_tags(tags: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for tag in tags {
-        let cleaned = clean_display_text(tag, MAX_TAG_CHARS).to_lowercase();
+        // Commas are the tag separator in both the profile
+        // line format and Netscape TAGS, and a leading '#'
+        // is display syntax, not part of the tag: neither may
+        // survive into storage or a round-trip would split
+        // or rename the tag.
+        let cleaned = clean_display_text(&tag.replace(',', " "), MAX_TAG_CHARS)
+            .trim_start_matches('#')
+            .trim()
+            .to_lowercase();
         if !cleaned.is_empty() && !out.contains(&cleaned) && out.len() < MAX_TAGS_PER_ITEM {
             out.push(cleaned);
         }
     }
     out
+}
+
+/// Display orders for [`ReadingList::sorted`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadingSort {
+    /// Most recently saved first (list order).
+    #[default]
+    Recent,
+    Oldest,
+    Title,
+    Host,
+    UnreadFirst,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -197,6 +223,59 @@ impl ReadingList {
         }
     }
 
+    pub fn set_note(&mut self, id: u64, note: &str) -> bool {
+        match self.items.iter_mut().find(|i| i.id == id) {
+            Some(item) => {
+                item.note = clean_display_text(note, MAX_NOTE_CHARS);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Rename; an empty/whitespace title is refused so an
+    /// item never loses its label to an accidental clear.
+    pub fn set_title(&mut self, id: u64, title: &str) -> bool {
+        let cleaned = clean_display_text(title, crate::library::MAX_TITLE_CHARS);
+        if cleaned.is_empty() {
+            return false;
+        }
+        match self.items.iter_mut().find(|i| i.id == id) {
+            Some(item) => {
+                item.title = cleaned;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The tags/notes editor backend: replace title, tags
+    /// and note atomically. `None` leaves a field untouched;
+    /// `Some("")` clears tags/note (title clearing is refused
+    /// by [`Self::set_title`] rules and leaves it unchanged).
+    /// Returns false only when the id does not exist.
+    pub fn update(
+        &mut self,
+        id: u64,
+        title: Option<&str>,
+        tags: Option<&[&str]>,
+        note: Option<&str>,
+    ) -> bool {
+        if !self.items.iter().any(|i| i.id == id) {
+            return false;
+        }
+        if let Some(title) = title {
+            self.set_title(id, title);
+        }
+        if let Some(tags) = tags {
+            self.set_tags(id, tags);
+        }
+        if let Some(note) = note {
+            self.set_note(id, note);
+        }
+        true
+    }
+
     /// All tags in use, sorted, with counts — for filter chips.
     pub fn tag_counts(&self) -> Vec<(String, usize)> {
         let mut counts: Vec<(String, usize)> = Vec::new();
@@ -212,27 +291,203 @@ impl ReadingList {
         counts
     }
 
-    /// Case-insensitive substring search over title, URL,
-    /// tags and note. Empty query returns everything, in
-    /// list order (most recently saved first).
+    /// Token-AND search over title, URL, tags and note:
+    /// every whitespace-separated token must appear in some
+    /// field, so "rust async" matches across fields. Empty
+    /// query returns everything, in list order (most
+    /// recently saved first).
     pub fn search(&self, query: &str) -> Vec<&ReadingItem> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            return self.items.iter().collect();
-        }
+        self.search_filtered(query, None, false)
+    }
+
+    /// [`Self::search`] plus an exact-tag filter (the filter
+    /// chips) and/or unread-only.
+    pub fn search_filtered(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        unread_only: bool,
+    ) -> Vec<&ReadingItem> {
+        let tokens = query_tokens(query);
+        let tag = tag.map(|t| t.trim().trim_start_matches('#').to_lowercase());
         self.items
             .iter()
             .filter(|i| {
-                i.title.to_lowercase().contains(&q)
-                    || i.url.to_lowercase().contains(&q)
-                    || i.note.to_lowercase().contains(&q)
-                    || i.tags.iter().any(|t| t.contains(&q))
+                (!unread_only || i.is_unread())
+                    && tag
+                        .as_deref()
+                        .is_none_or(|want| i.tags.iter().any(|t| t == want))
+                    && matches_tokens(
+                        std::iter::once(i.title.as_str())
+                            .chain(std::iter::once(i.url.as_str()))
+                            .chain(std::iter::once(i.note.as_str()))
+                            .chain(i.tags.iter().map(|t| t.as_str())),
+                        &tokens,
+                    )
             })
             .collect()
     }
 
+    /// Items in a chosen order, without disturbing list
+    /// order (which stays most-recently-saved first).
+    pub fn sorted(&self, order: ReadingSort) -> Vec<&ReadingItem> {
+        let mut out: Vec<&ReadingItem> = self.items.iter().collect();
+        match order {
+            ReadingSort::Recent => {}
+            ReadingSort::Oldest => {
+                out.sort_by_key(|i| (i.added_unix, i.id));
+            }
+            ReadingSort::Title => {
+                out.sort_by(|a, b| {
+                    a.title
+                        .to_lowercase()
+                        .cmp(&b.title.to_lowercase())
+                        .then(b.added_unix.cmp(&a.added_unix))
+                });
+            }
+            ReadingSort::Host => {
+                out.sort_by(|a, b| {
+                    a.host()
+                        .to_lowercase()
+                        .cmp(&b.host().to_lowercase())
+                        .then(b.added_unix.cmp(&a.added_unix))
+                });
+            }
+            ReadingSort::UnreadFirst => {
+                out.sort_by_key(|i| (!i.is_unread(), std::cmp::Reverse(i.added_unix)));
+            }
+        }
+        out
+    }
+
+    /// Hosts in use, most items first (ties alphabetical) —
+    /// for grouping/filter UI. Empty hosts (file URLs) skip.
+    pub fn host_counts(&self) -> Vec<(String, usize)> {
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for item in &self.items {
+            let host = item.host().to_lowercase();
+            if host.is_empty() {
+                continue;
+            }
+            match counts.iter_mut().find(|(h, _)| *h == host) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((host, 1)),
+            }
+        }
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        counts
+    }
+
+    /// Drop read items read before `cutoff` (housekeeping
+    /// that never touches unread items, however old).
+    /// Returns how many went.
+    pub fn prune_read_before(&mut self, cutoff: u64) -> usize {
+        let before = self.items.len();
+        self.items
+            .retain(|i| i.read_unix.is_none_or(|read| read >= cutoff));
+        before - self.items.len()
+    }
+
     pub fn unread(&self) -> Vec<&ReadingItem> {
         self.items.iter().filter(|i| i.is_unread()).collect()
+    }
+
+    /// Netscape HTML export (the bookmark-file format every
+    /// browser imports): `ADD_DATE`, Firefox-style `TAGS`,
+    /// the note as a `<DD>` description, and read state in a
+    /// `CRABBY_READ_DATE` attribute other browsers ignore.
+    /// List order (most recently saved first) is preserved.
+    pub fn export_html(&self) -> String {
+        let mut out = String::from(
+            "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" \
+             CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Reading List</TITLE>\n\
+             <H1>Reading List</H1>\n<DL><p>\n",
+        );
+        for item in &self.items {
+            out.push_str(&format!(
+                "    <DT><A HREF=\"{}\" ADD_DATE=\"{}\"",
+                html_escape(&item.url),
+                item.added_unix,
+            ));
+            if !item.tags.is_empty() {
+                out.push_str(&format!(" TAGS=\"{}\"", html_escape(&item.tags.join(","))));
+            }
+            if let Some(read) = item.read_unix {
+                out.push_str(&format!(" CRABBY_READ_DATE=\"{read}\""));
+            }
+            out.push_str(&format!(">{}</A>\n", html_escape(&item.title)));
+            if !item.note.is_empty() {
+                out.push_str(&format!("    <DD>{}\n", html_escape(&item.note)));
+            }
+        }
+        out.push_str("</DL><p>\n");
+        out
+    }
+
+    /// Import a Netscape file (our export, or a Chrome/
+    /// Firefox bookmark export): new URLs are added with
+    /// their `ADD_DATE`, tags, note and read state; a folder
+    /// path becomes a tag so grouping is not lost. Existing
+    /// URLs merge instead of duplicating — tags union, an
+    /// empty note fills in, and read state is never reset
+    /// by an import (unlike re-saving, importing is not an
+    /// intent to re-read). Non-storable schemes are refused.
+    /// Returns how many items were newly added.
+    pub fn import_html(&mut self, html: &str, now: u64) -> usize {
+        let mut added = 0;
+        // File order is oldest-first in bookmark exports and
+        // most-recent-first in ours; either way, appending
+        // then restoring list order by added date keeps the
+        // invariant that the front is most recently saved.
+        for link in parse_netscape_links(html) {
+            let Some(url) = storable_url(&link.url, false) else {
+                continue;
+            };
+            let mut tag_refs: Vec<&str> = link.tags.iter().map(|t| t.as_str()).collect();
+            if !link.folder.is_empty() {
+                tag_refs.push(&link.folder);
+            }
+            let tags = clean_tags(&tag_refs);
+            if let Some(item) = self.items.iter_mut().find(|i| i.url == url) {
+                for tag in tags {
+                    if !item.tags.contains(&tag) && item.tags.len() < MAX_TAGS_PER_ITEM {
+                        item.tags.push(tag);
+                    }
+                }
+                if item.note.is_empty() {
+                    item.note = clean_display_text(&link.note, MAX_NOTE_CHARS);
+                }
+                continue;
+            }
+            if self.items.len() >= MAX_READING_ITEMS {
+                break;
+            }
+            let title = {
+                let cleaned = clean_display_text(&link.title, crate::library::MAX_TITLE_CHARS);
+                if cleaned.is_empty() {
+                    url.clone()
+                } else {
+                    cleaned
+                }
+            };
+            let id = self.next_id;
+            self.next_id = self.next_id.saturating_add(1);
+            self.items.push(ReadingItem {
+                id,
+                url,
+                title,
+                tags,
+                note: clean_display_text(&link.note, MAX_NOTE_CHARS),
+                added_unix: link.added.unwrap_or(now),
+                read_unix: link.read,
+            });
+            added += 1;
+        }
+        if added > 0 {
+            // Stable sort: equal dates keep file order.
+            self.items.sort_by_key(|i| std::cmp::Reverse(i.added_unix));
+        }
+        added
     }
 
     /// Serialize to the bounded line format:
@@ -272,6 +527,8 @@ impl ReadingList {
             Some("crabby-reading-list v1") => {}
             _ => return list,
         }
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_urls = std::collections::HashSet::new();
         for line in lines {
             if list.items.len() >= MAX_READING_ITEMS {
                 break;
@@ -294,7 +551,7 @@ impl ReadingList {
             let Some(url) = storable_url(&unescape(fields[3]), false) else {
                 continue;
             };
-            if id == 0 || list.items.iter().any(|i| i.id == id || i.url == url) {
+            if id == 0 || !seen_ids.insert(id) || !seen_urls.insert(url.clone()) {
                 continue;
             }
             let title = {
@@ -473,5 +730,134 @@ mod tests {
         list.save("https://sub.example.com:8443/path", "T", &[], "", 1)
             .unwrap();
         assert_eq!(list.items()[0].host(), "sub.example.com");
+    }
+
+    #[test]
+    fn leap6_editor_filters_sort_and_prune() {
+        let mut list = ReadingList::new();
+        let a = list
+            .save(
+                "https://b.example/async",
+                "Async Rust",
+                &["#Rust", "a,b"],
+                "",
+                30,
+            )
+            .unwrap();
+        let b = list
+            .save(
+                "https://a.example/cooking",
+                "Cooking",
+                &["food"],
+                "try it",
+                10,
+            )
+            .unwrap();
+        let c = list
+            .save("https://b.example/other", "Other", &["rust"], "", 20)
+            .unwrap();
+        // '#' and commas never survive into stored tags.
+        let item_a = list.items().iter().find(|i| i.id == a).unwrap();
+        assert_eq!(item_a.tags, vec!["rust", "a b"]);
+        // Editor backend: partial update, title clear refused.
+        assert!(list.update(a, Some(""), Some(&["web"]), Some("note text")));
+        let item_a = list.items().iter().find(|i| i.id == a).unwrap();
+        assert_eq!(item_a.title, "Async Rust");
+        assert_eq!(item_a.tags, vec!["web"]);
+        assert_eq!(item_a.note, "note text");
+        assert!(!list.update(999, Some("x"), None, None));
+        assert!(list.set_note(b, ""));
+        // Token-AND + tag filter + unread-only.
+        assert_eq!(list.search("async b.example").len(), 1);
+        assert_eq!(list.search_filtered("", Some("#RUST"), false).len(), 1);
+        list.mark_read(c, 100);
+        assert_eq!(list.search_filtered("", None, true).len(), 2);
+        // Sort orders do not disturb list order.
+        let titles: Vec<&str> = list
+            .sorted(ReadingSort::Title)
+            .iter()
+            .map(|i| i.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["Async Rust", "Cooking", "Other"]);
+        let unread_first: Vec<u64> = list
+            .sorted(ReadingSort::UnreadFirst)
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(unread_first[2], c);
+        assert_eq!(
+            list.host_counts(),
+            vec![("b.example".to_string(), 2), ("a.example".to_string(), 1)]
+        );
+        // Prune only old read items.
+        assert_eq!(list.prune_read_before(50), 0);
+        assert_eq!(list.prune_read_before(101), 1);
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn leap6_export_import_roundtrip_and_merge() {
+        let mut list = ReadingList::new();
+        let a = list
+            .save(
+                "https://example.com/a?x=1&y=2",
+                "A & B",
+                &["rust", "web"],
+                "read <this>",
+                100,
+            )
+            .unwrap();
+        list.save("https://example.org/b", "B", &[], "", 200)
+            .unwrap();
+        list.mark_read(a, 300);
+        let html = list.export_html();
+        assert!(html.contains("TAGS=\"rust,web\""));
+        assert!(html.contains("CRABBY_READ_DATE=\"300\""));
+        assert!(html.contains("<DD>read &lt;this&gt;"));
+
+        let mut imported = ReadingList::new();
+        assert_eq!(imported.import_html(&html, 999), 2);
+        // Most recently added first, read state/tags/note kept.
+        assert_eq!(imported.items()[0].title, "B");
+        let back_a = &imported.items()[1];
+        assert_eq!(back_a.title, "A & B");
+        assert_eq!(back_a.tags, vec!["rust", "web"]);
+        assert_eq!(back_a.note, "read <this>");
+        assert_eq!(back_a.read_unix, Some(300));
+        assert_eq!(back_a.added_unix, 100);
+        // Re-import merges: no duplicates, read state kept,
+        // new tags union in.
+        let merge = "<DT><A HREF=\"https://example.com/a?x=1&amp;y=2\" \
+            TAGS=\"extra\">A again</A>";
+        assert_eq!(imported.import_html(merge, 1000), 0);
+        assert_eq!(imported.len(), 2);
+        let back_a = imported
+            .items()
+            .iter()
+            .find(|i| i.url.contains("example.com"))
+            .unwrap();
+        assert_eq!(back_a.read_unix, Some(300));
+        assert!(back_a.tags.contains(&"extra".to_string()));
+
+        // A Firefox bookmark file imports as unread items;
+        // folder becomes a tag; script URLs refused.
+        let firefox = "<DL><p><DT><H3>Toolbar</H3><DL><p>\
+            <DT><A HREF=\"https://ff.example/\" ADD_DATE=\"1700000000\" \
+            TAGS=\"one,two\">FF</A><DD>desc</DL><p>\
+            <DT><A HREF=\"javascript:alert(1)\">x</A></DL><p>";
+        let mut from_ff = ReadingList::new();
+        assert_eq!(from_ff.import_html(firefox, 5), 1);
+        assert!(from_ff.items()[0].is_unread());
+        assert_eq!(from_ff.items()[0].note, "desc");
+        assert!(from_ff.items()[0].tags.contains(&"toolbar".to_string()));
+        assert_eq!(from_ff.items()[0].added_unix, 1_700_000_000);
+    }
+
+    #[test]
+    fn leap6_ipv6_host() {
+        let mut list = ReadingList::new();
+        list.save("http://[::1]:8080/page", "Local", &[], "", 1)
+            .unwrap();
+        assert_eq!(list.items()[0].host(), "[::1]");
     }
 }

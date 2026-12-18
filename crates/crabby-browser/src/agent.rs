@@ -27,7 +27,10 @@
 //! an agent call can never copy a local file (e.g. a private
 //! key) into Downloads or reach an internal service; the
 //! GUI's user-initiated file downloads are unaffected. There is no bookmark import (bulk
-//! state replacement), and no way to read cookie/cache/storage
+//! state replacement); reading-list import/export exists
+//! (Leap-6) because the list is user-saved like bookmarks,
+//! with import always confirmation-gated and export audited
+//! as a bulk read. There is no way to read cookie/cache/storage
 //! contents (counts only; values are never exposed).
 //! Library facade only, not a network service or MCP endpoint;
 //! see README.
@@ -548,6 +551,27 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             info(
+                "update_reading_item",
+                "Edit a reading-list item's title, tags and note by id",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "export_reading_list",
+                "Export the reading list as Netscape HTML (bulk read, audited)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "import_reading_list",
+                "Import reading-list items from Netscape HTML (merge, never resets read state)",
+                p.can_control,
+                true,
+                destructive_reason.clone(),
+            ),
+            info(
                 "clear_read_reading_items",
                 "Remove every read item from the reading list",
                 p.can_control,
@@ -574,6 +598,13 @@ impl AgentApi {
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),
+            ),
+            info(
+                "forget_history_host",
+                "Erase every history entry from one host (bookmarks/reading list untouched)",
+                p.can_control,
+                true,
+                destructive_reason.clone(),
             ),
             info(
                 "remove_history_entry",
@@ -1104,6 +1135,107 @@ impl AgentApi {
         Ok(removed)
     }
 
+    /// Editor verb: replace title/tags/note of one item.
+    /// `None` leaves a field untouched. The audit detail
+    /// records field sizes only — note/title text is user
+    /// content and never enters the audit trail.
+    pub fn update_reading_item(
+        &mut self,
+        id: u64,
+        title: Option<&str>,
+        tags: Option<&[&str]>,
+        note: Option<&str>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("update_reading_item", confirmed, now)?;
+        if self.reading_list.update(id, title, tags, note) {
+            self.log(
+                now,
+                "update_reading_item",
+                format!(
+                    "item {id} edited (title {}, {} tag(s), note {} chars)",
+                    if title.is_some() { "set" } else { "kept" },
+                    tags.map(|t| t.len()).unwrap_or(0),
+                    note.map(|n| n.chars().count()).unwrap_or(0),
+                ),
+                true,
+                "edit the item again to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "update_reading_item",
+                format!("no reading-list item {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no reading-list item with id {id}"))
+        }
+    }
+
+    /// Bulk read of user-saved pages: read grant plus an
+    /// audit entry with counts only (never URLs/titles).
+    pub fn export_reading_list(&mut self, now: i64) -> Result<String, String> {
+        if let Err(reason) = self.read_gate() {
+            self.log(
+                now,
+                "export_reading_list",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        let html = self.reading_list.export_html();
+        self.log(
+            now,
+            "export_reading_list",
+            format!(
+                "exported {} item(s), {} bytes",
+                self.reading_list.len(),
+                html.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(html)
+    }
+
+    /// Bulk merge from a Netscape file. Always confirmed
+    /// (bulk state change), size-capped, audited by counts.
+    pub fn import_reading_list(
+        &mut self,
+        html: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate_destructive("import_reading_list", confirmed, now)?;
+        if html.len() > crate::library::MAX_IMPORT_BYTES {
+            self.log(
+                now,
+                "import_reading_list",
+                format!("refused: {} bytes over the import cap", html.len()),
+                false,
+                "no state changed",
+            );
+            return Err("import file is too large".into());
+        }
+        let added = self.reading_list.import_html(html, now.max(0) as u64);
+        self.log(
+            now,
+            "import_reading_list",
+            format!(
+                "imported {added} new item(s); list now {}",
+                self.reading_list.len()
+            ),
+            true,
+            "remove imported items to undo",
+        );
+        Ok(added)
+    }
+
     pub fn cancel_download(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("cancel_download", confirmed, now)?;
         if self.downloads.cancel(id) {
@@ -1171,6 +1303,29 @@ impl AgentApi {
                 Err(format!("download {id} is missing or not resumable"))
             }
         }
+    }
+
+    /// "Forget this site": erase every history entry from
+    /// one host. Destructive gate; bookmarks and the reading
+    /// list are user-saved and untouched. The audit detail
+    /// names the host only, never the erased URLs.
+    pub fn forget_history_host(
+        &mut self,
+        host: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate_destructive("forget_history_host", confirmed, now)?;
+        let clean_host = crate::library::clean_display_text(host, 256);
+        let removed = self.history.forget_host(&clean_host);
+        self.log(
+            now,
+            "forget_history_host",
+            format!("erased {removed} history entr(ies) for host {clean_host}"),
+            true,
+            "history erasure cannot be undone",
+        );
+        Ok(removed)
     }
 
     pub fn remove_history_entry(
@@ -1765,5 +1920,92 @@ mod tests {
             .find(|a| a.name == "clear_read_reading_items")
             .unwrap();
         assert!(clear.requires_confirmation);
+    }
+
+    #[test]
+    fn leap6_reading_editor_import_export_and_forget_host() {
+        let now = 1_700_000_200;
+        let mut api = demo_api(AgentPermissions {
+            can_control: true,
+            require_confirmation: false,
+            ..AgentPermissions::default()
+        });
+        let id = api
+            .save_reading_item("A", "https://example.com/a", &["rust"], false, now)
+            .unwrap();
+        // Editor verb; audit carries sizes, never note text.
+        api.update_reading_item(
+            id,
+            Some("A renamed"),
+            Some(&["web", "rust"]),
+            Some("private note text"),
+            false,
+            now,
+        )
+        .unwrap();
+        let items = api.list_reading_list("renamed").unwrap();
+        assert_eq!(items[0].note, "private note text");
+        assert_eq!(items[0].tags, vec!["web", "rust"]);
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("private note")));
+        assert!(api
+            .update_reading_item(999, Some("x"), None, None, false, now)
+            .is_err());
+
+        // Export is an audited bulk read; import always needs
+        // confirmation even with ordinary confirmation off.
+        let html = api.export_reading_list(now).unwrap();
+        assert!(html.contains("TAGS=\"web,rust\""));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "export_reading_list" && e.ok));
+        let mut api2 = demo_api(AgentPermissions {
+            can_control: true,
+            require_confirmation: false,
+            ..AgentPermissions::default()
+        });
+        assert!(api2.import_reading_list(&html, false, now).is_err());
+        assert_eq!(api2.import_reading_list(&html, true, now).unwrap(), 1);
+        assert_eq!(api2.import_reading_list(&html, true, now).unwrap(), 0);
+        // Oversized import refused before parsing.
+        let big = "x".repeat(crate::library::MAX_IMPORT_BYTES + 1);
+        assert!(api2.import_reading_list(&big, true, now).is_err());
+        // Read-only grant cannot export without can_read.
+        let mut api3 = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(api3.export_reading_list(now).is_err());
+
+        // Forget-host: destructive gate, history only.
+        assert!(api.forget_history_host("example.com", false, now).is_err());
+        assert_eq!(
+            api.forget_history_host("example.com", true, now).unwrap(),
+            1
+        );
+        assert_eq!(
+            api.forget_history_host("example.com", true, now).unwrap(),
+            0
+        );
+        // Bookmark + reading item for the same host survive.
+        assert_eq!(api.list_bookmarks("example").unwrap().len(), 1);
+        assert_eq!(api.list_reading_list("").unwrap().len(), 1);
+
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "update_reading_item",
+            "export_reading_list",
+            "import_reading_list",
+            "forget_history_host",
+        ] {
+            assert!(names.contains(&verb), "{verb}");
+        }
+        for verb in ["import_reading_list", "forget_history_host"] {
+            let action = api.actions().into_iter().find(|a| a.name == verb).unwrap();
+            assert!(action.requires_confirmation, "{verb}");
+        }
     }
 }
