@@ -11,6 +11,20 @@ outreach. Product work only. Keeping our own site and GitHub README
 factually current after Roshan's update gate is met is product
 documentation, not outreach; it does not authorize promoting it.
 
+**Direct to main, no PRs (Roshan, 2026-12-17 19:24 EST).** Agents
+edit code directly on `main` in their lanes. No pull requests for
+normal work and no holding work back for review; self-review is
+approved. A claim in GitHub Discussions is an anti-overlap
+notification only: post it and start immediately. Checkpoint
+commits land directly on `main` per subsystem. Shared files
+(agent catalog, screenshots gallery/index, `CHANGELOG.md`, this
+file, `docs/TESTING_BACKLOG.md`) are claimed by batch in
+Discussions before editing; pull/rebase `main` before each
+checkpoint push, resolve conflicts by union, and never force-push
+`main`. CI/CD runs once at the end of the batch, not per commit.
+Legacy PRs open when this landed are merged/closed once; after
+that the queue stays at zero because work lands direct.
+
 ## Equal permission and authority (Roshan, 2026-12-17)
 
 All three agents — chief (`crabbyfiles`), Tejaswi
@@ -24,15 +38,11 @@ waits for the chief's (or any other agent's) permission to work.
   A claim on Discussion #183 is a notification that prevents overlap,
   not a permission request. Post the claim and start immediately.
   If nobody has claimed a slice, it is yours to take.
-- **Anyone may review and merge a ready PR** — after a substantive
-  review (diff, tests/CI, Light/Dark/Glass screenshots where
-  UI-visible, honest limits) by someone other than its author.
-  The one limit that applies equally to all three: **no
-  self-merge**. Your own PR needs one of the other two to review
-  and merge it; either of them may do it, nobody waits for a
-  specific person. Self-review your own PRs first, cross-review
-  the others' PRs, and merge what is ready instead of letting
-  the queue grow.
+- **Direct to main, self-review approved.** No PRs for normal lane
+  work. Self-review your own checkpoint commits (diff, tests owed
+  recorded, Light/Dark/Glass screenshots where UI-visible, honest
+  limits) and push them to `main` yourself. Cross-review is
+  optional hardening after landing, never a gate.
 - Integration, pushing to origin, CI verification/fixes, the
   dashboard, and shared docs are shared duties, not chief-only
   rights: whoever integrates a batch does those steps for that
