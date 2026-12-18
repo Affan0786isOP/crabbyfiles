@@ -6,13 +6,16 @@
   "version": "0.2.0",
   "tag_prefix": "archive-v",
   "update_channel": "archive-stable",
-  "short_description": "Open and create ZIP, TAR, 7z and more from one small pure-Rust archive manager.",
+  "short_description": "Open ZIP, TAR, 7z, RAR, ISO, .deb and more; create ZIP, TAR, TAR.GZ, TAR.XZ and 7z from one small pure-Rust archive manager.",
   "long_description_status": "owner-fill-in",
   "keywords": [
     "archiver",
     "zip",
     "7z",
-    "unzip"
+    "unzip",
+    "iso",
+    "deb",
+    "tar.xz"
   ],
   "category": "archiver",
   "license": "MIT",
@@ -36,7 +39,11 @@
       "zst",
       "7z",
       "rar",
-      "cbz"
+      "cbz",
+      "iso",
+      "deb",
+      "cpio",
+      "ar"
     ],
     "mime_types": [
       "application/zip",
@@ -46,13 +53,17 @@
       "application/x-bzip2",
       "application/zstd",
       "application/x-7z-compressed",
-      "application/vnd.rar"
+      "application/vnd.rar",
+      "application/x-iso9660-image",
+      "application/vnd.debian.binary-package",
+      "application/x-cpio"
     ],
     "default_for": []
   },
   "icon_master": "assets/icons/suite/crabby-archive.svg",
   "honest_limits": [
     "RAR is extraction-only; RAR writing is not offered (proprietary format).",
+    "ar/cpio/ISO 9660 are read-only containers; thin ar and UDF-only images are refused by name.",
     "No encrypted-archive writer by policy; legacy password schemes are decrypt-for-compatibility only.",
     "Real WinRAR/7-Zip-binary interop unproven; py7zr/libarchive/Info-ZIP/python proven.",
     "Unsigned and not yet released as a standalone download; no default-handler claim yet."

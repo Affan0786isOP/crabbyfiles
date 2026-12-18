@@ -7,7 +7,7 @@ schema_version = 1
 name = "Crabby Archive"
 slug = "archive"
 tier = 1  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
-pitch = "Open and create ZIP, TAR, 7z and more from one small pure-Rust archive manager."
+pitch = "Open ZIP, TAR, 7z, RAR, ISO, .deb and more; create ZIP, TAR, TAR.GZ, TAR.XZ and 7z from one small pure-Rust archive manager."
 category = "archiver"
 accent = "#B7791F"  # proposal, pending owner/brand confirmation
 icon_master = "assets/icons/suite/crabby-archive.svg"
@@ -20,8 +20,8 @@ binary_name = "crabby-archive"
 
 [associations]
 status = "proposed-owner-confirm"  # not yet registered with any OS
-extensions = ["zip", "tar", "gz", "tgz", "xz", "bz2", "zst", "7z", "rar", "cbz"]
-mime_types = ["application/zip", "application/x-tar", "application/gzip", "application/x-xz", "application/x-bzip2", "application/zstd", "application/x-7z-compressed", "application/vnd.rar"]
+extensions = ["zip", "tar", "gz", "tgz", "xz", "bz2", "zst", "7z", "rar", "cbz", "iso", "deb", "cpio", "ar"]
+mime_types = ["application/zip", "application/x-tar", "application/gzip", "application/x-xz", "application/x-bzip2", "application/zstd", "application/x-7z-compressed", "application/vnd.rar", "application/x-iso9660-image", "application/vnd.debian.binary-package", "application/x-cpio"]
 default_for = []  # owner decision per platform; empty = claim nothing
 
 [platforms]
@@ -29,9 +29,9 @@ targets = ["windows", "linux", "macos"]
 status = "not-yet-standalone-released"
 
 [listing]
-short_description = "Open and create ZIP, TAR, 7z and more from one small pure-Rust archive manager."
+short_description = "Open ZIP, TAR, 7z, RAR, ISO, .deb and more; create ZIP, TAR, TAR.GZ, TAR.XZ and 7z from one small pure-Rust archive manager."
 long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
-keywords = ["archiver", "zip", "7z", "unzip"]
+keywords = ["archiver", "zip", "7z", "unzip", "iso", "deb", "tar.xz"]
 license = "MIT"
 homepage = "https://crabbyfiles.com"
 page_url = "https://crabbyfiles.com/apps/archive"
@@ -51,6 +51,7 @@ tag_prefix = "archive-v"
 [limits]
 honest_limits = [
   "RAR is extraction-only; RAR writing is not offered (proprietary format).",
+  "ar/cpio/ISO 9660 are read-only containers; thin ar and UDF-only images are refused by name.",
   "No encrypted-archive writer by policy; legacy password schemes are decrypt-for-compatibility only.",
   "Real WinRAR/7-Zip-binary interop unproven; py7zr/libarchive/Info-ZIP/python proven.",
   "Unsigned and not yet released as a standalone download; no default-handler claim yet.",

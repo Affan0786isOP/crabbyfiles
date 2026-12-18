@@ -8,7 +8,8 @@
 //! drag-and-drop queue.
 //!
 //! Honest capability notes (P1):
-//! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
+//! - Reading: ZIP, TAR, TAR.GZ, ar (.a/.deb), cpio (newc/odc),
+//!   ISO 9660 (Joliet/Rock Ridge), gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
 //!   RAR5 stored/compressed and RAR4 stored plus
 //!   unpack-version-29 compressed entries, solid chains and
@@ -29,7 +30,9 @@
 //!   reassemble and decode with CRC verification, and encrypted
 //!   split entries reassemble, decrypt and unpack with a
 //!   password.
-//! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, LZMA
+//! - Writing: ZIP, TAR, TAR.GZ, TAR.XZ (own LZMA2/xz writer in
+//!   core; Store emits uncompressed LZMA2 chunks inside a valid
+//!   xz stream), and 7z (one solid folder, LZMA
 //!   coder when compressing — core's own greedy LZMA1 encoder,
 //!   Copy when that would not shrink it or at Store level; empty
 //!   files/dirs via the format's empty-stream bits, per-file
@@ -229,6 +232,9 @@ pub fn format_label(format: ArchiveFormat) -> &'static str {
         ArchiveFormat::Zstd => "zstd",
         ArchiveFormat::SevenZip => "7z",
         ArchiveFormat::Rar => "RAR",
+        ArchiveFormat::Ar => "ar",
+        ArchiveFormat::Cpio => "cpio",
+        ArchiveFormat::Iso => "ISO",
     }
 }
 
@@ -494,6 +500,119 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Listing filter query: space-separated tokens, all must match
+/// (AND), case-insensitive.
+/// - plain token: substring of the entry name (historical behavior)
+/// - token with `*`/`?`: glob matched against the full name or
+///   the file name (`*.txt`, `docs/*.md`)
+/// - `ext:txt`: file-name extension (leading dot optional)
+/// - `type:dir|file|link`
+/// - `size:>1mb`, `size:<500kb`, `size:>=1024` (units b/kb/mb/gb,
+///   1024-based; a bare number is bytes)
+/// An unrecognized `key:` token is treated as plain substring
+/// text, so filtering for a literal colon name still works.
+pub fn entry_matches_query(entry: &EntryView, query: &str) -> bool {
+    let name = entry.name.to_lowercase();
+    query.split_whitespace().all(|token| {
+        let token = token.to_lowercase();
+        if let Some(ext) = token.strip_prefix("ext:") {
+            let ext = ext.trim_start_matches('.');
+            return !entry.is_dir
+                && entry
+                    .file_name()
+                    .rsplit_once('.')
+                    .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext));
+        }
+        if let Some(kind) = token.strip_prefix("type:") {
+            return match kind {
+                "dir" | "directory" | "folder" => entry.is_dir,
+                "file" => !entry.is_dir && !entry.is_link,
+                "link" => entry.is_link,
+                _ => name.contains(&token),
+            };
+        }
+        if let Some(rest) = token.strip_prefix("size:") {
+            if let Some(matched) = size_token_matches(entry.size, rest) {
+                return matched;
+            }
+            return name.contains(&token);
+        }
+        if token.contains('*') || token.contains('?') {
+            return glob_match(&token, &name)
+                || glob_match(&token, &entry.file_name().to_lowercase());
+        }
+        name.contains(&token)
+    })
+}
+
+fn size_token_matches(size: u64, rest: &str) -> Option<bool> {
+    let (op, num) = if let Some(n) = rest.strip_prefix(">=") {
+        (">=", n)
+    } else if let Some(n) = rest.strip_prefix("<=") {
+        ("<=", n)
+    } else if let Some(n) = rest.strip_prefix('>') {
+        (">", n)
+    } else if let Some(n) = rest.strip_prefix('<') {
+        ("<", n)
+    } else if let Some(n) = rest.strip_prefix('=') {
+        ("=", n)
+    } else {
+        return None;
+    };
+    let (digits, mult) = if let Some(n) = num.strip_suffix("gb") {
+        (n, 1u64 << 30)
+    } else if let Some(n) = num.strip_suffix("mb") {
+        (n, 1u64 << 20)
+    } else if let Some(n) = num.strip_suffix("kb") {
+        (n, 1u64 << 10)
+    } else if let Some(n) = num.strip_suffix('b') {
+        (n, 1)
+    } else {
+        (num, 1)
+    };
+    let value: f64 = digits.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let threshold = (value * mult as f64) as u64;
+    Some(match op {
+        ">" => size > threshold,
+        ">=" => size >= threshold,
+        "<" => size < threshold,
+        "<=" => size <= threshold,
+        _ => size == threshold,
+    })
+}
+
+/// Iterative glob match (`*` any run, `?` one char), no
+/// recursion, bounded by pattern x text in the worst case.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut retry) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = pi;
+            retry = ti;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            retry += 1;
+            ti = retry;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 impl ArchiveDoc {
     pub fn open_path(path: &Path) -> Result<Self> {
         Self::open_path_with_password(path, None)
@@ -745,12 +864,14 @@ impl ArchiveDoc {
         out
     }
 
+    /// Filter by `query` (see [`entry_matches_query`] for the
+    /// token syntax) and sort. Plain text keeps the historical
+    /// case-insensitive substring behavior.
     pub fn visible_entries(&self, query: &str, sort: SortKey) -> Vec<EntryView> {
-        let q = query.to_lowercase();
         let mut out: Vec<EntryView> = self
             .entries
             .iter()
-            .filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q))
+            .filter(|e| entry_matches_query(e, query))
             .cloned()
             .collect();
         match sort {
@@ -1524,6 +1645,39 @@ fn build_entries(
             }
         })
         .collect()),
+        ArchiveFormat::Ar | ArchiveFormat::Cpio | ArchiveFormat::Iso => {
+            Ok(crabby_core::archive::list_container(format, data)?
+                .into_iter()
+                .enumerate()
+                .map(|(index, e)| {
+                    let mut detail = e.detail.clone();
+                    if let Some(target) = &e.link_target {
+                        if !detail.is_empty() {
+                            detail.push_str(", ");
+                        }
+                        detail.push_str(&format!("link to {target}"));
+                    }
+                    EntryView {
+                        index,
+                        name: e.name.clone(),
+                        size: e.size,
+                        // Uncompressed containers: packed == size,
+                        // stated, not estimated.
+                        packed_size: if e.is_dir { None } else { Some(e.size) },
+                        is_dir: e.is_dir,
+                        modified_unix: e.modified_unix,
+                        method: "Stored".into(),
+                        encryption: Encryption::No,
+                        decryptable: false,
+                        is_link: e.is_link(),
+                        crc32: None,
+                        solid: false,
+                        split: false,
+                        detail,
+                    }
+                })
+                .collect())
+        }
         // TAR and the single-file wrappers have no password feature.
         _ => Ok(list_archive(data)?
             .into_iter()
@@ -1555,6 +1709,7 @@ pub enum CreateFormat {
     Zip,
     Tar,
     TarGz,
+    TarXz,
     SevenZip,
 }
 
@@ -1564,6 +1719,7 @@ impl CreateFormat {
             CreateFormat::Zip => "ZIP",
             CreateFormat::Tar => "TAR",
             CreateFormat::TarGz => "TAR.GZ",
+            CreateFormat::TarXz => "TAR.XZ",
             CreateFormat::SevenZip => "7Z",
         }
     }
@@ -1572,6 +1728,7 @@ impl CreateFormat {
             CreateFormat::Zip => "zip",
             CreateFormat::Tar => "tar",
             CreateFormat::TarGz => "tar.gz",
+            CreateFormat::TarXz => "tar.xz",
             CreateFormat::SevenZip => "7z",
         }
     }
@@ -1579,18 +1736,21 @@ impl CreateFormat {
         match self {
             CreateFormat::Zip => CreateFormat::Tar,
             CreateFormat::Tar => CreateFormat::TarGz,
-            CreateFormat::TarGz => CreateFormat::SevenZip,
+            CreateFormat::TarGz => CreateFormat::TarXz,
+            CreateFormat::TarXz => CreateFormat::SevenZip,
             CreateFormat::SevenZip => CreateFormat::Zip,
         }
     }
-    /// ZIP/TAR/TAR.GZ/7z are writable in core today; RAR is
-    /// read-only (proprietary, unpublished compression) and is
-    /// deliberately not offered for creation.
-    pub fn all() -> [CreateFormat; 4] {
+    /// ZIP/TAR/TAR.GZ/TAR.XZ/7z are writable in core today; RAR
+    /// is read-only (proprietary, unpublished compression) and
+    /// ar/cpio/ISO are read-only containers, deliberately not
+    /// offered for creation.
+    pub fn all() -> [CreateFormat; 5] {
         [
             CreateFormat::Zip,
             CreateFormat::Tar,
             CreateFormat::TarGz,
+            CreateFormat::TarXz,
             CreateFormat::SevenZip,
         ]
     }
@@ -1736,7 +1896,7 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
                 spec.level.effort(),
             ))
         }
-        CreateFormat::Tar | CreateFormat::TarGz => {
+        CreateFormat::Tar | CreateFormat::TarGz | CreateFormat::TarXz => {
             let mut w = TarWriter::new();
             for item in items {
                 // TAR mtime is a plain i64 field (pax beyond the
@@ -1750,7 +1910,18 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
                 }
             }
             let tar = w.finish();
-            if spec.format == CreateFormat::TarGz && spec.level.compresses() {
+            if spec.format == CreateFormat::TarXz {
+                // Dictionary window grows with the level tier;
+                // Store still emits a valid xz stream, with
+                // uncompressed LZMA2 chunks (never plain tar
+                // under a .tar.xz name).
+                let dict = match spec.level {
+                    CompressionLevel::Store | CompressionLevel::Fast => 1 << 20,
+                    CompressionLevel::Normal => 8 << 20,
+                    CompressionLevel::Maximum => 64 << 20,
+                };
+                crabby_core::xz::encode_xz(&tar, dict, spec.level.compresses())
+            } else if spec.format == CreateFormat::TarGz && spec.level.compresses() {
                 Ok(gzip_level(&tar, 0, None, spec.level.effort()))
             } else {
                 // TAR.GZ at Store level returns plain tar rather than
@@ -1813,6 +1984,7 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
             ("format", "zip") => prefs.spec.format = CreateFormat::Zip,
             ("format", "tar") => prefs.spec.format = CreateFormat::Tar,
             ("format", "tar.gz") => prefs.spec.format = CreateFormat::TarGz,
+            ("format", "tar.xz") => prefs.spec.format = CreateFormat::TarXz,
             ("format", "7z") => prefs.spec.format = CreateFormat::SevenZip,
             ("level", "store") => prefs.spec.level = CompressionLevel::Store,
             ("level", "fast") => prefs.spec.level = CompressionLevel::Fast,
@@ -1840,6 +2012,7 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
         CreateFormat::Zip => "zip",
         CreateFormat::Tar => "tar",
         CreateFormat::TarGz => "tar.gz",
+        CreateFormat::TarXz => "tar.xz",
         CreateFormat::SevenZip => "7z",
     };
     let level = match prefs.spec.level {
@@ -2262,10 +2435,53 @@ pub fn looks_like_archive(path: &Path) -> bool {
     let Ok(mut f) = fs::File::open(path) else {
         return false;
     };
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
     let mut head = [0u8; 512];
     let n = f.read(&mut head).unwrap_or(0);
-    detect_format(&head[..n]).is_some()
+    if detect_format(&head[..n]).is_some() {
+        return true;
+    }
+    // ISO 9660's magic sits in the volume descriptor at sector
+    // 16, far past any head buffer: probe it directly.
+    let mut descriptor = [0u8; 6];
+    f.seek(SeekFrom::Start(16 * 2048)).is_ok()
+        && f.read_exact(&mut descriptor).is_ok()
+        && matches!(descriptor[0], 0 | 1 | 2)
+        && &descriptor[1..6] == b"CD001"
+}
+
+/// Clearly-labeled synthetic .deb (ar container with a nested
+/// tar.xz member) for screenshot QA of the container listing +
+/// inspect states. Built through the real ar parser.
+pub fn sample_deb_archive() -> ArchiveDoc {
+    let member = |name: &str, data: &[u8]| {
+        let mut out = format!(
+            "{name:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n",
+            1_700_000_000u64,
+            0,
+            0,
+            0o100644,
+            data.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            out.push(b'\n');
+        }
+        out
+    };
+    let mut deb = b"!<arch>\n".to_vec();
+    deb.extend(member("debian-binary/", b"2.0\n"));
+    deb.extend(member(
+        "control.tar.xz/",
+        &b"synthetic control payload ".repeat(8),
+    ));
+    deb.extend(member(
+        "data.tar.xz/",
+        &b"synthetic data payload ".repeat(40),
+    ));
+    ArchiveDoc::open_bytes("crabby-sample_0.2.0_amd64.deb".into(), deb)
+        .expect("synthetic deb parses")
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -3516,6 +3732,7 @@ mod tests {
             CreateFormat::Zip,
             CreateFormat::Tar,
             CreateFormat::TarGz,
+            CreateFormat::TarXz,
             CreateFormat::SevenZip,
         ] {
             let bytes = create_archive(
@@ -3564,7 +3781,7 @@ mod tests {
                 CreateFormat::Zip => {
                     assert_eq!(mtime_of(&dir.join("unknown.txt")), 315_532_800)
                 }
-                CreateFormat::Tar | CreateFormat::TarGz => {
+                CreateFormat::Tar | CreateFormat::TarGz | CreateFormat::TarXz => {
                     assert_eq!(mtime_of(&dir.join("unknown.txt")), 0)
                 }
                 CreateFormat::SevenZip => {
@@ -3636,6 +3853,172 @@ mod tests {
     fn unknown_format_is_honest_error() {
         let err = ArchiveDoc::open_bytes("x.bin".into(), b"not an archive".to_vec()).unwrap_err();
         assert!(matches!(err, ArchiveError::Unsupported(_)));
+    }
+    #[test]
+    fn tar_xz_create_round_trip_all_levels() {
+        let items = vec![
+            CreateItem {
+                archive_name: "docs".into(),
+                data: Vec::new(),
+                is_dir: true,
+                modified_unix: Some(1_700_000_000),
+            },
+            CreateItem {
+                archive_name: "docs/readme.txt".into(),
+                data: b"hello xz ".repeat(500),
+                is_dir: false,
+                modified_unix: Some(1_709_251_199),
+            },
+        ];
+        for level in [
+            CompressionLevel::Store,
+            CompressionLevel::Fast,
+            CompressionLevel::Normal,
+            CompressionLevel::Maximum,
+        ] {
+            let bytes = create_archive(
+                CreateSpec {
+                    format: CreateFormat::TarXz,
+                    level,
+                },
+                &items,
+            )
+            .unwrap();
+            // Real xz magic at every level, Store included.
+            assert_eq!(
+                &bytes[..6],
+                &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00],
+                "{level:?}"
+            );
+            let doc = ArchiveDoc::open_bytes("t.tar.xz".into(), bytes.clone()).unwrap();
+            assert_eq!(doc.format, ArchiveFormat::Xz);
+            assert_eq!(doc.file_count(), 1);
+            assert_eq!(doc.read_entry(1).unwrap(), b"hello xz ".repeat(500));
+            assert!(doc.test_integrity().is_clean());
+            if level == CompressionLevel::Normal {
+                assert!(bytes.len() < 2000, "compressed: {}", bytes.len());
+            }
+            if level == CompressionLevel::Store {
+                assert!(bytes.len() > 4500, "stored: {}", bytes.len());
+            }
+        }
+        assert_eq!(CreateFormat::all().len(), 5);
+        let mut f = CreateFormat::Zip;
+        for _ in 0..5 {
+            f = f.next();
+        }
+        assert_eq!(f, CreateFormat::Zip);
+        // Prefs round-trip carries tar.xz.
+        let prefs = ArchivePrefs {
+            spec: CreateSpec {
+                format: CreateFormat::TarXz,
+                level: CompressionLevel::Maximum,
+            },
+            ..Default::default()
+        };
+        assert_eq!(parse_archive_prefs(&serialize_archive_prefs(&prefs)), prefs);
+    }
+
+    #[test]
+    fn container_formats_open_list_extract() {
+        // ar (.deb shape)
+        let member = |name: &str, data: &[u8]| {
+            let mut out = format!(
+                "{name:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n",
+                0,
+                0,
+                0,
+                0o100644,
+                data.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                out.push(b'\n');
+            }
+            out
+        };
+        let mut deb = b"!<arch>\n".to_vec();
+        deb.extend(member("debian-binary/", b"2.0\n"));
+        deb.extend(member("control.tar.xz/", b"nested"));
+        let doc = ArchiveDoc::open_bytes("pkg.deb".into(), deb).unwrap();
+        assert_eq!(doc.format, ArchiveFormat::Ar);
+        assert_eq!(doc.entries[0].name, "debian-binary");
+        assert_eq!(doc.entries[0].packed_size, Some(4));
+        assert_eq!(doc.read_entry(0).unwrap(), b"2.0\n");
+        assert_eq!(analyze_listing(&doc.entries).nested_archives.len(), 1);
+        let dir = tempdir("ar-extract");
+        let report = doc.extract_all(&dir, Overwrite::Skip).unwrap();
+        assert_eq!(report.written.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+
+        // cpio newc with a link: lists, link refuses extraction.
+        let cpio = |name: &str, mode: u32, data: &[u8]| {
+            let mut out = format!(
+                "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+                1, mode, 0, 0, 1, 1_700_000_000u64, data.len(), 0, 0, 0, 0, name.len() + 1, 0
+            ).into_bytes();
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out
+        };
+        let mut img = cpio("init", 0o100755, b"#!/bin/sh\n");
+        img.extend(cpio("link", 0o120777, b"init"));
+        img.extend(cpio("TRAILER!!!", 0, &[]));
+        let doc = ArchiveDoc::open_bytes("initramfs.cpio".into(), img).unwrap();
+        assert_eq!(doc.format, ArchiveFormat::Cpio);
+        assert!(doc.entries[1].is_link);
+        assert!(doc.entries[1].detail.contains("link to init"));
+        assert!(doc.read_entry(1).is_err());
+        let dir = tempdir("cpio-extract");
+        assert!(doc.extract(&[1], &dir, Overwrite::Skip).is_err());
+        assert_eq!(
+            doc.extract(&[0], &dir, Overwrite::Skip)
+                .unwrap()
+                .written
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(doc.probe.container, Some("cpio (newc)"));
+    }
+
+    #[test]
+    fn filter_query_tokens() {
+        let doc = sample_archive();
+        let names = |q: &str| {
+            doc.visible_entries(q, SortKey::ArchiveOrder)
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(!names("").is_empty());
+        assert!(names("*.txt").iter().all(|n| n.ends_with(".txt")));
+        assert!(!names("ext:txt").is_empty());
+        assert!(names("ext:.txt type:file")
+            .iter()
+            .all(|n| n.ends_with(".txt")));
+        assert!(names("type:dir")
+            .iter()
+            .all(|n| { doc.entries.iter().find(|e| &e.name == n).unwrap().is_dir }));
+        assert!(names("size:>1gb").is_empty());
+        assert!(!names("size:>=0").is_empty());
+        // Plain substring behavior is unchanged.
+        let plain = names("readme");
+        assert!(plain.iter().all(|n| n.to_lowercase().contains("readme")));
+        // Glob against basename and full path.
+        assert!(glob_match("*.txt", "a/b.txt"));
+        assert!(glob_match("docs/*.md", "docs/readme.md"));
+        assert!(!glob_match("docs/*.md", "src/readme.md"));
+        assert!(glob_match("file?.txt", "file1.txt"));
+        assert!(!glob_match("file?.txt", "file12.txt"));
     }
 }
 
