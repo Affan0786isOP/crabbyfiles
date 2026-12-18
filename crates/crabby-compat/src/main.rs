@@ -19,8 +19,8 @@ use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
 use crabby_compat::vm::{build_vm_plan, detect_qemu, HostCaps, SeamlessVmSpec};
 use crabby_compat::vmimage::{
-    inspect_image, parse_qemu_snapshot_list, reconcile_internal_snapshots, validate_backing_chain,
-    VmImageRegistry,
+    inspect_image, parse_image_size, parse_qemu_snapshot_list, plan_create_image,
+    reconcile_internal_snapshots, validate_backing_chain, ImageFormat, VmImageRegistry,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -29,7 +29,7 @@ use std::time::Duration;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -717,6 +717,58 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("reconcile failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("image") if args.get(1).map(String::as_str) == Some("create") => {
+            // Dry-run creation plan only; nothing is created.
+            let (Some(path), Some(size)) = (args.get(2), args.get(3)) else {
+                return usage();
+            };
+            let format = match (
+                args.get(4).map(String::as_str),
+                args.get(5).map(String::as_str),
+            ) {
+                (None, None) => None,
+                (Some("--format"), Some("qcow2")) if args.len() == 6 => Some(ImageFormat::Qcow2),
+                (Some("--format"), Some("raw")) if args.len() == 6 => Some(ImageFormat::Raw),
+                _ => return usage(),
+            };
+            let dest = PathBuf::from(path);
+            let format = format.unwrap_or_else(|| {
+                if path.to_ascii_lowercase().ends_with(".img")
+                    || path.to_ascii_lowercase().ends_with(".raw")
+                {
+                    ImageFormat::Raw
+                } else {
+                    ImageFormat::Qcow2
+                }
+            });
+            let size_bytes = match parse_image_size(size) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match plan_create_image(&dest, format, size_bytes, "qemu-img") {
+                Ok(plan) => {
+                    for s in &plan.steps {
+                        println!("{s}");
+                    }
+                    if let Some(argv) = &plan.argv {
+                        println!("argv: {}", argv.join(" "));
+                    }
+                    for w in &plan.warnings {
+                        println!("warning: {w}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(errors) => {
+                    for e in &errors {
+                        eprintln!("refused: {e}");
+                    }
                     ExitCode::from(1)
                 }
             }
