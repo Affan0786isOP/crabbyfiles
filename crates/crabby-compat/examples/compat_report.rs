@@ -109,6 +109,7 @@ fn main() {
         host_cpus: 8,
         qemu_present: true,
         virtiofsd_present: false,
+        swtpm_present: false,
     };
     let vm = build_vm_plan(&spec, &host, "qemu-system-x86_64").unwrap();
     println!("vm_name={}", spec.name);

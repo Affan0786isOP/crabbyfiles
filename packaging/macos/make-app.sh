@@ -38,19 +38,29 @@ VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
 [ -n "$VERSION" ] || VERSION=0.2.0
 
 BIN="" OUT="" BIN_DIR="" SUITE="" APPS=""
+# Strict args: a repeated flag, an empty =value, a positional
+# output dir conflicting with --out, or --help mixed with other
+# args must refuse (rc2) before any bundle is written, never
+# silently last-win or fall through to a default.
+seen=""
+claim() { case " $seen " in *" $1 "*) echo "error: repeated option $1 (see --help)" >&2; exit 2 ;; esac; seen="$seen $1"; }
 for arg in "$@"; do
     case "$arg" in
-        --suite|--suite=full) SUITE=full ;;
+        --suite|--suite=full) claim --suite; SUITE=full ;;
         --suite=all|--suite=apps|--suite=tools|--suite=shell)
-            SUITE=${arg#--suite=} ;;
-        --apps=*) APPS=${arg#--apps=} ;;
-        --bin-dir=*) BIN_DIR=${arg#--bin-dir=} ;;
-        --out=*) OUT=${arg#--out=} ;;
-        --help|-h) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-        --*) echo "error: unknown option $arg (see --help)" >&2; exit 1 ;;
+            claim --suite; SUITE=${arg#--suite=} ;;
+        --apps=*) claim --apps; APPS=${arg#--apps=}
+            [ -n "$APPS" ] || { echo "error: --apps needs a value" >&2; exit 2; } ;;
+        --bin-dir=*) claim --bin-dir; BIN_DIR=${arg#--bin-dir=}
+            [ -n "$BIN_DIR" ] || { echo "error: --bin-dir needs a value" >&2; exit 2; } ;;
+        --out=*) claim --out; OUT=${arg#--out=}
+            [ -n "$OUT" ] || { echo "error: --out needs a value" >&2; exit 2; } ;;
+        --help|-h) [ "$#" -eq 1 ] || { echo "error: --help takes no other arguments" >&2; exit 2; }
+            sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --*) echo "error: unknown option $arg (see --help)" >&2; exit 2 ;;
         *) if [ -z "$BIN" ]; then BIN=$arg
-           elif [ -z "$OUT" ]; then OUT=$arg
-           else echo "error: unexpected argument $arg" >&2; exit 1; fi ;;
+           elif [ -z "$OUT" ]; then claim --out; OUT=$arg
+           else echo "error: unexpected argument $arg" >&2; exit 2; fi ;;
     esac
 done
 BIN=${BIN:-"$ROOT/target/release/crabbyfiles"}

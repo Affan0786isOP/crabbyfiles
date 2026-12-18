@@ -3,6 +3,7 @@
 //! disk-usage treemap, nearby-share dialog. Std-only, on our own crates.
 
 use crate::*;
+use crabby_core::dup_plan::{build_plan, PlanOptions};
 use crabby_core::duplicates::{find_duplicates_with, DuplicateOptions};
 use crabby_core::nearby::{
     pairing_payload, send_files_with_control, TransferControl, TransferState, TrustAssessment,
@@ -2191,8 +2192,116 @@ impl App {
         } else {
             summary
         };
+        self.dup_plan = Some(build_plan(
+            &groups,
+            &PlanOptions {
+                rule: self.dup_rule,
+                ..Default::default()
+            },
+        ));
+        self.dup_confirm = false;
         self.dup_view = Some(groups);
         self.overlay_scroll = 0.0;
+    }
+    /// Rebuild the duplicate cleanup plan under the current keep
+    /// rule (Leap-9). Pure preview: touches nothing on disk, and
+    /// disarms any pending confirmation because the plan the user
+    /// confirmed no longer exists.
+    pub(crate) fn rebuild_dup_plan(&mut self) {
+        if let Some(groups) = &self.dup_view {
+            self.dup_plan = Some(build_plan(
+                groups,
+                &PlanOptions {
+                    rule: self.dup_rule,
+                    ..Default::default()
+                },
+            ));
+        }
+        self.dup_confirm = false;
+    }
+    /// Execute the confirmed duplicate plan (Leap-9): trash every
+    /// `remove` copy, keep the rest. Linux goes through the core
+    /// executor (confirmation fingerprint + per-file re-hash
+    /// immediately before each trash move, keeper-survival
+    /// guard). Windows/macOS must use the OS Recycle Bin/Trash,
+    /// so there the plan is re-validated as a whole first and
+    /// only still-verifying copies are recycled; a copy changed
+    /// in the tiny window between validation and the OS call is
+    /// the documented residual risk on those platforms.
+    pub(crate) fn execute_dup_plan(&mut self) {
+        let Some(plan) = self.dup_plan.clone() else {
+            return;
+        };
+        self.dup_confirm = false;
+        if plan.is_empty() {
+            self.tab().status = i18n::t("dup.plan_empty");
+            return;
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let trash = crabby_core::trash::Trash::home();
+            match crabby_core::execute_plan(&plan, &plan.fingerprint(), &trash) {
+                Ok(report) => {
+                    let count = i18n::fmt_int(report.trashed_count() as i64);
+                    let size = i18n::fmt_size(report.reclaimed_bytes);
+                    self.tab().status = if report.skipped_count() == 0 {
+                        i18n::tf("dup.done", &[("count", &count), ("size", &size)])
+                    } else {
+                        let skipped = i18n::fmt_int(report.skipped_count() as i64);
+                        i18n::tf(
+                            "dup.done_skipped",
+                            &[("count", &count), ("size", &size), ("skipped", &skipped)],
+                        )
+                    };
+                }
+                Err(e) => {
+                    self.tab().status = i18n::tf("dup.failed", &[("detail", &e)]);
+                    return;
+                }
+            }
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let problems = crabby_core::validate_plan(&plan);
+            let blocked: std::collections::HashSet<std::path::PathBuf> = problems
+                .iter()
+                .flat_map(|p| match p {
+                    crabby_core::PlanProblem::CandidateChanged { path } => vec![path.clone()],
+                    crabby_core::PlanProblem::KeeperUnverified { keep } => plan
+                        .groups
+                        .iter()
+                        .filter(|g| &g.keep == keep)
+                        .flat_map(|g| g.remove.clone())
+                        .collect(),
+                    crabby_core::PlanProblem::Structural { .. } => {
+                        plan.groups.iter().flat_map(|g| g.remove.clone()).collect()
+                    }
+                })
+                .collect();
+            let paths: Vec<PathBuf> = plan
+                .groups
+                .iter()
+                .flat_map(|g| g.remove.clone())
+                .filter(|p| !blocked.contains(p))
+                .collect();
+            let skipped = plan.files_to_remove() - paths.len();
+            if paths.is_empty() {
+                self.tab().status = i18n::t("dup.plan_empty");
+                return;
+            }
+            let count = i18n::fmt_int(paths.len() as i64);
+            self.do_trash(&paths);
+            if skipped > 0 {
+                let skipped = i18n::fmt_int(skipped as i64);
+                self.tab().status = i18n::tf(
+                    "dup.done_skipped_os",
+                    &[("count", &count), ("skipped", &skipped)],
+                );
+            }
+        }
+        self.dup_view = None;
+        self.dup_plan = None;
+        self.reload();
     }
     /// Filename portability audit (Leap-7): bounded recursive
     /// scan of the current folder for names that break on
@@ -2211,8 +2320,7 @@ impl App {
         );
         let scanned = i18n::fmt_int(audit.scanned as i64);
         if audit.issues.is_empty() && !audit.truncated {
-            self.tab().status =
-                i18n::tf("name_audit.clean", &[("count", &scanned)]);
+            self.tab().status = i18n::tf("name_audit.clean", &[("count", &scanned)]);
             return;
         }
         // Distinct problem names (one name can carry several
@@ -2424,6 +2532,35 @@ impl App {
             13.0,
             t.text_muted,
         );
+        if let Some(plan) = &self.dup_plan {
+            if !plan.is_empty() {
+                let (line, color) = if self.dup_confirm {
+                    (
+                        i18n::tf(
+                            "dup.confirm",
+                            &[
+                                ("count", &i18n::fmt_int(plan.files_to_remove() as i64)),
+                                ("size", &i18n::fmt_size(plan.reclaimable_bytes())),
+                            ],
+                        ),
+                        t.danger,
+                    )
+                } else {
+                    (
+                        i18n::tf(
+                            "dup.plan_line",
+                            &[
+                                ("rule", &i18n::t(&format!("dup.rule.{}", plan.rule.label()))),
+                                ("count", &i18n::fmt_int(plan.files_to_remove() as i64)),
+                                ("size", &i18n::fmt_size(plan.reclaimable_bytes())),
+                            ],
+                        ),
+                        t.text_muted,
+                    )
+                };
+                text.draw(p, &line, r.left() + 20.0, r.top() + 82.0, 13.0, color);
+            }
+        }
         if groups.is_empty() {
             text.draw(
                 p,
@@ -2462,13 +2599,25 @@ impl App {
             y += 22.0;
             for path in &g.paths {
                 if y > r.top() + 60.0 && y < r.bottom() {
+                    // Keep/trash marker from the cleanup plan so
+                    // the confirmation shows exactly what moves.
+                    let (marker, color) = match &self.dup_plan {
+                        Some(plan) if plan.removes(path) => (i18n::t("dup.marker_trash"), t.danger),
+                        Some(_) => (i18n::t("dup.marker_keep"), t.accent),
+                        None => (String::new(), t.text),
+                    };
+                    let label = if marker.is_empty() {
+                        path.display().to_string()
+                    } else {
+                        format!("{marker}  {}", path.display())
+                    };
                     text.draw(
                         p,
-                        &text.fit(&path.display().to_string(), 12.5, r.width() - 64.0),
+                        &text.fit(&label, 12.5, r.width() - 64.0),
                         r.left() + 40.0,
                         y,
                         12.5,
-                        t.text,
+                        color,
                     );
                 }
                 y += 20.0;
@@ -4363,8 +4512,43 @@ impl App {
             }
         }
         if self.dup_view.is_some() || self.treemap.is_some() {
+            if self.dup_view.is_some() {
+                // Duplicate cleanup plan keys (Leap-9): R or 1-5
+                // pick the keep rule, Enter arms then executes
+                // the confirmation, Esc disarms then closes.
+                // Nothing is trashed on the first Enter.
+                match key {
+                    Key::Escape if self.dup_confirm => {
+                        self.dup_confirm = false;
+                        return Some(false);
+                    }
+                    Key::Char('r') | Key::Char('R') => {
+                        self.dup_rule = self.dup_rule.next();
+                        self.rebuild_dup_plan();
+                        return Some(false);
+                    }
+                    Key::Char(c @ '1'..='5') => {
+                        self.dup_rule = crabby_core::KeepRule::ALL[(c as u8 - b'1') as usize];
+                        self.rebuild_dup_plan();
+                        return Some(false);
+                    }
+                    Key::Enter => {
+                        if self.dup_plan.as_ref().is_some_and(|p| !p.is_empty()) {
+                            if self.dup_confirm {
+                                self.execute_dup_plan();
+                            } else {
+                                self.dup_confirm = true;
+                            }
+                        }
+                        return Some(false);
+                    }
+                    _ => {}
+                }
+            }
             if key == Key::Escape {
                 self.dup_view = None;
+                self.dup_plan = None;
+                self.dup_confirm = false;
                 self.treemap = None;
             }
             return Some(false);

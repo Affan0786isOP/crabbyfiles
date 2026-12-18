@@ -87,5 +87,24 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertIn("UNLISTED b.exe", proc.stdout)
 
 
+    def run_args(self, *args):
+        (self.dir / "SHA256SUMS.txt").write_bytes(self.good().encode())
+        return subprocess.run(
+            ["sh", str(SCRIPT), *args], capture_output=True, text=True)
+
+    def test_extra_argument_refused(self):
+        proc = self.run_args(str(self.dir), "SHA256SUMS.txt", "extra")
+        self.assertEqual(proc.returncode, 2)
+
+    def test_sums_name_traversal_refused(self):
+        for name in ("../SHA256SUMS.txt", "sub/SHA256SUMS.txt", "/etc/passwd", ".."):
+            proc = self.run_args(str(self.dir), name)
+            self.assertEqual(proc.returncode, 2, name)
+
+    def test_explicit_bare_sums_name_passes(self):
+        proc = self.run_args(str(self.dir), "SHA256SUMS.txt")
+        self.assertEqual(proc.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
