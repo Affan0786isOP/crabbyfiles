@@ -39,9 +39,10 @@ use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_calculator::analysis::{
-    breakdown_between, business_days_between, geometric_mean, histogram, linear_regression, loan,
-    median_absolute_deviation, outliers, parse_dataset, percentile, percentile_rank,
-    spearman_correlation, standard_error_mean, summarize, trimmed_mean, z_score, Date,
+    breakdown_between, business_days_between, geometric_mean, harmonic_mean, histogram,
+    linear_regression, loan, median_absolute_deviation, outliers, parse_dataset, percentile,
+    percentile_rank, root_mean_square, shape, spearman_correlation, standard_error_mean, summarize,
+    trimmed_mean, z_score, Date,
 };
 use crabby_calculator::convert::{convert, Base, BitOp, WordSize, CATEGORIES};
 use crabby_calculator::engine::format_number;
@@ -3336,6 +3337,30 @@ fn draw_date_stats_tab(
                     ),
                 ),
                 (
+                    app.lang.tr("stats.skew_kurtosis"),
+                    shape(&values)
+                        .map(|sh| {
+                            format!(
+                                "{} / {}",
+                                format_number((sh.skewness * 1000.0).round() / 1000.0),
+                                format_number((sh.excess_kurtosis * 1000.0).round() / 1000.0)
+                            )
+                        })
+                        .unwrap_or_else(|| "n/a (constant)".into()),
+                ),
+                (
+                    app.lang.tr("stats.harmonic_rms"),
+                    format!(
+                        "{} / {}",
+                        harmonic_mean(&values)
+                            .map(format_number)
+                            .unwrap_or_else(|| "n/a (needs positives)".into()),
+                        root_mean_square(&values)
+                            .map(format_number)
+                            .unwrap_or_else(|| "n/a".into())
+                    ),
+                ),
+                (
                     "Max percentile / z",
                     format!(
                         "{} / {}",
@@ -3351,10 +3376,10 @@ fn draw_date_stats_tab(
             for (label, value) in rows {
                 text.draw(p, label, rx + 18.0, sy, 13.5, pal.muted);
                 text.draw_right(p, &value, rx + col_w - 18.0, sy, 14.5, pal.ink, true);
-                sy += 22.0;
+                sy += 20.0;
                 p.line(
-                    Point::new(rx + 18.0, sy - 6.0),
-                    Point::new(rx + col_w - 18.0, sy - 6.0),
+                    Point::new(rx + 18.0, sy - 5.0),
+                    Point::new(rx + col_w - 18.0, sy - 5.0),
                     1.0,
                     pal.border.with_alpha(110),
                 );

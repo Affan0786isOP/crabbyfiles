@@ -431,6 +431,104 @@ impl AgentApi {
         Ok(value)
     }
 
+    /// Prime factorisation of an exact integer (2..=2^53) as
+    /// sorted (prime, exponent) pairs.
+    pub fn factor(&mut self, n: u64, now: i64) -> Result<Vec<(u64, u32)>, String> {
+        self.read_gate("factor", now)?;
+        let result = if !(2..=9_007_199_254_740_992).contains(&n) {
+            Err("factor needs an integer in 2..=2^53".to_string())
+        } else {
+            crate::engine::prime_factorization(n).ok_or_else(|| "factorisation failed".to_string())
+        };
+        self.log(
+            now,
+            "factor",
+            format!(
+                "{n}: {:?}",
+                result
+                    .as_ref()
+                    .map(|f| f
+                        .iter()
+                        .map(|(p, e)| if *e == 1 {
+                            p.to_string()
+                        } else {
+                            format!("{p}^{e}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" * "))
+                    .unwrap_or_else(|e| e.clone())
+            ),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// One-way ANOVA over groups typed as datasets separated
+    /// by `;` (e.g. `"1,2,3; 4,5,6; 7,8,9"`).
+    pub fn anova(&mut self, text: &str, now: i64) -> Result<crate::analysis::Anova, String> {
+        self.read_gate("anova", now)?;
+        if text.len() > 64 * 1024 {
+            self.log(
+                now,
+                "anova",
+                "refused: input too long".into(),
+                false,
+                "no state changed",
+            );
+            return Err("input too long".into());
+        }
+        let result = (|| {
+            let groups: Vec<Vec<f64>> = text
+                .split(';')
+                .map(|g| parse_dataset(g.trim()))
+                .collect::<Result<_, _>>()?;
+            if groups.len() < 2 {
+                return Err("anova needs at least two groups separated by ';'".to_string());
+            }
+            let refs: Vec<&[f64]> = groups.iter().map(|g| g.as_slice()).collect();
+            crate::analysis::one_way_anova(&refs).ok_or_else(|| {
+                "anova undefined (empty/constant groups or no within-group degrees of freedom)"
+                    .to_string()
+            })
+        })();
+        self.log(
+            now,
+            "anova",
+            match &result {
+                Ok(a) => format!(
+                    "F({},{}) = {} p = {}",
+                    a.df_between, a.df_within, a.f_statistic, a.p_value
+                ),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Roots of a*x^2 + b*x + c = 0, complex pair included.
+    pub fn quadratic(
+        &mut self,
+        a: f64,
+        b: f64,
+        c: f64,
+        now: i64,
+    ) -> Result<crate::analysis::QuadraticRoots, String> {
+        self.read_gate("quadratic", now)?;
+        let result = crate::analysis::quadratic_roots(a, b, c)
+            .ok_or_else(|| "quadratic coefficients must be finite with roots in range".to_string());
+        self.log(
+            now,
+            "quadratic",
+            format!("{a}x^2 + {b}x + {c}: {:?}", result),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -599,6 +697,39 @@ impl AgentApi {
             ActionInfo::new(
                 "programmer",
                 "Bitwise operation within a word size",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "factor",
+                "Prime factorisation of an exact integer",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "anova",
+                "One-way ANOVA over ';'-separated groups",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "quadratic",
+                "Roots of a*x^2 + b*x + c (complex pair included)",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -1007,6 +1138,9 @@ mod tests {
             "graph_integrate",
             "date_diff",
             "programmer",
+            "factor",
+            "anova",
+            "quadratic",
         ] {
             assert!(
                 actions.iter().find(|a| a.name == name).unwrap().allowed,
@@ -1087,5 +1221,31 @@ mod tests {
         assert!(denied.stats("1,2", 1).is_err());
         assert!(denied.graph_roots("x", -1.0, 1.0, 1).is_err());
         assert!(denied.programmer("AND", 1, 1, 8, 1).is_err());
+    }
+
+    #[test]
+    fn factor_anova_quadratic_actions() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert_eq!(api.factor(360, 1).unwrap(), vec![(2, 3), (3, 2), (5, 1)]);
+        assert!(api.factor(1, 2).is_err());
+        assert!(api.factor(u64::MAX, 3).is_err());
+        let a = api.anova("1,2,3; 4,5,6; 7,8,9", 4).unwrap();
+        assert!((a.f_statistic - 27.0).abs() < 1e-9);
+        assert!(api.anova("1,2,3", 5).is_err());
+        assert!(api.anova("1,1; 2,2", 6).is_err());
+        assert!(api.anova(&"1,".repeat(40_000), 7).is_err());
+        assert_eq!(
+            api.quadratic(1.0, -3.0, 2.0, 8).unwrap(),
+            crate::analysis::QuadraticRoots::TwoReal(1.0, 2.0)
+        );
+        assert!(api.quadratic(f64::NAN, 1.0, 1.0, 9).is_err());
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for want in ["factor", "anova", "quadratic"] {
+            assert!(names.contains(&want), "{want} in {names:?}");
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.factor(360, 1).is_err());
+        assert!(denied.anova("1,2; 3,4", 1).is_err());
+        assert!(denied.quadratic(1.0, 0.0, -1.0, 1).is_err());
     }
 }

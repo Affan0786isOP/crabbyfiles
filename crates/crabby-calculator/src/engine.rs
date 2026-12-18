@@ -15,8 +15,11 @@
 //! `ncr`/`npr`/`atan2`/`logb`/`nthroot`/`pow` (exactly two) and
 //! `clamp` (exactly three), `powmod` (exactly three) and
 //! `modinv` (exactly two). Single-argument functions include
-//! number theory (`isprime`/`nextprime`/`prevprime`, exact for
-//! integer arguments in the exactly-representable f64 range)
+//! number theory (`isprime`/`nextprime`/`prevprime`, plus
+//! `totient`/`mobius`/`divcount`/`divsum` by exact Pollard-rho
+//! factorisation, `fib`, and Lehmer `primepi` capped at 1e9;
+//! all exact for integer arguments in the exactly-representable
+//! f64 range, refusing past it rather than rounding)
 //! and
 //! reciprocal trig/hyperbolic (`sec`/`csc`/`cot`, `sech`/`csch`/
 //! `coth`) and their inverses, `log10`, `exp2`, `expm1`, `log1p`,
@@ -599,6 +602,12 @@ pub fn is_function(name: &str) -> bool {
                 | "isprime"
                 | "nextprime"
                 | "prevprime"
+                | "totient"
+                | "mobius"
+                | "divcount"
+                | "divsum"
+                | "fib"
+                | "primepi"
         )
 }
 
@@ -765,6 +774,9 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
         }
         "lgamma" => return lgamma(x),
         "isprime" | "nextprime" | "prevprime" => return prime_function(name, x),
+        "totient" | "mobius" | "divcount" | "divsum" | "fib" | "primepi" => {
+            return number_theory_function(name, x)
+        }
         "deg" => x * 180.0 / std::f64::consts::PI,
         "rad" => x * std::f64::consts::PI / 180.0,
         _ => return Err(CalcError::UnknownName(name.to_string())),
@@ -1205,6 +1217,316 @@ fn modinv(a: f64, modulus: f64) -> Result<f64, CalcError> {
         )));
     }
     Ok(old_s.rem_euclid(modulus as i128) as f64)
+}
+
+/// Trial-division primes for the front of factorisation; past
+/// these, Miller-Rabin + Pollard rho take over.
+const SMALL_PRIMES: [u64; 25] = [
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+];
+
+fn mulmod_u64(a: u64, b: u64, m: u64) -> u64 {
+    ((a as u128 * b as u128) % m as u128) as u64
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// One Pollard-rho (Brent) factor of composite `n`, or `None`
+/// if the bounded search gave up (the caller then refuses
+/// honestly instead of looping forever). Polynomial constants
+/// are tried deterministically (c = 1, 2, ...), so results are
+/// reproducible run to run — no RNG state in the engine.
+fn pollard_rho(n: u64) -> Option<u64> {
+    if n % 2 == 0 {
+        return Some(2);
+    }
+    for c in 1..=64u64 {
+        let f = |v: u64| (mulmod_u64(v, v, n) + c) % n;
+        let (mut y, mut r, mut q) = (2u64, 1u64, 1u64);
+        let (mut x, mut ys) = (0u64, 0u64);
+        let mut g = 1u64;
+        // Brent cycle search; expected O(n^1/4) steps, capped
+        // far past that for the exact-integer range.
+        let mut steps = 0u64;
+        while g == 1 && steps < 4_000_000 {
+            x = y;
+            for _ in 0..r {
+                y = f(y);
+            }
+            let mut k = 0u64;
+            while k < r && g == 1 {
+                ys = y;
+                for _ in 0..128.min(r - k) {
+                    y = f(y);
+                    q = mulmod_u64(q, x.abs_diff(y), n);
+                    steps += 1;
+                }
+                g = gcd_u64(q, n);
+                k += 128;
+            }
+            r = r.saturating_mul(2);
+        }
+        if g == n {
+            // Batch collapsed to n; rewalk singly from ys.
+            g = 1;
+            let mut guard = 0u64;
+            while g == 1 && guard < 4_000_000 {
+                ys = f(ys);
+                g = gcd_u64(x.abs_diff(ys), n);
+                guard += 1;
+            }
+        }
+        if g > 1 && g < n {
+            return Some(g);
+        }
+    }
+    None
+}
+
+fn factor_rec(n: u64, out: &mut Vec<u64>) -> Option<()> {
+    if n == 1 {
+        return Some(());
+    }
+    if is_prime_u64(n) {
+        out.push(n);
+        return Some(());
+    }
+    let d = pollard_rho(n)?;
+    factor_rec(d, out)?;
+    factor_rec(n / d, out)
+}
+
+/// Prime factorisation of `n` as sorted `(prime, exponent)`
+/// pairs. `None` for `n < 2` (0 and 1 have no prime factors;
+/// callers that need a convention state it themselves) or if
+/// the bounded Pollard-rho search ever gave up — within the
+/// exact-integer range that is not expected, and refusing is
+/// honest where a partial factorisation would be a lie.
+pub fn prime_factorization(n: u64) -> Option<Vec<(u64, u32)>> {
+    if n < 2 {
+        return None;
+    }
+    let mut rest = n;
+    let mut flat: Vec<u64> = Vec::new();
+    for p in SMALL_PRIMES {
+        while rest % p == 0 {
+            flat.push(p);
+            rest /= p;
+        }
+        if rest == 1 {
+            break;
+        }
+    }
+    if rest > 1 {
+        factor_rec(rest, &mut flat)?;
+    }
+    flat.sort_unstable();
+    let mut out: Vec<(u64, u32)> = Vec::new();
+    for p in flat {
+        match out.last_mut() {
+            Some((q, e)) if *q == p => *e += 1,
+            _ => out.push((p, 1)),
+        }
+    }
+    Some(out)
+}
+
+/// Largest argument `primepi` accepts. Lehmer counting at
+/// this cap takes well under a second in release builds (a
+/// few seconds in debug); past it the honest answer is
+/// Overflow, not a frozen window.
+pub const MAX_PRIMEPI_N: i64 = 1_000_000_000;
+
+/// pi(n): count of primes <= n, by Lehmer's algorithm.
+/// `None` for n < 0 or n > [`MAX_PRIMEPI_N`].
+pub fn prime_pi(n: i64) -> Option<i64> {
+    if !(0..=MAX_PRIMEPI_N).contains(&n) {
+        return None;
+    }
+    if n < 2 {
+        return Some(0);
+    }
+    let n = n as usize;
+    // Sieve to n^(2/3) (at least sqrt(n)): Lehmer needs pi()
+    // table values and the prime list up to sqrt(n).
+    let lim = ((n as f64).powf(2.0 / 3.0) as usize + 10).max((n as f64).sqrt() as usize + 1);
+    let mut is_composite = vec![false; lim + 1];
+    let mut pi_small = vec![0i64; lim + 1];
+    let mut primes: Vec<i64> = Vec::new();
+    for i in 2..=lim {
+        if !is_composite[i] {
+            primes.push(i as i64);
+            if i <= lim / i {
+                let mut j = i * i;
+                while j <= lim {
+                    is_composite[j] = true;
+                    j += i;
+                }
+            }
+        }
+        pi_small[i] = primes.len() as i64;
+    }
+    pi_small[0] = 0;
+    if lim >= 1 {
+        pi_small[1] = 0;
+    }
+    // phi(x, s): count of integers <= x coprime to the first
+    // s primes. Small-s periodicity (product of first 6 primes
+    // is 30030) keeps the recursion shallow.
+    fn phi(x: i64, s: usize, primes: &[i64]) -> i64 {
+        if s == 0 {
+            return x;
+        }
+        if s <= 6 {
+            const FIRST: [i64; 6] = [2, 3, 5, 7, 11, 13];
+            let period: i64 = FIRST[..s].iter().product();
+            let per_period: i64 = FIRST[..s].iter().map(|p| p - 1).product();
+            let full = x / period;
+            let rem = x % period;
+            let mut count = full * per_period;
+            for v in 1..=rem {
+                if FIRST[..s].iter().all(|p| v % p != 0) {
+                    count += 1;
+                }
+            }
+            return count;
+        }
+        if primes[s - 1] >= x {
+            return 1;
+        }
+        phi(x, s - 1, primes) - phi(x / primes[s - 1], s - 1, primes)
+    }
+    fn lehmer(x: i64, pi_small: &[i64], primes: &[i64]) -> i64 {
+        if x < pi_small.len() as i64 {
+            return pi_small[x as usize];
+        }
+        let a = lehmer((x as f64).powf(0.25) as i64, pi_small, primes) as usize;
+        let b = lehmer((x as f64).sqrt() as i64, pi_small, primes) as usize;
+        let c = lehmer((x as f64).cbrt() as i64, pi_small, primes) as usize;
+        let mut sum = phi(x, a, primes) + ((b + a - 2) * (b - a + 1) / 2) as i64;
+        for i in a..b {
+            let w = x / primes[i];
+            sum -= lehmer(w, pi_small, primes);
+            if i < c {
+                let bi = lehmer((w as f64).sqrt() as i64, pi_small, primes) as usize;
+                for j in i..bi {
+                    sum -= lehmer(w / primes[j], pi_small, primes) - j as i64;
+                }
+            }
+        }
+        sum
+    }
+    Some(lehmer(n as i64, &pi_small, &primes))
+}
+
+/// Number-theory functions of one exact-integer argument:
+/// `totient` (Euler phi), `mobius` (mu: 0 if a squared prime
+/// divides n, else (-1)^k), `divcount` (tau, number of
+/// divisors), `divsum` (sigma, sum of divisors), `fib`
+/// (Fibonacci, exact only while it fits the exact-integer
+/// range), `primepi` (pi(n), capped by [`MAX_PRIMEPI_N`]).
+/// Negative arguments are domain errors except `mobius`,
+/// which follows the usual convention mu(-n) = mu(n) is NOT
+/// standard, so it refuses too — one rule for all six.
+fn number_theory_function(name: &str, x: f64) -> Result<f64, CalcError> {
+    let n = int_arg(name, x)?;
+    match name {
+        "fib" => {
+            if n < 0 {
+                return Err(CalcError::Domain("fib needs a non-negative integer".into()));
+            }
+            // Fast doubling in u128; refuse past the exact
+            // range (fib(79) is the first past 2^53).
+            fn pair(k: u64) -> (u128, u128) {
+                if k == 0 {
+                    return (0, 1);
+                }
+                let (a, b) = pair(k / 2);
+                let c = a * (2 * b - a);
+                let d = a * a + b * b;
+                if k % 2 == 0 {
+                    (c, d)
+                } else {
+                    (d, c + d)
+                }
+            }
+            if n > 90 {
+                return Err(CalcError::Overflow);
+            }
+            let (f, _) = pair(n as u64);
+            if f > MAX_EXACT_INT as u128 {
+                return Err(CalcError::Overflow);
+            }
+            Ok(f as f64)
+        }
+        "primepi" => prime_pi(n).map(|v| v as f64).ok_or_else(|| {
+            if n < 0 {
+                CalcError::Domain("primepi needs a non-negative integer".into())
+            } else {
+                CalcError::Overflow
+            }
+        }),
+        _ => {
+            if n < 1 {
+                return Err(CalcError::Domain(format!(
+                    "{name} needs a positive integer"
+                )));
+            }
+            if n == 1 {
+                // totient(1)=1, mobius(1)=1, divcount(1)=1,
+                // divsum(1)=1 by the empty-product convention.
+                return Ok(1.0);
+            }
+            let factors = prime_factorization(n as u64).ok_or(CalcError::Overflow)?;
+            let value: i128 = match name {
+                "totient" => {
+                    let mut acc = n as i128;
+                    for (p, _) in &factors {
+                        acc = acc / *p as i128 * (*p as i128 - 1);
+                    }
+                    acc
+                }
+                "mobius" => {
+                    if factors.iter().any(|(_, e)| *e > 1) {
+                        0
+                    } else if factors.len() % 2 == 0 {
+                        1
+                    } else {
+                        -1
+                    }
+                }
+                "divcount" => factors.iter().map(|(_, e)| *e as i128 + 1).product(),
+                // divsum: product of (p^(e+1)-1)/(p-1), exact
+                // in i128; the true sigma can pass 2^53 for
+                // highly abundant n near the cap, which is
+                // Overflow rather than a rounded answer.
+                _ => {
+                    let mut acc: i128 = 1;
+                    for (p, e) in &factors {
+                        let mut term: i128 = 1;
+                        let mut pow: i128 = 1;
+                        for _ in 0..*e {
+                            pow *= *p as i128;
+                            term += pow;
+                        }
+                        acc *= term;
+                    }
+                    acc
+                }
+            };
+            if value > MAX_EXACT_INT as i128 {
+                return Err(CalcError::Overflow);
+            }
+            Ok(value as f64)
+        }
+    }
 }
 
 /// Error function, Abramowitz-Stegun 7.1.26
@@ -1926,5 +2248,70 @@ mod tests {
         assert!(evaluate("modinv(6, 9)", AngleMode::Deg).is_err());
         assert!(evaluate("modinv(3, -7)", AngleMode::Deg).is_err());
         assert!(is_function("isprime") && is_multi_arg_function("powmod"));
+    }
+
+    #[test]
+    fn factorisation_and_number_theory() {
+        assert_eq!(prime_factorization(1), None);
+        assert_eq!(prime_factorization(0), None);
+        assert_eq!(prime_factorization(360), Some(vec![(2, 3), (3, 2), (5, 1)]));
+        assert_eq!(prime_factorization(97), Some(vec![(97, 1)]));
+        // Product of two ~1e6 primes: Pollard rho, not trial
+        // division to sqrt.
+        assert_eq!(
+            prime_factorization(999_983 * 999_979),
+            Some(vec![(999_979, 1), (999_983, 1)])
+        );
+        // Semiprime near the exact-integer cap.
+        let big = 999_999_937u64 * 1_000_003; // both prime
+        assert_eq!(
+            prime_factorization(big),
+            Some(vec![(1_000_003, 1), (999_999_937, 1)])
+        );
+        assert_eq!(ev("totient(1)"), 1.0);
+        assert_eq!(ev("totient(36)"), 12.0);
+        assert_eq!(ev("totient(97)"), 96.0);
+        assert_eq!(ev("mobius(1)"), 1.0);
+        assert_eq!(ev("mobius(30)"), -1.0); // 2*3*5, three primes
+        assert_eq!(ev("mobius(6)"), 1.0);
+        assert_eq!(ev("mobius(12)"), 0.0); // squared prime divides
+        assert_eq!(ev("divcount(360)"), 24.0);
+        assert_eq!(ev("divcount(1)"), 1.0);
+        assert_eq!(ev("divsum(28)"), 56.0); // perfect number
+        assert_eq!(ev("divsum(1)"), 1.0);
+        // Hostile arguments refuse, never panic or round.
+        for bad in [
+            "totient(0)",
+            "totient(-5)",
+            "mobius(2.5)",
+            "divcount(9007199254740994)",
+            "divsum(0)",
+        ] {
+            assert!(evaluate(bad, AngleMode::Deg).is_err(), "{bad}");
+        }
+        assert!(is_function("totient") && is_function("primepi"));
+    }
+
+    #[test]
+    fn fib_and_primepi() {
+        assert_eq!(ev("fib(0)"), 0.0);
+        assert_eq!(ev("fib(1)"), 1.0);
+        assert_eq!(ev("fib(10)"), 55.0);
+        assert_eq!(ev("fib(78)"), 8_944_394_323_791_464.0);
+        // fib(79) passes 2^53: Overflow, not a rounded value.
+        assert!(evaluate("fib(79)", AngleMode::Deg).is_err());
+        assert!(evaluate("fib(-1)", AngleMode::Deg).is_err());
+        assert!(evaluate("fib(1e9)", AngleMode::Deg).is_err());
+        assert_eq!(ev("primepi(0)"), 0.0);
+        assert_eq!(ev("primepi(1)"), 0.0);
+        assert_eq!(ev("primepi(2)"), 1.0);
+        assert_eq!(ev("primepi(100)"), 25.0);
+        assert_eq!(ev("primepi(1000)"), 168.0);
+        assert_eq!(prime_pi(1_000_000), Some(78_498));
+        assert_eq!(prime_pi(100_000_000), Some(5_761_455));
+        assert_eq!(prime_pi(-1), None);
+        assert_eq!(prime_pi(MAX_PRIMEPI_N + 1), None);
+        assert!(evaluate("primepi(-3)", AngleMode::Deg).is_err());
+        assert!(evaluate("primepi(2.5)", AngleMode::Deg).is_err());
     }
 }

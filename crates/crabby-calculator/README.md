@@ -95,6 +95,14 @@ right; click an entry to reuse its result.
   M+/M- reports out-of-range and keeps the old register.
   Paste translates calculator glyphs (`× ÷ − π √`, fullwidth
   digits/operators) instead of dropping them.
+- Number theory by typing/paste: `isprime`/`nextprime`/
+  `prevprime`, `totient`/`mobius`/`divcount`/`divsum` (exact
+  Pollard-rho factorisation), `fib` (exact to fib(78), then
+  overflow rather than a rounded value), `primepi` (Lehmer
+  prime counting, capped at 1e9 so it cannot freeze the
+  window), `powmod`/`modinv`. All refuse non-integer or
+  past-exact-range arguments instead of answering about a
+  rounded neighbour.
 - Units: Length (incl. parsec/nanometre), Mass (incl. long
   ton/grain), Temperature (affine, incl. Rankine; the library
   also converts temperature *differences* scale-only), Area,
@@ -144,10 +152,15 @@ right; click an entry to reuse its result.
   and dataset statistics (mean, median, mode, quartiles,
   population/sample stdev, P10/P90/P99 percentiles, 10%
   trimmed mean, median absolute deviation, standard error of
-  the mean, Spearman rank correlation vs index; the analysis
-  library also has weighted mean, skewness/kurtosis,
-  covariance, histogram, Tukey outliers incl. zero-IQR,
-  normal PDF/CDF/inverse and binomial/Poisson helpers).
+  the mean, Spearman rank correlation vs index, skewness /
+  excess kurtosis, harmonic mean and root mean square; the
+  analysis library also has weighted mean, covariance,
+  histogram, Tukey outliers incl. zero-IQR, normal
+  PDF/CDF/inverse, binomial/Poisson/geometric/
+  negative-binomial/hypergeometric/exponential/lognormal/
+  Weibull helpers, Student-t/chi-square/F inference, one-way
+  ANOVA, and a cancellation-safe quadratic solver that
+  reports complex roots as a conjugate pair).
   Regression correlation is `n/a (constant)` for constant
   data, never a fake 0.
 - Input honesty: paste and assistive-tech text setting are
@@ -250,7 +263,9 @@ right; click an entry to reuse its result.
   future store version is refused by name.
 - `agent` — semantic facade: `evaluate` / `convert` /
   `convert_typed` / `stats` / `graph_roots` /
-  `graph_integrate` / `date_diff` / `programmer` /
+  `graph_integrate` / `date_diff` / `programmer` / `factor`
+  (prime factorisation) / `anova` (`;`-separated groups) /
+  `quadratic` /
   `history` / `memory` / `health` (counts/caps/flags,
   no content) reads, `clear_history` / `set_memory`
   control behind permissions + confirmation, bounded audit

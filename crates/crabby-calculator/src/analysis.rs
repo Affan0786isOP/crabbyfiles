@@ -1734,6 +1734,392 @@ pub fn chi_square_goodness_of_fit(observed: &[f64], expected: &[f64]) -> Option<
     Some((statistic, df, p.clamp(0.0, 1.0)))
 }
 
+// ---------- more distributions, ANOVA, quadratic ----------
+//
+// Geometric / negative-binomial / hypergeometric (discrete)
+// and exponential / lognormal / Weibull (continuous), plus
+// the F distribution and one-way ANOVA on top of the same
+// regularised incomplete beta the t/chi-square code uses.
+// Every helper validates its parameters and returns `None`
+// for nonsense instead of a NaN probability; discrete CDFs
+// walk a PMF recurrence with a bounded step count.
+
+/// Largest count argument the discrete helpers below accept
+/// (same bound as the binomial helpers, same reason).
+pub const MAX_DISTRIBUTION_N: u32 = 100_000;
+
+fn valid_probability(p: f64) -> bool {
+    (0.0..=1.0).contains(&p)
+}
+
+/// Geometric PMF: probability the first success is on trial
+/// `k` (k >= 1) with per-trial success probability `p`.
+pub fn geometric_pmf(k: u32, p: f64) -> Option<f64> {
+    if k == 0 || k > MAX_DISTRIBUTION_N || !valid_probability(p) {
+        return None;
+    }
+    if p == 0.0 {
+        return Some(0.0);
+    }
+    if p == 1.0 {
+        return Some(if k == 1 { 1.0 } else { 0.0 });
+    }
+    Some(
+        (p.ln() + (k - 1) as f64 * (1.0 - p).ln())
+            .exp()
+            .clamp(0.0, 1.0),
+    )
+}
+
+/// Geometric CDF: probability the first success is on or
+/// before trial `k`. Closed form `1 - (1-p)^k`, computed via
+/// expm1/log1p so tiny p does not cancel to zero.
+pub fn geometric_cdf(k: u32, p: f64) -> Option<f64> {
+    if k > MAX_DISTRIBUTION_N || !valid_probability(p) {
+        return None;
+    }
+    if k == 0 || p == 0.0 {
+        return Some(0.0);
+    }
+    if p == 1.0 {
+        return Some(1.0);
+    }
+    Some((-((k as f64) * (-p).ln_1p()).exp_m1()).clamp(0.0, 1.0))
+}
+
+/// Negative-binomial PMF: probability of exactly `k` failures
+/// before the `r`-th success (r >= 1), per-trial success `p`.
+/// Log-space coefficient, like the binomial PMF.
+pub fn negative_binomial_pmf(k: u32, r: u32, p: f64) -> Option<f64> {
+    if r == 0 || r > MAX_DISTRIBUTION_N || k > MAX_DISTRIBUTION_N || !valid_probability(p) {
+        return None;
+    }
+    if p == 0.0 {
+        return Some(0.0);
+    }
+    if p == 1.0 {
+        return Some(if k == 0 { 1.0 } else { 0.0 });
+    }
+    let ln_coeff = ln_gamma((k + r) as f64)? - ln_gamma(r as f64)? - ln_gamma((k + 1) as f64)?;
+    Some(
+        (ln_coeff + r as f64 * p.ln() + k as f64 * (1.0 - p).ln())
+            .exp()
+            .clamp(0.0, 1.0),
+    )
+}
+
+/// Negative-binomial CDF: at most `k` failures before the
+/// `r`-th success, via the regularised incomplete beta
+/// identity P(X <= k) = I_p(r, k + 1).
+pub fn negative_binomial_cdf(k: u32, r: u32, p: f64) -> Option<f64> {
+    if r == 0 || r > MAX_DISTRIBUTION_N || k > MAX_DISTRIBUTION_N || !valid_probability(p) {
+        return None;
+    }
+    if p == 0.0 {
+        return Some(0.0);
+    }
+    if p == 1.0 {
+        return Some(1.0);
+    }
+    regularized_beta(p, r as f64, (k + 1) as f64)
+}
+
+fn ln_choose(n: u32, k: u32) -> Option<f64> {
+    if k > n {
+        return None;
+    }
+    Some(ln_gamma((n + 1) as f64)? - ln_gamma((k + 1) as f64)? - ln_gamma((n - k + 1) as f64)?)
+}
+
+/// Hypergeometric PMF: drawing `draws` items without
+/// replacement from a population of `population` containing
+/// `successes` marked items, probability of exactly `k`
+/// marked items in the draw. `k` outside the attainable
+/// range is probability 0; impossible parameters are `None`.
+pub fn hypergeometric_pmf(k: u32, population: u32, successes: u32, draws: u32) -> Option<f64> {
+    if population > MAX_DISTRIBUTION_N || successes > population || draws > population {
+        return None;
+    }
+    let lo = draws.saturating_sub(population - successes);
+    let hi = draws.min(successes);
+    if k < lo || k > hi {
+        return Some(0.0);
+    }
+    let ln = ln_choose(successes, k)? + ln_choose(population - successes, draws - k)?
+        - ln_choose(population, draws)?;
+    Some(ln.exp().clamp(0.0, 1.0))
+}
+
+/// Hypergeometric CDF: at most `k` marked items, summed from
+/// the nearer tail by PMF recurrence (bounded steps).
+pub fn hypergeometric_cdf(k: u32, population: u32, successes: u32, draws: u32) -> Option<f64> {
+    if population > MAX_DISTRIBUTION_N || successes > population || draws > population {
+        return None;
+    }
+    let lo = draws.saturating_sub(population - successes);
+    let hi = draws.min(successes);
+    if k < lo {
+        return Some(0.0);
+    }
+    if k >= hi {
+        return Some(1.0);
+    }
+    // Recurrence P(X = i+1) / P(X = i) =
+    // ((successes - i)(draws - i)) / ((i + 1)(population - successes - draws + i + 1)).
+    let ratio = |i: u32| -> f64 {
+        // Denominator term in i64: population - successes -
+        // draws is negative when lo > 0, before i compensates.
+        let denom_tail = population as i64 - successes as i64 - draws as i64 + i as i64 + 1;
+        ((successes - i) as f64 * (draws - i) as f64) / ((i + 1) as f64 * denom_tail as f64)
+    };
+    if k - lo <= hi - k {
+        let mut term = hypergeometric_pmf(lo, population, successes, draws)?;
+        let mut total = term;
+        for i in lo..k {
+            term *= ratio(i);
+            total += term;
+        }
+        Some(total.clamp(0.0, 1.0))
+    } else {
+        let mut term = hypergeometric_pmf(k + 1, population, successes, draws)?;
+        let mut tail = term;
+        for i in (k + 1)..hi {
+            term *= ratio(i);
+            tail += term;
+        }
+        Some((1.0 - tail).clamp(0.0, 1.0))
+    }
+}
+
+/// Exponential CDF with rate `lambda` > 0: P(X <= x) for
+/// x >= 0 (0 below). Via expm1 so small lambda*x is accurate.
+pub fn exponential_cdf(x: f64, lambda: f64) -> Option<f64> {
+    if !x.is_finite() || !lambda.is_finite() || lambda <= 0.0 {
+        return None;
+    }
+    if x <= 0.0 {
+        return Some(0.0);
+    }
+    Some((-(-lambda * x).exp_m1()).clamp(0.0, 1.0))
+}
+
+/// Lognormal CDF: ln X ~ Normal(mu, sigma), sigma > 0.
+/// P(X <= x) is 0 for x <= 0. Uses the same labelled
+/// erf approximation as [`normal_cdf`].
+pub fn lognormal_cdf(x: f64, mu: f64, sigma: f64) -> Option<f64> {
+    if !x.is_finite() || !mu.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
+        return None;
+    }
+    if x <= 0.0 {
+        return Some(0.0);
+    }
+    Some(normal_cdf((x.ln() - mu) / sigma))
+}
+
+/// Weibull CDF with shape `k` > 0 and scale `lambda` > 0:
+/// P(X <= x) = 1 - exp(-(x/lambda)^k) for x >= 0.
+pub fn weibull_cdf(x: f64, shape: f64, scale: f64) -> Option<f64> {
+    if !x.is_finite() || !shape.is_finite() || !scale.is_finite() || shape <= 0.0 || scale <= 0.0 {
+        return None;
+    }
+    if x <= 0.0 {
+        return Some(0.0);
+    }
+    let t = (x / scale).powf(shape);
+    if !t.is_finite() {
+        return Some(1.0);
+    }
+    Some((-(-t).exp_m1()).clamp(0.0, 1.0))
+}
+
+/// F-distribution CDF P(F <= f) with `d1`/`d2` degrees of
+/// freedom (both > 0), via the regularised incomplete beta.
+pub fn f_cdf(f: f64, d1: f64, d2: f64) -> Option<f64> {
+    if !f.is_finite() || !d1.is_finite() || !d2.is_finite() || d1 <= 0.0 || d2 <= 0.0 {
+        return None;
+    }
+    if f <= 0.0 {
+        return Some(0.0);
+    }
+    let x = (d1 * f) / (d1 * f + d2);
+    regularized_beta(x, d1 / 2.0, d2 / 2.0)
+}
+
+/// One-way ANOVA result: F statistic, degrees of freedom
+/// (between, within), and the upper-tail p-value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anova {
+    pub f_statistic: f64,
+    pub df_between: f64,
+    pub df_within: f64,
+    pub p_value: f64,
+    /// Eta-squared: share of total variance between groups.
+    pub eta_squared: f64,
+}
+
+/// One-way analysis of variance over two or more groups.
+/// `None` for fewer than two groups, any empty/non-finite
+/// group, no within-group degrees of freedom (every group a
+/// singleton), or zero within-group variance (F would be
+/// infinite or 0/0; neither is reported as a number). Sums of
+/// squares are computed on mean-centred, scale-normalised
+/// values so huge/tiny data does not overflow the squares.
+pub fn one_way_anova(groups: &[&[f64]]) -> Option<Anova> {
+    if groups.len() < 2 || groups.len() > 10_000 {
+        return None;
+    }
+    let total_n: usize = groups.iter().map(|g| g.len()).sum();
+    if total_n > MAX_ANALYSIS_VALUES
+        || groups
+            .iter()
+            .any(|g| g.is_empty() || g.iter().any(|v| !v.is_finite()))
+        || total_n <= groups.len()
+    {
+        return None;
+    }
+    let summaries: Vec<Summary> = groups.iter().map(|g| summarize(g)).collect::<Option<_>>()?;
+    // Grand mean as a count-weighted mean of group means,
+    // divided first so the weighting cannot overflow.
+    let grand: f64 = summaries
+        .iter()
+        .map(|s| s.mean * (s.count as f64 / total_n as f64))
+        .sum();
+    if !grand.is_finite() {
+        return None;
+    }
+    // Scale by the largest deviation so squares stay in range;
+    // F and eta-squared are scale-invariant.
+    let scale = groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .map(|v| (v - grand).abs())
+        .fold(0.0f64, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return None;
+    }
+    let mut ss_between = 0.0f64;
+    let mut ss_within = 0.0f64;
+    for (g, s) in groups.iter().zip(summaries.iter()) {
+        let dm = (s.mean - grand) / scale;
+        ss_between += s.count as f64 * dm * dm;
+        for v in *g {
+            let d = (v - s.mean) / scale;
+            ss_within += d * d;
+        }
+    }
+    if ss_within == 0.0 || !ss_between.is_finite() || !ss_within.is_finite() {
+        return None;
+    }
+    let df_between = (groups.len() - 1) as f64;
+    let df_within = (total_n - groups.len()) as f64;
+    let f_statistic = (ss_between / df_between) / (ss_within / df_within);
+    if !f_statistic.is_finite() {
+        return None;
+    }
+    let p = 1.0 - f_cdf(f_statistic, df_between, df_within)?;
+    Some(Anova {
+        f_statistic,
+        df_between,
+        df_within,
+        p_value: p.clamp(0.0, 1.0),
+        eta_squared: ss_between / (ss_between + ss_within),
+    })
+}
+
+/// Roots of a*x^2 + b*x + c = 0, honestly typed: complex
+/// roots are reported as a conjugate pair, never as NaN, and
+/// the degenerate linear/constant cases are distinct.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum QuadraticRoots {
+    /// Two distinct real roots, ascending.
+    TwoReal(f64, f64),
+    /// One repeated real root (discriminant exactly 0).
+    Double(f64),
+    /// Complex conjugate pair re +/- im*i, im > 0.
+    Complex { re: f64, im: f64 },
+    /// a == 0, b != 0: the single linear root -c/b.
+    Linear(f64),
+    /// a == b == 0, c != 0: no solution.
+    NoSolution,
+    /// a == b == c == 0: every x solves it.
+    Identity,
+}
+
+/// Solve a quadratic with the cancellation-safe form
+/// (q = -(b + sign(b)*sqrt(disc))/2, roots q/a and c/q), so
+/// the small root of e.g. x^2 + 1e8 x + 1 survives. `None`
+/// for non-finite coefficients or roots past f64 range.
+pub fn quadratic_roots(a: f64, b: f64, c: f64) -> Option<QuadraticRoots> {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+        return None;
+    }
+    if a == 0.0 {
+        if b == 0.0 {
+            return Some(if c == 0.0 {
+                QuadraticRoots::Identity
+            } else {
+                QuadraticRoots::NoSolution
+            });
+        }
+        let r = -c / b;
+        return r.is_finite().then_some(QuadraticRoots::Linear(r));
+    }
+    // Scale coefficients only when b*b / 4ac could overflow
+    // or underflow: the roots are unchanged by a common
+    // factor, but unconditional scaling would round exact
+    // textbook cases (x^2 - 3x + 2) off their exact roots.
+    let scale = a.abs().max(b.abs()).max(c.abs());
+    let (a, b, c) = if scale > 1e100 || scale < 1e-100 {
+        (a / scale, b / scale, c / scale)
+    } else {
+        (a, b, c)
+    };
+    let disc = b * b - 4.0 * a * c;
+    if disc > 0.0 {
+        let sqrt_disc = disc.sqrt();
+        let q = if b >= 0.0 {
+            -0.5 * (b + sqrt_disc)
+        } else {
+            -0.5 * (b - sqrt_disc)
+        };
+        let (r1, r2) = (q / a, c / q);
+        if !r1.is_finite() || !r2.is_finite() {
+            return None;
+        }
+        Some(QuadraticRoots::TwoReal(r1.min(r2), r1.max(r2)))
+    } else if disc == 0.0 {
+        let r = -b / (2.0 * a);
+        r.is_finite().then_some(QuadraticRoots::Double(r))
+    } else {
+        let re = -b / (2.0 * a);
+        let im = (-disc).sqrt() / (2.0 * a.abs());
+        (re.is_finite() && im.is_finite()).then_some(QuadraticRoots::Complex { re, im })
+    }
+}
+
+/// Root mean square of a dataset. Computed on values scaled
+/// by the largest magnitude, so RMS of [1e308, 1e308] is
+/// 1e308, not infinity. `None` for empty/non-finite data.
+pub fn root_mean_square(values: &[f64]) -> Option<f64> {
+    if values.is_empty()
+        || values.len() > MAX_ANALYSIS_VALUES
+        || values.iter().any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    let scale = values.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    if scale == 0.0 {
+        return Some(0.0);
+    }
+    let mean_sq: f64 = values
+        .iter()
+        .map(|v| (v / scale) * (v / scale))
+        .sum::<f64>()
+        / values.len() as f64;
+    let rms = scale * mean_sq.sqrt();
+    rms.is_finite().then_some(rms)
+}
+
 // ---------- rational approximation ----------
 
 /// Continued-fraction terms of `x` (floor form, so negatives
@@ -2457,5 +2843,146 @@ mod hardening_tests {
             Date::from_julian_day_number(d(1582, 10, 15).julian_day_number()),
             d(1582, 10, 15)
         );
+    }
+
+    #[test]
+    fn more_distributions() {
+        let close = |a: Option<f64>, b: f64| {
+            let a = a.unwrap();
+            assert!((a - b).abs() < 1e-9, "{a} != {b}");
+        };
+        // Geometric: first success on trial k.
+        close(geometric_pmf(1, 0.25), 0.25);
+        close(geometric_pmf(3, 0.25), 0.140625);
+        close(geometric_cdf(3, 0.25), 1.0 - 0.75f64.powi(3));
+        close(geometric_cdf(0, 0.25), 0.0);
+        close(geometric_pmf(1, 1.0), 1.0);
+        close(geometric_pmf(2, 0.0), 0.0);
+        assert_eq!(geometric_pmf(0, 0.5), None);
+        assert_eq!(geometric_cdf(3, 1.5), None);
+        assert_eq!(geometric_cdf(u32::MAX, 0.5), None);
+        // Negative binomial: failures before r-th success.
+        close(negative_binomial_pmf(0, 3, 0.5), 0.125);
+        close(negative_binomial_pmf(2, 3, 0.5), 6.0 / 32.0);
+        close(
+            negative_binomial_cdf(2, 3, 0.5),
+            (0..=2)
+                .map(|k| negative_binomial_pmf(k, 3, 0.5).unwrap())
+                .sum(),
+        );
+        assert_eq!(negative_binomial_pmf(0, 0, 0.5), None);
+        // Hypergeometric: 2 aces in 5 cards from 52 (4 aces).
+        // C(4,2)C(48,3)/C(52,5) = 103776/2598960.
+        close(hypergeometric_pmf(2, 52, 4, 5), 103_776.0 / 2_598_960.0);
+        close(hypergeometric_pmf(5, 52, 4, 5), 0.0);
+        let total: f64 = (0..=4)
+            .map(|k| hypergeometric_pmf(k, 52, 4, 5).unwrap())
+            .sum();
+        close(Some(total), 1.0);
+        close(
+            hypergeometric_cdf(1, 52, 4, 5),
+            hypergeometric_pmf(0, 52, 4, 5).unwrap() + hypergeometric_pmf(1, 52, 4, 5).unwrap(),
+        );
+        close(hypergeometric_cdf(4, 52, 4, 5), 1.0);
+        // Forced draws: population 10, 8 marked, draw 5 -> at
+        // least 3 marked (lo > 0 exercises the recurrence).
+        close(hypergeometric_cdf(2, 10, 8, 5), 0.0);
+        let forced: f64 = (3..=5)
+            .map(|k| hypergeometric_pmf(k, 10, 8, 5).unwrap())
+            .sum();
+        close(Some(forced), 1.0);
+        close(
+            hypergeometric_cdf(4, 10, 8, 5),
+            1.0 - hypergeometric_pmf(5, 10, 8, 5).unwrap(),
+        );
+        assert_eq!(hypergeometric_pmf(0, 10, 11, 5), None);
+        assert_eq!(hypergeometric_cdf(0, 10, 5, 11), None);
+        // Continuous.
+        close(exponential_cdf(1.0, 1.0), 1.0 - (-1.0f64).exp());
+        close(exponential_cdf(-1.0, 1.0), 0.0);
+        assert_eq!(exponential_cdf(1.0, 0.0), None);
+        close(lognormal_cdf(1.0, 0.0, 1.0), 0.5);
+        close(lognormal_cdf(0.0, 0.0, 1.0), 0.0);
+        assert_eq!(lognormal_cdf(1.0, 0.0, -1.0), None);
+        close(weibull_cdf(1.0, 1.0, 1.0), 1.0 - (-1.0f64).exp());
+        close(weibull_cdf(2.0, 2.0, 2.0), 1.0 - (-1.0f64).exp());
+        assert_eq!(weibull_cdf(1.0, 0.0, 1.0), None);
+        // F distribution: median of F(1,1) is 1; F(2,10) 95th
+        // percentile is about 4.1028.
+        close(f_cdf(1.0, 1.0, 1.0), 0.5);
+        let p95 = f_cdf(4.1028, 2.0, 10.0).unwrap();
+        assert!((p95 - 0.95).abs() < 1e-3, "{p95}");
+        close(f_cdf(0.0, 2.0, 10.0), 0.0);
+        assert_eq!(f_cdf(1.0, 0.0, 10.0), None);
+        assert_eq!(f_cdf(f64::NAN, 2.0, 10.0), None);
+    }
+
+    #[test]
+    fn anova_and_quadratic_and_rms() {
+        // Textbook groups with clearly different means.
+        let a = one_way_anova(&[&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0], &[7.0, 8.0, 9.0]]).unwrap();
+        assert!((a.f_statistic - 27.0).abs() < 1e-9, "{}", a.f_statistic);
+        assert_eq!((a.df_between, a.df_within), (2.0, 6.0));
+        assert!(a.p_value < 0.01, "{}", a.p_value);
+        assert!((a.eta_squared - 0.9).abs() < 1e-9);
+        // Identical groups: F = 0, p = 1.
+        let same = one_way_anova(&[&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0]]).unwrap();
+        assert!(same.f_statistic.abs() < 1e-12 && same.p_value > 0.99);
+        // Huge scale does not overflow the squares.
+        let huge = one_way_anova(&[&[1e300, 2e300], &[3e300, 4e300]]).unwrap();
+        assert!(huge.f_statistic.is_finite());
+        assert_eq!(one_way_anova(&[&[1.0, 2.0]]), None);
+        assert_eq!(one_way_anova(&[&[1.0], &[2.0]]), None); // no within df
+        assert_eq!(one_way_anova(&[&[1.0, 1.0], &[2.0, 2.0]]), None); // zero within var
+        assert_eq!(one_way_anova(&[&[1.0, f64::NAN], &[2.0, 3.0]]), None);
+        assert_eq!(one_way_anova(&[&[], &[2.0, 3.0]]), None);
+
+        assert_eq!(
+            quadratic_roots(1.0, -3.0, 2.0),
+            Some(QuadraticRoots::TwoReal(1.0, 2.0))
+        );
+        assert_eq!(
+            quadratic_roots(1.0, 2.0, 1.0),
+            Some(QuadraticRoots::Double(-1.0))
+        );
+        assert_eq!(
+            quadratic_roots(1.0, 0.0, 1.0),
+            Some(QuadraticRoots::Complex { re: 0.0, im: 1.0 })
+        );
+        assert_eq!(
+            quadratic_roots(0.0, 2.0, -4.0),
+            Some(QuadraticRoots::Linear(2.0))
+        );
+        assert_eq!(
+            quadratic_roots(0.0, 0.0, 5.0),
+            Some(QuadraticRoots::NoSolution)
+        );
+        assert_eq!(
+            quadratic_roots(0.0, 0.0, 0.0),
+            Some(QuadraticRoots::Identity)
+        );
+        // Cancellation-safe small root: x^2 + 1e8x + 1.
+        match quadratic_roots(1.0, 1e8, 1.0) {
+            Some(QuadraticRoots::TwoReal(lo, hi)) => {
+                assert!((lo + 1e8).abs() < 1e-6, "{lo}");
+                assert!((hi + 1e-8).abs() < 1e-16, "{hi}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Huge coefficients scale instead of overflowing
+        // (roots then carry ordinary f64 rounding).
+        match quadratic_roots(1e300, -3e300, 2e300) {
+            Some(QuadraticRoots::TwoReal(lo, hi)) => {
+                assert!((lo - 1.0).abs() < 1e-12 && (hi - 2.0).abs() < 1e-12);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(quadratic_roots(f64::INFINITY, 1.0, 1.0), None);
+
+        assert_eq!(root_mean_square(&[3.0, 4.0]), Some((12.5f64).sqrt()));
+        assert_eq!(root_mean_square(&[1e308, 1e308]), Some(1e308));
+        assert_eq!(root_mean_square(&[0.0, 0.0]), Some(0.0));
+        assert_eq!(root_mean_square(&[]), None);
+        assert_eq!(root_mean_square(&[f64::NAN]), None);
     }
 }
