@@ -2,7 +2,11 @@
 
 Month/week/day/agenda/year views, recurrence with exceptions,
 reminders, ICS import/export (events, tasks, journal,
-free/busy), CalDAV protocol and sync planning, scheduling
+free/busy), CalDAV protocol and sync (auth negotiation:
+Auto/Basic/Digest RFC 7616/Bearer RFC 6750 in
+`src/dav_auth.rs`, plus RFC 6764 `/.well-known/caldav`
+discovery; mock/loopback-tested, no live provider proof yet),
+scheduling
 assistant, availability and conflict planning, sharing/RSVP,
 and a semantic agent facade. Pure Rust; the binary renders
 with the Crabby UI engine.
