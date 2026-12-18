@@ -305,6 +305,7 @@ pub fn classify(facts: &[BlockFacts], mounts: &[Mount]) -> Vec<ProbedDisk> {
                     } else {
                         f.model.trim().to_string()
                     },
+                    serial: None,
                     size_gib,
                     removable: f.removable,
                     is_boot_medium: boot_disks.contains(&f.name),

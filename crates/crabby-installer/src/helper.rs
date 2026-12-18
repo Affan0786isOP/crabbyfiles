@@ -228,6 +228,19 @@ pub(crate) fn valid_bootloader(label: &str) -> bool {
 
 /// `^/dev/[A-Za-z0-9._-]+$`: one plain device node, no path
 /// traversal, no trailing dot/space, basename not `.`/`..`.
+/// Probe-normalised serial/WWN form (see `probe`): printable
+/// ASCII, trimmed, internal whitespace collapsed to single
+/// spaces, at most 64 characters. Empty means "probe exposed
+/// none" and is handled by the caller, not here.
+pub(crate) fn valid_disk_serial(serial: &str) -> bool {
+    !serial.is_empty()
+        && serial.len() <= 64
+        && serial.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        && !serial.starts_with(' ')
+        && !serial.ends_with(' ')
+        && !serial.contains("  ")
+}
+
 pub(crate) fn valid_disk_device(device: &str) -> bool {
     let Some(base) = device.strip_prefix("/dev/") else {
         return false;
@@ -346,6 +359,8 @@ pub struct ParsedManifest {
     pub mode: String,
     pub disk_device: String,
     pub disk_model: String,
+    /// Sealed target serial/WWN; empty = probe exposed none.
+    pub disk_serial: String,
     pub disk_size_gib: u32,
     pub disk_removable: bool,
     pub disk_is_boot_medium: bool,
@@ -541,6 +556,7 @@ const SCALAR_KEYS: &[&str] = &[
     "mode",
     "disk_device",
     "disk_model",
+    "disk_serial",
     "disk_size_gib",
     "disk_removable",
     "disk_is_boot_medium",
@@ -735,6 +751,26 @@ pub fn parse_manifest(text: &str) -> Result<ParsedManifest, Vec<Refusal>> {
             "disk_model must be at most 128 characters with no control characters".into(),
         );
     }
+    // disk_serial is the one text field that may legitimately
+    // be empty (probe exposed no serial/WWN); it must still be
+    // present and a well-formed JSON string.
+    let disk_serial = match get("disk_serial").and_then(unquote_json_str) {
+        Some(v) => v,
+        None => {
+            refusals.push(refusal(
+                "manifest-malformed-field",
+                "disk_serial must be a JSON string (empty when unprobed)".into(),
+            ));
+            String::new()
+        }
+    };
+    if !disk_serial.is_empty() && !valid_disk_serial(&disk_serial) {
+        bad!(
+            "manifest-disk-serial",
+            "disk_serial must be the probe-normalised form: 1-64 printable ASCII              characters, no leading/trailing or repeated spaces"
+                .into(),
+        );
+    }
     let locale = text_field("locale", &mut refusals);
     if !locale.is_empty() && !valid_locale(&locale) {
         bad!(
@@ -791,6 +827,7 @@ pub fn parse_manifest(text: &str) -> Result<ParsedManifest, Vec<Refusal>> {
         mode,
         disk_device,
         disk_model,
+        disk_serial,
         disk_size_gib,
         disk_removable: bool_field("disk_removable", &mut refusals),
         disk_is_boot_medium: bool_field("disk_is_boot_medium", &mut refusals),
@@ -1839,6 +1876,7 @@ mod tests {
             disk: Disk {
                 device: m.disk_device.clone(),
                 model: m.disk_model.clone(),
+                serial: if m.disk_serial.is_empty() { None } else { Some(m.disk_serial.clone()) },
                 size_gib: m.disk_size_gib,
                 removable: m.disk_removable,
                 is_boot_medium: false,

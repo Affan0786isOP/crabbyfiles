@@ -46,6 +46,10 @@ pub struct InstallManifest {
     pub mode: PartitionMode,
     pub disk_device: String,
     pub disk_model: String,
+    /// Sealed hardware serial/WWN of the target, empty when the
+    /// probe exposed none. The helper binds its re-probe to
+    /// this value; see `helper::validate_request`.
+    pub disk_serial: String,
     pub disk_size_gib: u32,
     pub disk_removable: bool,
     pub disk_is_boot_medium: bool,
@@ -203,6 +207,7 @@ pub fn build_manifest(state: &InstallerState) -> Result<InstallManifest, Vec<Str
         mode: state.mode,
         disk_device: disk.device.clone(),
         disk_model: disk.model.clone(),
+        disk_serial: disk.serial.clone().unwrap_or_default(),
         disk_size_gib: disk.size_gib,
         disk_removable: disk.removable,
         disk_is_boot_medium: disk.is_boot_medium,
@@ -247,6 +252,7 @@ impl InstallManifest {
         kv("mode", self.mode_slug().into());
         kv("disk_device", json_str(&self.disk_device));
         kv("disk_model", json_str(&self.disk_model));
+        kv("disk_serial", json_str(&self.disk_serial));
         kv("disk_size_gib", self.disk_size_gib.to_string());
         kv("disk_removable", self.disk_removable.to_string());
         kv("disk_is_boot_medium", self.disk_is_boot_medium.to_string());

@@ -115,6 +115,13 @@ pub struct ExistingPartition {
 pub struct Disk {
     pub device: String,
     pub model: String,
+    /// Hardware serial / WWN from sysfs (`device/serial`, else
+    /// `device/wwid`), normalised by the probe. `None` when the
+    /// device exposes neither (demo data, some virtual disks):
+    /// identity then rests on path+model+size+removable only,
+    /// and the helper refuses a sealed plan that omits a serial
+    /// its own probe can see. Never invented.
+    pub serial: Option<String>,
     pub size_gib: u32,
     pub removable: bool,
     /// The live system booted from this device: installing onto
@@ -135,6 +142,7 @@ pub fn demo_disks() -> Vec<Disk> {
         Disk {
             device: "/dev/nvme0n1".into(),
             model: "Demo NVMe SSD".into(),
+            serial: None,
             size_gib: 512,
             removable: false,
             is_boot_medium: false,
@@ -166,6 +174,7 @@ pub fn demo_disks() -> Vec<Disk> {
         Disk {
             device: "/dev/sda".into(),
             model: "Demo SATA SSD".into(),
+            serial: None,
             size_gib: 256,
             removable: false,
             is_boot_medium: false,
@@ -181,6 +190,7 @@ pub fn demo_disks() -> Vec<Disk> {
         Disk {
             device: "/dev/sdb".into(),
             model: "Demo USB stick (live medium)".into(),
+            serial: None,
             size_gib: 32,
             removable: true,
             is_boot_medium: true,
