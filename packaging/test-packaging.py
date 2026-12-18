@@ -630,14 +630,32 @@ def test_linux(rows, tmp):
                 ["--uninstall", str(bins / "crabbyfiles")],
                 ["--list-apps", "--uninstall"],
                 ["--uninstall", "--context-menus"],
-                ["--uninstall", f"--bin-dir={bins}"]):
+                ["--uninstall", f"--bin-dir={bins}"],
+                # --help alone only; repeated flags/selections
+                # refuse instead of last-won/union.
+                ["--help", "--uninstall"],
+                ["--uninstall", "--help"],
+                ["--list-apps", "--list-apps"],
+                ["--uninstall", "--uninstall"],
+                ["--context-menus", "--context-menus"],
+                ["--suite", "--suite=all"],
+                ["--suite", "--apps=terminal"],
+                ["--apps=terminal", "--apps=widgets"],
+                [f"--bin-dir={bins}", f"--bin-dir={bins}"],
+                ["--list-apps", "--suite"],
+                ["--list-apps", "--apps=terminal"]):
         proc = run(install + bad, env=env2)
         check(proc.returncode != 0,
               f"linux: rejects {' '.join(bad)}")
 
     # Prefix safety: uninstall rm's under CRABBY_PREFIX, so
     # system/relative prefixes are refused before anything runs.
-    for bad_prefix in ("/", "/usr", "relative/prefix"):
+    for bad_prefix in ("/", "/usr", "relative/prefix",
+                       # System-dir children and spellings that
+                       # would dodge the exact-match check.
+                       "/usr/local", "/etc/crabby", "/usr/",
+                       "//usr/local", "/tmp/../usr/local",
+                       "/tmp/./prefix"):
         bad_env = dict(os.environ, CRABBY_PREFIX=bad_prefix)
         proc = run(install + ["--uninstall"], env=bad_env)
         check(proc.returncode != 0 and
