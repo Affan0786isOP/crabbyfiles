@@ -21,6 +21,8 @@
 
 pub mod agent;
 pub mod analysis;
+pub mod breadcrumbs;
+pub mod column;
 pub mod conflicts;
 pub mod diff;
 pub mod editorconfig;
@@ -28,11 +30,14 @@ pub mod encoding;
 pub mod folding;
 pub mod fuzzy;
 pub mod grapheme;
+pub mod guides;
+pub mod largefile;
 pub mod lsp;
 pub mod marks;
 pub mod multicursor;
 pub mod outline;
 pub mod patch;
+pub mod piecetable;
 pub mod save;
 pub mod session;
 pub mod snippet_regex;
@@ -53,6 +58,11 @@ pub use analysis::{
     convert_line_endings, count_syllables, enclosing_bracket_pair, hygiene_report, rewrap_text,
     BracketReport, DocumentStats, HygieneReport, ReplacePreview, ReplacePreviewEntry,
 };
+pub use breadcrumbs::{
+    breadcrumb_trail, children_of, next_sibling, prev_sibling, siblings_of, sticky_budget,
+    sticky_lines, symbol_range, trail_label, Crumb, StickyLine,
+};
+pub use column::{char_width, BlockRect, ColumnSelection};
 pub use conflicts::{
     conflict_at_line, conflict_report, next_conflict_line, resolve_all_conflicts, resolve_conflict,
     Conflict, ConflictReport, ConflictStyle, MalformedMarker, Resolution,
@@ -65,6 +75,11 @@ pub use editorconfig::{
 pub use encoding::{Decoded, Encoding, LineEnding};
 pub use folding::{compute_folds, FoldKind, FoldRange, FoldState};
 pub use fuzzy::{fuzzy_match, fuzzy_rank, FuzzyMatch};
+pub use guides::{
+    bracket_pairs, indent_guides, whitespace_marks, BracketKind, BracketMark, LineGuides, MarkKind,
+    WhitespaceMark, WhitespaceMode,
+};
+pub use largefile::{index_stats, IndexStats, LargeFilePolicy, LineIndex, LineIndexBuilder};
 pub use lsp::{
     CompletionItem as LspCompletionItem, Diagnostic as LspDiagnostic,
     FormattingOptions as LspFormattingOptions, Hover as LspHover, Location as LspLocation,
@@ -79,6 +94,7 @@ pub use patch::{
     apply_patch, is_safe_relative_path, parse_patch, ApplyOptions, ApplyOutcome, FilePatch, Patch,
     PatchHunk, PatchLine, PatchLineKind, PatchStats,
 };
+pub use piecetable::{PieceTable, TableStats, UndoNodeInfo, UndoTree};
 pub use snippets::{Snippet, TabStop, TabStopSession};
 pub use sorting::{compare_lines, natural_cmp, SortMode};
 pub use spell::{
