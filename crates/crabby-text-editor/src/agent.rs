@@ -43,15 +43,20 @@ use crate::column::ColumnSelection;
 use crate::conflicts::{conflict_report, ConflictReport};
 use crate::diff::{diff_texts, DiffStats};
 use crate::emmet::{expand as expand_emmet, Expansion};
+use crate::encoding_audit::{audit_text, TextEncodingAudit};
+use crate::folding::{compute_folds, fold_report, FoldReport};
 use crate::fuzzy::fuzzy_rank;
 use crate::guides::{indent_guides, whitespace_marks, LineGuides, WhitespaceMark, WhitespaceMode};
 use crate::largefile::{index_stats, IndexStats, LargeFilePolicy};
 use crate::patch::{apply_patch, parse_patch, ApplyOptions};
+use crate::prose::{lint_style, StyleOptions, StyleReport};
 use crate::quickfix::{parse_output as parse_quickfix_output, ParseReport as QuickfixParseReport};
 use crate::references::{find_references, rename_preview, ReferenceReport, RenamePreview};
 use crate::save::write_atomic;
 use crate::sorting::SortMode;
 use crate::spell::{check_text, Dictionary, SpellReport};
+use crate::structured::{check_structured, sniff_structured, StructuredKind, StructuredReport};
+use crate::table::{detect_delimiter, parse_table, TableReport};
 use crate::textobjects::{expand_selection, text_object, Scope, TextObjectKind};
 use crate::unicode_audit::{audit_unicode, UnicodeAudit};
 use crate::{Document, Editor};
@@ -816,6 +821,41 @@ impl AgentApi {
             info(
                 "expand_selection_tab",
                 "Next larger selection range around a range in a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "structured_check_tab",
+                "Validate a tab as JSON/XML/YAML-subset with positioned diagnostics (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "table_report_tab",
+                "CSV/TSV shape report for a tab: rows/cols/ragged/numeric columns (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "style_lint_tab",
+                "Prose style lint for a tab with positioned findings (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "fold_report_tab",
+                "Fold counts, collapsed state and hidden/visible lines for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "encoding_audit_tab",
+                "Line-ending census and decode-damage audit for a tab (body grant; audited counts only)",
                 p.can_read_body,
                 false,
                 body_reason.clone(),
@@ -2268,6 +2308,167 @@ impl AgentApi {
         Ok(range)
     }
 
+    /// Structured-data check of a tab (Leap-8): JSON/XML
+    /// validation or YAML-subset audit. `kind` is
+    /// "json"/"xml"/"yaml", or "auto" to sniff from
+    /// content. Needs the body grant (diagnostics carry
+    /// positions in the body); audit carries counts only.
+    pub fn structured_check_tab(
+        &mut self,
+        tab: usize,
+        kind: &str,
+        now: i64,
+    ) -> Result<StructuredReport, String> {
+        self.body_gate("structured_check_tab", tab, now)?;
+        self.doc_or_err("structured_check_tab", tab, now)?;
+        let text = &self.editor.tabs[tab].text;
+        let kind = if kind.eq_ignore_ascii_case("auto") {
+            match sniff_structured(text) {
+                Some(k) => k,
+                None => {
+                    self.log(
+                        now,
+                        "structured_check_tab",
+                        format!("structured check on tab {tab}: kind not recognised"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err("could not detect structured kind; pass json, xml or yaml".into());
+                }
+            }
+        } else {
+            match StructuredKind::from_name(kind) {
+                Some(k) => k,
+                None => {
+                    self.log(
+                        now,
+                        "structured_check_tab",
+                        format!("structured check on tab {tab}: unknown kind refused"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err("unknown structured kind (json, xml, yaml or auto)".into());
+                }
+            }
+        };
+        let report = check_structured(text, kind);
+        self.log(
+            now,
+            "structured_check_tab",
+            format!(
+                "structured-checked tab {tab} as {}: valid={}, {} errors, {} warnings",
+                kind.name(),
+                report.valid,
+                report.error_count(),
+                report.warning_count()
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// CSV/TSV shape report for a tab (Leap-8). The
+    /// delimiter is auto-detected; the report carries
+    /// counts only, never cell text. Body grant required:
+    /// shape is derived from the body.
+    pub fn table_report_tab(
+        &mut self,
+        tab: usize,
+        has_header: bool,
+        now: i64,
+    ) -> Result<TableReport, String> {
+        self.body_gate("table_report_tab", tab, now)?;
+        self.doc_or_err("table_report_tab", tab, now)?;
+        let text = &self.editor.tabs[tab].text;
+        let delimiter = detect_delimiter(text);
+        let report = parse_table(text, delimiter).report(has_header);
+        self.log(
+            now,
+            "table_report_tab",
+            format!(
+                "table report on tab {tab}: {} rows, {} cols, {} ragged",
+                report.rows, report.cols, report.ragged_rows
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Prose style lint for a tab (Leap-8). Findings carry
+    /// positions and rule names, never body excerpts.
+    pub fn style_lint_tab(
+        &mut self,
+        tab: usize,
+        max_line_chars: usize,
+        now: i64,
+    ) -> Result<StyleReport, String> {
+        self.body_gate("style_lint_tab", tab, now)?;
+        self.doc_or_err("style_lint_tab", tab, now)?;
+        let options = StyleOptions {
+            max_line_chars: max_line_chars.clamp(20, 1000),
+            ..StyleOptions::default()
+        };
+        let report = lint_style(&self.editor.tabs[tab].text, &options);
+        self.log(
+            now,
+            "style_lint_tab",
+            format!(
+                "style-linted tab {tab}: {} findings over {} lines",
+                report.findings.len(),
+                report.lines_checked
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Fold report for a tab (Leap-8): fold counts by kind,
+    /// collapsed state, hidden/visible line counts.
+    pub fn fold_report_tab(&mut self, tab: usize, now: i64) -> Result<FoldReport, String> {
+        self.body_gate("fold_report_tab", tab, now)?;
+        self.doc_or_err("fold_report_tab", tab, now)?;
+        let doc = &self.editor.tabs[tab];
+        let folds = compute_folds(doc);
+        let report = fold_report(&folds, &doc.folds, doc.line_count());
+        self.log(
+            now,
+            "fold_report_tab",
+            format!(
+                "fold report on tab {tab}: {} folds, {} collapsed, {} hidden lines",
+                report.total_folds, report.collapsed, report.hidden_lines
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Encoding/line-ending audit of a tab's decoded text
+    /// (Leap-8): census, replacement-char damage, stray BOM.
+    pub fn encoding_audit_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<TextEncodingAudit, String> {
+        self.body_gate("encoding_audit_tab", tab, now)?;
+        self.doc_or_err("encoding_audit_tab", tab, now)?;
+        let report = audit_text(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "encoding_audit_tab",
+            format!(
+                "encoding-audited tab {tab}: {} chars, {} replacement chars, mixed endings={}",
+                report.chars, report.replacement_chars, report.line_endings.mixed
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -3242,5 +3443,80 @@ mod tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod leap8_agent_tests {
+    use super::*;
+
+    fn editor_with(text: &str) -> Editor {
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/notes.txt"), text.to_string());
+        e
+    }
+
+    #[test]
+    fn leap8_verbs_gated_and_audited_without_text() {
+        let now = 1_700_000_800;
+        // Default grant: all five body verbs refuse.
+        let mut api = AgentApi::new(
+            editor_with("{\"secretkey\": 1}\n"),
+            AgentPermissions::default(),
+        );
+        assert!(api.structured_check_tab(0, "auto", now).is_err());
+        assert!(api.table_report_tab(0, true, now).is_err());
+        assert!(api.style_lint_tab(0, 100, now).is_err());
+        assert!(api.fold_report_tab(0, now).is_err());
+        assert!(api.encoding_audit_tab(0, now).is_err());
+
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(
+            editor_with("{\"secretkey\": [1, 2], \"secretkey\": 3}\n"),
+            perms,
+        );
+        let report = api.structured_check_tab(0, "auto", now).unwrap();
+        assert!(report.valid);
+        assert_eq!(report.warning_count(), 1); // duplicate key
+        assert!(api.structured_check_tab(0, "toml", now).is_err());
+        let audit = api.encoding_audit_tab(0, now).unwrap();
+        assert_eq!(audit.line_endings.lf, 1);
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretkey")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "structured_check_tab",
+            "table_report_tab",
+            "style_lint_tab",
+            "fold_report_tab",
+            "encoding_audit_tab",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn leap8_table_style_fold_verbs() {
+        let now = 1_700_000_801;
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("name,score\nann,10\nbo,2\n"), perms);
+        let report = api.table_report_tab(0, true, now).unwrap();
+        assert_eq!((report.rows, report.cols), (3, 2));
+        assert_eq!(report.numeric_columns, 1);
+
+        let mut api = AgentApi::new(editor_with("Hello  world. this , ok\n"), perms);
+        let lint = api.style_lint_tab(0, 100, now).unwrap();
+        assert!(lint.findings.len() >= 3);
+
+        let mut api = AgentApi::new(editor_with("fn main() {\n    work();\n}\n"), perms);
+        let folds = api.fold_report_tab(0, now).unwrap();
+        assert!(folds.total_folds >= 1);
+        assert_eq!(folds.collapsed, 0);
+        assert!(api.fold_report_tab(99, now).is_err());
     }
 }
