@@ -24,6 +24,7 @@
 
 pub mod a11y;
 pub mod chrome;
+pub mod command_palette;
 pub mod density;
 pub mod icons;
 pub mod os;
@@ -47,3 +48,7 @@ pub use png::{encode_png_argb, encode_png_rgba};
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
 pub use a11y::{settings_from_shared_config, A11yKey, A11yKeyOutcome, SuiteA11y};
+pub use command_palette::{
+    fuzzy_score, normalise_id, normalise_shortcut, ribbon_layout, Command, CommandRegistry,
+    PaletteKey, PaletteState, RegisterError, RibbonGroup, RibbonLayout, SearchHit,
+};

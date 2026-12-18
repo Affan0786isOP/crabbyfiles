@@ -17,11 +17,13 @@
 //! agent API is a library facade, not a network endpoint.
 
 pub mod agent;
+pub mod board_geometry;
 pub mod media;
 pub mod model;
 pub mod persist;
 pub mod scheduler;
 pub mod shell;
+pub mod source_policy;
 pub use crabby_suite_ui::png;
 pub mod suite_data;
 pub mod system;
@@ -30,6 +32,11 @@ pub mod weather;
 
 pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, ConfigPatch, MAX_AUDIT_ENTRIES,
+};
+pub use board_geometry::{
+    best_columns, drag_insertion_index, geometric_neighbour, hit_test, hole_report,
+    layout_equivalent, size_for_drag, BoardGeometry, CardRect, GridDirection, HoleReport,
+    PointerHit, ScrollMetrics,
 };
 pub use media::{
     format_track_time, MediaProvider, MediaSession, MediaState, PlaybackState, StubMediaProvider,
@@ -49,6 +56,10 @@ pub use shell::{
     access_descriptors, board_health, compaction_suggestion, focus_order, layout_report,
     move_focus, repair_selection, scroll_offset_for_row, validate_placements, BoardHealth,
     FocusDirection, LayoutReport, WidgetAccess,
+};
+pub use source_policy::{
+    age_label, classify_failure, display_policy, source_class, source_health, BreakerState,
+    DisplayPolicy, FailureClass, SourceClass, SourceGuard, SourceGuards, SourceHealth,
 };
 pub use suite_data::{
     load_suite_data, parse_calendar_ics, parse_clock_alarms, parse_notes_store, CalendarSummary,
