@@ -506,14 +506,29 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 pub fn root_fstype_from_mounts(mounts: &str) -> Option<String> {
     for line in mounts.lines() {
         let mut f = line.split_whitespace();
-        let _dev = f.next()?;
-        let mount = f.next()?;
-        let fstype = f.next()?;
+        // A malformed/short line must not hide a later root line.
+        let (Some(_dev), Some(mount), Some(fstype)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
         if mount == "/" {
             return Some(fstype.to_string());
         }
     }
     None
+}
+
+/// Read a kernel-generated text file (`/proc/...`, `/sys/...`)
+/// bounded and lossily. A non-UTF8 mountpoint/device elsewhere in
+/// `/proc/mounts` must not fail the whole read and leave the root
+/// filesystem "unreadable"; lossy conversion keeps every parseable
+/// line. No regular-file requirement: kernel files report size 0
+/// and are not all regular. Mirrors the installer helper (#518).
+fn read_kernel_text(path: &Path, cap: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 pub fn json_string_field(json: &str, key: &str) -> Option<String> {
@@ -845,7 +860,7 @@ fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
 
 fn detect_btrfs() -> Provider {
     let exe = find_in_path("btrfs");
-    let fstype = std::fs::read_to_string("/proc/mounts")
+    let fstype = read_kernel_text(Path::new("/proc/mounts"), 4 * 1024 * 1024)
         .ok()
         .and_then(|m| root_fstype_from_mounts(&m));
     let (status, detail) = match (fstype.as_deref(), exe.is_some()) {
@@ -2718,6 +2733,32 @@ mod tests {
         let mounts = "proc /proc proc rw 0 0\n/dev/sda2 / btrfs rw,subvol=/@ 0 0\n";
         assert_eq!(root_fstype_from_mounts(mounts).as_deref(), Some("btrfs"));
         assert_eq!(root_fstype_from_mounts("proc /proc proc rw 0 0\n"), None);
+        // A malformed/short line before the root line is skipped,
+        // not fatal to the whole table.
+        let mounts = "garbage\n\n/dev/sda2 / ext4 rw 0 0\n";
+        assert_eq!(root_fstype_from_mounts(mounts).as_deref(), Some("ext4"));
+    }
+
+    #[test]
+    fn kernel_text_read_is_bounded_and_lossy() {
+        let dir = std::env::temp_dir().join(format!("crabby-kerneltext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Non-UTF8 mountpoint elsewhere in the table: read_to_string
+        // would fail whole and root would report unreadable.
+        let mounts = dir.join("mounts");
+        let mut bytes = b"/dev/sdb1 /mnt/\xff\xfe ext4 rw 0 0\n".to_vec();
+        bytes.extend_from_slice(b"/dev/sda2 / btrfs rw,subvol=/@ 0 0\n");
+        std::fs::write(&mounts, &bytes).unwrap();
+        assert!(std::fs::read_to_string(&mounts).is_err());
+        let text = super::read_kernel_text(&mounts, 4 * 1024 * 1024).unwrap();
+        assert_eq!(root_fstype_from_mounts(&text).as_deref(), Some("btrfs"));
+        // Oversize is truncated at the cap, never loaded whole.
+        let big = dir.join("big");
+        std::fs::write(&big, vec![b'x'; 8192]).unwrap();
+        assert_eq!(super::read_kernel_text(&big, 1024).unwrap().len(), 1024);
+        assert!(super::read_kernel_text(&dir.join("missing"), 1024).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
