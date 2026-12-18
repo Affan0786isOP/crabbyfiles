@@ -77,6 +77,8 @@ crabby-installer --first-boot-plan
 crabby-installer --config-bundle
 crabby-installer --install-manifest [--json]
 crabby-installer --preflight
+crabby-installer --probe-disks [--json]
+crabby-installer --probe-requirements
 crabby-installer --step partitions --theme glass --render out.png
 crabby-installer --first-boot --fb-step appearance --render out.png
 ```
@@ -231,8 +233,7 @@ Light/Dark/Glass for partitions and Light for every step:
 
 ## Tests
 
-- `cargo test -p crabby-installer` — 48 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation
-- `cargo test -p crabby-installer` — 48 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation
+- `cargo test -p crabby-installer` — 59 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size)
   and install lock, boot-medium/small-disk refusal, layout sums,
   alongside/manual rules, user/password rules, erase
   acknowledgement, Calamares-shaped plan + password non-leak,
@@ -253,8 +254,13 @@ Light/Dark/Glass for partitions and Light for every step:
 
 1. Privileged helper design (polkit-style split: GUI unprivileged,
    helper executes a signed-off plan; no shell string building).
-2. Real disk probing (lsblk/udev) replacing demo disks;
-   requirements from the actual machine.
+2. Real disk probing replacing demo disks: read-only probe
+   landed (`probe.rs`, `--probe-disks`/`--probe-requirements`:
+   /proc/mounts + /sys/block classification with boot-medium/
+   running-root/mounted/virtual refusals, real RAM/firmware/
+   network/power checks). Still owed: per-partition fs/label/
+   UUID probing (blkid-style), wiring probed disks into the
+   wizard in place of demo data, and proof on real hardware.
 3. QEMU install test: install to a virtual disk from the ISO,
    boot the installed system, first-boot wizard runs once.
 4. Persistence QEMU three-boot run green against a built ISO

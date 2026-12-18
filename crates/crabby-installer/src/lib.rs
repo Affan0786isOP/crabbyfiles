@@ -27,6 +27,7 @@ pub mod firstboot;
 pub mod manifest;
 pub mod model;
 pub mod persistence;
+pub mod probe;
 pub use crabby_suite_ui::png;
 
 pub use configgen::{build_config_bundle, BootloaderKind, ConfigBundle, LocaleProfile};
