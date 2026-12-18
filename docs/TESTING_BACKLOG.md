@@ -969,10 +969,19 @@ app, the testing still owed before the app can be called done.
       re-probing/identity/refusals, one-request socket IPC,
       audit log, auth_admin policy staged in live image;
       installer 112 tests, validate-distro OK
-- [ ] Helper execution backend + GUI polkit invocation +
-      secret-fd plumbing + SO_PEERCRED peer checks + security
-      review; `execute_real` stays refused until gates 3/5
-      pass
+- [x] Helper SO_PEERCRED peer checks + secret-fd plumbing
+      (2026-12-18, glint): exact-match allow-uid/PKEXEC_UID
+      policy before request read, peer in audit log, LUKS
+      secret only on inherited fd (redacted, bounded,
+      secret-missing/secret-unexpected refusals); installer
+      114 tests + 3 helper e2e, offline
+- [x] Helper sandbox execution backend: validated jobs run
+      against a file-backed image + target root only (real GPT
+      bytes with CRCs, config generation, locked account,
+      LUKS honestly refused); installer 116 tests
+- [ ] Helper real execution backend + GUI polkit invocation +
+      security review; `execute_real` stays refused until
+      gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
       dual-boot alongside shrink vs real Windows partition,
       Secure Boot story, driver/firmware verdicts on real
@@ -1374,3 +1383,13 @@ app, the testing still owed before the app can be called done.
       fed by a real enumerator/bridge), reconnect across VM
       snapshot revert; native display-protocol enumerator
       replacing the feed/clipboard seams
+- [x] Windows-feed producer (`window_feed.rs` +
+      `crabby-guest-agent feed --from wmctrl|sway|hyprland`,
+      2026-12-18, glint): fixture enumerator output for all
+      three sources round-trips through `parse_windows_feed`;
+      malformed/duplicate/multiple-focus/fold-collision inputs
+      refuse; atomic 0600 write + symlink refusals tested;
+      compat 214 lib tests
+- [ ] Feed producer against real `wmctrl`/`swaymsg`/`hyprctl`
+      output inside a guest (fixture text only so far);
+      service-unit loop that re-runs the producer on change

@@ -152,8 +152,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   a swtpm Unix socket — Windows 11's stated UEFI/Secure
   Boot/TPM requirements, with a warning when a Windows spec
   plans none of them. Paths are validated absolute/argv-safe;
-  `vm-run --execute` refuses TPM specs until a guarded swtpm
-  supervisor lands and refuses firmware specs whose code/vars
+  `vm-run --execute` spawns the guarded swtpm supervisor for
+  TPM specs (see below; without `--tpm-state-dir` it still
+  refuses) and refuses firmware specs whose code/vars
   files do not both exist. Plan-level only: no QEMU, OVMF, or
   swtpm on this VM, no guest boot verified. Clipboard policy (direction + 1 MiB cap),
   per-guest-window lifecycle, and snapshot/rollback gating on a
@@ -417,7 +418,22 @@ refuse to launch, and `assoc decide` stays decision-only.
   bridge syncs) because this pure-std build has no display
   protocol — the agent never invents windows or clipboard
   contents, drag-and-drop is not offered, and inbound
-  drag-drop offers are recorded, never materialized. What
+  drag-drop offers are recorded, never materialized. The feed
+  file itself now has an in-tree producer
+  (`window_feed.rs`, CLI `crabby-guest-agent feed --from
+  wmctrl|sway|hyprland [--input FILE] [--out FILE]
+  [--execute]`): strict parsers for `wmctrl -l` (no focus
+  field exists, so none is invented), `swaymsg -t get_tree`
+  (scratchpad skipped), and `hyprctl clients -j`
+  (hidden/unmapped skipped, 64-bit addresses fold to the
+  protocol id, collisions refuse), titles sanitized and
+  truncated to the protocol cap, bounded input (4 MiB,
+  fifo/symlink-safe file read), dry-run print by default and
+  an atomic 0600 write with symlinked parent/target refusal
+  on `--execute`. The agent never spawns the enumerator; an
+  operator or guest service pipes its output in. Evidence is
+  fixture enumerator text round-tripping through the daemon
+  feed parser. What
   remains owed: a native display-protocol enumerator/clipboard
   inside the guest (replacing the seams) and live verification
   — no live guest channel has been verified; evidence is the

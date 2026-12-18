@@ -747,14 +747,12 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
     }
 }
 
-/// Full helper validation: envelope binding (typed device +
-/// approved digest) and target re-probe identity/refusals.
-/// `probed` is the helper's own probe result, never GUI data.
-pub fn validate_request(
-    req: &HelperRequest,
-    manifest: &ParsedManifest,
-    probed: &[ProbedDisk],
-) -> Vec<Refusal> {
+/// Envelope binding only: typed confirmation, approved
+/// digest, boot-medium and size-floor manifest facts. The
+/// sandbox executor uses this (its image is not the probed
+/// disk); real execution additionally requires the probe
+/// identity check in `validate_request`.
+pub fn validate_binding(req: &HelperRequest, manifest: &ParsedManifest) -> Vec<Refusal> {
     let mut refusals = Vec::new();
     if req.typed_device != manifest.disk_device {
         refusals.push(refusal(
@@ -786,6 +784,18 @@ pub fn validate_request(
             ),
         ));
     }
+    refusals
+}
+
+/// Full helper validation: envelope binding (typed device +
+/// approved digest) and target re-probe identity/refusals.
+/// `probed` is the helper's own probe result, never GUI data.
+pub fn validate_request(
+    req: &HelperRequest,
+    manifest: &ParsedManifest,
+    probed: &[ProbedDisk],
+) -> Vec<Refusal> {
+    let mut refusals = validate_binding(req, manifest);
     match probed
         .iter()
         .find(|d| d.disk.device == manifest.disk_device)
@@ -880,6 +890,7 @@ pub fn event_line(kind: &str, fields: &[(&str, &str)]) -> String {
 pub fn audit_line(
     timestamp: &str,
     helper_uid: Option<u32>,
+    peer: Option<&PeerCred>,
     manifest: Option<&ParsedManifest>,
     verdict: &str,
     refusals: &[Refusal],
@@ -888,10 +899,15 @@ pub fn audit_line(
     let device = manifest.map(|m| m.disk_device.as_str()).unwrap_or("-");
     let codes: Vec<&str> = refusals.iter().map(|r| r.code).collect();
     format!(
-        "ts={} helper_uid={} digest_sha256={} target={} verdict={} refusals={}\n",
+        "ts={} helper_uid={} peer_uid={} peer_pid={} digest_sha256={} target={} verdict={} refusals={}\n",
         timestamp,
         helper_uid
             .map(|u| u.to_string())
+            .unwrap_or_else(|| "-".into()),
+        peer.map(|p| p.uid.to_string())
+            .unwrap_or_else(|| "-".into()),
+        peer.and_then(|p| p.pid)
+            .map(|p| p.to_string())
             .unwrap_or_else(|| "-".into()),
         digest,
         device,
@@ -965,6 +981,147 @@ pub fn refuse_symlinked_dir_components(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Kernel-reported credentials of the process on the other
+/// end of the helper's Unix socket (SO_PEERCRED). The kernel
+/// fills these in at connect time; the peer cannot forge
+/// them, unlike anything inside the request text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCred {
+    pub pid: Option<i32>,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Who may talk to the helper over its socket. Under polkit
+/// the helper runs as root and the GUI peer is the desktop
+/// user polkit authorised: that uid reaches the helper as
+/// `PKEXEC_UID` in its own environment (set by pkexec, not
+/// forgeable by the peer) or an explicit `--allow-uid` from
+/// the launcher; when an allow-uid is known the peer must
+/// match it exactly. With neither, only root or the helper's
+/// own uid may connect (same-user development, tests, and a
+/// root-run live-session GUI). A peer outside the policy is
+/// refused before its request is read.
+pub fn peer_policy_refusal(
+    peer: &PeerCred,
+    helper_uid: Option<u32>,
+    allow_uid: Option<u32>,
+) -> Option<Refusal> {
+    let allowed = match allow_uid {
+        Some(uid) => peer.uid == uid,
+        None => peer.uid == 0 || Some(peer.uid) == helper_uid,
+    };
+    if allowed {
+        None
+    } else {
+        Some(refusal(
+            "peer-not-allowed",
+            format!(
+                "socket peer uid {} is not the authorised user; refusing before reading the request",
+                peer.uid
+            ),
+        ))
+    }
+}
+
+/// Secrets (the LUKS passphrase today) never travel in the
+/// manifest, the request envelope, events, or the audit log.
+/// They arrive on a separate inherited file descriptor the
+/// GUI creates for this one invocation (`--secret-fd`), are
+/// held only in memory, and are overwritten on drop.
+pub const MAX_SECRET_BYTES: usize = 4096;
+
+#[derive(PartialEq, Eq)]
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    /// Validate raw secret bytes: non-empty, bounded, one
+    /// line (a single trailing newline is stripped), no NUL.
+    /// The bytes themselves are never echoed in errors.
+    pub fn from_bytes(mut bytes: Vec<u8>) -> Result<Secret, String> {
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+        }
+        if bytes.is_empty() {
+            return Err("secret is empty".into());
+        }
+        if bytes.len() > MAX_SECRET_BYTES {
+            return Err(format!("secret exceeds {MAX_SECRET_BYTES} bytes"));
+        }
+        if bytes.contains(&0) || bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+            return Err("secret must be a single line without NUL bytes".into());
+        }
+        Ok(Secret(bytes))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Secret(<{} bytes, redacted>)", self.0.len())
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        for b in &mut self.0 {
+            *b = 0;
+        }
+        std::hint::black_box(&self.0);
+    }
+}
+
+/// Whether the plan needs a secret at execution time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretRequirement {
+    None,
+    LuksPassphrase,
+}
+
+pub fn secret_requirement(manifest: &ParsedManifest) -> SecretRequirement {
+    if manifest.encrypt_root || manifest.jobs.iter().any(|j| j.module == "luks") {
+        SecretRequirement::LuksPassphrase
+    } else {
+        SecretRequirement::None
+    }
+}
+
+/// Presence rules, checked once the manifest is parsed: an
+/// execution that needs a secret refuses without one
+/// (`secret-missing`, fail closed before any gate opens),
+/// and a secret supplied for a plan that does not need one
+/// refuses too (`secret-unexpected`) — the helper never
+/// accepts secret material it has no use for. Validation
+/// without a secret is allowed (the caller is told one will
+/// be required); validation with one checks its shape only.
+pub fn secret_presence_refusal(
+    manifest: &ParsedManifest,
+    supplied: bool,
+    executing: bool,
+) -> Option<Refusal> {
+    match (secret_requirement(manifest), supplied, executing) {
+        (SecretRequirement::LuksPassphrase, false, true) => Some(refusal(
+            "secret-missing",
+            "plan encrypts the root filesystem but no secret was supplied on --secret-fd".into(),
+        )),
+        (SecretRequirement::None, true, _) => Some(refusal(
+            "secret-unexpected",
+            "a secret was supplied but this plan does not encrypt the root filesystem".into(),
+        )),
+        _ => None,
+    }
 }
 
 /// Digest of a manifest body, for callers sealing test
@@ -1160,8 +1317,77 @@ mod tests {
     fn events_and_audit_never_carry_secrets_or_forged_fields() {
         let line = event_line("refused", &[("code", "boot-medium"), ("x", "a b=c\nd")]);
         assert_eq!(line, "event=refused code=boot-medium x=a_b_c_d\n");
-        let audit = audit_line("123", Some(0), None, "refused", &execution_gate_refusals());
+        let peer = PeerCred {
+            pid: Some(4242),
+            uid: 1000,
+            gid: 1000,
+        };
+        let audit = audit_line(
+            "123",
+            Some(0),
+            Some(&peer),
+            None,
+            "refused",
+            &execution_gate_refusals(),
+        );
+        assert!(audit.contains("peer_uid=1000 peer_pid=4242"));
         assert!(audit.contains("verdict=refused"));
         assert!(audit.contains("qemu-gate,hardware-gate,prototype-build"));
+    }
+
+    #[test]
+    fn peer_policy_matrix() {
+        let peer = |uid| PeerCred {
+            pid: Some(1),
+            uid,
+            gid: uid,
+        };
+        // Polkit shape: helper root, authorised desktop user.
+        assert!(peer_policy_refusal(&peer(1000), Some(0), Some(1000)).is_none());
+        // Explicit allow-uid is exact: even root must match it.
+        assert!(peer_policy_refusal(&peer(0), Some(0), Some(1000)).is_some());
+        let r = peer_policy_refusal(&peer(1001), Some(0), Some(1000)).unwrap();
+        assert_eq!(r.code, "peer-not-allowed");
+        // No allow-uid: root or the helper's own uid only.
+        assert!(peer_policy_refusal(&peer(0), Some(0), None).is_none());
+        assert!(peer_policy_refusal(&peer(1000), Some(1000), None).is_none());
+        assert!(peer_policy_refusal(&peer(1000), Some(0), None).is_some());
+        assert!(peer_policy_refusal(&peer(1000), None, None).is_some());
+    }
+
+    #[test]
+    fn secret_shape_and_presence_rules() {
+        assert_eq!(Secret::from_bytes(b"hunter2\n".to_vec()).unwrap().len(), 7);
+        assert_eq!(
+            Secret::from_bytes(b"hunter2\r\n".to_vec()).unwrap().len(),
+            7
+        );
+        assert!(Secret::from_bytes(Vec::new()).is_err());
+        assert!(Secret::from_bytes(b"\n".to_vec()).is_err());
+        assert!(Secret::from_bytes(vec![b'x'; MAX_SECRET_BYTES + 1]).is_err());
+        assert!(Secret::from_bytes(b"two\nlines".to_vec()).is_err());
+        assert!(Secret::from_bytes(b"nul\0byte".to_vec()).is_err());
+        let secret = Secret::from_bytes(b"hunter2".to_vec()).unwrap();
+        assert!(!format!("{secret:?}").contains("hunter2"));
+
+        let (text, _, _) = sealed();
+        let mut manifest = parse_manifest(&text).unwrap();
+        manifest.encrypt_root = false;
+        manifest.jobs.retain(|j| j.module != "luks");
+        assert_eq!(secret_requirement(&manifest), SecretRequirement::None);
+        assert!(secret_presence_refusal(&manifest, false, true).is_none());
+        let r = secret_presence_refusal(&manifest, true, false).unwrap();
+        assert_eq!(r.code, "secret-unexpected");
+
+        manifest.encrypt_root = true;
+        assert_eq!(
+            secret_requirement(&manifest),
+            SecretRequirement::LuksPassphrase
+        );
+        // Validation may proceed without the secret; execution may not.
+        assert!(secret_presence_refusal(&manifest, false, false).is_none());
+        let r = secret_presence_refusal(&manifest, false, true).unwrap();
+        assert_eq!(r.code, "secret-missing");
+        assert!(secret_presence_refusal(&manifest, true, true).is_none());
     }
 }
