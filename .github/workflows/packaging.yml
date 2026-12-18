@@ -36,6 +36,9 @@
 # packaging/check-workspace.py (members/version/license pin).
 # brand/** is here because brand/check-brand.py pins the
 # brand kit's size/inventory claims to the assets.
+# screenshots/file-explorer/** is here because the Store
+# listing validator pins those screenshots' sizes (the 4
+# known undersized items are pinned in test-packaging.py).
 # (found 2026-12-16: doc claimed 38 installer tests, source 48).
 # Keep push and pull_request lists
 # identical (test-packaging.py asserts both).
@@ -86,6 +89,7 @@ on:
       - "CONTRIBUTORS.md"
       - ".github/scripts/**"
       - "crates/app/src/settings.rs"
+      - "screenshots/file-explorer/**"
   pull_request:
     paths:
       - ".gitattributes"
@@ -131,6 +135,7 @@ on:
       - "CONTRIBUTORS.md"
       - ".github/scripts/**"
       - "crates/app/src/settings.rs"
+      - "screenshots/file-explorer/**"
   workflow_dispatch:
     inputs:
       full_installer:
@@ -155,6 +160,8 @@ jobs:
         run: |
           python3 packaging/windows/validate-iss.py
           python3 packaging/windows/test_validate_iss.py
+      - name: Store listing validator tests (listing not submittable yet)
+        run: python3 packaging/windows/store-listing/test_validate_store_listing.py
       - name: SHA256SUMS + winget generator tests
         run: |
           python3 tools/signing/test_generate_sha256sums.py
