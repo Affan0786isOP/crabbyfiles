@@ -152,7 +152,34 @@ destructive job, with every applicable refusal reported (the
    data, not evidence. The probed target must match the
    manifest identity (device, model, size, removable flag);
    any plan/target mismatch refuses, because the disk may have
-   been swapped since the Summary step.
+   been swapped since the Summary step. The manifest also
+   seals the target's serial/WWN (`disk_serial`, empty when
+   the probe exposed none; the helper parser accepts only the
+   probe-normalised form), and the re-probe is bound to it in
+   both directions, failing closed:
+   - sealed serial present but the probed disk reports a
+     different serial, or none at all — `target-serial-mismatch`
+     (a same-model disk swapped onto the same device node does
+     not inherit the approval);
+   - sealed serial empty but the helper's probe can see one —
+     `target-serial-unbound`: the plan was sealed without an
+     identity the helper can see, so it must be re-approved
+     with the current probe (a GUI/probe downgrade cannot
+     silently drop the binding);
+   - neither side has a serial (demo, file-backed and some
+     virtual disks) — no serial refusal; identity rests on
+     device+model+size+removable as before.
+   Serial values appear in these local refusal messages, as
+   model/device already do — the user is about to erase that
+   disk and must be able to tell which one refused. The audit
+   log carries only sanitised refusal codes, never messages,
+   so a serial containing spaces cannot forge a log field or
+   line. The sandbox execution backend (`helper_exec.rs`)
+   runs only against a file-backed image with no probed disk,
+   so there is no serial to bind there; it keeps the envelope
+   binding (typed device, approved digest, boot-medium and
+   size-floor manifest facts) and the image-size check, and
+   invents no identity check of its own.
 4. **Refusal rules** (same vocabulary as `probe.rs`
    `TargetRefusal`, re-checked by the helper, not inherited):
    - live boot medium;
@@ -296,9 +323,14 @@ remains gate-refused. Headline classes closed:
 Residual, recorded honestly: per-component `openat2`-style
 fd-relative traversal is not available in pure std, so a
 narrow check-then-open window remains inside a target tree
-that starts verified-empty; disk identity is still
-path+model+size+removable (no serial/WWN binding yet), so
-same-model disk swaps are only mitigated by re-probing, not
-eliminated; secret zeroing is best-effort (no mlock/zeroize
+that starts verified-empty; serial/WWN binding is now
+implemented (sealed `disk_serial` checked against the
+helper's re-probe, with the `target-serial-unbound` refusal
+above), so the disk-identity residual narrows to devices
+that expose neither a serial nor a WWN — for those, identity
+is still path+model+size+removable and a same-model swap is
+only mitigated by re-probing, not eliminated — plus the
+real-disk proof still owed at gate 5 (fixture evidence only
+so far); secret zeroing is best-effort (no mlock/zeroize
 crate); and none of this substitutes for the real polkit
 daemon run, gate 3, or gate 5.

@@ -115,6 +115,13 @@ pub struct ExistingPartition {
 pub struct Disk {
     pub device: String,
     pub model: String,
+    /// Hardware serial / WWN from sysfs (`device/serial`, else
+    /// `device/wwid`), normalised by the probe. `None` when the
+    /// device exposes neither (demo data, some virtual disks):
+    /// identity then rests on path+model+size+removable only,
+    /// and the helper refuses a sealed plan that omits a serial
+    /// its own probe can see. Never invented.
+    pub serial: Option<String>,
     pub size_gib: u32,
     pub removable: bool,
     /// The live system booted from this device: installing onto
@@ -135,6 +142,7 @@ pub fn demo_disks() -> Vec<Disk> {
         Disk {
             device: "/dev/nvme0n1".into(),
             model: "Demo NVMe SSD".into(),
+            serial: None,
             size_gib: 512,
             removable: false,
             is_boot_medium: false,
@@ -166,6 +174,7 @@ pub fn demo_disks() -> Vec<Disk> {
         Disk {
             device: "/dev/sda".into(),
             model: "Demo SATA SSD".into(),
+            serial: None,
             size_gib: 256,
             removable: false,
             is_boot_medium: false,
@@ -181,6 +190,7 @@ pub fn demo_disks() -> Vec<Disk> {
         Disk {
             device: "/dev/sdb".into(),
             model: "Demo USB stick (live medium)".into(),
+            serial: None,
             size_gib: 32,
             removable: true,
             is_boot_medium: true,
@@ -833,7 +843,18 @@ impl InstallerState {
     pub fn summary_lines(&self) -> Vec<(String, String)> {
         let disk = self
             .selected_disk()
-            .map(|d| format!("{} ({}, {} GiB)", d.device, d.model, d.size_gib))
+            .map(|d| {
+                // Show the serial identity the manifest will
+                // seal, when the probe found one; demo and
+                // no-serial output is unchanged.
+                match d.serial.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(serial) => format!(
+                        "{} ({}, {} GiB, serial {})",
+                        d.device, d.model, d.size_gib, serial
+                    ),
+                    None => format!("{} ({}, {} GiB)", d.device, d.model, d.size_gib),
+                }
+            })
             .unwrap_or_else(|| "none".into());
         let layout = self
             .layout()
@@ -1422,6 +1443,34 @@ mod tests {
             .summary_lines()
             .iter()
             .any(|(k, v)| k == "Live persistence" && v.contains("LUKS")));
+    }
+
+    #[test]
+    fn summary_disk_row_shows_serial_only_when_probed() {
+        // Demo/no-serial output is pinned unchanged
+        // (screenshot fixtures render this row).
+        let s = InstallerState::demo();
+        let disk_row = |s: &InstallerState| {
+            s.summary_lines()
+                .into_iter()
+                .find(|(k, _)| k == "Disk")
+                .map(|(_, v)| v)
+                .unwrap()
+        };
+        assert_eq!(disk_row(&s), "/dev/nvme0n1 (Demo NVMe SSD, 512 GiB)");
+
+        // A probed serial is shown: it is the identity the
+        // manifest seals, so the user confirms it here.
+        let mut s = InstallerState::demo();
+        s.disks[0].serial = Some("S3Z9NB0K123456".into());
+        assert_eq!(
+            disk_row(&s),
+            "/dev/nvme0n1 (Demo NVMe SSD, 512 GiB, serial S3Z9NB0K123456)"
+        );
+
+        // An empty serial is not an identity; row unchanged.
+        s.disks[0].serial = Some(String::new());
+        assert_eq!(disk_row(&s), "/dev/nvme0n1 (Demo NVMe SSD, 512 GiB)");
     }
 
     #[test]

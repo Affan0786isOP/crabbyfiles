@@ -134,11 +134,76 @@ pub struct BlockFacts {
     pub size_sectors: u64,
     pub removable: bool,
     pub model: String,
+    /// Hardware serial / WWN from `device/serial` (else
+    /// `device/wwid`), already passed through
+    /// [`normalize_serial`]. `None` when the device exposes
+    /// neither or neither value is usable; never invented.
+    pub serial: Option<String>,
     /// Partition child names (`sda1`, `nvme0n1p2`, ...).
     pub partitions: Vec<String>,
     /// Per-partition size in 512-byte sectors from
     /// `/sys/block/<disk>/<part>/size`, when readable.
     pub partition_sizes: Vec<(String, u64)>,
+}
+
+/// Normalise a raw sysfs serial/WWN value into the form the
+/// sealed manifest carries and the helper parser accepts
+/// (`valid_disk_serial`): ASCII whitespace trimmed from the
+/// ends, internal whitespace runs collapsed to one space,
+/// 1-64 printable ASCII characters. Anything else — empty,
+/// over-long, control characters, non-ASCII — is `None`:
+/// an unusable identity is reported as absent, never
+/// repaired into an invented one. Real shapes this must
+/// accept: `naa.5000c500a1b2c3d4` (NVMe/SCSI wwid) and
+/// `t10.ATA     MODEL    SERIAL` (ATA wwid, space-padded).
+pub fn normalize_serial(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(64));
+    let mut pending_space = false;
+    for c in raw.chars() {
+        if c.is_ascii_whitespace() {
+            // Collapse a run to a single space, and only
+            // between real characters (trims both ends).
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if !('\u{20}'..='\u{7e}').contains(&c) {
+            return None;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(c);
+        if out.len() > 64 {
+            return None;
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Read a disk's serial identity from its sysfs block
+/// directory (`/sys/block/<name>` live, a fixture tree in
+/// tests): `device/serial` first, else `device/wwid`. A
+/// source that is absent, empty, oversize, non-regular or
+/// unnormalisable falls through to the next; both unusable
+/// is `None`. Bounded like the other sysfs attribute reads
+/// (regular file only, symlinks to one followed — `device`
+/// itself is a symlink in sysfs — fifo/device refused),
+/// with a tighter 256-byte cap: a real serial/WWN is tens
+/// of bytes, anything larger is not an identity.
+pub fn read_disk_serial(block_dir: &std::path::Path) -> Option<String> {
+    for attr in ["device/serial", "device/wwid"] {
+        if let Ok(raw) = crate::read_bounded_text_capped(&block_dir.join(attr), 256) {
+            if let Some(serial) = normalize_serial(&raw) {
+                return Some(serial);
+            }
+        }
+    }
+    None
 }
 
 /// Why a probed disk must not be offered as an install
@@ -305,6 +370,11 @@ pub fn classify(facts: &[BlockFacts], mounts: &[Mount]) -> Vec<ProbedDisk> {
                     } else {
                         f.model.trim().to_string()
                     },
+                    // Re-normalise defensively: Disk.serial
+                    // must always be the probe-normalised
+                    // form the manifest seals, whoever
+                    // supplied the facts.
+                    serial: f.serial.as_deref().and_then(normalize_serial),
                     size_gib,
                     removable: f.removable,
                     is_boot_medium: boot_disks.contains(&f.name),
@@ -421,6 +491,7 @@ pub fn probe_live_system() -> ProbeResult {
                     partition_sizes,
                     removable: read("removable") == "1",
                     model: read("device/model"),
+                    serial: read_disk_serial(std::path::Path::new(&base)),
                     name,
                     size_sectors,
                     partitions,
@@ -460,11 +531,15 @@ pub fn render_report(result: &ProbeResult) -> String {
     let mut out = format!("{}\n", result.note);
     for d in &result.disks {
         out.push_str(&format!(
-            "{}  {}  {} GiB{}  partitions: {}\n",
+            "{}  {}  {} GiB{}{}  partitions: {}\n",
             d.disk.device,
             d.disk.model,
             d.disk.size_gib,
             if d.disk.removable { "  removable" } else { "" },
+            match &d.disk.serial {
+                Some(serial) => format!("  serial {serial}"),
+                None => String::new(),
+            },
             if d.disk.partitions.is_empty() {
                 "none".to_string()
             } else {
@@ -498,9 +573,10 @@ pub fn render_json(result: &ProbeResult) -> String {
         }
         let refusals: Vec<String> = d.refusals.iter().map(|r| esc(&r.describe())).collect();
         out.push_str(&format!(
-            "{{\"device\":{},\"model\":{},\"size_gib\":{},\"removable\":{},\"boot_medium\":{},\"offerable\":{},\"refusals\":[{}]}}",
+            "{{\"device\":{},\"model\":{},\"serial\":{},\"size_gib\":{},\"removable\":{},\"boot_medium\":{},\"offerable\":{},\"refusals\":[{}]}}",
             esc(&d.disk.device),
             esc(&d.disk.model),
+            esc(d.disk.serial.as_deref().unwrap_or("")),
             d.disk.size_gib,
             d.disk.removable,
             d.disk.is_boot_medium,
@@ -755,6 +831,7 @@ mod tests {
             size_sectors: gib * 1024 * 1024 * 2,
             removable,
             model: format!("Model {name}"),
+            serial: None,
             partitions: parts.iter().map(|s| s.to_string()).collect(),
             partition_sizes: parts
                 .iter()
@@ -1017,6 +1094,166 @@ mod tests {
         assert_eq!(detect_fs_magic(&[]), None);
         assert_eq!(detect_fs_magic(&[0u8; 100]), None);
         assert_eq!(detect_fs_magic(&ext4[..1081]), None);
+    }
+
+    /// Fixture sysfs block dir: `<root>/device/{serial,wwid}`
+    /// written only when the corresponding value is `Some`.
+    fn serial_fixture(tag: &str, serial: Option<&[u8]>, wwid: Option<&[u8]>) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("crabby-serial-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let device = root.join("device");
+        std::fs::create_dir_all(&device).unwrap();
+        if let Some(bytes) = serial {
+            std::fs::write(device.join("serial"), bytes).unwrap();
+        }
+        if let Some(bytes) = wwid {
+            std::fs::write(device.join("wwid"), bytes).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn normalize_serial_collapses_and_rejects() {
+        assert_eq!(
+            normalize_serial("  WD-WCC4N1234567 \n").as_deref(),
+            Some("WD-WCC4N1234567")
+        );
+        assert_eq!(
+            normalize_serial("t10.ATA     MODEL    SERIAL\n").as_deref(),
+            Some("t10.ATA MODEL SERIAL")
+        );
+        assert_eq!(
+            normalize_serial("\tnaa.5000c500a1b2c3d4\r\n").as_deref(),
+            Some("naa.5000c500a1b2c3d4")
+        );
+        assert_eq!(normalize_serial("a\t\tb  c").as_deref(), Some("a b c"));
+        // Exactly 64 printable chars is the sealed maximum.
+        assert_eq!(normalize_serial(&"A".repeat(64)).unwrap().len(), 64);
+        assert_eq!(normalize_serial(&"A".repeat(65)), None);
+        assert_eq!(normalize_serial(""), None);
+        assert_eq!(normalize_serial("  \t\n "), None);
+        assert_eq!(normalize_serial("ABC\u{1}DEF"), None, "control char");
+        assert_eq!(normalize_serial("ABC\u{7f}DEF"), None, "DEL");
+        assert_eq!(normalize_serial("ABCéDEF"), None, "non-ASCII");
+    }
+
+    #[test]
+    fn serial_read_prefers_serial_then_wwid() {
+        // Both present: serial wins, padding normalised.
+        let root = serial_fixture(
+            "both",
+            Some(b"  S3Z9NB0K123456 \n"),
+            Some(b"naa.5000c500a1b2c3d4\n"),
+        );
+        assert_eq!(read_disk_serial(&root).as_deref(), Some("S3Z9NB0K123456"));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Serial absent: wwid fallback (NVMe/SCSI shape).
+        let root = serial_fixture("wwid", None, Some(b"naa.5000c500a1b2c3d4\n"));
+        assert_eq!(
+            read_disk_serial(&root).as_deref(),
+            Some("naa.5000c500a1b2c3d4")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Whitespace-padded ATA wwid collapses cleanly.
+        let root = serial_fixture("ata", None, Some(b"t10.ATA     MODEL    SERIAL\n"));
+        assert_eq!(
+            read_disk_serial(&root).as_deref(),
+            Some("t10.ATA MODEL SERIAL")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Neither present: honestly None, never invented.
+        let root = serial_fixture("absent", None, None);
+        assert_eq!(read_disk_serial(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn serial_read_rejects_unusable_values() {
+        // Empty serial file falls through to a usable wwid;
+        // empty both is None.
+        let root = serial_fixture("empty-serial", Some(b""), Some(b"naa.5000c500a1b2c3d4\n"));
+        assert_eq!(
+            read_disk_serial(&root).as_deref(),
+            Some("naa.5000c500a1b2c3d4")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let root = serial_fixture("empty-both", Some(b"\n"), Some(b"  \n"));
+        assert_eq!(read_disk_serial(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Oversize (>256-byte cap) is refused whole, not
+        // truncated into a plausible identity; a usable
+        // wwid still rescues the identity.
+        let big = vec![b'A'; 257];
+        let root = serial_fixture("oversize", Some(&big), None);
+        assert_eq!(read_disk_serial(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
+        let root = serial_fixture("oversize-wwid", Some(&big), Some(b"naa.5000c500a1b2c3d4\n"));
+        assert_eq!(
+            read_disk_serial(&root).as_deref(),
+            Some("naa.5000c500a1b2c3d4")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Control characters, non-ASCII and non-UTF-8 bytes
+        // are all unusable identities.
+        for (tag, bytes) in [
+            ("ctrl", &b"ABC\x01DEF\n"[..]),
+            ("nonascii", "ABCéDEF\n".as_bytes()),
+            ("nonutf8", &b"ABC\xffDEF\n"[..]),
+            (
+                "toolong",
+                &b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"[..],
+            ),
+        ] {
+            let root = serial_fixture(tag, Some(bytes), None);
+            assert_eq!(read_disk_serial(&root), None, "{tag}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serial_read_fifo_refused_symlink_followed() {
+        // A fifo planted at device/serial must refuse (never
+        // block) and fall through to wwid, matching the
+        // other bounded sysfs attribute reads.
+        let root = serial_fixture("fifo", None, Some(b"naa.5000c500a1b2c3d4\n"));
+        assert!(std::process::Command::new("mkfifo")
+            .arg(root.join("device/serial"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(
+            read_disk_serial(&root).as_deref(),
+            Some("naa.5000c500a1b2c3d4")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // A symlink to a regular file is followed, as with
+        // the existing probe reads (sysfs `device` is itself
+        // a symlink).
+        let root = serial_fixture("symlink", None, None);
+        let target = root.join("real-serial");
+        std::fs::write(&target, "SYMLINKED123\n").unwrap();
+        std::os::unix::fs::symlink(&target, root.join("device/serial")).unwrap();
+        assert_eq!(read_disk_serial(&root).as_deref(), Some("SYMLINKED123"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classify_carries_serial_into_disk() {
+        let mut with = facts("nvme0n1", 512, false, &["nvme0n1p1"]);
+        with.serial = Some("  S3Z9NB0K123456 \n".into());
+        let mut invalid = facts("sda", 256, false, &["sda1"]);
+        invalid.serial = Some("bad\u{1}serial".into());
+        let disks = classify(&[with, invalid, facts("sdb", 32, true, &[])], &[]);
+        assert_eq!(disks[0].disk.serial.as_deref(), Some("S3Z9NB0K123456"));
+        assert_eq!(disks[1].disk.serial, None, "unnormalisable is dropped");
+        assert_eq!(disks[2].disk.serial, None, "absent stays absent");
     }
 }
 

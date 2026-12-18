@@ -1059,6 +1059,20 @@ app, the testing still owed before the app can be called done.
       reviewed; findings fixed with regression tests (see
       docs/DISTRO_HELPER.md "Security review" — residual
       TOCTOU/disk-identity items recorded there)
+- [x] Disk serial/WWN identity binding (2026-12-18, glint):
+      sealed `disk_serial` checked against the helper's
+      re-probe (`target-serial-mismatch` for a different or
+      absent probed serial, `target-serial-unbound` for a
+      plan sealed without a serial the helper can see,
+      empty+none passes); malformed serial forms refuse at
+      parse; audit log carries codes only. Fixture evidence
+      in `helper::tests::serial_binding_matrix` +
+      `malformed_disk_serial_forms_refuse_at_parse`
+- [ ] Real-hardware serial/WWN proof (gate 5): probed
+      serials on real SATA/NVMe/USB disks match the sealed
+      binding end to end, incl. a same-model disk swap
+      refusing; devices exposing neither serial nor WWN
+      characterised (current evidence is fixtures only)
 - [x] Helper implementation + security review landed
       (#559-#593): validation/IPC/audit/polkit staging,
       sandbox execution backend, GUI polkit client,

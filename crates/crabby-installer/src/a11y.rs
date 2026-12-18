@@ -943,6 +943,7 @@ mod tests {
             Disk {
                 device: "/dev/sda".into(),
                 model: "Live USB".into(),
+                serial: None,
                 size_gib: 16,
                 removable: true,
                 is_boot_medium: true,
@@ -952,6 +953,7 @@ mod tests {
             Disk {
                 device: "/dev/vda".into(),
                 model: "Virtio".into(),
+                serial: None,
                 size_gib: 64,
                 removable: false,
                 is_boot_medium: false,
@@ -961,6 +963,7 @@ mod tests {
             Disk {
                 device: "/dev/nvme0n1".into(),
                 model: "SSD".into(),
+                serial: None,
                 size_gib: 512,
                 removable: false,
                 is_boot_medium: false,
