@@ -415,7 +415,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   to the device in the path, symlinked targets refused, every
   step preflighted before anything runs). Prepare first
   persists the original-driver record to a 0600 `--state` file
-  (existing record never clobbered), attempts rollback on
+  (existing record never clobbered, symlinked parent
+  components refused on save, symlinked/fifo state refused on
+  load without blocking), attempts rollback on
   failure, and restore rebinds from that record — a fresh probe
   after prepare would only see `vfio-pci`. Dry-run by default.
   Evidence is fixture sysfs trees plus a fake `modprobe`; no
