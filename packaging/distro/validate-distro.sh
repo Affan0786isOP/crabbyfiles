@@ -1675,6 +1675,86 @@ set -e
 rm -rf "$UC_TMP"
 echo "update channel: Debian trixie+updates+security wired, Crabby channel honestly absent, apply refused"
 
+# --- update apply flow (crabby-update: plan/download/apply gated) ---
+UPDATE_TOOL="$CFG/includes.chroot/usr/local/bin/crabby-update"
+[ -x "$UPDATE_TOOL" ] || err "missing executable crabby-update tool"
+UP_TMP=$(mktemp -d)
+mkdir "$UP_TMP/boot"
+touch "$UP_TMP/boot/vmlinuz-6.12.38"
+printf 'root=UUID=x quiet\n' > "$UP_TMP/cmdline"
+printf '#!/bin/sh\necho "FAKE-APT $@"\n' > "$UP_TMP/apt-get"
+chmod +x "$UP_TMP/apt-get"
+up_env() {
+  env CRABBY_UPDATE_CHECK_BIN="$UPDATE_CHECK" CRABBY_APT_SOURCES="$APT_SOURCES" \
+    CRABBY_CMDLINE_FILE="$UP_TMP/cmdline" CRABBY_BOOT_DIR="$UP_TMP/boot" \
+    CRABBY_APT_GET="$UP_TMP/apt-get" CRABBY_APT_SIM_FILE="$UP_TMP/sim.txt" "$@"
+}
+printf 'Inst openssl [3.5.0-1] (3.5.1-1 Debian:13/stable [amd64])\nInst linux-image-6.12.41+deb13-amd64 (6.12.41-1 Debian:13/stable [amd64])\n' > "$UP_TMP/sim.txt"
+up_env CRABBY_SNAPSHOT_STATE=none sh "$UPDATE_TOOL" --plan \
+  | grep -q 'update plan: 1 upgrade(s), 1 new install(s), 0 removals, 0 downgrades' \
+  || err "crabby-update --plan did not report the gated transaction"
+set +e
+up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=none sh "$UPDATE_TOOL" --apply >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update --apply without snapshot rc=$rc, want 3"
+up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=none sh "$UPDATE_TOOL" --apply --i-understand-no-snapshot \
+  | grep -q 'FAKE-APT -y -o APT::Get::AllowUnauthenticated=false' \
+  || err "crabby-update --apply did not exec the gated apt upgrade"
+up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=snapper sh "$UPDATE_TOOL" --download \
+  | grep -q 'FAKE-APT -y --download-only' \
+  || err "crabby-update --download did not exec download-only apt"
+set +e
+up_env CRABBY_UID=1000 CRABBY_SNAPSHOT_STATE=snapper sh "$UPDATE_TOOL" --download >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "1" ] || err "crabby-update --download as non-root rc=$rc, want 1"
+printf 'boot=live quiet\n' > "$UP_TMP/cmdline"
+set +e
+up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=snapper sh "$UPDATE_TOOL" --apply >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update --apply in live session rc=$rc, want 3"
+printf 'root=UUID=x quiet\n' > "$UP_TMP/cmdline"
+printf 'Inst openssl [3.5.1-1] (3.5.0-1 Debian:13/stable [amd64])\n' > "$UP_TMP/sim.txt"
+set +e
+up_env CRABBY_SNAPSHOT_STATE=snapper sh "$UPDATE_TOOL" --plan >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update --plan accepted a downgrade rc=$rc, want 3"
+printf 'Remv crabby-shell [0.2.0]\n' > "$UP_TMP/sim.txt"
+set +e
+up_env CRABBY_SNAPSHOT_STATE=snapper sh "$UPDATE_TOOL" --plan >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update --plan accepted a removal rc=$rc, want 3"
+printf 'WARNING: The following packages cannot be authenticated!\nInst x [1] (2 Debian:13/stable [amd64])\n' > "$UP_TMP/sim.txt"
+set +e
+up_env CRABBY_SNAPSHOT_STATE=snapper sh "$UPDATE_TOOL" --plan >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update --plan accepted unauthenticated rc=$rc, want 3"
+printf 'Inst linux-image-6.12.41+deb13-amd64 (6.12.41-1 Debian:13/stable [amd64])\n' > "$UP_TMP/sim.txt"
+rm "$UP_TMP/boot/vmlinuz-6.12.38"
+set +e
+up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=snapper sh "$UPDATE_TOOL" --apply >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update kernel apply without fallback rc=$rc, want 3"
+mkfifo "$UP_TMP/sim-fifo.txt"
+set +e
+timeout 10 env CRABBY_UPDATE_CHECK_BIN="$UPDATE_CHECK" CRABBY_APT_SOURCES="$APT_SOURCES" \
+  CRABBY_APT_SIM_FILE="$UP_TMP/sim-fifo.txt" CRABBY_SNAPSHOT_STATE=snapper \
+  sh "$UPDATE_TOOL" --plan >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update fifo simulation rc=$rc, want 3 (no hang)"
+if sh "$UPDATE_TOOL" --plan --apply >/dev/null 2>&1; then
+  err "crabby-update accepted extra argument"
+fi
+rm -rf "$UP_TMP"
+echo "update apply: plan/download/apply gated (downgrade/removal/unauthenticated/live/no-snapshot/no-kernel-fallback refused)"
+
 # --- recovery boot status (read-only probe, plan + refusals) ---
 REC_STATUS="$CFG/includes.chroot/usr/local/bin/crabby-recovery-status"
 [ -x "$REC_STATUS" ] || err "missing executable crabby-recovery-status wrapper"
@@ -1746,6 +1826,10 @@ sh "$BIN_DIR/crabby-first-boot" --bogus >/dev/null 2>&1
 [ "$?" = "2" ] || err "crabby-first-boot accepted an argument"
 sh "$BIN_DIR/crabby-boot-smoke" --bogus >/dev/null 2>&1
 [ "$?" = "2" ] || err "crabby-boot-smoke accepted an argument"
+sh "$BIN_DIR/crabby-update" --bogus >/dev/null 2>&1
+[ "$?" = "2" ] || err "crabby-update accepted an argument"
+sh "$BIN_DIR/crabby-update" --download --i-understand-no-snapshot >/dev/null 2>&1
+[ "$?" = "2" ] || err "crabby-update accepted no-snapshot flag outside --apply"
 set -e
 echo "strict args: validate-distro + shipped wrappers refuse extra/unknown arguments (rc2)"
 # --- qemu install/persistence harness strict args/env ---
