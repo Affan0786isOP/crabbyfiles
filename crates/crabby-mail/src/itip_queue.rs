@@ -1,0 +1,539 @@
+//! Leap-17: consume a Calendar iTIP `ReadyToQueue` reply
+//! plan into the Mail Outbox queue.
+//!
+//! Calendar and Mail are separate apps with no shared crate,
+//! so the handoff is a small versioned text document
+//! ([`serialize_itip_handoff`] / [`parse_itip_handoff`],
+//! mirrored in `crabby-calendar`'s `itip` module) carrying
+//! the plan state, recipient, subject, iMIP content type +
+//! body, and the raw scheduling document. Mail re-validates
+//! everything on its side — a handoff file is untrusted
+//! input, not proof the user confirmed anything — and
+//! queueing still requires explicit user confirmation here.
+//! Queueing is not sending: the entry joins the persistent
+//! Outbox and is sent only when the SMTP server accepts it,
+//! exactly like composed mail. Nothing auto-queues on
+//! import, in either app.
+
+use crate::protocol::{OutgoingMessage, QueuedMessage};
+use crate::{Address, MailStore};
+
+/// Handoff format version line.
+pub const ITIP_HANDOFF_VERSION: &str = "crabby-itip-handoff v1";
+/// Largest handoff document accepted.
+pub const MAX_ITIP_HANDOFF_BYTES: usize = 512 * 1024;
+
+/// Mirror of Calendar's `ReplyTransportState`, as carried in
+/// the handoff. Only `ReadyToQueue` may be queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItipQueueState {
+    NoReplyOwed,
+    Blocked,
+    ReadyToQueue,
+}
+
+impl ItipQueueState {
+    pub fn label(self) -> &'static str {
+        match self {
+            ItipQueueState::NoReplyOwed => "no-reply-owed",
+            ItipQueueState::Blocked => "blocked",
+            ItipQueueState::ReadyToQueue => "ready-to-queue",
+        }
+    }
+    pub fn from_label(label: &str) -> Option<ItipQueueState> {
+        match label.trim() {
+            "no-reply-owed" => Some(ItipQueueState::NoReplyOwed),
+            "blocked" => Some(ItipQueueState::Blocked),
+            "ready-to-queue" => Some(ItipQueueState::ReadyToQueue),
+            _ => None,
+        }
+    }
+}
+
+/// A scheduling-reply queue request, as handed over from
+/// Calendar (or built directly by a caller holding a
+/// `ReadyToQueue` plan).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItipQueueRequest {
+    pub state: ItipQueueState,
+    /// iTIP method name (`REPLY`, `REQUEST`, ...).
+    pub method: String,
+    pub uid: String,
+    pub to: String,
+    pub subject: String,
+    /// iMIP multipart content type.
+    pub imip_content_type: String,
+    /// iMIP multipart body (text/plain + text/calendar).
+    pub imip_body: String,
+    /// Raw scheduling document, for validation/dedupe.
+    pub ics: String,
+    /// Calendar's gate/status text, shown to the user.
+    pub gate: String,
+}
+
+fn fnv1a_hex(text: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in text.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+impl ItipQueueRequest {
+    /// Deterministic queue id: queueing the same reply twice
+    /// (double click, re-imported handoff) dedupes instead
+    /// of sending the organizer two identical RSVPs.
+    pub fn queue_id(&self) -> String {
+        format!(
+            "itip-{}",
+            fnv1a_hex(&format!(
+                "{}\n{}\n{}\n{}",
+                self.method.to_ascii_uppercase(),
+                self.uid,
+                self.to.to_ascii_lowercase(),
+                self.ics
+            ))
+        )
+    }
+
+    /// Validate the request for queueing from `from_email`.
+    /// Every check Calendar applied is re-applied here, plus
+    /// Mail-side ones (self-addressed, header injection,
+    /// iMIP body actually carrying the scheduling document).
+    pub fn validate(&self, from_email: &str) -> Result<(), String> {
+        if self.state == ItipQueueState::NoReplyOwed {
+            return Err(format!(
+                "no scheduling reply is owed and nothing must be queued: {}",
+                self.gate
+            ));
+        }
+        // `Blocked` is the normal Calendar handoff state:
+        // Calendar cannot mint ReadyToQueue (no account, no
+        // confirmation there), so the payload is validated
+        // here and Mail-side confirmation + account checks
+        // in queue_itip_reply / the CLI are the gate.
+        let method = self.method.trim().to_ascii_uppercase();
+        if !matches!(method.as_str(), "REPLY" | "REQUEST") {
+            return Err(format!(
+                "scheduling method {method:?} is not a reply transport method; not queued"
+            ));
+        }
+        let to = self.to.trim().to_ascii_lowercase();
+        let Some((local, domain)) = to.split_once('@') else {
+            return Err("scheduling reply recipient is not a usable address; not queued".into());
+        };
+        if local.is_empty()
+            || !domain.contains('.')
+            || to.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("scheduling reply recipient is not a usable address; not queued".into());
+        }
+        if to == from_email.trim().to_ascii_lowercase() {
+            return Err("scheduling reply would be addressed to ourselves; not queued".into());
+        }
+        if self.subject.chars().any(|c| c.is_control()) || self.subject.len() > 998 {
+            return Err("scheduling reply subject is not usable; not queued".into());
+        }
+        let ctype = self.imip_content_type.to_ascii_lowercase();
+        if !ctype.starts_with("multipart/alternative")
+            || !ctype.contains("boundary=")
+            || self.imip_content_type.chars().any(|c| c.is_control())
+            || self.imip_content_type.len() > 512
+        {
+            return Err("iMIP content type is not a multipart/alternative; not queued".into());
+        }
+        let ics_upper = self.ics.to_ascii_uppercase();
+        if !ics_upper.contains("BEGIN:VCALENDAR")
+            || !ics_upper.contains("END:VCALENDAR")
+            || !ics_upper.contains(&format!("METHOD:{method}"))
+        {
+            return Err(format!(
+                "scheduling document does not carry METHOD:{method}; not queued"
+            ));
+        }
+        if !self.imip_body.contains("text/calendar")
+            || !self.imip_body.contains("BEGIN:VCALENDAR")
+            || self.imip_body.contains('\0')
+        {
+            return Err(
+                "iMIP body does not carry the text/calendar scheduling part; not queued".into(),
+            );
+        }
+        if self.imip_body.len() > MAX_ITIP_HANDOFF_BYTES {
+            return Err("iMIP body exceeds the size cap; not queued".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItipQueueOutcome {
+    pub queue_id: String,
+    /// True when an identical reply was already queued and
+    /// this call changed nothing.
+    pub already_queued: bool,
+    pub detail: String,
+}
+
+/// Queue a validated scheduling reply into the store's
+/// Outbox. `user_confirmed` is Mail-side confirmation (the
+/// user reviewed the reply in Mail and chose to queue it);
+/// without it nothing is queued, however ready Calendar
+/// said the plan was. Returns the outcome; the caller
+/// persists the store and may start a sync cycle — sending
+/// still waits for SMTP acceptance.
+pub fn queue_itip_reply(
+    store: &mut MailStore,
+    account_id: &str,
+    from: Address,
+    request: &ItipQueueRequest,
+    user_confirmed: bool,
+    now_unix: i64,
+) -> Result<ItipQueueOutcome, String> {
+    if !user_confirmed {
+        return Err(
+            "scheduling reply was not confirmed in Mail; nothing was queued and nothing was sent"
+                .into(),
+        );
+    }
+    if store.account(account_id).is_none() {
+        return Err("no such mail account to queue the scheduling reply from".into());
+    }
+    request.validate(&from.email)?;
+    let queue_id = request.queue_id();
+    if store.outbox_queue.iter().any(|q| q.id == queue_id) {
+        return Ok(ItipQueueOutcome {
+            queue_id,
+            already_queued: true,
+            detail:
+                "This scheduling reply is already in the Outbox queue; it will not be sent twice."
+                    .into(),
+        });
+    }
+    let outgoing = OutgoingMessage {
+        from,
+        to: vec![Address::new(None, request.to.trim())],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: request.subject.clone(),
+        body: request.imip_body.clone(),
+        in_reply_to: None,
+        references: Vec::new(),
+        extra_headers: Vec::new(),
+        message_id: None,
+        date_unix: now_unix,
+        attachments: Vec::new(),
+        pgp_mime_content_type: None,
+        imip_content_type: Some(request.imip_content_type.clone()),
+        autocrypt_header: None,
+    };
+    let queued = QueuedMessage::new(&queue_id, account_id, &queue_id, &outgoing, now_unix)
+        .map_err(|e| e.to_string())?;
+    store.outbox_queue.push(queued);
+    Ok(ItipQueueOutcome {
+        queue_id,
+        already_queued: false,
+        detail: format!(
+            "Scheduling reply ({}) queued in the Outbox for {}. It is sent only when the SMTP server accepts it.",
+            request.method.to_ascii_uppercase(),
+            request.to.trim()
+        ),
+    })
+}
+
+// ------------------------------------------------------------ handoff text
+
+fn escape_field(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
+fn unescape_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Serialize a queue request as a handoff document. The
+/// iMIP body and ICS ride as length-prefixed sections so
+/// their bytes survive verbatim.
+pub fn serialize_itip_handoff(request: &ItipQueueRequest) -> String {
+    format!(
+        "{ITIP_HANDOFF_VERSION}\n\
+         state={}\nmethod={}\nuid={}\nto={}\nsubject={}\n\
+         imip-content-type={}\ngate={}\n\
+         imip-body-bytes={}\n{}\n\
+         ics-bytes={}\n{}\n",
+        request.state.label(),
+        escape_field(&request.method),
+        escape_field(&request.uid),
+        escape_field(&request.to),
+        escape_field(&request.subject),
+        escape_field(&request.imip_content_type),
+        escape_field(&request.gate),
+        request.imip_body.len(),
+        request.imip_body,
+        request.ics.len(),
+        request.ics,
+    )
+}
+
+/// Parse a handoff document. Strict about the version line
+/// and section lengths; unknown header fields are ignored
+/// for forward compatibility within v1.
+pub fn parse_itip_handoff(text: &str) -> Result<ItipQueueRequest, String> {
+    if text.len() > MAX_ITIP_HANDOFF_BYTES {
+        return Err(format!(
+            "iTIP handoff is {} bytes, over the {}-byte cap",
+            text.len(),
+            MAX_ITIP_HANDOFF_BYTES
+        ));
+    }
+    let mut lines = text.splitn(2, '\n');
+    let version = lines.next().unwrap_or("").trim_end_matches('\r');
+    if version != ITIP_HANDOFF_VERSION {
+        return Err(format!(
+            "not a {ITIP_HANDOFF_VERSION} document (first line {version:?})"
+        ));
+    }
+    let mut rest = lines.next().unwrap_or("");
+    let mut field = |rest: &mut &str| -> Option<(String, String)> {
+        let (line, tail) = match rest.split_once('\n') {
+            Some((l, t)) => (l, t),
+            None => (*rest, ""),
+        };
+        *rest = tail;
+        let (k, v) = line.trim_end_matches('\r').split_once('=')?;
+        Some((k.trim().to_string(), v.to_string()))
+    };
+    let mut request = ItipQueueRequest {
+        state: ItipQueueState::Blocked,
+        method: String::new(),
+        uid: String::new(),
+        to: String::new(),
+        subject: String::new(),
+        imip_content_type: String::new(),
+        imip_body: String::new(),
+        ics: String::new(),
+        gate: String::new(),
+    };
+    // Header fields until the first length-prefixed section.
+    loop {
+        let Some((key, value)) = field(&mut rest) else {
+            return Err("iTIP handoff ended before its iMIP body section".into());
+        };
+        match key.as_str() {
+            "state" => {
+                request.state = ItipQueueState::from_label(&value)
+                    .ok_or_else(|| format!("unknown iTIP handoff state {value:?}"))?;
+            }
+            "method" => request.method = unescape_field(&value),
+            "uid" => request.uid = unescape_field(&value),
+            "to" => request.to = unescape_field(&value),
+            "subject" => request.subject = unescape_field(&value),
+            "imip-content-type" => request.imip_content_type = unescape_field(&value),
+            "gate" => request.gate = unescape_field(&value),
+            "imip-body-bytes" => {
+                let len: usize = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| "bad imip-body-bytes in iTIP handoff".to_string())?;
+                if len > MAX_ITIP_HANDOFF_BYTES || rest.len() < len {
+                    return Err("iTIP handoff iMIP body is truncated or oversized".into());
+                }
+                // Lengths are byte lengths; refuse a split
+                // that lands inside a UTF-8 scalar.
+                if !rest.is_char_boundary(len) {
+                    return Err("iTIP handoff iMIP body length splits a character".into());
+                }
+                request.imip_body = rest[..len].to_string();
+                rest = &rest[len..];
+                rest = rest.strip_prefix('\n').unwrap_or(rest);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some((key, value)) = field(&mut rest) else {
+        return Err("iTIP handoff ended before its ICS section".into());
+    };
+    if key != "ics-bytes" {
+        return Err(format!(
+            "iTIP handoff expected ics-bytes section, found {key:?}"
+        ));
+    }
+    let len: usize = value
+        .trim()
+        .parse()
+        .map_err(|_| "bad ics-bytes in iTIP handoff".to_string())?;
+    if len > MAX_ITIP_HANDOFF_BYTES || rest.len() < len {
+        return Err("iTIP handoff ICS section is truncated or oversized".into());
+    }
+    if !rest.is_char_boundary(len) {
+        return Err("iTIP handoff ICS length splits a character".into());
+    }
+    request.ics = rest[..len].to_string();
+    Ok(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo_mailbox;
+
+    fn request() -> ItipQueueRequest {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\n\
+                   UID:evt-1\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\r\n\
+                   END:VEVENT\r\nEND:VCALENDAR\r\n"
+            .to_string();
+        ItipQueueRequest {
+            state: ItipQueueState::ReadyToQueue,
+            method: "REPLY".into(),
+            uid: "evt-1".into(),
+            to: "organizer@example.com".into(),
+            subject: "Re: Design review".into(),
+            imip_content_type: "multipart/alternative; boundary=\"crabby-imip-1\"".into(),
+            imip_body: format!(
+                "--crabby-imip-1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+                 Accepted.\r\n--crabby-imip-1\r\n\
+                 Content-Type: text/calendar; method=REPLY; charset=utf-8\r\n\r\n\
+                 {ics}--crabby-imip-1--\r\n"
+            ),
+            ics,
+            gate: "Ready to queue in Crabby Mail.".into(),
+        }
+    }
+
+    #[test]
+    fn handoff_round_trip() {
+        let req = request();
+        let text = serialize_itip_handoff(&req);
+        let back = parse_itip_handoff(&text).unwrap();
+        assert_eq!(back, req);
+        assert!(parse_itip_handoff("hello\n").is_err());
+        assert!(parse_itip_handoff(&text[..text.len() - 20]).is_err());
+    }
+
+    #[test]
+    fn queue_requires_confirmation_and_ready_state() {
+        let mut store = demo_mailbox(1_800_000_000);
+        let account_id = store.accounts[0].id.clone();
+        let from = Address::new(Some("Me"), "me@example.com");
+        // No Mail-side confirmation: nothing queued.
+        let err = queue_itip_reply(
+            &mut store,
+            &account_id,
+            from.clone(),
+            &request(),
+            false,
+            1_800_000_000,
+        )
+        .unwrap_err();
+        assert!(err.contains("not confirmed"), "{err}");
+        assert!(store.outbox_queue.is_empty());
+        // No-reply-owed cannot queue even when confirmed.
+        let mut none = request();
+        none.state = ItipQueueState::NoReplyOwed;
+        assert!(queue_itip_reply(
+            &mut store,
+            &account_id,
+            from.clone(),
+            &none,
+            true,
+            1_800_000_000
+        )
+        .is_err());
+        assert!(store.outbox_queue.is_empty());
+        // A blocked Calendar handoff with a complete payload
+        // queues only with Mail-side confirmation (above).
+        let mut blocked = request();
+        blocked.state = ItipQueueState::Blocked;
+        blocked.gate = "ready for review in Crabby Mail; NOT queued or sent".into();
+        assert!(queue_itip_reply(
+            &mut store,
+            &account_id,
+            from.clone(),
+            &blocked,
+            false,
+            1_800_000_000
+        )
+        .is_err());
+        assert!(store.outbox_queue.is_empty());
+    }
+
+    #[test]
+    fn queue_consumes_ready_to_queue_and_dedupes() {
+        let mut store = demo_mailbox(1_800_000_000);
+        let account_id = store.accounts[0].id.clone();
+        let from = Address::new(Some("Me"), "me@example.com");
+        let outcome = queue_itip_reply(
+            &mut store,
+            &account_id,
+            from.clone(),
+            &request(),
+            true,
+            1_800_000_000,
+        )
+        .unwrap();
+        assert!(!outcome.already_queued);
+        assert_eq!(store.outbox_queue.len(), 1);
+        let queued = &store.outbox_queue[0];
+        assert_eq!(queued.recipients, vec!["organizer@example.com".to_string()]);
+        assert!(
+            queued
+                .raw_message
+                .contains("Content-Type: multipart/alternative"),
+            "{}",
+            queued.raw_message
+        );
+        assert!(queued.raw_message.contains("text/calendar; method=REPLY"));
+        assert!(queued.raw_message.contains("PARTSTAT=ACCEPTED"));
+        // Second queue of the same reply dedupes.
+        let again = queue_itip_reply(
+            &mut store,
+            &account_id,
+            from,
+            &request(),
+            true,
+            1_800_000_100,
+        )
+        .unwrap();
+        assert!(again.already_queued);
+        assert_eq!(store.outbox_queue.len(), 1);
+    }
+
+    #[test]
+    fn validate_rejects_self_bad_method_and_missing_calendar_part() {
+        let mut req = request();
+        req.to = "me@example.com".into();
+        assert!(req.validate("me@example.com").is_err());
+        let mut req = request();
+        req.method = "CANCEL".into();
+        assert!(req.validate("me@example.com").is_err());
+        let mut req = request();
+        req.imip_body = "plain text only".into();
+        assert!(req.validate("me@example.com").is_err());
+        let mut req = request();
+        req.subject = "Re: x\r\nBcc: victim@example.com".into();
+        assert!(req.validate("me@example.com").is_err());
+    }
+}

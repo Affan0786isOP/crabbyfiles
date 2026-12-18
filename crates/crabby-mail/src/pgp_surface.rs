@@ -28,24 +28,32 @@
 //!   GUI dialog: list, select, verify/unverify, remove (with
 //!   confirmation; own keys need a stronger confirm), export
 //!   public key. The dialog itself lives in `main.rs`.
-//! - **Keyserver / WKD, honestly gated.** URL construction
-//!   (WKD advanced + direct, z-base-32 of SHA-1(local part);
-//!   HKP/VKS keyserver queries), response parsing (HKP
-//!   machine-readable index), and — critically — validation
-//!   of a fetched key against the query (fingerprint or
-//!   address must match, secret material refused, import
-//!   unverified) are real. The network fetch itself is *not*
-//!   wired: [`plan_key_lookup`] returns a plan whose
-//!   transport step is explicitly gated, because a lookup
-//!   leaks who you are about to write to and must be a
-//!   deliberate, user-confirmed action through a reviewed
-//!   HTTPS path, never automatic on compose. Nothing here
-//!   pretends a fetch happened.
+//! - **Keyserver / WKD, honestly gated (Leap-17: fetch
+//!   wired).** URL construction (WKD advanced + direct,
+//!   z-base-32 of SHA-1(local part); HKP/VKS keyserver
+//!   queries), response parsing (HKP machine-readable
+//!   index), validation of a fetched key against the query
+//!   (fingerprint or address must match, secret material
+//!   refused, import unverified), and the HTTPS fetch itself
+//!   ([`HttpsKeyFetchTransport`] over the foundation TLS
+//!   client, bounded redirects/size, WKD-advanced ->
+//!   WKD-direct -> keyserver fallback) are real. The gate is
+//!   unchanged: a lookup leaks who you are about to write
+//!   to, so [`fetch_key_lookup`] refuses unless the plan is
+//!   user-confirmed, and nothing fetches automatically on
+//!   compose or receipt.
+//! - **Leap-17 completions.** Own mutual-preference toggle
+//!   state ([`AutocryptPreference`], persisted, off by
+//!   default), a harvest watermark ([`HarvestWatermark`]) so
+//!   receipt sweeps skip already-harvested messages instead
+//!   of re-importing the whole store, dialog paging
+//!   ([`KeyPager`]), and the generate/import/lookup form
+//!   model ([`KeyFormState`]) behind the key dialog.
 
 use crate::openpgp::{
-    build_encrypted_mime, build_signed_mime, export_public_key, fingerprint_grouped,
-    parse_autocrypt_header, parse_keys, EncryptOptions, KeyTrust, Keyring, PgpError, PgpKey,
-    PgpResult,
+    build_encrypted_mime, build_signed_mime, export_public_key, fingerprint_grouped, generate_key,
+    parse_autocrypt_header, parse_keys, protect_key, EncryptOptions, KeyTrust, Keyring, PgpError,
+    PgpKey, PgpResult,
 };
 use crate::{base64_encode, Attachment, Message};
 
@@ -703,6 +711,13 @@ pub struct KeyManager {
     pub notice: String,
     /// Armored public key produced by the last export action.
     pub exported_public_key: Option<String>,
+    /// Leap-17 dialog paging over the key list.
+    pub pager: KeyPager,
+    /// Leap-17 generate/import/lookup form state.
+    pub form: KeyFormState,
+    /// Leap-17 own Autocrypt prefer-encrypt=mutual opt-in.
+    /// Off by default; only the dialog toggle flips it.
+    pub own_prefer_encrypt: bool,
 }
 
 impl KeyManager {
@@ -713,6 +728,7 @@ impl KeyManager {
         if row_count > 0 {
             self.selected = index.min(row_count - 1);
             self.confirm_remove = false;
+            self.pager.ensure_visible(self.selected, row_count);
         }
     }
     pub fn move_selection(&mut self, delta: i32, row_count: usize) {
@@ -954,8 +970,8 @@ pub fn plan_key_lookup(
         source,
         url,
         transport_gate: if user_confirmed {
-            "Lookup confirmed by user; fetch runs only through the reviewed HTTPS path and \
-             the returned key is validated against the query before import (unverified)."
+            "Lookup confirmed by user; the HTTPS fetch may run now and the returned key \
+             is validated against the query before import (unverified)."
                 .into()
         } else {
             "Not fetched: a key lookup tells the server whose key you want, so it runs only \
@@ -1113,6 +1129,975 @@ pub fn import_fetched_key(
     // merge path is the same as every other import.
     keyring.import(export_public_key(key).as_bytes())?;
     Ok(fingerprint)
+}
+
+// ------------------------------------------------------------ Leap-17: preference, watermark, paging, form, fetch
+
+/// Own Autocrypt `prefer-encrypt` preference. `mutual` is an
+/// explicit opt-in: it tells peers we prefer encrypted mail
+/// and feeds the recommendation table, so it is never turned
+/// on silently. Persisted as text next to the peer state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutocryptPreference {
+    pub prefer_encrypt: bool,
+}
+
+impl AutocryptPreference {
+    pub fn label(self) -> &'static str {
+        if self.prefer_encrypt {
+            "mutual (prefer encrypted mail)"
+        } else {
+            "nopref (no encryption preference)"
+        }
+    }
+    /// The `prefer-encrypt=` attribute value for our header.
+    pub fn header_value(self) -> &'static str {
+        if self.prefer_encrypt {
+            "mutual"
+        } else {
+            "nopref"
+        }
+    }
+    pub fn toggled(self) -> AutocryptPreference {
+        AutocryptPreference {
+            prefer_encrypt: !self.prefer_encrypt,
+        }
+    }
+    pub fn serialize(self) -> String {
+        format!(
+            "# crabby-mail autocrypt preference v1\nprefer-encrypt={}\n",
+            self.header_value()
+        )
+    }
+    pub fn deserialize(text: &str) -> AutocryptPreference {
+        let mut pref = AutocryptPreference::default();
+        for line in text.lines().take(16) {
+            if let Some(v) = line.trim().strip_prefix("prefer-encrypt=") {
+                pref.prefer_encrypt = v.trim() == "mutual";
+            }
+        }
+        pref
+    }
+}
+
+/// Most harvested-message fingerprints remembered.
+pub const MAX_HARVEST_WATERMARK: usize = 8_192;
+
+/// Harvest watermark: which stored messages have already had
+/// their Autocrypt headers processed, so a receipt sweep
+/// after each sync does not re-import the whole mailbox.
+/// Keyed by message id + a fingerprint of the header values,
+/// so a message whose headers change (re-import, repair) is
+/// harvested again while an unchanged one is skipped.
+/// Bounded; oldest entries evict first (re-harvesting an
+/// evicted message is harmless and idempotent).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HarvestWatermark {
+    entries: Vec<(String, u64)>,
+    /// Newest message date processed (display/diagnostics).
+    pub last_message_unix: i64,
+    pub harvested_total: u64,
+    pub skipped_total: u64,
+}
+
+fn fnv1a(bytes: &[u8], mut hash: u64) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+pub fn harvest_message_fingerprint(msg: &Message) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = fnv1a(msg.from.email.as_bytes(), hash);
+    hash = fnv1a(&msg.date_unix.to_le_bytes(), hash);
+    if let Some(v) = &msg.autocrypt {
+        hash = fnv1a(v.as_bytes(), hash);
+    }
+    for v in &msg.autocrypt_gossip {
+        hash = fnv1a(v.as_bytes(), hash);
+    }
+    hash
+}
+
+impl HarvestWatermark {
+    pub fn new() -> HarvestWatermark {
+        HarvestWatermark::default()
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn contains(&self, msg: &Message) -> bool {
+        let fp = harvest_message_fingerprint(msg);
+        self.entries
+            .iter()
+            .any(|(id, seen)| id == &msg.id && *seen == fp)
+    }
+    fn record(&mut self, msg: &Message) {
+        let fp = harvest_message_fingerprint(msg);
+        self.entries.retain(|(id, _)| id != &msg.id);
+        self.entries.push((msg.id.clone(), fp));
+        while self.entries.len() > MAX_HARVEST_WATERMARK {
+            self.entries.remove(0);
+        }
+        if msg.date_unix > self.last_message_unix {
+            self.last_message_unix = msg.date_unix;
+        }
+    }
+    pub fn serialize(&self) -> String {
+        let mut out = format!(
+            "# crabby-mail harvest watermark v1\nlast={} harvested={} skipped={}\n",
+            self.last_message_unix, self.harvested_total, self.skipped_total
+        );
+        for (id, fp) in &self.entries {
+            // Message ids are arbitrary text; hex keeps the
+            // line format unambiguous.
+            let hex: String = id.bytes().map(|b| format!("{b:02x}")).collect();
+            out.push_str(&format!("seen {fp:016x} {hex}\n"));
+        }
+        out
+    }
+    pub fn deserialize(text: &str) -> HarvestWatermark {
+        let mut wm = HarvestWatermark::new();
+        for line in text.lines().take(MAX_HARVEST_WATERMARK + 2) {
+            let mut parts = line.split_whitespace();
+            match parts.next() {
+                Some("seen") => {
+                    let (Some(fp), Some(hex)) = (parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    let Ok(fp) = u64::from_str_radix(fp, 16) else {
+                        continue;
+                    };
+                    if hex.len() % 2 != 0 || hex.len() > 1024 {
+                        continue;
+                    }
+                    let bytes: Option<Vec<u8>> = (0..hex.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+                        .collect();
+                    if let Some(id) = bytes.and_then(|b| String::from_utf8(b).ok()) {
+                        if wm.entries.len() < MAX_HARVEST_WATERMARK {
+                            wm.entries.push((id, fp));
+                        }
+                    }
+                }
+                Some(first) if first.starts_with("last=") => {
+                    for part in std::iter::once(first).chain(parts) {
+                        if let Some(v) = part.strip_prefix("last=") {
+                            wm.last_message_unix = v.parse().unwrap_or(0);
+                        } else if let Some(v) = part.strip_prefix("harvested=") {
+                            wm.harvested_total = v.parse().unwrap_or(0);
+                        } else if let Some(v) = part.strip_prefix("skipped=") {
+                            wm.skipped_total = v.parse().unwrap_or(0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        wm
+    }
+}
+
+/// Watermarked receipt sweep: harvest only messages whose
+/// Autocrypt headers have not been processed before (or have
+/// changed since). Returns outcomes for newly processed
+/// messages only; skipped messages are counted on the
+/// watermark, never re-imported.
+pub fn harvest_store_watermarked(
+    messages: &[Message],
+    keyring: &mut Keyring,
+    peers: &mut AutocryptPeers,
+    watermark: &mut HarvestWatermark,
+    now_unix: u32,
+) -> Vec<HarvestOutcome> {
+    let mut out = Vec::new();
+    for msg in messages {
+        if msg.autocrypt.is_none() && msg.autocrypt_gossip.is_empty() {
+            continue;
+        }
+        if watermark.contains(msg) {
+            watermark.skipped_total += 1;
+            continue;
+        }
+        out.extend(harvest_message(msg, keyring, peers, now_unix));
+        watermark.record(msg);
+        watermark.harvested_total += 1;
+    }
+    out
+}
+
+/// Dialog paging over the key list (the dialog shows one
+/// page of rows; selection movement keeps the selected row
+/// on the visible page).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyPager {
+    pub page: usize,
+    pub per_page: usize,
+}
+
+impl Default for KeyPager {
+    fn default() -> KeyPager {
+        KeyPager {
+            page: 0,
+            per_page: 6,
+        }
+    }
+}
+
+impl KeyPager {
+    pub fn page_count(&self, total: usize) -> usize {
+        if total == 0 {
+            return 1;
+        }
+        total.div_ceil(self.per_page.max(1))
+    }
+    pub fn clamp(&mut self, total: usize) {
+        self.page = self.page.min(self.page_count(total) - 1);
+    }
+    /// Visible row range `[start, end)` for the current page.
+    pub fn range(&self, total: usize) -> (usize, usize) {
+        let per = self.per_page.max(1);
+        let page = self.page.min(self.page_count(total) - 1);
+        let start = (page * per).min(total);
+        (start, (start + per).min(total))
+    }
+    pub fn next_page(&mut self, total: usize) -> bool {
+        self.clamp(total);
+        if self.page + 1 < self.page_count(total) {
+            self.page += 1;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn prev_page(&mut self, total: usize) -> bool {
+        self.clamp(total);
+        if self.page > 0 {
+            self.page -= 1;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn ensure_visible(&mut self, selected: usize, total: usize) {
+        if total == 0 {
+            self.page = 0;
+            return;
+        }
+        let per = self.per_page.max(1);
+        let (start, end) = self.range(total);
+        if selected < start || selected >= end {
+            self.page = selected / per;
+        }
+        self.clamp(total);
+    }
+    pub fn label(&self, total: usize) -> String {
+        if total == 0 {
+            return "No keys".into();
+        }
+        let (start, end) = self.range(total);
+        format!(
+            "Page {} of {} - keys {}-{} of {}",
+            self.page.min(self.page_count(total) - 1) + 1,
+            self.page_count(total),
+            start + 1,
+            end,
+            total
+        )
+    }
+}
+
+/// Which panel the key dialog shows below the key list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyFormMode {
+    #[default]
+    List,
+    Generate,
+    Import,
+    Lookup,
+}
+
+impl KeyFormMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyFormMode::List => "Keys",
+            KeyFormMode::Generate => "Generate own key",
+            KeyFormMode::Import => "Import key file",
+            KeyFormMode::Lookup => "Look up key (WKD / keyserver)",
+        }
+    }
+}
+
+/// Generate/import/lookup form model for the key dialog.
+/// The passphrase lives only here, masked in the UI, cleared
+/// on close and after a successful generate; it is never
+/// persisted. Lookup carries its own explicit confirmation
+/// flag: arming shows the exact URL, and only a second,
+/// confirmed action may fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyFormState {
+    pub mode: KeyFormMode,
+    pub field: usize,
+    pub name: String,
+    pub email: String,
+    pub passphrase: String,
+    pub import_path: String,
+    pub lookup_query: String,
+    pub lookup_source: LookupSource,
+    /// Set only by the explicit confirm action in the dialog.
+    pub lookup_confirmed: bool,
+    /// URL shown to the user when the lookup was armed; the
+    /// fetch must match it, so editing the query after arming
+    /// disarms instead of fetching something unreviewed.
+    pub lookup_armed_url: Option<String>,
+    pub last_generated_fingerprint: Option<String>,
+}
+
+impl Default for KeyFormState {
+    fn default() -> KeyFormState {
+        KeyFormState {
+            mode: KeyFormMode::List,
+            field: 0,
+            name: String::new(),
+            email: String::new(),
+            passphrase: String::new(),
+            import_path: String::new(),
+            lookup_query: String::new(),
+            lookup_source: LookupSource::WkdAdvanced,
+            lookup_confirmed: false,
+            lookup_armed_url: None,
+            last_generated_fingerprint: None,
+        }
+    }
+}
+
+impl KeyFormState {
+    pub fn open(&mut self, mode: KeyFormMode, prefill_email: Option<&str>) {
+        self.mode = mode;
+        self.field = 0;
+        self.lookup_confirmed = false;
+        self.lookup_armed_url = None;
+        if let Some(email) = prefill_email {
+            match mode {
+                KeyFormMode::Generate if self.email.is_empty() => self.email = email.to_string(),
+                KeyFormMode::Lookup => self.lookup_query = email.to_string(),
+                _ => {}
+            }
+        }
+    }
+    pub fn close(&mut self) {
+        self.mode = KeyFormMode::List;
+        self.field = 0;
+        self.passphrase.clear();
+        self.lookup_confirmed = false;
+        self.lookup_armed_url = None;
+    }
+    pub fn field_count(&self) -> usize {
+        match self.mode {
+            KeyFormMode::List => 0,
+            KeyFormMode::Generate => 3,
+            KeyFormMode::Import => 2,
+            KeyFormMode::Lookup => 1,
+        }
+    }
+    pub fn field_label(&self, index: usize) -> &'static str {
+        match (self.mode, index) {
+            (KeyFormMode::Generate, 0) => "Name",
+            (KeyFormMode::Generate, 1) => "Email",
+            (KeyFormMode::Generate, _) => "Passphrase (protects the secret key)",
+            (KeyFormMode::Import, 0) => "Key file path (.asc)",
+            (KeyFormMode::Import, _) => "Passphrase (only for secret-key files)",
+            (KeyFormMode::Lookup, _) => "Email or fingerprint to look up",
+            _ => "",
+        }
+    }
+    pub fn field_value(&self, index: usize) -> String {
+        match (self.mode, index) {
+            (KeyFormMode::Generate, 0) => self.name.clone(),
+            (KeyFormMode::Generate, 1) => self.email.clone(),
+            (KeyFormMode::Generate, _) => "*".repeat(self.passphrase.chars().count()),
+            (KeyFormMode::Import, 0) => self.import_path.clone(),
+            (KeyFormMode::Import, _) => "*".repeat(self.passphrase.chars().count()),
+            (KeyFormMode::Lookup, _) => self.lookup_query.clone(),
+            _ => String::new(),
+        }
+    }
+    fn field_mut(&mut self) -> Option<&mut String> {
+        match (self.mode, self.field) {
+            (KeyFormMode::Generate, 0) => Some(&mut self.name),
+            (KeyFormMode::Generate, 1) => Some(&mut self.email),
+            (KeyFormMode::Generate, _) => Some(&mut self.passphrase),
+            (KeyFormMode::Import, 0) => Some(&mut self.import_path),
+            (KeyFormMode::Import, _) => Some(&mut self.passphrase),
+            (KeyFormMode::Lookup, _) => Some(&mut self.lookup_query),
+            _ => None,
+        }
+    }
+    pub fn push_text(&mut self, text: &str) {
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if self.mode == KeyFormMode::Lookup && !filtered.is_empty() {
+            // Editing after arming disarms the confirmation.
+            self.lookup_confirmed = false;
+            self.lookup_armed_url = None;
+        }
+        if let Some(field) = self.field_mut() {
+            if field.len() + filtered.len() <= 512 {
+                field.push_str(&filtered);
+            }
+        }
+    }
+    pub fn backspace(&mut self) {
+        if self.mode == KeyFormMode::Lookup {
+            self.lookup_confirmed = false;
+            self.lookup_armed_url = None;
+        }
+        if let Some(field) = self.field_mut() {
+            field.pop();
+        }
+    }
+    pub fn next_field(&mut self) {
+        let count = self.field_count();
+        if count > 0 {
+            self.field = (self.field + 1) % count;
+        }
+    }
+    pub fn cycle_lookup_source(&mut self) {
+        self.lookup_source = match self.lookup_source {
+            LookupSource::WkdAdvanced => LookupSource::WkdDirect,
+            LookupSource::WkdDirect => LookupSource::Keyserver,
+            LookupSource::Keyserver => LookupSource::WkdAdvanced,
+        };
+        self.lookup_confirmed = false;
+        self.lookup_armed_url = None;
+    }
+
+    /// Generate an own key from the form. Refuses a weak
+    /// passphrase, a bad address, and a second own key for
+    /// the same address. The secret is passphrase-protected
+    /// before it enters the keyring, so persisting the
+    /// keyring right after is safe; the form passphrase is
+    /// cleared either way on success.
+    pub fn generate_into(
+        &mut self,
+        keyring: &mut Keyring,
+        now_unix: u32,
+    ) -> Result<String, String> {
+        let name = self.name.trim().to_string();
+        if name.is_empty()
+            || name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '<' | '>'))
+        {
+            return Err("Enter your name for the key's user ID.".into());
+        }
+        let email = self.email.trim().to_ascii_lowercase();
+        if split_email(&email).is_none() {
+            return Err(format!("{email:?} is not a usable email address."));
+        }
+        if self.passphrase.chars().count() < 8 {
+            return Err(
+                "Passphrase must be at least 8 characters; the secret key is never stored unprotected."
+                    .into(),
+            );
+        }
+        if keyring.by_email(&email).iter().any(|k| k.has_secret()) {
+            return Err(format!(
+                "An own key for {email} already exists; remove it first if you mean to replace it."
+            ));
+        }
+        let mut key = generate_key(&name, &email, now_unix, 0).map_err(|e| e.to_string())?;
+        protect_key(&mut key, self.passphrase.as_bytes()).map_err(|e| e.to_string())?;
+        let fingerprint = key.fingerprint_hex();
+        keyring.keys.push(key);
+        self.passphrase.clear();
+        self.last_generated_fingerprint = Some(fingerprint.clone());
+        self.mode = KeyFormMode::List;
+        Ok(fingerprint)
+    }
+
+    /// Import key material (armored or binary) from the
+    /// import form's file bytes. Public keys land unverified;
+    /// a secret key is protected with the form passphrase
+    /// when one is typed, and an unprotected secret without
+    /// a passphrase is refused rather than persisted in the
+    /// clear. Returns a human summary.
+    pub fn import_bytes_into(
+        &mut self,
+        data: &[u8],
+        keyring: &mut Keyring,
+    ) -> Result<String, String> {
+        if data.len() > MAX_KEY_FETCH_BYTES {
+            return Err(format!(
+                "Key file is {} bytes, over the {}-byte import cap.",
+                data.len(),
+                MAX_KEY_FETCH_BYTES
+            ));
+        }
+        // Pre-parse so an unprotected secret can be refused
+        // (or protected) before anything merges.
+        let mut probe = Keyring::new();
+        let report = probe.import(data).map_err(|e| e.to_string())?;
+        let has_secret = probe.keys.iter().any(|k| k.has_secret());
+        if has_secret && self.passphrase.chars().count() < 8 {
+            return Err(
+                "That file contains a secret key. Type a passphrase (8+ characters) in the \
+                 import form so it can be stored protected, or import the public key instead."
+                    .into(),
+            );
+        }
+        if has_secret {
+            for key in &mut probe.keys {
+                protect_key(key, self.passphrase.as_bytes()).map_err(|e| e.to_string())?;
+            }
+            // Re-import the protected form into the real ring.
+            let text = probe.export_keyring(false).map_err(|e| e.to_string())?;
+            // export_keyring adds trust lines; import() reads
+            // the armor blocks and ignores the rest.
+            let real = keyring.import(text.as_bytes()).map_err(|e| e.to_string())?;
+            self.passphrase.clear();
+            self.mode = KeyFormMode::List;
+            return Ok(format!(
+                "Imported own key material ({} added, {} updated), stored passphrase-protected.",
+                real.added, real.updated
+            ));
+        }
+        let real = keyring.import(data).map_err(|e| e.to_string())?;
+        let _ = report;
+        self.mode = KeyFormMode::List;
+        Ok(format!(
+            "Imported {} key(s), {} updated. Imported peer keys stay unverified until you check a fingerprint out of band.",
+            real.added, real.updated
+        ))
+    }
+
+    /// First lookup click: build the plan and arm it, showing
+    /// the exact URL. No network request is made.
+    pub fn arm_lookup(&mut self) -> Result<KeyLookupPlan, String> {
+        let plan = plan_key_lookup(&self.lookup_query, self.lookup_source, None, false)?;
+        self.lookup_armed_url = Some(plan.url.clone());
+        self.lookup_confirmed = false;
+        Ok(plan)
+    }
+
+    /// Second lookup click: confirm the armed URL. Fails if
+    /// nothing is armed or the query changed since arming.
+    pub fn confirm_lookup(&mut self) -> Result<KeyLookupPlan, String> {
+        let Some(armed) = self.lookup_armed_url.clone() else {
+            return Err("Arm the lookup first so you can review the exact URL.".into());
+        };
+        let plan = plan_key_lookup(&self.lookup_query, self.lookup_source, None, true)?;
+        if plan.url != armed {
+            self.lookup_armed_url = None;
+            self.lookup_confirmed = false;
+            return Err(
+                "Lookup query changed since it was armed; review the new URL and confirm again."
+                    .into(),
+            );
+        }
+        self.lookup_confirmed = true;
+        Ok(plan)
+    }
+}
+
+// ------------------------------------------------------------ Leap-17: HTTPS fetch
+
+/// Largest key-lookup response accepted (WKD/keyserver).
+pub const MAX_KEY_FETCH_BYTES: usize = 1024 * 1024;
+/// Redirects followed during a key lookup (HTTPS only).
+pub const MAX_KEY_FETCH_REDIRECTS: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyFetchResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl KeyFetchResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Transport seam for key lookups: production is
+/// [`HttpsKeyFetchTransport`]; tests script responses.
+/// Implementations must refuse non-HTTPS URLs.
+pub trait KeyFetchTransport {
+    fn get(&self, url: &str) -> Result<KeyFetchResponse, String>;
+}
+
+/// Production transport: HTTPS only over the foundation TLS
+/// client with system trust roots, capped response,
+/// `Connection: close`, no cookies/auth/referrer — the only
+/// information sent is the lookup URL itself, which is why
+/// the caller gates on user confirmation.
+pub struct HttpsKeyFetchTransport;
+
+impl KeyFetchTransport for HttpsKeyFetchTransport {
+    fn get(&self, url: &str) -> Result<KeyFetchResponse, String> {
+        use std::io::{Read, Write};
+        let (host, port, path) = parse_key_https_url(url)?;
+        let roots = foundation::tls_client::RootStore::system_cached()
+            .map_err(|e| format!("loading system trust roots: {e}"))?;
+        let mut cfg = foundation::tls_client::TlsConnectConfig::new(roots);
+        cfg.alpn = Vec::new();
+        cfg.timeout = Some(std::time::Duration::from_secs(20));
+        let mut stream = foundation::tls_client::TlsStream::connect(&host, port, &cfg)
+            .map_err(|e| format!("connecting to {host}: {e}"))?;
+        stream
+            .write_all(build_key_get_request(&host, &path).as_bytes())
+            .map_err(|e| format!("sending key lookup to {host}: {e}"))?;
+        stream
+            .flush()
+            .map_err(|e| format!("sending key lookup to {host}: {e}"))?;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.len() > MAX_KEY_FETCH_BYTES + 64 * 1024 {
+                        return Err(format!(
+                            "key lookup response exceeds the {}-byte cap",
+                            MAX_KEY_FETCH_BYTES
+                        ));
+                    }
+                }
+                Err(e) => return Err(format!("reading key lookup response: {e}")),
+            }
+        }
+        parse_key_http_response(&raw)
+    }
+}
+
+pub fn parse_key_https_url(url: &str) -> Result<(String, u16, String), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "key lookup must be an https:// URL (plain HTTP refused)".to_string())?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.contains('@') {
+        return Err("key lookup URL must not carry credentials".into());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (
+            host.to_string(),
+            port.parse::<u16>()
+                .map_err(|_| "bad port in key lookup URL".to_string())?,
+        ),
+        None => (authority.to_string(), 443),
+    };
+    if host.is_empty()
+        || !host.contains('.')
+        || host
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.')))
+    {
+        return Err(format!("{host:?} is not a valid key lookup host"));
+    }
+    if path.chars().any(|c| c.is_control() || c == ' ') {
+        return Err("key lookup URL path is not usable".into());
+    }
+    Ok((host, port, path.to_string()))
+}
+
+pub fn build_key_get_request(host: &str, path: &str) -> String {
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\n\
+         Accept: application/pgp-keys, application/octet-stream, text/plain\r\n\
+         User-Agent: CrabbyMail\r\nConnection: close\r\n\r\n"
+    )
+}
+
+/// Parse an HTTP/1.1 response with a binary body (WKD keys
+/// are binary packets), handling chunked encoding and
+/// Content-Length. Oversized bodies are refused.
+pub fn parse_key_http_response(raw: &[u8]) -> Result<KeyFetchResponse, String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "key lookup returned a malformed HTTP response".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("malformed HTTP status line {status_line:?}"))?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    let rest = &raw[split + 4..];
+    let chunked = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
+    let body = if chunked {
+        decode_chunked_bytes(rest)?
+    } else if let Some(len) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse::<usize>().ok())
+    {
+        if len > MAX_KEY_FETCH_BYTES {
+            return Err(format!(
+                "key lookup response exceeds the {}-byte cap",
+                MAX_KEY_FETCH_BYTES
+            ));
+        }
+        rest[..len.min(rest.len())].to_vec()
+    } else {
+        rest.to_vec()
+    };
+    if body.len() > MAX_KEY_FETCH_BYTES {
+        return Err(format!(
+            "key lookup response exceeds the {}-byte cap",
+            MAX_KEY_FETCH_BYTES
+        ));
+    }
+    Ok(KeyFetchResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn decode_chunked_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "malformed chunked key lookup response".to_string())?;
+        let size_text = String::from_utf8_lossy(&rest[..line_end]).into_owned();
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| "malformed chunk size in key lookup response".to_string())?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if rest.len() < size {
+            return Err("truncated chunked key lookup response".into());
+        }
+        out.extend_from_slice(&rest[..size]);
+        if out.len() > MAX_KEY_FETCH_BYTES {
+            return Err(format!(
+                "key lookup response exceeds the {}-byte cap",
+                MAX_KEY_FETCH_BYTES
+            ));
+        }
+        rest = rest[size..].strip_prefix(b"\r\n").unwrap_or(&rest[size..]);
+    }
+    Ok(out)
+}
+
+/// Resolve a redirect `Location` against the current URL.
+/// Only HTTPS targets are accepted; relative locations stay
+/// on the same host.
+pub fn resolve_key_redirect(current_url: &str, location: &str) -> Result<String, String> {
+    let location = location.trim();
+    if location.starts_with("https://") {
+        parse_key_https_url(location)?;
+        return Ok(location.to_string());
+    }
+    if location.contains("://") {
+        return Err(format!(
+            "key lookup redirect to {location:?} refused: HTTPS only"
+        ));
+    }
+    let (host, port, _path) = parse_key_https_url(current_url)?;
+    let authority = if port == 443 {
+        host
+    } else {
+        format!("{host}:{port}")
+    };
+    if let Some(path) = location.strip_prefix('/') {
+        Ok(format!("https://{authority}/{path}"))
+    } else {
+        Err(format!(
+            "key lookup redirect {location:?} is not an absolute HTTPS URL or path"
+        ))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyLookupAttempt {
+    pub source: LookupSource,
+    pub url: String,
+    pub outcome: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyLookupFetchReport {
+    pub fingerprint: String,
+    pub source: LookupSource,
+    pub url: String,
+    pub attempts: Vec<KeyLookupAttempt>,
+    pub detail: String,
+}
+
+/// Fetch one confirmed plan and import the validated key
+/// (unverified). Refuses outright when the plan is not
+/// user-confirmed — this is the single network entry point
+/// for lookups, so the privacy gate cannot be bypassed by a
+/// caller forgetting to check.
+pub fn fetch_key_lookup(
+    plan: &KeyLookupPlan,
+    transport: &dyn KeyFetchTransport,
+    keyring: &mut Keyring,
+    now_unix: u32,
+) -> Result<KeyLookupFetchReport, String> {
+    if !plan.user_confirmed {
+        return Err("key lookup was not user-confirmed; no network request was made".into());
+    }
+    let mut url = plan.url.clone();
+    let mut attempts = Vec::new();
+    for hop in 0..=MAX_KEY_FETCH_REDIRECTS {
+        let response = transport.get(&url)?;
+        match response.status {
+            200 => {
+                if response.body.is_empty() {
+                    return Err(format!(
+                        "{} returned an empty key response; nothing imported",
+                        plan.source.label()
+                    ));
+                }
+                let fingerprint = import_fetched_key(plan, &response.body, keyring, now_unix)
+                    .map_err(|e| e.to_string())?;
+                attempts.push(KeyLookupAttempt {
+                    source: plan.source,
+                    url: url.clone(),
+                    outcome: "key fetched and validated".into(),
+                });
+                return Ok(KeyLookupFetchReport {
+                    fingerprint: fingerprint.clone(),
+                    source: plan.source,
+                    url,
+                    attempts,
+                    detail: format!(
+                        "Fetched key {fingerprint} via {} and imported it unverified. \
+                         Verify the fingerprint out of band before trusting it.",
+                        plan.source.label()
+                    ),
+                });
+            }
+            301 | 302 | 303 | 307 | 308 => {
+                if hop == MAX_KEY_FETCH_REDIRECTS {
+                    return Err(format!(
+                        "key lookup exceeded {MAX_KEY_FETCH_REDIRECTS} redirects; nothing imported"
+                    ));
+                }
+                let location = response
+                    .header("location")
+                    .ok_or_else(|| "key lookup redirect carried no Location".to_string())?;
+                url = resolve_key_redirect(&url, location)?;
+                attempts.push(KeyLookupAttempt {
+                    source: plan.source,
+                    url: url.clone(),
+                    outcome: format!("redirect ({})", response.status),
+                });
+            }
+            404 => {
+                return Err(format!(
+                    "no key found via {} for {} (HTTP 404); nothing imported",
+                    plan.source.label(),
+                    plan.query
+                ));
+            }
+            status => {
+                return Err(format!(
+                    "{} lookup for {} failed with HTTP {status}; nothing imported",
+                    plan.source.label(),
+                    plan.query
+                ));
+            }
+        }
+    }
+    Err("key lookup redirect loop; nothing imported".into())
+}
+
+/// The ordered fallback chain for an email query: WKD
+/// advanced, WKD direct, then the keyserver. Fingerprint
+/// queries only make sense on the keyserver.
+pub fn plan_key_lookup_chain(
+    query: &str,
+    server: Option<&str>,
+    user_confirmed: bool,
+) -> Result<Vec<KeyLookupPlan>, String> {
+    let trimmed = query.trim();
+    let is_fpr = trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_hexdigit() || c == ' ');
+    if is_fpr {
+        return Ok(vec![plan_key_lookup(
+            trimmed,
+            LookupSource::Keyserver,
+            server,
+            user_confirmed,
+        )?]);
+    }
+    Ok(vec![
+        plan_key_lookup(trimmed, LookupSource::WkdAdvanced, None, user_confirmed)?,
+        plan_key_lookup(trimmed, LookupSource::WkdDirect, None, user_confirmed)?,
+        plan_key_lookup(trimmed, LookupSource::Keyserver, server, user_confirmed)?,
+    ])
+}
+
+/// Fetch with fallback: try each confirmed plan in order,
+/// continuing past not-found/transport failures and
+/// reporting every attempt. Validation failures (wrong key
+/// returned) also fall through to the next source, but the
+/// final error names all of them — nothing is imported
+/// unless one source returns a key that validates.
+pub fn fetch_key_lookup_chain(
+    plans: &[KeyLookupPlan],
+    transport: &dyn KeyFetchTransport,
+    keyring: &mut Keyring,
+    now_unix: u32,
+) -> Result<KeyLookupFetchReport, String> {
+    if plans.is_empty() {
+        return Err("no key lookup plans to fetch".into());
+    }
+    if plans.iter().any(|p| !p.user_confirmed) {
+        return Err("key lookup was not user-confirmed; no network request was made".into());
+    }
+    let mut attempts: Vec<KeyLookupAttempt> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for plan in plans {
+        match fetch_key_lookup(plan, transport, keyring, now_unix) {
+            Ok(mut report) => {
+                attempts.extend(report.attempts.drain(..));
+                report.attempts = attempts;
+                return Ok(report);
+            }
+            Err(e) => {
+                attempts.push(KeyLookupAttempt {
+                    source: plan.source,
+                    url: plan.url.clone(),
+                    outcome: e.clone(),
+                });
+                errors.push(format!("{}: {e}", plan.source.label()));
+            }
+        }
+    }
+    Err(format!(
+        "key lookup found no usable key ({})",
+        errors.join("; ")
+    ))
 }
 
 #[cfg(test)]
@@ -1513,5 +2498,300 @@ mod tests {
             "A".repeat(20_000)
         );
         assert_eq!(crate::parse_mime_message(&huge).autocrypt, None);
+    }
+
+    #[test]
+    fn preference_toggle_persists_and_defaults_off() {
+        let pref = AutocryptPreference::default();
+        assert!(!pref.prefer_encrypt);
+        assert_eq!(pref.header_value(), "nopref");
+        let on = pref.toggled();
+        assert_eq!(on.header_value(), "mutual");
+        assert_eq!(AutocryptPreference::deserialize(&on.serialize()), on);
+        assert_eq!(
+            AutocryptPreference::deserialize("garbage\n"),
+            AutocryptPreference::default()
+        );
+    }
+
+    #[test]
+    fn watermark_skips_unchanged_and_reharvests_changed() {
+        let peer = generate_key("Peer", "peer@example.com", NOW - 100, 0).unwrap();
+        let header = build_autocrypt_header(&peer, "peer@example.com", true).unwrap();
+        let m = msg(
+            "peer@example.com",
+            &["me@example.com"],
+            Some(header.clone()),
+            vec![],
+        );
+        let mut ring = Keyring::new();
+        let mut peers = AutocryptPeers::new();
+        let mut wm = HarvestWatermark::new();
+        let out = harvest_store_watermarked(
+            std::slice::from_ref(&m),
+            &mut ring,
+            &mut peers,
+            &mut wm,
+            NOW,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(wm.harvested_total, 1);
+        // Second sweep: skipped, no outcomes, no duplicate key.
+        let out2 = harvest_store_watermarked(
+            std::slice::from_ref(&m),
+            &mut ring,
+            &mut peers,
+            &mut wm,
+            NOW,
+        );
+        assert!(out2.is_empty());
+        assert_eq!(wm.skipped_total, 1);
+        assert_eq!(ring.keys.len(), 1);
+        // Persistence round trip keeps the skip behavior.
+        let mut wm2 = HarvestWatermark::deserialize(&wm.serialize());
+        assert_eq!(wm2.len(), 1);
+        assert!(harvest_store_watermarked(
+            std::slice::from_ref(&m),
+            &mut ring,
+            &mut peers,
+            &mut wm2,
+            NOW
+        )
+        .is_empty());
+        // Changed header (preference flip) re-harvests.
+        let header2 = build_autocrypt_header(&peer, "peer@example.com", false).unwrap();
+        assert_ne!(header, header2);
+        let m2 = msg(
+            "peer@example.com",
+            &["me@example.com"],
+            Some(header2),
+            vec![],
+        );
+        let out3 = harvest_store_watermarked(&[m2], &mut ring, &mut peers, &mut wm, NOW);
+        assert_eq!(out3.len(), 1);
+        assert_eq!(out3[0].action, HarvestAction::Refreshed);
+        assert!(!peers.peer("peer@example.com").unwrap().prefer_encrypt);
+    }
+
+    #[test]
+    fn pager_pages_and_keeps_selection_visible() {
+        let mut pager = KeyPager::default();
+        assert_eq!(pager.page_count(14), 3);
+        assert_eq!(pager.range(14), (0, 6));
+        assert!(pager.next_page(14));
+        assert_eq!(pager.range(14), (6, 12));
+        assert!(pager.next_page(14));
+        assert_eq!(pager.range(14), (12, 14));
+        assert!(!pager.next_page(14));
+        assert!(pager.label(14).contains("Page 3 of 3"));
+        pager.ensure_visible(0, 14);
+        assert_eq!(pager.page, 0);
+        pager.ensure_visible(13, 14);
+        assert_eq!(pager.page, 2);
+        // Shrinking total clamps instead of stranding.
+        pager.clamp(2);
+        assert_eq!(pager.page, 0);
+        assert_eq!(pager.label(0), "No keys");
+    }
+
+    #[test]
+    fn form_generate_and_import_rules() {
+        let mut ring = Keyring::new();
+        let mut form = KeyFormState::default();
+        form.open(KeyFormMode::Generate, Some("me@example.com"));
+        assert_eq!(form.email, "me@example.com");
+        form.name = "Me".into();
+        form.passphrase = "short".into();
+        assert!(
+            form.generate_into(&mut ring, NOW).is_err(),
+            "weak passphrase"
+        );
+        form.passphrase = "correct horse battery".into();
+        // Masked field never shows the passphrase.
+        form.field = 2;
+        assert!(!form.field_value(2).contains("correct"));
+        let fpr = form.generate_into(&mut ring, NOW).unwrap();
+        assert_eq!(form.mode, KeyFormMode::List);
+        assert!(form.passphrase.is_empty(), "passphrase cleared");
+        let own = ring.by_fingerprint(&fpr).unwrap();
+        assert!(own.has_secret());
+        // Protected at rest: keyring export succeeds.
+        assert!(ring.export_keyring(false).is_ok());
+        // Second own key for same address refused.
+        form.open(KeyFormMode::Generate, Some("me@example.com"));
+        form.name = "Me Again".into();
+        form.passphrase = "another passphrase".into();
+        assert!(form.generate_into(&mut ring, NOW).is_err());
+
+        // Import a peer public key: unverified.
+        let peer = generate_key("Peer", "peer@example.com", NOW - 100, 0).unwrap();
+        let mut form2 = KeyFormState::default();
+        form2.open(KeyFormMode::Import, None);
+        let summary = form2
+            .import_bytes_into(export_public_key(&peer).as_bytes(), &mut ring)
+            .unwrap();
+        assert!(summary.contains("unverified"), "{summary}");
+        assert_eq!(
+            ring.by_email("peer@example.com")[0].trust,
+            KeyTrust::Unknown
+        );
+        // Unprotected secret import without passphrase refused.
+        let other = generate_key("Other", "other@example.com", NOW - 100, 0).unwrap();
+        let secret = crate::openpgp::export_secret_key(&other, true).unwrap();
+        let mut form3 = KeyFormState::default();
+        form3.open(KeyFormMode::Import, None);
+        assert!(form3
+            .import_bytes_into(secret.as_bytes(), &mut ring)
+            .is_err());
+        assert!(ring.by_email("other@example.com").is_empty());
+        // With a passphrase it imports protected.
+        form3.passphrase = "import passphrase".into();
+        form3
+            .import_bytes_into(secret.as_bytes(), &mut ring)
+            .unwrap();
+        assert!(ring.by_email("other@example.com")[0].has_secret());
+        assert!(ring.export_keyring(false).is_ok());
+    }
+
+    struct ScriptedTransport {
+        responses: std::cell::RefCell<Vec<(String, Result<KeyFetchResponse, String>)>>,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+    impl ScriptedTransport {
+        fn new(responses: Vec<(String, Result<KeyFetchResponse, String>)>) -> Self {
+            ScriptedTransport {
+                responses: std::cell::RefCell::new(responses),
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+    impl KeyFetchTransport for ScriptedTransport {
+        fn get(&self, url: &str) -> Result<KeyFetchResponse, String> {
+            self.calls.borrow_mut().push(url.to_string());
+            let mut responses = self.responses.borrow_mut();
+            if let Some(pos) = responses.iter().position(|(u, _)| u == url) {
+                let (_, result) = responses.remove(pos);
+                result
+            } else {
+                Ok(KeyFetchResponse {
+                    status: 404,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+            }
+        }
+    }
+
+    fn ok_response(body: Vec<u8>) -> Result<KeyFetchResponse, String> {
+        Ok(KeyFetchResponse {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/pgp-keys".into())],
+            body,
+        })
+    }
+
+    #[test]
+    fn fetch_requires_confirmation_and_validates() {
+        let peer = generate_key("Peer", "peer@example.com", NOW - 100, 0).unwrap();
+        let plan =
+            plan_key_lookup("peer@example.com", LookupSource::WkdAdvanced, None, false).unwrap();
+        let transport = ScriptedTransport::new(vec![(
+            plan.url.clone(),
+            ok_response(export_public_key(&peer).into_bytes()),
+        )]);
+        let mut ring = Keyring::new();
+        // Unconfirmed: refused before any network call.
+        assert!(fetch_key_lookup(&plan, &transport, &mut ring, NOW).is_err());
+        assert!(transport.calls.borrow().is_empty(), "no request made");
+        // Confirmed: fetched, validated, imported unverified.
+        let plan =
+            plan_key_lookup("peer@example.com", LookupSource::WkdAdvanced, None, true).unwrap();
+        let report = fetch_key_lookup(&plan, &transport, &mut ring, NOW).unwrap();
+        assert_eq!(report.fingerprint, peer.fingerprint_hex());
+        assert_eq!(
+            ring.by_email("peer@example.com")[0].trust,
+            KeyTrust::Unknown
+        );
+        // Wrong key for the address: refused, not imported.
+        let other = generate_key("Other", "other@example.com", NOW - 100, 0).unwrap();
+        let transport2 = ScriptedTransport::new(vec![(
+            plan.url.clone(),
+            ok_response(export_public_key(&other).into_bytes()),
+        )]);
+        let mut ring2 = Keyring::new();
+        assert!(fetch_key_lookup(&plan, &transport2, &mut ring2, NOW).is_err());
+        assert!(ring2.keys.is_empty());
+    }
+
+    #[test]
+    fn fetch_chain_falls_back_and_follows_https_redirects() {
+        let peer = generate_key("Peer", "peer@example.com", NOW - 100, 0).unwrap();
+        let plans = plan_key_lookup_chain("peer@example.com", None, true).unwrap();
+        assert_eq!(plans.len(), 3);
+        assert_eq!(plans[0].source, LookupSource::WkdAdvanced);
+        assert_eq!(plans[1].source, LookupSource::WkdDirect);
+        assert_eq!(plans[2].source, LookupSource::Keyserver);
+        // Advanced 404s (default), direct redirects to the key.
+        let target = "https://example.com/keys/peer.asc".to_string();
+        let transport = ScriptedTransport::new(vec![
+            (
+                plans[1].url.clone(),
+                Ok(KeyFetchResponse {
+                    status: 302,
+                    headers: vec![("Location".into(), target.clone())],
+                    body: Vec::new(),
+                }),
+            ),
+            (target, ok_response(export_public_key(&peer).into_bytes())),
+        ]);
+        let mut ring = Keyring::new();
+        let report = fetch_key_lookup_chain(&plans, &transport, &mut ring, NOW).unwrap();
+        assert_eq!(report.source, LookupSource::WkdDirect);
+        assert!(report.attempts.len() >= 2);
+        // Plain-HTTP redirect refused.
+        assert!(resolve_key_redirect(&plans[0].url, "http://example.com/k").is_err());
+        assert!(parse_key_https_url("http://example.com/k").is_err());
+        // All sources failing names every attempt.
+        let transport2 = ScriptedTransport::new(vec![]);
+        let mut ring2 = Keyring::new();
+        let err = fetch_key_lookup_chain(&plans, &transport2, &mut ring2, NOW).unwrap_err();
+        assert!(err.contains("Web Key Directory"), "{err}");
+        assert!(err.contains("keyserver"), "{err}");
+        assert!(ring2.keys.is_empty());
+    }
+
+    #[test]
+    fn http_response_binary_and_chunked_parse() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/pgp-keys\r\n\
+                    Content-Length: 4\r\n\r\n\x99\x01\x02\x03extra";
+        let resp = parse_key_http_response(raw).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, vec![0x99, 1, 2, 3]);
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                        3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        let resp2 = parse_key_http_response(chunked).unwrap();
+        assert_eq!(resp2.body, b"abcde".to_vec());
+        let req = build_key_get_request("openpgpkey.example.com", "/hu/x?l=peer");
+        assert!(req.starts_with("GET /hu/x?l=peer HTTP/1.1\r\n"));
+        assert!(!req.contains("Cookie"));
+    }
+
+    #[test]
+    fn lookup_form_arm_then_confirm() {
+        let mut form = KeyFormState::default();
+        form.open(KeyFormMode::Lookup, Some("peer@example.com"));
+        // Confirm before arm fails.
+        assert!(form.confirm_lookup().is_err());
+        let plan = form.arm_lookup().unwrap();
+        assert!(!plan.user_confirmed);
+        assert!(plan.url.contains("openpgpkey.example.com"));
+        let confirmed = form.confirm_lookup().unwrap();
+        assert!(confirmed.user_confirmed);
+        assert_eq!(confirmed.url, plan.url);
+        // Editing the query disarms.
+        form.push_text("x");
+        assert!(!form.lookup_confirmed);
+        assert!(form.lookup_armed_url.is_none());
+        assert!(form.confirm_lookup().is_err());
     }
 }
