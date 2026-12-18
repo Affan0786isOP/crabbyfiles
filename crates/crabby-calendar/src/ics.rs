@@ -120,6 +120,10 @@ pub struct IcsImport {
     /// definition, with a warning). Each event using one also
     /// carries its definition on its zone.
     pub timezones: Vec<VTimeZone>,
+    /// Leap-15: `VAVAILABILITY` documents (RFC 7953) from the
+    /// document, parsed by [`crate::vavailability`] instead of
+    /// skipped as unsupported.
+    pub availability: Vec<crate::vavailability::AvailabilityDoc>,
     /// Non-fatal notes (skipped components, unresolved zones, ...).
     pub warnings: Vec<String>,
 }
@@ -1245,7 +1249,10 @@ pub fn parse_ics(
                         // nested props, not fatal. STANDARD /
                         // DAYLIGHT inside VTIMEZONE were already
                         // collected by the pre-scan.
-                        if !matches!(other, "STANDARD" | "DAYLIGHT") {
+                        if !matches!(
+                            other,
+                            "STANDARD" | "DAYLIGHT" | "VAVAILABILITY" | "AVAILABLE"
+                        ) {
                             warnings.push(format!(
                                 "line {line_no}: skipped unsupported component {other}"
                             ));
@@ -1428,6 +1435,7 @@ pub fn parse_ics(
         calendar,
         events,
         timezones,
+        availability: crate::vavailability::parse_vavailability(input),
         warnings,
     })
 }

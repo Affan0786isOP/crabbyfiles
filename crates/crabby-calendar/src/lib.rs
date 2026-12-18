@@ -105,14 +105,19 @@ pub use transition_planner::{
     MAX_TRANSITION_GAP_MINUTES, MAX_TRAVEL_MINUTES, MAX_TRAVEL_MODE_CHARS, MAX_TRAVEL_OVERRIDES,
 };
 pub mod tz;
+pub mod vavailability;
+pub use vavailability::{
+    combined_free_spans, parse_vavailability, write_vavailability_ics, AvailabilityDoc,
+    AvailablePeriod, BusyType, MAX_AVAILABLE_PERIODS, MAX_AVAILABILITY_DOCS,
+};
 pub mod vtimezone;
 pub use crabby_suite_ui::png;
 pub mod views;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    EventSummary, FreeBusySummary, Invitation, JournalSummary, TaskDependencySummary,
-    TaskOccurrenceSummary,
+    AvailabilitySummary, EventSummary, FreeBusySummary, Invitation, JournalSummary,
+    TaskDependencySummary, TaskOccurrenceSummary,
 };
 pub use caldav::{
     calendar_list_request, calendar_multiget_request, calendar_query_request,

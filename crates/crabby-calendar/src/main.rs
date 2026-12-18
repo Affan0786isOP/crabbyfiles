@@ -6325,8 +6325,23 @@ fn build_app(args: &Args) -> Result<App, String> {
             ));
         }
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-        let imp = parse_ics(&text, "imported", "Imported", "#2563EB")
+        let mut imp = parse_ics(&text, "imported", "Imported", "#2563EB")
             .map_err(|e| format!("{path}: {e}"))?;
+        // Leap-15: VAVAILABILITY documents persist in the store
+        // meta (dedupe by UID, imported copy wins), so an
+        // availability import survives restart like events do.
+        if !imp.availability.is_empty() {
+            let mut docs = parse_vavailability(&meta.availability_ics);
+            for doc in imp.availability.drain(..) {
+                if let Some(existing) = docs.iter_mut().find(|d| d.uid == doc.uid) {
+                    *existing = doc;
+                } else {
+                    docs.push(doc);
+                }
+            }
+            meta.availability_ics =
+                write_vavailability_ics(&docs, DateTime::midnight(today));
+        }
         if store_path.is_some() {
             let report = merge_import(&mut store, imp);
             for warning in &report.warnings {

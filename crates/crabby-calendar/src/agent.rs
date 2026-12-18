@@ -233,6 +233,21 @@ pub struct JournalSummary {
     pub excerpt: Option<String>,
 }
 
+/// One document from `preview_availability` (Leap-15):
+/// identity, busy type, validation problems, and merged free
+/// spans in the requested window. No description text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AvailabilitySummary {
+    pub uid: String,
+    pub summary: String,
+    pub busy_type: crate::vavailability::BusyType,
+    pub priority: u8,
+    pub periods: usize,
+    pub problems: Vec<String>,
+    pub free_spans: Vec<crate::availability::TimeSpan>,
+    pub available_minutes: i64,
+}
+
 /// One task from `task_occurrences` (Leap-6): summary fields
 /// plus occurrence anchors in the requested window, with
 /// EXDATE/RDATE applied. No description text.
@@ -1599,6 +1614,69 @@ impl AgentApi {
         Ok(next_up(&self.store, at))
     }
 
+    /// Preview VAVAILABILITY documents from ICS text
+    /// (Leap-15, RFC 7953): parse bounded, expand AVAILABLE
+    /// periods (RRULE/EXDATE/RDATE) to merged free spans in
+    /// `[from, to)`, clipped to each document window, with
+    /// validation problems named. Stateless preview like
+    /// `task_occurrences`; nothing is imported or mutated
+    /// (persisted availability lives in the store meta, which
+    /// this facade does not carry).
+    pub fn preview_availability(
+        &mut self,
+        ics_text: &str,
+        from: DateTime,
+        to: DateTime,
+        now: i64,
+    ) -> Result<Vec<AvailabilitySummary>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "preview_availability",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if ics_text.len() > MAX_IMPORT_BYTES {
+            return Err(format!(
+                "availability ICS too large (max {MAX_IMPORT_BYTES} bytes)"
+            ));
+        }
+        if to <= from || from.seconds_until(to) > MAX_WINDOW_DAYS * 86_400 {
+            return Err(format!(
+                "availability window must be within {MAX_WINDOW_DAYS} days"
+            ));
+        }
+        let docs = crate::vavailability::parse_vavailability(ics_text);
+        let out: Vec<AvailabilitySummary> = docs
+            .iter()
+            .take(MAX_RESULTS)
+            .map(|d| AvailabilitySummary {
+                uid: d.uid.clone(),
+                summary: d.summary.clone(),
+                busy_type: d.busy_type,
+                priority: d.priority,
+                periods: d.periods.len(),
+                problems: d.validate(),
+                free_spans: d.free_spans(from, to),
+                available_minutes: d.available_minutes(from, to),
+            })
+            .collect();
+        self.log(
+            now,
+            "preview_availability",
+            format!(
+                "{} availability document(s) previewed from ICS text; nothing imported",
+                out.len()
+            ),
+            true,
+            "read-only preview",
+        );
+        Ok(out)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1795,6 +1873,13 @@ impl AgentApi {
             info(
                 "plan_series_split",
                 "Dry-run splitting a recurring series at an occurrence (this and following): occurrences kept, exceptions migrated, truncation; nothing changed",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "preview_availability",
+                "Preview VAVAILABILITY documents (RFC 7953) from ICS text: merged free spans in a window, busy type, validation problems; stateless, nothing imported",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -2545,8 +2630,9 @@ mod tests {
         assert!(find("upcoming_reminders").allowed);
         assert!(find("presence_day_brief").allowed);
         assert!(find("presence_focus_audit").allowed);
+        assert!(find("preview_availability").allowed);
         assert!(!find("create_calendar").allowed && find("create_calendar").requires_confirmation);
-        assert_eq!(actions.len(), 33); // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions, +Leap-14 series split, +presence (4)
+        assert_eq!(actions.len(), 34); // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions, +Leap-14 series split, +presence (4), +Leap-15 preview_availability
     }
 
     #[test]

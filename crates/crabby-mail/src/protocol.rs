@@ -135,6 +135,10 @@ use std::time::Duration;
 
 use foundation::tls_client::{RootStore, TlsConnectConfig, TlsStream};
 
+use crate::quota::{
+    capabilities_offer_quota, parse_quota_responses, quota_resources_from_capabilities,
+    validate_setquota, MailboxQuota, QuotaRoot, QuotaSnapshot,
+};
 use crate::{
     apply_rules, base64_encode, civil_from_days, decode_transfer_bytes, parse_imap_label_identity,
     parse_mime_message, valid_mime_section, Address, Attachment, ComposeDraft, Flags, FolderKind,
@@ -1384,6 +1388,83 @@ impl<T: Transport> ImapClient<T> {
     /// up to [`LITERAL_MINUS_MAX`] octets.
     pub fn supports_literal_minus(&self) -> bool {
         self.has_cap("LITERAL-")
+    }
+    /// Leap-15 quota (RFC 2087 `QUOTA`, or RFC 9208
+    /// `QUOTA=RES-*` which replaced the plain token).
+    pub fn supports_quota(&self) -> bool {
+        capabilities_offer_quota(&self.capabilities)
+    }
+    /// Resource names advertised via `QUOTA=RES-*`; empty for
+    /// a plain RFC 2087 `QUOTA` server.
+    pub fn quota_resource_names(&self) -> Vec<String> {
+        quota_resources_from_capabilities(&self.capabilities)
+    }
+
+    fn require_quota(&mut self) -> MailResult<()> {
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        if !self.capabilities.is_empty() && !self.supports_quota() {
+            return Err(MailError::NotConfigured(
+                "server does not advertise IMAP QUOTA",
+            ));
+        }
+        Ok(())
+    }
+
+    /// `GETQUOTAROOT <mailbox>` (RFC 2087 section 4.3): which
+    /// quota roots govern the mailbox, plus the quota for each
+    /// root the server reports inline. Refused locally when
+    /// the server is known not to advertise quota.
+    pub fn get_quota_root(
+        &mut self,
+        mailbox: &str,
+    ) -> MailResult<(Vec<QuotaRoot>, Vec<MailboxQuota>)> {
+        check_no_injection("mailbox name", mailbox)?;
+        self.require_quota()?;
+        let lines = self.command(&format!("GETQUOTAROOT {}", imap_quote(mailbox)?), None)?;
+        let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+        Ok(parse_quota_responses(&texts))
+    }
+
+    /// `GETQUOTA <root>` (RFC 2087 section 4.2): the quota for
+    /// one root. `Ok(None)` when the server answered OK with
+    /// no quota line for that root (reported, not invented).
+    pub fn get_quota(&mut self, root: &str) -> MailResult<Option<MailboxQuota>> {
+        check_no_injection("quota root", root)?;
+        self.require_quota()?;
+        let lines = self.command(&format!("GETQUOTA {}", imap_quote(root)?), None)?;
+        let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+        let (_, quotas) = parse_quota_responses(&texts);
+        let mut quotas = quotas;
+        if let Some(i) = quotas.iter().position(|q| q.root == root) {
+            return Ok(Some(quotas.remove(i)));
+        }
+        Ok(quotas.into_iter().next())
+    }
+
+    /// `SETQUOTA <root> (<resource> <limit> ...)` (RFC 2087
+    /// section 4.1). An admin operation on most servers: a
+    /// refusal surfaces as [`MailError::Server`], never hidden.
+    /// Returns the quota the server reports back, if any.
+    pub fn set_quota(
+        &mut self,
+        root: &str,
+        resources: &[(String, u64)],
+    ) -> MailResult<Option<MailboxQuota>> {
+        check_no_injection("quota root", root)?;
+        validate_setquota(resources).map_err(MailError::InvalidInput)?;
+        self.require_quota()?;
+        let list: Vec<String> = resources
+            .iter()
+            .map(|(name, limit)| format!("{} {}", name.to_ascii_uppercase(), limit))
+            .collect();
+        let lines = self.command(
+            &format!("SETQUOTA {} ({})", imap_quote(root)?, list.join(" ")),
+            None,
+        )?;
+        let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+        Ok(parse_quota_responses(&texts).1.into_iter().next())
     }
     /// True once `ENABLE QRESYNC` succeeded on this connection.
     pub fn qresync_enabled(&self) -> bool {
@@ -5101,6 +5182,16 @@ pub struct SyncReport {
     /// were dropped as unidentifiable) and the import guard
     /// keeps a pending expunge from resurrecting meanwhile.
     pub server_change_errors: Vec<String>,
+    /// Leap-15: quota roots refreshed from the server this
+    /// cycle (0 when the server does not advertise QUOTA).
+    pub quota_roots_seen: usize,
+    /// Leap-15: worst quota pressure label after the refresh
+    /// (`ok`/`warning`/`critical`/`over quota`), `None` when
+    /// quota is unknown for this account.
+    pub quota_pressure: Option<&'static str>,
+    /// Leap-15: quota refresh failure (secret-scrubbed),
+    /// non-fatal: mail sync already succeeded.
+    pub quota_error: Option<String>,
 }
 
 /// Log in over an already-connected IMAP client, mirror the
@@ -5337,6 +5428,33 @@ fn sync_with_client_auth_view<T: Transport>(
         // whose push failed; put the still-pending delta back
         // on top so it stays visible until it lands.
         store.reapply_pending_flag_changes();
+        // Leap-15: best-effort quota refresh (RFC 2087/9208).
+        // Only when the server already advertised QUOTA on this
+        // connection (no extra CAPABILITY round-trip, no new
+        // failure mode for servers without it); a quota failure
+        // is reported on the report, never fails the sync.
+        if client.supports_quota() {
+            match client.get_quota_root("INBOX") {
+                Ok((_roots, quotas)) => {
+                    report.quota_roots_seen = quotas.len();
+                    for quota in quotas {
+                        store.quota.upsert(QuotaSnapshot {
+                            account_id: account_id.to_string(),
+                            mailbox: "INBOX".to_string(),
+                            quota,
+                            fetched_at_unix: now_unix,
+                        });
+                    }
+                }
+                Err(e) => {
+                    report.quota_error = Some(scrub(&e.to_string(), Some(secret)));
+                }
+            }
+            report.quota_pressure = store
+                .quota
+                .worst_pressure(account_id)
+                .map(|p| p.label());
+        }
         Ok(())
     })();
     match result {
@@ -11855,5 +11973,96 @@ mod tests {
         let mut m = outgoing();
         m.references = vec!["not a valid id".into()];
         assert!(m.build_raw().is_err());
+    }
+    #[test]
+    fn leap15_quota_commands_over_mock_server() {
+        let (port, transcript, server) = mock_server(|r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1 QUOTA=RES-STORAGE QUOTA=RES-MESSAGE] ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 QUOTA=RES-STORAGE QUOTA=RES-MESSAGE\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" GETQUOTAROOT") {
+                    send(w, "* QUOTAROOT INBOX \"#user/alice\"\r\n");
+                    send(w, "* QUOTA \"#user/alice\" (STORAGE 950 1000 MESSAGE 9 10)\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" GETQUOTA") {
+                    send(w, "* QUOTA \"#user/alice\" (STORAGE 950 1000)\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" SETQUOTA") {
+                    send(w, &format!("{tag} NO permission denied\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(client.supports_quota());
+        assert_eq!(
+            client.quota_resource_names(),
+            vec!["STORAGE".to_string(), "MESSAGE".to_string()]
+        );
+        client
+            .login("alice@example.com", &Secret::new("fake-password"))
+            .unwrap();
+        let (roots, quotas) = client.get_quota_root("INBOX").unwrap();
+        assert_eq!(roots[0].roots, vec!["#user/alice".to_string()]);
+        assert_eq!(quotas[0].pressure(), crate::quota::QuotaPressure::Critical);
+        let quota = client.get_quota("#user/alice").unwrap().unwrap();
+        assert_eq!(quota.resource("STORAGE").unwrap().usage, 950);
+        // SETQUOTA refusal surfaces, never hidden.
+        assert!(client
+            .set_quota("#user/alice", &[("STORAGE".into(), 2048)])
+            .is_err());
+        // Local validation refuses before the wire.
+        let before = transcript.lock().unwrap().len();
+        assert!(client.set_quota("#user/alice", &[]).is_err());
+        assert_eq!(transcript.lock().unwrap().len(), before);
+        let _ = client.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn leap15_quota_refused_when_not_advertised() {
+        let (port, _transcript, server) = mock_server(|r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 IDLE\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE bye\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client.capability().unwrap();
+        assert!(!client.supports_quota());
+        assert!(client.get_quota_root("INBOX").is_err());
+        let _ = client.logout();
+        server.join().unwrap();
     }
 }

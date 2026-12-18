@@ -390,3 +390,25 @@ verbatim; import skips addresses already present and says
 so). Honest limits: local only — no CardDAV/Google/iCloud
 sync, no address verification, vCard photos preserved but not
 decoded, no GUI surface or screenshots yet.
+
+## Leap-15: IMAP quota (2026-12-18)
+
+`src/quota.rs`: RFC 2087 quota with RFC 9208 `QUOTA=RES-*`
+capabilities. Bounded, no-panic parsing of untagged
+`QUOTAROOT`/`QUOTA` responses (unknown resources preserved,
+duplicates last-wins, malformed lines refused whole),
+pressure classification (ok/warning at 80%/critical at
+95%/over), headroom and reclaim-to-target math (`STORAGE`
+is KiB, `MESSAGE`/`MAILBOX` are counts, other units never
+guessed), and `SETQUOTA` request validation. `ImapClient`
+gains `get_quota_root` / `get_quota` / `set_quota`, refused
+locally when the server is known not to advertise quota; a
+`SETQUOTA` refusal (admin-only on most servers) surfaces.
+The sync cycle refreshes the INBOX quota root best-effort
+when quota was advertised on the connection and persists
+snapshots in the mailbox store (`quota` field, fetched-at
+stamped, stale after 24h); a quota failure is reported on
+the sync report and never fails the sync. Agent verb
+`mailbox_quota` reads the snapshots (empty = unknown, never
+"ok"; no live fetch in the facade). Honest limits: no
+real-server proof yet, no GUI quota surface/screenshots yet.

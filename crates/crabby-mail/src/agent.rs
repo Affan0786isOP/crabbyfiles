@@ -43,10 +43,11 @@ use crate::interop::{
     Rsvp, UnsubscribeAction,
 };
 use crate::outbox_planner::{plan_outbox, snapshots_from_queue, OutboxPlan, OutboxPolicy};
-use crate::safety::{assess_message_safety, MessageSafety};
+use crate::quota::QuotaSnapshot;
 use crate::retention::{
     plan_retention, storage_report, RetentionConfig, RetentionPlan, RetentionPolicy, StorageReport,
 };
+use crate::safety::{assess_message_safety, MessageSafety};
 use crate::sieve::{
     evaluate_sieve, parse_sieve, rules_to_sieve, validate_sieve, GeneratedSieve, SieveContext,
     SieveTest,
@@ -1337,6 +1338,48 @@ impl AgentApi {
         }
     }
 
+    /// Server-reported mailbox quota (Leap-15): the snapshots
+    /// the sync cycle last fetched (RFC 2087/9208), with
+    /// pressure and staleness in each summary. Read-only and
+    /// audited; empty means quota is unknown for the account
+    /// (server does not advertise QUOTA, or never synced) —
+    /// never presented as "ok". This facade holds no transport,
+    /// so it cannot fetch quota live.
+    pub fn mailbox_quota(
+        &mut self,
+        account_id: &str,
+        now: i64,
+    ) -> Result<Vec<QuotaSnapshot>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "mailbox_quota",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let snapshots: Vec<QuotaSnapshot> = self
+            .store
+            .quota
+            .for_account(account_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        let detail = if snapshots.is_empty() {
+            format!("quota unknown for account {account_id}")
+        } else {
+            snapshots
+                .iter()
+                .map(|s| s.summary(now))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        self.log(now, "mailbox_quota", detail, true, "read-only report");
+        Ok(snapshots)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1610,6 +1653,13 @@ impl AgentApi {
             info(
                 "assess_message_safety",
                 "Assess a message for attachment risk, link/phishing heuristics, and sender-spoof signals with reasons; body links only with body permission; nothing opened or fetched",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "mailbox_quota",
+                "Server-reported IMAP quota snapshots (RFC 2087/9208) with pressure and staleness; empty means unknown, never assumed ok; no live fetch in this facade",
                 p.can_read,
                 false,
                 read_reason.clone(),

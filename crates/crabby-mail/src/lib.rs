@@ -146,6 +146,14 @@ pub use retention::{
     MAX_RETENTION_MESSAGES, MAX_RETENTION_POLICIES, MAX_RETENTION_SUBJECT_CHARS,
 };
 pub mod outbox_planner;
+pub mod quota;
+pub use quota::{
+    capabilities_offer_quota, parse_quota_response, parse_quota_responses,
+    parse_quotaroot_response, quota_resources_from_capabilities, storage_reclaim_bytes,
+    validate_setquota, MailboxQuota, QuotaBook, QuotaPressure, QuotaResource, QuotaRoot,
+    QuotaSnapshot, MAX_QUOTA_RESOURCES, MAX_QUOTA_ROOTS, MAX_QUOTA_SNAPSHOTS,
+    QUOTA_STALE_AFTER_SECS,
+};
 pub use outbox_planner::{
     backoff_delay_secs, classify_smtp_reply, parse_enhanced_status, plan_outbox,
     plan_recipient_retry, snapshots_from_queue, DrainDecision, FailureClass, OutboxEntrySnapshot,
@@ -1455,6 +1463,10 @@ pub struct MailStore {
     /// Leap-7: stored vacation auto-reply configuration
     /// (disabled by default; trigger queues Outbox drafts).
     pub vacation: crate::sieve::VacationConfig,
+    /// Leap-15: last server-reported IMAP quota per account/root
+    /// (RFC 2087/9208), refreshed best-effort by the sync cycle.
+    /// Absent in older stores: quota unknown, never assumed ok.
+    pub quota: crate::quota::QuotaBook,
     /// Account shown on launch (multi-account switching).
     /// `None` in older stores: the GUI falls back to the first
     /// configured account, then the first account.
@@ -5060,6 +5072,7 @@ impl MailStore {
                 Json::Str(self.vacation_replies.serialize()),
             ),
             ("vacation".into(), Json::Str(self.vacation.serialize())),
+            ("quota".into(), Json::Str(self.quota.serialize())),
             (
                 "rules".into(),
                 Json::Arr(
@@ -5407,6 +5420,9 @@ impl MailStore {
         }
         if let Some(text) = j.get("vacation").and_then(Json::as_str) {
             store.vacation = crate::sieve::VacationConfig::deserialize(text);
+        }
+        if let Some(text) = j.get("quota").and_then(Json::as_str) {
+            store.quota = crate::quota::QuotaBook::deserialize(text);
         }
         for r in j.get("rules").and_then(Json::as_arr).unwrap_or(&[]) {
             store.rules.push(Rule {
