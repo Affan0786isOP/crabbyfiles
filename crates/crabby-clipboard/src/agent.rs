@@ -37,6 +37,7 @@ use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
 use crate::model::{
     looks_sensitive, masked_preview, AddOutcome, Entry, History, HistoryStats, Source,
 };
+use crate::transform::{parse_pipeline, preview_pipeline, PipelinePreview};
 
 /// In-memory audit bound. Repeated refused calls must not
 /// grow memory without limit; when the bound is hit the
@@ -365,6 +366,13 @@ impl AgentApi {
                 allowed: self.permissions.can_control,
                 requires_confirmation: self.permissions.require_confirmation,
                 reason: control_reason.clone(),
+            },
+            ActionInfo {
+                name: "pipeline_preview",
+                description: "Dry-run a transform pipeline over one entry (read-only; sensitive entries and sensitive-producing steps refused)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
             },
             ActionInfo {
                 name: "clear_unpinned",
@@ -796,6 +804,64 @@ impl AgentApi {
                 Err(e)
             }
         }
+    }
+
+    /// Dry-run a transform pipeline (`"trim | sort-lines"`)
+    /// over one entry: per-step previews and the final text,
+    /// mutating nothing. Read-gated like `list`. Sensitive
+    /// entries are refused even for `can_read_sensitive`
+    /// callers — a pipeline preview is a bulk-readable
+    /// surface, so it follows the list masking rule, not the
+    /// audited-`get` reveal rule; a step that *produces*
+    /// sensitive-looking text is likewise refused. Refusals
+    /// are audited (they name the entry id and spec shape,
+    /// never entry text).
+    pub fn pipeline_preview(
+        &mut self,
+        id: u64,
+        spec: &str,
+        now: i64,
+    ) -> Result<PipelinePreview, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "pipeline_preview",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let steps = parse_pipeline(spec).map_err(|e| {
+            self.log(
+                now,
+                "pipeline_preview",
+                format!("entry {id}: bad pipeline spec"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "pipeline_preview",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        preview_pipeline(&entry, &steps).map_err(|e| {
+            self.log(
+                now,
+                "pipeline_preview",
+                format!("entry {id}: refused ({})", steps.len()),
+                false,
+                "no state changed",
+            );
+            e
+        })
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
@@ -1338,5 +1404,57 @@ mod tests {
             .actions()
             .iter()
             .any(|a| a.name == "import" && a.allowed && a.requires_confirmation));
+    }
+
+    #[test]
+    fn pipeline_preview_is_read_gated_and_refuses_sensitive() {
+        let mut history = History::default();
+        history.add("banana\nApple\nbanana", Source::Manual, 1);
+        history.add("ghp_1234567890abcdefghij", Source::Captured, 2);
+        let plain_id = history.entries[1].id;
+        let secret_id = history.entries[0].id;
+
+        // Read-only default permissions may preview.
+        let mut api = AgentApi::new(history.clone(), AgentPermissions::default());
+        let preview = api
+            .pipeline_preview(plain_id, "dedupe-lines | sort-lines", 10)
+            .unwrap();
+        assert_eq!(preview.output, "Apple\nbanana");
+        assert_eq!(preview.steps.len(), 2);
+        // Sensitive refused, audited, and the error/audit
+        // never carry the secret.
+        let err = api
+            .pipeline_preview(secret_id, "uppercase", 11)
+            .unwrap_err();
+        assert!(!err.contains("ghp_"));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|a| a.action == "pipeline_preview" && !a.ok));
+        assert!(api.audit().iter().all(|a| !a.detail.contains("ghp_")));
+        // Even can_read_sensitive does not widen this surface.
+        let mut api = AgentApi::new(
+            history.clone(),
+            AgentPermissions {
+                can_read_sensitive: true,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(api.pipeline_preview(secret_id, "uppercase", 12).is_err());
+        // No read permission, no preview; bad specs refused.
+        let mut api = AgentApi::new(
+            history,
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(api.pipeline_preview(plain_id, "trim", 13).is_err());
+        let mut api = AgentApi::new(History::default(), AgentPermissions::default());
+        assert!(api.pipeline_preview(999, "trim | bogus", 14).is_err());
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "pipeline_preview" && a.allowed));
     }
 }
