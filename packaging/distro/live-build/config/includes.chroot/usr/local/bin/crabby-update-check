@@ -12,10 +12,19 @@
 # --status parses the deb822 sources file stanza by stanza (not a
 # substring grep: a comment mentioning trixie-security must not
 # report the security suite as configured). Exit 0 only when all
-# three suites are present in deb stanzas with Signed-By set and
-# Debian URIs; exit 3 when the channel is incomplete/misconfigured.
+# three suites are present in enabled deb stanzas that each carry a
+# non-empty Signed-By, the main component, no Trusted bypass, and
+# Debian URIs only; exit 3 when the channel is
+# incomplete/misconfigured. Exactly zero or one argument is
+# accepted: extra arguments are refused (exit 2), never ignored, so
+# `--status --apply` cannot silently run as a plain status.
 set -u
 SOURCES="${CRABBY_APT_SOURCES:-/etc/apt/sources.list.d/crabby-debian.sources}"
+if [ "$#" -gt 1 ]; then
+  echo "usage: crabby-update-check [--status | --check]" >&2
+  echo "applying updates is refused in this prototype; live users replace the ISO" >&2
+  exit 2
+fi
 case "${1:---status}" in
   --status)
     if [ ! -r "$SOURCES" ]; then
@@ -24,18 +33,54 @@ case "${1:---status}" in
       echo "updates are user-initiated; nothing was downloaded or applied"
       exit 3
     fi
-    # Emit one line per deb stanza: suites|signed|uris
+    # Emit one line per deb stanza:
+    # suites|signed|uris|components|enabled|trusted|malformed
+    # Field names match case-insensitively (as apt parses deb822);
+    # continuation lines append to the previous field; a repeated
+    # field marks the stanza malformed instead of last-one-wins.
+    # Signed-By counts only with a non-empty value: the bare field
+    # name must not satisfy the check by itself.
     STANZAS=$(awk '
       function flush() {
-        if (types ~ /(^| )deb( |$)/) print suites "|" signed "|" uris
-        types=""; suites=""; signed=0; uris=""
+        if (types ~ /(^| )deb( |$)/)
+          print suites "|" signed "|" uris "|" components "|" enabled "|" trusted "|" malformed
+        types=""; suites=""; signed=0; uris=""; components=""
+        enabled=1; trusted=0; malformed=0; seen=""; last=""
       }
+      function setfield(name, value) {
+        if (index(seen, " " name " ") > 0) malformed=1
+        seen = seen " " name " "
+        last = name
+        if (name == "types") types = value
+        else if (name == "suites") suites = value
+        else if (name == "uris") uris = value
+        else if (name == "components") components = value
+        else if (name == "signed-by") signed = (value ~ /[^ \t]/) ? 1 : 0
+        else if (name == "enabled") enabled = (tolower(value) ~ /^(no|false|0)$/) ? 0 : 1
+        else if (name == "trusted") trusted = (tolower(value) ~ /^(yes|true|1)$/) ? 1 : 0
+      }
+      BEGIN { flush() }
       /^#/ { next }
       /^$/ { flush(); next }
-      /^Types:/ { types=$0; sub(/^Types:[ ]*/,"",types); next }
-      /^Suites:/ { suites=$0; sub(/^Suites:[ ]*/,"",suites); next }
-      /^URIs:/ { uris=$0; sub(/^URIs:[ ]*/,"",uris); next }
-      /^Signed-By:/ { if ($0 ~ /[^ ]/) signed=1; next }
+      /^[ \t]/ {
+        # Continuation of the previous field value.
+        if (last == "") { malformed=1; next }
+        line = $0; sub(/^[ \t]+/, "", line)
+        if (last == "types") types = types " " line
+        else if (last == "suites") suites = suites " " line
+        else if (last == "uris") uris = uris " " line
+        else if (last == "components") components = components " " line
+        else if (last == "signed-by" && line ~ /[^ \t]/) signed = 1
+        next
+      }
+      {
+        colon = index($0, ":")
+        if (colon == 0) { malformed=1; last=""; next }
+        name = tolower(substr($0, 1, colon - 1))
+        value = substr($0, colon + 1)
+        sub(/^[ \t]+/, "", value); sub(/[ \t]+$/, "", value)
+        setfield(name, value)
+      }
       END { flush() }
     ' "$SOURCES")
     MISSING=""
@@ -44,33 +89,52 @@ case "${1:---status}" in
       OLDIFS=$IFS; IFS='
 '
       for line in $STANZAS; do
+        REST=${line#*|}; REST=${REST#*|}; REST=${REST#*|}; REST=${REST#*|}
+        ENABLED=${REST%%|*}
+        [ "$ENABLED" = 1 ] || continue
         case " ${line%%|*} " in *" $suite "*) FOUND=1 ;; esac
       done
       IFS=$OLDIFS
       [ "$FOUND" = 1 ] || MISSING="$MISSING $suite"
     done
-    UNSIGNED=0; FOREIGN=""
+    UNSIGNED=0; FOREIGN=""; NOMAIN=0; TRUSTED=0; MALFORMED=0; ANY=0
     OLDIFS=$IFS; IFS='
 '
     for line in $STANZAS; do
-      REST=${line#*|}; SIGNED=${REST%%|*}; URIS=${REST#*|}
+      REST=${line#*|}; SIGNED=${REST%%|*}; REST=${REST#*|}
+      URIS=${REST%%|*}; REST=${REST#*|}
+      COMPONENTS=${REST%%|*}; REST=${REST#*|}
+      ENABLED=${REST%%|*}; REST=${REST#*|}
+      TRUST=${REST%%|*}; MAL=${REST#*|}
+      [ "$ENABLED" = 1 ] || continue
+      ANY=1
       [ "$SIGNED" = 1 ] || UNSIGNED=1
+      [ "$TRUST" = 1 ] && TRUSTED=1
+      [ "$MAL" = 1 ] && MALFORMED=1
+      case " $COMPONENTS " in *" main "*) ;; *) NOMAIN=1 ;; esac
       for uri in $URIS; do
         case "$uri" in
           http://deb.debian.org/*|https://deb.debian.org/*|http://security.debian.org/*|https://security.debian.org/*) ;;
           *) FOREIGN="$FOREIGN $uri" ;;
         esac
       done
+      [ -n "$URIS" ] || FOREIGN="$FOREIGN (none)"
     done
     IFS=$OLDIFS
     STATUS=0
-    if [ -z "$MISSING" ] && [ "$UNSIGNED" = 0 ] && [ -z "$FOREIGN" ]; then
+    if [ "$ANY" = 1 ] && [ -z "$MISSING" ] && [ "$UNSIGNED" = 0 ] \
+       && [ -z "$FOREIGN" ] && [ "$NOMAIN" = 0 ] && [ "$TRUSTED" = 0 ] \
+       && [ "$MALFORMED" = 0 ]; then
       echo "debian base channel: configured (trixie, trixie-updates, trixie-security; Signed-By set; Debian URIs)"
     else
       STATUS=3
       echo "debian base channel: INCOMPLETE"
+      [ "$ANY" = 0 ] && echo "  no enabled deb stanza found"
       [ -n "$MISSING" ] && echo "  missing suites:$MISSING"
-      [ "$UNSIGNED" = 1 ] && echo "  a deb stanza has no Signed-By (unsigned source refused by policy)"
+      [ "$UNSIGNED" = 1 ] && echo "  a deb stanza has no Signed-By value (unsigned source refused by policy)"
+      [ "$TRUSTED" = 1 ] && echo "  a deb stanza sets Trusted (signature bypass refused by policy)"
+      [ "$NOMAIN" = 1 ] && echo "  a deb stanza lacks the main component"
+      [ "$MALFORMED" = 1 ] && echo "  a deb stanza is malformed (duplicate or unparseable field)"
       [ -n "$FOREIGN" ] && echo "  non-Debian URIs present:$FOREIGN"
     fi
     echo "crabby suite channel: none (no signing key/hosting yet; Roshan-gated)"
