@@ -125,6 +125,63 @@ pub(crate) fn refuse_symlinked_store_parent(
     Ok(())
 }
 
+/// Cap for user-supplied text inputs (snapshot listings, gaming
+/// settings, mimeapps/desktop files): the same 1 MiB the text
+/// stores enforce, so no compat read loads an unbounded file.
+pub const MAX_TEXT_INPUT_BYTES: u64 = 1024 * 1024;
+
+/// Read a whole text file, refusing non-regular files (a fifo
+/// would block the open; a device could stream forever) and
+/// anything over `cap` bytes. The size is proven by reading
+/// cap+1, never by trusting metadata alone.
+pub fn read_bounded_text(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?
+        .take(cap + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} exceeds the {cap}-byte limit", path.display()),
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not valid UTF-8", path.display()),
+        )
+    })
+}
+
+/// Read at most `n` head bytes (classification only ever needs
+/// the header); non-regular files and unreadable paths yield an
+/// empty head, matching the previous whole-read fallback.
+pub fn read_head_bytes(path: &std::path::Path, n: u64) -> Vec<u8> {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    match std::fs::File::open(path) {
+        Ok(f) => {
+            let _ = f.take(n).read_to_end(&mut buf);
+            buf
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod parent_guard_tests {
     use super::refuse_symlinked_store_parent;
@@ -166,6 +223,27 @@ mod parent_guard_tests {
         std::fs::create_dir_all(dir.join("plain")).unwrap();
         std::os::unix::fs::symlink(&real, dir.join("plain/link")).unwrap();
         assert!(refuse_symlinked_store_parent(&dir.join("plain/link/store.txt"), "store").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_text_read_refuses_oversize_and_non_regular() {
+        let dir = fixture("bounded");
+        let small = dir.join("small.txt");
+        std::fs::write(&small, "hello").unwrap();
+        assert_eq!(super::read_bounded_text(&small, 16).unwrap(), "hello");
+        let big = dir.join("big.txt");
+        std::fs::write(&big, "x".repeat(64)).unwrap();
+        assert!(super::read_bounded_text(&big, 16).is_err());
+        assert!(
+            super::read_bounded_text(&dir, 16).is_err(),
+            "directory refused"
+        );
+        assert!(super::read_bounded_text(&dir.join("missing"), 16).is_err());
+        // Head read caps at n and tolerates missing/non-regular.
+        assert_eq!(super::read_head_bytes(&big, 8).len(), 8);
+        assert!(super::read_head_bytes(&dir, 8).is_empty());
+        assert!(super::read_head_bytes(&dir.join("missing"), 8).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
