@@ -39,3 +39,19 @@ Layout:
 - `settings.rs` — control-center settings model/backends.
 - `main.rs` — rendering and input; headless QA via
   `CRABBY_SHELL_RENDER=/path/out.ppm` and `CRABBY_SHELL_VIEW=`.
+- `taskbar_pins.rs` / `notification_center_model.rs` /
+  `settings_profiles.rs` (Leap-4) and `start_menu_model.rs` /
+  `system_tray_model.rs` / `lock_screen_policy.rs` /
+  `settings_change_history.rs` (Leap-5) — pure policy/model
+  layers (pins/badges/jump lists, notification grouping,
+  profiles/per-display, Start pins/folders/recommended/search
+  ranking, tray overflow/clock agenda/DND, lock policy,
+  settings journal undo/redo/diff/redacted export). They are
+  library models the shell integrator wires to rendering and
+  platform backends; they execute nothing and open no paths
+  from stored ids. Lock policy is fail-closed: only an explicit
+  authenticator success from a configured, available method
+  unlocks, no credential material is stored, and previews
+  default hidden. Real compositor lock, PAM/Windows Hello,
+  tray protocol (StatusNotifier) and GUI wiring are still owed
+  and are not claimed by these models.
