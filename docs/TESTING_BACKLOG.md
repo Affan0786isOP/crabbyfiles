@@ -44,9 +44,16 @@ app, the testing still owed before the app can be called done.
 - [ ] crabby-shell: full `cargo test -p crabby-shell` suite
   at end gate (settings_registry/settings subsets only so
   far).
-- [ ] crabby-shell: `settings_registry::core_value` overlay
-  for conditionally-writable ext rows (carried from 21:41
-  cycle below).
+- [x] crabby-shell: `settings_registry::core_value` overlay
+  for conditionally-writable ext rows (2026-12-18, glint):
+  GUI, agent facade (`ext_descriptor`/`ext_row` via
+  `self.snapshot`), and crabby-agent search verb all plumb a
+  real snapshot; `category_rows_with` cfg-injected variant;
+  overlay + composition + facade tests. Search corpus stays
+  host-free by design (labels/links only). No ext row
+  dispatches to resolution/printers/default-apps yet — the
+  conditional overlay is proven at `apply_core_overlay` level
+  and ready when such rows land.
 - [ ] Browser: streaming ranged fetch for resumed downloads
   (Leap-3 records the resume plan/validators; the fetch
   layer still owes the actual ranged streaming).
@@ -67,11 +74,12 @@ app, the testing still owed before the app can be called done.
   22:11 EST chief bundle A on main `0057a4f4` (catalog 435 after Notes
   Leap-2): 133 passed / 0 failed across 15 test binaries. The 8 stale-pin
   failures are gone; pins match measured catalog truth, no assertion weakened.
-- [ ] crabby-shell: `settings_registry::core_value` reads rows with a default
-  Snapshot, so dispatched ext rows for conditionally-writable ids
-  (resolution/printers/default-apps) never get the core-value overlay even
-  when hardware exists. Plumb a real snapshot or read persisted settings
-  directly; add overlay test.
+- [x] crabby-shell: `settings_registry::core_value` default-Snapshot
+  gap closed 2026-12-18 (glint): real snapshot plumbed through
+  GUI + agent facade + agent search; overlay tests added
+  (`leap6_core_overlay_uses_real_snapshot_for_conditional_rows`,
+  `category_rows_with_injected_config_overlays_dispatched_rows`,
+  facade descriptor core-backend assertion).
 - [ ] crabby-agent Windows IPC: malformed-frame auditing parity with Unix ipc.rs.
 - [ ] Search/Shell Leap-2: Light/Dark/Glass screenshot evidence if UI-visible states changed.
 
