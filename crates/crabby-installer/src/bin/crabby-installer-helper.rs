@@ -16,8 +16,9 @@
 
 use crabby_installer::helper::{
     append_audit_log, audit_line, event_line, execution_gate_refusals, parse_manifest,
-    parse_request, refuse_symlinked_dir_components, validate_binding, validate_request,
-    ParsedManifest, MAX_REQUEST_BYTES,
+    parse_request, peer_policy_refusal, refuse_symlinked_dir_components, secret_presence_refusal,
+    secret_requirement, validate_binding, validate_request, ParsedManifest, PeerCred, Secret,
+    SecretRequirement, MAX_REQUEST_BYTES, MAX_SECRET_BYTES,
 };
 use crabby_installer::helper_exec::execute_sandbox;
 use crabby_installer::manifest::Refusal;
@@ -26,11 +27,17 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: crabby-installer-helper (--validate | --execute) \
-                     [--request <file> | --socket <path>] [--audit-log <path>]\n\
+const USAGE: &str = "usage: crabby-installer-helper (--validate | --execute | \
+                     --execute-sandbox <image> --target-root <dir>) \
+                     [--request <file> | --socket <path>] [--audit-log <path>] \
+                     [--allow-uid <uid>] [--secret-fd <fd>]\n\
                      One sealed-manifest request per invocation. --validate proves the\n\
                      plan against the helper's own probe; --execute additionally\n\
-                     enumerates the execution gates that still refuse (no disk written).";
+                     enumerates the execution gates that still refuse (no disk written).\n\
+                     Socket peers are checked against --allow-uid (or PKEXEC_UID under\n\
+                     polkit) before the request is read. A LUKS passphrase, when the\n\
+                     plan needs one, arrives only on --secret-fd (inherited, read to\n\
+                     EOF after the request); it never travels in the request itself.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
@@ -45,6 +52,8 @@ struct Args {
     request: Option<PathBuf>,
     socket: Option<PathBuf>,
     audit_log: Option<PathBuf>,
+    allow_uid: Option<u32>,
+    secret_fd: Option<i32>,
     sandbox_image: Option<PathBuf>,
     target_root: Option<PathBuf>,
 }
@@ -54,6 +63,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut request: Option<PathBuf> = None;
     let mut socket: Option<PathBuf> = None;
     let mut audit_log: Option<PathBuf> = None;
+    let mut allow_uid: Option<u32> = None;
+    let mut secret_fd: Option<i32> = None;
     let mut sandbox_image: Option<PathBuf> = None;
     let mut target_root: Option<PathBuf> = None;
     let mut i = 0;
@@ -89,6 +100,32 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--request" => take_value(&mut request, "--request")?,
             "--socket" => take_value(&mut socket, "--socket")?,
             "--audit-log" => take_value(&mut audit_log, "--audit-log")?,
+            "--allow-uid" | "--secret-fd" => {
+                let name = arg.clone();
+                i += 1;
+                let value = args.get(i).ok_or_else(|| format!("{name} needs a value"))?;
+                if name == "--allow-uid" {
+                    if allow_uid.is_some() {
+                        return Err("--allow-uid given twice".into());
+                    }
+                    allow_uid = Some(
+                        value
+                            .parse::<u32>()
+                            .map_err(|_| format!("--allow-uid {value:?} is not a uid"))?,
+                    );
+                } else {
+                    if secret_fd.is_some() {
+                        return Err("--secret-fd given twice".into());
+                    }
+                    let fd = value
+                        .parse::<i32>()
+                        .map_err(|_| format!("--secret-fd {value:?} is not a file descriptor"))?;
+                    if fd < 3 {
+                        return Err("--secret-fd must be an inherited fd >= 3".into());
+                    }
+                    secret_fd = Some(fd);
+                }
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
         i += 1;
@@ -108,6 +145,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         request,
         socket,
         audit_log,
+        allow_uid,
+        secret_fd,
         sandbox_image,
         target_root,
     })
@@ -135,20 +174,23 @@ fn read_bounded<R: Read>(reader: R) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| "request is not valid UTF-8".to_string())
 }
 
-/// Serve exactly one request over a Unix socket the helper
-/// binds itself: parent components must be plain directories,
-/// an existing path is never replaced, the socket is 0600,
-/// the read is bounded and timed, and the socket file is
-/// removed afterwards. Peer-credential checking
-/// (SO_PEERCRED) needs a libc binding this pure-std build
-/// does not carry; it is owed before the execution backend
-/// lands (docs/DISTRO_HELPER.md) — the 0600 socket in a
-/// caller-owned directory plus polkit authorisation are the
-/// current boundary, and validation never trusts the caller
-/// either way.
+/// One accepted socket session. The peer's kernel-reported
+/// credentials (SO_PEERCRED) are captured at accept time and
+/// checked against the allow policy before a single request
+/// byte is read; the socket is 0600 in a plain-directory
+/// parent, an existing path is never replaced, reads are
+/// bounded and timed, and the socket file is removed when
+/// the session responds.
 #[cfg(unix)]
-fn serve_one_socket(path: &std::path::Path) -> Result<(String, Box<dyn FnOnce(&str)>), String> {
-    use std::io::Write;
+struct SocketSession {
+    stream: std::os::unix::net::UnixStream,
+    listener: std::os::unix::net::UnixListener,
+    path: PathBuf,
+    peer: PeerCred,
+}
+
+#[cfg(unix)]
+fn accept_one_socket(path: &std::path::Path) -> Result<SocketSession, String> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     refuse_symlinked_dir_components(path)?;
@@ -162,26 +204,139 @@ fn serve_one_socket(path: &std::path::Path) -> Result<(String, Box<dyn FnOnce(&s
         UnixListener::bind(path).map_err(|e| format!("binding socket {}: {e}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("socket {} permissions: {e}", path.display()))?;
-    let (mut stream, _) = listener
+    let (stream, _) = listener
         .accept()
         .map_err(|e| format!("accepting request: {e}"))?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
         .map_err(|e| format!("socket timeout: {e}"))?;
-    let text = read_bounded(stream.try_clone().map_err(|e| e.to_string())?)?;
-    let socket_path = path.to_path_buf();
-    let respond = Box::new(move |events: &str| {
-        let _ = stream.write_all(events.as_bytes());
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-        drop(listener);
-        let _ = std::fs::remove_file(&socket_path);
-    });
-    Ok((text, respond))
+    let peer = peer_cred(&stream)?;
+    Ok(SocketSession {
+        stream,
+        listener,
+        path: path.to_path_buf(),
+        peer,
+    })
+}
+
+/// SO_PEERCRED (Linux/Android). std's `peer_cred` is still
+/// unstable, so this is the same direct-libc pattern the
+/// core crate uses for openat: no new dependency, kernel
+/// fills the struct at connect time. Platforms without it
+/// fail closed: no peer check, no socket mode.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_cred(stream: &std::os::unix::net::UnixStream) -> Result<PeerCred, String> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    #[derive(Default)]
+    struct UCred {
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    }
+    extern "C" {
+        fn getsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *mut std::ffi::c_void,
+            optlen: *mut u32,
+        ) -> i32;
+    }
+    const SOL_SOCKET: i32 = 1;
+    const SO_PEERCRED: i32 = 17;
+    let mut cred = UCred::default();
+    let mut len = std::mem::size_of::<UCred>() as u32;
+    // SAFETY: cred/len are valid out-params for the call;
+    // the fd is the accepted stream's own descriptor.
+    let rc = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PEERCRED,
+            &mut cred as *mut UCred as *mut std::ffi::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<UCred>() {
+        return Err(format!(
+            "reading peer credentials: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(PeerCred {
+        pid: (cred.pid > 0).then_some(cred.pid),
+        uid: cred.uid,
+        gid: cred.gid,
+    })
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn peer_cred(_stream: &std::os::unix::net::UnixStream) -> Result<PeerCred, String> {
+    Err("peer credentials (SO_PEERCRED) unavailable on this platform; refusing socket mode".into())
+}
+
+#[cfg(unix)]
+impl SocketSession {
+    fn read_request(&mut self) -> Result<String, String> {
+        read_bounded(self.stream.try_clone().map_err(|e| e.to_string())?)
+    }
+
+    fn respond(mut self, events: &str) {
+        use std::io::Write;
+        let _ = self.stream.write_all(events.as_bytes());
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        drop(self.listener);
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 #[cfg(not(unix))]
-fn serve_one_socket(_path: &std::path::Path) -> Result<(String, Box<dyn FnOnce(&str)>), String> {
+struct SocketSession {
+    peer: PeerCred,
+}
+
+#[cfg(not(unix))]
+fn accept_one_socket(_path: &std::path::Path) -> Result<SocketSession, String> {
     Err("--socket requires a Unix platform".into())
+}
+
+#[cfg(not(unix))]
+impl SocketSession {
+    fn read_request(&mut self) -> Result<String, String> {
+        Err("--socket requires a Unix platform".into())
+    }
+
+    fn respond(self, _events: &str) {}
+}
+
+/// Read the secret from its inherited fd, bounded, after the
+/// request has been received (the GUI writes the request,
+/// then the secret, then closes both). The fd is duplicated
+/// so the caller's descriptor table is left as found; the
+/// bytes are validated by `Secret::from_bytes` and never
+/// logged.
+#[cfg(unix)]
+fn read_secret_fd(fd: i32) -> Result<Secret, String> {
+    use std::os::fd::BorrowedFd;
+    // SAFETY: fd comes from --secret-fd, an inherited
+    // descriptor the launcher created for this invocation;
+    // it is only borrowed long enough to duplicate it.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let owned = borrowed
+        .try_clone_to_owned()
+        .map_err(|e| format!("secret fd {fd}: {e}"))?;
+    let mut buf = Vec::new();
+    std::fs::File::from(owned)
+        .take(MAX_SECRET_BYTES as u64 + 3)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("reading secret fd: {e}"))?;
+    Secret::from_bytes(buf)
+}
+
+#[cfg(not(unix))]
+fn read_secret_fd(_fd: i32) -> Result<Secret, String> {
+    Err("--secret-fd requires a Unix platform".into())
 }
 
 fn helper_uid() -> Option<u32> {
@@ -190,6 +345,36 @@ fn helper_uid() -> Option<u32> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|l| l.starts_with("Uid:"))?;
     line.split_whitespace().nth(2)?.parse().ok()
+}
+
+fn write_audit(
+    args: &Args,
+    peer: Option<&PeerCred>,
+    manifest: Option<&ParsedManifest>,
+    verdict: &str,
+    refusals: &[Refusal],
+) -> Result<(), String> {
+    if let Some(log) = &args.audit_log {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs().to_string())
+            .unwrap_or_else(|_| "-".into());
+        let line = audit_line(&ts, helper_uid(), peer, manifest, verdict, refusals);
+        append_audit_log(log, &line)?;
+    }
+    Ok(())
+}
+
+/// The uid whose socket peer is authorised: explicit
+/// `--allow-uid`, else `PKEXEC_UID` from the helper's own
+/// environment (set by pkexec when polkit launched us; the
+/// peer cannot forge our environment).
+fn effective_allow_uid(args: &Args) -> Option<u32> {
+    args.allow_uid.or_else(|| {
+        std::env::var("PKEXEC_UID")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+    })
 }
 
 /// Fresh machine-id from the OS entropy source, bounded
@@ -206,41 +391,86 @@ fn draw_machine_id() -> Result<String, String> {
 
 fn run(args: Args) -> (String, u8) {
     let mut events = String::new();
-    let (request_text, respond): (String, Option<Box<dyn FnOnce(&str)>>) =
-        if let Some(socket) = &args.socket {
-            match serve_one_socket(socket) {
-                Ok((text, respond)) => (text, Some(respond)),
-                Err(e) => {
-                    events.push_str(&event_line("refused", &[("code", "socket")]));
-                    eprintln!("crabby-installer-helper: {e}");
+    let mut session: Option<SocketSession> = None;
+    let mut peer: Option<PeerCred> = None;
+    let request_text: String = if let Some(socket) = &args.socket {
+        match accept_one_socket(socket) {
+            Ok(mut sess) => {
+                peer = Some(sess.peer);
+                // Peer check before a single request byte is
+                // read: an unauthorised peer learns nothing
+                // and its request is never parsed.
+                if let Some(r) =
+                    peer_policy_refusal(&sess.peer, helper_uid(), effective_allow_uid(&args))
+                {
+                    events.push_str(&event_line("refused", &[("code", r.code)]));
+                    events.push_str(&event_line("finished", &[("verdict", "refused")]));
+                    eprintln!("refused [{}] {}", r.code, r.message);
+                    if let Err(e) = write_audit(&args, peer.as_ref(), None, "refused", &[r]) {
+                        eprintln!("crabby-installer-helper: {e}");
+                    }
+                    sess.respond(&events);
                     return (events, 1);
                 }
-            }
-        } else if let Some(file) = &args.request {
-            match std::fs::File::open(file)
-                .map_err(|e| format!("request file {}: {e}", file.display()))
-                .and_then(read_bounded)
-            {
-                Ok(text) => (text, None),
-                Err(e) => {
-                    events.push_str(&event_line("refused", &[("code", "request-read")]));
-                    eprintln!("crabby-installer-helper: {e}");
-                    return (events, 1);
+                match sess.read_request() {
+                    Ok(text) => {
+                        session = Some(sess);
+                        text
+                    }
+                    Err(e) => {
+                        events.push_str(&event_line("refused", &[("code", "socket")]));
+                        eprintln!("crabby-installer-helper: {e}");
+                        sess.respond(&events);
+                        return (events, 1);
+                    }
                 }
             }
-        } else {
-            match read_bounded(std::io::stdin()) {
-                Ok(text) => (text, None),
-                Err(e) => {
-                    events.push_str(&event_line("refused", &[("code", "request-read")]));
-                    eprintln!("crabby-installer-helper: {e}");
-                    return (events, 1);
-                }
+            Err(e) => {
+                events.push_str(&event_line("refused", &[("code", "socket")]));
+                eprintln!("crabby-installer-helper: {e}");
+                return (events, 1);
             }
-        };
+        }
+    } else if let Some(file) = &args.request {
+        match std::fs::File::open(file)
+            .map_err(|e| format!("request file {}: {e}", file.display()))
+            .and_then(read_bounded)
+        {
+            Ok(text) => text,
+            Err(e) => {
+                events.push_str(&event_line("refused", &[("code", "request-read")]));
+                eprintln!("crabby-installer-helper: {e}");
+                return (events, 1);
+            }
+        }
+    } else {
+        match read_bounded(std::io::stdin()) {
+            Ok(text) => text,
+            Err(e) => {
+                events.push_str(&event_line("refused", &[("code", "request-read")]));
+                eprintln!("crabby-installer-helper: {e}");
+                return (events, 1);
+            }
+        }
+    };
     events.push_str(&event_line("request_received", &[]));
 
+    // Secret next, before parsing: the GUI writes request,
+    // then secret, then closes both, so it never blocks on a
+    // full pipe while we decide. Shape errors refuse; the
+    // bytes are held only in the redacted Secret wrapper.
     let mut refusals: Vec<Refusal> = Vec::new();
+    let mut secret: Option<Secret> = None;
+    if let Some(fd) = args.secret_fd {
+        match read_secret_fd(fd) {
+            Ok(s) => secret = Some(s),
+            Err(e) => refusals.push(Refusal {
+                code: "secret-invalid",
+                message: e,
+            }),
+        }
+    }
+
     let mut manifest: Option<ParsedManifest> = None;
     match parse_request(&request_text) {
         Err(rs) => refusals.extend(rs),
@@ -259,10 +489,26 @@ fn run(args: Args) -> (String, u8) {
                     let probed = probe_live_system();
                     refusals.extend(validate_request(&req, &parsed, &probed.disks));
                 }
+                if let Some(r) =
+                    secret_presence_refusal(&parsed, secret.is_some(), args.mode == Mode::Execute)
+                {
+                    refusals.push(r);
+                } else if secret_requirement(&parsed) == SecretRequirement::LuksPassphrase
+                    && secret.is_none()
+                {
+                    events.push_str(&event_line(
+                        "secret_required",
+                        &[("kind", "luks-passphrase")],
+                    ));
+                }
                 manifest = Some(parsed);
             }
         },
     }
+    // The secret's only job today is proving the plumbing:
+    // execution is still gate-refused below, so it is dropped
+    // (and overwritten) here, never stored or logged.
+    drop(secret);
 
     let validated = refusals.is_empty();
     if validated {
@@ -308,22 +554,13 @@ fn run(args: Args) -> (String, u8) {
     };
     events.push_str(&event_line("finished", &[("verdict", verdict)]));
 
-    if let Some(log) = &args.audit_log {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs().to_string())
-            .unwrap_or_else(|_| "-".into());
-        let line = audit_line(&ts, helper_uid(), manifest.as_ref(), verdict, &refusals);
-        if let Err(e) = append_audit_log(log, &line) {
-            eprintln!("crabby-installer-helper: {e}");
-            if let Some(respond) = respond {
-                respond(&events);
-            }
-            return (events, 1);
-        }
+    let audit_result = write_audit(&args, peer.as_ref(), manifest.as_ref(), verdict, &refusals);
+    if let Some(sess) = session {
+        sess.respond(&events);
     }
-    if let Some(respond) = respond {
-        respond(&events);
+    if let Err(e) = audit_result {
+        eprintln!("crabby-installer-helper: {e}");
+        return (events, 1);
     }
     (events, if refusals.is_empty() { 0 } else { 1 })
 }
@@ -378,6 +615,36 @@ mod tests {
         assert!(parse_args(&args(&["--validate", "--request", "--execute"])).is_err());
         assert!(parse_args(&args(&["--validate", "--request", "a", "--request", "b"])).is_err());
         assert!(parse_args(&args(&["--validate", "--request", "a", "--socket", "b"])).is_err());
+        assert!(parse_args(&args(&[
+            "--execute",
+            "--allow-uid",
+            "1000",
+            "--secret-fd",
+            "7"
+        ]))
+        .is_ok());
+        assert!(parse_args(&args(&["--execute", "--allow-uid", "root"])).is_err());
+        assert!(parse_args(&args(&["--execute", "--allow-uid", "-1"])).is_err());
+        assert!(parse_args(&args(&["--execute", "--allow-uid"])).is_err());
+        assert!(parse_args(&args(&[
+            "--execute",
+            "--allow-uid",
+            "1",
+            "--allow-uid",
+            "2"
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&["--execute", "--secret-fd", "0"])).is_err());
+        assert!(parse_args(&args(&["--execute", "--secret-fd", "2"])).is_err());
+        assert!(parse_args(&args(&["--execute", "--secret-fd", "x"])).is_err());
+        assert!(parse_args(&args(&[
+            "--execute",
+            "--secret-fd",
+            "7",
+            "--secret-fd",
+            "8"
+        ]))
+        .is_err());
         assert!(parse_args(&args(&[
             "--execute-sandbox",
             "disk.img",

@@ -34,13 +34,18 @@ non-empty target roots and LUKS manifests (no cryptsetup path;
 never an unencrypted root dressed as encrypted), creates no
 filesystem inside partitions and unpacks no packages
 (generated files materialise empty at their sealed mode
-unless a config job writes real content). Gates 3 (QEMU
-install test) and 5 (real hardware) remain unmet; the real
-execution backend, GUI invocation via polkit, secret-fd
-plumbing and
-peer-credential (`SO_PEERCRED`) checks — which need a libc
-binding this pure-std build does not carry — are owed before
-any destructive job can run.
+unless a config job writes real content). Peer-credential
+(`SO_PEERCRED`) checks and secret-fd plumbing are
+implemented: socket peers must match `--allow-uid` (or
+`PKEXEC_UID` under polkit) exactly, checked before the
+request is read and recorded in the audit log; a LUKS
+passphrase arrives only on an inherited `--secret-fd`, is
+held in a redacted in-memory wrapper, and execution refuses
+without it (`secret-missing`) or with one the plan does not
+need (`secret-unexpected`). Gates 3 (QEMU install test) and
+5 (real hardware) remain unmet; the real execution backend,
+GUI invocation via polkit and security review are owed
+before any destructive job can run.
 
 ## Why a helper at all
 
