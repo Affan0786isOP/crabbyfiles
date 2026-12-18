@@ -242,9 +242,9 @@ pub fn inventory(devices: &[PciFacts]) -> Vec<Inventoried> {
                             "driver bound: {driver} (firmware package: {pkg}; \
                              blob presence/function not verified)"
                         ),
-                        None => format!(
-                            "driver bound: {driver} (firmware blobs, if any, not verified)"
-                        ),
+                        None => {
+                            format!("driver bound: {driver} (firmware blobs, if any, not verified)")
+                        }
                     },
                     false,
                 ),
@@ -344,9 +344,7 @@ pub fn firmware_verdict(f: &FirmwareFacts) -> String {
         (true, true, Some(true)) => "UEFI; SecureBoot ENABLED (read-only efivar; \
                                       shim signing is Debian's, Crabby binaries unsigned)"
             .into(),
-        (true, true, Some(false)) => {
-            "UEFI; SecureBoot variable present and disabled".into()
-        }
+        (true, true, Some(false)) => "UEFI; SecureBoot variable present and disabled".into(),
         (true, true, None) => "UEFI; SecureBoot variable present (value unreadable, \
                                 state unverified)"
             .into(),
@@ -395,11 +393,13 @@ pub fn probe_hardware() -> HardwareReport {
         facts.sort_by(|a, b| a.address.cmp(&b.address));
         // Read-only: find the SecureBoot efivar and parse its
         // value byte; never write efivars.
-        let sb_path = std::fs::read_dir("/sys/firmware/efi/efivars").ok().and_then(|rd| {
-            rd.flatten()
-                .find(|e| is_secure_boot_efivar(&e.file_name().to_string_lossy()))
-                .map(|e| e.path())
-        });
+        let sb_path = std::fs::read_dir("/sys/firmware/efi/efivars")
+            .ok()
+            .and_then(|rd| {
+                rd.flatten()
+                    .find(|e| is_secure_boot_efivar(&e.file_name().to_string_lossy()))
+                    .map(|e| e.path())
+            });
         let firmware = FirmwareFacts {
             uefi: std::path::Path::new("/sys/firmware/efi").is_dir(),
             secure_boot_var_present: sb_path.is_some(),
@@ -542,8 +542,14 @@ mod tests {
 
     #[test]
     fn wifi_0280_needs_known_vendor() {
-        assert_eq!(categorize_device(0x8086, 0x028000), Category::NetworkWireless);
-        assert_eq!(categorize_device(0x14c3, 0x028000), Category::NetworkWireless);
+        assert_eq!(
+            categorize_device(0x8086, 0x028000),
+            Category::NetworkWireless
+        );
+        assert_eq!(
+            categorize_device(0x14c3, 0x028000),
+            Category::NetworkWireless
+        );
         // Unknown vendor at 0280 is not guessed wireless.
         assert_eq!(categorize_device(0x9999, 0x028000), Category::NetworkWired);
         assert_eq!(categorize_device(0x8086, 0x020000), Category::NetworkWired);
@@ -552,7 +558,10 @@ mod tests {
     #[test]
     fn firmware_hints_by_driver() {
         assert_eq!(firmware_package_hint("iwlwifi"), Some("firmware-iwlwifi"));
-        assert_eq!(firmware_package_hint("amdgpu"), Some("firmware-amd-graphics"));
+        assert_eq!(
+            firmware_package_hint("amdgpu"),
+            Some("firmware-amd-graphics")
+        );
         assert_eq!(firmware_package_hint("nvme"), None);
         // Generic HDA needs no SOF blob; only SOF maps to it.
         assert_eq!(firmware_package_hint("snd_hda_intel"), None);
@@ -569,10 +578,7 @@ mod tests {
 
     #[test]
     fn modalias_parsing_hostile_tolerant() {
-        let m = parse_modalias(
-            "pci:v00008086d00002723sv00008086sd00000000bc02sc80i00",
-        )
-        .unwrap();
+        let m = parse_modalias("pci:v00008086d00002723sv00008086sd00000000bc02sc80i00").unwrap();
         assert_eq!((m.vendor, m.device), (0x8086, 0x2723));
         assert_eq!(m.category(), Category::NetworkWireless);
         assert_eq!(parse_modalias(""), None);
@@ -581,7 +587,10 @@ mod tests {
         assert_eq!(parse_modalias("pci:v00008086d00002723"), None); // no bc
         assert_eq!(parse_modalias(&"pci:v".repeat(100)), None); // oversized
         assert_eq!(parse_modalias("pci:v00008086d00002723bc02sc8"), None);
-        assert_eq!(parse_modalias("pci:v00008086d00002723bc02sc80i00\u{1f600}"), None);
+        assert_eq!(
+            parse_modalias("pci:v00008086d00002723bc02sc80i00\u{1f600}"),
+            None
+        );
     }
 
     #[test]
@@ -611,11 +620,11 @@ mod tests {
         );
         // "bc" inside sv/sd hex is data, not the bc marker:
         // this valid modalias was falsely rejected by find().
-        let m = parse_modalias(
-            "pci:v00008086d00002723sv0000bc86sd0000bc00bc02sc80i00",
-        )
-        .unwrap();
-        assert_eq!((m.vendor, m.device, m.base_class, m.sub_class), (0x8086, 0x2723, 0x02, 0x80));
+        let m = parse_modalias("pci:v00008086d00002723sv0000bc86sd0000bc00bc02sc80i00").unwrap();
+        assert_eq!(
+            (m.vendor, m.device, m.base_class, m.sub_class),
+            (0x8086, 0x2723, 0x02, 0x80)
+        );
         // Fixed offsets: junk between fields, missing sd,
         // and trailing garbage are all rejected.
         assert_eq!(parse_modalias("pci:v00008086d00002723xxbc02sc80"), None);
@@ -623,7 +632,10 @@ mod tests {
             parse_modalias("pci:v00008086d00002723sv00008086bc02sc80i00"),
             None
         );
-        assert_eq!(parse_modalias("pci:v00008086d00002723bc02sc80i00junk"), None);
+        assert_eq!(
+            parse_modalias("pci:v00008086d00002723bc02sc80i00junk"),
+            None
+        );
         assert_eq!(parse_modalias("pci:v00008086d00002723bc02sc80x00"), None);
         // No sv/sd pair and no prog-if remain acceptable.
         assert!(parse_modalias("pci:v00008086d00002723bc02sc80").is_some());

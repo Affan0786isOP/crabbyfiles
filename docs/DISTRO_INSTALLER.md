@@ -88,6 +88,16 @@ crabby-installer --step partitions --theme glass --render out.png
 crabby-installer --first-boot --fb-step appearance --render out.png
 ```
 
+Parsing is strict: a repeated flag, a value flag followed by
+another flag, two CLI modes at once, or GUI-only flags
+(`--theme`/`--render`/`--step`/`--fb-step`/`--first-boot`/
+`--demo`/`--probed`) combined with a CLI mode are refused
+(rc2) rather than silently overwriting or winning by dispatch
+order — `--sandbox-image A --sandbox-image B` never quietly
+retargets the write. `--json` applies only to
+`--dry-run-plan`/`--install-manifest`/`--probe-disks`, and
+`--sandbox-digest` requires `--sandbox-image`.
+
 Catalog: `packaging/suite-apps.tsv` row `installer`
 (tools, NoDisplay, like the agent tools) so every installer and
 the ISO ship it; the live session adds a visible

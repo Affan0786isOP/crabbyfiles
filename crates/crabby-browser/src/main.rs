@@ -19,7 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -525,6 +525,11 @@ enum Action {
     ReadingToggleRead(u64),
     ReadingRemove(u64),
     ClearReadReading,
+    PermissionsPage,
+    PermDefault(PermissionKind, Decision),
+    PermSite(String, PermissionKind, Decision),
+    PermResetSite(String),
+    PermResetAll,
     SuggestionRow(usize),
     GroupChip(u64),
     DownloadPauseResume(u64),
@@ -563,6 +568,7 @@ struct App {
     history: History,
     bookmarks: Bookmarks,
     reading_list: ReadingList,
+    site_permissions: SitePermissions,
     downloads: Downloads,
     privacy: PrivacySettings,
     stores: DataStores,
@@ -750,6 +756,7 @@ impl App {
             history: History::new(),
             bookmarks,
             reading_list: ReadingList::new(),
+            site_permissions: SitePermissions::new(),
             downloads: Downloads::new(),
             privacy: PrivacySettings::default(),
             stores: DataStores::default(),
@@ -1696,6 +1703,13 @@ impl App {
                 "Settings Privacy Tracking protection Cookies Do Not Track HTTPS only Clear data"
                     .into()
             }
+            Some(InternalPage::Permissions) => self
+                .site_permissions
+                .site_rows("", now_secs())
+                .iter()
+                .map(|r| format!("{} {} {}", r.origin, r.kind.label(), r.decision.label()))
+                .collect::<Vec<_>>()
+                .join("\n"),
             Some(InternalPage::About) => {
                 "About Crabby Browser Pure Rust Own UI engine Minimal HTML CSS engine slice".into()
             }
@@ -1976,6 +1990,7 @@ impl App {
             history: self.history.clone(),
             bookmarks: self.bookmarks.clone(),
             reading_list: self.reading_list.clone(),
+            site_permissions: self.site_permissions.clone(),
             downloads: self.downloads.clone(),
             privacy: self.privacy.clone(),
             session: Some(self.session.clone()),
@@ -2026,6 +2041,7 @@ impl App {
                 if !profile.reading_list.is_empty() {
                     self.reading_list = profile.reading_list;
                 }
+                self.site_permissions = profile.site_permissions;
                 self.downloads = profile.downloads;
                 self.privacy = profile.privacy;
                 self.reader_prefs = profile.reader_prefs;
@@ -2468,6 +2484,7 @@ impl App {
                     }
                     "downloads" => self.navigate_input(InternalPage::Downloads.url()),
                     "settings" => self.navigate_input(InternalPage::Settings.url()),
+                    "site-permissions" => self.navigate_input(InternalPage::Permissions.url()),
                     "about" => self.navigate_input(InternalPage::About.url()),
                     "find" => {
                         self.find_open = true;
@@ -2737,6 +2754,33 @@ impl App {
                 let n = self.downloads.clear_finished();
                 self.status = format!("Cleared {n} finished downloads from the list");
             }
+            Action::PermissionsPage => self.navigate_input(InternalPage::Permissions.url()),
+            Action::PermDefault(kind, decision) => {
+                self.site_permissions.set_default(kind, decision);
+                self.status = self.tr("perm_saved");
+                self.save_profile();
+            }
+            Action::PermSite(origin, kind, decision) => {
+                if self
+                    .site_permissions
+                    .set(&origin, kind, decision, now_secs(), None)
+                {
+                    self.status = self.tr("perm_saved");
+                    self.save_profile();
+                } else {
+                    self.status = "That decision cannot be stored for this site".into();
+                }
+            }
+            Action::PermResetSite(origin) => {
+                self.site_permissions.reset_origin(&origin);
+                self.status = self.tr("perm_reset_done");
+                self.save_profile();
+            }
+            Action::PermResetAll => {
+                self.site_permissions.clear_sites();
+                self.status = self.tr("perm_reset_done");
+                self.save_profile();
+            }
             Action::SettingsPage => self.navigate_input(InternalPage::Settings.url()),
         }
     }
@@ -2853,6 +2897,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Some(InternalPage::ReadingList) => draw_reading_list(app, text, &mut p, content),
         Some(InternalPage::Downloads) => draw_downloads(app, text, &mut p, content),
         Some(InternalPage::Settings) => draw_settings(app, text, &mut p, content),
+        Some(InternalPage::Permissions) => draw_permissions(app, text, &mut p, content),
         Some(InternalPage::About) => draw_about(app, text, &mut p, content),
         None => draw_external(app, text, &mut p, content),
     }
@@ -2971,6 +3016,28 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
         Action::DownloadCancel(_) => (app.tr("cancel_download"), Role::Button),
         Action::ClearFinishedDownloads => (app.tr("clear_finished_downloads"), Role::Button),
         Action::SettingsPage => (app.tr("settings"), Role::Button),
+        Action::PermissionsPage => (app.tr("site_permissions"), Role::Button),
+        Action::PermDefault(kind, decision) => (
+            format!(
+                "{} {}: {}",
+                app.tr("perm_defaults"),
+                app.tr(kind.i18n_key()),
+                app.tr(decision.i18n_key())
+            ),
+            Role::RadioButton,
+        ),
+        Action::PermSite(origin, kind, decision) => (
+            format!(
+                "{origin} {}: {}",
+                app.tr(kind.i18n_key()),
+                app.tr(decision.i18n_key())
+            ),
+            Role::RadioButton,
+        ),
+        Action::PermResetSite(origin) => {
+            (format!("{} {origin}", app.tr("perm_reset")), Role::Button)
+        }
+        Action::PermResetAll => (app.tr("perm_reset_all"), Role::Button),
         Action::Link { url, .. } => (url.clone(), Role::Link),
         Action::PrintOpen => (app.tr("print"), Role::Button),
         Action::PrintSavePdf => (app.tr("save_pdf"), Role::Button),
@@ -4905,12 +4972,213 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         true,
         Action::ClearOpen,
     );
+    let perm_btn = Rect::new(col.x() + 236.0, y, 220.0, 38.0);
+    button(
+        app,
+        text,
+        p,
+        perm_btn,
+        &app.tr("site_permissions"),
+        false,
+        Action::PermissionsPage,
+    );
     let stores = format!(
         "Engine stores: {} cookies, {} cache",
         app.stores.cookie_count,
         human_bytes(app.stores.cache_bytes)
     );
-    text.draw(p, &stores, col.x() + 238.0, y + 24.0, 12.5, t.text_faint);
+    text.draw(p, &stores, col.x() + 472.0, y + 24.0, 12.5, t.text_faint);
+}
+
+/// Site permissions (Leap-9): per-kind defaults a new site
+/// inherits, then every site with its own decision. The
+/// note under the title is the honest part: the capture /
+/// location / notification / clipboard APIs do not exist in
+/// the engine yet, so these are stored decisions waiting
+/// for their APIs, not live prompts.
+fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    let t = app.theme;
+    let col = column(content, 920.0);
+    let title = app.tr("site_permissions");
+    let note = app.tr("permissions_note");
+    let mut y = page_title(
+        app,
+        text,
+        p,
+        col,
+        &title,
+        &text.fit(&note, 13.5, col.width()),
+    );
+    let decision_labels: Vec<String> = Decision::all()
+        .iter()
+        .map(|d| app.tr(d.i18n_key()))
+        .collect();
+    let options: Vec<(Decision, &str)> = Decision::all()
+        .iter()
+        .zip(decision_labels.iter())
+        .map(|(d, label)| (*d, label.as_str()))
+        .collect();
+
+    // Defaults card: one segmented row per kind.
+    let defaults = app.site_permissions.default_rows();
+    let card1 = Rect::new(col.x(), y, col.width(), 36.0 + defaults.len() as f32 * 37.0);
+    card(p, app, card1);
+    icon_shield(
+        p,
+        Point::new(card1.x() + 28.0, card1.y() + 24.0),
+        10.0,
+        GREEN,
+    );
+    text.draw(
+        p,
+        &app.tr("perm_defaults"),
+        card1.x() + 48.0,
+        card1.y() + 29.0,
+        15.0,
+        t.text,
+    );
+    for (i, row) in defaults.iter().enumerate() {
+        let ry = card1.y() + 36.0 + i as f32 * 37.0;
+        text.draw(
+            p,
+            &app.tr(row.kind.i18n_key()),
+            card1.x() + 24.0,
+            ry + 24.0,
+            14.0,
+            t.text,
+        );
+        let desc = text.fit(row.kind.description(), 12.0, card1.width() - 560.0);
+        text.draw(p, &desc, card1.x() + 190.0, ry + 24.0, 12.0, t.text_muted);
+        let seg = Rect::new(card1.right() - 356.0, ry + 2.0, 332.0, 33.0);
+        segmented(app, text, p, seg, &options, row.decision, |d| {
+            Action::PermDefault(row.kind, d)
+        });
+    }
+    y += card1.height() + 14.0;
+
+    // Sites card header + reset-all.
+    text.draw(p, &app.tr("perm_sites"), col.x(), y + 20.0, 15.0, t.text);
+    if !app.site_permissions.is_empty() {
+        let reset = Rect::new(col.right() - 190.0, y - 4.0, 190.0, 34.0);
+        button(
+            app,
+            text,
+            p,
+            reset,
+            &app.tr("perm_reset_all"),
+            false,
+            Action::PermResetAll,
+        );
+    }
+    y += 34.0;
+    let total = app.site_permissions.len();
+    let rows = app
+        .site_permissions
+        .site_rows(&app.manager_query.clone(), now_secs());
+    y = manager_search(
+        app,
+        text,
+        p,
+        col,
+        y,
+        &app.tr("search_permissions_hint"),
+        rows.len(),
+        total,
+    );
+    if rows.is_empty() {
+        let rect = Rect::new(col.x(), y, col.width(), 104.0);
+        card(p, app, rect);
+        icon_shield(
+            p,
+            Point::new(rect.center().x, rect.y() + 36.0),
+            13.0,
+            t.text_faint,
+        );
+        text.draw_center(
+            p,
+            if total == 0 {
+                app.tr("no_site_permissions")
+            } else {
+                app.tr("no_matches")
+            }
+            .as_str(),
+            rect.center().x,
+            rect.y() + 68.0,
+            15.0,
+            t.text,
+        );
+        if total == 0 {
+            let sub = app.tr("no_site_permissions_sub");
+            let sub = text.fit(&sub, 12.5, rect.width() - 80.0);
+            text.draw_center(
+                p,
+                &sub,
+                rect.center().x,
+                rect.y() + 88.0,
+                12.5,
+                t.text_muted,
+            );
+        }
+        return;
+    }
+    let max_rows = (((content.bottom() - y - 18.0) / 48.0) as usize).clamp(1, 8);
+    let shown: Vec<SiteRow> = rows.into_iter().take(max_rows).collect();
+    let list = Rect::new(col.x(), y, col.width(), shown.len() as f32 * 48.0 + 12.0);
+    card(p, app, list);
+    let mut ry = y + 6.0;
+    for row in shown {
+        let rect = Rect::new(col.x() + 6.0, ry, col.width() - 12.0, 48.0);
+        suite::list_row(
+            p,
+            rect,
+            &suite::palette(t.kind),
+            rect.contains(app.hover),
+            false,
+        );
+        icon_globe(
+            p,
+            Point::new(rect.x() + 22.0, rect.center().y),
+            9.0,
+            t.text_muted,
+        );
+        let origin = text.fit(&row.origin, 13.5, rect.width() - 640.0);
+        text.draw(p, &origin, rect.x() + 40.0, rect.y() + 21.0, 13.5, t.text);
+        let entry = app.site_permissions.entry(&row.origin, row.kind).cloned();
+        let sub = match &entry {
+            Some(e) => format!(
+                "{} - {}",
+                app.tr(row.kind.i18n_key()),
+                e.expiry_label(now_secs())
+            ),
+            None => app.tr(row.kind.i18n_key()),
+        };
+        let sub = text.fit(&sub, 12.0, rect.width() - 640.0);
+        text.draw(
+            p,
+            &sub,
+            rect.x() + 40.0,
+            rect.y() + 38.0,
+            12.0,
+            if row.expired { t.danger } else { t.text_faint },
+        );
+        let seg = Rect::new(rect.right() - 452.0, rect.y() + 7.0, 332.0, 34.0);
+        let origin_key = row.origin.clone();
+        let kind = row.kind;
+        segmented(app, text, p, seg, &options, row.decision, |d| {
+            Action::PermSite(origin_key.clone(), kind, d)
+        });
+        let reset = Rect::new(rect.right() - 108.0, rect.y() + 8.0, 96.0, 32.0);
+        button(
+            app,
+            text,
+            p,
+            reset,
+            &app.tr("perm_reset"),
+            false,
+            Action::PermResetSite(row.origin.clone()),
+        );
+        ry += 48.0;
+    }
 }
 
 fn css_color(c: CssColor) -> Color {
@@ -6005,7 +6273,7 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
     // (action key, i18n label key, shortcut)
-    let items: [(&str, &str, &str); 15] = [
+    let items: [(&str, &str, &str); 16] = [
         ("history", "history", "Ctrl+H"),
         ("bookmarks", "bookmarks", "Ctrl+D"),
         ("reading-list", "reading_list", "Ctrl+Shift+L"),
@@ -6020,6 +6288,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         ("group-by-site", "group_by_site", ""),
         ("close-others", "close_others", ""),
         ("clear", "clear_data", ""),
+        ("site-permissions", "site_permissions", ""),
         ("settings", "settings", ""),
     ];
     let rect = Rect::new(
@@ -6055,7 +6324,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             "downloads" => icon_download(p, c, 8.0, t.text_muted),
             "find" => icon_search(p, c, 8.0, t.text_muted),
             "reader" => icon_book(p, c, 8.0, t.text_muted),
-            "autofill" => icon_shield(p, c, 8.0, t.text_muted),
+            "autofill" | "site-permissions" => icon_shield(p, c, 8.0, t.text_muted),
             "restore" => icon_reload(p, c, 8.0, t.text_muted),
             "clear" => icon_shield(p, c, 8.0, t.text_muted),
             _ => icon_globe(p, c, 8.0, t.text_muted),
@@ -7158,7 +7427,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -7450,6 +7719,36 @@ fn apply_page(app: &mut App, page: &str) {
             app.session.activate(5);
             app.sync_address();
             app.status = app.tr("tab_group");
+        }
+        "permissions" => {
+            // Leap-9 screenshot seed: one customized default
+            // plus site decisions in each state.
+            let now = now_secs();
+            app.site_permissions
+                .set_default(PermissionKind::Notifications, Decision::Block);
+            app.site_permissions.set(
+                "https://meet.example",
+                PermissionKind::Camera,
+                Decision::Allow,
+                now,
+                Some(30 * 86_400),
+            );
+            app.site_permissions.set(
+                "https://meet.example",
+                PermissionKind::Microphone,
+                Decision::Ask,
+                now,
+                None,
+            );
+            app.site_permissions.set(
+                "https://news.example",
+                PermissionKind::Autoplay,
+                Decision::Block,
+                now,
+                None,
+            );
+            app.navigate_input(InternalPage::Permissions.url());
+            app.status = app.tr("site_permissions");
         }
         "historysearch" => {
             app.navigate_input(InternalPage::History.url());

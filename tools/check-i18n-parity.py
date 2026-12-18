@@ -201,8 +201,14 @@ def script_of(lang, cell):
 
 
 def main():
-    strict = "--strict" in sys.argv
-    verbose = "--verbose" in sys.argv
+    args = sys.argv[1:]
+    if (any(a not in ("--strict", "--verbose") for a in args)
+            or len(set(args)) != len(args)):
+        print("usage: check-i18n-parity.py [--strict] [--verbose]",
+              file=sys.stderr)
+        return 2
+    strict = "--strict" in args
+    verbose = "--verbose" in args
     errors, warnings = [], []
 
     rows = {}  # key -> cells

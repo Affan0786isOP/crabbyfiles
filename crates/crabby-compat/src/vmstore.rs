@@ -18,7 +18,7 @@
 
 use crate::textfmt::{esc, unesc};
 use crate::vm::{
-    validate_vm_spec, GuestOs, HostCaps, NetworkMode, SeamlessVmSpec, SharedFolder,
+    validate_vm_spec, FirmwareSpec, GuestOs, HostCaps, NetworkMode, SeamlessVmSpec, SharedFolder,
     SharedFolderBackend,
 };
 use std::path::{Path, PathBuf};
@@ -46,6 +46,7 @@ fn structural_errors(spec: &SeamlessVmSpec) -> Vec<String> {
         host_cpus: 0,
         qemu_present: true,
         virtiofsd_present: true,
+        swtpm_present: true,
     };
     validate_vm_spec(spec, &host).errors
 }
@@ -158,6 +159,22 @@ impl VmRegistry {
                     esc(&socket.to_string_lossy()),
                 ));
             }
+            if let Some(fw) = &vm.firmware {
+                out.push_str(&format!(
+                    "firmware\t{}\t{}\t{}\t{}\n",
+                    esc(&vm.name),
+                    flag(fw.secure_boot),
+                    esc(&fw.code_path.to_string_lossy()),
+                    esc(&fw.vars_path.to_string_lossy()),
+                ));
+            }
+            if let Some(socket) = &vm.tpm_socket {
+                out.push_str(&format!(
+                    "tpm-socket\t{}\t{}\n",
+                    esc(&vm.name),
+                    esc(&socket.to_string_lossy()),
+                ));
+            }
             for folder in &vm.shared_folders {
                 out.push_str(&format!(
                     "share\t{}\t{}\t{}\t{}\t{}\n",
@@ -196,6 +213,16 @@ impl VmRegistry {
                 },
                 Some("spice-socket") => {
                     if !parse_spice_socket_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
+                Some("firmware") => {
+                    if !parse_firmware_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
+                Some("tpm-socket") => {
+                    if !parse_tpm_line(&fields, &mut registry) {
                         skipped += 1;
                     }
                 }
@@ -252,6 +279,8 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         network,
         spice_socket: None,
         want_kvm: flag_at(3)?,
+        firmware: None,
+        tpm_socket: None,
         disk_path: PathBuf::from(unesc(fields[8])),
     })
 }
@@ -268,6 +297,45 @@ fn parse_spice_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
         return false;
     }
     vm.spice_socket = Some(PathBuf::from(unesc(fields[2])));
+    true
+}
+/// Named `firmware` line (not a vm-line field, so it unions
+/// with other named lines): ghost/duplicate lines skip; a
+/// hostile path invalidates the assembled spec on re-validation.
+fn parse_firmware_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 5 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    if vm.firmware.is_some() {
+        return false;
+    }
+    let Some(secure_boot) = parse_flag(fields[2]) else {
+        return false;
+    };
+    vm.firmware = Some(FirmwareSpec {
+        code_path: PathBuf::from(unesc(fields[3])),
+        vars_path: PathBuf::from(unesc(fields[4])),
+        secure_boot,
+    });
+    true
+}
+
+fn parse_tpm_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 3 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    if vm.tpm_socket.is_some() {
+        return false;
+    }
+    vm.tpm_socket = Some(PathBuf::from(unesc(fields[2])));
     true
 }
 
@@ -500,5 +568,45 @@ mod tests {
         }
         assert!(save_vm_registry_file(&dir, &registry).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn firmware_and_tpm_lines_round_trip_and_hostile_skips() {
+        let mut registry = VmRegistry::new();
+        let mut win11 = spec("win11");
+        win11.firmware = Some(FirmwareSpec {
+            code_path: PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.fd"),
+            vars_path: PathBuf::from("/vm/win11-vars.fd"),
+            secure_boot: true,
+        });
+        win11.tpm_socket = Some(PathBuf::from("/run/user/1000/win11-tpm.sock"));
+        registry.add(win11).unwrap();
+        let (loaded, skipped) = VmRegistry::parse(&registry.to_text());
+        assert_eq!(skipped, 0);
+        let vm = loaded.get("win11").unwrap();
+        assert_eq!(vm.firmware.as_ref().unwrap().secure_boot, true);
+        assert_eq!(
+            vm.tpm_socket,
+            Some(PathBuf::from("/run/user/1000/win11-tpm.sock"))
+        );
+
+        // Ghost + duplicate lines skip; hostile relative firmware
+        // path invalidates the assembled spec on re-validation.
+        let text = format!(
+            "{}firmware\tghost\t1\t/usr/share/OVMF.fd\t/vm/g-vars.fd\n\
+             tpm-socket\twin11\t/run/dup.sock\n",
+            registry.to_text()
+        );
+        let (loaded, skipped) = VmRegistry::parse(&text);
+        assert_eq!(skipped, 2);
+        assert_eq!(loaded.vms.len(), 1);
+
+        let hostile = registry
+            .to_text()
+            .replace("/usr/share/OVMF/OVMF_CODE_4M.fd", "relative.fd");
+        let (loaded, skipped) = VmRegistry::parse(&hostile);
+        assert_eq!(loaded.vms.len(), 0);
+        assert!(skipped >= 1);
     }
 }

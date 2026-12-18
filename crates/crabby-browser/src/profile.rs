@@ -11,7 +11,10 @@
 //! `privacy<TAB><PrivacySettings config string, escaped>`,
 //! `theme<TAB>light|dark|glass`, the reading-list block verbatim
 //! from [`ReadingList::serialize`] between
-//! `reading-begin`/`reading-end`, and the session block verbatim
+//! `reading-begin`/`reading-end`, the site-permissions block
+//! verbatim from [`SitePermissions::serialize`] between
+//! `permissions-begin`/`permissions-end` (strict-parsed; a bad
+//! block is skipped whole), and the session block verbatim
 //! from [`Session::serialize`] between `session-begin`/`session-end`.
 //! Older files simply lack the reading block (empty list);
 //! older readers skip it as unknown lines.
@@ -30,6 +33,7 @@ use std::path::{Path, PathBuf};
 use crate::library::{
     Bookmark, Bookmarks, Download, DownloadState, Downloads, History, HistoryEntry,
 };
+use crate::permissions::SitePermissions;
 use crate::reading_list::ReadingList;
 use crate::session::{Session, SiteZoom};
 use crate::tools::{PrivacySettings, ReaderPrefs};
@@ -43,6 +47,7 @@ pub struct Profile {
     pub history: History,
     pub bookmarks: Bookmarks,
     pub reading_list: ReadingList,
+    pub site_permissions: SitePermissions,
     pub downloads: Downloads,
     pub privacy: PrivacySettings,
     pub session: Option<Session>,
@@ -205,6 +210,11 @@ impl Profile {
             out.push_str(&self.reading_list.serialize());
             out.push_str("reading-end\n");
         }
+        if !self.site_permissions.is_pristine() {
+            out.push_str("permissions-begin\n");
+            out.push_str(&self.site_permissions.serialize());
+            out.push_str("permissions-end\n");
+        }
         if let Some(session) = &self.session {
             out.push_str("session-begin\n");
             out.push_str(&session.serialize());
@@ -221,11 +231,29 @@ impl Profile {
         let mut downloads: Vec<Download> = Vec::new();
         let mut session_block: Option<String> = None;
         let mut reading_block: Option<String> = None;
+        let mut permissions_block: Option<String> = None;
         for line in text.lines() {
             if let Some(block) = &mut reading_block {
                 if line == "reading-end" {
                     profile.reading_list = ReadingList::deserialize(block);
                     reading_block = None;
+                } else {
+                    block.push_str(line);
+                    block.push('\n');
+                }
+                continue;
+            }
+            if let Some(block) = &mut permissions_block {
+                if line == "permissions-end" {
+                    // Strict parse: a corrupt/planted block is
+                    // skipped whole (counted), never partially
+                    // applied -- a partial apply could keep a
+                    // grant while dropping its expiry.
+                    match SitePermissions::try_deserialize(block) {
+                        Ok(store) => profile.site_permissions = store,
+                        Err(_) => profile.skipped_lines += 1,
+                    }
+                    permissions_block = None;
                 } else {
                     block.push_str(line);
                     block.push('\n');
@@ -361,6 +389,10 @@ impl Profile {
                     reading_block = Some(String::new());
                     true
                 }
+                "permissions-begin" => {
+                    permissions_block = Some(String::new());
+                    true
+                }
                 "session-begin" => {
                     session_block = Some(String::new());
                     true
@@ -473,12 +505,25 @@ mod tests {
         let mut downloads = Downloads::new();
         let id = downloads.start("https://example.com/f.zip", Some(1000), 10);
         downloads.advance(id, 400);
+        let mut site_permissions = SitePermissions::new();
+        site_permissions.set_default(
+            crate::permissions::PermissionKind::Notifications,
+            crate::permissions::Decision::Block,
+        );
+        assert!(site_permissions.set(
+            "https://meet.example/room",
+            crate::permissions::PermissionKind::Camera,
+            crate::permissions::Decision::Allow,
+            90,
+            Some(3600)
+        ));
         let mut session = Session::new();
         session.open_tab(NavEntry::new("https://example.com/", "Example"), true);
         Profile {
             history,
             bookmarks,
             reading_list,
+            site_permissions,
             downloads,
             privacy: PrivacySettings::default(),
             session: Some(session),
@@ -524,6 +569,24 @@ mod tests {
         assert_eq!(restored.skipped_lines, 0);
         assert_eq!(restored.reader_prefs.font_px, 18.0);
         assert_eq!(restored.site_zoom.get("https://example.com/x"), Some(1.5));
+        assert_eq!(restored.site_permissions.len(), 1);
+        assert_eq!(
+            restored
+                .site_permissions
+                .default_for(crate::permissions::PermissionKind::Notifications),
+            crate::permissions::Decision::Block
+        );
+        assert_eq!(
+            restored
+                .site_permissions
+                .entry(
+                    "https://meet.example",
+                    crate::permissions::PermissionKind::Camera
+                )
+                .unwrap()
+                .expires_unix,
+            Some(90 + 3600)
+        );
     }
 
     #[test]
@@ -639,5 +702,26 @@ mod tests {
         assert_eq!(old.downloads.len(), 1);
         assert_eq!(old.downloads.items()[0].received_bytes, 400);
         assert!(old.downloads.items()[0].etag.is_none());
+    }
+
+    #[test]
+    fn leap9_permissions_block_strict_skip() {
+        // Pre-Leap-9 profile: no block, pristine defaults.
+        let old = "# crabby-browser profile v1\n";
+        let profile = Profile::deserialize(old);
+        assert!(profile.site_permissions.is_pristine());
+        assert!(!profile.serialize().contains("permissions-begin"));
+        // Planted Allow on an insecure origin: whole block
+        // skipped and counted, rest of profile intact.
+        let hostile = "# crabby-browser profile v1\n\
+                       history\thttps://ok.example/\tOK\t10\t1\n\
+                       permissions-begin\n\
+                       crabby-permissions v1\n\
+                       site\thttp://evil.example\tcamera\tallow\t1\t-\n\
+                       permissions-end\n";
+        let profile = Profile::deserialize(hostile);
+        assert_eq!(profile.history.len(), 1);
+        assert!(profile.site_permissions.is_empty());
+        assert_eq!(profile.skipped_lines, 1);
     }
 }

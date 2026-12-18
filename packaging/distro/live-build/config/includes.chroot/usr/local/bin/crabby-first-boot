@@ -21,7 +21,21 @@
 # that is intentional for the try-it live demo. With home-only
 # persistence the marker persists, so it runs once (PERSISTENCE.md).
 set -u
-[ "${CRABBY_FIRST_BOOT:-1}" = "0" ] && exit 0
+if [ "$#" -ne 0 ]; then
+  echo "usage: crabby-first-boot (no arguments; CRABBY_FIRST_BOOT=0 opts out)" >&2
+  exit 2
+fi
+case "${CRABBY_FIRST_BOOT:-1}" in
+  0) exit 0 ;;
+  1) ;;
+  *)
+    echo "crabby-first-boot: CRABBY_FIRST_BOOT must be 0 or 1" >&2
+    exit 2
+    ;;
+esac
+# No home and no XDG config dir: nowhere to keep the once-per-home
+# marker, so skip quietly instead of crashing under set -u.
+[ -n "${XDG_CONFIG_HOME:-}" ] || [ -n "${HOME:-}" ] || exit 0
 CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
 if [ -r "$CMDLINE_FILE" ]; then
   case " $(cat "$CMDLINE_FILE" 2>/dev/null) " in
@@ -29,7 +43,7 @@ if [ -r "$CMDLINE_FILE" ]; then
   esac
 fi
 command -v crabby-installer >/dev/null 2>&1 || command -v crabbyfiles >/dev/null 2>&1 || exit 0
-STATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/crabby"
+STATE_DIR="${XDG_CONFIG_HOME:-${HOME:-}/.config}/crabby"
 DONE="$STATE_DIR/first-boot-done"
 [ -e "$DONE" ] && exit 0
 mkdir -p "$STATE_DIR" 2>/dev/null || exit 0

@@ -14,6 +14,15 @@
 #      SKIP_BUILD=1 packages existing build outputs.
 set -euo pipefail
 
+if [ "$#" -ne 0 ]; then
+    echo "usage: package-zip.sh  (no arguments; env: VERSION, SKIP_BUILD)" >&2
+    exit 2
+fi
+case "${SKIP_BUILD:-0}" in
+    0|1) ;;
+    *) echo "SKIP_BUILD must be unset, 0, or 1" >&2; exit 2 ;;
+esac
+
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 target="x86_64-pc-windows-gnu"
 release_dir="$repo_root/target/$target/release"
@@ -22,6 +31,13 @@ dist_dir="$repo_root/dist"
 version="${VERSION:-$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
     "$repo_root/crates/app/Cargo.toml" | head -n 1)}"
 [ -n "$version" ] || { echo "could not parse version from crates/app/Cargo.toml; set VERSION" >&2; exit 1; }
+# The version names the stage dir that is rm -rf'd below, so it
+# must be a plain version, never a path.
+if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$' \
+        || [ "${#version}" -gt 64 ]; then
+    echo "invalid version '$version' (want e.g. 0.2.0 or 0.2.0-rc1)" >&2
+    exit 2
+fi
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$repo_root" && cargo build --release --target "$target" \
