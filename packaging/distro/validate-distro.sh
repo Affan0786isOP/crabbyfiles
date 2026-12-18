@@ -110,6 +110,21 @@ if grep -Eq '^(xterm|firefox)' "$CFG/package-lists/crabby.list.chroot"; then
   err "package list ships xterm/firefox; Crabby Terminal/Browser are the defaults"
 fi
 
+# Driver firmware: non-free-firmware area is enabled in
+# build-iso.sh, so the firmware/microcode packages the
+# installer's --probe-hardware hints name must actually ship,
+# plus the Wi-Fi/Bluetooth/audio userspace they feed. Presence
+# only -- function on real hardware is unverified.
+grep -q 'non-free-firmware' "$DISTRO/build-iso.sh" \
+  || err "build-iso.sh lost the non-free-firmware archive area (firmware packages would not resolve)"
+for pkg in firmware-linux-free firmware-iwlwifi firmware-realtek \
+  firmware-atheros firmware-brcm80211 firmware-amd-graphics \
+  firmware-misc-nonfree firmware-sof-signed intel-microcode \
+  amd64-microcode wpasupplicant bluez pipewire wireplumber; do
+  grep -qx "$pkg" "$CFG/package-lists/crabby.list.chroot" \
+    || err "package list missing $pkg (bound driver would have no firmware/userspace)"
+done
+
 # --- shell pinned apps exist ---
 SHELLCFG="$CFG/includes.chroot/etc/skel/.config/crabby-shell/config"
 [ -f "$SHELLCFG" ] || err "missing skel crabby-shell config"
