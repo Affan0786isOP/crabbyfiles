@@ -54,8 +54,8 @@ use crabby_compat::vfio::{
 };
 use crabby_compat::virtio_serial::{plan_virtio_serial, VirtioSerialRequest};
 use crabby_compat::vm::{
-    build_vm_plan, build_vm_plan_with_iommu, detect_qemu, detect_virtiofsd, ClipboardPolicy,
-    FirmwareSpec, GuestOs, HostCaps, SeamlessVmSpec, SharedFolder, SharedFolderBackend, VmState,
+    build_vm_plan_with_iommu, detect_qemu, detect_virtiofsd, ClipboardPolicy, FirmwareSpec,
+    GuestOs, HostCaps, SeamlessVmSpec, SharedFolder, SharedFolderBackend, VmState,
 };
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, load_image_registry_file, parse_image_size,
