@@ -673,6 +673,11 @@ struct Atoms {
     xdnd_selection: Atom,
     xdnd_action_copy: Atom,
     xdnd_action_move: Atom,
+    xdnd_action_link: Atom,
+    xdnd_action_ask: Atom,
+    xdnd_action_private: Atom,
+    gnome_copied_files: Atom,
+    crabby_clip_target: Atom,
     xdnd_type_list: Atom,
     xdnd_action_list: Atom,
     uri_list: Atom,
@@ -697,8 +702,9 @@ struct PendingRequest {
     kind: PendingKind,
     /// Set once the owner replies with type INCR.
     incr: Option<IncrReceiver>,
-    /// For text: already fell back from UTF8_STRING to STRING.
-    fell_back: bool,
+    /// Targets to try next when a conversion is refused, in
+    /// order (file paste: GNOME -> uri-list -> UTF8 -> STRING).
+    fallbacks: Vec<Atom>,
 }
 
 struct IncrSend {
@@ -736,6 +742,14 @@ pub struct X11Window {
     /// Incoming XDND drag (we are the target).
     xdnd_source: XID,
     xdnd_accept: bool,
+    /// Negotiated action for the incoming XDND drag (suggested
+    /// action from XdndPosition, restricted to XdndActionList).
+    xdnd_action: Option<dnd::DropAction>,
+    /// Actions the source offered in XdndActionList.
+    xdnd_offered: Vec<dnd::DropAction>,
+    /// XdndFinished held until the app confirms the drop plan
+    /// (source, performed action, had paths, queued at).
+    pending_xdnd_finish: Option<(XID, Option<dnd::DropAction>, bool, Instant)>,
     xdnd_drop_pos: (i32, i32),
     /// Outgoing drag payload served on XdndSelection while dragging out.
     drag_paths: Vec<PathBuf>,
@@ -894,6 +908,9 @@ impl X11Window {
                 incr_sends: Vec::new(),
                 xdnd_source: 0,
                 xdnd_accept: false,
+                xdnd_action: None,
+                xdnd_offered: Vec::new(),
+                pending_xdnd_finish: None,
                 xdnd_drop_pos: (0, 0),
                 drag_paths: Vec::new(),
                 cursor: 0,
@@ -1073,6 +1090,11 @@ impl X11Window {
             xdnd_selection: self.atom("XdndSelection"),
             xdnd_action_copy: self.atom("XdndActionCopy"),
             xdnd_action_move: self.atom("XdndActionMove"),
+            xdnd_action_link: self.atom("XdndActionLink"),
+            xdnd_action_ask: self.atom("XdndActionAsk"),
+            xdnd_action_private: self.atom("XdndActionPrivate"),
+            gnome_copied_files: self.atom(crate::clipboard::GNOME_COPIED_FILES),
+            crabby_clip_target: self.atom(crate::clipboard::CRABBY_CLIP_TARGET),
             xdnd_type_list: self.atom("XdndTypeList"),
             xdnd_action_list: self.atom("XdndActionList"),
             uri_list: self.atom("text/uri-list"),
@@ -1110,6 +1132,12 @@ impl X11Window {
             Some("text/plain;charset=utf-8")
         } else if target == a.text_plain {
             Some("text/plain")
+        } else if target == a.uri_list {
+            Some("text/uri-list")
+        } else if target == a.gnome_copied_files {
+            Some(crate::clipboard::GNOME_COPIED_FILES)
+        } else if target == a.crabby_clip_target {
+            Some(crate::clipboard::CRABBY_CLIP_TARGET)
         } else if target == XA_STRING {
             Some("STRING")
         } else {
@@ -1117,30 +1145,73 @@ impl X11Window {
         }
     }
 
-    /// TARGETS list for a selection we own, if we own it.
-    fn offered_targets(&self, selection: Atom) -> Option<Vec<Atom>> {
+    fn atom_for_target(&self, name: &str) -> Option<Atom> {
         let a = &self.atoms;
-        if selection == a.clipboard && self.clipboard.owns() {
-            Some(vec![
-                a.targets,
-                a.utf8_string,
-                a.text_plain_utf8,
-                a.text,
-                XA_STRING,
-            ])
-        } else if selection == XA_PRIMARY && self.primary.owns() {
-            Some(vec![
-                a.targets,
-                a.utf8_string,
-                a.text_plain_utf8,
-                a.text,
-                XA_STRING,
-            ])
-        } else if selection == a.xdnd_selection && !self.drag_paths.is_empty() {
-            Some(vec![a.targets, a.uri_list, a.text_plain_utf8, a.text_plain])
+        Some(match name {
+            "TARGETS" => a.targets,
+            "UTF8_STRING" => a.utf8_string,
+            "TEXT" => a.text,
+            "text/plain;charset=utf-8" => a.text_plain_utf8,
+            "text/plain" => a.text_plain,
+            "STRING" => XA_STRING,
+            "text/uri-list" => a.uri_list,
+            crate::clipboard::GNOME_COPIED_FILES => a.gnome_copied_files,
+            crate::clipboard::CRABBY_CLIP_TARGET => a.crabby_clip_target,
+            _ => return None,
+        })
+    }
+
+    fn action_atom(&self, action: dnd::DropAction) -> Atom {
+        match action {
+            dnd::DropAction::Copy => self.atoms.xdnd_action_copy,
+            dnd::DropAction::Move => self.atoms.xdnd_action_move,
+            dnd::DropAction::Link => self.atoms.xdnd_action_link,
+            dnd::DropAction::Ask => self.atoms.xdnd_action_ask,
+            dnd::DropAction::Private => self.atoms.xdnd_action_private,
+        }
+    }
+
+    fn action_for_atom(&self, atom: Atom) -> Option<dnd::DropAction> {
+        let a = &self.atoms;
+        if atom == a.xdnd_action_copy {
+            Some(dnd::DropAction::Copy)
+        } else if atom == a.xdnd_action_move {
+            Some(dnd::DropAction::Move)
+        } else if atom == a.xdnd_action_link {
+            Some(dnd::DropAction::Link)
+        } else if atom == a.xdnd_action_ask {
+            Some(dnd::DropAction::Ask)
+        } else if atom == a.xdnd_action_private {
+            Some(dnd::DropAction::Private)
         } else {
             None
         }
+    }
+
+    /// TARGETS list for a selection we own, if we own it. File
+    /// ownership advertises every file target (GNOME, uri-list,
+    /// marker, plain text); text ownership only the text targets.
+    fn offered_targets(&self, selection: Atom) -> Option<Vec<Atom>> {
+        let a = &self.atoms;
+        let owned = if selection == a.clipboard && self.clipboard.owns() {
+            Some(&self.clipboard)
+        } else if selection == XA_PRIMARY && self.primary.owns() {
+            Some(&self.primary)
+        } else {
+            None
+        };
+        if let Some(owned) = owned {
+            let atoms: Vec<Atom> = owned
+                .targets()
+                .iter()
+                .filter_map(|name| self.atom_for_target(name))
+                .collect();
+            return Some(atoms);
+        }
+        if selection == a.xdnd_selection && !self.drag_paths.is_empty() {
+            return Some(vec![a.targets, a.uri_list, a.text_plain_utf8, a.text_plain]);
+        }
+        None
     }
 
     /// Bytes to serve for (selection, target), if we own the selection
@@ -1447,6 +1518,17 @@ impl X11Window {
         kind: PendingKind,
         time: c_ulong,
     ) {
+        self.convert_selection_with_fallbacks(selection, target, kind, time, Vec::new());
+    }
+
+    fn convert_selection_with_fallbacks(
+        &mut self,
+        selection: Atom,
+        target: Atom,
+        kind: PendingKind,
+        time: c_ulong,
+        fallbacks: Vec<Atom>,
+    ) {
         let property = match kind {
             PendingKind::Text if selection == XA_PRIMARY => self.atoms.crabby_primary,
             PendingKind::Drop => self.atoms.crabby_drop,
@@ -1458,7 +1540,7 @@ impl X11Window {
             property,
             kind,
             incr: None,
-            fell_back: false,
+            fallbacks,
         });
         unsafe {
             XConvertSelection(self.display, selection, target, property, self.window, time);
@@ -1489,15 +1571,29 @@ impl X11Window {
                 let paths = dnd::parse_uri_list(&text);
                 let (x, y) = self.xdnd_drop_pos;
                 let success = !paths.is_empty();
-                crate::push_bounded(&mut self.queue, Event::DropFiles { paths, x, y });
+                let action = self.xdnd_action;
+                crate::push_bounded(
+                    &mut self.queue,
+                    Event::DropFiles {
+                        paths,
+                        x,
+                        y,
+                        action,
+                        // XDND Move: the source deletes the
+                        // originals after XdndFinished(Move).
+                        source_deletes: action == Some(dnd::DropAction::Move),
+                    },
+                );
                 if self.xdnd_source != 0 {
-                    self.send_client(
-                        self.xdnd_source,
-                        self.atoms.xdnd_finished,
-                        dnd::xdnd_finished_data(self.window, success, self.atoms.xdnd_action_copy)
-                            .map(|v| v as c_long),
-                    );
+                    // Hold XdndFinished until the app confirms
+                    // its drop plan: reporting Move makes the
+                    // source delete the originals, so a rejected
+                    // plan must be able to report failure.
+                    self.pending_xdnd_finish =
+                        Some((self.xdnd_source, action, success, Instant::now()));
                     self.xdnd_source = 0;
+                    self.xdnd_action = None;
+                    self.xdnd_offered.clear();
                 }
             }
         }
@@ -1512,17 +1608,18 @@ impl X11Window {
             return;
         };
         if sel.property == 0 {
-            // Conversion refused. Text: retry once with STRING (some
-            // owners only offer that); image/drop: deliver empty.
+            // Conversion refused: try the next fallback target
+            // (file paste walks GNOME -> uri-list -> UTF8 ->
+            // STRING; plain text walks UTF8 -> STRING).
             let pending = &mut self.pending[index];
-            if pending.kind == PendingKind::Text && !pending.fell_back {
-                pending.fell_back = true;
+            if !pending.fallbacks.is_empty() {
+                let next = pending.fallbacks.remove(0);
                 let (selection, property) = (pending.selection, pending.property);
                 unsafe {
                     XConvertSelection(
                         self.display,
                         selection,
-                        XA_STRING,
+                        next,
                         property,
                         self.window,
                         CURRENT_TIME,
@@ -1976,20 +2073,71 @@ impl X11Window {
                             }
                         }
                         self.xdnd_accept = types.contains(&self.atoms.uri_list);
+                        // Offered actions from XdndActionList;
+                        // absent list = trust the suggested action
+                        // in XdndPosition alone.
+                        self.xdnd_offered.clear();
+                        self.xdnd_action = None;
+                        if let Some((_ty, _fmt, bytes)) =
+                            self.read_foreign_property(source, self.atoms.xdnd_action_list, XA_ATOM)
+                        {
+                            for chunk in bytes.chunks_exact(8) {
+                                let atom = u64::from_ne_bytes(chunk.try_into().unwrap());
+                                if let Some(action) = self.action_for_atom(atom) {
+                                    if !self.xdnd_offered.contains(&action) {
+                                        self.xdnd_offered.push(action);
+                                    }
+                                }
+                            }
+                        }
                     } else if msg.message_type == self.atoms.xdnd_position {
                         let (root_x, root_y) = dnd::unpack_position(msg.data[2]);
                         let (px, py) = self.root_to_window(root_x, root_y);
                         let (x, y) = self.scale.point_to_logical_i32(px, py);
                         self.xdnd_drop_pos = (x, y);
+                        // Negotiate: suggested action is data[4];
+                        // live Ctrl/Shift override it, but only
+                        // actions the source offered are performed.
+                        let suggested = self.action_for_atom(msg.data[4] as Atom);
+                        let (mut root_ret, mut child): (XID, XID) = (0, 0);
+                        let (mut rx, mut ry, mut wx, mut wy): (c_int, c_int, c_int, c_int) =
+                            (0, 0, 0, 0);
+                        let mut mask: c_uint = 0;
+                        XQueryPointer(
+                            self.display,
+                            self.root,
+                            &mut root_ret,
+                            &mut child,
+                            &mut rx,
+                            &mut ry,
+                            &mut wx,
+                            &mut wy,
+                            &mut mask,
+                        );
+                        let negotiated = dnd::negotiate_action(
+                            suggested,
+                            mask & 4 != 0, // ControlMask
+                            mask & 1 != 0, // ShiftMask
+                        );
+                        self.xdnd_action = if self.xdnd_offered.is_empty()
+                            || self.xdnd_offered.contains(&negotiated)
+                        {
+                            Some(negotiated)
+                        } else if self.xdnd_offered.contains(&dnd::DropAction::Copy) {
+                            Some(dnd::DropAction::Copy)
+                        } else {
+                            self.xdnd_offered.first().copied()
+                        };
+                        let accept = self.xdnd_accept && self.xdnd_action.is_some();
                         if self.xdnd_source != 0 {
                             self.send_client(
                                 self.xdnd_source,
                                 self.atoms.xdnd_status,
                                 dnd::xdnd_status_data(
                                     self.window,
-                                    self.xdnd_accept,
-                                    if self.xdnd_accept {
-                                        self.atoms.xdnd_action_copy
+                                    accept,
+                                    if accept {
+                                        self.xdnd_action.map(|a| self.action_atom(a)).unwrap_or(0)
                                     } else {
                                         0
                                     },
@@ -1997,9 +2145,18 @@ impl X11Window {
                                 .map(|v| v as c_long),
                             );
                         }
-                        crate::push_bounded(&mut self.queue, Event::DragOver { x, y });
+                        crate::push_bounded(
+                            &mut self.queue,
+                            Event::DragOver {
+                                x,
+                                y,
+                                action: self.xdnd_action,
+                            },
+                        );
                     } else if msg.message_type == self.atoms.xdnd_leave {
                         self.xdnd_source = 0;
+                        self.xdnd_action = None;
+                        self.xdnd_offered.clear();
                         crate::push_bounded(&mut self.queue, Event::DragLeave);
                     } else if msg.message_type == self.atoms.xdnd_drop {
                         if self.xdnd_accept {
@@ -2476,6 +2633,15 @@ impl Window for X11Window {
     }
 
     fn next_event(&mut self, timeout: Duration) -> Option<Event> {
+        // Legacy consumers that never confirm a drop get the old
+        // behavior (accept) after a grace period.
+        if self
+            .pending_xdnd_finish
+            .as_ref()
+            .is_some_and(|(_, _, _, at)| at.elapsed() > Duration::from_secs(2))
+        {
+            self.confirm_external_drop(true);
+        }
         // Abandon INCR sends whose requestor went away.
         self.incr_sends
             .retain(|s| s.started.elapsed() < Duration::from_secs(60));
@@ -2720,12 +2886,49 @@ impl Window for X11Window {
         }
     }
 
+    fn set_clipboard_files(&mut self, paths: &[PathBuf], cut: bool) {
+        if !self.clipboard.set_files(paths, cut) {
+            return;
+        }
+        unsafe {
+            XSetSelectionOwner(
+                self.display,
+                self.atoms.clipboard,
+                self.window,
+                CURRENT_TIME,
+            );
+            XFlush(self.display);
+            if XGetSelectionOwner(self.display, self.atoms.clipboard) != self.window {
+                self.clipboard.clear();
+            }
+        }
+    }
+
     fn request_clipboard_text(&mut self) {
-        self.convert_selection(
+        self.convert_selection_with_fallbacks(
             self.atoms.clipboard,
             self.atoms.utf8_string,
             PendingKind::Text,
             CURRENT_TIME,
+            vec![XA_STRING],
+        );
+    }
+
+    fn request_clipboard_files(&mut self) {
+        // Best file payload first: GNOME carries cut, uri-list
+        // is copy, plain text is the last resort. Each refusal
+        // walks to the next target (see on_selection_notify).
+        self.convert_selection_with_fallbacks(
+            self.atoms.clipboard,
+            self.atoms.gnome_copied_files,
+            PendingKind::Text,
+            CURRENT_TIME,
+            vec![
+                self.atoms.crabby_clip_target,
+                self.atoms.uri_list,
+                self.atoms.utf8_string,
+                XA_STRING,
+            ],
         );
     }
 
@@ -2750,12 +2953,29 @@ impl Window for X11Window {
     }
 
     fn request_primary_text(&mut self) {
-        self.convert_selection(
+        self.convert_selection_with_fallbacks(
             XA_PRIMARY,
             self.atoms.utf8_string,
             PendingKind::Text,
             CURRENT_TIME,
+            vec![XA_STRING],
         );
+    }
+
+    fn confirm_external_drop(&mut self, accepted: bool) {
+        if let Some((source, action, had_paths, _at)) = self.pending_xdnd_finish.take() {
+            let success = accepted && had_paths;
+            let performed = if success {
+                action.map(|a| self.action_atom(a)).unwrap_or(0)
+            } else {
+                0
+            };
+            self.send_client(
+                source,
+                self.atoms.xdnd_finished,
+                dnd::xdnd_finished_data(self.window, success, performed).map(|v| v as c_long),
+            );
+        }
     }
 
     fn file_drag_support(&self) -> dnd::DragOutSupport {
@@ -2982,7 +3202,18 @@ mod tests {
         let target_thread = std::thread::spawn(move || {
             for _ in 0..200 {
                 match target.next_event(Duration::from_millis(100)) {
-                    Some(Event::DropFiles { paths, x, y }) => {
+                    Some(Event::DropFiles {
+                        paths,
+                        x,
+                        y,
+                        action,
+                        source_deletes,
+                    }) => {
+                        // The finish is held until confirmed; a
+                        // performed Move would delete at the source.
+                        assert_eq!(action, Some(crate::dnd::DropAction::Copy));
+                        assert!(!source_deletes);
+                        target.confirm_external_drop(true);
                         let _ = tx.send((paths, x, y));
                         return;
                     }

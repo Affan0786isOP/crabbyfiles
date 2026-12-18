@@ -246,6 +246,7 @@ const SRCCOPY: DWORD = 0x00CC_0020;
 const HALFTONE: i32 = 4;
 const CF_UNICODETEXT: UINT = 13;
 const CF_DIB: UINT = 8;
+const CF_HDROP: UINT = 15;
 const GMEM_MOVEABLE: UINT = 0x0002;
 const ERROR_CLASS_ALREADY_EXISTS: DWORD = 1410;
 
@@ -1422,7 +1423,18 @@ unsafe extern "system" fn wnd_proc(
             DragFinish(drop);
             if !paths.is_empty() {
                 let (x, y) = state.logical(pt.x, pt.y);
-                crate::push_bounded(&mut state.queue, Event::DropFiles { paths, x, y });
+                crate::push_bounded(
+                    &mut state.queue,
+                    Event::DropFiles {
+                        paths,
+                        x,
+                        y,
+                        // WM_DROPFILES carries no negotiated
+                        // action: the shell drop is a copy.
+                        action: Some(crate::dnd::DropAction::Copy),
+                        source_deletes: false,
+                    },
+                );
             }
             0
         }
@@ -1749,6 +1761,109 @@ impl Window for WinWindow {
                 }
             }
             CloseClipboard();
+        }
+    }
+
+    fn set_clipboard_files(&mut self, paths: &[std::path::PathBuf], cut: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        // Multi-format ownership: CF_HDROP for Explorer, the
+        // registered Preferred DropEffect carrying cut/copy, and
+        // CF_UNICODETEXT plain paths for text targets.
+        let effect_name = wide("Preferred DropEffect");
+        let effect_format = unsafe { RegisterClipboardFormatW(effect_name.as_ptr()) };
+        unsafe {
+            if OpenClipboard(self.hwnd) == FALSE {
+                return;
+            }
+            EmptyClipboard();
+            let set_bytes = |format: UINT, bytes: &[u8]| {
+                if format == 0 || bytes.is_empty() {
+                    return;
+                }
+                let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+                if mem.is_null() {
+                    return;
+                }
+                let dst = GlobalLock(mem) as *mut u8;
+                if dst.is_null() {
+                    GlobalFree(mem);
+                    return;
+                }
+                ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                GlobalUnlock(mem);
+                if SetClipboardData(format, mem).is_null() {
+                    GlobalFree(mem);
+                }
+            };
+            set_bytes(CF_HDROP, &crate::clipboard::encode_cf_hdrop(paths));
+            let effect: u32 = if cut { 2 } else { 1 }; // DROPEFFECT_MOVE / COPY
+            set_bytes(effect_format, &effect.to_le_bytes());
+            let plain = paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            let units = wide(&plain);
+            let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            set_bytes(CF_UNICODETEXT, &bytes);
+            CloseClipboard();
+        }
+    }
+
+    fn request_clipboard_files(&mut self) {
+        // CF_HDROP + Preferred DropEffect decode to marker text
+        // (cut preserved); anything else falls back to text.
+        let effect_name = wide("Preferred DropEffect");
+        let effect_format = unsafe { RegisterClipboardFormatW(effect_name.as_ptr()) };
+        let marker = unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP) == FALSE || OpenClipboard(self.hwnd) == FALSE {
+                None
+            } else {
+                let read_format = |format: UINT| -> Option<Vec<u8>> {
+                    if format == 0 || IsClipboardFormatAvailable(format) == FALSE {
+                        return None;
+                    }
+                    let mem = GetClipboardData(format);
+                    if mem.is_null() {
+                        return None;
+                    }
+                    let size = GlobalSize(mem);
+                    if size == 0 || size > crate::clipboard::MAX_CLIPBOARD_BYTES {
+                        return None;
+                    }
+                    let src = GlobalLock(mem) as *const u8;
+                    if src.is_null() {
+                        return None;
+                    }
+                    let bytes = std::slice::from_raw_parts(src, size).to_vec();
+                    GlobalUnlock(mem);
+                    Some(bytes)
+                };
+                let paths = read_format(CF_HDROP)
+                    .map(|bytes| crate::clipboard::decode_cf_hdrop_paths(&bytes))
+                    .unwrap_or_default();
+                let cut = read_format(effect_format)
+                    .and_then(|bytes| {
+                        bytes
+                            .get(..4)
+                            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    })
+                    .is_some_and(|effect| effect & 2 != 0);
+                CloseClipboard();
+                if paths.is_empty() {
+                    None
+                } else {
+                    Some(crate::clipboard::encode_marker(&paths, cut))
+                }
+            }
+        };
+        match marker {
+            Some(text) => {
+                crate::push_bounded(&mut self.state().queue, Event::PasteText(text));
+            }
+            None => self.request_clipboard_text(),
         }
     }
 

@@ -110,6 +110,9 @@ pub enum ShellExtensionSupport {
     NotApplicable(&'static str),
     /// Planned through the sandboxed plugin path, not native code.
     ViaWasmPlugins(&'static str),
+    /// Designed, not shipped: the note names what gates it, and no
+    /// surface may present it as available.
+    Planned(&'static str),
 }
 
 impl ShellExtensionSupport {
@@ -125,7 +128,8 @@ impl ShellExtensionSupport {
             | ShellExtensionSupport::ImplementedUnproven(note)
             | ShellExtensionSupport::NotLoadedNative(note)
             | ShellExtensionSupport::NotApplicable(note)
-            | ShellExtensionSupport::ViaWasmPlugins(note) => note,
+            | ShellExtensionSupport::ViaWasmPlugins(note)
+            | ShellExtensionSupport::Planned(note) => note,
         }
     }
     pub fn status_label(self) -> &'static str {
@@ -135,6 +139,7 @@ impl ShellExtensionSupport {
             ShellExtensionSupport::NotLoadedNative(_) => "not loaded (by design)",
             ShellExtensionSupport::NotApplicable(_) => "n/a",
             ShellExtensionSupport::ViaWasmPlugins(_) => "via Wasm plugins",
+            ShellExtensionSupport::Planned(_) => "planned (not shipped)",
         }
     }
 }
@@ -195,7 +200,9 @@ pub fn shell_extension_matrix(os: ShellOs) -> Vec<ShellExtensionRow> {
             row(K::ContextMenuHandler, S::NotLoadedNative(NATIVE_REFUSAL)),
             row(
                 K::ThumbnailProvider,
-                S::NotApplicable("no Quick Look thumbnail extension shipped yet"),
+                S::Planned(
+                    "no Quick Look thumbnail appex shipped; needs a signed app-extension bundle in the .app, not a registry entry",
+                ),
             ),
             row(
                 K::PreviewHandler,
@@ -208,7 +215,9 @@ pub fn shell_extension_matrix(os: ShellOs) -> Vec<ShellExtensionRow> {
             row(K::NamespaceExtension, S::NotLoadedNative(NATIVE_REFUSAL)),
             row(
                 K::FinderSync,
-                S::NotApplicable("no Finder Sync appex shipped yet"),
+                S::Planned(
+                    "no Finder Sync appex shipped; gated on a signed/notarized app-extension bundle, monitored-folder opt-in, and the user enabling it in System Settings",
+                ),
             ),
             row(
                 K::WasmPlugin,
@@ -244,6 +253,123 @@ pub fn shell_extension_matrix(os: ShellOs) -> Vec<ShellExtensionRow> {
             ),
         ],
     }
+}
+
+/// Finder Sync / Quick Look readiness, stated honestly.
+///
+/// These are *outbound* macOS app extensions: a separate signed
+/// `.appex` bundle inside the `.app`, launched by Finder/Quick
+/// Look, never code loaded into CrabbyFiles. Nothing here is
+/// shipped today; this model is the checklist a release must
+/// clear before any surface may claim Finder integration, and it
+/// separates the three mechanisms that get conflated:
+///
+/// - **Finder Sync** (`FIFinderSync`): badges, toolbar/context
+///   menus, and monitored-folder notifications inside Finder.
+///   Only sees folders the user grants it (`directoryURLs`); the
+///   user must also enable it in System Settings > Login Items &
+///   Extensions. It cannot add menus to arbitrary folders, cannot
+///   replace Finder, and a sandboxed appex cannot read monitored
+///   folders without security-scoped bookmarks from the host app.
+/// - **Quick Look** preview/thumbnail appex: renders previews in
+///   Finder/Spacebar for declared UTIs. Separate bundle, separate
+///   entitlement, no menus or badges.
+/// - **Services / Open With**: available today without any appex;
+///   that is the honest current Finder story.
+///
+/// Third-party Finder Sync extensions are never loaded into
+/// CrabbyFiles, exactly like Windows COM handlers: badges/menus
+/// from other vendors' appex bundles belong to Finder, and our
+/// inbound path stays sandboxed Wasm plugins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinderSyncReadiness {
+    /// A Finder Sync appex bundle is built and embedded.
+    pub appex_embedded: bool,
+    /// Host app + appex signed (Developer ID or App Store) with
+    /// matching team/bundle-id prefix and app-group entitlement.
+    pub signed_with_app_group: bool,
+    /// Notarized (Developer ID distribution) so Gatekeeper lets
+    /// Finder launch the appex.
+    pub notarized: bool,
+    /// Monitored folders are user-granted and handed over as
+    /// security-scoped bookmarks, never assumed.
+    pub monitored_folders_opt_in: bool,
+    /// Quick Look preview/thumbnail appex embedded (separate
+    /// bundle from Finder Sync).
+    pub quick_look_appex_embedded: bool,
+}
+
+impl FinderSyncReadiness {
+    /// Today's state: designed, nothing embedded or signed.
+    pub fn current() -> Self {
+        Self {
+            appex_embedded: false,
+            signed_with_app_group: false,
+            notarized: false,
+            monitored_folders_opt_in: false,
+            quick_look_appex_embedded: false,
+        }
+    }
+
+    /// Blockers before Finder Sync may be claimed, in ship order.
+    pub fn blockers(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.appex_embedded {
+            out.push("build and embed a Finder Sync .appex bundle in the .app");
+        }
+        if !self.signed_with_app_group {
+            out.push(
+                "sign host + appex with matching team, bundle-id prefix, and app-group entitlement",
+            );
+        }
+        if !self.notarized {
+            out.push("notarize the Developer ID build so Finder may launch the appex");
+        }
+        if !self.monitored_folders_opt_in {
+            out.push("user-granted monitored folders via security-scoped bookmarks (no silent whole-disk watching)");
+        }
+        out.push("user enables the extension in System Settings > Login Items & Extensions (cannot be forced)");
+        out
+    }
+
+    pub fn finder_sync_shippable(&self) -> bool {
+        self.appex_embedded
+            && self.signed_with_app_group
+            && self.notarized
+            && self.monitored_folders_opt_in
+    }
+
+    /// One-line summary for Settings/CLI. Never claims support
+    /// that the blockers contradict.
+    pub fn summary(&self) -> String {
+        if self.finder_sync_shippable() {
+            "Finder Sync: appex embedded and signed; badges/menus appear only in user-granted folders after the user enables the extension.".to_string()
+        } else {
+            format!(
+                "Finder Sync: not shipped ({} blocker(s) before it can be claimed); \
+                 Finder integration today is Open With / Services, and third-party \
+                 Finder Sync extensions are never loaded into CrabbyFiles.",
+                self.blockers().len()
+            )
+        }
+    }
+}
+
+/// Plain-text readiness for `--shell-status` and logs.
+pub fn format_finder_sync_readiness(readiness: &FinderSyncReadiness) -> String {
+    let mut out = format!("{}\n", readiness.summary());
+    for blocker in readiness.blockers() {
+        out.push_str(&format!("  blocker: {blocker}\n"));
+    }
+    out.push_str(&format!(
+        "  Quick Look appex: {}\n",
+        if readiness.quick_look_appex_embedded {
+            "embedded"
+        } else {
+            "not shipped (separate bundle from Finder Sync)"
+        }
+    ));
+    out
 }
 
 /// Plain-text matrix for `--shell-status` and logs. Technical
@@ -341,5 +467,47 @@ mod tests {
         let text = format_shell_extension_matrix(ShellOs::Windows);
         assert!(text.contains("not loaded (by design)"));
         assert!(shell_extension_summary(ShellOs::Linux).contains("never loaded"));
+    }
+
+    #[test]
+    fn finder_sync_planned_not_claimed() {
+        let matrix = shell_extension_matrix(ShellOs::MacOs);
+        let row = matrix
+            .iter()
+            .find(|r| r.kind == ShellExtensionKind::FinderSync)
+            .unwrap();
+        assert!(matches!(row.support, ShellExtensionSupport::Planned(_)));
+        assert!(!row.support.is_supported());
+        assert_eq!(row.support.status_label(), "planned (not shipped)");
+        assert!(row.support.describe().contains("System Settings"));
+        // Other OSes: Finder Sync is a macOS mechanism, n/a there.
+        for os in [ShellOs::Windows, ShellOs::Linux] {
+            let row = shell_extension_matrix(os)
+                .into_iter()
+                .find(|r| r.kind == ShellExtensionKind::FinderSync)
+                .unwrap();
+            assert!(matches!(
+                row.support,
+                ShellExtensionSupport::NotApplicable(_)
+            ));
+        }
+        let readiness = FinderSyncReadiness::current();
+        assert!(!readiness.finder_sync_shippable());
+        assert!(readiness.blockers().len() >= 5);
+        let text = format_finder_sync_readiness(&readiness);
+        assert!(text.contains("not shipped"));
+        assert!(text.contains("never loaded"));
+        assert!(text.contains("Quick Look appex: not shipped"));
+        // Clearing every build blocker still leaves user enablement.
+        let ready = FinderSyncReadiness {
+            appex_embedded: true,
+            signed_with_app_group: true,
+            notarized: true,
+            monitored_folders_opt_in: true,
+            quick_look_appex_embedded: true,
+        };
+        assert!(ready.finder_sync_shippable());
+        assert_eq!(ready.blockers().len(), 1);
+        assert!(ready.summary().contains("user-granted"));
     }
 }

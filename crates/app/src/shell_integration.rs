@@ -62,6 +62,12 @@ fn status_text(status: &shell::ShellStatus) -> String {
     text.push_str(&crabby_core::format_shell_extension_matrix(
         crabby_core::ShellOs::current(),
     ));
+    #[cfg(target_os = "macos")]
+    text.push_str(
+        &crabby_core::shell_extensions::format_finder_sync_readiness(
+            &crabby_core::shell_extensions::FinderSyncReadiness::current(),
+        ),
+    );
     text
 }
 
