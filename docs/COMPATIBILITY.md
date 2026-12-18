@@ -181,10 +181,17 @@ qmp exec <socket> <command> [tag] [vmstate] [--execute]`.
   handshake, window/clipboard/drag-drop/heartbeat messages, a
   host-side session validator holding every message to the
   negotiated caps and `ClipboardPolicy`, and a
-  `guest-agent check <capture.bin>` CLI) — but there is no
-  socket, no guest binary, and no live channel; a real
-  transport (virtio-serial / vdagent-style) and the guest-side
-  agent remain owed. Snapshot reconciliation against a
+  `guest-agent check <capture.bin>` CLI). The host-side
+  transport now exists (`guest_transport.rs`,
+  `guest-agent serve <socket-path>`): a 0600 Unix socket,
+  existing path refused, frame length refused from the
+  header before allocation, every frame session-validated,
+  one best-effort `Error` frame on violation, message cap,
+  socket removed on exit — proven against a fake guest over
+  a real socket. What remains owed: the guest-side agent
+  binary and wiring this session loop to a real
+  virtio-serial/vdagent chardev; no live guest channel has
+  been verified. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing
