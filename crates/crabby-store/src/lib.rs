@@ -103,9 +103,10 @@ pub mod library;
 pub mod remote;
 pub mod schedule;
 pub use schedule::{
-    backoff_secs, AutoUpdateMode, AutoUpdatePolicy, DeferReason, DeviceConditions,
-    MaintenanceWindow, PendingUpdate, QueuePlan, UpdateAction, UpdateDecision, BASE_BACKOFF_SECS,
-    MAX_BACKOFF_SECS, MAX_PENDING_UPDATES, MAX_WINDOWS,
+    backoff_secs, probe_host_conditions, probe_real_host_conditions, AutoUpdateMode,
+    AutoUpdatePolicy, DeferReason, DeviceConditions, HostProbe, MaintenanceWindow, PendingUpdate,
+    QueuePlan, UpdateAction, UpdateDecision, BASE_BACKOFF_SECS, MAX_BACKOFF_SECS,
+    MAX_PENDING_UPDATES, MAX_WINDOWS,
 };
 pub mod state;
 pub use channels::{

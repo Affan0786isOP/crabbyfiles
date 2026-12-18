@@ -4069,6 +4069,9 @@ fn draw_sheets(
         "SLOPE",
         "STDEV.S",
         "SKEW",
+        "PMT",
+        "NPV",
+        "IRR",
     ];
     let mut fx = insp.x() + 16.0;
     let mut fy = fn_y + 14.0;
