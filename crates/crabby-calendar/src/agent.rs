@@ -43,6 +43,7 @@
 
 use crate::datetime::DateTime;
 use crate::ics::{parse_ics, write_ics, write_invitation_ics};
+use crate::journal::{search_journal, sorted_journal, JournalEntry, JournalStatus};
 use crate::model::{Calendar, CalendarStore, Event, EventStatus, Occurrence};
 
 /// Cap on rows returned by one read.
@@ -200,8 +201,25 @@ pub struct UpcomingReminder {
     pub repeat_count: u32,
 }
 
+/// Journal entry summary. `excerpt` is `Some` only with the
+/// details grant (audited): journal text is description-class.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JournalSummary {
+    pub uid: String,
+    pub calendar_id: String,
+    pub summary: String,
+    pub status: JournalStatus,
+    pub starts: Option<DateTime>,
+    pub categories: Vec<String>,
+    pub excerpt: Option<String>,
+}
+
 pub struct AgentApi {
     pub store: CalendarStore,
+    /// Journal entries (VJOURNAL) held by the host; the event
+    /// store does not carry them yet, so the facade owns the
+    /// list explicitly rather than pretending they are events.
+    pub journal: Vec<JournalEntry>,
     pub permissions: AgentPermissions,
     next_id: u64,
     audit: Vec<AuditEntry>,
@@ -211,6 +229,7 @@ impl AgentApi {
     pub fn new(store: CalendarStore, permissions: AgentPermissions) -> Self {
         Self {
             store,
+            journal: Vec::new(),
             permissions,
             next_id: 1,
             audit: Vec::new(),
@@ -694,6 +713,68 @@ impl AgentApi {
         })
     }
 
+    /// Search/list journal entries (Leap-4 VJOURNAL). Empty
+    /// query lists newest first. Summaries need `can_read`;
+    /// description text (search + excerpt) needs
+    /// `can_read_details` and is audited.
+    pub fn search_journal(&mut self, query: &str, now: i64) -> Result<Vec<JournalSummary>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "search_journal",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the calendar".into());
+        }
+        if query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+            return Err(format!(
+                "search query too long (max {MAX_SEARCH_QUERY_CHARS} characters)"
+            ));
+        }
+        let details = self.permissions.can_read_details;
+        let hits: Vec<&JournalEntry> = if query.trim().is_empty() {
+            sorted_journal(&self.journal, false)
+        } else if details {
+            search_journal(&self.journal, query)
+        } else {
+            // Without the details grant, description text is not
+            // searched: match summary/categories only.
+            let q = query.trim().to_lowercase();
+            sorted_journal(&self.journal, false)
+                .into_iter()
+                .filter(|e| {
+                    e.summary.to_lowercase().contains(&q)
+                        || e.categories.iter().any(|c| c.to_lowercase().contains(&q))
+                })
+                .collect()
+        };
+        let out: Vec<JournalSummary> = hits
+            .iter()
+            .take(MAX_RESULTS)
+            .map(|e| JournalSummary {
+                uid: e.uid.clone(),
+                calendar_id: e.calendar_id.clone(),
+                summary: e.summary.clone(),
+                status: e.status,
+                starts: e.starts,
+                categories: e.categories.clone(),
+                excerpt: details.then(|| e.excerpt(160)),
+            })
+            .collect();
+        if details {
+            self.log(
+                now,
+                "search_journal",
+                format!("journal search {query:?}: {} entries returned", out.len()),
+                true,
+                "read-only",
+            );
+        }
+        Ok(out)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -757,6 +838,13 @@ impl AgentApi {
             info(
                 "search_events",
                 "Search series by title/location (descriptions too, audited, with details grant)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "search_journal",
+                "Search/list journal entries (description text only with details grant, audited)",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -1463,6 +1551,38 @@ mod tests {
     }
 
     #[test]
+    fn search_journal_gates_description_text() {
+        let mut api = demo_api(AgentPermissions::default());
+        let mut entry = JournalEntry::new("j1", "cal", "Leap notes", at(2026, 12, 17, 21, 0));
+        entry.add_description("secret zebraunicorn reflection");
+        entry.categories = vec!["Work".into()];
+        api.journal.push(entry);
+        let now = 1_700_000_100;
+        // Summary/category search works; excerpt withheld.
+        let hits = api.search_journal("leap", now).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].excerpt.is_none());
+        // Description text is not searched without details grant.
+        assert!(api.search_journal("zebraunicorn", now).unwrap().is_empty());
+        assert_eq!(api.search_journal("", now).unwrap().len(), 1);
+        // With details: searched, excerpt present, audited.
+        let mut api = demo_api(AgentPermissions {
+            can_read_details: true,
+            ..AgentPermissions::default()
+        });
+        let mut entry = JournalEntry::new("j1", "cal", "Leap notes", at(2026, 12, 17, 21, 0));
+        entry.add_description("secret zebraunicorn reflection");
+        api.journal.push(entry);
+        let hits = api.search_journal("zebraunicorn", now).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].excerpt.as_deref().unwrap().contains("zebraunicorn"));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "search_journal" && e.ok));
+    }
+
+    #[test]
     fn actions_catalog_marks_unavailable_verbs() {
         let api = demo_api(AgentPermissions::default());
         let actions = api.actions();
@@ -1474,7 +1594,7 @@ mod tests {
         assert!(find("health").allowed && !find("health").requires_confirmation);
         assert!(find("upcoming_reminders").allowed);
         assert!(!find("create_calendar").allowed && find("create_calendar").requires_confirmation);
-        assert_eq!(actions.len(), 14);
+        assert_eq!(actions.len(), 15);
     }
 
     #[test]

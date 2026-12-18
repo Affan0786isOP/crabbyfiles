@@ -120,6 +120,7 @@ pub use interop::{
 pub use agent::{
     AccountView, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
     AuditEntry as AgentAuditEntry, FolderView, MailHealth, MessageSummary, MessageView,
+    SievePreview,
 };
 
 use std::collections::HashMap;
