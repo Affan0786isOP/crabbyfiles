@@ -23,8 +23,10 @@
 # Window control: host focus/close requests land in
 # $state_dir/window-control.seam (daemon-written, seq-numbered
 # under a session header). Each cycle applies new requests
-# with wmctrl (wmctrl/x11 feeds, id is the X window id) or
-# swaymsg (sway feed, id is the con_id). Hyprland feed ids
+# natively via the agent for the x11 feed (EWMH client
+# messages, no wmctrl needed), with wmctrl for the wmctrl
+# feed (both ids are the X window id), or with swaymsg
+# (sway feed, id is the con_id). Hyprland feed ids
 # are folded hashes and native Wayland handle ids are
 # connection-local, so those requests are counted unapplied,
 # never guessed at. Best effort: the host confirms via the
@@ -78,9 +80,13 @@ usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
                    name each cycle; none disables it
   --window-control MODE
                    apply (default): apply host focus/close
-                   requests from window-control.seam via
-                   wmctrl/swaymsg where the feed id maps
-                   directly; none disables it
+                   requests from window-control.seam;
+                   x11 feed applies natively via the
+                   agent (EWMH client messages, no
+                   wmctrl needed), wmctrl feed via
+                   wmctrl, sway via swaymsg;
+                   hyprland/wayland ids unapplied,
+                   never guessed; none disables it
   --interval-ms N  loop interval, 100..60000 (default 1000)
   --agent-bin PATH crabby-guest-agent binary (default: PATH lookup)
   --execute        actually sync; without it, print the plan only
@@ -572,7 +578,17 @@ sync_window_control() {
                     [ "$pass" -eq 2 ] || continue
                     [ "$seq" -gt "$applied_seq" ] || continue
                     case $feed_src in
-                        wmctrl|x11)
+                        x11)
+                            # Native apply: the agent sends
+                            # the EWMH client message itself.
+                            # rc0 counts applied even when
+                            # the agent refused an unknown
+                            # window id inside (still rc0);
+                            # the host confirms via the
+                            # announcements that follow.
+                            "$agent_bin" window-control --apply x11 --request "$action:$wid" --execute >/dev/null 2>&1
+                            ;;
+                        wmctrl)
                             hex=$(printf '0x%x' "$wid")
                             if [ "$action" = focus ]; then
                                 "$wmctrl_bin" -i -a "$hex" >/dev/null 2>&1

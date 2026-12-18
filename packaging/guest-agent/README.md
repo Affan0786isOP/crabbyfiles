@@ -40,9 +40,11 @@ invented.
   loops. Clipboard contents are never printed. It also
   syncs the drag-drop watched directory by name and
   applies host window focus/close requests from
-  `window-control.seam` via `wmctrl` (wmctrl/x11 feeds)
-  or `swaymsg` (sway feed), where the feed id maps
-  directly to the control tool.
+  `window-control.seam`: the x11 feed applies natively
+  via the agent (`window-control --apply x11`, EWMH
+  client messages, no `wmctrl` needed), the wmctrl feed
+  via `wmctrl`, and the sway feed via `swaymsg`, where
+  the feed id maps directly to the control tool.
 - `systemd/crabby-guest-agent.service`,
   `systemd/crabby-guest-sync.service` — **user** units
   (never run these as root; the clipboard and window list
@@ -113,7 +115,9 @@ mode tracks and restarts its serve process if it dies.
   connection-local, so requests on those feeds are counted
   unapplied, never guessed at. The host confirms via the
   focus/close announcements that follow an applied
-  request.
+  request. The native X11 apply has fixture/fake-agent
+  evidence only; no live QEMU guest or real window
+  manager run has been verified yet.
 - File transfer evidence is fixture files and socket hosts
   only; no live guest channel has carried a file yet.
 - The native enumerators cover X11/EWMH and wlroots
