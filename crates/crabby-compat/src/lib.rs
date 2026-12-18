@@ -45,6 +45,7 @@ pub mod qmp_transport;
 pub mod spice;
 mod textfmt;
 pub mod vfio;
+pub mod virtio_serial;
 pub mod vm;
 pub mod vmimage;
 
@@ -110,6 +111,9 @@ pub use spice::{plan_spice, SpiceDisplay, SpiceListen, SpicePlan, SpiceRequest};
 pub use vfio::{
     plan_passthrough, probe_iommu_groups, IommuGroup, PassthroughPlan, PassthroughRequest,
     PciAddress, PciDevice, VfioStep,
+};
+pub use virtio_serial::{
+    plan_virtio_serial, VirtioSerialPlan, VirtioSerialRequest, GUEST_AGENT_PORT_NAME,
 };
 pub use vm::{
     build_vm_plan, detect_qemu, detect_virtiofsd, hypervisor_caps, preferred_hypervisor,
