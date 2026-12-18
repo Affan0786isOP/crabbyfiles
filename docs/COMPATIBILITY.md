@@ -102,9 +102,16 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
   `qemu-img snapshot -l` output parser, and an image/snapshot
   registry with tree validation (parents, duplicate names,
   cycles). Snapshot create/revert/delete, clone, and grow-only
-  resize are `qemu-img` argv plans; snapshots of a running VM are
-  refused, overlay deletion with children is refused, and
-  shrinking an image is refused outright.
+  resize are `qemu-img` argv plans with a guarded executor
+  (`execute_image_plan`, CLI `image snapshot-create|snapshot-
+  revert|snapshot-delete|clone|resize`): dry-run by default,
+  explicit `--execute` plus a `--state stopped` assertion
+  required, subcommand allowlist with destination/image
+  existence re-checked at spawn, overlay file-operation plans
+  refused rather than faked, and the registry file updated only
+  on exit 0. Snapshots of a running VM are refused, overlay
+  deletion with children is refused, and shrinking an image is
+  refused outright.
 
 - **Execution harness** (`exec.rs`): PE/ELF/MSI/batch/shebang
   sniffing from file bytes (ELF class/endianness/`e_machine`
@@ -136,8 +143,9 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
 - No real Wine/Proton/QEMU run has been verified: this VM has
   none of them installed (`crabby-compat tools` reports every
   tool unavailable), so execution evidence is fixture scripts
-  plus native ELF/script launches only. `qemu-img` operations
-  (create/snapshot/clone) remain argv plans, not executed.
+  plus native ELF/script launches only. The `qemu-img` executor
+  is proven against a fake `qemu-img` fixture script (argv,
+  refusals, registry write-back), not a real qemu-img.
   Prefix deletion has no implementation at all in this crate
   (recursive delete needs confirmation at execution).
 - No disk-image creation, ISO download, Windows licensing, or
@@ -153,7 +161,7 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
   (Linux) installed inside the guest.
 - Shared folders use 9p in this subset; virtiofs (needs
   virtiofsd) is a later step. No GPU passthrough/VFIO, no
-  Looking Glass, snapshot execution.
+  Looking Glass.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
 - The Settings gaming profiles (`settings_gaming.rs`) are not yet
