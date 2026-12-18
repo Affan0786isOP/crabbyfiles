@@ -143,3 +143,27 @@ non-allowlisted MIME, bad zones), PATH tool detection.
 shapes), plan argv, the fixed-template guarantee (clamped ints
 only), IANA<->Windows zone mapping refusals, and the stored-only
 reasons.
+
+## Core pages + ext dispatch (LEAP 3, 2026-12-17)
+
+`settings_core.rs` catalogs the 42 core pages in eleven bundles
+(System, Devices, Network, Personalization, Apps, Accounts,
+Time & Language, Gaming, Accessibility, Privacy, Update), each
+with an honest backend status: Live, Mixed, Stored, Sibling
+(devmgr/services/security/firewall/recovery programs), or Locked
+(diagnostics/telemetry). `crabby-shell settings pages` lists them
+and self-audits coverage; Settings search surfaces page hits
+above row hits.
+
+Extension rows that duplicate a core setting
+(`settings_registry::core_dispatch_target`: exact native-id match
+against the writable core set, plus spelling aliases) share the
+core value and backend: reads overlay the live core value,
+confirmed writes apply through the core `apply` + effect suffix
+path, and confirmation copy names the shared setting. All other
+extension rows remain stored preferences and say so. The agent
+facade reaches ext rows through the existing
+`settings.get/plan_set/set/reset` verbs (no new verbs): every ext
+write needs host confirmation, sensitive ext ids are classified
+by id shape, and dispatched writes refuse when system writes are
+disabled for the agent.

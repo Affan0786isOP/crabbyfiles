@@ -661,6 +661,14 @@ impl Wm {
         id
     }
 
+    /// After session restore: guarantee future allocations
+    /// cannot collide with restored ids.
+    pub fn ensure_next_id_above(&mut self, max_existing: u64) {
+        if self.next_id <= max_existing {
+            self.next_id = max_existing + 1;
+        }
+    }
+
     // ----- lookups -----
     pub fn window(&self, id: u64) -> Option<&Window> {
         self.windows.iter().find(|w| w.id == id)

@@ -16,13 +16,16 @@
 //! yet), clipboard reads the real Crabby Clipboard store
 //! when one is supplied (`--clipboard-store`, loaded once
 //! read-only, sensitive entries excluded) and is honestly
-//! not wired otherwise, there is no global hotkey yet, and the
+//! not wired otherwise, the global-hotkey chord/overlay model
+//! exists (`overlay`) but OS registration is the shell's
+//! platform job, and the
 //! agent API is a library facade, not a network endpoint.
 
 pub mod agent;
 pub mod calc;
 pub mod file_search;
 pub mod model;
+pub mod overlay;
 pub use crabby_suite_ui::png;
 pub mod providers;
 
@@ -30,6 +33,10 @@ pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, R
 pub use file_search::{
     overlay_index_options, FileSearchHit, IndexOpenReport, IndexSource, IndexedFilesProvider,
     SavedSearch, SavedSearchError, SavedSearchStore,
+};
+pub use overlay::{
+    empty_state_message, hotkey_conflict, EscapeResult, HotkeyChord, OverlayState,
+    ProviderHealth, RecentQueries,
 };
 pub use model::{
     fuzzy_score, human_size, parse_query, relative_time, score_item, Category, Engine, History,
