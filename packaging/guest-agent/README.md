@@ -10,8 +10,9 @@ clipboard are offered only when their seam files are
 maintained. On X11 guests the agent enumerates windows and
 reads/serves the clipboard natively (EWMH and the selection
 protocol over the display socket), and on wlroots Wayland
-guests enumerates windows natively too (foreign-toplevel
-over the compositor socket); clipboard contents are never
+guests enumerates windows (foreign-toplevel) and
+reads/serves the clipboard (data-control) natively over
+the compositor socket; clipboard contents are never
 invented.
 
 ## Pieces
@@ -22,10 +23,11 @@ invented.
 - `crabby-guest-sync.sh` — the seam operator. On X11 and
   wlroots Wayland it runs the agent's native enumerators
   (`feed --from x11` / `--from wayland`, real focus, no
-  `wmctrl`/`swaymsg` needed); on X11 it also runs the native
-  clipboard client (`clipboard --from x11` intake; host seam
-  changes are served by a background agent process owning
-  `CLIPBOARD`, replaced whenever the seam changes); on
+  `wmctrl`/`swaymsg` needed); it also runs the native
+  clipboard client (`clipboard --from x11` / `--from
+  wayland` intake; host seam changes are served by a
+  background agent process owning the selection, replaced
+  whenever the seam changes); on
   Sway/Hyprland it pipes real enumerator output
   (`swaymsg -t get_tree`,
   `hyprctl clients -j`) into the agent's bounded feed
@@ -57,7 +59,9 @@ systemctl --user enable --now crabby-guest-agent.service crabby-guest-sync.servi
 ```
 
 The sync script auto-detects sway/Hyprland/wayland/x11 and
-wl/native-x11/xclip/xsel from the session environment.
+native-wayland/native-x11/xclip/xsel from the session
+environment (`--clipboard wl` forces the piped
+wl-paste/wl-copy path).
 Override with a drop-in (`systemctl --user edit
 crabby-guest-sync.service`) passing explicit flags, e.g.
 `--feed sway --clipboard wl`, or `--feed none` /
@@ -83,9 +87,9 @@ crabby-guest-agent --probe
   materialized; there is no sync loop for them.
 - The native enumerators cover X11/EWMH and wlroots
   Wayland (foreign-toplevel) guests and the native
-  clipboard covers X11 guests; compositors without the
-  foreign-toplevel global (GNOME/KDE) get an honest error,
-  and a native Wayland clipboard would replace the
-  remaining piped seam. No live guest display session has
-  been verified yet — evidence is fixture X/Wayland
-  servers in the unit tests.
+  clipboard covers X11 and wlroots Wayland
+  (data-control) guests; compositors without those
+  globals (GNOME/KDE) get an honest error naming the
+  gap. No live guest display session has been verified
+  yet — evidence is fixture X/Wayland servers in the
+  unit tests.

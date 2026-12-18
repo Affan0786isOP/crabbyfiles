@@ -1480,10 +1480,22 @@ app, the testing still owed before the app can be called done.
       SelectionClear, sync loop native intake + background
       serve with echo suppression; fixture X server +
       fake-agent cycles
+- [x] Native Wayland clipboard (`wayland_clipboard.rs` +
+      `crabby-guest-agent clipboard --from wayland` /
+      `--apply wayland`, 2026-12-18, glint): data-control
+      client (ext preferred, zwlr fallback, neither =
+      honest error), mime negotiation (PNG preferred, then
+      UTF-8 text), SCM_RIGHTS pipe transfer bounded by the
+      seam cap, serve window ending on cancelled with
+      unknown-mime refusal, sync loop native intake +
+      background serve with echo suppression; fixture
+      compositor + fake-agent cycles
 - [ ] Clipboard bridge against real `xclip`/`xsel`/
-      `wl-clipboard` and native X11 clipboard against a
-      live guest X session (fixture evidence only so far);
-      sync loop above is fixture-proven only
+      `wl-clipboard`, native X11 clipboard against a live
+      guest X session, and native Wayland clipboard
+      against a live guest Wayland session (fixture
+      evidence only so far); sync loop above is
+      fixture-proven only
 - [x] Drag-drop seam (`drag_drop.rs` + daemon
       `--drag-drop-dir` + `crabby-guest-agent drag-drop
       --offer/--clear/--show-inbox`, 2026-12-18, glint):

@@ -522,7 +522,27 @@ refuse to launch, and `assoc decide` stays decision-only.
   preference, INCR both ways, oversize refusal, serve +
   cleared) plus fixture intake bytes and apply-plan
   strings; no real `xclip`/`xsel`/`wl-clipboard` run and
-  no live guest X session has been verified. The seam operator is now packaged
+  no live guest X session has been verified. On wlroots
+  Wayland guests the clipboard is native too
+  (`wayland_clipboard.rs`, CLI `clipboard --from wayland`
+  / `clipboard --apply wayland --seam FILE [--serve-secs
+  N] [--execute]`): a pure-std data-control client
+  (`ext_data_control_manager_v1` preferred,
+  `zwlr_data_control_manager_v1` fallback; neither
+  offered — GNOME/KDE today — is an error naming the
+  gap, not an empty clipboard) reads the selection via
+  offer mime negotiation (`image/png` preferred, then
+  UTF-8 text forms) over a pipe passed with `SCM_RIGHTS`,
+  bounded by the seam cap and validated exactly like
+  piped intake; the apply side owns the selection and
+  answers receive requests with the validated seam bytes
+  for a bounded window, ending early on `cancelled`,
+  refusing unknown mime types by closing the pipe
+  unwritten. Contents are never printed. Evidence is a
+  fixture compositor (negotiation, missing-manager and
+  empty-selection errors, unusable-mime refusal, serve +
+  cancelled); no live guest Wayland session has been
+  verified. The seam operator is now packaged
   (`packaging/guest-agent/`): `crabby-guest-sync.sh` pipes
   real enumerator/clipboard-reader output into the two
   producers and applies host-originated seam changes with
@@ -534,10 +554,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   (`graphical-session.target`, never root). Evidence is
   fake-tool fixture cycles in `test-packaging.py`; a live
   guest run stays owed. What
-  remains owed: native Wayland clipboard inside the guest
-  (the X11 enumerator/clipboard and Wayland enumerator
-  above replace the piped seams on X11 and wlroots
-  guests), and live verification
+  remains owed: live verification (the native X11/Wayland
+  enumerators and clipboards above replace the piped
+  seams on X11 and wlroots guests)
   — no live guest channel has been verified; evidence is the
   daemon against fixture hosts and the real host-side
   `guest-agent serve` over a Unix socket. Snapshot reconciliation against a
