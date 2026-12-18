@@ -19,11 +19,11 @@
 //!    proposed. Files with no verified donor are reported
 //!    unrecoverable, not papered over.
 //!
-//! Planning only: nothing here writes. Executing a repair (copying
-//! donor bytes into a damaged snapshot) is deliberately not in this
-//! slice, so a plan can be shown to the user before anything mutates
-//! an "immutable" snapshot. Unlisted (`extra`) files are reported in
-//! the plan and never scheduled for deletion.
+//! Leap-16 added [`execute_repair`]: plan-first, lock-held,
+//! fresh-plan intersection only, donor bytes re-hashed at copy
+//! time, atomic writes, chunk-store healing for chunked files,
+//! post-repair verify in the report. Unlisted (`extra`) files
+//! are reported and never deleted.
 //!
 //! Honest limit, same as the crate docs: manifests are unsigned. A
 //! writer who can rewrite a file *and* every manifest that lists it
@@ -479,6 +479,262 @@ pub fn plan_repair(job: &BackupJob, snapshot_id: &str) -> Result<RepairPlan> {
     Ok(plan)
 }
 
+// ---------------------------------------------------------------- repair execute (Leap-16)
+
+/// Outcome of [`execute_repair`]. Counts are what actually
+/// happened on disk; `still_unrecoverable` and the post-repair
+/// verify are the honest remainder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepairReport {
+    pub snapshot_id: String,
+    /// Legacy plain files rewritten from verified donor bytes.
+    pub files_repaired: usize,
+    /// Chunk-store chunks restored (missing or corrupt) from
+    /// verified donor bytes; one damaged chunked file can need
+    /// several, and restoring a chunk heals every snapshot
+    /// referencing it.
+    pub chunks_restored: usize,
+    pub empty_dirs_recreated: usize,
+    pub symlinks_recreated: usize,
+    /// Planned actions no longer in the fresh plan (damage
+    /// changed since planning): skipped, never forced.
+    pub skipped_stale: usize,
+    pub still_unrecoverable: Vec<String>,
+    /// Verify of the snapshot after repair.
+    pub post_ok: usize,
+    pub post_checked: usize,
+    pub post_missing: Vec<String>,
+    pub post_corrupt: Vec<String>,
+}
+
+impl RepairReport {
+    pub fn is_fully_repaired(&self) -> bool {
+        self.still_unrecoverable.is_empty()
+            && self.post_missing.is_empty()
+            && self.post_corrupt.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{}: repaired {} file(s), restored {} chunk(s), recreated {} empty director{} and {} symlink(s), {} stale action(s) skipped, {} unrecoverable; post-repair verify {}/{} ok",
+            self.snapshot_id,
+            self.files_repaired,
+            self.chunks_restored,
+            self.empty_dirs_recreated,
+            if self.empty_dirs_recreated == 1 { "y" } else { "ies" },
+            self.symlinks_recreated,
+            self.skipped_stale,
+            self.still_unrecoverable.len(),
+            self.post_ok,
+            self.post_checked,
+        )
+    }
+}
+
+fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Refuse to write through a symlink at the target or any
+    // existing parent component below the snapshot files/ root
+    // is the caller's check; the final component is checked here.
+    if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return invalid(format!(
+            "refusing to repair through symlink {}",
+            path.display()
+        ));
+    }
+    let tmp = path.with_extension("crabrepair-tmp");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Execute a repair plan (Leap-16; planning was Leap-12).
+///
+/// Safety contract, mirroring GC execute: the per-job lock is
+/// held, the plan is recomputed fresh under the lock, and only
+/// actions present in *both* the caller's plan and the fresh
+/// plan run — a stale or fabricated action is skipped and
+/// counted, never forced. Donor bytes are re-hashed at copy
+/// time. Legacy files are rewritten atomically (temp + rename,
+/// never through a symlink). A damaged *chunked* file is healed
+/// by restoring its missing/corrupt chunks into the job chunk
+/// store from the verified donor bytes (chunk boundaries are
+/// deterministic, so slicing the donor by the target manifest's
+/// chunk lengths reproduces exactly the named chunks; each is
+/// hash-checked before it lands). Empty directories are
+/// recreated; symlinks are recreated on Unix (a blocking
+/// regular file is left alone and stays in the post-verify).
+/// Unlisted (`extra`) content is never deleted. The snapshot is
+/// re-verified afterwards and the report carries that verdict.
+pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport> {
+    let _job_lock = crate::lock::JobLock::acquire_for_job(job, "repair-execute")?;
+    let fresh = plan_repair(job, &plan.snapshot_id)?;
+    let snapshots = list_snapshots(job);
+    let target = snapshots
+        .iter()
+        .find(|s| s.id == plan.snapshot_id)
+        .ok_or_else(|| {
+            crate::BackupError::Invalid(format!("no snapshot {:?}", plan.snapshot_id))
+        })?;
+    let mut report = RepairReport {
+        snapshot_id: plan.snapshot_id.clone(),
+        still_unrecoverable: fresh.unrecoverable.clone(),
+        ..Default::default()
+    };
+    let store = job.chunk_store_dir();
+    for action in &plan.actions {
+        let Some(fresh_action) = fresh.actions.iter().find(|a| {
+            a.rel_path == action.rel_path
+                && a.expected_sha256 == action.expected_sha256
+                && a.size == action.size
+        }) else {
+            report.skipped_stale += 1;
+            continue;
+        };
+        // Re-verify donor bytes at copy time (TOCTOU guard).
+        let bytes: Vec<u8> = if fresh_action.donor_chunks.is_empty() {
+            match fs::read(&fresh_action.donor_path) {
+                Ok(b) => b,
+                Err(_) => {
+                    report.skipped_stale += 1;
+                    continue;
+                }
+            }
+        } else {
+            let mut buf = Vec::with_capacity(fresh_action.size as usize);
+            match dedup::assemble_chunks(
+                &fresh_action.donor_path,
+                &fresh_action.donor_chunks,
+                Some(&mut buf),
+            ) {
+                Ok((size, hash))
+                    if size == fresh_action.size && hash == fresh_action.expected_sha256 =>
+                {
+                    buf
+                }
+                _ => {
+                    report.skipped_stale += 1;
+                    continue;
+                }
+            }
+        };
+        if bytes.len() as u64 != fresh_action.size
+            || crate::hex(&foundation::crypto::sha256(&bytes)) != fresh_action.expected_sha256
+        {
+            report.skipped_stale += 1;
+            continue;
+        }
+        let entry = target.manifest.get(&fresh_action.rel_path);
+        match entry {
+            Some(e) if e.is_chunked() => {
+                // Heal the store: restore only chunks that are
+                // missing/corrupt, each hash-checked by name.
+                let mut offset = 0usize;
+                let mut restored = 0usize;
+                let mut bad = false;
+                for chunk in &e.chunks {
+                    let end = offset + chunk.len as usize;
+                    let slice = &bytes[offset..end];
+                    offset = end;
+                    if crate::hex(&foundation::crypto::sha256(slice)) != chunk.sha256_hex {
+                        bad = true;
+                        break;
+                    }
+                    let path = dedup::chunk_path(&store, &chunk.sha256_hex)?;
+                    let healthy = fs::symlink_metadata(&path)
+                        .map(|m| {
+                            m.is_file()
+                                && !m.file_type().is_symlink()
+                                && m.len() == chunk.len as u64
+                        })
+                        .unwrap_or(false)
+                        && hash_file(&path)
+                            .map(|(_, h)| h == chunk.sha256_hex)
+                            .unwrap_or(false);
+                    if !healthy {
+                        write_atomic_bytes(&path, slice)?;
+                        restored += 1;
+                    }
+                }
+                if bad || offset != bytes.len() {
+                    report.skipped_stale += 1;
+                } else {
+                    report.chunks_restored += restored;
+                    report.files_repaired += 1;
+                }
+            }
+            Some(_) => {
+                write_atomic_bytes(&fresh_action.target_path, &bytes)?;
+                report.files_repaired += 1;
+            }
+            None => report.skipped_stale += 1,
+        }
+    }
+    for dir in &plan.empty_dirs_to_recreate {
+        if !fresh.empty_dirs_to_recreate.contains(dir) {
+            report.skipped_stale += 1;
+            continue;
+        }
+        let path = target.dir.join("files").join(dir);
+        if fs::symlink_metadata(&path).is_err() {
+            fs::create_dir_all(&path)?;
+            report.empty_dirs_recreated += 1;
+        }
+    }
+    for link in &plan.symlinks_to_recreate {
+        if !fresh
+            .symlinks_to_recreate
+            .iter()
+            .any(|l| l.rel_path == link.rel_path && l.target == link.target)
+        {
+            report.skipped_stale += 1;
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            let path = target.dir.join("files").join(&link.rel_path);
+            match fs::symlink_metadata(&path) {
+                Err(_) => {
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    std::os::unix::fs::symlink(&link.target, &path)?;
+                    report.symlinks_recreated += 1;
+                }
+                Ok(m) if m.file_type().is_symlink() => {
+                    // Retargeted link: replace the link itself,
+                    // never its target.
+                    fs::remove_file(&path)?;
+                    std::os::unix::fs::symlink(&link.target, &path)?;
+                    report.symlinks_recreated += 1;
+                }
+                // A real file/dir blocks: leave it; post-verify
+                // keeps reporting it.
+                Ok(_) => report.skipped_stale += 1,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            report.skipped_stale += 1;
+        }
+    }
+    let post = verify_snapshot(&target.dir)?;
+    report.post_ok = post.ok;
+    report.post_checked = post.checked;
+    report.post_missing = post.missing;
+    report.post_corrupt = post.corrupt;
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,5 +1006,93 @@ mod tests {
             "{:?}",
             r.issues
         );
+    }
+
+    #[test]
+    fn execute_repair_heals_chunk_store_from_legacy_donor() {
+        let (_tmp, job, first, second) = two_snapshot_job();
+        // Legacy plain donor for a.txt only (as in plan test).
+        let legacy_id = "20200101-000000";
+        let legacy_dir = job.snapshots_dir().join(legacy_id);
+        fs::create_dir_all(legacy_dir.join("files/0-docs")).unwrap();
+        fs::write(legacy_dir.join("files/0-docs/a.txt"), "alpha").unwrap();
+        let legacy_manifest = SnapshotManifest {
+            version: MANIFEST_VERSION,
+            snapshot_id: legacy_id.into(),
+            job_id: job.id.clone(),
+            job_name: job.name.clone(),
+            created_unix: 1_577_836_800,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec![],
+            empty_dirs: vec![],
+            symlinks: vec![],
+            dirs: vec![],
+            files: vec![FileEntry {
+                rel_path: "0-docs/a.txt".into(),
+                size: 5,
+                modified_unix: 1,
+                sha256_hex: crate::hex(&foundation::crypto::sha256(b"alpha")),
+                chunks: Vec::new(),
+                mode: None,
+                hardlink_of: None,
+            }],
+        };
+        fs::write(
+            legacy_dir.join(crate::MANIFEST_NAME),
+            legacy_manifest.to_text(),
+        )
+        .unwrap();
+        let manifests = crate::list_snapshots(&job);
+        let second_manifest = &manifests.iter().find(|s| s.id == second).unwrap().manifest;
+        let a_chunk = dedup::chunk_path(
+            &job.chunk_store_dir(),
+            &second_manifest.get("0-docs/a.txt").unwrap().chunks[0].sha256_hex,
+        )
+        .unwrap();
+        fs::remove_file(&a_chunk).unwrap();
+        // Unlisted stowaway must survive repair untouched.
+        let second_dir = job.snapshots_dir().join(&second);
+        fs::create_dir_all(second_dir.join("files/0-docs")).unwrap();
+        fs::write(second_dir.join("files/0-docs/stowaway.txt"), "keep me").unwrap();
+
+        let plan = plan_repair(&job, &second).unwrap();
+        let report = execute_repair(&job, &plan).unwrap();
+        assert_eq!(report.files_repaired, 1, "{}", report.summary());
+        assert_eq!(report.chunks_restored, 1);
+        assert!(report.post_missing.is_empty() && report.post_corrupt.is_empty());
+        assert!(report.is_fully_repaired());
+        assert_eq!(fs::read(&a_chunk).unwrap(), b"alpha");
+        // Healing the shared chunk also heals the first snapshot.
+        assert!(verify_snapshot(&job.snapshots_dir().join(&first))
+            .unwrap()
+            .is_healthy());
+        assert_eq!(
+            fs::read_to_string(second_dir.join("files/0-docs/stowaway.txt")).unwrap(),
+            "keep me"
+        );
+        // Re-executing the same (now stale) plan repairs nothing.
+        let again = execute_repair(&job, &plan).unwrap();
+        assert_eq!(again.files_repaired, 0);
+        assert_eq!(again.skipped_stale, 1);
+    }
+
+    #[test]
+    fn execute_repair_refuses_fabricated_action() {
+        let (_tmp, job, _first, second) = two_snapshot_job();
+        let mut plan = plan_repair(&job, &second).unwrap();
+        assert!(plan.actions.is_empty());
+        plan.actions.push(RepairAction {
+            rel_path: "0-docs/a.txt".into(),
+            expected_sha256: crate::hex(&foundation::crypto::sha256(b"alpha")),
+            size: 5,
+            donor_snapshot_id: "fabricated".into(),
+            donor_path: PathBuf::from("/etc/hostname"),
+            donor_chunks: Vec::new(),
+            target_path: job.snapshots_dir().join(&second).join("files/0-docs/a.txt"),
+        });
+        let report = execute_repair(&job, &plan).unwrap();
+        assert_eq!(report.files_repaired, 0);
+        assert_eq!(report.skipped_stale, 1);
     }
 }

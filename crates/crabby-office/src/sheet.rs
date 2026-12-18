@@ -708,6 +708,27 @@ pub fn valid_defined_name(name: &str) -> bool {
     true
 }
 
+/// AutoFilter over a header row plus data rows (Leap-16).
+/// Criteria are per-column allowed *display* values
+/// (case-insensitive exact match, the Excel checkbox-filter
+/// form) plus an include-blanks flag. A row is hidden when any
+/// criterion column's display value is not allowed. The header
+/// row itself is never hidden. Comparison/custom filters
+/// (>, contains, top-10) are not modelled yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoFilter {
+    pub lo: CellAddr,
+    pub hi: CellAddr,
+    /// column -> (allowed display values, include blanks)
+    pub criteria: BTreeMap<u32, (Vec<String>, bool)>,
+}
+
+impl AutoFilter {
+    pub fn reference(&self) -> String {
+        format!("{}:{}", self.lo.name(), self.hi.name())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
@@ -720,6 +741,9 @@ pub struct Sheet {
     /// Defined names keyed by upper-cased name (lookup is
     /// case-insensitive, display case preserved in the value).
     pub names: BTreeMap<String, NamedRange>,
+    /// Frozen panes: (columns, rows) pinned at top-left.
+    pub freeze: (u32, u32),
+    pub filter: Option<AutoFilter>,
     pub selected: CellAddr,
     pub dirty: bool,
     cache: HashMap<CellAddr, CellValue>,
@@ -741,6 +765,8 @@ impl Sheet {
             merges: Vec::new(),
             col_widths: BTreeMap::new(),
             names: BTreeMap::new(),
+            freeze: (0, 0),
+            filter: None,
             selected: CellAddr::new(0, 0),
             dirty: false,
             cache: HashMap::new(),
@@ -844,6 +870,99 @@ impl Sheet {
     }
     pub fn col_width(&self, col: u32) -> f32 {
         self.col_widths.get(&col).copied().unwrap_or(104.0)
+    }
+    /// Pin `cols` columns and `rows` rows (0,0 unfreezes).
+    /// Bounded to the grid; returns false when out of bounds.
+    pub fn set_freeze(&mut self, cols: u32, rows: u32) -> bool {
+        if cols > 16_384 || rows > 1_048_576 {
+            return false;
+        }
+        self.freeze = (cols, rows);
+        self.dirty = true;
+        true
+    }
+    /// Install/replace the AutoFilter over lo..=hi (lo is the
+    /// header row). Criteria outside the range are dropped.
+    pub fn set_filter(&mut self, mut filter: AutoFilter) -> bool {
+        if filter.lo.col > filter.hi.col || filter.lo.row >= filter.hi.row {
+            return false;
+        }
+        filter
+            .criteria
+            .retain(|c, _| *c >= filter.lo.col && *c <= filter.hi.col);
+        self.filter = Some(filter);
+        self.dirty = true;
+        true
+    }
+    pub fn clear_filter(&mut self) -> bool {
+        let had = self.filter.take().is_some();
+        if had {
+            self.dirty = true;
+        }
+        had
+    }
+    /// Set one column's allowed display values (empty allowed
+    /// list + no blanks hides every data row, as Excel does).
+    pub fn set_filter_criterion(
+        &mut self,
+        col: u32,
+        allowed: Vec<String>,
+        include_blanks: bool,
+    ) -> bool {
+        let Some(f) = &mut self.filter else {
+            return false;
+        };
+        if col < f.lo.col || col > f.hi.col || allowed.len() > 10_000 {
+            return false;
+        }
+        f.criteria.insert(col, (allowed, include_blanks));
+        self.dirty = true;
+        true
+    }
+    /// Distinct display values in a filter column's data rows,
+    /// sorted case-insensitively, with a blank-present flag:
+    /// the checkbox list a filter dropdown shows.
+    pub fn filter_values(&self, col: u32) -> (Vec<String>, bool) {
+        let Some(f) = &self.filter else {
+            return (Vec::new(), false);
+        };
+        let mut seen: Vec<String> = Vec::new();
+        let mut blank = false;
+        for row in (f.lo.row + 1)..=f.hi.row {
+            let v = self.display(CellAddr::new(col, row));
+            if v.is_empty() {
+                blank = true;
+            } else if !seen.iter().any(|x| x.eq_ignore_ascii_case(&v)) {
+                seen.push(v);
+            }
+        }
+        seen.sort_by_key(|a| a.to_lowercase());
+        (seen, blank)
+    }
+    /// Is `row` hidden by the filter? Header and rows outside
+    /// the filter range are never hidden.
+    pub fn row_hidden(&self, row: u32) -> bool {
+        let Some(f) = &self.filter else { return false };
+        if row <= f.lo.row || row > f.hi.row {
+            return false;
+        }
+        f.criteria.iter().any(|(col, (allowed, blanks))| {
+            let v = self.display(CellAddr::new(*col, row));
+            if v.is_empty() {
+                !blanks
+            } else {
+                !allowed.iter().any(|a| a.eq_ignore_ascii_case(&v))
+            }
+        })
+    }
+    /// (visible, total) data rows under the filter.
+    pub fn filter_counts(&self) -> (usize, usize) {
+        let Some(f) = &self.filter else { return (0, 0) };
+        let total = (f.hi.row - f.lo.row) as usize;
+        let visible = ((f.lo.row + 1)..=f.hi.row)
+            .filter(|r| !self.row_hidden(*r))
+            .count();
+        (visible, total)
     }
     /// The merged range covering `addr`, if any.
     pub fn merge_at(&self, addr: CellAddr) -> Option<(CellAddr, CellAddr)> {
@@ -3438,6 +3557,21 @@ impl Sheet {
         for (a, b) in &self.merges {
             out.push_str(&format!("merge|{}|{}|{}|{}\n", a.col, a.row, b.col, b.row));
         }
+        if self.freeze != (0, 0) {
+            out.push_str(&format!("freeze|{}|{}\n", self.freeze.0, self.freeze.1));
+        }
+        if let Some(f) = &self.filter {
+            out.push_str(&format!(
+                "filter|{}|{}|{}|{}\n",
+                f.lo.col, f.lo.row, f.hi.col, f.hi.row
+            ));
+            for (col, (allowed, blanks)) in &f.criteria {
+                out.push_str(&format!("filtercol|{col}|{}\n", *blanks as u8));
+                for v in allowed {
+                    out.push_str(&format!("filterval|{}\n", esc(v)));
+                }
+            }
+        }
         for named in self.names.values() {
             out.push_str(&format!(
                 "defined|{}|{}|{}|{}|{}\n",
@@ -3457,6 +3591,7 @@ impl Sheet {
         }
         let mut sheet = Self::new("Sheet1");
         let mut pending: Option<CellAddr> = None;
+        let mut pending_filter_col: Option<u32> = None;
         for line in lines {
             let f = split_fields(line);
             match f.first().map(|s| s.as_str()) {
@@ -3507,6 +3642,41 @@ impl Sheet {
                         (f.get(1), n(2), n(3), n(4), n(5))
                     {
                         sheet.add_name(name, CellAddr::new(c1, r1), CellAddr::new(c2, r2));
+                    }
+                }
+                Some("freeze") => {
+                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
+                    if let (Some(c), Some(r)) = (n(1), n(2)) {
+                        sheet.set_freeze(c, r);
+                    }
+                }
+                Some("filter") => {
+                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
+                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
+                        sheet.set_filter(AutoFilter {
+                            lo: CellAddr::new(c1, r1),
+                            hi: CellAddr::new(c2, r2),
+                            criteria: BTreeMap::new(),
+                        });
+                    }
+                }
+                Some("filtercol") => {
+                    let col = f.get(1).and_then(|v| v.parse::<u32>().ok());
+                    let blanks = f.get(2).map(|v| v == "1").unwrap_or(false);
+                    pending_filter_col = col;
+                    if let Some(c) = col {
+                        sheet.set_filter_criterion(c, Vec::new(), blanks);
+                    }
+                }
+                Some("filterval") => {
+                    if let (Some(c), Some(v)) = (pending_filter_col, f.get(1)) {
+                        if let Some(flt) = &mut sheet.filter {
+                            if let Some((allowed, _)) = flt.criteria.get_mut(&c) {
+                                if allowed.len() < 10_000 {
+                                    allowed.push(v.clone());
+                                }
+                            }
+                        }
                     }
                 }
                 Some("colw") => {
@@ -6219,5 +6389,50 @@ mod tests {
                 "{formula}"
             );
         }
+    }
+
+    #[test]
+    fn freeze_and_filter_model_and_own_format() {
+        let mut s = Sheet::new("Data");
+        for (addr, v) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("A2", "North"),
+            ("B2", "10"),
+            ("A3", "South"),
+            ("B3", "20"),
+            ("A4", "north"),
+            ("B4", "30"),
+            ("B5", "40"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        assert!(s.set_freeze(1, 1));
+        assert!(!s.set_freeze(99_999, 0));
+        assert!(s.set_filter(AutoFilter {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("B5").unwrap(),
+            criteria: BTreeMap::new(),
+        }));
+        let (values, blank) = s.filter_values(0);
+        assert_eq!(values, vec!["North".to_string(), "South".to_string()]);
+        assert!(blank);
+        assert!(s.set_filter_criterion(0, vec!["NORTH".into()], false));
+        assert!(!s.row_hidden(0), "header never hidden");
+        assert!(!s.row_hidden(1));
+        assert!(s.row_hidden(2), "South filtered out");
+        assert!(!s.row_hidden(3), "case-insensitive match");
+        assert!(s.row_hidden(4), "blank excluded");
+        assert_eq!(s.filter_counts(), (2, 4));
+        // Own-format round trip keeps freeze + filter + criteria.
+        let text = s.to_own_format();
+        assert!(text.contains("freeze|1|1"), "{text}");
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(back.freeze, (1, 1));
+        assert_eq!(back.filter, s.filter);
+        assert_eq!(back.filter_counts(), (2, 4));
+        assert!(s.clear_filter());
+        assert_eq!(s.filter_counts(), (0, 0));
+        assert!(!s.row_hidden(2));
     }
 }
