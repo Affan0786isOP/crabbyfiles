@@ -399,6 +399,18 @@ pub fn write_looking_glass_config(
                     path.display()
                 ));
             }
+            // Size gate before reading, mirroring the client
+            // spawn preflight: an existing config whose length
+            // differs cannot equal the planned contents, so a
+            // multi-GB planted file is refused by length alone,
+            // never read fully.
+            Ok(meta) if meta.len() != contents.len() as u64 => {
+                errors.push(format!(
+                    "config target {} already exists with different contents; \
+                     refusing to clobber it (edit or remove it yourself)",
+                    path.display()
+                ));
+            }
             Ok(_) => match std::fs::read_to_string(&path) {
                 Ok(existing) if existing == *contents => {
                     pending.push((path, contents.clone(), false));
@@ -1044,6 +1056,19 @@ mod tests {
             assert!(!written.tmpfiles_path.exists());
             std::fs::remove_file(&tmp).unwrap();
         }
+        // Oversized existing config is refused by the length
+        // gate, intact, with no partial config.
+        let big = std::fs::File::create(&written.client_ini_path).unwrap();
+        big.set_len(1024 * 1024).unwrap();
+        drop(big);
+        let errors =
+            write_looking_glass_config(&req, "crabby", &client_dir, &tmpfiles_dir).unwrap_err();
+        assert!(errors[0].contains("refusing to clobber"), "{errors:?}");
+        assert_eq!(
+            std::fs::metadata(&written.client_ini_path).unwrap().len(),
+            1024 * 1024
+        );
+        assert!(!written.tmpfiles_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
