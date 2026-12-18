@@ -10,7 +10,7 @@ the library half (`src/lib.rs`) is pure logic, unit-tested
 headlessly, and `src/main.rs` is presentation + input.
 
 ```sh
-cargo run -p crabby-text-editor -- [FILE...]
+cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
 ```
 
 - **Outline sidebar** (toolbar `Outline`, Ctrl+Shift+O): lexical
@@ -222,6 +222,23 @@ cargo run -p crabby-text-editor -- [FILE...]
   code actions/semantic tokens are not implemented and not
   advertised.
 
+- **Chrome i18n** (`src/strings.rs`): toolbar, find/replace
+  card, command palette, path/go-to/rename cards,
+  outline/problems/references panels, empty state and fixed
+  status-bar labels in en/es/fr/de. Precedence `--locale` >
+  `CRABBY_EDIT_LOCALE` > `CRABBY_LOCALE` > `CRABBY_LANG` >
+  `LC_ALL` > `LANG` > en; regional tags (`fr_FR.UTF-8`)
+  accepted, an invalid/missing `--locale` exits 2, env
+  values are lenient. Status messages, document content and
+  language names stay untranslated; native-speaker review
+  is still owed. `CRABBY_EDIT_RENDER_STATE=locale-fr` renders
+  the French demo scene for screenshot QA.
+- **File-size cap**: open, session-restore and external-change
+  reload read through a 32 MiB capped reader; a larger file
+  is refused whole with an honest status, never truncated
+  into a tab (the agent facade keeps its stricter 10 MiB
+  open cap).
+
 ## Agent API
 
 `src/agent.rs` is a semantic agent facade (suite pattern:
@@ -248,5 +265,12 @@ write unrepresentable characters as `?` is refused, and
 palette commands agents may run; wrap/palette/theme settings
 remain user-only.
 Tabs, queries, inserts and document growth are capped.
+`text_editor.health` is a read-only counts/flags verb (tab,
+grant and audit counts, root counts, caps — no titles,
+paths or content). Through the bus adapter, in-place
+`save` is confined to the host write roots like save-as
+and rename, undo snapshots are read with a 4 MiB cap
+enforced during the read, and regex errors are generic so
+pattern fragments never reach the audit trail or caller.
 There is no delete/run/settings verb — see `actions()` for
 the full catalog.

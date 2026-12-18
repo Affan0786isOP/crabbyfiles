@@ -1197,3 +1197,31 @@ fn editor_whole_app_verbs_are_dispatched_with_gates() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn text_editor_health_readonly_counts_without_paths() {
+    let base = temp_workspace("editor-health");
+    let mut reg = registry(&base, &["readonly"]);
+    let out = reg
+        .call(
+            "test",
+            "text_editor.health",
+            &args(vec![]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    assert_eq!(out.get("tabs_total").and_then(Json::as_u64), Some(1));
+    assert_eq!(
+        out.get("can_read_body").and_then(Json::as_bool),
+        Some(false)
+    );
+    assert_eq!(out.get("write_roots").and_then(Json::as_u64), Some(1));
+    let rendered = format!("{out:?}");
+    assert!(
+        !rendered.contains(&base.to_string_lossy().to_string()),
+        "health must not leak paths: {rendered}"
+    );
+    assert!(!rendered.contains("note.txt"), "{rendered}");
+    std::fs::remove_dir_all(&base).ok();
+}
