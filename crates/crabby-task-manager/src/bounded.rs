@@ -161,6 +161,12 @@ const SECRET_KEY_MARKERS: &[&str] = &[
     "bearer",
     "session",
     "cookie",
+    // `MYSQL_PWD`, `--pwd=`, `PGPASSFILE` is a path, not a
+    // value, and does not match (segment is `pgpassfile`).
+    "pwd",
+    "passphrase",
+    // Digest-auth `response=` hash in an Authorization header.
+    "response",
 ];
 
 fn key_is_secret(key: &str) -> bool {
@@ -172,8 +178,12 @@ fn key_is_secret(key: &str) -> bool {
     // as a contiguous run, so `x-api-key`, `X_API_KEY` and
     // `ssh-private-key` hit even though no single segment
     // equals the marker.
+    // Punctuation glued to the key by quoting/JSON/URL syntax
+    // (`{"password"`, `?token`, `;Password`) is not part of the
+    // name: trim it per segment so those shapes still match.
     let segments: Vec<&str> = key
-        .split(['-', '_'])
+        .split(['-', '_', '.'])
+        .map(|segment| segment.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
         .filter(|segment| !segment.is_empty())
         .collect();
     SECRET_KEY_MARKERS.iter().any(|marker| {
@@ -187,10 +197,44 @@ fn key_is_secret(key: &str) -> bool {
 /// Auth scheme words that precede the actual credential
 /// (`Authorization: Bearer <token>`). The scheme itself is
 /// not secret; the token after it is.
-const AUTH_SCHEMES: &[&str] = &["bearer", "basic", "token", "apikey", "api-key"];
+const AUTH_SCHEMES: &[&str] = &[
+    "bearer",
+    "basic",
+    "token",
+    "apikey",
+    "api-key",
+    "digest",
+    "negotiate",
+];
 
 fn is_auth_scheme(value: &str) -> bool {
+    let value = value.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
     AUTH_SCHEMES.contains(&value.to_ascii_lowercase().as_str())
+}
+
+/// `user:pass` (curl `--user`/`-u` value) -> `user:•••`.
+/// A bare user with no colon is not a credential.
+fn redact_user_pass(value: &str) -> String {
+    match value.split_once(':') {
+        Some((user, _pass)) => format!("{user}:•••"),
+        None => value.to_string(),
+    }
+}
+
+/// Semicolon connection strings (`Server=x;Password=y;`) and
+/// cookie pairs: mask secret-named `k=v` segments. With
+/// `mask_all`, every value is masked (Cookie header values).
+fn redact_semicolon_pairs(token: &str, mask_all: bool) -> String {
+    token
+        .split(';')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _value)) if mask_all || key_is_secret(key) => {
+                format!("{key}=•••")
+            }
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// Mask credential-shaped values in a space-joined command
@@ -202,10 +246,31 @@ fn is_auth_scheme(value: &str) -> bool {
 /// the shape of the invocation stays recognisable; only the
 /// value becomes `•••`.
 pub fn redact_cmdline(cmdline: &str) -> String {
+    // Bound first: callers truncate to this cap anyway, and an
+    // injected unbounded cmdline must not make redaction itself
+    // allocate without limit. A cut mid-token still masks: the
+    // key survives the cut or the value is gone with it.
+    let bounded = truncate_chars(cmdline, MAX_CMDLINE_CHARS);
     let mut out: Vec<String> = Vec::new();
     let mut mask_next = false;
-    for token in cmdline.split(' ') {
+    // `--user`/`-u` next token is `user:pass`: mask only the
+    // password half, keep the user recognisable.
+    let mut mask_next_user_pass = false;
+    // Inside a `Cookie:` header value: every pair's value is a
+    // credential, named or not, until a token not ending in `;`.
+    let mut cookie_mode = false;
+    for token in bounded.split(' ') {
         if token.is_empty() {
+            continue;
+        }
+        if cookie_mode {
+            out.push(redact_semicolon_pairs(token, true));
+            cookie_mode = token.ends_with(';');
+            continue;
+        }
+        if mask_next_user_pass {
+            out.push(redact_user_pass(token));
+            mask_next_user_pass = false;
             continue;
         }
         if mask_next {
@@ -219,10 +284,30 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             mask_next = false;
             continue;
         }
-        let lower = token.to_ascii_lowercase();
+        let lower = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':')
+            .to_ascii_lowercase();
         if lower == "bearer" || lower == "authorization:" || lower == "authorization" {
             out.push(token.to_string());
             mask_next = true;
+            continue;
+        }
+        // curl-style basic-auth user: `--user=user:pass`,
+        // `--user user:pass`, `-u user:pass`.
+        if token == "--user" || token == "-u" {
+            out.push(token.to_string());
+            mask_next_user_pass = true;
+            continue;
+        }
+        if let Some(value) = token.strip_prefix("--user=") {
+            out.push(format!("--user={}", redact_user_pass(value)));
+            continue;
+        }
+        // Semicolon connection string in one token:
+        // `Server=db;User Id=x;Password=y` — the first `=` key
+        // is innocent, so handle segments before the `=` rule.
+        if token.contains(';') && token.contains('=') && !token.contains("://") {
+            out.push(redact_semicolon_pairs(token, false));
             continue;
         }
         if let Some((key, value)) = token.split_once('=') {
@@ -247,7 +332,7 @@ pub fn redact_cmdline(cmdline: &str) -> String {
         // `Authorization:Bearer` / `x-api-key:value` colon
         // form, and the `x-api-key: value` header form where
         // the colon ends the token and the value is the next
-        // one.
+        // one. JSON-ish `{"password":"…"}` lands here too.
         if let Some((key, value)) = token.split_once(':') {
             // `--header=Authorization:Bearer`: the credential
             // name is the part after the last `=`.
@@ -260,11 +345,23 @@ pub fn redact_cmdline(cmdline: &str) -> String {
                     mask_next = true;
                 } else if value.is_empty() {
                     // `x-api-key: <value>`: the value is the
-                    // next token; it becomes the `•••`.
+                    // next token; it becomes the `•••`. A Cookie
+                    // header's whole value is credential pairs.
                     out.push(format!("{key}:"));
-                    mask_next = true;
+                    if name
+                        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                        .eq_ignore_ascii_case("cookie")
+                    {
+                        cookie_mode = true;
+                    } else {
+                        mask_next = true;
+                    }
                 } else {
                     out.push(format!("{key}:•••"));
+                    cookie_mode = value.ends_with(';')
+                        && name
+                            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                            .eq_ignore_ascii_case("cookie");
                 }
                 continue;
             }
@@ -311,26 +408,46 @@ fn redact_url_userinfo(token: &str) -> String {
     format!("{scheme}://{authority}{}", redact_url_query(tail))
 }
 
-/// Mask credential-named parameters in a URL tail's query
-/// string: `/path?token=abc&page=2#frag` →
-/// `/path?token=•••&page=2#frag`.
+/// Mask credential-named parameters in a URL tail: query
+/// (`/path?token=abc&page=2`) and fragment
+/// (`/cb#access_token=abc`, the OAuth implicit flow) alike.
+/// `;` is a legacy query separator and is honoured too.
 fn redact_url_query(tail: &str) -> String {
-    let Some(query_start) = tail.find('?') else {
-        return tail.to_string();
+    fn mask_params(params: &str) -> String {
+        let mut out = String::new();
+        for (i, pair) in params.split(['&', ';']).enumerate() {
+            if i > 0 {
+                // Separator spelling is not preserved (`;`
+                // becomes `&`); the shape stays recognisable.
+                out.push('&');
+            }
+            match pair.split_once('=') {
+                Some((key, _value)) if key_is_secret(key) => {
+                    out.push_str(&format!("{key}=•••"));
+                }
+                _ => out.push_str(pair),
+            }
+        }
+        out
+    }
+    let (before_query, rest) = match tail.find('?') {
+        Some(i) => tail.split_at(i + 1),
+        None => ("", tail),
     };
-    let (before, rest) = tail.split_at(query_start + 1);
     let (query, fragment) = match rest.find('#') {
         Some(i) => rest.split_at(i),
         None => (rest, ""),
     };
-    let masked: Vec<String> = query
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((key, _value)) if key_is_secret(key) => format!("{key}=•••"),
-            _ => pair.to_string(),
-        })
-        .collect();
-    format!("{before}{}{fragment}", masked.join("&"))
+    let fragment = match fragment.strip_prefix('#') {
+        Some(params) if params.contains('=') => format!("#{}", mask_params(params)),
+        _ => fragment.to_string(),
+    };
+    if before_query.is_empty() {
+        // No query: `query` here is the path, untouched.
+        format!("{query}{fragment}")
+    } else {
+        format!("{before_query}{}{fragment}", mask_params(query))
+    }
 }
 
 #[cfg(test)]
@@ -408,7 +525,7 @@ mod tests {
         // Other header shapes whose value is the next token.
         assert_eq!(
             redact_cmdline("curl -H Cookie: session=abc123 https://x.test"),
-            "curl -H Cookie: ••• https://x.test"
+            "curl -H Cookie: session=••• https://x.test"
         );
         assert_eq!(
             redact_cmdline("curl -H Authorization: Token abc123 https://x.test"),
@@ -462,6 +579,70 @@ mod tests {
             redact_cmdline("app https://user:p@ss@host/x?x-api-key=abc123"),
             "app https://user:•••@host/x?x-api-key=•••"
         );
+    }
+
+    #[test]
+    fn leap5_redacts_connection_cookie_json_and_fragment_shapes() {
+        // Semicolon connection strings: first key is innocent.
+        assert_eq!(
+            redact_cmdline("app Server=db;User Id=x;Password=hunter2;Encrypt=true"),
+            "app Server=db;User Id=x;Password=•••;Encrypt=true"
+        );
+        assert_eq!(
+            redact_cmdline("env MYSQL_PWD=hunter2 app --passphrase=hunter2"),
+            "env MYSQL_PWD=••• app --passphrase=•••"
+        );
+        // curl basic-auth user, both spellings; bare user kept.
+        assert_eq!(
+            redact_cmdline("curl --user=ada:hunter2 https://x.test"),
+            "curl --user=ada:••• https://x.test"
+        );
+        assert_eq!(
+            redact_cmdline("curl -u ada:hunter2 https://x.test"),
+            "curl -u ada:••• https://x.test"
+        );
+        assert_eq!(
+            redact_cmdline("curl -u ada https://x.test"),
+            "curl -u ada https://x.test"
+        );
+        // Cookie header: every pair value masked, URL after kept.
+        assert_eq!(
+            redact_cmdline("curl -H Cookie: theme=dark; session=abc123 https://x.test"),
+            "curl -H Cookie: theme=•••; session=••• https://x.test"
+        );
+        // JSON-ish and quoted shapes.
+        assert_eq!(
+            redact_cmdline("app {\"password\":\"hunter2\"}"),
+            "app {\"password\":•••"
+        );
+        assert_eq!(
+            redact_cmdline("app \"Bearer\" abc123"),
+            "app \"Bearer\" •••"
+        );
+        // OAuth fragment + legacy `;` query separator.
+        assert_eq!(
+            redact_cmdline("app https://host/cb#access_token=abc123&state=ok"),
+            "app https://host/cb#access_token=•••&state=ok"
+        );
+        assert_eq!(
+            redact_cmdline("app https://host/x?page=2;token=abc123"),
+            "app https://host/x?page=2&token=•••"
+        );
+        // Digest response hash.
+        assert_eq!(
+            redact_cmdline("curl -H Authorization: Digest username=ada, response=deadbeef"),
+            "curl -H Authorization: ••• response=•••"
+        );
+        // Output is bounded even for an injected huge cmdline,
+        // and a secret past the cut cannot leak its tail.
+        let huge = format!("app {} --password=hunter2", "x".repeat(100_000));
+        let out = redact_cmdline(&huge);
+        assert!(
+            out.chars().count() <= MAX_CMDLINE_CHARS + 1,
+            "{}",
+            out.len()
+        );
+        assert!(!out.contains("hunter2"));
     }
 
     #[cfg(unix)]

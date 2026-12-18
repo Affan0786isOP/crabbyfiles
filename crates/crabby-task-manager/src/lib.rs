@@ -112,7 +112,7 @@ use std::collections::HashMap;
 pub fn parse_proc_io(text: &str) -> (Option<u64>, Option<u64>) {
     let mut read = None;
     let mut write = None;
-    for line in text.lines() {
+    for line in text.lines().take(64) {
         if let Some(v) = line.strip_prefix("read_bytes:") {
             read = v.trim().parse().ok();
         } else if let Some(v) = line.strip_prefix("write_bytes:") {
@@ -283,10 +283,30 @@ pub fn apply_status(p: &mut ProcInfo, status: &str) {
             continue;
         };
         let first = v.split_whitespace().next().unwrap_or("");
+        // An all-digits value too large for u64 saturates
+        // instead of becoming an invented 0; a malformed
+        // value leaves the field as it was.
+        let sat = |v: &str| -> Option<u64> {
+            v.parse().ok().or_else(|| {
+                (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then_some(u64::MAX)
+            })
+        };
         match k {
-            "VmRSS" => p.rss_kb = first.parse().unwrap_or(0),
-            "VmSwap" => p.swap_kb = first.parse().unwrap_or(0),
-            "Uid" => p.uid = first.parse().unwrap_or(0),
+            "VmRSS" => {
+                if let Some(n) = sat(first) {
+                    p.rss_kb = n;
+                }
+            }
+            "VmSwap" => {
+                if let Some(n) = sat(first) {
+                    p.swap_kb = n;
+                }
+            }
+            "Uid" => {
+                if let Ok(n) = first.parse() {
+                    p.uid = n;
+                }
+            }
             "Threads" => {
                 if let Ok(n) = first.parse() {
                     p.threads = n;
@@ -437,6 +457,7 @@ fn pct(part: u64, whole: u64) -> f32 {
 pub fn parse_meminfo(text: &str) -> MemInfo {
     let get = |k: &str| {
         text.lines()
+            .take(256)
             .find_map(|l| l.strip_prefix(k))
             .and_then(|v| v.split_whitespace().next())
             .and_then(|v| v.parse().ok())
@@ -540,7 +561,9 @@ pub struct SystemSnapshot {
 
 impl SystemSnapshot {
     pub fn thread_count(&self) -> u64 {
-        self.procs.iter().map(|p| p.threads as u64).sum()
+        self.procs
+            .iter()
+            .fold(0u64, |acc, p| acc.saturating_add(p.threads as u64))
     }
     pub fn running_count(&self) -> usize {
         self.procs.iter().filter(|p| p.state == 'R').count()
@@ -603,7 +626,7 @@ pub fn windows_snapshot(sample: platform::process_sampler::WindowsSystemSample) 
         total: c.total_100ns() / 100_000,
         idle: c.idle_time_100ns / 100_000,
     };
-    let cores: Vec<CpuTimes> = sample.cores.iter().map(ticks).collect();
+    let cores: Vec<CpuTimes> = sample.cores.iter().take(1_024).map(ticks).collect();
     let cpu = cores.iter().fold(CpuTimes::default(), |acc, c| CpuTimes {
         total: acc.total.saturating_add(c.total),
         idle: acc.idle.saturating_add(c.idle),
@@ -696,6 +719,7 @@ pub fn macos_snapshot(sample: platform::process_sampler::MacosSystemSample) -> S
     let cores: Vec<CpuTimes> = sample
         .cores
         .iter()
+        .take(1_024)
         .map(|c| CpuTimes {
             // host_processor_info ticks are already 100 Hz.
             total: c.total_ticks(),
@@ -730,7 +754,7 @@ pub fn macos_snapshot(sample: platform::process_sampler::MacosSystemSample) -> S
                 pid: p.pid,
                 ppid: p.ppid,
                 cmdline: bounded::truncate_chars(
-                    &p.path.clone().unwrap_or_else(|| name.clone()),
+                    &bounded::redact_cmdline(&p.path.clone().unwrap_or_else(|| name.clone())),
                     bounded::MAX_CMDLINE_CHARS,
                 ),
                 name,
@@ -758,7 +782,17 @@ pub fn macos_snapshot(sample: platform::process_sampler::MacosSystemSample) -> S
         cpu,
         cores,
         mem,
-        load: sample.load.unwrap_or((0.0, 0.0, 0.0)),
+        load: {
+            let (a, b, c) = sample.load.unwrap_or((0.0, 0.0, 0.0));
+            let sane = |v: f32| {
+                if v.is_finite() {
+                    v.clamp(0.0, 100_000.0)
+                } else {
+                    0.0
+                }
+            };
+            (sane(a), sane(b), sane(c))
+        },
         pressure: Pressure::default(),
         uptime_secs: sample.uptime_secs.unwrap_or(0),
         procs,
@@ -885,7 +919,15 @@ fn sample_linux() -> SystemSnapshot {
 }
 
 pub fn parse_loadavg(text: &str) -> (f32, f32, f32) {
-    let mut it = text.split_whitespace().map(|v| v.parse().unwrap_or(0.0));
+    // Non-finite/negative/hostile magnitudes become 0 or the
+    // cap, never NaN/inf poisoning health thresholds.
+    let mut it = text.split_whitespace().map(|v| {
+        v.parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| n.clamp(0.0, 100_000.0))
+            .unwrap_or(0.0)
+    });
     (
         it.next().unwrap_or(0.0),
         it.next().unwrap_or(0.0),
@@ -957,6 +999,7 @@ impl Tracker {
         self.core_pct = snap
             .cores
             .iter()
+            .take(1_024)
             .enumerate()
             .map(|(i, c)| {
                 self.prev_cores
@@ -965,7 +1008,7 @@ impl Tracker {
                     .unwrap_or(0.0)
             })
             .collect();
-        self.prev_cores = snap.cores.clone();
+        self.prev_cores = snap.cores.iter().take(1_024).copied().collect();
 
         push_history(&mut self.cpu_history, self.cpu_pct);
         push_history(&mut self.mem_history, snap.mem.used_pct());
@@ -974,8 +1017,15 @@ impl Tracker {
             push_history(history, *pct);
         }
         let (cpu_sum, mem_sum, n) = &mut self.long_bucket;
-        *cpu_sum += self.cpu_pct.clamp(0.0, 100.0);
-        *mem_sum += snap.mem.used_pct().clamp(0.0, 100.0);
+        let sane_pct = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        };
+        *cpu_sum += sane_pct(self.cpu_pct);
+        *mem_sum += sane_pct(snap.mem.used_pct());
         *n += 1;
         if *n >= LONG_HISTORY_BUCKET {
             push_history(&mut self.cpu_long_history, *cpu_sum / *n as f32);
@@ -992,7 +1042,12 @@ impl Tracker {
                     .prev_ticks
                     .get(&(p.pid, p.start_ticks))
                     .map(|prev| {
-                        (p.ticks.saturating_sub(*prev) as f64 / CLK_TCK / dt * 100.0) as f32
+                        let pct = p.ticks.saturating_sub(*prev) as f64 / CLK_TCK / dt * 100.0;
+                        if pct.is_finite() {
+                            pct.min(1_000_000.0) as f32
+                        } else {
+                            0.0
+                        }
                     })
                     .unwrap_or(0.0);
                 ProcRow {
@@ -1013,7 +1068,11 @@ impl Tracker {
 }
 
 fn push_history(h: &mut Vec<f32>, v: f32) {
-    h.push(v.clamp(0.0, 100.0));
+    h.push(if v.is_finite() {
+        v.clamp(0.0, 100.0)
+    } else {
+        0.0
+    });
     if h.len() > HISTORY_LEN {
         h.remove(0);
     }
@@ -1124,7 +1183,13 @@ pub fn sort_rows(rows: &mut [ProcRow], key: SortKey, descending: bool) {
                 .partial_cmp(&b.cpu_pct)
                 .unwrap_or(std::cmp::Ordering::Equal),
             SortKey::Memory => a.proc.rss_kb.cmp(&b.proc.rss_kb),
-            SortKey::Name => a.proc.name.to_lowercase().cmp(&b.proc.name.to_lowercase()),
+            SortKey::Name => a
+                .proc
+                .name
+                .chars()
+                .take(256)
+                .flat_map(char::to_lowercase)
+                .cmp(b.proc.name.chars().take(256).flat_map(char::to_lowercase)),
             SortKey::Pid => a.proc.pid.cmp(&b.proc.pid),
             SortKey::Threads => a.proc.threads.cmp(&b.proc.threads),
             SortKey::CpuTime => a.proc.ticks.cmp(&b.proc.ticks),
@@ -1150,11 +1215,19 @@ pub fn filter_rows<'a>(rows: &'a [ProcRow], query: &str) -> Vec<&'a ProcRow> {
     if q.is_empty() {
         return rows.iter().collect();
     }
+    // Search a bounded prefix of each field: sampler fields
+    // are already capped below this, an injected huge string
+    // must not make every keystroke allocate it whole.
+    let contains = |field: &str| {
+        bounded::truncate_chars(field, 8_192)
+            .to_lowercase()
+            .contains(&q)
+    };
     rows.iter()
         .filter(|r| {
-            r.proc.name.to_lowercase().contains(&q)
-                || r.proc.cmdline.to_lowercase().contains(&q)
-                || r.proc.user.to_lowercase().contains(&q)
+            contains(&r.proc.name)
+                || contains(&r.proc.cmdline)
+                || contains(&r.proc.user)
                 || r.proc.pid.to_string() == q
         })
         .collect()
@@ -1170,15 +1243,28 @@ pub fn children_of<'a>(rows: &'a [ProcRow], pid: u32) -> Vec<&'a ProcRow> {
 /// All descendants of `pid` (children, grandchildren, ...).
 /// Cycle-safe: a corrupt ppid loop cannot spin forever.
 pub fn descendant_count(rows: &[ProcRow], pid: u32) -> usize {
+    // Children map first: rescanning all rows per descendant
+    // is O(n^2) on a fork-bomb snapshot.
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for row in rows {
+        if row.proc.ppid != row.proc.pid {
+            children
+                .entry(row.proc.ppid)
+                .or_default()
+                .push(row.proc.pid);
+        }
+    }
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut stack = vec![pid];
     seen.insert(pid);
     let mut count = 0;
     while let Some(parent) = stack.pop() {
-        for row in rows.iter().filter(|r| r.proc.ppid == parent) {
-            if seen.insert(row.proc.pid) {
-                count += 1;
-                stack.push(row.proc.pid);
+        if let Some(kids) = children.get(&parent) {
+            for kid in kids {
+                if seen.insert(*kid) {
+                    count += 1;
+                    stack.push(*kid);
+                }
             }
         }
     }
@@ -1235,7 +1321,7 @@ pub fn tree_rows_refs<'a>(
     let mut seen: HashSet<u32> = HashSet::new();
     // Iterative DFS; stack entries are (row, depth). Children
     // are pushed in reverse so they pop in input order.
-    let mut visit = |start: &'a ProcRow, out: &mut Vec<TreeRow<'a>>, seen: &mut HashSet<u32>| {
+    let visit = |start: &'a ProcRow, out: &mut Vec<TreeRow<'a>>, seen: &mut HashSet<u32>| {
         // (row, depth, emit): descendants of a collapsed node
         // are walked with emit=false so they count as seen and
         // are not mistaken for cycle leftovers below.
@@ -1255,7 +1341,7 @@ pub fn tree_rows_refs<'a>(
                 });
             }
             for kid in kids.iter().rev() {
-                stack.push((kid, depth + 1, emit && expanded));
+                stack.push((kid, depth.saturating_add(1), emit && expanded));
             }
         }
     };
@@ -1381,7 +1467,7 @@ pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
     match out {
         Ok(o) if o.status.success() => Ok(format!("Sent {} to pid {pid}", signal.platform_label())),
         Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let err = bounded::truncate_chars(String::from_utf8_lossy(&o.stderr).trim(), 512);
             Err(if err.is_empty() {
                 format!("Signalling pid {pid} failed (permission?)")
             } else {
@@ -1477,11 +1563,11 @@ pub fn kill_process_verified(
 /// Ancestors of `pid` in this snapshot (parent, grandparent,
 /// ...), nearest first. Cycle-safe; stops at a missing parent.
 pub fn ancestors_of(rows: &[ProcRow], pid: u32) -> Vec<u32> {
+    let by_pid: HashMap<u32, u32> = rows.iter().map(|r| (r.proc.pid, r.proc.ppid)).collect();
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<u32> = [pid].into_iter().collect();
     let mut cur = pid;
-    while let Some(row) = rows.iter().find(|r| r.proc.pid == cur) {
-        let ppid = row.proc.ppid;
+    while let Some(ppid) = by_pid.get(&cur).copied() {
         if ppid == 0 || !seen.insert(ppid) {
             break;
         }
@@ -1514,7 +1600,7 @@ impl EndTreePlan {
     /// Descendant names for the confirmation prompt, capped
     /// with a "+N more" tail so the status line stays readable.
     pub fn descendant_names(&self, cap: usize) -> String {
-        let names: Vec<&str> = self.targets[..self.targets.len() - 1]
+        let names: Vec<&str> = self.targets[..self.targets.len().saturating_sub(1)]
             .iter()
             .map(|(_, n)| n.as_str())
             .collect();
@@ -1552,20 +1638,39 @@ pub fn end_tree_plan(
     // Iterative post-order DFS; children in snapshot order.
     let mut targets: Vec<(u32, String)> = Vec::new();
     let mut identities: Vec<ProcessIdentity> = Vec::new();
+    let mut children: HashMap<u32, Vec<&ProcRow>> = HashMap::new();
+    for row in rows {
+        if row.proc.ppid != row.proc.pid {
+            children.entry(row.proc.ppid).or_default().push(row);
+        }
+    }
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut stack: Vec<(&ProcRow, bool)> = vec![(root, false)];
     while let Some((row, expanded)) = stack.pop() {
         if expanded {
-            targets.push((row.proc.pid, row.proc.name.clone()));
+            targets.push((
+                row.proc.pid,
+                bounded::truncate_chars(&row.proc.name, bounded::MAX_NAME_CHARS),
+            ));
             identities.push(ProcessIdentity::of(&row.proc));
             continue;
         }
         if !seen.insert(row.proc.pid) {
             continue;
         }
+        // A plan larger than one sampler snapshot is refused
+        // whole, never truncated into a partial kill list.
+        if seen.len() > bounded::MAX_PROCESSES {
+            return Err(format!(
+                "Refusing to end tree of pid {root_pid}: over {} processes",
+                bounded::MAX_PROCESSES
+            ));
+        }
         stack.push((row, true));
-        for kid in children_of(rows, row.proc.pid).into_iter().rev() {
-            stack.push((kid, false));
+        if let Some(kids) = children.get(&row.proc.pid) {
+            for kid in kids.iter().rev() {
+                stack.push((kid, false));
+            }
         }
     }
     if let Some((pid, _)) = targets
@@ -1703,7 +1808,11 @@ pub fn process_nice(pid: u32) -> Option<i32> {
         // the last ')' start at field 3 (state), so nice (field
         // 19) is index 16 of the remainder.
         let rest = stat.rsplit_once(')')?.1;
-        rest.split_whitespace().nth(16)?.parse().ok()
+        rest.split_whitespace()
+            .nth(16)?
+            .parse::<i32>()
+            .ok()
+            .filter(|n| (-20..=19).contains(n))
     }
     #[cfg(windows)]
     {
@@ -1786,7 +1895,7 @@ pub fn set_priority(pid: u32, nice: i32) -> Result<String, String> {
         match out {
             Ok(o) if o.status.success() => Ok(format!("Set pid {pid} nice to {nice}")),
             Ok(o) => {
-                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let err = bounded::truncate_chars(String::from_utf8_lossy(&o.stderr).trim(), 512);
                 Err(if err.is_empty() {
                     format!("Setting priority of pid {pid} failed (permission?)")
                 } else {
@@ -1843,7 +1952,7 @@ pub fn priority_step_preview(pid: u32, raise: bool) -> Result<(String, String), 
             ));
         };
         let delta = if raise { -5 } else { 5 };
-        let target = (current + delta).clamp(-20, 19);
+        let target = current.saturating_add(delta).clamp(-20, 19);
         if target == current {
             return Err(format!("pid {pid} is already at nice {current}."));
         }
@@ -1897,7 +2006,7 @@ pub fn step_process_priority(pid: u32, raise: bool) -> Result<String, String> {
             ));
         };
         let delta = if raise { -5 } else { 5 };
-        let target = (current + delta).clamp(-20, 19);
+        let target = current.saturating_add(delta).clamp(-20, 19);
         if target == current {
             return Err(format!("pid {pid} is already at nice {current}."));
         }
@@ -1945,7 +2054,11 @@ pub fn human_duration(secs: u64) -> String {
 
 /// Total CPU time as m:ss (h:mm:ss past an hour).
 pub fn human_cpu_time(secs: f64) -> String {
-    let s = secs.max(0.0) as u64;
+    let s = if secs.is_finite() {
+        secs.clamp(0.0, 1e12) as u64
+    } else {
+        0
+    };
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
     } else {
@@ -2041,50 +2154,101 @@ pub struct Args {
 
 pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
     let mut a = Args::default();
+    // Bounded, and a repeated option is an error rather than
+    // silently discarding the first value: `--export-csv a
+    // --export-csv b` writing only `b` would mislead scripts.
+    // Two exports to the same path are refused up front too,
+    // instead of succeeding on the first and failing mid-run.
+    fn set_once(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), String> {
+        if slot.is_some() {
+            return Err(format!("{flag} given more than once"));
+        }
+        *slot = Some(value);
+        Ok(())
+    }
+    let mut seen = 0usize;
     while let Some(arg) = it.next() {
+        seen += 1;
+        if seen > 64 {
+            return Err("too many arguments".into());
+        }
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
             "--once" => a.once = true,
             "--health" => a.health = true,
             "--history" => a.history = true,
             "--export-history" => {
-                a.export_history = Some(it.next().ok_or("--export-history needs a path")?);
+                let v = it.next().ok_or("--export-history needs a path")?;
+                set_once(&mut a.export_history, v, "--export-history")?;
             }
             "--export-insights" => {
-                a.export_insights = Some(it.next().ok_or("--export-insights needs a path")?);
+                let v = it.next().ok_or("--export-insights needs a path")?;
+                set_once(&mut a.export_insights, v, "--export-insights")?;
             }
             "--export-csv" => {
-                a.export_csv = Some(it.next().ok_or("--export-csv needs a path")?);
+                let v = it.next().ok_or("--export-csv needs a path")?;
+                set_once(&mut a.export_csv, v, "--export-csv")?;
             }
             "--export-json" => {
-                a.export_json = Some(it.next().ok_or("--export-json needs a path")?);
+                let v = it.next().ok_or("--export-json needs a path")?;
+                set_once(&mut a.export_json, v, "--export-json")?;
             }
             "--tab" => {
                 let v = it
                     .next()
                     .ok_or("--tab needs processes|performance|resource|startup|insights|history")?;
-                a.tab = TabChoice::parse(&v).ok_or(format!("unknown tab {v:?}"))?;
+                a.tab = TabChoice::parse(&v)
+                    .ok_or_else(|| format!("unknown tab {:?}", bounded::truncate_chars(&v, 64)))?;
             }
             "--theme" => {
                 let v = it.next().ok_or("--theme needs light|dark|glass")?;
-                a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
+                a.theme = Some(parse_theme(&v).ok_or_else(|| {
+                    format!("unknown theme {:?}", bounded::truncate_chars(&v, 64))
+                })?);
             }
             "--render" => {
-                a.render = Some(it.next().ok_or("--render needs a .png path")?);
+                let v = it.next().ok_or("--render needs a .png path")?;
+                set_once(&mut a.render, v, "--render")?;
             }
             other if other.starts_with("--theme=") => {
                 let v = &other["--theme=".len()..];
-                a.theme = Some(parse_theme(v).ok_or(format!("unknown theme {v:?}"))?);
+                a.theme = Some(parse_theme(v).ok_or_else(|| {
+                    format!("unknown theme {:?}", bounded::truncate_chars(v, 64))
+                })?);
             }
             other if other.starts_with("--tab=") => {
                 let v = &other["--tab=".len()..];
-                a.tab = TabChoice::parse(v).ok_or(format!("unknown tab {v:?}"))?;
+                a.tab = TabChoice::parse(v)
+                    .ok_or_else(|| format!("unknown tab {:?}", bounded::truncate_chars(v, 64)))?;
             }
             other if other.starts_with("--render=") => {
-                a.render = Some(other["--render=".len()..].to_string());
+                set_once(
+                    &mut a.render,
+                    other["--render=".len()..].to_string(),
+                    "--render",
+                )?;
             }
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            other => {
+                return Err(format!(
+                    "unknown argument {:?} (try --help)",
+                    bounded::truncate_chars(other, 64)
+                ))
+            }
         }
+    }
+    let mut paths: Vec<&str> = [
+        a.export_csv.as_deref(),
+        a.export_json.as_deref(),
+        a.export_insights.as_deref(),
+        a.export_history.as_deref(),
+        a.render.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    paths.sort_unstable();
+    if paths.windows(2).any(|w| w[0] == w[1]) {
+        return Err("two outputs given the same path".into());
     }
     Ok(a)
 }
@@ -2161,108 +2325,139 @@ pub const MAX_COLLAPSED_UNSEEN_LAUNCHES: u32 = 30;
 /// without bound.
 pub const MAX_COLLAPSED_NAMES: usize = 256;
 
-/// Lenient `key=value` parse: malformed lines and comments
-/// are ignored, never an error, so a hand-edited or
-/// future-version file still loads what it can. Unknown
-/// `key=value` lines are preserved in
-/// [`TreePrefs::unknown_lines`] (at most 64 lines of at most
+/// Lenient `key=value` parse: never an error, so a
+/// hand-edited or future-version file still loads what it
+/// can. Lines this build cannot honour — unknown keys,
+/// invalid values for known keys (`tree_mode=banana`),
+/// comments and malformed lines — are preserved verbatim in
+/// [`TreePrefs::unknown_lines`] (at most 256 lines of at most
 /// 512 chars) so a save round-trips them instead of silently
-/// dropping a newer version's settings.
+/// resetting/deleting them; the canonical value written
+/// first wins on re-read, the preserved line is the record
+/// of what was there. Blank lines and this app's own header
+/// comment are the only lines dropped.
 pub fn parse_tree_prefs(text: &str) -> TreePrefs {
     let mut prefs = TreePrefs::default();
     // Bounded work: a prefs file is dozens of lines; a
     // hostile one cannot make parse iterate without limit.
-    for line in text.lines().take(8_192) {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    fn preserve(prefs: &mut TreePrefs, line: &str) {
+        if prefs.unknown_lines.len() < 256 && line.chars().count() <= 512 {
+            prefs.unknown_lines.push(line.to_string());
+        }
+    }
+    fn bool_value(v: &str) -> Option<bool> {
+        match v.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        }
+    }
+    for raw in text.lines().take(8_192) {
+        let line = raw.trim();
+        if line.is_empty() || line == "# Crabby Task Manager tree-view preferences" {
+            continue;
+        }
+        if line.starts_with('#') {
+            preserve(&mut prefs, line);
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
+            preserve(&mut prefs, line);
             continue;
         };
-        match (key.trim(), value.trim()) {
-            ("tree_mode", v) => prefs.tree_mode = matches!(v, "true" | "1" | "yes" | "on"),
-            // An unrecognised sort/tab value is ignored (the
+        let (key, value) = (key.trim(), value.trim());
+        // A line this build cannot honour is preserved, not
+        // silently reset: `tree_mode=banana` must not become
+        // a saved `tree_mode=false` with the original gone.
+        let unhonoured = format!("{key}={value}");
+        match (key, value) {
+            ("tree_mode", v) => match bool_value(v) {
+                Some(b) => prefs.tree_mode = b,
+                None => preserve(&mut prefs, &unhonoured),
+            },
+            // An unrecognised sort/tab value is preserved (the
             // field stays `None`, or keeps an earlier valid
             // line's value), never guessed.
-            ("sort", v) => {
-                if let Some(k) = SortKey::parse(v) {
-                    prefs.sort = Some(k);
-                }
-            }
-            ("descending", v) => match v.to_ascii_lowercase().as_str() {
-                "true" | "1" | "yes" | "on" => prefs.descending = Some(true),
-                "false" | "0" | "no" | "off" => prefs.descending = Some(false),
-                _ => {}
+            ("sort", v) => match SortKey::parse(v) {
+                Some(k) => prefs.sort = Some(k),
+                None => preserve(&mut prefs, &unhonoured),
             },
-            ("tab", v) => {
-                if let Some(t) = TabChoice::parse(v) {
-                    prefs.tab = Some(t);
-                }
-            }
-            ("alert_cpu_pct", v) => {
-                if let Ok(n) = v.parse::<f32>() {
+            ("descending", v) => match bool_value(v) {
+                Some(b) => prefs.descending = Some(b),
+                None => preserve(&mut prefs, &unhonoured),
+            },
+            ("tab", v) => match TabChoice::parse(v) {
+                Some(t) => prefs.tab = Some(t),
+                None => preserve(&mut prefs, &unhonoured),
+            },
+            ("alert_cpu_pct", v) => match v.parse::<f32>() {
+                Ok(n) if n.is_finite() => {
                     prefs
                         .thresholds
                         .get_or_insert_with(Default::default)
                         .cpu_pct = n;
                 }
-            }
-            ("alert_mem_pct", v) => {
-                if let Ok(n) = v.parse::<f32>() {
+                _ => preserve(&mut prefs, &unhonoured),
+            },
+            ("alert_mem_pct", v) => match v.parse::<f32>() {
+                Ok(n) if n.is_finite() => {
                     prefs
                         .thresholds
                         .get_or_insert_with(Default::default)
                         .mem_pct = n;
                 }
-            }
-            ("alert_swap_pct", v) => {
-                if let Ok(n) = v.parse::<f32>() {
+                _ => preserve(&mut prefs, &unhonoured),
+            },
+            ("alert_swap_pct", v) => match v.parse::<f32>() {
+                Ok(n) if n.is_finite() => {
                     prefs
                         .thresholds
                         .get_or_insert_with(Default::default)
                         .swap_pct = n;
                 }
-            }
-            ("alert_load_per_core", v) => {
-                if let Ok(n) = v.parse::<f32>() {
+                _ => preserve(&mut prefs, &unhonoured),
+            },
+            ("alert_load_per_core", v) => match v.parse::<f32>() {
+                Ok(n) if n.is_finite() => {
                     prefs
                         .thresholds
                         .get_or_insert_with(Default::default)
                         .load_per_core = n;
                 }
-            }
-            ("alert_proc_cpu_pct", v) => {
-                if let Ok(n) = v.parse::<f32>() {
+                _ => preserve(&mut prefs, &unhonoured),
+            },
+            ("alert_proc_cpu_pct", v) => match v.parse::<f32>() {
+                Ok(n) if n.is_finite() => {
                     prefs
                         .thresholds
                         .get_or_insert_with(Default::default)
                         .proc_cpu_pct = n;
                 }
-            }
-            ("alert_proc_mem_pct", v) => {
-                if let Ok(n) = v.parse::<f32>() {
+                _ => preserve(&mut prefs, &unhonoured),
+            },
+            ("alert_proc_mem_pct", v) => match v.parse::<f32>() {
+                Ok(n) if n.is_finite() => {
                     prefs
                         .thresholds
                         .get_or_insert_with(Default::default)
                         .proc_mem_pct = n;
                 }
-            }
-            // Only the intervals the GUI offers; anything else is
-            // ignored rather than guessed into a refresh storm.
+                _ => preserve(&mut prefs, &unhonoured),
+            },
+            // Only the intervals the GUI offers; anything else
+            // is preserved rather than guessed into a refresh
+            // storm or silently reset.
             ("refresh_secs", v) => match v.parse::<u64>() {
                 Ok(n @ (1 | 2 | 5)) => prefs.refresh_secs = Some(n),
-                _ => {}
+                _ => preserve(&mut prefs, &unhonoured),
             },
-            ("paused", v) => match v.to_ascii_lowercase().as_str() {
-                "true" | "1" | "yes" | "on" => prefs.paused = Some(true),
-                "false" | "0" | "no" | "off" => prefs.paused = Some(false),
-                _ => {}
+            ("paused", v) => match bool_value(v) {
+                Some(b) => prefs.paused = Some(b),
+                None => preserve(&mut prefs, &unhonoured),
             },
-            ("history_enabled", v) => match v.to_ascii_lowercase().as_str() {
-                "true" | "1" | "yes" | "on" => prefs.history_enabled = Some(true),
-                "false" | "0" | "no" | "off" => prefs.history_enabled = Some(false),
-                _ => {}
+            ("history_enabled", v) => match bool_value(v) {
+                Some(b) => prefs.history_enabled = Some(b),
+                None => preserve(&mut prefs, &unhonoured),
             },
             ("collapsed", name)
                 if !name.is_empty()
@@ -2275,32 +2470,27 @@ pub fn parse_tree_prefs(text: &str) -> TreePrefs {
             // so a name containing '=' or a tab still parses
             // (split at the first tab only).
             ("collapsed_unseen", rest) => {
-                if let Some((count, name)) = rest.split_once('\t') {
-                    if let Ok(count) = count.trim().parse::<u32>() {
-                        if count > 0
-                            && !name.is_empty()
-                            && name.chars().count() <= 128
-                            && prefs.collapsed_unseen.len() < MAX_COLLAPSED_NAMES
-                        {
-                            prefs.collapsed_unseen.insert(
+                let parsed = rest.split_once('\t').and_then(|(count, name)| {
+                    let count = count.trim().parse::<u32>().ok()?;
+                    (count > 0
+                        && !name.is_empty()
+                        && name.chars().count() <= 128
+                        && prefs.collapsed_unseen.len() < MAX_COLLAPSED_NAMES)
+                        .then(|| {
+                            (
                                 name.to_string(),
                                 count.min(MAX_COLLAPSED_UNSEEN_LAUNCHES + 1),
-                            );
-                        }
+                            )
+                        })
+                });
+                match parsed {
+                    Some((name, count)) => {
+                        prefs.collapsed_unseen.insert(name, count);
                     }
+                    None => preserve(&mut prefs, &unhonoured),
                 }
             }
-            (key, value) => {
-                // Unknown key: preserve the line verbatim
-                // (bounded) so saving does not delete a
-                // future version's settings.
-                if prefs.unknown_lines.len() < 64 {
-                    let line = format!("{key}={value}");
-                    if line.chars().count() <= 512 {
-                        prefs.unknown_lines.push(line);
-                    }
-                }
-            }
+            _ => preserve(&mut prefs, &unhonoured),
         }
     }
     // An unseen count for a name that is not collapsed is
@@ -2645,8 +2835,8 @@ pub fn export_csv(rows: &[ProcRow]) -> String {
         let fields = [
             p.pid.to_string(),
             p.ppid.to_string(),
-            p.name.clone(),
-            p.user.clone(),
+            bounded::truncate_chars(&p.name, bounded::MAX_NAME_CHARS),
+            bounded::truncate_chars(&p.user, bounded::MAX_USER_CHARS),
             export_state(p.state),
             cpu_pct,
             p.rss_kb.to_string(),
@@ -2686,7 +2876,7 @@ pub fn export_json(rows: &[ProcRow], snap: &SystemSnapshot) -> String {
     let sampler_error = snap
         .sampler_error
         .as_deref()
-        .map(json_escape)
+        .map(|e| json_escape(&bounded::truncate_chars(e, 512)))
         .unwrap_or_else(|| "null".into());
     let mut out = String::new();
     out.push_str("{\n  \"system\": {\n");
@@ -2743,8 +2933,8 @@ pub fn export_json(rows: &[ProcRow], snap: &SystemSnapshot) -> String {
              \"io_write_bytes\": {}}}{}\n",
             p.pid,
             p.ppid,
-            json_escape(&p.name),
-            json_escape(&p.user),
+            json_escape(&bounded::truncate_chars(&p.name, bounded::MAX_NAME_CHARS)),
+            json_escape(&bounded::truncate_chars(&p.user, bounded::MAX_USER_CHARS)),
             json_escape(&export_state(p.state)),
             json_number(row.cpu_pct as f64),
             p.rss_kb,
@@ -2834,7 +3024,7 @@ pub fn locale_from_env(get: impl Fn(&str) -> Option<String>) -> Locale {
         return parse_locale_name(&v).unwrap_or(Locale::En);
     }
     if let Some(v) = set("LANGUAGE") {
-        for entry in v.split(':') {
+        for entry in v.split(':').take(32) {
             if let Some(locale) = parse_locale_name(entry) {
                 return locale;
             }
@@ -3312,6 +3502,12 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 /// fixed-Huffman DEFLATE compressor: screenshot-sized output with
 /// zero dependencies, readable by every PNG decoder.
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    // Absurd dimensions return empty rather than attempting
+    // a multi-gigabyte allocation: screenshots are ~1k px,
+    // 8192x8192 is generous headroom.
+    if width == 0 || height == 0 || width > 8_192 || height > 8_192 {
+        return Vec::new();
+    }
     let (w, h) = (width as usize, height as usize);
     let stride = w * 3;
     let mut raw = Vec::with_capacity(h * (1 + stride));
@@ -3914,7 +4110,20 @@ mod tests {
         );
         assert!(parsed.tree_mode);
         assert_eq!(parsed.collapsed_names.len(), 1);
-        assert_eq!(parse_tree_prefs("tree_mode=banana"), TreePrefs::default());
+        // Invalid known values load as defaults but are
+        // preserved verbatim, never silently reset on save.
+        let banana = parse_tree_prefs("tree_mode=banana\n# hand note\ngarbage line\n");
+        assert!(!banana.tree_mode);
+        assert_eq!(
+            banana.unknown_lines,
+            vec![
+                "tree_mode=banana".to_string(),
+                "# hand note".to_string(),
+                "garbage line".to_string()
+            ]
+        );
+        let round = parse_tree_prefs(&serialize_tree_prefs(&banana));
+        assert_eq!(round.unknown_lines, banana.unknown_lines);
         assert_eq!(parse_tree_prefs(""), TreePrefs::default());
         // Cap: a corrupt file cannot grow state without bound.
         let big: String = (0..1000).map(|i| format!("collapsed=p{i}\n")).collect();
@@ -4963,6 +5172,40 @@ mod tests {
             ..identity
         };
         assert!(verify_process_identity(&renamed).is_err());
+    }
+
+    #[test]
+    fn leap5_hostile_numbers_and_empty_plan_do_not_panic() {
+        assert_eq!(parse_loadavg("NaN inf -5"), (0.0, 0.0, 0.0));
+        assert_eq!(human_cpu_time(f64::INFINITY), "0:00");
+        assert_eq!(human_cpu_time(1e30), human_cpu_time(1e12));
+        let empty = EndTreePlan {
+            root_pid: 2,
+            root_name: "x".into(),
+            targets: Vec::new(),
+            identities: Vec::new(),
+        };
+        assert_eq!(empty.descendant_names(4), "");
+        // Duplicate options / same output path refuse up front.
+        let dup = parse_args(
+            ["--export-csv", "a.csv", "--export-csv", "b.csv"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(dup.is_err());
+        let same = parse_args(
+            ["--export-csv", "a.out", "--export-json", "a.out"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(same.is_err());
+        // Saturating status counters.
+        let mut p = ProcInfo::default();
+        apply_status(&mut p, "VmRSS:\t99999999999999999999999 kB\nUid:\t1000\n");
+        assert_eq!(p.rss_kb, u64::MAX);
+        assert_eq!(p.uid, 1000);
+        assert!(encode_png_argb(&[], u32::MAX, u32::MAX).is_empty());
+        assert!(encode_png_argb(&[0xff00_0000], 1, 1).starts_with(&[137, 80, 78, 71]));
     }
 
     #[test]

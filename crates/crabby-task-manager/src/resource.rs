@@ -29,7 +29,10 @@ pub struct RingBuffer {
 impl RingBuffer {
     pub fn new(cap: usize) -> Self {
         Self {
-            cap: cap.max(1),
+            // Bounded capacity: a hostile/huge cap must not
+            // turn the ring into unbounded storage. Graphs
+            // here use 60; 100k is generous headroom.
+            cap: cap.clamp(1, 100_000),
             buf: VecDeque::new(),
         }
     }
@@ -56,10 +59,16 @@ impl RingBuffer {
         self.buf.iter().copied().fold(0.0, f64::max)
     }
     pub fn mean(&self) -> f64 {
-        if self.buf.is_empty() {
-            0.0
+        // Incremental mean: summing huge finite rates first
+        // would overflow to infinity.
+        let mut mean = 0.0f64;
+        for (i, v) in self.buf.iter().enumerate() {
+            mean += (v - mean) / (i + 1) as f64;
+        }
+        if mean.is_finite() {
+            mean
         } else {
-            self.buf.iter().sum::<f64>() / self.buf.len() as f64
+            0.0
         }
     }
     /// Oldest-first copy for graph drawing.
@@ -351,9 +360,13 @@ pub struct ProcIo {
 }
 pub fn parse_proc_io(text: &str) -> ProcIo {
     let mut io = ProcIo::default();
-    for line in text.lines() {
+    for line in text.lines().take(64) {
         if let Some((k, v)) = line.split_once(':') {
-            let n: u64 = v.trim().parse().unwrap_or(0);
+            // A malformed value never overwrites a parsed one
+            // with an invented zero.
+            let Ok(n) = v.trim().parse::<u64>() else {
+                continue;
+            };
             match k.trim() {
                 "read_bytes" => io.read_bytes = n,
                 "write_bytes" => io.write_bytes = n,
@@ -515,8 +528,9 @@ pub fn windows_resource_snapshot(
     let (net, net_source, net_reason) = match net {
         Ok(rows) if !rows.is_empty() => (
             rows.into_iter()
+                .take(1_024)
                 .map(|i| NetDev {
-                    name: i.name,
+                    name: crate::bounded::truncate_chars(&i.name, crate::bounded::MAX_NAME_CHARS),
                     loopback: i.loopback,
                     rx_bytes: i.rx_bytes,
                     rx_packets: i.rx_packets,
@@ -536,13 +550,18 @@ pub fn windows_resource_snapshot(
             CounterSource::Unreadable,
             Some("GetIfTable2 reported no connected interfaces".to_string()),
         ),
-        Err(e) => (Vec::new(), CounterSource::Unreadable, Some(e)),
+        Err(e) => (
+            Vec::new(),
+            CounterSource::Unreadable,
+            Some(crate::bounded::truncate_chars(&e, 512)),
+        ),
     };
     let (disks, disk_source, disk_reason) = match disks {
         Ok(rows) if !rows.is_empty() => (
             rows.into_iter()
+                .take(1_024)
                 .map(|d| DiskStat {
-                    name: d.name.clone(),
+                    name: crate::bounded::truncate_chars(&d.name, crate::bounded::MAX_NAME_CHARS),
                     whole_disk: true,
                     reads: d.read_count,
                     // Floor sectors for sector-based consumers;
@@ -566,7 +585,11 @@ pub fn windows_resource_snapshot(
             CounterSource::Unreadable,
             Some("no physical drives reported counters".to_string()),
         ),
-        Err(e) => (Vec::new(), CounterSource::Unreadable, Some(e)),
+        Err(e) => (
+            Vec::new(),
+            CounterSource::Unreadable,
+            Some(crate::bounded::truncate_chars(&e, 512)),
+        ),
     };
     ResourceSnapshot {
         available: net_source.is_available() || disk_source.is_available(),
@@ -595,8 +618,9 @@ pub fn macos_resource_snapshot(
     let (net, net_source, net_reason) = match net {
         Ok(rows) if !rows.is_empty() => (
             rows.into_iter()
+                .take(1_024)
                 .map(|i| NetDev {
-                    name: i.name,
+                    name: crate::bounded::truncate_chars(&i.name, crate::bounded::MAX_NAME_CHARS),
                     loopback: i.loopback,
                     rx_bytes: i.rx_bytes,
                     rx_packets: i.rx_packets,
@@ -616,13 +640,18 @@ pub fn macos_resource_snapshot(
             CounterSource::Unreadable,
             Some("NET_RT_IFLIST2 reported no up interfaces".to_string()),
         ),
-        Err(e) => (Vec::new(), CounterSource::Unreadable, Some(e)),
+        Err(e) => (
+            Vec::new(),
+            CounterSource::Unreadable,
+            Some(crate::bounded::truncate_chars(&e, 512)),
+        ),
     };
     let (disks, disk_source, disk_reason) = match disks {
         Ok(rows) if !rows.is_empty() => (
             rows.into_iter()
+                .take(1_024)
                 .map(|d| DiskStat {
-                    name: d.name.clone(),
+                    name: crate::bounded::truncate_chars(&d.name, crate::bounded::MAX_NAME_CHARS),
                     whole_disk: true,
                     reads: d.read_count,
                     sectors_read: d.read_bytes / 512,
@@ -644,7 +673,11 @@ pub fn macos_resource_snapshot(
             CounterSource::Unreadable,
             Some("no IOBlockStorageDriver reported Statistics".to_string()),
         ),
-        Err(e) => (Vec::new(), CounterSource::Unreadable, Some(e)),
+        Err(e) => (
+            Vec::new(),
+            CounterSource::Unreadable,
+            Some(crate::bounded::truncate_chars(&e, 512)),
+        ),
     };
     ResourceSnapshot {
         available: net_source.is_available() || disk_source.is_available(),
@@ -754,6 +787,42 @@ impl ResourceTracker {
     }
     pub fn update(&mut self, snap: &ResourceSnapshot, dt_secs: f32) {
         let dt = dt_secs as f64;
+        // Bounded rows/names even for an injected snapshot:
+        // samplers cap at 1024, the tracker does not trust it.
+        // Excess is reported in the reason fields, not hidden.
+        let net_truncated = snap.net.len() > 1_024;
+        let disk_truncated = snap.disks.len() > 1_024;
+        let net_rows: Vec<NetDev> = snap
+            .net
+            .iter()
+            .take(1_024)
+            .map(|n| NetDev {
+                name: crate::bounded::truncate_chars(&n.name, crate::bounded::MAX_NAME_CHARS),
+                ..n.clone()
+            })
+            .collect();
+        let disk_rows: Vec<DiskStat> = snap
+            .disks
+            .iter()
+            .take(1_024)
+            .map(|d| DiskStat {
+                name: crate::bounded::truncate_chars(&d.name, crate::bounded::MAX_NAME_CHARS),
+                ..d.clone()
+            })
+            .collect();
+        let bounded_snap = ResourceSnapshot {
+            net: net_rows,
+            disks: disk_rows,
+            net_source: snap.net_source,
+            disk_source: snap.disk_source,
+            net_reason: snap.net_reason.clone(),
+            disk_reason: snap.disk_reason.clone(),
+            cpu_pressure: snap.cpu_pressure,
+            mem_pressure: snap.mem_pressure,
+            io_pressure: snap.io_pressure,
+            available: snap.available,
+        };
+        let snap = &bounded_snap;
         // Rows present means the source worked, whatever a
         // hand-built snapshot claimed; no rows keeps its reason.
         self.net_source = if snap.net.is_empty() {
@@ -766,15 +835,23 @@ impl ResourceTracker {
         } else {
             CounterSource::Available
         };
-        self.net_reason = if self.net_source.is_available() {
+        self.net_reason = if net_truncated {
+            Some("interface list truncated at 1024 rows".into())
+        } else if self.net_source.is_available() {
             None
         } else {
-            snap.net_reason.clone()
+            snap.net_reason
+                .as_deref()
+                .map(|r| crate::bounded::truncate_chars(r, 512))
         };
-        self.disk_reason = if self.disk_source.is_available() {
+        self.disk_reason = if disk_truncated {
+            Some("disk list truncated at 1024 rows".into())
+        } else if self.disk_source.is_available() {
             None
         } else {
-            snap.disk_reason.clone()
+            snap.disk_reason
+                .as_deref()
+                .map(|r| crate::bounded::truncate_chars(r, 512))
         };
         self.available = self.net_source.is_available() || self.disk_source.is_available();
         self.net_rates = snap
@@ -984,19 +1061,19 @@ pub fn sort_disk_rates(rows: &mut [DiskRate]) {
     });
 }
 pub fn filter_net<'a>(rows: &'a [NetRate], q: &str) -> Vec<&'a NetRate> {
-    let q = q.trim().to_lowercase();
+    let q = crate::bounded::truncate_chars(q.trim(), 256).to_lowercase();
     rows.iter()
         .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q))
         .collect()
 }
 pub fn filter_disks<'a>(rows: &'a [DiskRate], q: &str) -> Vec<&'a DiskRate> {
-    let q = q.trim().to_lowercase();
+    let q = crate::bounded::truncate_chars(q.trim(), 256).to_lowercase();
     rows.iter()
         .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q))
         .collect()
 }
 
-fn human_scaled(v: f64, units: [&str; 5]) -> String {
+fn human_scaled<const N: usize>(v: f64, units: [&str; N]) -> String {
     let mut v = if v.is_finite() { v.max(0.0) } else { 0.0 };
     let mut i = 0;
     while v >= 1024.0 && i < units.len() - 1 {
@@ -1012,7 +1089,7 @@ fn human_scaled(v: f64, units: [&str; 5]) -> String {
 
 /// "1.2 MB/s" style rate; B/KB/MB/GB per second, 1024-based.
 pub fn human_rate(bps: f64) -> String {
-    human_scaled(bps, ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"])
+    human_scaled(bps, ["B/s", "KB/s", "MB/s", "GB/s", "TB/s", "PB/s", "EB/s"])
 }
 
 /// Display a possibly-unmeasured rate: measured values format
@@ -1028,10 +1105,17 @@ pub fn rate_label(bps: Option<f64>) -> String {
 pub fn group_by_name(rows: &[crate::ProcRow]) -> Vec<(String, usize, f32, u64)> {
     let mut map: HashMap<String, (usize, f32, u64)> = HashMap::new();
     for r in rows {
-        let e = map.entry(r.proc.name.clone()).or_default();
+        let e = map
+            .entry(crate::bounded::truncate_chars(
+                &r.proc.name,
+                crate::bounded::MAX_NAME_CHARS,
+            ))
+            .or_default();
         e.0 += 1;
-        e.1 += r.cpu_pct;
-        e.2 += r.proc.rss_kb;
+        if r.cpu_pct.is_finite() {
+            e.1 = (e.1 + r.cpu_pct.clamp(0.0, 100_000.0)).min(1_000_000.0);
+        }
+        e.2 = e.2.saturating_add(r.proc.rss_kb);
     }
     let mut out: Vec<_> = map
         .into_iter()
@@ -1059,6 +1143,34 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn leap5_ring_tracker_and_group_saturate_and_cap() {
+        let mut ring = RingBuffer::new(usize::MAX);
+        assert_eq!(ring.capacity(), 100_000);
+        ring.push(1e308);
+        ring.push(1e308);
+        assert!(ring.mean().is_finite());
+        // Malformed io value does not zero a parsed one.
+        let io = parse_proc_io("read_bytes: 10\nread_bytes: junk\nwrite_bytes: 5\n");
+        assert_eq!((io.read_bytes, io.write_bytes), (10, 5));
+        // Tracker caps injected rows and says so.
+        let snap = ResourceSnapshot {
+            net: (0..2000)
+                .map(|i| NetDev {
+                    name: format!("eth{i}"),
+                    ..Default::default()
+                })
+                .collect(),
+            net_source: CounterSource::Available,
+            available: true,
+            ..Default::default()
+        };
+        let mut tracker = ResourceTracker::new();
+        tracker.update(&snap, 1.0);
+        assert_eq!(tracker.net_rates.len(), 1024);
+        assert!(tracker.net_reason.as_deref().unwrap().contains("truncated"));
+    }
+
     #[test]
     fn net_dev_parses_and_skips_headers() {
         let v = parse_net_dev(NET);
