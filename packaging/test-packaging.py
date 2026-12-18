@@ -27,6 +27,9 @@ where:
   with a desynced crate version and an unaccounted crates/
   directory (static metadata pin only -- cargo build remains
   the compile authority);
+- brand/check-brand.py passes, and fails on a fixture whose
+  social-preview PNG is the wrong size for its filename/README
+  claim (asset honesty only -- uploads stay manual);
 - every repo path referenced by a workflow file (run scripts,
   path filters) exists / glob-matches, so a rename cannot
   silently break a CI trigger or step;
@@ -274,6 +277,46 @@ def test_checker(rows, tmp):
     proc = android_on_fixture()
     check(proc.returncode == 1 and "FRAME_ACK" in proc.stdout,
           "android lockstep check fails on drifted FRAME_ACK")
+    proc = run([sys.executable, "brand/check-brand.py"])
+    check(proc.returncode == 0,
+          f"brand asset check passes ({proc.stdout.strip()})")
+    brand_fixture = tmp / "brand-fixture"
+    shutil.copytree(ROOT / "brand", brand_fixture / "brand")
+    def brand_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "brand/check-brand.py"),
+                    "--root", str(brand_fixture)])
+    check(brand_on_fixture().returncode == 0,
+          "brand asset check passes on unmutated fixture")
+    # Wrong-size re-export: avatar bytes under the social-preview
+    # name must fail both the filename and README size claims.
+    shutil.copy(brand_fixture / "brand/social/avatar-800.png",
+                brand_fixture
+                / "brand/social/github-social-preview-1280x640.png")
+    proc = brand_on_fixture()
+    check(proc.returncode == 1
+          and "github-social-preview-1280x640" in proc.stdout,
+          "brand asset check fails on wrong-size social preview")
+    # Restore, then a non-numeric viewBox and a CSS external ref
+    # must be listed problems (exit 1), not a traceback / silent pass.
+    shutil.copy(ROOT / "brand/social/github-social-preview-1280x640.png",
+                brand_fixture
+                / "brand/social/github-social-preview-1280x640.png")
+    lockup = brand_fixture / "brand/logo/crabbyfiles-lockup-dark.svg"
+    orig = lockup.read_text()
+    lockup.write_text(orig.replace('viewBox="', 'viewBox="wide ', 1)
+                      .replace("</svg>",
+                               "<style>@import 'https://example.invalid/x.css';"
+                               "</style></svg>"))
+    proc = brand_on_fixture()
+    check(proc.returncode == 1
+          and "is not four numbers" in proc.stdout
+          and "external reference" in proc.stdout
+          and "Traceback" not in proc.stdout + proc.stderr,
+          "brand asset check lists bad viewBox + CSS external ref")
+    lockup.write_text(orig)
+    check(brand_on_fixture().returncode == 0,
+          "brand asset check passes again after fixture restore")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
 
@@ -694,7 +737,9 @@ def test_workflow_wiring():
                 # check-android.py pins the Android companion to
                 # nearby.rs + the JNI crate; all sides trigger.
                 "android/**", "crates/core/src/nearby.rs",
-                "crates/crabby-nearby-jni/**"]
+                "crates/crabby-nearby-jni/**",
+                # check-brand.py pins brand size/inventory claims.
+                "brand/**"]
     for path in required:
         check(f'"{path}"' in wf, f"packaging path filter covers {path}")
     check("validate-iss.py" in wf and
@@ -706,6 +751,8 @@ def test_workflow_wiring():
           "+ SHA256SUMS generator tests (not ISCC)")
     check("check-android.py" in wf,
           "packaging.yml Linux job runs android lockstep check")
+    check("check-brand.py" in wf,
+          "packaging.yml Linux job runs brand asset check")
     check("windows-installer:" in wf and "build-installer.ps1 -StubBinaries -SmokeTest" in wf,
           "packaging.yml runs ISCC stub compile + silent smoke on Windows")
     check("full_installer" in wf and "windows-installer-full:" in wf,

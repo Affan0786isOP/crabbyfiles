@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Pin the brand kit's factual claims to the assets on disk.
+
+brand/README.md and the asset filenames carry size claims that
+external surfaces depend on exactly: GitHub's social preview
+(1280x640), the website OG/Twitter card (1200x630), profile
+avatars (800x800), and the icon rasters (256/512/1024). A
+re-export at the wrong size would silently break those uploads,
+and nothing verified them. This checker (stdlib only, no image
+library) asserts:
+
+- every PNG under brand/ is a real PNG whose IHDR dimensions
+  match any size claim in its filename (-NNN = square NNN,
+  -WxH = exact);
+- the README social table's Size column matches the actual
+  dimensions of the file it names;
+- the README inventory tables and the files on disk agree
+  (backticked names in table rows only -- a prose mention does
+  not count -- including the `-512.png` / `.png` shorthand
+  rows, expand to real files; every asset on disk is listed;
+  a basename shared by two subdirectories is ambiguous and
+  must be listed by brand-relative path instead);
+- every SVG is well-formed XML with a numeric viewBox, carries
+  no <script> and no external references (href/src in either
+  quote style, CSS url(...) and @import, to http/https/file/
+  data), so the vector source stays self-contained;
+- each *lockup* PNG is exactly 2x its SVG viewBox, so the
+  raster and vector lockups cannot drift apart in aspect
+  (scoped to lockups: a future 1x raster/vector pair elsewhere
+  is not forced to 2x).
+
+What this cannot prove: that the artwork itself is unchanged or
+on-brand (colors/clear space are BRAND_GUIDELINES.md, human
+review), or that anyone uploaded the social preview/avatar --
+those uploads are manual and Roshan-gated; this only keeps the
+in-repo assets honest.
+
+Usage: check-brand.py [--root DIR]   (default: repo root)
+Exit 1 listing every problem found.
+"""
+import pathlib
+import re
+import struct
+import sys
+import xml.etree.ElementTree as ET
+
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+
+def png_dims(path):
+    data = path.read_bytes()[:33]
+    if len(data) < 33 or not data.startswith(PNG_SIG) \
+            or data[12:16] != b"IHDR":
+        return None
+    return struct.unpack(">II", data[16:24])
+
+
+def readme_inventory(readme):
+    """Expand backticked asset names in the README tables.
+
+    Rows use shorthands: `crabbyfiles-icon-256.png` / `-512.png`
+    and `crabbyfiles-lockup-dark.svg` / `.png`. A token starting
+    with '-' replaces the trailing -<segment> of the previous
+    full name; a token that is only an extension swaps the
+    previous name's extension.
+    """
+    names = []
+    prev = None
+    # Table rows only: a prose mention must not mask a missing
+    # inventory row.
+    rows = "\n".join(line for line in readme.splitlines()
+                      if line.lstrip().startswith("|"))
+    for tok in re.findall(r"`([^`]+)`", rows):
+        tok = tok.strip()
+        if re.fullmatch(r"-[\w.-]+\.(?:png|svg)", tok) and prev:
+            stem = re.sub(r"-[^-.]+(\.\w+)$", "", prev)
+            names.append(stem + tok)
+        elif re.fullmatch(r"[\w./-]+\.(?:png|svg)", tok):
+            names.append(tok)
+            prev = tok
+        elif re.fullmatch(r"\.(?:png|svg)", tok) and prev:
+            names.append(re.sub(r"\.\w+$", tok, prev))
+    return names
+
+
+def check(root):
+    problems = []
+    brand = root / "brand"
+    if not brand.is_dir():
+        return [f"{brand}: missing brand directory"]
+    assets = sorted(p for p in brand.rglob("*")
+                    if p.suffix in (".png", ".svg"))
+    if not assets:
+        problems.append("brand/: no png/svg assets found")
+
+    dims = {}
+    for p in assets:
+        rel = p.relative_to(root)
+        if p.suffix == ".png":
+            d = png_dims(p)
+            if d is None:
+                problems.append(f"{rel}: not a valid PNG (IHDR)")
+                continue
+            dims[p.relative_to(brand).as_posix()] = d
+            m = re.search(r"-(\d+)x(\d+)\.png$", p.name)
+            if m and d != (int(m.group(1)), int(m.group(2))):
+                problems.append(
+                    f"{rel}: filename claims {m.group(1)}x{m.group(2)}"
+                    f" but PNG is {d[0]}x{d[1]}")
+                continue
+            m = re.search(r"-(\d+)\.png$", p.name)
+            if m and d != (int(m.group(1)), int(m.group(1))):
+                problems.append(
+                    f"{rel}: filename claims {m.group(1)}x{m.group(1)}"
+                    f" but PNG is {d[0]}x{d[1]}")
+        else:
+            try:
+                tree = ET.parse(p)
+            except ET.ParseError as e:
+                problems.append(f"{rel}: SVG not well-formed: {e}")
+                continue
+            root_el = tree.getroot()
+            view_box = root_el.get("viewBox")
+            if not view_box:
+                problems.append(f"{rel}: SVG has no viewBox")
+            text = p.read_text(errors="replace")
+            if "<script" in text.lower():
+                problems.append(f"{rel}: SVG contains <script>")
+            refs = re.findall(
+                r"""(?:href|src)\s*=\s*["']([^"']+)["']""", text)
+            refs += re.findall(
+                r"""url\(\s*["']?([^"')]+)["']?\s*\)""", text)
+            refs += re.findall(
+                r"""@import\s+(?:url\()?\s*["']([^"']+)["']""", text)
+            for ref in refs:
+                if re.match(r"(?:https?|file|data):", ref.strip()):
+                    problems.append(
+                        f"{rel}: SVG external reference {ref!r}")
+            # Lockup raster must stay 2x the vector viewBox.
+            png = p.with_suffix(".png")
+            png_rel = png.relative_to(brand).as_posix()
+            if view_box:
+                parts = view_box.replace(",", " ").split()
+                try:
+                    if len(parts) != 4:
+                        raise ValueError("not four numbers")
+                    vw, vh = float(parts[2]), float(parts[3])
+                except ValueError:
+                    problems.append(
+                        f"{rel}: viewBox {view_box!r} is not four "
+                        f"numbers")
+                else:
+                    if "lockup" in p.stem and png_rel in dims and \
+                            dims[png_rel] != (2 * vw, 2 * vh):
+                        problems.append(
+                            f"{rel}: viewBox {vw:g}x{vh:g} but "
+                            f"{png.name} is {dims[png_rel][0]}x"
+                            f"{dims[png_rel][1]} (expected 2x)")
+
+    readme_path = brand / "README.md"
+    if not readme_path.is_file():
+        problems.append("brand/README.md: missing")
+        return problems
+    readme = readme_path.read_text()
+    listed = readme_inventory(readme)
+    on_disk = {p.relative_to(brand).as_posix() for p in assets}
+    by_base = {}
+    for rel in on_disk:
+        by_base.setdefault(pathlib.PurePosixPath(rel).name,
+                           []).append(rel)
+    resolved = set()
+    for name in listed:
+        if name in on_disk:
+            resolved.add(name)
+        elif len(by_base.get(name, [])) == 1:
+            resolved.add(by_base[name][0])
+        elif by_base.get(name):
+            problems.append(
+                f"brand/README.md: {name} is ambiguous "
+                f"({', '.join(sorted(by_base[name]))}); list the "
+                f"brand-relative path")
+        else:
+            problems.append(
+                f"brand/README.md: lists {name} but it is not on disk")
+    for rel in sorted(on_disk - resolved):
+        problems.append(
+            f"brand/README.md: {rel} on disk but not listed")
+    # Social table Size column: | `file.png` | WxH | ... |
+    for name, w, h in re.findall(
+            r"\|\s*`([\w./-]+\.png)`\s*\|\s*(\d+)[x×](\d+)\s*\|",
+            readme):
+        rel = name if name in dims else \
+            (by_base[name][0] if len(by_base.get(name, [])) == 1
+             else None)
+        if rel in dims and dims[rel] != (int(w), int(h)):
+            problems.append(
+                f"brand/README.md: {name} size claim {w}x{h} but PNG"
+                f" is {dims[rel][0]}x{dims[rel][1]}")
+    return problems
+
+
+def main(argv):
+    root = pathlib.Path(__file__).resolve().parent.parent
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--root" and i + 1 < len(argv):
+            root = pathlib.Path(argv[i + 1])
+            i += 2
+        else:
+            print(f"check-brand: unknown or incomplete argument "
+                  f"{argv[i]!r} (usage: check-brand.py [--root DIR])")
+            return 2
+    problems = check(root)
+    if problems:
+        print("check-brand: FAIL")
+        for p in problems:
+            print(f"  - {p}")
+        return 1
+    n = len(list((root / "brand").rglob("*.png"))) \
+        + len(list((root / "brand").rglob("*.svg")))
+    print(f"check-brand: OK ({n} assets, size/inventory claims exact)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
