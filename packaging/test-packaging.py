@@ -2850,6 +2850,60 @@ def test_checker_strict_args(tmp):
           "make-icon default guard refuses symlinked assets/")
 
 
+def _session_services_unit_problems(text):
+    """Pin the packaged session-services user unit.
+
+    The packaged default must stay --dry-run: Balanced idle
+    defaults are nonzero and the activity seam may not be
+    touched by anything yet, so a unit that silently enabled
+    real blank/lock/suspend would be a safety regression."""
+    problems = []
+    exec_lines = [line for line in text.splitlines()
+                  if line.startswith("ExecStart=")]
+    if len(exec_lines) != 1:
+        problems.append(f"expected one ExecStart, got {len(exec_lines)}")
+    else:
+        argv = exec_lines[0].removeprefix("ExecStart=").split()
+        if not argv or not argv[0].endswith("/crabby-shell"):
+            problems.append("ExecStart does not run crabby-shell")
+        if "session-services" not in argv:
+            problems.append("ExecStart missing session-services")
+        if "--dry-run" not in argv:
+            problems.append("packaged unit must default to --dry-run")
+        seam = "%t/crabby-session/activity.seam"
+        if "--activity-file" not in argv or seam not in argv:
+            problems.append("ExecStart missing activity seam path")
+    for needle in ("RuntimeDirectory=crabby-session",
+                   "RuntimeDirectoryMode=0700",
+                   "NoNewPrivileges=true",
+                   "ProtectSystem=strict",
+                   "WantedBy=graphical-session.target"):
+        if needle not in text:
+            problems.append(f"unit missing {needle}")
+    return problems
+
+
+def test_session_services_unit(tmp):
+    """Session-services packaged unit pins + mutation fixture.
+
+    Fixture evidence only -- no systemd user session run."""
+    unit = (ROOT / "packaging/linux/systemd"
+            / "crabby-session-services.service")
+    check(unit.is_file(), "session-services unit is packaged")
+    if not unit.is_file():
+        return
+    text = unit.read_text()
+    problems = _session_services_unit_problems(text)
+    check(not problems,
+          f"session-services unit pins hold ({problems})")
+    mutated = text.replace(" --dry-run", "")
+    check(_session_services_unit_problems(mutated),
+          "dropping --dry-run from the unit is caught")
+    mutated = text.replace("activity.seam", "other.seam")
+    check(_session_services_unit_problems(mutated),
+          "desyncing the activity seam path is caught")
+
+
 def main():
     if len(sys.argv) != 1:
         print("usage: test-packaging.py (no arguments; a typoed "
@@ -2888,6 +2942,7 @@ def main():
         test_portable_zips(rows, tmp)
         test_release_dry_run()
         test_guest_agent(tmp)
+        test_session_services_unit(tmp)
         test_release_gate()
     if FAILURES:
         print(f"\ntest-packaging: {len(FAILURES)} FAILURE(S)")
