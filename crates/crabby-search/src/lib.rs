@@ -34,10 +34,12 @@ pub mod model;
 pub mod overlay;
 pub use crabby_suite_ui::png;
 pub mod providers;
+pub mod smart_folder;
 
 pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,
     FederationView, ForgetPlanView, IndexMaintenanceView, ResultView, RootPlanView,
+    SmartFolderMatchView, SmartFolderView,
 };
 pub use explain::{
     explain_query, facet_counts, group_results, page_results, suggest_corrections,
@@ -76,6 +78,11 @@ pub use png::{encode_png_argb, encode_png_rgba};
 pub use providers::{
     demo_providers, live_providers, live_providers_indexed, live_providers_indexed_with_clipboard,
     live_providers_with_clipboard, ClipboardProvider, FilesProvider,
+};
+pub use smart_folder::{
+    evaluate_smart_folder, preset_smart_folders, smart_folder_from_text, smart_folder_to_text,
+    validate_smart_folder, Criterion, FileEntry, FileKind, MatchMode, SmartFolder,
+    SmartFolderResult, SmartMatch, SmartSort,
 };
 
 /// Wall-clock Unix seconds.

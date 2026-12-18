@@ -1,0 +1,1145 @@
+//! Leap-14: smart-folder rule planner/evaluator (search side).
+//!
+//! Distinct from the neighbours, deliberately:
+//! - `file_search::SavedSearchStore` persists a name + query
+//!   STRING and run counts. It has no structured criteria, no
+//!   match explanation, and evaluating it means running the
+//!   operator query language against the index.
+//! - `explain` explains a query string; `federation` ranks
+//!   candidates across sources; `index_maintenance` decides
+//!   what enters the index. None of them answer "which of
+//!   these files belong in the 'Large PDFs from this month'
+//!   folder, and why?".
+//! - This module is that structured rule layer: a smart
+//!   folder is a bounded list of typed criteria (kind,
+//!   extension, size, dates, path, tags, hidden, name,
+//!   content excerpt) combined with all/any, evaluated purely
+//!   over caller-supplied file entries, with a per-match
+//!   explanation naming the criteria that matched.
+//!
+//! What it decides, purely and deterministically:
+//! - Validation of a folder definition (all problems at
+//!   once): empty/oversized name, no criteria, too many
+//!   criteria, empty/invalid criterion values, contradictory
+//!   size bounds, out-of-range limit. An invalid folder
+//!   evaluates to NO matches (fail-closed) with errors
+//!   reported — a broken rule must never silently widen into
+//!   "match everything".
+//! - Evaluation over at most `MAX_ENTRIES` caller-supplied
+//!   entries: invalid entries (control characters, oversized
+//!   fields) are skipped and counted, future-dated entries
+//!   never satisfy "within N days" (clock-skew/hostile
+//!   timestamps fail closed), results are sorted
+//!   deterministically and capped with the pre-cap total
+//!   reported honestly.
+//! - Preset folders (recent documents, large files, images
+//!   this month, PDFs, screenshots) that all pass validation,
+//!   and a bounded, strict text export/import of a folder
+//!   definition so it can be saved/shared like a saved
+//!   search without inventing a file format per surface.
+//!
+//! Honest planner only: nothing here walks a filesystem,
+//! opens the index, reads file contents (content matching is
+//! over a caller-supplied excerpt only), moves files, or
+//! creates a real directory. A smart folder is a view; the
+//! host renders it and the integrator wires it to Explorer.
+//! No telemetry; entry names/paths are caller-supplied and
+//! echoed only for matches, truncated.
+
+use std::collections::BTreeMap;
+
+pub const MAX_ENTRIES: usize = 16_384;
+pub const MAX_CRITERIA: usize = 32;
+pub const MAX_NAME_CHARS: usize = 80;
+pub const MAX_DESCRIPTION_CHARS: usize = 280;
+pub const MAX_VALUE_CHARS: usize = 256;
+pub const MAX_EXTENSIONS: usize = 32;
+pub const MAX_KINDS: usize = 16;
+pub const MAX_TAGS_PER_ENTRY: usize = 32;
+pub const MAX_PATH_CHARS: usize = 1_024;
+pub const MAX_EXCERPT_CHARS: usize = 4_096;
+pub const MAX_LIMIT: usize = 500;
+pub const DEFAULT_LIMIT: usize = 100;
+pub const MAX_WITHIN_DAYS: u32 = 3_650;
+/// Timestamps further than this into the future are untrusted.
+pub const MAX_FUTURE_SKEW_SECS: i64 = 300;
+pub const EXPORT_HEADER: &str = "crabby-smart-folder\t1";
+const MAX_IMPORT_BYTES: usize = 64 * 1024;
+const DAY_SECS: i64 = 86_400;
+
+// ------------------------------------------------------------------ types
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileKind {
+    Document,
+    Image,
+    Video,
+    Audio,
+    Archive,
+    Code,
+    Spreadsheet,
+    Presentation,
+    Pdf,
+    Folder,
+    Other,
+}
+
+impl FileKind {
+    pub const ALL: [FileKind; 11] = [
+        FileKind::Document,
+        FileKind::Image,
+        FileKind::Video,
+        FileKind::Audio,
+        FileKind::Archive,
+        FileKind::Code,
+        FileKind::Spreadsheet,
+        FileKind::Presentation,
+        FileKind::Pdf,
+        FileKind::Folder,
+        FileKind::Other,
+    ];
+    pub fn id(self) -> &'static str {
+        match self {
+            FileKind::Document => "document",
+            FileKind::Image => "image",
+            FileKind::Video => "video",
+            FileKind::Audio => "audio",
+            FileKind::Archive => "archive",
+            FileKind::Code => "code",
+            FileKind::Spreadsheet => "spreadsheet",
+            FileKind::Presentation => "presentation",
+            FileKind::Pdf => "pdf",
+            FileKind::Folder => "folder",
+            FileKind::Other => "other",
+        }
+    }
+    pub fn from_id(id: &str) -> Option<Self> {
+        FileKind::ALL.iter().copied().find(|k| k.id() == id)
+    }
+    /// Classify by extension (lowercase, no dot). Unknown or
+    /// missing extensions are `Other`, never guessed further.
+    pub fn from_extension(ext: &str) -> FileKind {
+        match ext
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "pdf" => FileKind::Pdf,
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tiff" => {
+                FileKind::Image
+            }
+            "mp4" | "mkv" | "mov" | "avi" | "webm" => FileKind::Video,
+            "mp3" | "wav" | "flac" | "ogg" | "m4a" => FileKind::Audio,
+            "zip" | "tar" | "gz" | "xz" | "7z" | "rar" => FileKind::Archive,
+            "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "java" | "go" | "sh" | "html"
+            | "css" | "json" | "toml" => FileKind::Code,
+            "xls" | "xlsx" | "csv" | "ods" => FileKind::Spreadsheet,
+            "ppt" | "pptx" | "odp" => FileKind::Presentation,
+            "doc" | "docx" | "txt" | "md" | "rtf" | "odt" => FileKind::Document,
+            _ => FileKind::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchMode {
+    All,
+    Any,
+}
+
+impl MatchMode {
+    pub fn id(self) -> &'static str {
+        match self {
+            MatchMode::All => "all",
+            MatchMode::Any => "any",
+        }
+    }
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "all" => Some(MatchMode::All),
+            "any" => Some(MatchMode::Any),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmartSort {
+    ModifiedDesc,
+    CreatedDesc,
+    SizeDesc,
+    NameAsc,
+}
+
+impl SmartSort {
+    pub fn id(self) -> &'static str {
+        match self {
+            SmartSort::ModifiedDesc => "modified-desc",
+            SmartSort::CreatedDesc => "created-desc",
+            SmartSort::SizeDesc => "size-desc",
+            SmartSort::NameAsc => "name-asc",
+        }
+    }
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "modified-desc" => Some(SmartSort::ModifiedDesc),
+            "created-desc" => Some(SmartSort::CreatedDesc),
+            "size-desc" => Some(SmartSort::SizeDesc),
+            "name-asc" => Some(SmartSort::NameAsc),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Criterion {
+    NameContains(String),
+    NameStartsWith(String),
+    ExtensionIn(Vec<String>),
+    KindIn(Vec<FileKind>),
+    SizeAtLeast(u64),
+    SizeAtMost(u64),
+    ModifiedWithinDays(u32),
+    ModifiedBefore(i64),
+    CreatedWithinDays(u32),
+    PathContains(String),
+    /// Path is under this prefix (segment-aware: `/a/b` does
+    /// not match `/a/bc`).
+    PathUnder(String),
+    Tag(String),
+    Hidden(bool),
+    /// Over the caller-supplied excerpt only.
+    ContentContains(String),
+}
+
+impl Criterion {
+    /// Short human label for match explanations / rule chips.
+    pub fn label(&self) -> String {
+        match self {
+            Criterion::NameContains(v) => format!("name contains {v:?}"),
+            Criterion::NameStartsWith(v) => format!("name starts with {v:?}"),
+            Criterion::ExtensionIn(v) => format!("extension in [{}]", v.join(", ")),
+            Criterion::KindIn(v) => format!(
+                "kind in [{}]",
+                v.iter().map(|k| k.id()).collect::<Vec<_>>().join(", ")
+            ),
+            Criterion::SizeAtLeast(n) => format!("size at least {n} bytes"),
+            Criterion::SizeAtMost(n) => format!("size at most {n} bytes"),
+            Criterion::ModifiedWithinDays(d) => format!("modified within {d} day(s)"),
+            Criterion::ModifiedBefore(t) => format!("modified before {t}"),
+            Criterion::CreatedWithinDays(d) => format!("created within {d} day(s)"),
+            Criterion::PathContains(v) => format!("path contains {v:?}"),
+            Criterion::PathUnder(v) => format!("under {v:?}"),
+            Criterion::Tag(v) => format!("tagged {v:?}"),
+            Criterion::Hidden(true) => "hidden".to_string(),
+            Criterion::Hidden(false) => "not hidden".to_string(),
+            Criterion::ContentContains(v) => format!("content contains {v:?}"),
+        }
+    }
+    fn kind_id(&self) -> &'static str {
+        match self {
+            Criterion::NameContains(_) => "name-contains",
+            Criterion::NameStartsWith(_) => "name-starts-with",
+            Criterion::ExtensionIn(_) => "extension-in",
+            Criterion::KindIn(_) => "kind-in",
+            Criterion::SizeAtLeast(_) => "size-at-least",
+            Criterion::SizeAtMost(_) => "size-at-most",
+            Criterion::ModifiedWithinDays(_) => "modified-within-days",
+            Criterion::ModifiedBefore(_) => "modified-before",
+            Criterion::CreatedWithinDays(_) => "created-within-days",
+            Criterion::PathContains(_) => "path-contains",
+            Criterion::PathUnder(_) => "path-under",
+            Criterion::Tag(_) => "tag",
+            Criterion::Hidden(_) => "hidden",
+            Criterion::ContentContains(_) => "content-contains",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmartFolder {
+    pub name: String,
+    pub description: String,
+    pub match_mode: MatchMode,
+    pub criteria: Vec<Criterion>,
+    pub sort: SmartSort,
+    pub limit: usize,
+}
+
+impl SmartFolder {
+    pub fn new(name: &str, criteria: Vec<Criterion>) -> Self {
+        Self {
+            name: name.to_string(),
+            description: String::new(),
+            match_mode: MatchMode::All,
+            criteria,
+            sort: SmartSort::ModifiedDesc,
+            limit: DEFAULT_LIMIT,
+        }
+    }
+}
+
+/// One caller-supplied file entry. No filesystem access here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEntry {
+    pub path: String,
+    pub name: String,
+    pub kind: FileKind,
+    pub size_bytes: u64,
+    pub modified_unix: i64,
+    pub created_unix: Option<i64>,
+    pub tags: Vec<String>,
+    pub hidden: bool,
+    pub content_excerpt: Option<String>,
+}
+
+impl FileEntry {
+    pub fn new(path: &str, size_bytes: u64, modified_unix: i64) -> Self {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
+        let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        Self {
+            kind: FileKind::from_extension(ext),
+            hidden: name.starts_with('.'),
+            path: path.to_string(),
+            name,
+            size_bytes,
+            modified_unix,
+            created_unix: None,
+            tags: Vec::new(),
+            content_excerpt: None,
+        }
+    }
+    pub fn extension(&self) -> String {
+        self.name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmartMatch {
+    pub path: String,
+    pub name: String,
+    pub kind: FileKind,
+    pub size_bytes: u64,
+    pub modified_unix: i64,
+    /// Labels of the criteria this entry satisfied (all of
+    /// them in `All` mode; the satisfied subset in `Any`).
+    pub matched: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SmartFolderResult {
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub matches: Vec<SmartMatch>,
+    /// Matches before the limit cap.
+    pub matched_total: usize,
+    pub scanned: usize,
+    /// Entries beyond `MAX_ENTRIES`, not evaluated.
+    pub truncated_entries: usize,
+    /// Entries skipped as invalid (control chars / oversized).
+    pub invalid_entries: usize,
+    /// (kind id, count) over matched_total, sorted by count
+    /// desc then kind id.
+    pub counts_by_kind: Vec<(String, usize)>,
+    pub total_size_bytes: u64,
+}
+
+impl SmartFolderResult {
+    pub fn summary(&self, folder_name: &str) -> String {
+        if !self.valid {
+            return format!(
+                "smart folder {folder_name:?} is invalid ({} error(s)); no matches",
+                self.errors.len()
+            );
+        }
+        format!(
+            "smart folder {folder_name:?}: {} match(es) of {} scanned{}",
+            self.matched_total,
+            self.scanned,
+            if self.matches.len() < self.matched_total {
+                format!(" (showing {})", self.matches.len())
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
+// ------------------------------------------------------------------ validation
+
+fn bad_text(v: &str, max: usize) -> bool {
+    v.trim().is_empty() || v.chars().count() > max || v.chars().any(|c| c.is_control())
+}
+
+fn valid_extension(ext: &str) -> bool {
+    let e = ext.trim().trim_start_matches('.');
+    !e.is_empty() && e.chars().count() <= 16 && e.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// All definition problems at once. Empty = valid.
+pub fn validate_smart_folder(folder: &SmartFolder) -> Vec<String> {
+    let mut errors = Vec::new();
+    if bad_text(&folder.name, MAX_NAME_CHARS) {
+        errors.push(format!(
+            "name is empty, too long (max {MAX_NAME_CHARS}), or contains control characters"
+        ));
+    }
+    if folder.description.chars().count() > MAX_DESCRIPTION_CHARS
+        || folder.description.chars().any(|c| c.is_control())
+    {
+        errors.push("description is too long or contains control characters".into());
+    }
+    if folder.criteria.is_empty() {
+        errors.push("a smart folder needs at least one criterion".into());
+    }
+    if folder.criteria.len() > MAX_CRITERIA {
+        errors.push(format!(
+            "too many criteria: {} (max {MAX_CRITERIA})",
+            folder.criteria.len()
+        ));
+    }
+    if folder.limit == 0 || folder.limit > MAX_LIMIT {
+        errors.push(format!(
+            "limit {} is out of range 1..={MAX_LIMIT}",
+            folder.limit
+        ));
+    }
+    let mut size_min: Option<u64> = None;
+    let mut size_max: Option<u64> = None;
+    let mut seen: Vec<String> = Vec::new();
+    for c in &folder.criteria {
+        let label = c.label();
+        if seen.contains(&label) {
+            errors.push(format!("duplicate criterion: {label}"));
+        } else {
+            seen.push(label);
+        }
+        match c {
+            Criterion::NameContains(v)
+            | Criterion::NameStartsWith(v)
+            | Criterion::PathContains(v)
+            | Criterion::PathUnder(v)
+            | Criterion::Tag(v)
+            | Criterion::ContentContains(v) => {
+                if bad_text(v, MAX_VALUE_CHARS) {
+                    errors.push(format!(
+                        "{} value is empty, too long, or contains control characters",
+                        c.kind_id()
+                    ));
+                }
+            }
+            Criterion::ExtensionIn(exts) => {
+                if exts.is_empty() || exts.len() > MAX_EXTENSIONS {
+                    errors.push(format!(
+                        "extension-in needs 1..={MAX_EXTENSIONS} extensions"
+                    ));
+                }
+                for e in exts {
+                    if !valid_extension(e) {
+                        errors.push(format!("invalid extension {e:?}"));
+                    }
+                }
+            }
+            Criterion::KindIn(kinds) => {
+                if kinds.is_empty() || kinds.len() > MAX_KINDS {
+                    errors.push(format!("kind-in needs 1..={MAX_KINDS} kinds"));
+                }
+            }
+            Criterion::SizeAtLeast(n) => {
+                size_min = Some(size_min.map_or(*n, |m: u64| m.max(*n)));
+            }
+            Criterion::SizeAtMost(n) => {
+                size_max = Some(size_max.map_or(*n, |m: u64| m.min(*n)));
+            }
+            Criterion::ModifiedWithinDays(d) | Criterion::CreatedWithinDays(d) => {
+                if *d == 0 || *d > MAX_WITHIN_DAYS {
+                    errors.push(format!(
+                        "{} days {d} is out of range 1..={MAX_WITHIN_DAYS}",
+                        c.kind_id()
+                    ));
+                }
+            }
+            Criterion::ModifiedBefore(_) | Criterion::Hidden(_) => {}
+        }
+    }
+    if let (Some(lo), Some(hi)) = (size_min, size_max) {
+        if lo > hi {
+            errors.push(format!(
+                "contradictory size bounds: at least {lo} but at most {hi}"
+            ));
+        }
+    }
+    errors
+}
+
+// ------------------------------------------------------------------ evaluation
+
+fn entry_is_valid(e: &FileEntry) -> bool {
+    !e.path.trim().is_empty()
+        && e.path.chars().count() <= MAX_PATH_CHARS
+        && !e.path.chars().any(|c| c.is_control())
+        && !e.name.trim().is_empty()
+        && e.name.chars().count() <= MAX_PATH_CHARS
+        && !e.name.chars().any(|c| c.is_control())
+        && e.tags.len() <= MAX_TAGS_PER_ENTRY
+        && e.content_excerpt
+            .as_ref()
+            .is_none_or(|x| x.chars().count() <= MAX_EXCERPT_CHARS)
+}
+
+fn within_days(ts: i64, days: u32, now: i64) -> bool {
+    // Future beyond skew never counts as "recent".
+    ts <= now.saturating_add(MAX_FUTURE_SKEW_SECS)
+        && ts >= now.saturating_sub(i64::from(days).saturating_mul(DAY_SECS))
+}
+
+fn path_under(path: &str, prefix: &str) -> bool {
+    let norm = |s: &str| s.replace('\\', "/");
+    let (path, prefix) = (norm(path), norm(prefix));
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return false;
+    }
+    let path_l = path.to_ascii_lowercase();
+    let prefix_l = prefix.to_ascii_lowercase();
+    path_l == prefix_l
+        || path_l
+            .strip_prefix(&prefix_l)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn criterion_matches(c: &Criterion, e: &FileEntry, now: i64) -> bool {
+    match c {
+        Criterion::NameContains(v) => e
+            .name
+            .to_ascii_lowercase()
+            .contains(&v.trim().to_ascii_lowercase()),
+        Criterion::NameStartsWith(v) => e
+            .name
+            .to_ascii_lowercase()
+            .starts_with(&v.trim().to_ascii_lowercase()),
+        Criterion::ExtensionIn(exts) => {
+            let ext = e.extension();
+            !ext.is_empty()
+                && exts
+                    .iter()
+                    .any(|x| x.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext))
+        }
+        Criterion::KindIn(kinds) => kinds.contains(&e.kind),
+        Criterion::SizeAtLeast(n) => e.size_bytes >= *n,
+        Criterion::SizeAtMost(n) => e.size_bytes <= *n,
+        Criterion::ModifiedWithinDays(d) => within_days(e.modified_unix, *d, now),
+        Criterion::ModifiedBefore(t) => e.modified_unix < *t,
+        Criterion::CreatedWithinDays(d) => {
+            e.created_unix.is_some_and(|ts| within_days(ts, *d, now))
+        }
+        Criterion::PathContains(v) => e
+            .path
+            .to_ascii_lowercase()
+            .contains(&v.trim().to_ascii_lowercase()),
+        Criterion::PathUnder(v) => path_under(&e.path, v.trim()),
+        Criterion::Tag(v) => e
+            .tags
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(v.trim())),
+        Criterion::Hidden(want) => e.hidden == *want,
+        Criterion::ContentContains(v) => e.content_excerpt.as_ref().is_some_and(|x| {
+            x.to_ascii_lowercase()
+                .contains(&v.trim().to_ascii_lowercase())
+        }),
+    }
+}
+
+/// Evaluate a folder over caller-supplied entries. Invalid
+/// folder => no matches (fail-closed). Deterministic order:
+/// the folder's sort, ties broken by path.
+pub fn evaluate_smart_folder(
+    folder: &SmartFolder,
+    entries: &[FileEntry],
+    now: i64,
+) -> SmartFolderResult {
+    let errors = validate_smart_folder(folder);
+    let truncated_entries = entries.len().saturating_sub(MAX_ENTRIES);
+    let entries = &entries[..entries.len().min(MAX_ENTRIES)];
+    let mut result = SmartFolderResult {
+        valid: errors.is_empty(),
+        errors,
+        scanned: entries.len(),
+        truncated_entries,
+        ..SmartFolderResult::default()
+    };
+    if !result.valid {
+        return result;
+    }
+    let mut matched: Vec<(&FileEntry, Vec<String>)> = Vec::new();
+    for e in entries {
+        if !entry_is_valid(e) {
+            result.invalid_entries += 1;
+            continue;
+        }
+        let labels: Vec<String> = folder
+            .criteria
+            .iter()
+            .filter(|c| criterion_matches(c, e, now))
+            .map(|c| c.label())
+            .collect();
+        let ok = match folder.match_mode {
+            MatchMode::All => labels.len() == folder.criteria.len(),
+            MatchMode::Any => !labels.is_empty(),
+        };
+        if ok {
+            matched.push((e, labels));
+        }
+    }
+    result.matched_total = matched.len();
+    let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for (e, _) in &matched {
+        *by_kind.entry(e.kind.id()).or_insert(0) += 1;
+        result.total_size_bytes = result.total_size_bytes.saturating_add(e.size_bytes);
+    }
+    let mut counts: Vec<(String, usize)> = by_kind
+        .into_iter()
+        .map(|(k, n)| (k.to_string(), n))
+        .collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    result.counts_by_kind = counts;
+
+    matched.sort_by(|(a, _), (b, _)| {
+        let primary = match folder.sort {
+            SmartSort::ModifiedDesc => b.modified_unix.cmp(&a.modified_unix),
+            SmartSort::CreatedDesc => b
+                .created_unix
+                .unwrap_or(i64::MIN)
+                .cmp(&a.created_unix.unwrap_or(i64::MIN)),
+            SmartSort::SizeDesc => b.size_bytes.cmp(&a.size_bytes),
+            SmartSort::NameAsc => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase()),
+        };
+        primary.then_with(|| a.path.cmp(&b.path))
+    });
+    result.matches = matched
+        .into_iter()
+        .take(folder.limit)
+        .map(|(e, labels)| SmartMatch {
+            path: e.path.chars().take(MAX_PATH_CHARS).collect(),
+            name: e.name.chars().take(MAX_NAME_CHARS * 4).collect(),
+            kind: e.kind,
+            size_bytes: e.size_bytes,
+            modified_unix: e.modified_unix,
+            matched: labels,
+        })
+        .collect();
+    result
+}
+
+// ------------------------------------------------------------------ presets
+
+/// Built-in folders. Every preset passes validation (tested);
+/// the host may let the user copy and edit them.
+pub fn preset_smart_folders() -> Vec<SmartFolder> {
+    let mb = 1024 * 1024;
+    let mut recent_docs = SmartFolder::new(
+        "Recent documents",
+        vec![
+            Criterion::KindIn(vec![
+                FileKind::Document,
+                FileKind::Pdf,
+                FileKind::Spreadsheet,
+                FileKind::Presentation,
+            ]),
+            Criterion::ModifiedWithinDays(7),
+            Criterion::Hidden(false),
+        ],
+    );
+    recent_docs.description = "Documents changed in the last 7 days".into();
+    let mut large = SmartFolder::new(
+        "Large files",
+        vec![Criterion::SizeAtLeast(100 * mb), Criterion::Hidden(false)],
+    );
+    large.description = "Files of 100 MB or more".into();
+    large.sort = SmartSort::SizeDesc;
+    let mut images = SmartFolder::new(
+        "Images this month",
+        vec![
+            Criterion::KindIn(vec![FileKind::Image]),
+            Criterion::ModifiedWithinDays(30),
+        ],
+    );
+    images.description = "Images changed in the last 30 days".into();
+    let mut pdfs = SmartFolder::new("PDFs", vec![Criterion::ExtensionIn(vec!["pdf".into()])]);
+    pdfs.description = "Every PDF, newest first".into();
+    let mut screenshots = SmartFolder::new(
+        "Screenshots",
+        vec![
+            Criterion::KindIn(vec![FileKind::Image]),
+            Criterion::NameStartsWith("Screenshot".into()),
+        ],
+    );
+    screenshots.description = "Images whose name starts with Screenshot".into();
+    vec![recent_docs, large, images, pdfs, screenshots]
+}
+
+// ------------------------------------------------------------------ text export/import
+
+fn escape(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+}
+
+fn unescape(v: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                't' => out.push('\t'),
+                'n' => out.push('\n'),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// Bounded line format v1 (tab-separated, escaped values).
+pub fn smart_folder_to_text(folder: &SmartFolder) -> String {
+    let mut out = format!(
+        "{EXPORT_HEADER}\nname\t{}\ndescription\t{}\nmatch\t{}\nsort\t{}\nlimit\t{}\n",
+        escape(folder.name.trim()),
+        escape(folder.description.trim()),
+        folder.match_mode.id(),
+        folder.sort.id(),
+        folder.limit
+    );
+    for c in &folder.criteria {
+        let value = match c {
+            Criterion::NameContains(v)
+            | Criterion::NameStartsWith(v)
+            | Criterion::PathContains(v)
+            | Criterion::PathUnder(v)
+            | Criterion::Tag(v)
+            | Criterion::ContentContains(v) => escape(v),
+            Criterion::ExtensionIn(v) => v
+                .iter()
+                .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join(","),
+            Criterion::KindIn(v) => v.iter().map(|k| k.id()).collect::<Vec<_>>().join(","),
+            Criterion::SizeAtLeast(n) | Criterion::SizeAtMost(n) => n.to_string(),
+            Criterion::ModifiedWithinDays(d) | Criterion::CreatedWithinDays(d) => d.to_string(),
+            Criterion::ModifiedBefore(t) => t.to_string(),
+            Criterion::Hidden(b) => b.to_string(),
+        };
+        out.push_str(&format!("criterion\t{}\t{}\n", c.kind_id(), value));
+    }
+    out
+}
+
+/// Strict import: unknown keys/criteria, bad numbers, a wrong
+/// header, or an invalid resulting folder are errors, never
+/// silently dropped or repaired.
+pub fn smart_folder_from_text(text: &str) -> Result<SmartFolder, String> {
+    if text.len() > MAX_IMPORT_BYTES {
+        return Err(format!("import exceeds {MAX_IMPORT_BYTES} bytes"));
+    }
+    let mut lines = text.lines();
+    if lines.next() != Some(EXPORT_HEADER) {
+        return Err("not a crabby-smart-folder v1 export".into());
+    }
+    let (mut name, mut description) = (None, String::new());
+    let (mut mode, mut sort, mut limit) = (MatchMode::All, SmartSort::ModifiedDesc, DEFAULT_LIMIT);
+    let mut criteria = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        match parts.as_slice() {
+            ["name", v] => {
+                if name.is_some() {
+                    return Err("duplicate name".into());
+                }
+                name = Some(unescape(v).ok_or("bad escape in name")?);
+            }
+            ["description", v] => {
+                description = unescape(v).ok_or("bad escape in description")?;
+            }
+            ["match", v] => {
+                mode = MatchMode::from_id(v).ok_or_else(|| format!("unknown match mode {v:?}"))?;
+            }
+            ["sort", v] => {
+                sort = SmartSort::from_id(v).ok_or_else(|| format!("unknown sort {v:?}"))?;
+            }
+            ["limit", v] => {
+                limit = v.parse().map_err(|_| format!("bad limit {v:?}"))?;
+            }
+            ["criterion", kind, v] => {
+                if criteria.len() >= MAX_CRITERIA {
+                    return Err(format!("too many criteria (max {MAX_CRITERIA})"));
+                }
+                let text_val = |v: &str| unescape(v).ok_or("bad escape in criterion");
+                let c = match *kind {
+                    "name-contains" => Criterion::NameContains(text_val(v)?),
+                    "name-starts-with" => Criterion::NameStartsWith(text_val(v)?),
+                    "path-contains" => Criterion::PathContains(text_val(v)?),
+                    "path-under" => Criterion::PathUnder(text_val(v)?),
+                    "tag" => Criterion::Tag(text_val(v)?),
+                    "content-contains" => Criterion::ContentContains(text_val(v)?),
+                    "extension-in" => {
+                        Criterion::ExtensionIn(v.split(',').map(|e| e.trim().to_string()).collect())
+                    }
+                    "kind-in" => {
+                        let mut kinds = Vec::new();
+                        for id in v.split(',') {
+                            kinds.push(
+                                FileKind::from_id(id.trim())
+                                    .ok_or_else(|| format!("unknown kind {id:?}"))?,
+                            );
+                        }
+                        Criterion::KindIn(kinds)
+                    }
+                    "size-at-least" => {
+                        Criterion::SizeAtLeast(v.parse().map_err(|_| format!("bad size {v:?}"))?)
+                    }
+                    "size-at-most" => {
+                        Criterion::SizeAtMost(v.parse().map_err(|_| format!("bad size {v:?}"))?)
+                    }
+                    "modified-within-days" => Criterion::ModifiedWithinDays(
+                        v.parse().map_err(|_| format!("bad days {v:?}"))?,
+                    ),
+                    "created-within-days" => Criterion::CreatedWithinDays(
+                        v.parse().map_err(|_| format!("bad days {v:?}"))?,
+                    ),
+                    "modified-before" => Criterion::ModifiedBefore(
+                        v.parse().map_err(|_| format!("bad timestamp {v:?}"))?,
+                    ),
+                    "hidden" => {
+                        Criterion::Hidden(v.parse().map_err(|_| format!("bad boolean {v:?}"))?)
+                    }
+                    other => return Err(format!("unknown criterion {other:?}")),
+                };
+                criteria.push(c);
+            }
+            _ => return Err(format!("unrecognised line: {line:?}")),
+        }
+    }
+    let folder = SmartFolder {
+        name: name.ok_or("missing name")?,
+        description,
+        match_mode: mode,
+        criteria,
+        sort,
+        limit,
+    };
+    let errors = validate_smart_folder(&folder);
+    if errors.is_empty() {
+        Ok(folder)
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_700_000_000;
+    const DAY: i64 = 86_400;
+
+    fn entry(path: &str, size: u64, age_days: i64) -> FileEntry {
+        FileEntry::new(path, size, NOW - age_days * DAY)
+    }
+
+    #[test]
+    fn kind_classification_and_entry_defaults() {
+        assert_eq!(FileKind::from_extension(".PDF"), FileKind::Pdf);
+        assert_eq!(FileKind::from_extension("png"), FileKind::Image);
+        assert_eq!(FileKind::from_extension("xyz"), FileKind::Other);
+        assert_eq!(FileKind::from_extension(""), FileKind::Other);
+        for k in FileKind::ALL {
+            assert_eq!(FileKind::from_id(k.id()), Some(k));
+        }
+        let e = entry("/home/u/.hidden.txt", 10, 0);
+        assert_eq!(e.name, ".hidden.txt");
+        assert!(e.hidden);
+        assert_eq!(e.extension(), "txt");
+        let e = entry("C:\\Users\\u\\Report.PDF", 10, 0);
+        assert_eq!(e.name, "Report.PDF");
+        assert_eq!(e.kind, FileKind::Pdf);
+    }
+
+    #[test]
+    fn all_mode_requires_every_criterion_and_explains() {
+        let folder = SmartFolder::new(
+            "Big recent PDFs",
+            vec![
+                Criterion::ExtensionIn(vec!["pdf".into()]),
+                Criterion::SizeAtLeast(1_000),
+                Criterion::ModifiedWithinDays(7),
+            ],
+        );
+        let entries = vec![
+            entry("/d/a.pdf", 2_000, 1),
+            entry("/d/b.pdf", 500, 1),    // too small
+            entry("/d/c.pdf", 2_000, 30), // too old
+            entry("/d/d.txt", 2_000, 1),  // wrong ext
+        ];
+        let r = evaluate_smart_folder(&folder, &entries, NOW);
+        assert!(r.valid, "{:?}", r.errors);
+        assert_eq!(r.matched_total, 1);
+        assert_eq!(r.matches[0].name, "a.pdf");
+        assert_eq!(r.matches[0].matched.len(), 3);
+        assert_eq!(r.counts_by_kind, vec![("pdf".to_string(), 1)]);
+        assert_eq!(r.total_size_bytes, 2_000);
+        assert!(r.summary("Big recent PDFs").contains("1 match(es) of 4"));
+    }
+
+    #[test]
+    fn any_mode_matches_subset_and_reports_only_satisfied() {
+        let mut folder = SmartFolder::new(
+            "Either",
+            vec![
+                Criterion::Tag("urgent".into()),
+                Criterion::NameContains("invoice".into()),
+            ],
+        );
+        folder.match_mode = MatchMode::Any;
+        let mut tagged = entry("/d/notes.txt", 10, 1);
+        tagged.tags = vec!["Urgent".into()];
+        let entries = vec![
+            tagged,
+            entry("/d/Invoice-9.pdf", 10, 1),
+            entry("/d/x.txt", 10, 1),
+        ];
+        let r = evaluate_smart_folder(&folder, &entries, NOW);
+        assert_eq!(r.matched_total, 2);
+        for m in &r.matches {
+            assert_eq!(m.matched.len(), 1, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_folder_fails_closed_with_all_errors() {
+        let folder = SmartFolder {
+            name: "".into(),
+            description: String::new(),
+            match_mode: MatchMode::All,
+            criteria: vec![
+                Criterion::SizeAtLeast(10_000),
+                Criterion::SizeAtMost(100), // contradictory
+                Criterion::ExtensionIn(vec!["p df".into()]),
+                Criterion::ModifiedWithinDays(0),
+            ],
+            sort: SmartSort::ModifiedDesc,
+            limit: 0,
+        };
+        let r = evaluate_smart_folder(&folder, &[entry("/d/a.pdf", 5_000, 0)], NOW);
+        assert!(!r.valid);
+        assert!(r.matches.is_empty() && r.matched_total == 0);
+        assert!(r.errors.len() >= 5, "{:?}", r.errors);
+        // No criteria at all is invalid, never "match all".
+        let empty = SmartFolder::new("Empty", vec![]);
+        assert!(!validate_smart_folder(&empty).is_empty());
+        // Duplicate criteria are called out.
+        let dup = SmartFolder::new(
+            "Dup",
+            vec![Criterion::Hidden(false), Criterion::Hidden(false)],
+        );
+        assert!(validate_smart_folder(&dup)
+            .iter()
+            .any(|e| e.contains("duplicate")));
+    }
+
+    #[test]
+    fn future_dated_never_counts_as_recent() {
+        let folder = SmartFolder::new("Recent", vec![Criterion::ModifiedWithinDays(7)]);
+        let entries = vec![
+            FileEntry::new("/d/future.txt", 1, NOW + 3600),
+            FileEntry::new("/d/skew.txt", 1, NOW + 60),
+            entry("/d/now.txt", 1, 0),
+            entry("/d/edge.txt", 1, 7),
+            entry("/d/old.txt", 1, 8),
+        ];
+        let r = evaluate_smart_folder(&folder, &entries, NOW);
+        let names: Vec<_> = r.matches.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(!names.contains(&"future.txt") && !names.contains(&"old.txt"));
+    }
+
+    #[test]
+    fn path_under_is_segment_aware_and_case_insensitive() {
+        let folder = SmartFolder::new(
+            "Downloads",
+            vec![Criterion::PathUnder("/home/u/Downloads".into())],
+        );
+        let entries = vec![
+            entry("/home/u/downloads/a.zip", 1, 0),
+            entry("/home/u/Downloads/sub/b.zip", 1, 0),
+            entry("/home/u/Downloads2/c.zip", 1, 0),
+            entry("/home/u/Documents/d.zip", 1, 0),
+        ];
+        let r = evaluate_smart_folder(&folder, &entries, NOW);
+        assert_eq!(r.matched_total, 2);
+    }
+
+    #[test]
+    fn sort_orders_are_deterministic_with_path_tiebreak() {
+        let entries = vec![
+            entry("/d/b.txt", 300, 2),
+            entry("/d/a.txt", 300, 2),
+            entry("/d/c.txt", 100, 0),
+        ];
+        let mut folder =
+            SmartFolder::new("All text", vec![Criterion::ExtensionIn(vec!["txt".into()])]);
+        folder.sort = SmartSort::SizeDesc;
+        let r = evaluate_smart_folder(&folder, &entries, NOW);
+        let names: Vec<_> = r.matches.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["a.txt", "b.txt", "c.txt"]);
+        folder.sort = SmartSort::NameAsc;
+        let r = evaluate_smart_folder(&folder, &entries, NOW);
+        let names: Vec<_> = r.matches.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["a.txt", "b.txt", "c.txt"]);
+        folder.sort = SmartSort::ModifiedDesc;
+        let r = evaluate_smart_folder(&folder, &entries, NOW);
+        assert_eq!(r.matches[0].name, "c.txt");
+    }
+
+    #[test]
+    fn limit_caps_rows_but_total_and_counts_stay_honest() {
+        let mut folder = SmartFolder::new("Text", vec![Criterion::ExtensionIn(vec!["txt".into()])]);
+        folder.limit = 2;
+        let entries: Vec<_> = (0..5)
+            .map(|i| entry(&format!("/d/{i}.txt"), 10, i))
+            .collect();
+        let r = evaluate_smart_folder(&folder, &entries, NOW);
+        assert_eq!(r.matches.len(), 2);
+        assert_eq!(r.matched_total, 5);
+        assert_eq!(r.total_size_bytes, 50);
+        assert!(r.summary("Text").contains("showing 2"));
+    }
+
+    #[test]
+    fn invalid_entries_skipped_and_input_bounded() {
+        let folder = SmartFolder::new("Text", vec![Criterion::ExtensionIn(vec!["txt".into()])]);
+        let mut bad = entry("/d/ok.txt", 1, 0);
+        bad.name = "bad\nname.txt".into();
+        let entries = vec![bad, entry("/d/good.txt", 1, 0)];
+        let r = evaluate_smart_folder(&folder, &entries, NOW);
+        assert_eq!(r.invalid_entries, 1);
+        assert_eq!(r.matched_total, 1);
+        let many: Vec<_> = (0..MAX_ENTRIES + 3)
+            .map(|i| entry(&format!("/d/{i}.txt"), 1, 0))
+            .collect();
+        let r = evaluate_smart_folder(&folder, &many, NOW);
+        assert_eq!(r.truncated_entries, 3);
+        assert_eq!(r.scanned, MAX_ENTRIES);
+    }
+
+    #[test]
+    fn content_and_created_criteria_use_supplied_data_only() {
+        let folder = SmartFolder::new(
+            "Quarterly",
+            vec![
+                Criterion::ContentContains("quarterly numbers".into()),
+                Criterion::CreatedWithinDays(30),
+            ],
+        );
+        let mut hit = entry("/d/q.txt", 1, 0);
+        hit.content_excerpt = Some("The Quarterly Numbers are in".into());
+        hit.created_unix = Some(NOW - DAY);
+        let mut no_excerpt = entry("/d/r.txt", 1, 0);
+        no_excerpt.created_unix = Some(NOW - DAY);
+        let mut no_created = entry("/d/s.txt", 1, 0);
+        no_created.content_excerpt = Some("quarterly numbers".into());
+        let r = evaluate_smart_folder(&folder, &[hit, no_excerpt, no_created], NOW);
+        assert_eq!(r.matched_total, 1);
+        assert_eq!(r.matches[0].name, "q.txt");
+    }
+
+    #[test]
+    fn presets_are_all_valid_and_behave() {
+        let presets = preset_smart_folders();
+        assert_eq!(presets.len(), 5);
+        for p in &presets {
+            assert!(
+                validate_smart_folder(p).is_empty(),
+                "{}: {:?}",
+                p.name,
+                validate_smart_folder(p)
+            );
+            assert!(!p.description.is_empty());
+        }
+        let large = presets.iter().find(|p| p.name == "Large files").unwrap();
+        let entries = vec![
+            entry("/d/huge.iso", 500 * 1024 * 1024, 0),
+            entry("/d/small.txt", 10, 0),
+            entry("/d/.huge.iso", 500 * 1024 * 1024, 0),
+        ];
+        let r = evaluate_smart_folder(large, &entries, NOW);
+        assert_eq!(r.matched_total, 1, "hidden large file excluded");
+    }
+
+    #[test]
+    fn text_round_trip_preserves_definition() {
+        let mut folder = SmartFolder::new(
+            "Back\\slash folder",
+            vec![
+                Criterion::KindIn(vec![FileKind::Pdf, FileKind::Document]),
+                Criterion::SizeAtLeast(1024),
+                Criterion::PathUnder("/home/u/Downloads".into()),
+                Criterion::Hidden(false),
+                Criterion::ModifiedBefore(NOW),
+                Criterion::Tag("work".into()),
+            ],
+        );
+        folder.description = "A test folder".into();
+        folder.match_mode = MatchMode::Any;
+        folder.sort = SmartSort::SizeDesc;
+        folder.limit = 25;
+        let text = smart_folder_to_text(&folder);
+        let back = smart_folder_from_text(&text).unwrap();
+        assert_eq!(back, folder);
+    }
+
+    #[test]
+    fn text_import_is_strict() {
+        assert!(smart_folder_from_text("nonsense").is_err());
+        assert!(smart_folder_from_text(&format!(
+            "{EXPORT_HEADER}\nname\tX\ncriterion\tbogus\t1\n"
+        ))
+        .is_err());
+        assert!(smart_folder_from_text(&format!(
+            "{EXPORT_HEADER}\nname\tX\nlimit\tnotanumber\ncriterion\thidden\tfalse\n"
+        ))
+        .is_err());
+        // Valid syntax, invalid folder (no criteria): refused.
+        assert!(smart_folder_from_text(&format!("{EXPORT_HEADER}\nname\tX\n")).is_err());
+        // Unknown top-level key refused, not dropped.
+        assert!(smart_folder_from_text(&format!(
+            "{EXPORT_HEADER}\nname\tX\nsurprise\t1\ncriterion\thidden\tfalse\n"
+        ))
+        .is_err());
+        // Oversized import refused before parsing.
+        let big = format!("{EXPORT_HEADER}\n{}", "x".repeat(MAX_IMPORT_BYTES));
+        assert!(smart_folder_from_text(&big).is_err());
+    }
+
+    #[test]
+    fn labels_and_ids_are_stable() {
+        assert_eq!(MatchMode::from_id("any"), Some(MatchMode::Any));
+        assert_eq!(MatchMode::from_id("bogus"), None);
+        assert_eq!(SmartSort::from_id("size-desc"), Some(SmartSort::SizeDesc));
+        assert_eq!(Criterion::SizeAtLeast(5).label(), "size at least 5 bytes");
+        assert_eq!(Criterion::Hidden(true).label(), "hidden");
+    }
+}
