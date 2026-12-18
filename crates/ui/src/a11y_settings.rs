@@ -393,9 +393,22 @@ impl Default for FocusIndicator {
 
 impl FocusIndicator {
     pub fn new(thickness: f32, offset: f32, always_visible: bool) -> Self {
+        // `f32::clamp` passes NaN through, and a NaN thickness
+        // would poison every ring rect (and make settings diffs
+        // report a change forever, since NaN != NaN). Non-finite
+        // input falls back to the defaults.
+        let d = Self::default();
         Self {
-            thickness: thickness.clamp(1.0, 4.0),
-            offset: offset.clamp(0.0, 6.0),
+            thickness: if thickness.is_finite() {
+                thickness.clamp(1.0, 4.0)
+            } else {
+                d.thickness
+            },
+            offset: if offset.is_finite() {
+                offset.clamp(0.0, 6.0)
+            } else {
+                d.offset
+            },
             always_visible,
         }
     }
@@ -411,7 +424,12 @@ impl FocusIndicator {
     }
     /// Corner radius for the ring given the control's radius.
     pub fn ring_radius(&self, control_radius: f32) -> f32 {
-        control_radius + self.offset + self.thickness / 2.0
+        let base = if control_radius.is_finite() {
+            control_radius.max(0.0)
+        } else {
+            0.0
+        };
+        base + self.offset + self.thickness / 2.0
     }
 }
 
@@ -552,6 +570,12 @@ impl KeyFilter {
     /// immediately (filter off, or bounce window passed and slow
     /// keys off).
     pub fn key_down(&self, state: &mut KeyFilterState, key: u32, now_ms: u64) -> bool {
+        // Auto-repeat of the key already tracked must not restart
+        // the slow-keys accept timer (holding a key would then
+        // never mature it) nor re-run the bounce check.
+        if state.down_since.is_some_and(|(k, _)| k == key) {
+            return state.accepted;
+        }
         if self.bounce_keys {
             if let Some((last_key, released)) = state.last_release {
                 if last_key == key && now_ms.saturating_sub(released) < self.bounce_window_ms {
@@ -580,11 +604,22 @@ impl KeyFilter {
         false
     }
     pub fn key_up(&self, state: &mut KeyFilterState, key: u32, now_ms: u64) {
+        // Only the tracked key's release counts. Recording every
+        // key-up (including keys never pressed, or a second key
+        // released while a slow key is still held) used to create
+        // phantom bounce suppression for unpressed keys and to
+        // clear `accepted` out from under the held key.
         if state.down_since.is_some_and(|(k, _)| k == key) {
             state.down_since = None;
+            state.last_release = Some((key, now_ms));
+            state.accepted = false;
         }
-        state.last_release = Some((key, now_ms));
-        state.accepted = false;
+    }
+
+    /// Whether `key` is the press currently being tracked
+    /// (held, possibly still waiting out the slow-keys delay).
+    pub fn is_tracking(&self, state: &KeyFilterState, key: u32) -> bool {
+        state.down_since.is_some_and(|(k, _)| k == key)
     }
 }
 
@@ -671,7 +706,11 @@ impl AccessibilitySettings {
             self.focus_indicator.offset,
             self.focus_indicator.always_visible,
         );
-        self.cursor_scale = self.cursor_scale.clamp(1.0, 4.0);
+        self.cursor_scale = if self.cursor_scale.is_finite() {
+            self.cursor_scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
         self.key_filter = self.key_filter.clamped();
         self.mouse_keys_speed = self.mouse_keys_speed.clamp(50, 4000);
         self
@@ -767,6 +806,36 @@ impl AccessibilitySettings {
         }
     }
 
+    /// Bounded validation report over the *unclamped* values, so
+    /// a Settings page (or a test) can show why a hand-edited
+    /// config was adjusted instead of silently rewriting it.
+    pub fn diagnose(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.cursor_scale.is_finite() || !(1.0..=4.0).contains(&self.cursor_scale) {
+            out.push("cursor-scale-out-of-range");
+        }
+        if !self.focus_indicator.thickness.is_finite()
+            || !(1.0..=4.0).contains(&self.focus_indicator.thickness)
+        {
+            out.push("focus-thickness-out-of-range");
+        }
+        if !self.focus_indicator.offset.is_finite()
+            || !(0.0..=6.0).contains(&self.focus_indicator.offset)
+        {
+            out.push("focus-offset-out-of-range");
+        }
+        if !(50..=5000).contains(&self.key_filter.accept_delay_ms) {
+            out.push("slow-keys-delay-out-of-range");
+        }
+        if !(50..=5000).contains(&self.key_filter.bounce_window_ms) {
+            out.push("bounce-window-out-of-range");
+        }
+        if !(50..=4000).contains(&self.mouse_keys_speed) {
+            out.push("mouse-keys-speed-out-of-range");
+        }
+        out
+    }
+
     // ----- persistence: forgiving key=value text -----
 
     pub fn to_config_string(&self) -> String {
@@ -823,14 +892,26 @@ impl AccessibilitySettings {
         let mut ui_pct = s.scale.ui_scale_pct as i64;
         let mut text_pct = s.scale.text_scale_pct as i64;
         for line in text.lines() {
-            let line = line.trim();
+            // Tolerate a UTF-8 BOM (Windows editors) on the first
+            // line; without this the first key silently vanished.
+            let line = line.trim().trim_start_matches('\u{feff}').trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            let (key, value) = (key.trim(), value.trim());
+            // Keys are case-insensitive and a trailing
+            // ` # comment` is not part of the value (hand-edited
+            // files do both; previously either made the line
+            // silently ignored).
+            let key_owned = key.trim().to_ascii_lowercase();
+            let key = key_owned.as_str();
+            let value = match value.split_once(" #") {
+                Some((v, _)) => v.trim(),
+                None => value.trim(),
+            };
+            let finite_f32 = |v: &str| v.parse::<f32>().ok().filter(|x| x.is_finite());
             let bool_val = |v: &str| match v.to_ascii_lowercase().as_str() {
                 "true" | "yes" | "on" | "1" => Some(true),
                 "false" | "no" | "off" | "0" => Some(false),
@@ -877,12 +958,12 @@ impl AccessibilitySettings {
                     }
                 }
                 "focus_thickness" => {
-                    if let Ok(v) = value.parse::<f32>() {
+                    if let Some(v) = finite_f32(value) {
                         s.focus_indicator.thickness = v;
                     }
                 }
                 "focus_offset" => {
-                    if let Ok(v) = value.parse::<f32>() {
+                    if let Some(v) = finite_f32(value) {
                         s.focus_indicator.offset = v;
                     }
                 }
@@ -897,7 +978,7 @@ impl AccessibilitySettings {
                     }
                 }
                 "cursor_scale" => {
-                    if let Ok(v) = value.parse::<f32>() {
+                    if let Some(v) = finite_f32(value) {
                         s.cursor_scale = v;
                     }
                 }
@@ -912,8 +993,8 @@ impl AccessibilitySettings {
                     }
                 }
                 "slow_keys_delay_ms" => {
-                    if let Ok(v) = value.parse::<u64>() {
-                        s.key_filter.accept_delay_ms = v;
+                    if let Ok(v) = value.parse::<i64>() {
+                        s.key_filter.accept_delay_ms = v.clamp(0, 60_000) as u64;
                     }
                 }
                 "bounce_keys" => {
@@ -922,8 +1003,8 @@ impl AccessibilitySettings {
                     }
                 }
                 "bounce_keys_window_ms" => {
-                    if let Ok(v) = value.parse::<u64>() {
-                        s.key_filter.bounce_window_ms = v;
+                    if let Ok(v) = value.parse::<i64>() {
+                        s.key_filter.bounce_window_ms = v.clamp(0, 60_000) as u64;
                     }
                 }
                 "mouse_keys" => {
@@ -932,8 +1013,8 @@ impl AccessibilitySettings {
                     }
                 }
                 "mouse_keys_speed" => {
-                    if let Ok(v) = value.parse::<u32>() {
-                        s.mouse_keys_speed = v;
+                    if let Ok(v) = value.parse::<i64>() {
+                        s.mouse_keys_speed = v.clamp(0, 100_000) as u32;
                     }
                 }
                 _ => {} // unknown key: ignore, stay compatible
@@ -1164,5 +1245,79 @@ mod tests {
         assert_eq!(TextSizePreset::nearest(100), TextSizePreset::Default);
         assert_eq!(TextSizePreset::nearest(140), TextSizePreset::ExtraLarge);
         assert_eq!(TextSizePreset::Huge.pct(), 200);
+    }
+
+    #[test]
+    fn non_finite_values_never_poison_settings() {
+        // NaN used to pass straight through clamp() into the ring
+        // geometry and make diff() report a change forever.
+        let fi = FocusIndicator::new(f32::NAN, f32::INFINITY, false);
+        assert_eq!(fi.thickness, 2.0);
+        assert_eq!(fi.offset, 2.0);
+        assert!(fi.ring_radius(f32::NAN).is_finite());
+        let s = AccessibilitySettings {
+            cursor_scale: f32::NAN,
+            ..Default::default()
+        }
+        .clamped();
+        assert_eq!(s.cursor_scale, 1.0);
+        assert!(!s.diff(&s).any());
+        let parsed = AccessibilitySettings::from_config_str(
+            "cursor_scale=NaN\nfocus_thickness=inf\nfocus_offset=-inf\n",
+        );
+        assert_eq!(parsed.cursor_scale, 1.0);
+        assert_eq!(parsed.focus_indicator.thickness, 2.0);
+        assert!(parsed.diagnose().is_empty(), "{:?}", parsed.diagnose());
+    }
+
+    #[test]
+    fn config_tolerates_bom_case_comments_and_negatives() {
+        let parsed = AccessibilitySettings::from_config_str(
+            "\u{feff}Sticky_Keys = true # one-finger chords\n\
+             SLOW_KEYS_DELAY_MS=-50\nmouse_keys_speed=-1\n",
+        );
+        assert!(parsed.sticky_keys);
+        // Negative delays clamp to the floor instead of being
+        // ignored (which left the 500ms default in place).
+        assert_eq!(parsed.key_filter.accept_delay_ms, 50);
+        assert_eq!(parsed.mouse_keys_speed, 50);
+    }
+
+    #[test]
+    fn key_filter_repeat_and_stray_release_do_not_corrupt_state() {
+        let filter = KeyFilter {
+            slow_keys: true,
+            accept_delay_ms: 500,
+            bounce_keys: true,
+            bounce_window_ms: 400,
+        };
+        let mut state = KeyFilterState::default();
+        assert!(!filter.key_down(&mut state, 65, 0));
+        // Auto-repeat must not restart the accept timer.
+        assert!(!filter.key_down(&mut state, 65, 400));
+        // Releasing some other key must not cancel the held key
+        // or create bounce suppression for that other key.
+        filter.key_up(&mut state, 66, 450);
+        assert!(filter.poll(&mut state, 500), "held key still matures");
+        filter.key_up(&mut state, 65, 600);
+        // 66 was never pressed: no phantom bounce window.
+        let bounce_only = KeyFilter {
+            slow_keys: false,
+            ..filter
+        };
+        assert!(bounce_only.key_down(&mut state, 66, 650));
+    }
+
+    #[test]
+    fn diagnose_flags_unclamped_values() {
+        let s = AccessibilitySettings {
+            cursor_scale: 99.0,
+            mouse_keys_speed: 1,
+            ..Default::default()
+        };
+        let codes = s.diagnose();
+        assert!(codes.contains(&"cursor-scale-out-of-range"));
+        assert!(codes.contains(&"mouse-keys-speed-out-of-range"));
+        assert!(AccessibilitySettings::default().diagnose().is_empty());
     }
 }

@@ -150,10 +150,15 @@ impl A11ySurface {
             }
             // Hide anything the new layout no longer contains.
             // (Ids are surface-assigned and stable per control.)
+            // Scan *all* entries, not just Tab stops: roving-group
+            // members and tab_index<0 entries are not stops, and
+            // stale ones previously stayed reachable by arrows,
+            // access keys and AT focus after vanishing.
             let stale: Vec<WidgetId> = self
                 .registry
-                .tab_order()
-                .into_iter()
+                .entries()
+                .iter()
+                .map(|e| e.id)
                 .filter(|id| !new_ids.contains(id))
                 .collect();
             for id in stale {
@@ -194,6 +199,16 @@ impl A11ySurface {
                 self.registry.focus(first, FocusModality::Programmatic);
             }
         }
+    }
+
+    /// Bounded health report across the wiring: registry issues
+    /// (duplicate ids, modal trap with no stop, bad bounds) plus
+    /// settings values outside their clamped ranges. Empty is
+    /// healthy. For debug UI and surface tests.
+    pub fn diagnose(&self) -> Vec<&'static str> {
+        let mut out = self.registry.diagnose();
+        out.extend(self.settings.diagnose());
+        out
     }
 
     pub fn registry(&self) -> &FocusRegistry {
@@ -482,9 +497,24 @@ pub fn enrich_semantics(node: &mut SemanticNode) {
                     continue;
                 }
                 pos += 1;
-                if child.pos_in_set.is_none() {
-                    child.pos_in_set = Some(pos);
-                    child.set_size = Some(size);
+                // Fill whichever half is missing, and repair a
+                // stale size/position from a previous layout
+                // (items added/removed since it was stamped):
+                // "5 of 3" is worse than no announcement.
+                match (child.pos_in_set, child.set_size) {
+                    (None, _) => {
+                        child.pos_in_set = Some(pos);
+                        child.set_size = Some(size);
+                    }
+                    (Some(p), None) => {
+                        child.pos_in_set = Some(if (1..=size).contains(&p) { p } else { pos });
+                        child.set_size = Some(size);
+                    }
+                    (Some(p), Some(sz)) if sz != size || p == 0 || p > size => {
+                        child.pos_in_set = Some(pos);
+                        child.set_size = Some(size);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -731,5 +761,66 @@ mod tests {
                 .any(|i| i.severity == Severity::Error && i.code == "unnamed-interactive"),
             "{issues:?}"
         );
+    }
+
+    #[test]
+    fn modal_sync_hides_stale_roving_members() {
+        let mut s = surface();
+        // Open a modal scope, then sync a layout without the
+        // places group: its members (not Tab stops individually)
+        // must not stay reachable.
+        s.registry_mut()
+            .push_scope(crate::focus_nav::ScopeId(1), true, None);
+        s.sync_entries(vec![entry(1, "nav.back", 0.0, 0.0)]);
+        assert!(
+            s.registry()
+                .entries()
+                .iter()
+                .filter(|e| e.id == WidgetId(4) || e.id == WidgetId(5))
+                .all(|e| !e.visible),
+            "stale roving members hidden"
+        );
+        assert!(!s.focus_action("place.home", FocusModality::Keyboard));
+    }
+
+    #[test]
+    fn enrich_repairs_partial_and_stale_set_positions() {
+        let mut partial = SemanticNode::new(Role::ListItem, "a", Rect::new(0.0, 0.0, 100.0, 30.0));
+        partial.pos_in_set = Some(9);
+        let mut stale = SemanticNode::new(Role::ListItem, "b", Rect::new(0.0, 30.0, 100.0, 30.0))
+            .set_position(5, 3);
+        stale.set_size = Some(3);
+        let mut tree = SemanticNode::new(Role::List, "Files", Rect::new(0.0, 0.0, 200.0, 100.0))
+            .children(vec![partial, stale]);
+        enrich_semantics(&mut tree);
+        assert_eq!(tree.children[0].pos_in_set, Some(1));
+        assert_eq!(tree.children[0].set_size, Some(2));
+        assert_eq!(tree.children[1].pos_in_set, Some(2));
+        assert_eq!(tree.children[1].set_size, Some(2));
+        // And the enriched tree audits without set-position errors.
+        let issues = crate::semantics::audit_tree(&tree);
+        assert!(
+            issues
+                .iter()
+                .all(|i| i.code != "set-position-invalid" && i.code != "set-position-incomplete"),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn surface_diagnose_reports_registry_and_settings_issues() {
+        let mut s = A11ySurface::new(
+            AccessibilitySettings {
+                cursor_scale: 99.0,
+                ..Default::default()
+            },
+            SystemPreferences::default(),
+        );
+        // Constructor clamps settings, so only registry issues
+        // can appear here; a duplicate action id is one.
+        s.sync_entries(vec![entry(1, "dup", 0.0, 0.0), entry(2, "dup", 100.0, 0.0)]);
+        assert!(s.diagnose().contains(&"duplicate-action-id"));
+        let clean = surface();
+        assert!(clean.diagnose().is_empty(), "{:?}", clean.diagnose());
     }
 }

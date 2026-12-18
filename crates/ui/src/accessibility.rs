@@ -78,11 +78,42 @@ impl RangeValue {
         }
     }
     pub fn clamped_value(&self) -> f64 {
-        if self.max >= self.min {
-            self.value.clamp(self.min, self.max)
+        // Non-finite payloads (a bridge or app bug) must not leak
+        // NaN/inf to AT: fall back to the nearest finite bound,
+        // else 0. An inverted range reports its min.
+        let (min, max) = if self.min.is_finite() && self.max.is_finite() {
+            if self.max >= self.min {
+                (self.min, self.max)
+            } else {
+                (self.max, self.min)
+            }
+        } else if self.min.is_finite() {
+            (self.min, self.min)
+        } else if self.max.is_finite() {
+            (self.max, self.max)
         } else {
-            self.value
+            (0.0, 0.0)
+        };
+        if self.value.is_finite() {
+            self.value.clamp(min, max)
+        } else if self.value == f64::INFINITY {
+            max
+        } else if self.value == f64::NEG_INFINITY {
+            min
+        } else {
+            min
         }
+    }
+
+    /// True when every field is finite, ordered, and the step is
+    /// not negative — the shape bridges assume.
+    pub fn is_sane(&self) -> bool {
+        self.value.is_finite()
+            && self.min.is_finite()
+            && self.max.is_finite()
+            && self.step.is_finite()
+            && self.max >= self.min
+            && self.step >= 0.0
     }
 }
 
@@ -247,39 +278,110 @@ impl A11yNode {
     /// is not disabled. Bridges gate Action/Invoke advertisement
     /// on this (no silent advertising).
     pub fn is_actionable(&self) -> bool {
-        self.action_id.is_some() && !self.state.disabled
+        // An empty/whitespace id is not a stable identity: every
+        // such node would collide on the same AT command target.
+        self.action_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+            && !self.state.disabled
     }
 
+    // Traversals are iterative: tree shape comes from app code
+    // (and, via bridges, partly from AT clients), and a deeply
+    // nested tree must not stack-overflow the bridge thread.
     pub fn find_by_action_id(&self, action_id: &str) -> Option<&A11yNode> {
-        if self.action_id.as_deref() == Some(action_id) {
-            return Some(self);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            if node.action_id.as_deref() == Some(action_id) {
+                return Some(node);
+            }
+            stack.extend(node.children.iter().rev());
         }
-        self.children
-            .iter()
-            .find_map(|c| c.find_by_action_id(action_id))
+        None
     }
 
     /// Parent of the node with numeric `id`, if present.
     pub fn parent_of(&self, id: u64) -> Option<&A11yNode> {
-        if self.children.iter().any(|c| c.id == id) {
-            return Some(self);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            if node.children.iter().any(|c| c.id == id) {
+                return Some(node);
+            }
+            stack.extend(node.children.iter().rev());
         }
-        self.children.iter().find_map(|c| c.parent_of(id))
+        None
     }
 
     pub fn find(&self, id: u64) -> Option<&A11yNode> {
-        if self.id == id {
-            return Some(self);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            if node.id == id {
+                return Some(node);
+            }
+            stack.extend(node.children.iter().rev());
         }
-        self.children.iter().find_map(|c| c.find(id))
+        None
     }
 
     /// Depth-first flattening (pre-order), as platform bridges walk it.
     pub fn flatten<'a>(&'a self, out: &mut Vec<&'a A11yNode>) {
-        out.push(self);
-        for c in &self.children {
-            c.flatten(out);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            out.push(node);
+            stack.extend(node.children.iter().rev());
         }
+    }
+
+    /// Bounded structural validation of the whole tree, iterative
+    /// so hostile depth is reported instead of crashing. Codes
+    /// are stable strings for tests/allowlists, mirroring the
+    /// semantics audit. At most `MAX_ISSUES` are collected.
+    pub fn diagnose(&self) -> Vec<&'static str> {
+        const MAX_ISSUES: usize = 64;
+        const MAX_DEPTH: usize = 128;
+        let mut issues = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut action_ids = std::collections::HashSet::new();
+        let mut stack: Vec<(&A11yNode, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            if issues.len() >= MAX_ISSUES {
+                break;
+            }
+            if depth > MAX_DEPTH {
+                issues.push("tree-too-deep");
+                continue;
+            }
+            if !ids.insert(node.id) {
+                issues.push("duplicate-node-id");
+            }
+            if let Some(action_id) = &node.action_id {
+                if action_id.trim().is_empty() {
+                    issues.push("empty-action-id");
+                } else if !action_ids.insert(action_id.as_str()) {
+                    issues.push("duplicate-action-id");
+                }
+            }
+            if let Some(range) = node.range {
+                if !range.is_sane() {
+                    issues.push("range-not-sane");
+                }
+            }
+            if let Some((start, end)) = node.text_selection {
+                if start > end {
+                    issues.push("text-selection-inverted");
+                }
+            }
+            let b = node.bounds;
+            if !(b.x().is_finite()
+                && b.y().is_finite()
+                && b.width().is_finite()
+                && b.height().is_finite())
+            {
+                issues.push("bounds-not-finite");
+            }
+            stack.extend(node.children.iter().rev().map(|c| (c, depth + 1)));
+        }
+        issues
     }
 
     pub fn is_focusable(&self) -> bool {
@@ -300,11 +402,12 @@ impl A11yNode {
     }
 
     pub fn focusable_ids(&self, out: &mut Vec<u64>) {
-        if self.is_focusable() {
-            out.push(self.id);
-        }
-        for c in &self.children {
-            c.focusable_ids(out);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            if node.is_focusable() {
+                out.push(node.id);
+            }
+            stack.extend(node.children.iter().rev());
         }
     }
 }
@@ -321,7 +424,7 @@ impl A11yTreeBuilder {
         Self::default()
     }
     pub fn next_id(&mut self) -> u64 {
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         self.next_id
     }
     pub fn node(&mut self, role: Role, name: impl Into<String>, bounds: Rect) -> A11yNode {
@@ -370,7 +473,54 @@ impl A11yShared {
     /// commands are dropped (the newest state is in the snapshot).
     pub fn push_command(&self, command: A11yCommand) {
         const MAX_PENDING: usize = 256;
+        // AT clients are external input: reject commands that can
+        // never be honoured (empty target, non-finite value)
+        // instead of queueing them for the app to trip over, and
+        // normalise an inverted text selection. SetText payloads
+        // are bounded on a char boundary so one client cannot
+        // queue megabytes of text.
+        const MAX_TEXT_BYTES: usize = 64 * 1024;
+        if command.action_id().trim().is_empty() {
+            return;
+        }
+        let command = match command {
+            A11yCommand::SetValue { value, .. } if !value.is_finite() => return,
+            A11yCommand::SetTextSelection {
+                action_id,
+                start,
+                end,
+            } => A11yCommand::SetTextSelection {
+                action_id,
+                start: start.min(end),
+                end: start.max(end),
+            },
+            A11yCommand::SetText {
+                action_id,
+                mut text,
+            } => {
+                if text.len() > MAX_TEXT_BYTES {
+                    let mut cut = MAX_TEXT_BYTES;
+                    while !text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    text.truncate(cut);
+                }
+                A11yCommand::SetText { action_id, text }
+            }
+            other => other,
+        };
         let mut guard = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+        // Coalesce a queued Focus for the same target: only the
+        // latest focus request matters, and a client repeating it
+        // must not evict real activations from the bounded queue.
+        if let A11yCommand::Focus { action_id } = &command {
+            if guard
+                .iter()
+                .any(|c| matches!(c, A11yCommand::Focus { action_id: a } if a == action_id))
+            {
+                return;
+            }
+        }
         if guard.len() < MAX_PENDING {
             guard.push_back(command);
         }
@@ -462,10 +612,11 @@ mod tests {
         assert_eq!(drained.len(), 2);
         assert_eq!(drained[0].action_id(), "nav.open");
         assert!(shared.drain_commands().is_empty());
-        // Queue is bounded.
-        for _ in 0..300 {
+        // Queue is bounded (distinct targets; repeats of one
+        // Focus target coalesce instead of filling the queue).
+        for i in 0..300 {
             shared.push_command(A11yCommand::Focus {
-                action_id: "x".into(),
+                action_id: format!("x{i}"),
             });
         }
         assert_eq!(shared.pending_commands(), 256);
@@ -475,5 +626,115 @@ mod tests {
     fn range_clamps() {
         let r = RangeValue::new(150.0, 0.0, 100.0);
         assert_eq!(r.clamped_value(), 100.0);
+    }
+
+    #[test]
+    fn range_value_never_leaks_non_finite() {
+        assert_eq!(RangeValue::new(f64::NAN, 0.0, 100.0).clamped_value(), 0.0);
+        assert_eq!(
+            RangeValue::new(f64::INFINITY, 0.0, 100.0).clamped_value(),
+            100.0
+        );
+        assert_eq!(
+            RangeValue::new(50.0, f64::NAN, f64::NAN).clamped_value(),
+            0.0
+        );
+        assert_eq!(RangeValue::new(50.0, 100.0, 0.0).clamped_value(), 50.0);
+        assert!(!RangeValue::new(f64::NAN, 0.0, 1.0).is_sane());
+        assert!(RangeValue::new(0.5, 0.0, 1.0).is_sane());
+    }
+
+    #[test]
+    fn diagnose_catches_duplicates_empty_ids_and_bad_payloads() {
+        let root = A11yNode::new(1, Role::Window, "W", Rect::ZERO).children(vec![
+            A11yNode::new(2, Role::Button, "A", Rect::ZERO).action_id("dup"),
+            A11yNode::new(2, Role::Button, "B", Rect::ZERO).action_id("dup"),
+            A11yNode::new(3, Role::Button, "C", Rect::ZERO).action_id("  "),
+            A11yNode::new(4, Role::TextField, "D", Rect::ZERO).text_selection(9, 2),
+            A11yNode::new(5, Role::ProgressBar, "E", Rect::ZERO).range(RangeValue::new(
+                f64::NAN,
+                0.0,
+                1.0,
+            )),
+            A11yNode::new(6, Role::Label, "F", Rect::new(f32::NAN, 0.0, 10.0, 10.0)),
+        ]);
+        let codes = root.diagnose();
+        for want in [
+            "duplicate-node-id",
+            "duplicate-action-id",
+            "empty-action-id",
+            "text-selection-inverted",
+            "range-not-sane",
+            "bounds-not-finite",
+        ] {
+            assert!(codes.contains(&want), "missing {want} in {codes:?}");
+        }
+        // Empty id is not actionable.
+        assert!(!root.children[2].is_actionable());
+    }
+
+    #[test]
+    fn deep_tree_traversals_do_not_overflow_the_stack() {
+        // Depth is 2_000 here, not larger: Clone/Drop on A11yNode
+        // are still derived-recursive (an iterative Drop breaks
+        // partial moves of node fields in the bridge modules),
+        // so extreme depth remains a known limit — diagnose()
+        // flags trees past 128 levels long before that.
+        let mut node = A11yNode::new(0, Role::Label, "leaf", Rect::ZERO).action_id("deep.leaf");
+        for i in 1..2_000u64 {
+            node = A11yNode::new(i, Role::Group, "g", Rect::ZERO).child(node);
+        }
+        assert!(node.find_by_action_id("deep.leaf").is_some());
+        assert!(node.find(0).is_some());
+        let mut flat = Vec::new();
+        node.flatten(&mut flat);
+        assert_eq!(flat.len(), 2_000);
+        assert!(node.diagnose().contains(&"tree-too-deep"));
+    }
+
+    #[test]
+    fn command_queue_rejects_and_coalesces_hostile_input() {
+        let shared = A11yShared::new();
+        shared.push_command(A11yCommand::Activate {
+            action_id: "  ".into(),
+        });
+        shared.push_command(A11yCommand::SetValue {
+            action_id: "slider".into(),
+            value: f64::NAN,
+        });
+        assert_eq!(shared.pending_commands(), 0);
+        shared.push_command(A11yCommand::SetTextSelection {
+            action_id: "field".into(),
+            start: 9,
+            end: 2,
+        });
+        for _ in 0..50 {
+            shared.push_command(A11yCommand::Focus {
+                action_id: "nav.back".into(),
+            });
+        }
+        let drained = shared.drain_commands();
+        assert_eq!(drained.len(), 2, "focus repeats coalesced: {drained:?}");
+        assert!(matches!(
+            drained[0],
+            A11yCommand::SetTextSelection {
+                start: 2,
+                end: 9,
+                ..
+            }
+        ));
+        // Oversized text is truncated on a char boundary.
+        shared.push_command(A11yCommand::SetText {
+            action_id: "field".into(),
+            text: "\u{1f600}".repeat(40_000),
+        });
+        let drained = shared.drain_commands();
+        match &drained[0] {
+            A11yCommand::SetText { text, .. } => {
+                assert!(text.len() <= 64 * 1024);
+                assert!(text.chars().all(|c| c == '\u{1f600}'));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

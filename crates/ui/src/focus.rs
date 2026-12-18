@@ -21,9 +21,44 @@ impl FocusManager {
     }
 
     pub fn unregister(&mut self, id: WidgetId) {
+        // Remember where the focused widget sat so focus can
+        // advance to the next surviving widget instead of being
+        // dropped (which stranded keyboard users at the top of
+        // the tab order on the next Tab press).
+        let pos = self.order.iter().position(|&x| x == id);
         self.order.retain(|&x| x != id);
         if self.focused == Some(id) {
-            self.focused = None;
+            self.focused = match pos {
+                Some(i) if !self.order.is_empty() => Some(self.order[i % self.order.len()]),
+                _ => None,
+            };
+        }
+    }
+
+    /// Registered widget ids in tab order.
+    pub fn order(&self) -> &[WidgetId] {
+        &self.order
+    }
+
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    /// Bounded health report: a focused id that is not registered
+    /// (only reachable if a caller mutated state inconsistently)
+    /// and duplicate registrations. Cheap enough for debug UI.
+    pub fn diagnose(&self) -> FocusDiagnosis {
+        let mut seen = std::collections::HashSet::new();
+        let duplicates = self.order.iter().filter(|id| !seen.insert(**id)).count();
+        FocusDiagnosis {
+            registered: self.order.len(),
+            focused: self.focused,
+            focused_registered: self.focused.is_none_or(|f| self.order.contains(&f)),
+            duplicates,
         }
     }
 
@@ -75,6 +110,20 @@ impl FocusManager {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusDiagnosis {
+    pub registered: usize,
+    pub focused: Option<WidgetId>,
+    pub focused_registered: bool,
+    pub duplicates: usize,
+}
+
+impl FocusDiagnosis {
+    pub fn is_healthy(&self) -> bool {
+        self.focused_registered && self.duplicates == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +139,35 @@ mod tests {
         assert_eq!(fm.cycle(false), Some(WidgetId(1)));
         assert_eq!(fm.cycle(false), Some(WidgetId(3)));
         fm.unregister(WidgetId(3));
+        // Focus advances (wrapping) instead of being dropped.
+        assert_eq!(fm.focused(), Some(WidgetId(1)));
+    }
+
+    #[test]
+    fn unregister_focused_advances_to_next_survivor() {
+        let mut fm = FocusManager::new();
+        for i in 1..=4 {
+            fm.register(WidgetId(i));
+        }
+        fm.focus(WidgetId(2));
+        fm.unregister(WidgetId(2));
+        assert_eq!(fm.focused(), Some(WidgetId(3)));
+        fm.unregister(WidgetId(4));
+        assert_eq!(fm.focused(), Some(WidgetId(3)));
+        fm.unregister(WidgetId(1));
+        fm.unregister(WidgetId(3));
         assert_eq!(fm.focused(), None);
+        assert_eq!(fm.cycle(true), None);
+        assert!(fm.is_empty() && fm.diagnose().is_healthy());
+    }
+
+    #[test]
+    fn duplicate_registration_is_idempotent_and_diagnosed() {
+        let mut fm = FocusManager::new();
+        fm.register(WidgetId(1));
+        fm.register(WidgetId(1));
+        assert_eq!(fm.order(), &[WidgetId(1)]);
+        assert_eq!(fm.len(), 1);
+        assert_eq!(fm.diagnose().duplicates, 0);
     }
 }
