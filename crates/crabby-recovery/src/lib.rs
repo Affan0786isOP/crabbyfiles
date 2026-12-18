@@ -2207,60 +2207,156 @@ fn parse_dialog(v: &str) -> Result<String, String> {
 }
 
 pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
+    // Strict: a repeated flag, a flag-shaped or empty value, or two
+    // output modes at once is a usage error instead of silently
+    // last-winning / being prioritized away in main's dispatch
+    // (--boot-status --json used to run boot-status, --once
+    // --render x never rendered, --render --demo wrote a PNG
+    // literally named "--demo").
+    fn once(seen: &mut Vec<&'static str>, name: &'static str) -> Result<(), String> {
+        if seen.contains(&name) {
+            return Err(format!("{name} given more than once (try --help)"));
+        }
+        seen.push(name);
+        Ok(())
+    }
+    fn value<I: Iterator<Item = String>>(
+        it: &mut I,
+        name: &str,
+        needs: &str,
+    ) -> Result<String, String> {
+        let v = it.next().ok_or(format!("{name} needs {needs}"))?;
+        if v.is_empty() || v.starts_with('-') {
+            return Err(format!(
+                "{name} needs {needs}, not {v:?} (use {name}=<value> for a value starting with '-')"
+            ));
+        }
+        Ok(v)
+    }
+    fn eq_value<'a>(arg: &'a str, name: &str) -> Result<&'a str, String> {
+        let v = &arg[name.len() + 1..];
+        if v.is_empty() {
+            return Err(format!("{name}= needs a non-empty value (try --help)"));
+        }
+        Ok(v)
+    }
     let mut a = Args::default();
+    let mut seen: Vec<&'static str> = Vec::new();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--once" => a.once = true,
-            "--json" => a.json = true,
-            "--demo" => a.demo = true,
-            "--export-csv" => a.export_csv = true,
-            "--boot-status" => a.boot_status = true,
+            "--help" | "-h" => {
+                once(&mut seen, "--help")?;
+                a.help = true;
+            }
+            "--once" => {
+                once(&mut seen, "--once")?;
+                a.once = true;
+            }
+            "--json" => {
+                once(&mut seen, "--json")?;
+                a.json = true;
+            }
+            "--demo" => {
+                once(&mut seen, "--demo")?;
+                a.demo = true;
+            }
+            "--export-csv" => {
+                once(&mut seen, "--export-csv")?;
+                a.export_csv = true;
+            }
+            "--boot-status" => {
+                once(&mut seen, "--boot-status")?;
+                a.boot_status = true;
+            }
             "--boot-status-json" => {
+                once(&mut seen, "--boot-status")?; // --boot-status-json is the same mode
                 a.boot_status = true;
                 a.boot_status_json = true;
             }
             "--cmdline-file" => {
-                a.cmdline_file = Some(it.next().ok_or("--cmdline-file needs a path")?);
+                once(&mut seen, "--cmdline-file")?;
+                a.cmdline_file = Some(value(&mut it, "--cmdline-file", "a path")?);
             }
             "--locale" => {
-                let v = it.next().ok_or("--locale needs en|fr|de|es")?;
+                once(&mut seen, "--locale")?;
+                let v = value(&mut it, "--locale", "en|fr|de|es")?;
                 a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?);
             }
             "--theme" => {
-                let v = it.next().ok_or("--theme needs light|dark|glass")?;
+                once(&mut seen, "--theme")?;
+                let v = value(&mut it, "--theme", "light|dark|glass")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
             }
-            "--render" => a.render = Some(it.next().ok_or("--render needs a .png path")?),
+            "--render" => {
+                once(&mut seen, "--render")?;
+                a.render = Some(value(&mut it, "--render", "a .png path")?);
+            }
             "--section" => {
-                let v = it
-                    .next()
-                    .ok_or("--section needs points|backup|startup|reset|drive")?;
+                once(&mut seen, "--section")?;
+                let v = value(&mut it, "--section", "points|backup|startup|reset|drive")?;
                 a.section = Some(Section::parse(&v).ok_or(format!("unknown section {v:?}"))?);
             }
             "--dialog" => {
-                let v = it.next().ok_or("--dialog needs create|drive|reset")?;
+                once(&mut seen, "--dialog")?;
+                let v = value(&mut it, "--dialog", "create|drive|reset")?;
                 a.dialog = Some(parse_dialog(&v)?);
             }
             other if other.starts_with("--theme=") => {
-                let v = &other["--theme=".len()..];
+                once(&mut seen, "--theme")?;
+                let v = eq_value(other, "--theme")?;
                 a.theme = Some(parse_theme(v).ok_or(format!("unknown theme {v:?}"))?);
             }
             other if other.starts_with("--render=") => {
-                a.render = Some(other["--render=".len()..].to_string());
+                once(&mut seen, "--render")?;
+                a.render = Some(eq_value(other, "--render")?.to_string());
             }
             other if other.starts_with("--section=") => {
-                let v = &other["--section=".len()..];
+                once(&mut seen, "--section")?;
+                let v = eq_value(other, "--section")?;
                 a.section = Some(Section::parse(v).ok_or(format!("unknown section {v:?}"))?);
             }
             other if other.starts_with("--dialog=") => {
-                a.dialog = Some(parse_dialog(&other["--dialog=".len()..])?);
+                once(&mut seen, "--dialog")?;
+                a.dialog = Some(parse_dialog(eq_value(other, "--dialog")?)?);
             }
             other if other.starts_with("--cmdline-file=") => {
-                a.cmdline_file = Some(other["--cmdline-file=".len()..].to_string());
+                once(&mut seen, "--cmdline-file")?;
+                a.cmdline_file = Some(eq_value(other, "--cmdline-file")?.to_string());
+            }
+            other if other.starts_with("--locale=") => {
+                once(&mut seen, "--locale")?;
+                let v = eq_value(other, "--locale")?;
+                a.locale = Some(Locale::parse(v).ok_or(format!("unknown locale {v:?}"))?);
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
+    }
+    // One output mode per run: main dispatches help, boot-status,
+    // export-csv, once/json, then render/GUI in that order, so a
+    // second mode would be silently dropped.
+    let modes: Vec<&str> = [
+        (a.help, "--help"),
+        (a.boot_status, "--boot-status"),
+        (a.export_csv, "--export-csv"),
+        (a.once, "--once"),
+        (a.json, "--json"),
+        (a.render.is_some(), "--render"),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, name)| name)
+    .collect();
+    if modes.len() > 1 {
+        return Err(format!(
+            "{} cannot be combined (try --help)",
+            modes.join(" and ")
+        ));
+    }
+    if a.cmdline_file.is_some() && !a.boot_status {
+        return Err("--cmdline-file only applies with --boot-status/--boot-status-json".into());
+    }
+    if a.dialog.is_some() && (a.once || a.json || a.export_csv || a.boot_status) {
+        return Err("--dialog only applies to the GUI/--render (try --help)".into());
     }
     Ok(a)
 }
@@ -2825,6 +2921,42 @@ mod tests {
         assert!(parse_args(["--nope"].into_iter().map(String::from)).is_err());
         assert!(parse_args(["--theme", "neon"].into_iter().map(String::from)).is_err());
         assert!(parse_args(["--dialog", "explode"].into_iter().map(String::from)).is_err());
+        // Strict: repeats, conflicting modes, flag-shaped/empty
+        // values, and orphaned --cmdline-file are usage errors,
+        // not silent last-wins/prioritization.
+        for bad in [
+            vec!["--theme", "light", "--theme", "dark"],
+            vec!["--theme=light", "--theme", "dark"],
+            vec!["--demo", "--demo"],
+            vec!["--boot-status", "--boot-status-json"],
+            vec!["--boot-status", "--json"],
+            vec!["--once", "--render", "x.png"],
+            vec!["--once", "--json"],
+            vec!["--export-csv", "--once"],
+            vec!["--help", "--once"],
+            vec!["--render", "--demo"],
+            vec!["--render="],
+            vec!["--cmdline-file="],
+            vec!["--cmdline-file", "/tmp/cmdline"],
+            vec!["--once", "--dialog", "create"],
+            vec!["--locale"],
+        ] {
+            assert!(
+                parse_args(bad.iter().copied().map(String::from)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        // Valid combinations still parse.
+        let a = parse_args(
+            ["--boot-status-json", "--cmdline-file=/tmp/cmdline"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(a.boot_status && a.boot_status_json);
+        let a = parse_args(["--locale=fr", "--once"].into_iter().map(String::from)).unwrap();
+        assert_eq!(a.locale, Some(Locale::Fr));
+        assert!(a.once);
     }
 
     #[test]
