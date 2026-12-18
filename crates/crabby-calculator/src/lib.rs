@@ -26,6 +26,11 @@ pub mod strings;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Health};
+pub use analysis::{
+    best_rational, chi_square_cdf, chi_square_goodness_of_fit, continued_fraction,
+    mean_confidence_interval, nth_weekday_of_month, one_sample_t_test, student_t_cdf,
+    student_t_inverse_cdf, welch_t_test, western_easter, TTest,
+};
 pub use calc::{Calculator, HistoryEntry, Key};
 pub use convert::{
     best_unit, convert_all, convert_named, feet_inches_to_metres, format_int,
@@ -36,10 +41,11 @@ pub use engine::{
     evaluate, evaluate_with_x, format_number, gamma, is_multi_arg_function, AngleMode, CalcError,
 };
 pub use graph::{
-    analysis_summary, derivative, find_extrema, find_intersections, find_roots, integrate,
-    intersection_summary, sample_series, sample_visible, trace_selected, value_table, Extremum,
-    ExtremumKind, GraphFunction, GraphState, Intersection, Sample, MAX_GRAPH_FUNCTIONS,
-    MAX_GRAPH_SAMPLES, MAX_TABLE_ROWS,
+    analysis_summary, arc_length, average_value, derivative, find_extrema, find_inflections,
+    find_intersections, find_roots, integrate, intersection_summary, sample_series, sample_visible,
+    second_derivative, tangent_line, trace_selected, value_table, Extremum, ExtremumKind,
+    GraphFunction, GraphState, Intersection, Sample, MAX_GRAPH_FUNCTIONS, MAX_GRAPH_SAMPLES,
+    MAX_TABLE_ROWS,
 };
 pub use persist::{
     deserialize_into, deserialize_with_graph_into, load_into, load_with_graph_into,

@@ -454,6 +454,59 @@ impl Date {
         other.to_days().saturating_sub(self.to_days())
     }
 
+    /// Move by `n` business days (Mon-Fri), counting only
+    /// business days stepped onto, so the result is always a
+    /// business day for `n != 0` (starting on a weekend first
+    /// steps to the nearest business day in that direction).
+    /// `n == 0` returns `self` unchanged, weekend or not. No
+    /// holiday calendar, matching [`business_days_between`]:
+    /// holidays are locale data this app does not invent.
+    /// Whole weeks are jumped in O(1), so huge `n` saturates
+    /// at the supported date range instead of looping.
+    pub fn add_business_days(self, n: i64) -> Date {
+        if n == 0 {
+            return self;
+        }
+        let dir: i64 = if n > 0 { 1 } else { -1 };
+        let mut remaining = (n as i128).abs();
+        let mut cur = self;
+        // Step onto a business day first (at most 2 steps),
+        // after which whole weeks preserve the weekday.
+        while remaining > 0 && !(1..=5).contains(&cur.weekday()) {
+            cur = cur.add_days(dir);
+            if (1..=5).contains(&cur.weekday()) {
+                remaining -= 1;
+            }
+        }
+        if remaining >= 5 {
+            let weeks = remaining / 5;
+            remaining -= weeks * 5;
+            // Cap the jump inside from_days' clamp range.
+            let jump = (weeks * 7).min(800_000_000_000) as i64;
+            cur = cur.add_days(dir * jump);
+        }
+        while remaining > 0 {
+            cur = cur.add_days(dir);
+            if (1..=5).contains(&cur.weekday()) {
+                remaining -= 1;
+            }
+        }
+        cur
+    }
+
+    /// Julian Day Number of this calendar date (the integer
+    /// Julian day beginning at noon; 1970-01-01 is 2440588,
+    /// 2000-01-01 is 2451545). Exact inverse of
+    /// [`Date::from_julian_day_number`] within the supported
+    /// range.
+    pub fn julian_day_number(self) -> i64 {
+        self.to_days().saturating_add(2_440_588)
+    }
+
+    pub fn from_julian_day_number(jdn: i64) -> Date {
+        Date::from_days(jdn.saturating_sub(2_440_588))
+    }
+
     pub fn label(self) -> String {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -497,6 +550,59 @@ pub fn breakdown_between(from: Date, to: Date) -> Option<(i64, i64, i64)> {
         months += 12;
     }
     Some((years, months, days))
+}
+
+/// The `n`-th occurrence of `weekday` (0 = Sunday .. 6 =
+/// Saturday) in a month: `n` in 1..=5, or -1 for the last
+/// one. `None` when the month has no such day (a 5th Monday
+/// that does not exist is refused, not rolled into the next
+/// month) or the arguments are out of range. This is the
+/// "third Thursday / last Friday" rule behind most recurring
+/// calendar events.
+pub fn nth_weekday_of_month(year: i64, month: u32, weekday: u32, n: i32) -> Option<Date> {
+    if weekday > 6 || !(n == -1 || (1..=5).contains(&n)) {
+        return None;
+    }
+    let first = Date::new(year, month, 1)?;
+    if n == -1 {
+        let last = Date::new(year, month, days_in_month(year, month))?;
+        let back = (last.weekday() as i64 - weekday as i64).rem_euclid(7);
+        return Some(last.add_days(-back));
+    }
+    let forward = (weekday as i64 - first.weekday() as i64).rem_euclid(7);
+    let day = 1 + forward + 7 * (n as i64 - 1);
+    if day > days_in_month(year, month) as i64 {
+        return None;
+    }
+    Date::new(year, month, day as u32)
+}
+
+/// Western (Gregorian computus) Easter Sunday for `year`.
+/// `None` for year < 1: the computus is stated for positive
+/// years, and this is the Western date only — Orthodox Easter
+/// follows the Julian computus and can differ by weeks, so it
+/// is deliberately not silently substituted.
+pub fn western_easter(year: i64) -> Option<Date> {
+    if !(1..=MAX_DATE_YEAR).contains(&year) {
+        return None;
+    }
+    // Anonymous Gregorian algorithm; all divisions are exact
+    // integer divisions on non-negative values for year >= 1.
+    let a = year % 19;
+    let b = year / 100;
+    let c = year % 100;
+    let d = b / 4;
+    let e = b % 4;
+    let f = (b + 8) / 25;
+    let g = (b - f + 1) / 3;
+    let h = (19 * a + b - d - g + 15) % 30;
+    let i = c / 4;
+    let k = c % 4;
+    let l = (32 + 2 * e + 2 * i - h - k) % 7;
+    let m = (a + 11 * h + 22 * l) / 451;
+    let month = (h + l - 7 * m + 114) / 31;
+    let day = (h + l - 7 * m + 114) % 31 + 1;
+    Date::new(year, month as u32, day as u32)
 }
 
 // ---------- finance ----------
@@ -1326,6 +1432,404 @@ pub fn poisson_cdf(lambda: f64, k: u32) -> Option<f64> {
     }
 }
 
+// ---------- statistical inference ----------
+//
+// Student-t and chi-square distributions via the regularised
+// incomplete beta / gamma functions (continued fractions,
+// Numerical Recipes style), on top of the engine's Lanczos
+// lgamma. Two-sided p-values throughout; degenerate samples
+// (zero variance) are refused rather than reported as
+// infinite statistics.
+
+fn ln_gamma(x: f64) -> Option<f64> {
+    crate::engine::lgamma(x).ok()
+}
+
+/// Continued fraction for the incomplete beta function.
+fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
+    const MAX_ITER: usize = 200;
+    const EPS: f64 = 3e-14;
+    const TINY: f64 = 1e-300;
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
+    let mut c = 1.0;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < TINY {
+        d = TINY;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+    for m in 1..=MAX_ITER {
+        let m = m as f64;
+        let m2 = 2.0 * m;
+        let aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        h *= d * c;
+        let aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() < EPS {
+            return h.is_finite().then_some(h);
+        }
+    }
+    None
+}
+
+/// Regularised incomplete beta I_x(a, b), a/b > 0, x in [0, 1].
+fn regularized_beta(x: f64, a: f64, b: f64) -> Option<f64> {
+    if !(0.0..=1.0).contains(&x) || a <= 0.0 || b <= 0.0 {
+        return None;
+    }
+    if x == 0.0 {
+        return Some(0.0);
+    }
+    if x == 1.0 {
+        return Some(1.0);
+    }
+    let bt =
+        (ln_gamma(a + b)? - ln_gamma(a)? - ln_gamma(b)? + a * x.ln() + b * (1.0 - x).ln()).exp();
+    if !bt.is_finite() {
+        return None;
+    }
+    // Evaluate on whichever side the fraction converges fast.
+    let v = if x < (a + 1.0) / (a + b + 2.0) {
+        bt * beta_continued_fraction(a, b, x)? / a
+    } else {
+        1.0 - bt * beta_continued_fraction(b, a, 1.0 - x)? / b
+    };
+    v.is_finite().then(|| v.clamp(0.0, 1.0))
+}
+
+/// Regularised lower incomplete gamma P(a, x), a > 0, x >= 0:
+/// series below a + 1, continued fraction for Q above it.
+fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
+    if a <= 0.0 || x < 0.0 || !a.is_finite() || !x.is_finite() {
+        return None;
+    }
+    if x == 0.0 {
+        return Some(0.0);
+    }
+    let gln = ln_gamma(a)?;
+    if x < a + 1.0 {
+        let (mut ap, mut sum, mut del) = (a, 1.0 / a, 1.0 / a);
+        for _ in 0..1000 {
+            ap += 1.0;
+            del *= x / ap;
+            sum += del;
+            if del.abs() < sum.abs() * 1e-15 {
+                break;
+            }
+        }
+        let v = sum * (-x + a * x.ln() - gln).exp();
+        v.is_finite().then(|| v.clamp(0.0, 1.0))
+    } else {
+        const TINY: f64 = 1e-300;
+        let mut b = x + 1.0 - a;
+        let mut c = 1.0 / TINY;
+        let mut d = 1.0 / b;
+        let mut h = d;
+        for i in 1..1000 {
+            let an = -(i as f64) * (i as f64 - a);
+            b += 2.0;
+            d = an * d + b;
+            if d.abs() < TINY {
+                d = TINY;
+            }
+            c = b + an / c;
+            if c.abs() < TINY {
+                c = TINY;
+            }
+            d = 1.0 / d;
+            let delta = d * c;
+            h *= delta;
+            if (delta - 1.0).abs() < 1e-15 {
+                break;
+            }
+        }
+        let q = (-x + a * x.ln() - gln).exp() * h;
+        q.is_finite().then(|| (1.0 - q).clamp(0.0, 1.0))
+    }
+}
+
+/// Student-t CDF at `t` with `df` degrees of freedom
+/// (df need not be an integer, as Welch's test requires).
+/// `None` for non-finite `t` or df outside (0, 1e6].
+pub fn student_t_cdf(t: f64, df: f64) -> Option<f64> {
+    if !t.is_finite() || !(df > 0.0 && df <= 1e6) {
+        return None;
+    }
+    if t == 0.0 {
+        return Some(0.5);
+    }
+    let x = df / (df + t * t);
+    let ib = regularized_beta(x, df / 2.0, 0.5)?;
+    Some(if t > 0.0 { 1.0 - 0.5 * ib } else { 0.5 * ib })
+}
+
+/// Inverse Student-t CDF by bisection on [`student_t_cdf`]
+/// with an expanding bracket. `None` outside p in (0, 1) or
+/// the df range of the CDF.
+pub fn student_t_inverse_cdf(p: f64, df: f64) -> Option<f64> {
+    if !(p > 0.0 && p < 1.0) || !(df > 0.0 && df <= 1e6) {
+        return None;
+    }
+    if p == 0.5 {
+        return Some(0.0);
+    }
+    if p < 0.5 {
+        return student_t_inverse_cdf(1.0 - p, df).map(|v| -v);
+    }
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    while student_t_cdf(hi, df)? < p {
+        lo = hi;
+        hi *= 2.0;
+        if hi > 1e12 {
+            return None;
+        }
+    }
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if student_t_cdf(mid, df)? < p {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(0.5 * (lo + hi))
+}
+
+/// Chi-square CDF at `x` with `df` degrees of freedom.
+pub fn chi_square_cdf(x: f64, df: f64) -> Option<f64> {
+    if !x.is_finite() || x < 0.0 || !(df > 0.0 && df <= 1e6) {
+        return None;
+    }
+    regularized_gamma_p(df / 2.0, x / 2.0)
+}
+
+/// Two-sided t confidence interval for the mean at the given
+/// confidence level in (0, 1) (0.95 for 95%). Needs at least
+/// two values; a constant sample gives the degenerate
+/// interval at its mean. `None` on invalid input or a margin
+/// that overflows f64.
+pub fn mean_confidence_interval(values: &[f64], confidence: f64) -> Option<(f64, f64)> {
+    if !(confidence > 0.0 && confidence < 1.0) || values.len() < 2 {
+        return None;
+    }
+    let s = summarize(values)?;
+    let sd = s.stdev_sample?;
+    if sd == 0.0 {
+        return Some((s.mean, s.mean));
+    }
+    let tcrit = student_t_inverse_cdf(0.5 + confidence / 2.0, (values.len() - 1) as f64)?;
+    let margin = tcrit * sd / (values.len() as f64).sqrt();
+    let (lo, hi) = (s.mean - margin, s.mean + margin);
+    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TTest {
+    pub statistic: f64,
+    pub degrees_of_freedom: f64,
+    /// Two-sided p-value.
+    pub p_value: f64,
+    /// Sample mean minus the hypothesised / other mean.
+    pub mean_difference: f64,
+}
+
+fn t_test_result(statistic: f64, df: f64, mean_difference: f64) -> Option<TTest> {
+    if !statistic.is_finite() || !mean_difference.is_finite() {
+        return None;
+    }
+    let p = 2.0 * (1.0 - student_t_cdf(statistic.abs(), df)?);
+    Some(TTest {
+        statistic,
+        degrees_of_freedom: df,
+        p_value: p.clamp(0.0, 1.0),
+        mean_difference,
+    })
+}
+
+/// One-sample t test of `values` against hypothesised mean
+/// `mu`. `None` for fewer than two values, non-finite input,
+/// or a constant sample (the statistic is 0/0 or infinite
+/// there; neither is reported as a number).
+pub fn one_sample_t_test(values: &[f64], mu: f64) -> Option<TTest> {
+    if values.len() < 2 || !mu.is_finite() {
+        return None;
+    }
+    let s = summarize(values)?;
+    let sd = s.stdev_sample?;
+    if sd == 0.0 {
+        return None;
+    }
+    let diff = s.mean - mu;
+    let t = diff / (sd / (values.len() as f64).sqrt());
+    t_test_result(t, (values.len() - 1) as f64, diff)
+}
+
+/// Welch's two-sample t test (unequal variances), with the
+/// Welch-Satterthwaite degrees of freedom. `None` when either
+/// sample has fewer than two values or both are constant.
+pub fn welch_t_test(a: &[f64], b: &[f64]) -> Option<TTest> {
+    if a.len() < 2 || b.len() < 2 {
+        return None;
+    }
+    let (sa, sb) = (summarize(a)?, summarize(b)?);
+    let (va, vb) = (sa.variance_sample?, sb.variance_sample?);
+    if !va.is_finite() || !vb.is_finite() || (va == 0.0 && vb == 0.0) {
+        return None;
+    }
+    let (na, nb) = (a.len() as f64, b.len() as f64);
+    let (qa, qb) = (va / na, vb / nb);
+    let se2 = qa + qb;
+    let diff = sa.mean - sb.mean;
+    let t = diff / se2.sqrt();
+    let df = se2 * se2 / (qa * qa / (na - 1.0) + qb * qb / (nb - 1.0));
+    t_test_result(t, df, diff)
+}
+
+/// Chi-square goodness-of-fit: returns (statistic, df,
+/// upper-tail p-value) for observed vs expected counts.
+/// Expected counts must be positive, observed non-negative,
+/// at least two categories. Degrees of freedom are
+/// categories - 1, i.e. no parameters estimated from the data;
+/// if parameters were fitted, this p-value does not apply.
+pub fn chi_square_goodness_of_fit(observed: &[f64], expected: &[f64]) -> Option<(f64, f64, f64)> {
+    if observed.len() != expected.len()
+        || observed.len() < 2
+        || observed.len() > MAX_ANALYSIS_VALUES
+        || observed.iter().any(|v| !v.is_finite() || *v < 0.0)
+        || expected.iter().any(|v| !v.is_finite() || *v <= 0.0)
+    {
+        return None;
+    }
+    let statistic: f64 = observed
+        .iter()
+        .zip(expected.iter())
+        .map(|(o, e)| (o - e) * (o - e) / e)
+        .sum();
+    if !statistic.is_finite() {
+        return None;
+    }
+    let df = (observed.len() - 1) as f64;
+    let p = 1.0 - chi_square_cdf(statistic, df)?;
+    Some((statistic, df, p.clamp(0.0, 1.0)))
+}
+
+// ---------- rational approximation ----------
+
+/// Continued-fraction terms of `x` (floor form, so negatives
+/// work: -1.25 = [-2; 1, 3]), at most `max_terms` (capped at
+/// 64). Stops early when the remainder is negligible or the
+/// next term would leave the exact-integer range. `None` for
+/// non-finite `x` or zero terms requested.
+pub fn continued_fraction(x: f64, max_terms: usize) -> Option<Vec<i64>> {
+    if !x.is_finite() || max_terms == 0 {
+        return None;
+    }
+    let mut terms = Vec::new();
+    let mut v = x;
+    for _ in 0..max_terms.min(64) {
+        let a = v.floor();
+        if a.abs() > 9_007_199_254_740_992.0 {
+            break;
+        }
+        terms.push(a as i64);
+        let frac = v - a;
+        if frac < 1e-12 {
+            break;
+        }
+        v = 1.0 / frac;
+        if !v.is_finite() {
+            break;
+        }
+    }
+    (!terms.is_empty()).then_some(terms)
+}
+
+/// Best rational approximation `p/q` to `x` with
+/// `1 <= q <= max_denominator` (capped at 1e12), by continued
+/// fractions including the best semiconvergent when the next
+/// convergent's denominator overshoots the cap. Returns
+/// (numerator, denominator) with a positive denominator.
+/// `None` for non-finite `x` or a zero cap.
+pub fn best_rational(x: f64, max_denominator: u64) -> Option<(i64, i64)> {
+    if !x.is_finite() || max_denominator == 0 {
+        return None;
+    }
+    let cap = max_denominator.min(1_000_000_000_000) as i128;
+    let sign: i128 = if x < 0.0 { -1 } else { 1 };
+    let target = x.abs();
+    // Convergents p/q built in i128; (p_prev2, p_prev1) etc.
+    let (mut p2, mut p1) = (0i128, 1i128);
+    let (mut q2, mut q1) = (1i128, 0i128);
+    let mut v = target;
+    loop {
+        let a = v.floor();
+        if a > 9_007_199_254_740_992.0 {
+            break;
+        }
+        let a = a as i128;
+        let p = a * p1 + p2;
+        let q = a * q1 + q2;
+        if q > cap {
+            // Best semiconvergent within the cap:
+            // k = floor((cap + q2) / q1), candidate
+            // (k*p1 + p2) / (k*q1 + q2); keep whichever of it
+            // and the last convergent is closer to x.
+            if q1 > 0 {
+                let k = (cap + q2) / q1;
+                if k >= 1 {
+                    let (sp, sq) = (k * p1 + p2, k * q1 + q2);
+                    let err_conv = (target - p1 as f64 / q1 as f64).abs();
+                    let err_semi = (target - sp as f64 / sq as f64).abs();
+                    if err_semi < err_conv {
+                        return i64::try_from(sign * sp).ok().zip(i64::try_from(sq).ok());
+                    }
+                }
+            }
+            break;
+        }
+        (p2, p1) = (p1, p);
+        (q2, q1) = (q1, q);
+        let frac = v - a as f64;
+        if frac < 1e-15 {
+            break;
+        }
+        v = 1.0 / frac;
+        if !v.is_finite() {
+            break;
+        }
+    }
+    if q1 == 0 {
+        // x itself is past the exact-integer range; the cap
+        // still bounds q, so report the nearest integer over 1
+        // only when that integer is representable in i64.
+        return i64::try_from(sign * (target.round() as i128))
+            .ok()
+            .map(|p| (p, 1));
+    }
+    i64::try_from(sign * p1).ok().zip(i64::try_from(q1).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1811,5 +2315,147 @@ mod hardening_tests {
         close(poisson_pmf(3.0, 2).unwrap(), 0.22404180765538775);
         close(poisson_cdf(3.0, 2).unwrap(), 0.4231900811268435);
         assert!(poisson_pmf(-1.0, 0).is_none());
+    }
+
+    #[test]
+    fn inference_distributions_and_tests() {
+        let close = |a: f64, b: f64, tol: f64| assert!((a - b).abs() < tol, "{a} vs {b}");
+        // t CDF reference values.
+        close(student_t_cdf(0.0, 10.0).unwrap(), 0.5, 1e-15);
+        close(
+            student_t_cdf(2.2281388519649385, 10.0).unwrap(),
+            0.975,
+            1e-9,
+        );
+        close(
+            student_t_cdf(-2.2281388519649385, 10.0).unwrap(),
+            0.025,
+            1e-9,
+        );
+        close(student_t_cdf(1.0, 1.0).unwrap(), 0.75, 1e-12); // Cauchy
+        assert!(student_t_cdf(1.0, 0.0).is_none());
+        assert!(student_t_cdf(f64::INFINITY, 5.0).is_none());
+        close(
+            student_t_inverse_cdf(0.975, 10.0).unwrap(),
+            2.2281388519649385,
+            1e-9,
+        );
+        close(
+            student_t_inverse_cdf(0.025, 10.0).unwrap(),
+            -2.2281388519649385,
+            1e-9,
+        );
+        close(student_t_inverse_cdf(0.5, 3.0).unwrap(), 0.0, 1e-15);
+        // Chi-square reference values.
+        close(chi_square_cdf(3.841458820694124, 1.0).unwrap(), 0.95, 1e-9);
+        close(
+            chi_square_cdf(18.307038053275146, 10.0).unwrap(),
+            0.95,
+            1e-9,
+        );
+        close(chi_square_cdf(0.0, 5.0).unwrap(), 0.0, 1e-15);
+        // Large df: CDF at the mean sits just above 1/2.
+        let big = chi_square_cdf(1000.0, 1000.0).unwrap();
+        assert!((0.50..0.51).contains(&big), "{big}");
+        // Mean CI: classic dataset, mean 5, sd 2.138, n 8.
+        let data = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0];
+        let (lo, hi) = mean_confidence_interval(&data, 0.95).unwrap();
+        close(lo, 3.2125, 1e-3);
+        close(hi, 6.7875, 1e-3);
+        assert_eq!(
+            mean_confidence_interval(&[3.0, 3.0], 0.95),
+            Some((3.0, 3.0))
+        );
+        assert!(mean_confidence_interval(&data, 1.0).is_none());
+        assert!(mean_confidence_interval(&[1.0], 0.95).is_none());
+        // One-sample t: t = (5-4) / (2.138/sqrt(8)) = 1.323, p ~ 0.227.
+        let t = one_sample_t_test(&data, 4.0).unwrap();
+        close(t.statistic, 1.3229, 1e-3);
+        close(t.degrees_of_freedom, 7.0, 1e-12);
+        close(t.p_value, 0.2275, 2e-3);
+        assert!(one_sample_t_test(&[2.0, 2.0], 2.0).is_none());
+        // Welch: clearly separated samples give a tiny p.
+        let w = welch_t_test(&[10.0, 11.0, 10.5, 11.5], &[1.0, 2.0, 1.5, 2.5]).unwrap();
+        assert!(w.statistic > 10.0 && w.p_value < 0.001, "{w:?}");
+        assert!(w.degrees_of_freedom > 5.0 && w.degrees_of_freedom <= 6.0);
+        let same = welch_t_test(&data, &data).unwrap();
+        close(same.statistic, 0.0, 1e-12);
+        close(same.p_value, 1.0, 1e-12);
+        assert!(welch_t_test(&[1.0, 1.0], &[2.0, 2.0]).is_none());
+        // Goodness of fit: fair die, perfect fit then skewed.
+        let (stat, df, p) = chi_square_goodness_of_fit(&[10.0; 6], &[10.0; 6]).unwrap();
+        close(stat, 0.0, 1e-12);
+        close(df, 5.0, 1e-12);
+        close(p, 1.0, 1e-12);
+        let (_, _, p) =
+            chi_square_goodness_of_fit(&[30.0, 10.0, 10.0, 10.0, 10.0, 10.0], &[13.333; 6])
+                .unwrap();
+        assert!(p < 0.01, "{p}");
+        assert!(chi_square_goodness_of_fit(&[1.0], &[1.0]).is_none());
+        assert!(chi_square_goodness_of_fit(&[1.0, 2.0], &[1.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn rational_approximation() {
+        assert_eq!(continued_fraction(1.25, 10), Some(vec![1, 4]));
+        assert_eq!(continued_fraction(-1.25, 10), Some(vec![-2, 1, 3]));
+        let pi_terms = continued_fraction(std::f64::consts::PI, 5).unwrap();
+        assert_eq!(pi_terms, vec![3, 7, 15, 1, 292]);
+        assert!(continued_fraction(f64::NAN, 5).is_none());
+        assert_eq!(best_rational(std::f64::consts::PI, 10), Some((22, 7)));
+        assert_eq!(best_rational(std::f64::consts::PI, 100), Some((311, 99)));
+        assert_eq!(best_rational(std::f64::consts::PI, 1000), Some((355, 113)));
+        assert_eq!(best_rational(2.0f64.sqrt(), 100), Some((140, 99)));
+        assert_eq!(best_rational(0.333, 10), Some((1, 3)));
+        assert_eq!(best_rational(-1.5, 10), Some((-3, 2)));
+        assert_eq!(best_rational(0.0, 10), Some((0, 1)));
+        assert_eq!(best_rational(7.0, 1), Some((7, 1)));
+        assert!(best_rational(1.5, 0).is_none());
+        assert!(best_rational(f64::INFINITY, 10).is_none());
+        // Approximation error shrinks as the cap grows.
+        let (p, q) = best_rational(std::f64::consts::E, 10_000).unwrap();
+        assert!((p as f64 / q as f64 - std::f64::consts::E).abs() < 1e-8);
+    }
+
+    #[test]
+    fn date_depth_business_easter_julian() {
+        let d = |y, m, day| Date::new(y, m, day).unwrap();
+        // 2026-12-17 is a Thursday.
+        assert_eq!(d(2026, 12, 17).add_business_days(1), d(2026, 12, 18));
+        assert_eq!(d(2026, 12, 18).add_business_days(1), d(2026, 12, 21)); // Fri -> Mon
+        assert_eq!(d(2026, 12, 21).add_business_days(-1), d(2026, 12, 18));
+        assert_eq!(d(2026, 12, 19).add_business_days(1), d(2026, 12, 21)); // Sat -> Mon
+        assert_eq!(d(2026, 12, 20).add_business_days(-1), d(2026, 12, 18)); // Sun -> Fri
+        assert_eq!(d(2026, 12, 19).add_business_days(0), d(2026, 12, 19));
+        assert_eq!(d(2026, 12, 17).add_business_days(5), d(2026, 12, 24));
+        assert_eq!(d(2026, 12, 17).add_business_days(260), d(2027, 12, 16));
+        // Round trip and consistency with business_days_between.
+        let start = d(2026, 1, 5); // Monday
+        let end = start.add_business_days(37);
+        assert_eq!(business_days_between(start, end), 37);
+        assert_eq!(end.add_business_days(-37), start);
+        // nth weekday: US Thanksgiving 2026 = 4th Thursday of Nov.
+        assert_eq!(nth_weekday_of_month(2026, 11, 4, 4), Some(d(2026, 11, 26)));
+        // Last Friday of Dec 2026.
+        assert_eq!(nth_weekday_of_month(2026, 12, 5, -1), Some(d(2026, 12, 25)));
+        assert_eq!(nth_weekday_of_month(2026, 2, 1, 5), None); // no 5th Monday
+        assert_eq!(nth_weekday_of_month(2026, 13, 1, 1), None);
+        // Easter Sundays (Western).
+        assert_eq!(western_easter(2024), Some(d(2024, 3, 31)));
+        assert_eq!(western_easter(2025), Some(d(2025, 4, 20)));
+        assert_eq!(western_easter(2026), Some(d(2026, 4, 5)));
+        assert_eq!(western_easter(2000), Some(d(2000, 4, 23)));
+        assert_eq!(western_easter(0), None);
+        for y in 1900..2100 {
+            assert_eq!(western_easter(y).unwrap().weekday(), 0, "{y}");
+        }
+        // Julian day numbers.
+        assert_eq!(d(1970, 1, 1).julian_day_number(), 2_440_588);
+        assert_eq!(d(2000, 1, 1).julian_day_number(), 2_451_545);
+        assert_eq!(Date::from_julian_day_number(2_451_545), d(2000, 1, 1));
+        assert_eq!(
+            Date::from_julian_day_number(d(1582, 10, 15).julian_day_number()),
+            d(1582, 10, 15)
+        );
     }
 }

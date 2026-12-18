@@ -568,6 +568,240 @@ fn adapt(
     )
 }
 
+/// Numeric second derivative at `x` (central second
+/// difference at shrinking steps). Successive estimates must
+/// agree: at a kink (`abs(x)` at 0) or jump the estimate
+/// diverges like 1/h as the step shrinks, so it is refused
+/// instead of reporting a huge plausible-looking number.
+/// `None` where the function is undefined at or near `x`.
+pub fn second_derivative(expr: &str, x: f64) -> Option<f64> {
+    if !x.is_finite() {
+        return None;
+    }
+    let fx = f(expr, x)?;
+    let base = 1e-4 * x.abs().max(1.0);
+    let mut prev: Option<f64> = None;
+    for shrink in [1.0, 0.5, 0.25, 0.125] {
+        let h = base * shrink;
+        let est = (f(expr, x + h)? - 2.0 * fx + f(expr, x - h)?) / (h * h);
+        if !est.is_finite() {
+            return None;
+        }
+        if let Some(p) = prev {
+            // Agreement to 0.1% relative, with an absolute
+            // floor so a genuinely zero second derivative
+            // (x^4 at 0, estimates ~h^2) is accepted as ~0
+            // while a kink's diverging estimates are not.
+            if (est - p).abs() <= 1e-3 * est.abs().max(p.abs()) + 1e-6 {
+                return Some(est);
+            }
+        }
+        prev = Some(est);
+    }
+    None
+}
+
+/// Tangent line at `x` as (slope, intercept), from
+/// [`derivative`]. `None` exactly where the derivative is:
+/// undefined points, kinks and jumps have no tangent line
+/// here, rather than a fabricated one.
+pub fn tangent_line(expr: &str, x: f64) -> Option<(f64, f64)> {
+    let slope = derivative(expr, x)?;
+    let y = f(expr, x)?;
+    let intercept = y - slope * x;
+    intercept.is_finite().then_some((slope, intercept))
+}
+
+/// Average (mean) value of the function over `[lo, hi]`:
+/// the definite integral divided by the width. A zero-width
+/// interval averages to the point value. `None` exactly
+/// where [`integrate`] refuses, or when the width overflows.
+pub fn average_value(expr: &str, lo: f64, hi: f64) -> Option<f64> {
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    if lo == hi {
+        return f(expr, lo);
+    }
+    let width = hi - lo;
+    if !width.is_finite() {
+        return None;
+    }
+    let avg = integrate(expr, lo, hi)? / width;
+    avg.is_finite().then_some(avg)
+}
+
+/// Arc length of the graph over `[lo, hi]` by adaptive
+/// polyline subdivision: a segment is split until the two
+/// half-segments stop adding length, so kinks (`abs(x)`)
+/// and steep-but-finite stretches are measured, while a
+/// vertical asymptote (undefined midpoint, or length that
+/// keeps growing past the evaluation budget) is refused.
+/// Honest limit: a jump discontinuity is measured as the
+/// vertical segment joining its sides, since the polyline
+/// cannot distinguish it from a very steep slope.
+pub fn arc_length(expr: &str, lo: f64, hi: f64) -> Option<f64> {
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    if lo == hi {
+        return f(expr, lo).map(|_| 0.0);
+    }
+    let (lo, hi) = if hi < lo { (hi, lo) } else { (lo, hi) };
+    let (flo, fhi) = (f(expr, lo)?, f(expr, hi)?);
+    let coarse = (hi - lo).hypot(fhi - flo);
+    if !coarse.is_finite() {
+        return None;
+    }
+    let mut budget = 100_000usize;
+    arc_rec(
+        expr,
+        lo,
+        flo,
+        hi,
+        fhi,
+        40,
+        1e-9 * coarse.max(1.0) / (hi - lo),
+        &mut budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arc_rec(
+    expr: &str,
+    a: f64,
+    fa: f64,
+    b: f64,
+    fb: f64,
+    depth: u32,
+    tol: f64,
+    budget: &mut usize,
+) -> Option<f64> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let m = lerp(a, b, 0.5);
+    if m <= a || m >= b {
+        // Interval exhausted at f64 resolution.
+        return Some((b - a).hypot(fb - fa));
+    }
+    let fm = f(expr, m)?;
+    let left = (m - a).hypot(fm - fa);
+    let right = (b - m).hypot(fb - fm);
+    let refined = left + right;
+    if !refined.is_finite() {
+        return None;
+    }
+    // Tolerance is a density: a segment may contribute
+    // error in proportion to its width, so the total stays
+    // bounded however the subdivision distributes.
+    if depth == 0 || refined - (b - a).hypot(fb - fa) <= tol * (b - a) {
+        return Some(refined);
+    }
+    Some(
+        arc_rec(expr, a, fa, m, fm, depth - 1, tol, budget)?
+            + arc_rec(expr, m, fm, b, fb, depth - 1, tol, budget)?,
+    )
+}
+
+/// Inflection points in `(lo, hi)`: sign changes of the
+/// numeric second derivative on a grid, refined by bisection
+/// on the second derivative itself. A candidate is kept only
+/// if the function is defined there and the concavity signs
+/// on either side genuinely differ, so a pole (`1/x` at 0,
+/// where f'' also changes sign) and a flat touch (`x^4` at
+/// 0, where it does not) are both excluded. Returns (x, y)
+/// pairs. Same grid limits as [`find_roots`]: concavity
+/// flips narrower than a grid cell can be missed.
+pub fn find_inflections(expr: &str, lo: f64, hi: f64) -> Vec<(f64, f64)> {
+    const GRID: usize = 1000;
+    if !valid_range(lo, hi) {
+        return Vec::new();
+    }
+    let step = hi / GRID as f64 - lo / GRID as f64;
+    let seconds: Vec<Option<f64>> = (0..=GRID)
+        .map(|i| second_derivative(expr, grid_x(lo, hi, i, GRID)))
+        .collect();
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    // Exact-zero grid points (x^3 at 0 on a symmetric range)
+    // with opposite concavity either side are inflections the
+    // sign-change scan below would skip over.
+    for i in 1..GRID {
+        if seconds[i] != Some(0.0) {
+            continue;
+        }
+        let (Some(sl), Some(sr)) = (seconds[i - 1], seconds[i + 1]) else {
+            continue;
+        };
+        if sl == 0.0 || sr == 0.0 || (sl < 0.0) == (sr < 0.0) {
+            continue;
+        }
+        let x = grid_x(lo, hi, i, GRID);
+        if let Some(y) = f(expr, x) {
+            out.push((x, y));
+        }
+    }
+    for i in 0..GRID {
+        let (Some(sa), Some(sb)) = (seconds[i], seconds[i + 1]) else {
+            continue;
+        };
+        if sa == 0.0 || sb == 0.0 || (sa < 0.0) == (sb < 0.0) {
+            continue;
+        }
+        let (mut a, mut b) = (grid_x(lo, hi, i, GRID), grid_x(lo, hi, i + 1, GRID));
+        let mut fa = sa;
+        let mut ok = true;
+        for _ in 0..60 {
+            let m = lerp(a, b, 0.5);
+            match second_derivative(expr, m) {
+                Some(sm) if sm != 0.0 => {
+                    if (sm < 0.0) == (fa < 0.0) {
+                        a = m;
+                        fa = sm;
+                    } else {
+                        b = m;
+                    }
+                }
+                Some(_) => {
+                    a = m;
+                    b = m;
+                    break;
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let x = lerp(a, b, 0.5);
+        // Verify: defined here, opposite concavity either side.
+        let delta = step * 0.25;
+        let (Some(y), Some(sl), Some(sr)) = (
+            f(expr, x),
+            second_derivative(expr, x - delta),
+            second_derivative(expr, x + delta),
+        ) else {
+            continue;
+        };
+        if sl == 0.0 || sr == 0.0 || (sl < 0.0) == (sr < 0.0) {
+            continue;
+        }
+        if out
+            .last()
+            .map(|(px, _)| (px - x).abs() > step * 0.5)
+            .unwrap_or(true)
+        {
+            out.push((x, y));
+        }
+    }
+    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
 /// Value table: `rows + 1` (x, y) pairs across `[lo, hi]`
 /// (`rows` capped at [`MAX_TABLE_ROWS`]), y `None` where
 /// undefined. Empty for a non-finite or empty range. For the
@@ -649,8 +883,29 @@ pub fn analysis_summary(expr: &str, lo: f64, hi: f64) -> String {
         };
         parts.push(format!("{}{more}", shown.join(", ")));
     }
+    let inflections = find_inflections(expr, lo, hi);
+    if !inflections.is_empty() {
+        let shown: Vec<String> = inflections
+            .iter()
+            .take(3)
+            .map(|(x, y)| format!("({}, {})", fmt(*x), fmt(*y)))
+            .collect();
+        let more = if inflections.len() > 3 {
+            format!(", +{} more", inflections.len() - 3)
+        } else {
+            String::new()
+        };
+        parts.push(format!("inflection {}{more}", shown.join(", ")));
+    }
     if let Some(area) = integrate(expr, lo, hi) {
         parts.push(format!("integral {}..{} = {}", fmt(lo), fmt(hi), fmt(area)));
+        let width = hi - lo;
+        if width.is_finite() && width != 0.0 {
+            let avg = area / width;
+            if avg.is_finite() {
+                parts.push(format!("average {}", fmt(avg)));
+            }
+        }
     }
     if parts.is_empty() {
         // Distinguish "defined but unremarkable" from "no
@@ -1597,5 +1852,75 @@ mod tests {
             second: 1,
         }]);
         assert!(s.contains("4e-5"), "{s}");
+    }
+
+    #[test]
+    fn calculus_depth_second_tangent_average_arc_inflection() {
+        // Second derivative.
+        close(second_derivative("x^3", 2.0).unwrap(), 12.0, 1e-4);
+        close(second_derivative("sin(x)", 0.0).unwrap(), 0.0, 1e-6);
+        close(
+            second_derivative("exp(x)", 1.0).unwrap(),
+            std::f64::consts::E,
+            1e-5,
+        );
+        close(second_derivative("x^4", 0.0).unwrap(), 0.0, 1e-6);
+        assert!(second_derivative("abs(x)", 0.0).is_none());
+        assert!(second_derivative("sqrt(x)", -1.0).is_none());
+        // Tangent line: x^2 at x=3 is y = 6x - 9.
+        let (slope, intercept) = tangent_line("x^2", 3.0).unwrap();
+        close(slope, 6.0, 1e-5);
+        close(intercept, -9.0, 1e-4);
+        assert!(tangent_line("abs(x)", 0.0).is_none());
+        // Average value: x^2 on [0, 3] averages 3; sin on
+        // [0, pi] averages 2/pi; reversed bounds agree.
+        close(average_value("x^2", 0.0, 3.0).unwrap(), 3.0, 1e-9);
+        close(
+            average_value("sin(x)", 0.0, std::f64::consts::PI).unwrap(),
+            2.0 / std::f64::consts::PI,
+            1e-9,
+        );
+        close(average_value("x^2", 3.0, 0.0).unwrap(), 3.0, 1e-9);
+        close(average_value("x^2", 2.0, 2.0).unwrap(), 4.0, 1e-12);
+        assert!(average_value("1/x", -1.0, 1.0).is_none());
+        // Arc length: 3-4-5 line, kinked abs, quarter circle
+        // sqrt(1-x^2) on [0,1] is pi/2, sqrt(x) on [0,1] is
+        // (1/4)(sqrt(5) + asinh(2)) * ... known value below.
+        close(arc_length("4x/3", 0.0, 3.0).unwrap(), 5.0, 1e-9);
+        close(
+            arc_length("abs(x)", -1.0, 1.0).unwrap(),
+            2.0 * 2.0f64.sqrt(),
+            1e-9,
+        );
+        close(
+            arc_length("sqrt(1-x^2)", 0.0, 1.0).unwrap(),
+            std::f64::consts::FRAC_PI_2,
+            1e-6,
+        );
+        close(
+            arc_length("sqrt(x)", 0.0, 1.0).unwrap(),
+            1.478_942_857_544_597_8,
+            1e-6,
+        );
+        close(arc_length("x", 2.0, 2.0).unwrap(), 0.0, 1e-15);
+        assert!(arc_length("1/x", -1.0, 1.0).is_none());
+        assert!(arc_length("sqrt(x)", -1.0, 1.0).is_none());
+        // Inflections: x^3 at 0, sin at 0 and pi, none for x^4
+        // (touch, no sign change) or 1/x (pole, not a point).
+        let inf = find_inflections("x^3", -2.0, 2.0);
+        assert_eq!(inf.len(), 1, "{inf:?}");
+        close(inf[0].0, 0.0, 1e-6);
+        close(inf[0].1, 0.0, 1e-9);
+        let inf = find_inflections("sin(x)", -0.5, 4.0);
+        assert_eq!(inf.len(), 2, "{inf:?}");
+        close(inf[0].0, 0.0, 1e-6);
+        close(inf[1].0, std::f64::consts::PI, 1e-6);
+        assert!(find_inflections("x^4", -1.0, 1.0).is_empty());
+        assert!(find_inflections("1/x", -1.0, 1.0).is_empty());
+        assert!(find_inflections("x^2", -1.0, 1.0).is_empty());
+        // Summary wiring mentions inflection and average.
+        let s = analysis_summary("x^3", -2.0, 2.0);
+        assert!(s.contains("inflection"), "{s}");
+        assert!(s.contains("average"), "{s}");
     }
 }
