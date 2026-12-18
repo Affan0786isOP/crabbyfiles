@@ -140,6 +140,18 @@ def test_checker(rows, tmp):
     proc = checker_on_fixture()
     check(proc.returncode == 1 and "crabby-nonexistent" in proc.stdout,
           "checker fails on a stale exe in crabbyfiles.iss")
+    iss.write_text(iss.read_text().replace(
+        '\nSource: "x\\crabby-nonexistent.exe"\n', ""))
+    pdf_desktop = (fixture / "packaging/linux/suite"
+                   / "crabby-pdf.desktop")
+    pdf_desktop.write_text("\n".join(
+        line for line in pdf_desktop.read_text().splitlines()
+        if not line.startswith("MimeType=")) + "\n")
+    proc = checker_on_fixture()
+    check(proc.returncode == 1 and "crabby-pdf.desktop" in proc.stdout
+          and "MimeType" in proc.stdout,
+          "checker fails when a static desktop drops its catalog "
+          "MimeType (Open With drift guard)")
 
 
 def test_linux(rows, tmp):

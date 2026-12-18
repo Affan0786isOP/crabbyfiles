@@ -7,6 +7,6 @@ Comment=Local snapshots with verify and restore
 Exec=crabby-backup
 Icon=crabby-backup
 Terminal=false
-Categories=Utility;
+Categories=System;Archiving;Utility;
 Keywords=crabby;snapshot;restore;incremental;verify;copies;history;
 StartupNotify=true
