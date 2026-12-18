@@ -136,6 +136,27 @@ class VerifyReleaseTests(unittest.TestCase):
         proc = self.run_args(str(self.dir), "SHA256SUMS.txt")
         self.assertEqual(proc.returncode, 0)
 
+    def test_oversized_sums_refused_whole(self):
+        # Past the generator's 1 MiB cap: refuse, never parse a
+        # truncated prefix that could hide later entries.
+        text = self.good() + "#" + "A" * (1024 * 1024) + "\n"
+        proc = self.run_verify(text)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("larger than 1048576 bytes", proc.stderr)
+
+    def test_huge_single_line_refused_without_stalling(self):
+        text = "#" + "A" * (8 * 1024 * 1024) + "\n" + self.good()
+        proc = self.run_verify(text)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("larger than 1048576 bytes", proc.stderr)
+
+    def test_too_many_entries_refused(self):
+        lines = "".join(
+            f"{self.hashes['a.zip']}  asset{i}.zip\n" for i in range(1025))
+        proc = self.run_verify(lines)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("more than 1024 assets", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
