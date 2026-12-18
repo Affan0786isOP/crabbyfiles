@@ -18,6 +18,7 @@ use crabby_compat::prefix::{
 };
 use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
+use crabby_compat::qmp::{parse_message, parse_outbound, QmpCommand, QmpSession};
 use crabby_compat::vm::VmState;
 use crabby_compat::vm::{build_vm_plan, detect_qemu, HostCaps, SeamlessVmSpec};
 use crabby_compat::vmimage::{
@@ -33,7 +34,7 @@ use std::time::Duration;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat profile templates\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat profile templates\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -1116,6 +1117,87 @@ fn main() -> ExitCode {
             println!("dry run: nothing was written or launched");
             ExitCode::SUCCESS
         }
+        Some("qmp") => match args.get(1).map(String::as_str) {
+            Some("plan") => {
+                let tag = args.get(3).cloned().unwrap_or_default();
+                let vmstate = args.get(4).cloned().unwrap_or_else(|| "disk0".to_string());
+                let command = match args.get(2).map(String::as_str) {
+                    Some("capabilities") => QmpCommand::Capabilities,
+                    Some("query-status") => QmpCommand::QueryStatus,
+                    Some("stop") => QmpCommand::Stop,
+                    Some("cont") => QmpCommand::Cont,
+                    Some("powerdown") => QmpCommand::SystemPowerdown,
+                    Some("quit") => QmpCommand::Quit,
+                    Some("snapshot-save") => QmpCommand::SnapshotSave { tag, vmstate },
+                    Some("snapshot-load") => QmpCommand::SnapshotLoad { tag, vmstate },
+                    Some("snapshot-delete") => QmpCommand::SnapshotDelete { tag, vmstate },
+                    _ => return usage(),
+                };
+                match command.encode(1) {
+                    Ok(line) => {
+                        println!("{line}");
+                        for note in command.notes() {
+                            println!("note: {note}");
+                        }
+                        println!("dry run: no socket opened, nothing sent");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("refused: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+            Some("check") => {
+                let Some(file) = args.get(2) else {
+                    return usage();
+                };
+                let text = match std::fs::read_to_string(file) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("cannot read transcript: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                if text.len() > 1024 * 1024 {
+                    eprintln!("refused: transcript over the 1 MiB check cap");
+                    return ExitCode::from(1);
+                }
+                let mut session = QmpSession::new();
+                for (n, raw) in text.lines().enumerate() {
+                    let line = raw.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let result = if let Some(sent) = line.strip_prefix("> ") {
+                        parse_outbound(sent).and_then(|(cmd, id)| {
+                            session
+                                .on_send(&cmd, id)
+                                .map(|_| format!("sent {} id={id}", cmd.execute_name()))
+                        })
+                    } else if let Some(received) = line.strip_prefix("< ") {
+                        parse_message(received).and_then(|msg| session.on_receive(&msg))
+                    } else {
+                        Err("line must start with '> ' (sent) or '< ' (received)".into())
+                    };
+                    match result {
+                        Ok(summary) => println!("{}: {summary}", n + 1),
+                        Err(e) => {
+                            eprintln!("refused at line {}: {e}", n + 1);
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                println!(
+                    "ok: negotiated={}, {} pending, {} event(s); nothing was sent",
+                    session.is_negotiated(),
+                    session.pending_count(),
+                    session.events_seen.len()
+                );
+                ExitCode::SUCCESS
+            }
+            _ => usage(),
+        },
         Some("profile") => {
             if args.get(1).map(String::as_str) != Some("templates") {
                 return usage();

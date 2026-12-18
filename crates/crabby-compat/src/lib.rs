@@ -36,6 +36,7 @@ pub mod lifecycle;
 pub mod prefix;
 pub mod probe;
 pub mod profile;
+pub mod qmp;
 mod textfmt;
 pub mod vm;
 pub mod vmimage;
@@ -81,6 +82,10 @@ pub use probe::{
 pub use profile::{
     apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode, DllOverride,
     ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
+};
+pub use qmp::{
+    parse_json, parse_message, parse_outbound, Json, QmpCommand, QmpMessage, QmpSession,
+    MAX_QMP_DEPTH, MAX_QMP_LINE_BYTES, MAX_QMP_PENDING,
 };
 pub use vm::{
     build_vm_plan, detect_qemu, detect_virtiofsd, hypervisor_caps, preferred_hypervisor,

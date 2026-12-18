@@ -9,7 +9,8 @@ image inspect <disk> |
 profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 tools | run <program> [--execute] | vm-run [name] [--execute] |
-gaming import <settings.txt> [--program <exe>]`.
+gaming import <settings.txt> [--program <exe>] |
+qmp plan <command> [tag] [vmstate] | qmp check <transcript.txt>`.
 `run`/`vm-run` are dry-run by default; only `--execute` spawns.
 
 ## What is real
@@ -175,6 +176,16 @@ gaming import <settings.txt> [--program <exe>]`.
   not executed: nothing spawns virtiofsd or QEMU here, and a
   real Linux-guest mount is unproven. No GPU passthrough/VFIO,
   no Looking Glass.
+- QMP is planning/validation only (`qmp.rs`, CLI `qmp plan` /
+  `qmp check`): an allowlist of commands (capabilities,
+  query-status, stop/cont, system_powerdown, quit,
+  snapshot-save/load/delete — no human-monitor escape hatch)
+  encodes to JSON lines, inbound greeting/return/error/event
+  messages parse under size/depth caps, and a session validator
+  enforces greeting-first, capabilities-first negotiation, and
+  id-matched responses. No socket is opened and no live QMP
+  session has been verified; `system_powerdown` is an ACPI
+  request the guest may ignore, and `quit` is a hard stop.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
 - Settings gaming profiles are importable (`gaming.rs`): the

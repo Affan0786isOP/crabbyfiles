@@ -1,0 +1,854 @@
+//! QMP (QEMU Machine Protocol) planning and validation.
+//!
+//! The VM lifecycle states in [`crate::vm::VmState`] had no monitor
+//! surface: nothing encoded QMP commands, parsed the greeting /
+//! return / error / async-event messages, or modelled the
+//! capability-negotiation handshake. This module is that surface —
+//! planning and validation only. Nothing here opens a socket,
+//! spawns QEMU, or sends a byte; a real transport is still owed,
+//! and no live QMP session has been verified.
+//!
+//! Honesty rules:
+//! - Only an allowlist of commands can be encoded. There is no
+//!   `human-monitor-command` escape hatch and no arbitrary
+//!   `execute` string: a caller cannot smuggle a monitor command
+//!   past the allowlist.
+//! - `system_powerdown` is a *request* to the guest (ACPI); it is
+//!   not a stop guarantee. `quit` is the hard stop and is labelled
+//!   as such in the plan notes. Neither is presented as graceful
+//!   shutdown proof.
+//! - Inbound parsing is capped (line size, nesting depth, string
+//!   length) and total: malformed JSON, trailing bytes, and
+//!   duplicate object keys are refused, never partially accepted.
+//! - The session validator enforces the real QMP order: greeting
+//!   first, `qmp_capabilities` as the first command, responses
+//!   matched to pending ids. Async events may arrive any time
+//!   after the greeting, including between a command and its
+//!   response — that is protocol-legal and accepted.
+
+use std::collections::BTreeSet;
+
+/// Largest single QMP line accepted, in bytes. Real QMP messages
+/// are far smaller; this only bounds a hostile/corrupt capture.
+pub const MAX_QMP_LINE_BYTES: usize = 64 * 1024;
+/// Deepest JSON nesting accepted in an inbound message.
+pub const MAX_QMP_DEPTH: usize = 16;
+/// Most commands that may be awaiting a response at once.
+pub const MAX_QMP_PENDING: usize = 16;
+
+// ------------------------------------------------------------ commands
+
+/// The allowlisted QMP commands Crabby may plan. Snapshot commands
+/// carry the vmstate device name QEMU requires; the tag is
+/// validated with the same rules as registry snapshot names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QmpCommand {
+    /// Must be the first command after the greeting.
+    Capabilities,
+    QueryStatus,
+    /// Pause vCPUs (guest state kept, nothing written to disk).
+    Stop,
+    /// Resume vCPUs after [`QmpCommand::Stop`].
+    Cont,
+    /// ACPI power-button request. The guest may ignore it.
+    SystemPowerdown,
+    /// Hard stop: QEMU exits, guest gets no shutdown. Data-loss
+    /// risk for unsaved guest state; labelled in plan notes.
+    Quit,
+    SnapshotSave {
+        tag: String,
+        vmstate: String,
+    },
+    SnapshotLoad {
+        tag: String,
+        vmstate: String,
+    },
+    SnapshotDelete {
+        tag: String,
+        vmstate: String,
+    },
+}
+
+impl QmpCommand {
+    pub fn execute_name(&self) -> &'static str {
+        match self {
+            Self::Capabilities => "qmp_capabilities",
+            Self::QueryStatus => "query-status",
+            Self::Stop => "stop",
+            Self::Cont => "cont",
+            Self::SystemPowerdown => "system_powerdown",
+            Self::Quit => "quit",
+            Self::SnapshotSave { .. } => "snapshot-save",
+            Self::SnapshotLoad { .. } => "snapshot-load",
+            Self::SnapshotDelete { .. } => "snapshot-delete",
+        }
+    }
+
+    /// Human notes a UI must show with the plan. Destructive or
+    /// easily-misread commands say so here, not in fine print.
+    pub fn notes(&self) -> Vec<String> {
+        match self {
+            Self::Capabilities => {
+                vec!["Negotiation only; must be the first command after the greeting".into()]
+            }
+            Self::QueryStatus => vec!["Read-only status query".into()],
+            Self::Stop => vec!["Pauses vCPUs; guest state is kept in RAM only".into()],
+            Self::Cont => vec!["Resumes vCPUs after stop".into()],
+            Self::SystemPowerdown => vec!["ACPI power-button request: the guest may ignore it; \
+                 this is not proof of shutdown"
+                .into()],
+            Self::Quit => vec!["Hard stop: QEMU exits without guest shutdown; \
+                 unsaved guest state can be lost"
+                .into()],
+            Self::SnapshotSave { tag, .. } => {
+                vec![format!(
+                    "Saves VM state as snapshot {tag:?} (job runs async in QEMU)"
+                )]
+            }
+            Self::SnapshotLoad { tag, .. } => vec![format!(
+                "Reverts the running VM to snapshot {tag:?}; current guest state is discarded"
+            )],
+            Self::SnapshotDelete { tag, .. } => {
+                vec![format!("Deletes snapshot {tag:?}; this cannot be undone")]
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::SnapshotSave { tag, vmstate }
+            | Self::SnapshotLoad { tag, vmstate }
+            | Self::SnapshotDelete { tag, vmstate } => {
+                if !crate::vmimage::valid_snapshot_name(tag) {
+                    return Err(format!("invalid snapshot tag {tag:?}"));
+                }
+                if vmstate.is_empty()
+                    || vmstate.len() > 64
+                    || !vmstate
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                {
+                    return Err(format!("invalid vmstate device name {vmstate:?}"));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Encode as one QMP JSON line (no trailing newline) with the
+    /// given numeric id. Ids are caller-allocated and must be
+    /// unique among pending commands; the session validator
+    /// enforces that.
+    pub fn encode(&self, id: u64) -> Result<String, String> {
+        self.validate()?;
+        let mut out = format!("{{\"execute\":{}", json_string(self.execute_name()));
+        match self {
+            Self::SnapshotSave { tag, vmstate }
+            | Self::SnapshotLoad { tag, vmstate }
+            | Self::SnapshotDelete { tag, vmstate } => {
+                // QMP snapshot commands are jobs: job-id is required
+                // and must be unique per job. Derive it from the
+                // command id so a retry with a fresh id cannot
+                // collide with a still-running job of the same tag.
+                out.push_str(&format!(
+                    ",\"arguments\":{{\"job-id\":{},\"tag\":{},\"vmstate\":{},\"devices\":[{}]}}",
+                    json_string(&format!("crabby-{}-{id}", self.execute_name())),
+                    json_string(tag),
+                    json_string(vmstate),
+                    json_string(vmstate),
+                ));
+            }
+            _ => {}
+        }
+        out.push_str(&format!(",\"id\":{id}}}"));
+        Ok(out)
+    }
+}
+
+/// JSON string literal with the escapes JSON requires. Control
+/// characters become `\u00XX`; nothing is emitted raw that could
+/// break out of the string.
+pub fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// ------------------------------------------------------- JSON parsing
+
+/// Minimal JSON value, just enough to validate QMP messages.
+/// Numbers keep their raw text (ids and timestamps are compared
+/// as integers by the caller, never as floats).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Self::Object(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Number(n) => n.parse().ok(),
+            _ => None,
+        }
+    }
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn ws(&mut self) {
+        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r') {
+            self.pos += 1;
+        }
+    }
+    fn peek(&self) -> Result<u8, String> {
+        self.bytes
+            .get(self.pos)
+            .copied()
+            .ok_or_else(|| "unexpected end of JSON".to_string())
+    }
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_QMP_DEPTH {
+            return Err("JSON nested too deeply".into());
+        }
+        self.ws();
+        match self.peek()? {
+            b'{' => {
+                self.pos += 1;
+                let mut pairs: Vec<(String, Json)> = Vec::new();
+                self.ws();
+                if self.peek()? == b'}' {
+                    self.pos += 1;
+                    return Ok(Json::Object(pairs));
+                }
+                loop {
+                    self.ws();
+                    let key = match self.value(depth + 1)? {
+                        Json::String(s) => s,
+                        _ => return Err("object key is not a string".into()),
+                    };
+                    if pairs.iter().any(|(k, _)| *k == key) {
+                        return Err(format!("duplicate object key {key:?}"));
+                    }
+                    self.ws();
+                    if self.peek()? != b':' {
+                        return Err("expected ':' in object".into());
+                    }
+                    self.pos += 1;
+                    let val = self.value(depth + 1)?;
+                    pairs.push((key, val));
+                    self.ws();
+                    match self.peek()? {
+                        b',' => self.pos += 1,
+                        b'}' => {
+                            self.pos += 1;
+                            return Ok(Json::Object(pairs));
+                        }
+                        _ => return Err("expected ',' or '}' in object".into()),
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                self.ws();
+                if self.peek()? == b']' {
+                    self.pos += 1;
+                    return Ok(Json::Array(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    if items.len() > 1024 {
+                        return Err("JSON array too large".into());
+                    }
+                    self.ws();
+                    match self.peek()? {
+                        b',' => self.pos += 1,
+                        b']' => {
+                            self.pos += 1;
+                            return Ok(Json::Array(items));
+                        }
+                        _ => return Err("expected ',' or ']' in array".into()),
+                    }
+                }
+            }
+            b'"' => Ok(Json::String(self.string()?)),
+            b't' => self.literal("true", Json::Bool(true)),
+            b'f' => self.literal("false", Json::Bool(false)),
+            b'n' => self.literal("null", Json::Null),
+            b'-' | b'0'..=b'9' => self.number(),
+            other => Err(format!("unexpected JSON byte 0x{other:02x}")),
+        }
+    }
+    fn literal(&mut self, text: &str, value: Json) -> Result<Json, String> {
+        if self.bytes[self.pos..].starts_with(text.as_bytes()) {
+            self.pos += text.len();
+            Ok(value)
+        } else {
+            Err(format!("invalid JSON literal, expected {text}"))
+        }
+    }
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        if self.peek()? == b'-' {
+            self.pos += 1;
+        }
+        let mut digits = 0;
+        while self.pos < self.bytes.len()
+            && matches!(
+                self.bytes[self.pos],
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+            )
+        {
+            if self.bytes[self.pos].is_ascii_digit() {
+                digits += 1;
+            }
+            self.pos += 1;
+        }
+        if digits == 0 {
+            return Err("invalid JSON number".into());
+        }
+        Ok(Json::Number(
+            String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned(),
+        ))
+    }
+    fn string(&mut self) -> Result<String, String> {
+        // Caller checked the opening quote.
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let byte = self.peek()?;
+            match byte {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self.peek()?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self
+                                .bytes
+                                .get(self.pos..self.pos + 4)
+                                .ok_or("truncated \\u escape")?;
+                            let text = std::str::from_utf8(hex).map_err(|_| "bad \\u escape")?;
+                            let code =
+                                u32::from_str_radix(text, 16).map_err(|_| "bad \\u escape")?;
+                            self.pos += 4;
+                            // Lone surrogates are refused rather than
+                            // replaced: QMP strings are paths/names,
+                            // and silent replacement hides corruption.
+                            let c = char::from_u32(code).ok_or("lone surrogate in JSON string")?;
+                            out.push(c);
+                        }
+                        _ => return Err("invalid JSON string escape".into()),
+                    }
+                }
+                0x00..=0x1f => return Err("raw control character in JSON string".into()),
+                _ => {
+                    // Copy one UTF-8 scalar; the line was already
+                    // validated as UTF-8 by the caller.
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                        .map_err(|_| "invalid UTF-8 in JSON string")?;
+                    let c = rest.chars().next().ok_or("unexpected end of JSON")?;
+                    out.push(c);
+                    self.pos += c.len_utf8();
+                }
+            }
+            if out.len() > MAX_QMP_LINE_BYTES {
+                return Err("JSON string too large".into());
+            }
+        }
+    }
+}
+
+/// Parse one complete JSON text. Trailing non-whitespace bytes are
+/// refused: a QMP line is exactly one message.
+pub fn parse_json(text: &str) -> Result<Json, String> {
+    if text.len() > MAX_QMP_LINE_BYTES {
+        return Err(format!(
+            "QMP line is {} bytes, over the {MAX_QMP_LINE_BYTES}-byte cap",
+            text.len()
+        ));
+    }
+    let mut parser = Parser {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let value = parser.value(0)?;
+    parser.ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("trailing bytes after JSON value".into());
+    }
+    Ok(value)
+}
+
+// ------------------------------------------------------------ messages
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum QmpMessage {
+    Greeting {
+        version: String,
+        capabilities: Vec<String>,
+    },
+    Return {
+        id: Option<u64>,
+        value: Json,
+    },
+    Error {
+        id: Option<u64>,
+        class: String,
+        desc: String,
+    },
+    Event {
+        name: String,
+        seconds: Option<u64>,
+    },
+}
+
+/// Classify one inbound QMP line. A message must be exactly one of
+/// greeting (`QMP` key), return, error, or event; anything else —
+/// including a message carrying two of those keys — is refused.
+pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
+    let value = parse_json(line.trim())?;
+    let Json::Object(_) = value else {
+        return Err("QMP message is not a JSON object".into());
+    };
+    let kinds = ["QMP", "return", "error", "event"]
+        .iter()
+        .filter(|k| value.get(k).is_some())
+        .count();
+    if kinds != 1 {
+        return Err(format!(
+            "QMP message must carry exactly one of QMP/return/error/event, found {kinds}"
+        ));
+    }
+    let id = match value.get("id") {
+        Some(v) => Some(v.as_u64().ok_or("QMP id is not a non-negative integer")?),
+        None => None,
+    };
+    if let Some(greeting) = value.get("QMP") {
+        let version = greeting
+            .get("version")
+            .and_then(|v| {
+                let major = v.get("major")?.as_u64()?;
+                let minor = v.get("minor")?.as_u64()?;
+                let micro = v.get("micro")?.as_u64()?;
+                Some(format!("{major}.{minor}.{micro}"))
+            })
+            .ok_or("QMP greeting lacks a numeric version")?;
+        let capabilities = match greeting.get("capabilities") {
+            Some(Json::Array(items)) => items
+                .iter()
+                .map(|i| {
+                    i.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| "QMP capability is not a string".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("QMP greeting lacks a capabilities array".into()),
+        };
+        return Ok(QmpMessage::Greeting {
+            version,
+            capabilities,
+        });
+    }
+    if let Some(ret) = value.get("return") {
+        return Ok(QmpMessage::Return {
+            id,
+            value: ret.clone(),
+        });
+    }
+    if let Some(error) = value.get("error") {
+        let class = error
+            .get("class")
+            .and_then(Json::as_str)
+            .ok_or("QMP error lacks a class")?
+            .to_string();
+        let desc = error
+            .get("desc")
+            .and_then(Json::as_str)
+            .ok_or("QMP error lacks a desc")?
+            .to_string();
+        return Ok(QmpMessage::Error { id, class, desc });
+    }
+    let name = value
+        .get("event")
+        .and_then(Json::as_str)
+        .ok_or("QMP event name is not a string")?
+        .to_string();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(format!("invalid QMP event name {name:?}"));
+    }
+    let seconds = value
+        .get("timestamp")
+        .and_then(|t| t.get("seconds"))
+        .and_then(Json::as_u64);
+    Ok(QmpMessage::Event { name, seconds })
+}
+
+// ------------------------------------------------------------- session
+
+/// Validates the order of a QMP conversation: greeting first,
+/// `qmp_capabilities` before any other command, responses matched
+/// to pending ids, events accepted after the greeting. It sends
+/// nothing; callers feed it what they plan to send and what they
+/// received (or a captured transcript, via the CLI).
+#[derive(Clone, Debug, Default)]
+pub struct QmpSession {
+    greeted: bool,
+    negotiated: bool,
+    pending: BTreeSet<u64>,
+    pub events_seen: Vec<String>,
+}
+
+impl QmpSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_negotiated(&self) -> bool {
+        self.negotiated
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Record an outbound command. Refuses commands before the
+    /// greeting, anything but `qmp_capabilities` before
+    /// negotiation completes, duplicate pending ids, and more
+    /// than [`MAX_QMP_PENDING`] in flight.
+    pub fn on_send(&mut self, command: &QmpCommand, id: u64) -> Result<String, String> {
+        if !self.greeted {
+            return Err("QMP command sent before the greeting".into());
+        }
+        if !self.negotiated && !matches!(command, QmpCommand::Capabilities) {
+            return Err(format!(
+                "QMP command {} sent before qmp_capabilities negotiation",
+                command.execute_name()
+            ));
+        }
+        if self.negotiated && matches!(command, QmpCommand::Capabilities) {
+            return Err("qmp_capabilities sent twice".into());
+        }
+        if self.pending.contains(&id) {
+            return Err(format!("QMP id {id} already pending"));
+        }
+        if self.pending.len() >= MAX_QMP_PENDING {
+            return Err(format!("more than {MAX_QMP_PENDING} QMP commands pending"));
+        }
+        let line = command.encode(id)?;
+        self.pending.insert(id);
+        Ok(line)
+    }
+
+    /// Record an inbound message. Returns a short human summary.
+    /// A return/error with an unknown or missing id is refused —
+    /// silently accepting it would hide a desynced stream.
+    pub fn on_receive(&mut self, message: &QmpMessage) -> Result<String, String> {
+        match message {
+            QmpMessage::Greeting {
+                version,
+                capabilities,
+            } => {
+                if self.greeted {
+                    return Err("second QMP greeting".into());
+                }
+                self.greeted = true;
+                Ok(format!(
+                    "greeting: QEMU {version}, {} capabilit{}",
+                    capabilities.len(),
+                    if capabilities.len() == 1 { "y" } else { "ies" }
+                ))
+            }
+            QmpMessage::Return { id, .. } | QmpMessage::Error { id, .. } => {
+                if !self.greeted {
+                    return Err("QMP response before the greeting".into());
+                }
+                let id = id.ok_or("QMP response without an id cannot be matched")?;
+                if !self.pending.remove(&id) {
+                    return Err(format!("QMP response for unknown id {id}"));
+                }
+                if !self.negotiated {
+                    // The only command that can be pending before
+                    // negotiation is qmp_capabilities (enforced in
+                    // on_send), so its response completes it. An
+                    // error response means negotiation failed and
+                    // the session must not proceed as negotiated.
+                    if matches!(message, QmpMessage::Error { .. }) {
+                        return Err("qmp_capabilities negotiation failed".into());
+                    }
+                    self.negotiated = true;
+                    return Ok("negotiated".into());
+                }
+                Ok(match message {
+                    QmpMessage::Return { .. } => format!("return id={id}"),
+                    QmpMessage::Error { class, desc, .. } => {
+                        format!("error id={id} {class}: {desc}")
+                    }
+                    _ => unreachable!(),
+                })
+            }
+            QmpMessage::Event { name, .. } => {
+                if !self.greeted {
+                    return Err("QMP event before the greeting".into());
+                }
+                self.events_seen.push(name.clone());
+                Ok(format!("event {name}"))
+            }
+        }
+    }
+}
+
+/// Parse an outbound capture line (`{"execute":...,"id":N}`) back
+/// into an allowlisted command. Used by the transcript checker so
+/// a capture cannot claim a command Crabby would never send.
+pub fn parse_outbound(line: &str) -> Result<(QmpCommand, u64), String> {
+    let value = parse_json(line.trim())?;
+    let execute = value
+        .get("execute")
+        .and_then(Json::as_str)
+        .ok_or("outbound QMP line lacks an execute string")?;
+    let id = value
+        .get("id")
+        .and_then(Json::as_u64)
+        .ok_or("outbound QMP line lacks a numeric id")?;
+    let snapshot = |save: bool, load: bool| -> Result<QmpCommand, String> {
+        let args = value
+            .get("arguments")
+            .ok_or("snapshot command lacks arguments")?;
+        let tag = args
+            .get("tag")
+            .and_then(Json::as_str)
+            .ok_or("snapshot command lacks a tag")?
+            .to_string();
+        let vmstate = args
+            .get("vmstate")
+            .and_then(Json::as_str)
+            .ok_or("snapshot command lacks vmstate")?
+            .to_string();
+        Ok(if save {
+            QmpCommand::SnapshotSave { tag, vmstate }
+        } else if load {
+            QmpCommand::SnapshotLoad { tag, vmstate }
+        } else {
+            QmpCommand::SnapshotDelete { tag, vmstate }
+        })
+    };
+    let command = match execute {
+        "qmp_capabilities" => QmpCommand::Capabilities,
+        "query-status" => QmpCommand::QueryStatus,
+        "stop" => QmpCommand::Stop,
+        "cont" => QmpCommand::Cont,
+        "system_powerdown" => QmpCommand::SystemPowerdown,
+        "quit" => QmpCommand::Quit,
+        "snapshot-save" => snapshot(true, false)?,
+        "snapshot-load" => snapshot(false, true)?,
+        "snapshot-delete" => snapshot(false, false)?,
+        other => return Err(format!("QMP command {other:?} is not in the allowlist")),
+    };
+    command.validate()?;
+    Ok((command, id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GREETING: &str =
+        r#"{"QMP":{"version":{"major":9,"minor":1,"micro":0},"capabilities":["oob"]}}"#;
+
+    #[test]
+    fn encode_allowlist_and_escaping() {
+        assert_eq!(
+            QmpCommand::Capabilities.encode(1).unwrap(),
+            r#"{"execute":"qmp_capabilities","id":1}"#
+        );
+        let save = QmpCommand::SnapshotSave {
+            tag: "before-update".into(),
+            vmstate: "disk0".into(),
+        };
+        let line = save.encode(7).unwrap();
+        assert!(
+            line.contains(r#""job-id":"crabby-snapshot-save-7""#),
+            "{line}"
+        );
+        assert!(line.contains(r#""devices":["disk0"]"#), "{line}");
+        // Hostile tags/vmstate are refused, not escaped into validity.
+        for bad in ["../evil", "a b", "", "x\"y"] {
+            assert!(QmpCommand::SnapshotSave {
+                tag: bad.into(),
+                vmstate: "disk0".into()
+            }
+            .encode(1)
+            .is_err());
+        }
+        assert!(QmpCommand::SnapshotDelete {
+            tag: "ok".into(),
+            vmstate: "disk0;rm".into()
+        }
+        .encode(1)
+        .is_err());
+        assert_eq!(json_string("a\"b\\c\nd\u{1}"), r#""a\"b\\c\nd\u0001""#);
+        // Destructive commands carry their warning in notes.
+        assert!(QmpCommand::Quit.notes()[0].contains("Hard stop"));
+        assert!(QmpCommand::SystemPowerdown.notes()[0].contains("may ignore"));
+    }
+
+    #[test]
+    fn parse_messages_and_refusals() {
+        match parse_message(GREETING).unwrap() {
+            QmpMessage::Greeting {
+                version,
+                capabilities,
+            } => {
+                assert_eq!(version, "9.1.0");
+                assert_eq!(capabilities, vec!["oob"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            parse_message(r#"{"return":{"status":"running"},"id":2}"#).unwrap(),
+            QmpMessage::Return { id: Some(2), .. }
+        ));
+        assert!(matches!(
+            parse_message(r#"{"error":{"class":"GenericError","desc":"nope"},"id":3}"#).unwrap(),
+            QmpMessage::Error { id: Some(3), .. }
+        ));
+        assert!(matches!(
+            parse_message(
+                r#"{"event":"SHUTDOWN","timestamp":{"seconds":10,"microseconds":5},"data":{"guest":true}}"#
+            )
+            .unwrap(),
+            QmpMessage::Event { seconds: Some(10), .. }
+        ));
+        for bad in [
+            r#"{"return":{},"event":"STOP"}"#,                      // two kinds
+            r#"{"return":{},"return":{}}"#,                         // duplicate key
+            r#"{"return":{}} trailing"#,                            // trailing bytes
+            r#"{"event":"lowercase"}"#,                             // bad event name
+            r#"{"QMP":{"version":{"major":9},"capabilities":[]}}"#, // partial version
+            r#"{"error":{"class":"GenericError"}}"#,                // no desc
+            "[1,2,3]",                                              // not an object
+            "{\"return\":\"bad\\ud800\"}",                          // lone surrogate
+        ] {
+            assert!(parse_message(bad).is_err(), "{bad}");
+        }
+        let deep = format!("{{\"return\":{}}}", "[".repeat(40));
+        assert!(parse_message(&deep).is_err());
+    }
+
+    #[test]
+    fn session_order_enforced() {
+        let mut s = QmpSession::new();
+        assert!(s.on_send(&QmpCommand::Capabilities, 1).is_err()); // before greeting
+        s.on_receive(&parse_message(GREETING).unwrap()).unwrap();
+        assert!(s.on_receive(&parse_message(GREETING).unwrap()).is_err()); // second greeting
+        assert!(s.on_send(&QmpCommand::QueryStatus, 1).is_err()); // before negotiation
+        s.on_send(&QmpCommand::Capabilities, 1).unwrap();
+        assert!(s.on_send(&QmpCommand::QueryStatus, 1).is_err()); // dup id / unnegotiated
+                                                                  // Event between command and response is legal.
+        s.on_receive(&parse_message(r#"{"event":"RESET"}"#).unwrap())
+            .unwrap();
+        assert_eq!(
+            s.on_receive(&parse_message(r#"{"return":{},"id":1}"#).unwrap())
+                .unwrap(),
+            "negotiated"
+        );
+        assert!(s.is_negotiated());
+        assert!(s.on_send(&QmpCommand::Capabilities, 2).is_err()); // twice
+        s.on_send(&QmpCommand::SystemPowerdown, 2).unwrap();
+        assert!(s
+            .on_receive(&parse_message(r#"{"return":{},"id":99}"#).unwrap())
+            .is_err()); // unknown id
+        assert!(s
+            .on_receive(&parse_message(r#"{"return":{}}"#).unwrap())
+            .is_err()); // no id
+        let summary = s
+            .on_receive(
+                &parse_message(
+                    r#"{"error":{"class":"GenericError","desc":"guest refused"},"id":2}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(summary.contains("guest refused"), "{summary}");
+        assert_eq!(s.pending_count(), 0);
+        assert_eq!(s.events_seen, vec!["RESET"]);
+    }
+
+    #[test]
+    fn negotiation_error_and_outbound_allowlist() {
+        let mut s = QmpSession::new();
+        s.on_receive(&parse_message(GREETING).unwrap()).unwrap();
+        s.on_send(&QmpCommand::Capabilities, 1).unwrap();
+        assert!(s
+            .on_receive(
+                &parse_message(r#"{"error":{"class":"CommandNotFound","desc":"no"},"id":1}"#)
+                    .unwrap()
+            )
+            .is_err());
+        assert!(!s.is_negotiated());
+
+        let (cmd, id) = parse_outbound(
+            r#"{"execute":"snapshot-load","arguments":{"job-id":"j","tag":"snap1","vmstate":"disk0","devices":["disk0"]},"id":5}"#,
+        )
+        .unwrap();
+        assert_eq!(id, 5);
+        assert!(matches!(cmd, QmpCommand::SnapshotLoad { .. }));
+        // No monitor escape hatch, ever.
+        assert!(parse_outbound(
+            r#"{"execute":"human-monitor-command","arguments":{"command-line":"quit"},"id":6}"#
+        )
+        .is_err());
+        assert!(parse_outbound(r#"{"execute":"quit"}"#).is_err()); // no id
+    }
+}
