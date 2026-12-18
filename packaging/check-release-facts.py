@@ -12,6 +12,9 @@ Guards the counts that silently stale between releases:
 - Draft notes must stay labelled DRAFT / not published while
   no v0.2.0 tag claim is made (publishing is Roshan-gated;
   this checker never publishes anything).
+- Every repo path backticked in docs/RELEASE_CHECKLIST.md
+  exists, so a renamed script/doc cannot leave the checklist
+  pointing at nothing on release day.
 
 Read-only. Exit 1 with one line per drift.
 """
@@ -87,12 +90,77 @@ def check(root):
         problems.append("draft notes lost their DRAFT/not-published label")
     if "no `v0.2.0` tag" not in draft:
         problems.append("draft notes no longer state no v0.2.0 tag exists")
+    problems.extend(checklist_path_problems(root))
+    return problems
+
+
+# Backticked repo-relative paths in the release checklist. Globs
+# (crates/*/Cargo.toml, draft-*/) and placeholders (<version>) are
+# patterns, not paths, and are skipped. Bare script names
+# (`check-macos.py`) must exist under packaging/ or tools/; other
+# bare names (INSTALL-MACOS.md, SHA256SUMS.txt) are generated
+# artifacts, not repo files, and are not pinned.
+_PATH_RE = re.compile(
+    r"^(?:packaging|tools|docs|crates|screenshots|android|assets|apps)/"
+    r"[A-Za-z0-9_./-]+$"
+)
+_BARE_SCRIPT_RE = re.compile(r"^[A-Za-z0-9_-]+\.(?:py|sh|ps1)$")
+_ROOT_FILES = ("CHANGELOG.md", "Cargo.lock", "LICENSE")
+
+
+def checklist_path_problems(root):
+    problems = []
+    checklist = (root / "docs/RELEASE_CHECKLIST.md").read_text()
+    seen = set()
+    for span in re.findall(r"`([^`]+)`", checklist):
+        for token in span.replace("\\", "/").split():
+            token = token.strip("\"'(),:;")
+            if token in seen or "*" in token or "<" in token:
+                continue
+            seen.add(token)
+            if _PATH_RE.match(token):
+                if not (root / token).exists():
+                    problems.append(
+                        f"RELEASE_CHECKLIST.md references missing path {token}"
+                    )
+            elif _BARE_SCRIPT_RE.match(token):
+                found = any(
+                    next((root / d).rglob(token), None) is not None
+                    for d in ("packaging", "tools")
+                )
+                if not found:
+                    problems.append(
+                        f"RELEASE_CHECKLIST.md references missing script {token}"
+                    )
+            elif token in _ROOT_FILES and not (root / token).exists():
+                problems.append(
+                    f"RELEASE_CHECKLIST.md references missing root file {token}"
+                )
     return problems
 
 
 def self_test():
     # Wrong-count detection on synthetic text via check() pieces.
     assert re.findall(r"\*\*(\d+) typed actions\*\*", "**1 typed actions**") == ["1"]
+    # Checklist path pin: existing paths pass, renamed/missing fail,
+    # globs and generated-artifact names are not pinned.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        (root / "docs").mkdir()
+        (root / "packaging").mkdir()
+        (root / "packaging/real.py").write_text("")
+        (root / "docs/RELEASE_CHECKLIST.md").write_text(
+            "run `python3 packaging/real.py`, see `crates/*/Cargo.toml`,"
+            " ship `SHA256SUMS.txt`\n"
+        )
+        assert checklist_path_problems(root) == []
+        (root / "docs/RELEASE_CHECKLIST.md").write_text(
+            "run `packaging/renamed-away.py` and `check-gone.py`\n"
+        )
+        problems = checklist_path_problems(root)
+        assert len(problems) == 2, problems
     return True
 
 
