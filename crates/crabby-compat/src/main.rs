@@ -1548,8 +1548,45 @@ fn vm_registry_cli(args: &[String]) -> ExitCode {
     }
 }
 
+/// Collect argv as UTF-8 strings. `std::env::args()` panics
+/// (rc101) on a non-UTF8 argument; a usage error is the honest
+/// refusal, so collect via `args_os` and convert explicitly.
+fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod utf8_args_tests {
+    use super::utf8_args;
+    use std::ffi::OsString;
+
+    #[test]
+    fn valid_utf8_args_pass_through() {
+        let got = utf8_args([OsString::from("--help"), OsString::from("x")].into_iter()).unwrap();
+        assert_eq!(got, vec!["--help".to_string(), "x".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_arg_refused_not_panicked() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![0xff, 0xfe]);
+        assert!(utf8_args([OsString::from("ok"), bad].into_iter()).is_err());
+    }
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match utf8_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-compat: {e}");
+            return usage();
+        }
+    };
     let roots = ProbeRoots::from_env();
     match args.first().map(String::as_str) {
         Some("detect") => {
