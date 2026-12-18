@@ -82,7 +82,19 @@ per-job failure backoff (`daemon-state.txt`, 5m doubling
 to 6h + deterministic jitter, success clears, lock-held
 is not a failure, malformed state fails closed, manual
 runs ignore it), and agent facade `daemon_status`
-(read-only, bounded; bus registration still owed).
+(read-only, bounded; bus registration still owed). Leap-19: multi-job
+orchestration planner (`src/orchestration.rs`, pure):
+dependency DAG waves under parallelism/CPU/IO budgets,
+exclusive groups (same disk/uplink never share a wave),
+priority aging for overdue jobs, byte-budget and
+maintenance-window deferrals with named reasons (dependents
+of deferred/disabled jobs defer transitively), oversized-job
+and cycle blockers, critical path, plan fingerprint for
+confirm-before-run, and failure simulation (skip-dependents
+transitively with root cause, exact rerun set). The daemon
+does not execute waves yet: it still runs due jobs
+sequentially in jobs-file order, and GUI/agent wiring for
+the planner is still owed.
 
 Honest limits / not yet:
 

@@ -229,9 +229,15 @@ pub use daemon::{
 };
 pub mod integrity;
 pub mod lock;
+pub mod orchestration;
 pub use lock::{
     execute_lock_break, plan_lock_break, JobLock, LockBreakEntry, LockBreakPlan, LockOwner,
     JOB_LOCK_NAME, LEGACY_DAEMON_LOCK_NAME,
+};
+pub use orchestration::{
+    plan_orchestration, simulate_outcomes, DeferredJob, FailurePolicy, JobNode, OrchestrationPlan,
+    OrchestrationPolicy, OutcomeSimulation, PlannedJob, SimulatedOutcome, Wave, MAX_AGING_BONUS,
+    MAX_ORCHESTRATION_EDGES, MAX_ORCHESTRATION_JOBS,
 };
 pub mod planning;
 pub mod retention;

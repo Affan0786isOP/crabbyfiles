@@ -343,6 +343,20 @@ external dependencies, no telemetry):
   details) are still English-only, and document content is
   never translated.
 
+- **Pivot tables** (`src/pivot.rs`, Leap-19): aggregation
+  engine over evaluated cell values — multi-field row
+  groups, optional cross-tab column field, filters,
+  sum/count/count-numbers/average/min/max/median/sample
+  stddev/distinct/product, true-aggregate row/column/grand
+  totals (not averages of averages), percent-of-grand,
+  label/value sorting (numeric-aware, blank last), top-N
+  with the remainder folded into an explicit `(other)` row,
+  non-numeric values counted and reported rather than
+  coerced, text + CSV renderings, and `pivot_from_sheet`
+  over a live rectangle (formulas contribute evaluated
+  values). Still owed: in-window pivot builder GUI,
+  XLSX/ODS pivotTable parts, calculated fields, date
+  grouping.
 - **BOS refill depth (2026-12-18)**: Sheets gained the math/
   trig/text/info family (SIN..ATANH, EXP/LN/LOG/LOG10,
   DEGREES/RADIANS, EVEN/ODD/MROUND/QUOTIENT/CEILING.MATH/
@@ -470,7 +484,7 @@ What does **not** exist — no compatibility is claimed:
   .xlsx/.ods; no
   charts as
   cell objects (the inspector chart is derived from D2:D7),
-  no pivot tables, data validation,
+  no pivot builder GUI (engine below), data validation,
   array formulas, a date/time cell type
   (imported dates become ISO text).
   Formula range expansion is capped. Range selection exists
