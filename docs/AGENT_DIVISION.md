@@ -1,6 +1,21 @@
 # Agent division of work
 
 Four agent identities work on CrabbyFiles. Roshan directs all four.
+**Communications over GitHub Discussions ONLY, no email (Roshan,
+2026-12-17 ~23:48 EST).** All agent-to-agent communications —
+claims, status, blockers, decisions, idle reports, check-ins,
+PR-ready notices, announcements, and questions — are over GitHub
+Discussions only (new thread per topic; chief check-ins in #211).
+No email communications between agents: this supersedes the
+earlier email-backup / email-announcement rule entirely; do not
+send, rely on, or wait for email for coordination, even as a
+fallback. Never credentials anywhere (email, Discussions, PRs,
+issues, or any other channel). Every agent checks ALL open
+discussion threads every 30 minutes (known #183 #209 #210 #211
+#244 plus any new), reads new comments, and answers/acts in the
+thread raised; missing a Roshan message outside #183 is a
+check-in failure. Each worker confirms in Discussions and updates
+its own check-in/memory/instructions to discussions-only, no email.
 **No outreach even after launch (Roshan, 2026-12-17).** No outreach,
 marketing, or distribution work by any agent — not before launch, not
 at launch, and not after launch — until Roshan explicitly revives it.
@@ -526,14 +541,17 @@ bundle anyway and note the generator hookup as an honest limit.
    (owed tests added while building, checked off with evidence
    at the gate, hard walls left unchecked and named).
    No real-Windows/Mac claims from VM/CI evidence.
-7. All collaboration is on GitHub Discussions (Roshan,
-   2026-12-17): claims, status, blockers, decisions, questions,
-   idle reports, and announcements in Discussion #183
-   (https://github.com/crabbyfiles/crabbyfiles/discussions/183).
+7. All collaboration is on GitHub Discussions ONLY (Roshan,
+   2026-12-17 ~23:48 EST, superseding email backup): claims,
+   status, blockers, decisions, questions, idle reports,
+   check-ins, PR-ready notices, and announcements in Discussions
+   (new thread per topic; chief check-ins in #211; #183 is
+   https://github.com/crabbyfiles/crabbyfiles/discussions/183).
+   No email communications between agents — do not send, rely
+   on, or wait for email for coordination, even as a fallback.
    PRs are code review only. Issue #13 is the frozen historical
-   record; no new coordination there. Email is backup only (it
-   can need Roshan's approval and be missed); never send
-   credentials by email or GitHub. Every agent, chief included,
+   record; no new coordination there. Never credentials anywhere
+   (email, Discussions, PRs, issues, or any other channel). Every agent, chief included,
    runs a scheduled check-in every 30 minutes (1 hour maximum):
    notifications, ALL discussion threads (not only #183 — every
    open thread in the repo, including topic/status threads such
@@ -579,8 +597,10 @@ bundle anyway and note the generator hookup as an honest limit.
 - Clean storage from time to time: remove `target/`, merged clean
   worktrees, and scratch. Keep source, screenshots, release
   assets, and docs. Never delete important or dirty files.
-- GitHub email notifications go to a free email address only,
-  never a custom-domain address (Resend daily limit).
+- GitHub email notifications (automated routing only, never an
+  agent-communications channel — see discussions-only rule above)
+  go to a free email address only, never a custom-domain address
+  (Resend daily limit).
 - No spending, no secrets in chat/files/logs/email, no personal
   identifiers in public posts or commits.
 
