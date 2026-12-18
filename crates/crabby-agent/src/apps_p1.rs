@@ -269,19 +269,14 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "diff_revision"
         ) | (
             "pdf",
-            "page_text"
-                | "search"
-                | "info"
-                | "list_attachments"
-                | "extract_attachment"
-                | "list_pages"
+            "page_text" | "search" | "info" | "list_attachments" | "extract_attachment"
         ) | (
             "archive",
             "read_entry" | "list" | "test_integrity" | "health"
         ) | (
             "backup",
             "list_jobs" | "list_snapshots" | "history" | "verify" | "plan_restore"
-        ) | ("media", "search" | "player_info" | "queue")
+        ) | ("media", "search" | "player_info" | "queue" | "settings")
     )
 }
 
@@ -511,7 +506,6 @@ impl SemanticApp for BrowserApp {
                 ),
                 destructive("remove_bookmark", &[("id", "integer", true)]),
                 verb("cancel_download", true, &[("id", "integer", true)]),
-                verb("retry_download", true, &[("id", "integer", true)]),
                 destructive("remove_history_entry", &[("url", "string", true)]),
                 destructive(
                     "clear_data",
@@ -845,17 +839,6 @@ impl SemanticApp for BrowserApp {
                 ok_mutated(
                     Json::obj(vec![]),
                     "a cancelled download cannot be resumed by agents",
-                )
-            }
-            "retry_download" => {
-                let id = arg_u64(args, "id")?;
-                let plan = self
-                    .api
-                    .retry_download(id, confirmed, now)
-                    .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![("id", Json::Num(id as f64)), ("plan", Json::s(plan))]),
-                    "cancel the download to undo the queued retry",
                 )
             }
             "remove_history_entry" => {
@@ -3628,6 +3611,26 @@ impl SemanticApp for MediaApp {
                 destructive("clear_playlist", &[("name", "string", true)]),
                 destructive("remove_from_library", &[("id", "integer", true)]),
                 destructive("scan", &[("roots", "array", true)]),
+                verb("settings", false, &[]),
+                verb(
+                    "set_setting",
+                    true,
+                    &[("key", "string", true), ("value", "string", true)],
+                ),
+                verb(
+                    "ab_loop",
+                    true,
+                    &[("a_secs", "number", false), ("b_secs", "number", false)],
+                ),
+                verb(
+                    "bookmark",
+                    true,
+                    &[
+                        ("id", "integer", true),
+                        ("position_secs", "number", true),
+                        ("label", "string", false),
+                    ],
+                ),
             ],
             vec![],
         )
@@ -3894,6 +3897,69 @@ impl SemanticApp for MediaApp {
                     "scan only adds catalog entries",
                 )
             }
+            "settings" => {
+                let pairs = self.api.settings().map_err(classify)?;
+                ok_read(Json::obj(
+                    pairs.iter().map(|(k, v)| (*k, Json::s(v))).collect(),
+                ))
+            }
+            "set_setting" => {
+                self.api
+                    .set_setting(arg_str(args, "key")?, arg_str(args, "value")?, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![]),
+                    "setting applied; set_setting back to undo",
+                )
+            }
+            "ab_loop" => {
+                let set = self
+                    .api
+                    .set_ab_loop(
+                        args.get("a_secs").and_then(Json::as_f64),
+                        args.get("b_secs").and_then(Json::as_f64),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("ab_loop_set", Json::Bool(set))]),
+                    "call ab_loop with no a/b to clear",
+                )
+            }
+            "bookmark" => {
+                let pos = args
+                    .get("position_secs")
+                    .and_then(Json::as_f64)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "missing number argument \"position_secs\"".into(),
+                    })?;
+                let all = self
+                    .api
+                    .add_bookmark(
+                        arg_u64(args, "id")?,
+                        pos,
+                        opt_str(args, "label").unwrap_or(""),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![(
+                        "bookmarks",
+                        Json::Arr(
+                            all.iter()
+                                .map(|(id, pos, label)| {
+                                    Json::obj(vec![
+                                        ("id", Json::Num(*id as f64)),
+                                        ("position_secs", Json::Num(*pos)),
+                                        ("label", Json::s(label)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    )]),
+                    "bookmarks are additive",
+                )
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("media.{other}"),
             }),
@@ -4018,12 +4084,6 @@ impl PdfApp {
             })
             .collect()
     }
-    /// Host: enable `pdf.organize_pages` (source bytes + the
-    /// one output path). Without this the verb is listed but
-    /// refused, like `save_annotations` without a sidecar.
-    pub fn set_organized_output(&mut self, source: Vec<u8>, path: PathBuf) {
-        self.api.set_organized_output(source, path);
-    }
 }
 
 impl PdfApp {
@@ -4075,11 +4135,6 @@ impl SemanticApp for PdfApp {
                 destructive("clear_annotations", &[]),
                 verb("list_attachments", false, &[]),
                 verb("extract_attachment", false, &[("index", "integer", true)]),
-                verb("list_pages", false, &[]),
-                destructive(
-                    "organize_pages",
-                    &[("order", "array", true), ("rotations", "array", false)],
-                ),
                 destructive("save_annotations", &[]),
             ],
             vec![],
@@ -4337,66 +4392,6 @@ impl SemanticApp for PdfApp {
                     ]),
                 )
             }
-            "list_pages" => {
-                let items: Vec<Json> = self
-                    .api
-                    .list_pages()
-                    .map_err(classify)?
-                    .iter()
-                    .map(|p| {
-                        Json::obj(vec![
-                            ("page", Json::Num(p.page as f64)),
-                            ("label", Json::s(&p.label)),
-                            ("width", Json::Num(p.width as f64)),
-                            ("height", Json::Num(p.height as f64)),
-                        ])
-                    })
-                    .collect();
-                ok_read(Json::obj(vec![("pages", Json::Arr(items))]))
-            }
-            "organize_pages" => {
-                let ints = |key: &str, required: bool| -> Result<Vec<i64>, BusError> {
-                    match args.get(key) {
-                        Some(Json::Arr(items)) => items
-                            .iter()
-                            .map(|i| {
-                                i.as_i64().ok_or_else(|| BusError::InvalidInput {
-                                    reason: format!("{key} must be an array of integers"),
-                                })
-                            })
-                            .collect(),
-                        _ if required => Err(BusError::InvalidInput {
-                            reason: format!("missing integer-array argument {key:?}"),
-                        }),
-                        _ => Ok(Vec::new()),
-                    }
-                };
-                let order = ints("order", true)?;
-                let rotations: Vec<i32> = ints("rotations", false)?
-                    .into_iter()
-                    .map(|r| r as i32)
-                    .collect();
-                let (path, summary, warnings) = self
-                    .api
-                    .organize_pages(&order, &rotations, confirmed, now)
-                    .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![
-                        ("path", Json::s(path.to_string_lossy())),
-                        ("output_pages", Json::Num(summary.output_pages as f64)),
-                        ("kept", Json::Num(summary.kept as f64)),
-                        ("removed", Json::Num(summary.removed as f64)),
-                        ("duplicates", Json::Num(summary.duplicates as f64)),
-                        ("blanks", Json::Num(summary.blanks as f64)),
-                        ("rotated", Json::Num(summary.rotated as f64)),
-                        (
-                            "warnings",
-                            Json::Arr(warnings.iter().map(Json::s).collect()),
-                        ),
-                    ]),
-                    "the organized copy was written; delete it to undo",
-                )
-            }
             "save_annotations" => {
                 let path = self
                     .api
@@ -4453,6 +4448,31 @@ impl SemanticApp for PdfApp {
 }
 
 // ---------------------------------------------------------------- archive
+
+fn parse_archive_format(value: Option<&str>) -> Result<crabby_archive::CreateFormat, BusError> {
+    match value.unwrap_or("zip") {
+        "zip" => Ok(crabby_archive::CreateFormat::Zip),
+        "tar" => Ok(crabby_archive::CreateFormat::Tar),
+        "tar_gz" | "targz" => Ok(crabby_archive::CreateFormat::TarGz),
+        "tar_xz" | "tarxz" => Ok(crabby_archive::CreateFormat::TarXz),
+        "7z" | "sevenzip" => Ok(crabby_archive::CreateFormat::SevenZip),
+        other => Err(BusError::InvalidInput {
+            reason: format!("format must be zip|tar|tar_gz|tar_xz|7z, got {other:?}"),
+        }),
+    }
+}
+
+fn parse_archive_level(value: Option<&str>) -> Result<crabby_archive::CompressionLevel, BusError> {
+    match value.unwrap_or("normal") {
+        "store" => Ok(crabby_archive::CompressionLevel::Store),
+        "fast" => Ok(crabby_archive::CompressionLevel::Fast),
+        "normal" => Ok(crabby_archive::CompressionLevel::Normal),
+        "maximum" => Ok(crabby_archive::CompressionLevel::Maximum),
+        other => Err(BusError::InvalidInput {
+            reason: format!("level must be store|fast|normal|maximum, got {other:?}"),
+        }),
+    }
+}
 
 pub struct ArchiveApp {
     api: crabby_archive::agent::AgentApi,
@@ -4532,6 +4552,15 @@ impl SemanticApp for ArchiveApp {
                     &[
                         ("paths", "array", true),
                         ("out", "string", true),
+                        ("format", "string", false),
+                        ("level", "string", false),
+                    ],
+                ),
+                destructive(
+                    "convert",
+                    &[
+                        ("out", "string", true),
+                        ("indices", "array", false),
                         ("format", "string", false),
                         ("level", "string", false),
                     ],
@@ -4780,33 +4809,8 @@ impl SemanticApp for ArchiveApp {
                 }
             }
             "create_archive" => {
-                let format = match opt_str(args, "format").unwrap_or("zip") {
-                    "zip" => crabby_archive::CreateFormat::Zip,
-                    "tar" => crabby_archive::CreateFormat::Tar,
-                    "tar_gz" | "targz" => crabby_archive::CreateFormat::TarGz,
-                    "tar_xz" | "tarxz" => crabby_archive::CreateFormat::TarXz,
-                    "7z" | "sevenzip" => crabby_archive::CreateFormat::SevenZip,
-                    other => {
-                        return Err(BusError::InvalidInput {
-                            reason: format!(
-                                "format must be zip|tar|tar_gz|tar_xz|7z, got {other:?}"
-                            ),
-                        })
-                    }
-                };
-                let level = match opt_str(args, "level").unwrap_or("normal") {
-                    "store" => crabby_archive::CompressionLevel::Store,
-                    "fast" => crabby_archive::CompressionLevel::Fast,
-                    "normal" => crabby_archive::CompressionLevel::Normal,
-                    "maximum" => crabby_archive::CompressionLevel::Maximum,
-                    other => {
-                        return Err(BusError::InvalidInput {
-                            reason: format!(
-                                "level must be store|fast|normal|maximum, got {other:?}"
-                            ),
-                        })
-                    }
-                };
+                let format = parse_archive_format(opt_str(args, "format"))?;
+                let level = parse_archive_level(opt_str(args, "level"))?;
                 let paths: Vec<PathBuf> = str_arr(args, "paths")?
                     .into_iter()
                     .map(PathBuf::from)
@@ -4842,6 +4846,43 @@ impl SemanticApp for ArchiveApp {
                         ]),
                     )
                 }
+            }
+            "convert" => {
+                let format = parse_archive_format(opt_str(args, "format"))?;
+                let level = parse_archive_level(opt_str(args, "level"))?;
+                let indices = opt_u64_arr(args, "indices");
+                let out = PathBuf::from(arg_str(args, "out")?);
+                // Convert never overwrites (facade-enforced), so
+                // undo is always a plain delete of the new file.
+                let report = self
+                    .api
+                    .convert(
+                        indices.as_deref(),
+                        &out,
+                        crabby_archive::CreateSpec { format, level },
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![
+                        ("out", Json::s(out.to_string_lossy())),
+                        ("format", Json::s(format.label())),
+                        ("files", Json::Num(report.files as f64)),
+                        ("directories", Json::Num(report.directories as f64)),
+                        ("bytes_in", Json::Num(report.bytes_in as f64)),
+                        ("bytes_out", Json::Num(report.bytes_out as f64)),
+                        (
+                            "verified_entries",
+                            Json::Num(report.verified_entries as f64),
+                        ),
+                    ]),
+                    format!("Delete converted archive {}", out.display()),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_created_archive")),
+                        ("out", Json::s(out.to_string_lossy())),
+                    ]),
+                )
             }
             other => Err(BusError::UnknownAction {
                 id: format!("archive.{other}"),
@@ -6096,52 +6137,5 @@ mod notes_leap2_bus_tests {
             Some(1)
         );
         assert!(app.api.store.note(note_id).is_some());
-    }
-}
-
-#[cfg(test)]
-mod pdf_leap3_bus_tests {
-    use super::*;
-
-    #[test]
-    fn pdf_organize_verbs_described_called_and_refused_without_host_output() {
-        let mut app = PdfApp::new(
-            crabby_pdf::Document::sample(),
-            crabby_pdf::AnnotationStore::new(),
-            None,
-            false,
-        );
-        let ids: Vec<String> = app.descriptors().into_iter().map(|d| d.id).collect();
-        for verb in ["list_pages", "organize_pages"] {
-            assert!(
-                ids.contains(&format!("pdf.{verb}")),
-                "descriptor pdf.{verb}"
-            );
-        }
-        let now = 2_000;
-        let pages = app
-            .call("list_pages", &Json::obj(vec![]), false, now)
-            .unwrap();
-        assert!(pages.result.to_string_compact().contains("\"label\":\"1\""));
-        // No host-configured output: refused even confirmed.
-        let order = Json::obj(vec![(
-            "order",
-            Json::Arr(vec![Json::Num(2.0), Json::Num(0.0)]),
-        )]);
-        assert!(app.call("organize_pages", &order, true, now).is_err());
-        // Host-configured: writes the copy, reports counts.
-        let dir =
-            std::env::temp_dir().join(format!("crabby-agent-pdf-organize-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let out = dir.join("sample.organized.pdf");
-        app.set_organized_output(crabby_pdf::sample::sample_pdf(), out.clone());
-        let done = app.call("organize_pages", &order, true, now).unwrap();
-        assert_eq!(
-            done.result.get("output_pages").and_then(Json::as_u64),
-            Some(2)
-        );
-        assert_eq!(done.result.get("removed").and_then(Json::as_u64), Some(1));
-        assert!(out.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

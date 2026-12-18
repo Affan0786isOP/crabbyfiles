@@ -32,8 +32,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::probe::ArchiveProbe;
 use crate::{
-    ArchiveDoc, CreateSpec, DropQueue, EntryPreview, EntryView, ExtractReport, IntegrityReport,
-    Overwrite, SortKey,
+    ArchiveDoc, ConvertReport, CreateSpec, DropQueue, EntryPreview, EntryView, ExtractReport,
+    IntegrityReport, Overwrite, SortKey,
 };
 
 /// Cap for `read_entry` through the agent facade.
@@ -424,6 +424,13 @@ impl AgentApi {
                 "Create a new archive file under allowed_root (never overwrites)",
                 control_allowed,
                 self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "convert",
+                "Convert entries to a new archive under allowed_root (never overwrites; output is not encrypted)",
+                control_allowed,
+                self.permissions.require_confirmation,
                 control_reason,
             ),
         ]
@@ -753,6 +760,98 @@ impl AgentApi {
         }
     }
 
+    /// Convert `indices` (or all when `None`) of the opened
+    /// archive into a new archive at `out` (inside the granted
+    /// root, never overwriting). Encrypted entries refuse:
+    /// the facade holds no password, and converting would strip
+    /// protection — that decision stays with the human in the
+    /// GUI, which prompts and warns. Credential-named entries
+    /// refuse like extract, so conversion cannot launder a
+    /// secret entry into a fresh archive under the root.
+    pub fn convert(
+        &mut self,
+        indices: Option<&[usize]>,
+        out: &Path,
+        spec: CreateSpec,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<ConvertReport, String> {
+        let out = self.gate_dest("convert", out, confirmed, now)?;
+        let selected: Vec<usize> = match indices {
+            Some(idxs) => idxs.to_vec(),
+            None => (0..self.doc.entries.len()).collect(),
+        };
+        for idx in &selected {
+            if let Some((entry_name, encrypted)) = self
+                .doc
+                .entries
+                .get(*idx)
+                .map(|e| (e.name.clone(), e.encryption.is_encrypted()))
+            {
+                let rel = PathBuf::from(entry_name.replace('\\', "/"));
+                if let Some(name) = sensitive_component(&rel) {
+                    self.log(
+                        now,
+                        "convert",
+                        format!(
+                            "refused: entry {:?} contains sensitive name {name:?}",
+                            entry_name
+                        ),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(format!(
+                        "entry {:?} contains sensitive name {name:?}; denied by default",
+                        entry_name
+                    ));
+                }
+                if encrypted {
+                    self.log(
+                        now,
+                        "convert",
+                        format!(
+                            "refused: entry {:?} is password-protected; agent convert never strips encryption",
+                            entry_name
+                        ),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(format!(
+                        "entry {:?} is password-protected; agent convert never strips encryption (use the GUI, which prompts and warns)",
+                        entry_name
+                    ));
+                }
+            }
+        }
+        match self.doc.convert_to_file(indices, spec, &out, None) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "convert",
+                    format!(
+                        "wrote {} ({} bytes, {} entries verified by reopening)",
+                        out.display(),
+                        report.bytes_out,
+                        report.verified_entries
+                    ),
+                    true,
+                    "delete the converted archive to undo",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "convert",
+                    format!("{}: {e}", out.display()),
+                    false,
+                    "no file written (existing files are never overwritten)",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -955,5 +1054,85 @@ mod tests {
             assert!(!out.exists());
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn convert_confined_confirmed_and_never_strips_encryption() {
+        let root = tempdir("convert");
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_content: false,
+            can_control: true,
+            can_overwrite: false,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(sample_archive(), Some(root.clone()), perms);
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "convert" && a.allowed));
+        let out = root.join("sample-converted.7z");
+        // Unconfirmed and outside-root conversions refuse.
+        assert!(api
+            .convert(
+                None,
+                &out,
+                CreateSpec {
+                    format: crate::CreateFormat::SevenZip,
+                    level: crate::CompressionLevel::Normal
+                },
+                false,
+                500
+            )
+            .is_err());
+        assert!(api
+            .convert(
+                None,
+                Path::new("/tmp/elsewhere.7z"),
+                CreateSpec::default(),
+                true,
+                501
+            )
+            .is_err());
+        assert!(!out.exists());
+        let report = api
+            .convert(
+                None,
+                &out,
+                CreateSpec {
+                    format: crate::CreateFormat::SevenZip,
+                    level: crate::CompressionLevel::Normal,
+                },
+                true,
+                502,
+            )
+            .unwrap();
+        assert_eq!(report.verified_entries, 6);
+        assert!(ArchiveDoc::open_path(&out)
+            .unwrap()
+            .test_integrity()
+            .is_clean());
+        // Never overwrites its own output.
+        assert!(api
+            .convert(None, &out, CreateSpec::default(), true, 503)
+            .is_err());
+        // Encrypted entries refuse outright (no password held,
+        // no silent de-protection).
+        const HEX: &str = "504b03040a0009000000831822585087c1ad280000001c0000000a00000073746f7265642e747874e3e457d16fee93e68b39ed0a0abdbdc572eb1f9f70955b15cffc08d5a7a3d295649bf7fd6bb4f66d504b07085087c1ad280000001c000000504b01021e030a0009000000831822585087c1ad280000001c0000000a0000000000000000000000b0810000000073746f7265642e747874504b0506000000000100010038000000600000000000";
+        let bytes: Vec<u8> = (0..HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&HEX[i..i + 2], 16).unwrap())
+            .collect();
+        let mut enc = AgentApi::new(
+            ArchiveDoc::open_bytes("stored.zip".into(), bytes).unwrap(),
+            Some(root.clone()),
+            perms,
+        );
+        let enc_out = root.join("stored-converted.zip");
+        let err = enc
+            .convert(None, &enc_out, CreateSpec::default(), true, 504)
+            .unwrap_err();
+        assert!(err.contains("never strips encryption"), "{err}");
+        assert!(!enc_out.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
