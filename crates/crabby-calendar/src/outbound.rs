@@ -1956,7 +1956,7 @@ mod tests {
         assert!(request.2.contains("PARTSTAT=NEEDS-ACTION"));
         // Our own REQUEST parses back through inbound iTIP.
         let msg = parse_itip(&request.2, "cal").unwrap();
-        assert_eq!(msg.method, Some(ItipMethod::Request));
+        assert_eq!(msg.method, ItipMethod::Request);
     }
 
     #[test]
