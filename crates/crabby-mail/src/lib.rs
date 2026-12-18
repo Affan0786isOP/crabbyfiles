@@ -13,6 +13,9 @@
 //!   normalized-subject fallback for reply chains),
 //! - search / filter, compose drafts with autosave state,
 //! - rules / filters (conditions -> move, mark read, flag, label),
+//!   plus the Leap-10 filter engine (`filter_rules`: priority,
+//!   header/size/attachment/auth conditions, dry-run explanations,
+//!   conflict detection, JSON import/export, forward plans),
 //! - a local JSON store on disk under an app-data-dir abstraction,
 //! - a semantic agent facade (`agent`: permissions, confirmation,
 //!   audit; bodies and queue-to-Outbox behind their own grants).
@@ -109,6 +112,14 @@ pub use sieve::{
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
 pub mod conversation;
+pub mod filter_rules;
+pub use filter_rules::{
+    glob_matches, message_headers, message_size_bytes, ApplyOptions, ApplyReport,
+    ConditionExplanation, DiagnosticSeverity, FilterAction, FilterCondition, FilterEvaluation,
+    FilterRule, FilterRuleSet, ForwardPlan, Pattern, PlannedAction, RuleDiagnostic, RuleEvaluation,
+    TextMatch, MAX_BATCH_MESSAGES, MAX_BODY_SCAN_CHARS, MAX_FILTER_ACTIONS, MAX_FILTER_CONDITIONS,
+    MAX_FILTER_RULES, MAX_FORWARD_RECIPIENTS, MAX_PATTERN_CHARS, MAX_RULE_SET_JSON_BYTES,
+};
 pub mod search_index;
 pub use conversation::{
     apply_conversation_plan, classify_focus, plan_conversation_action, sender_volume,

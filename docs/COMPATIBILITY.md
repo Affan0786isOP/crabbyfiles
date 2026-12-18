@@ -2,7 +2,8 @@
 
 Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> |
-open <program> [--execute] [--prefix DIR] [--timeout-secs N] |
+open <program> [--execute] [--prefix DIR] [--profile-store FILE]
+[--timeout-secs N] |
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 [--win32] | prefix create <base> <name> [--proton] [--win32]
 [--execute] | prefix plan-delete <dir> |
@@ -15,7 +16,7 @@ vm-plan [name] [--guest windows|linux] | vm-plan --registry <registry.txt> <name
 [--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 image registry list|add|remove|orphans <registry.txt> |
-tools | run <program> [--execute] |
+tools | run <program> [--execute] [--profile-store FILE] |
 vm-run [name] [--execute] [--guest windows|linux]
 [--share-virtiofs tag=/abs/path[:ro]]... |
 vm-run --registry <registry.txt> <name> [--execute] |
@@ -183,7 +184,14 @@ refuse to launch, and `assoc decide` stays decision-only.
   file-name > extension profiles, with provenance lines explaining
   the resolution. Settings that cannot be expressed in a launch
   request (Windows version lives in the prefix registry) come back
-  as explicit notes, never silently dropped. Generic templates
+  as explicit notes, never silently dropped. `run`/`open
+  --profile-store FILE` resolve the program against a store file
+  (1 MiB capped read; a missing/non-UTF-8 store refuses the
+  launch rather than silently launching without the requested
+  settings, corrupt lines are counted) and apply the result to
+  the launch request, printing the winning profile, provenance,
+  and unexpressible-setting notes; on non-Wine/Proton `run`
+  routes the flag warns instead of applying. Generic templates
   (DX11 game, legacy app, MSI installer) are labeled unverified
   starting points, not per-title claims. The store persists to a
   local text file through the same guarded load/save as the
@@ -431,7 +439,18 @@ refuse to launch, and `assoc decide` stays decision-only.
   Evidence is fixture Unix-socket servers only — no live QMP
   session against real QEMU has been verified;
   `system_powerdown` is an ACPI request the guest may ignore,
-  and `quit` is a hard stop.
+  and `quit` is a hard stop. A VM spec can now carry the
+  monitor endpoint (`--qmp-socket /abs/path.sock` on
+  `vm-plan`/`vm-run`/`vm registry add`, persisted as a named
+  `qmp-socket` registry line): the plan then emits `-chardev
+  socket,id=qmp,path=...,server=on,wait=off` plus `-mon
+  chardev=qmp,mode=control`, validated absolute/argv-safe/
+  within the 107-byte Unix socket path limit, non-UTF-8 paths
+  refused, with a warning when the parent directory is
+  group/world accessible. No socket is
+  planned by default; QEMU creates the file at start (parent
+  directory must exist) and its filesystem permissions are
+  the only access control, since QMP has no authentication.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is

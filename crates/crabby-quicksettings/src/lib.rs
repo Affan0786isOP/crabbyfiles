@@ -4,7 +4,12 @@
 //! profile, a StatusNotifierItem tray registry model, the
 //! calendar/clock flyout date math, real Linux /proc + /sys
 //! readouts, and a semantic agent API with permissions, audit
-//! and undo.
+//! and undo. Toggle groups, quantized slider stepping, daily
+//! night-light/DND schedules (planning only), an accessibility /
+//! focus-order model, tray pinning/search with hostile-input
+//! sanitization, and persistence recovery (duplicate/malformed
+//! records, v0 migration, non-UTF-8 damage) round out the shell
+//! surface.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! is a three-tab window (Quick Settings / Tray / Calendar) on
@@ -28,24 +33,30 @@ pub use crabby_suite_ui::png;
 pub mod probe;
 pub mod tray;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, StateSnapshot};
+pub use agent::{
+    ActionInfo, AgentApi, AgentPermissions, AuditEntry, StateSnapshot, MAX_AUDIT_ENTRIES,
+    MAX_UNDO_ENTRIES,
+};
 pub use backend::{
     argv_for_change, brightness_value, execute_and_apply, execute_plan, find_backlight,
     write_brightness, BackendOutcome, CommandRunner, RunnerError, SystemRunner, ALLOWED_PROGRAMS,
 };
 pub use model::{
-    add_months, civil_from_unix, days_in_month, month_grid, weekday, Battery, CalCell, Change,
-    Civil, MutationPlan, PowerProfile, QuickState, Slider, Toggle, MONTHS, WEEKDAYS,
-    WEEKDAYS_SHORT,
+    add_months, civil_from_unix, days_in_month, month_grid, next_focus, weekday, AccessNode,
+    AccessRole, Battery, CalCell, Change, Civil, DaySchedule, GroupState, MutationPlan,
+    PowerProfile, QuickState, ScheduleStatus, Slider, Toggle, ToggleGroup, MINUTES_PER_DAY, MONTHS,
+    WEEKDAYS, WEEKDAYS_SHORT,
 };
 pub use persist::{
-    deserialize as deserialize_state, load_state, save_state, serialize as serialize_state,
+    deserialize as deserialize_state, deserialize_bytes as deserialize_state_bytes, load_state,
+    save_state, serialize as serialize_state, MAX_LINE_CHARS, MAX_STORE_BYTES, MAX_STORE_LINES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use probe::{probe_linux, Probe, Readout};
 pub use tray::{
-    demo_registry, TrayCategory, TrayItem, TrayRegistry, TrayStatus, ITEM_INTERFACE,
-    MENU_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
+    demo_registry, TrayCategory, TrayItem, TrayRegistry, TrayStatus, ITEM_INTERFACE, MAX_ID_CHARS,
+    MAX_MENU_ITEMS, MAX_MENU_ITEM_CHARS, MAX_TITLE_CHARS, MAX_TOOLTIP_CHARS, MENU_INTERFACE,
+    WATCHER_PATH, WATCHER_SERVICE,
 };
 
 pub fn now_unix() -> i64 {

@@ -114,8 +114,8 @@ pub use probe::{
     reconcile_version, ProbeUnavailable, ProbedVersion, VersionProbePlan, VersionReconcile,
 };
 pub use profile::{
-    apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode, DllOverride,
-    ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
+    apply_store, apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode,
+    DllOverride, ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
 };
 pub use qmp::{
     parse_json, parse_message, parse_outbound, Json, PasswordProtocol, QmpCommand, QmpMessage,
