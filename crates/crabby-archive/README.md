@@ -86,6 +86,28 @@ new dependencies). Container/codec work is reused read-only from
   operation needs one. No encrypted-archive writer is offered
   by policy: the legacy password schemes are
   decrypt-for-compatibility only.
+- Convert / repack (Leap 3): the Convert button (key `C`,
+  Alt+C) opens a modal dialog that repacks all entries or the
+  current selection into ZIP / TAR / TAR.GZ / TAR.XZ / 7Z at
+  the chosen level, written beside the source as
+  `<stem>-converted.<ext>` (collision-suffixed, never
+  overwriting anything, least of all the source). A
+  listing-only preflight (`convert_plan`) names every refusal
+  before anything is decoded: link entries, undecryptable or
+  unknown encryption, unsafe/duplicate/case-colliding/
+  Windows-hostile names, empty selection, and the in-memory
+  caps. Entries are decode-verified (CRC + listed size),
+  names/directories/mtimes carry over (permissions, ownership
+  and comments do not), and the finished bytes are reopened
+  and integrity-tested before success is reported.
+  Password-protected entries prompt (masked, retry/cancel,
+  never persisted) with an explicit warning, in the dialog and
+  again in the prompt, that the new archive will NOT be
+  encrypted; TAR.GZ at Store level is refused rather than
+  mislabeled plain TAR. The agent facade exposes the same
+  conversion as a confirmation-gated `convert` verb inside
+  `allowed_root`, except encrypted entries refuse outright
+  there — an agent never strips protection.
 - Listing controls: filter box (Ctrl+F; plain substring, glob
   `*.txt`, `ext:txt`, `type:dir|file|link`, `size:>1mb` tokens,
   AND-combined), sort cycle (archive
@@ -122,19 +144,26 @@ cargo run --manifest-path crates/crabby-archive/Cargo.toml -- [--theme light|dar
 ```
 
 Keys: `E` extract all, `T` test, `I` inspect, `P` preview,
+`C` convert,
 Ctrl+F filter (text / `*.txt` / `ext:` / `type:` / `size:`),
 arrows move selection, Esc closes dialogs/filter.
 Create format/level, sort, overwrite mode and recent archives
 persist in `~/.config/crabby/archive.conf`
 (`CRABBY_ARCHIVE_PREFS` overrides, empty disables).
 With no archive argument a clearly labeled sample archive is
-shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect`,
+shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect|convert`,
 `CRABBY_ARCHIVE_FILTER=text`, `CRABBY_ARCHIVE_SORT=name|size|modified`.
 
 ## Honest caveats
 
 - Workspace member (`crates/crabby-archive`); no dependencies
   beyond the Crabby engine crates.
+- Convert carries names, directory entries and mtimes only:
+  permissions/ownership/comments/encryption do not survive a
+  repack, duplicate-named or link entries refuse the whole
+  conversion (named, never dropped/renamed), and there is no
+  in-place edit (rename/delete/add inside an existing archive)
+  yet — convert-to-new-file is the editing surface.
 - RAR writing and encrypted-archive writing are not offered
   (proprietary format / legacy-cipher policy). ar/cpio/ISO are
   read-only; the xz writer is a greedy LZMA2 encoder (correct,
@@ -156,12 +185,14 @@ shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect`,
 `src/agent.rs` is a semantic agent facade (suite pattern):
 default read-only list/integrity; entry contents need a
 separate `can_read_content` grant (size-capped, audited);
-extract/create only inside a host-granted `allowed_root`,
+extract/create/convert only inside a host-granted `allowed_root`,
 with confirmation, and `Overwrite::Replace` needs a separate
 `can_overwrite` grant. Extraction preflights path-slip,
 link entries, duplicates, planted symlinks/junctions, and
 the decompression-bomb budget before writing anything, and
-writes through core's contained extraction; creating an
-archive never overwrites an existing file. Library facade
+writes through core's contained extraction; creating or
+converting an archive never overwrites an existing file, and
+agent convert refuses password-protected entries instead of
+stripping their encryption. Library facade
 only, not a network endpoint/MCP server, until a suite agent
 bus with caller authentication exists.
