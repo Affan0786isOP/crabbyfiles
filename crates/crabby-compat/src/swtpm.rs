@@ -19,8 +19,9 @@
 //! readiness proven by the socket appearing while the child is
 //! alive — never assumed. The TPM state directory holds key
 //! material, so it is explicit and absolute, created `0700` when
-//! missing, and refused when symlinked or group/world
-//! accessible. [`SwtpmSupervisor::stop`] (also run on drop)
+//! missing, and refused when symlinked, under a symlinked
+//! ancestor, or group/world accessible; a symlinked socket
+//! parent is refused the same way. [`SwtpmSupervisor::stop`] (also run on drop)
 //! kills and reaps the child and removes its socket; the state
 //! directory itself is never deleted — it is the VM's TPM
 //! identity across boots.
@@ -96,9 +97,14 @@ fn validate_paths(socket_path: &Path, state_dir: &Path) -> Result<(), String> {
             socket_path.display()
         ));
     }
+    // The socket parent must exist as a plain directory path:
+    // `is_dir()` follows links, so a symlinked parent would land
+    // the control socket in the link target.
     match socket_path.parent() {
-        Some(parent) if parent.is_dir() => {}
-        _ => {
+        Some(parent) => {
+            crate::detection::refuse_symlinked_dir_components(parent, "swtpm socket parent")?
+        }
+        None => {
             return Err(format!(
                 "swtpm socket parent {:?} does not exist",
                 socket_path.parent().map(|p| p.display().to_string())
@@ -213,6 +219,15 @@ fn socket_ready(path: &Path) -> bool {
 /// when symlinked, not a directory, or group/world accessible,
 /// because it holds TPM key material.
 fn ensure_state_dir(dir: &Path) -> Result<(), String> {
+    // Ancestors must be plain directories too: the state dir
+    // itself is symlink-checked below, but creating or using it
+    // under a symlinked ancestor would put TPM key material in
+    // the link target.
+    if let Some(parent) = dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            crate::detection::refuse_symlinked_dir_components(parent, "swtpm state dir parent")?;
+        }
+    }
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -386,7 +401,16 @@ impl SwtpmSupervisor {
         if let Some((child, socket, identity)) = &mut self.child {
             let _ = child.kill();
             let _ = child.wait();
-            if socket_ready(socket) && socket_identity(socket) == *identity {
+            // Never remove through a parent swapped for a symlink
+            // after spawn, even with the identity pin.
+            let parent_plain = socket
+                .parent()
+                .map(|p| {
+                    crate::detection::refuse_symlinked_dir_components(p, "swtpm socket parent")
+                        .is_ok()
+                })
+                .unwrap_or(false);
+            if parent_plain && socket_ready(socket) && socket_identity(socket) == *identity {
                 let _ = std::fs::remove_file(socket);
             }
         }
@@ -520,6 +544,46 @@ mod tests {
         std::os::unix::fs::symlink(&real, &state).unwrap();
         let err = SwtpmSupervisor::spawn(&spec, &bin, Duration::from_secs(5)).unwrap_err();
         assert!(err.contains("not a plain directory"), "{err}");
+        assert!(!socket.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_socket_or_state_parent_refused_victim_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture_dir("swtpm-parent-link");
+        let bin = fake_swtpm(&dir);
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        // Symlinked socket parent: planning refuses, nothing
+        // appears in the target.
+        let err = plan_swtpm(&link.join("tpm.sock"), &dir.join("tpm-state")).unwrap_err();
+        assert!(err.contains("symlinked component"), "{err}");
+        assert!(!victim.join("tpm.sock").exists());
+        // State dir under a symlinked ancestor: spawn refuses
+        // before creating it in the target.
+        let socket = dir.join("tpm.sock");
+        let spec = SwtpmSpec {
+            socket_path: socket.clone(),
+            state_dir: link.join("tpm-state"),
+        };
+        let err = SwtpmSupervisor::spawn(&spec, &bin, Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("symlinked component"), "{err}");
+        assert!(!victim.join("tpm-state").exists());
+        assert!(!socket.exists());
+        // Existing 0700 state dir under a symlinked ancestor is
+        // refused too, and left untouched.
+        std::fs::create_dir_all(victim.join("tpm-state")).unwrap();
+        std::fs::set_permissions(
+            victim.join("tpm-state"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let err = SwtpmSupervisor::spawn(&spec, &bin, Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("symlinked component"), "{err}");
+        assert!(victim.join("tpm-state").is_dir());
         assert!(!socket.exists());
     }
 

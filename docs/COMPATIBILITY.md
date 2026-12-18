@@ -464,8 +464,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   existing socket refused, socket-ready wait, kill + socket
   cleanup on stop. The per-VM state directory holds TPM key
   material: explicit and absolute, created 0700 when missing,
-  refused when symlinked or group/world accessible, and never
-  deleted on stop. Evidence is a fake-`swtpm` fixture; no real
+  refused when symlinked, under a symlinked ancestor, or
+  group/world accessible, and never deleted on stop; a
+  symlinked socket parent is refused the same way. Evidence is a fake-`swtpm` fixture; no real
   swtpm/QEMU run or guest TPM is proven yet. `vm-run
   --execute` for a TPM spec now spawns the supervisor first
   (`--tpm-state-dir DIR [--swtpm PATH]`, also with
