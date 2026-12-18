@@ -38,6 +38,9 @@ where:
 - every repo path referenced by a workflow file (run scripts,
   path filters) exists / glob-matches, so a rename cannot
   silently break a CI trigger or step;
+- every third-party workflow action is allowlisted at one
+  pinned ref (no floating branch, no version skew between
+  workflows, no unreviewed new action);
 - Linux install.sh --suite=all into a temp CRABBY_PREFIX:
   every catalog binary + .desktop, shell surfaces and the
   headless agent tools NoDisplay,
@@ -974,6 +977,73 @@ def test_qa_matrix():
           f"(got {len(fixture)} problems)")
 
 
+# Third-party actions are supply chain: each one is allowlisted
+# with exactly one ref, used consistently across every workflow.
+# A floating branch ref (@main), a version skew of the same
+# action between workflows, or a new unreviewed action must be a
+# deliberate same-commit update to this pin. The one non-version
+# ref is dtolnay/rust-toolchain@stable, whose ref names the
+# toolchain channel by design. Local in-repo actions (./...) are
+# reviewed as part of this tree and need no entry.
+WORKFLOW_ACTIONS = {
+    "actions/checkout": "v5",
+    "actions/upload-artifact": "v4",
+    "dtolnay/rust-toolchain": "stable",
+    "cachix/install-nix-action": "v27",
+    "taiki-e/install-action": "v2",
+}
+
+USES_RE = re.compile(r"^\s*-?\s*uses:\s*['\"]?([^\s'\"]+)",
+                     re.M)
+
+
+def workflow_action_problems(texts):
+    """Action refs across workflow texts that are unallowlisted,
+    floating, or version-skewed vs the pin."""
+    problems = []
+    for name, text in texts.items():
+        for ref in USES_RE.findall(text):
+            if ref.startswith("./"):
+                continue
+            action, sep, version = ref.partition("@")
+            if not sep or not version:
+                problems.append(f"{name}: {ref} has no ref")
+            elif action not in WORKFLOW_ACTIONS:
+                problems.append(
+                    f"{name}: {action} not in action allowlist")
+            elif version != WORKFLOW_ACTIONS[action]:
+                problems.append(
+                    f"{name}: {ref} != pinned "
+                    f"{action}@{WORKFLOW_ACTIONS[action]}")
+    return sorted(problems)
+
+
+def test_workflow_actions():
+    workflows = sorted((ROOT / ".github/workflows").glob("*.yml"))
+    texts = {wf.name: wf.read_text() for wf in workflows}
+    problems = workflow_action_problems(texts)
+    check(not problems,
+          "workflow actions allowlisted at pinned refs"
+          + (f" ({'; '.join(problems)})" if problems else ""))
+    # The guard itself: floating, skewed, unlisted, and refless
+    # actions are caught; a local action passes.
+    fixture = {"a.yml": (
+        "steps:\n"
+        "  - uses: actions/checkout@main\n"
+        "  - uses: actions/upload-artifact@v3\n"
+        "  - uses: some-vendor/new-action@v1\n"
+        "  - uses: actions/checkout\n"
+        "  - uses: ./.github/actions/local\n")}
+    check(workflow_action_problems(fixture) == [
+        "a.yml: actions/checkout has no ref",
+        "a.yml: actions/checkout@main != pinned "
+        "actions/checkout@v5",
+        "a.yml: actions/upload-artifact@v3 != pinned "
+        "actions/upload-artifact@v4",
+        "a.yml: some-vendor/new-action not in action allowlist",
+    ], "workflow action pin catches floating/skewed/unlisted")
+
+
 REQUIRED_IGNORES = [".env", ".env.*", "*.p12", "*.pfx",
                     "*.keystore", "*.jks"]
 KEY_LIKE_RE = re.compile(
@@ -1086,6 +1156,7 @@ def main():
         test_workflow_wiring()
         test_workflow_paths()
         test_qa_matrix()
+        test_workflow_actions()
         test_gitignore_secrets()
         test_gitattributes(tmp)
         test_linux(rows, tmp)
