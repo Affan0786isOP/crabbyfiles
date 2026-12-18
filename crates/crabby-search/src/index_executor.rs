@@ -34,17 +34,24 @@
 //! edits that preserve both (same blind spot `file_search`
 //! documents; a full rebuild covers it). The host half
 //! ([`IndexHost`]) arms the planner's `next_run_at` timer and
-//! watches roots with native inotify on Linux (the
-//! `crabby-core` watcher: pure-Rust FFI, no new dependency),
-//! recursively to a bounded depth/dir count, excluded
-//! subtrees unwatched. Where inotify is unavailable, fails
-//! (descriptor limits), or overflows, the host degrades to
-//! the bounded directory-mtime signature poll and the status
+//! watches roots with the native `crabby-core` watcher
+//! (pure-Rust OS FFI, no new dependency) on every platform
+//! that has one: inotify on Linux (one watch per directory,
+//! bounded depth/dir count, excluded subtrees unwatched),
+//! `ReadDirectoryChangesW` on Windows and FSEvents on macOS
+//! (one recursive kernel watch per root; excluded-subtree
+//! events are filtered before they can dirty the index,
+//! because a subtree watch cannot prune). Where the native
+//! backend is unavailable, fails (descriptor limits), or
+//! overflows, the host degrades all-or-nothing to the
+//! bounded directory-mtime signature poll and the status
 //! line labels which mechanism is actually live, never
-//! claiming OS notifications it does not have. Windows and
-//! macOS stay on the polling path until their native
-//! backends land in `crabby-core`. No telemetry; the
-//! manifest contains only paths the user chose to index.
+//! claiming OS notifications it does not have. The Windows
+//! and macOS backends are compile-checked in `crabby-core`
+//! but not yet verified on real hardware; any runtime
+//! failure there degrades to polling the same way. No
+//! telemetry; the manifest contains only paths the user
+//! chose to index.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -566,7 +573,7 @@ pub fn query_manifests(roots: &[ManagedRoot], query: &str, limit: usize) -> Vec<
 // ---------- host: watcher + next_run_at arming ----------
 
 /// How often the host polls root signatures for changes on
-/// the polling fallback path (inotify hosts drain events on
+/// the polling fallback path (native hosts drain events on
 /// every tick instead).
 pub const WATCH_POLL_SECS: i64 = 5;
 /// Directory watches armed per host (all roots combined).
@@ -704,27 +711,92 @@ pub fn collect_watch_dirs(
 /// dressed up as OS notifications.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WatchMode {
-    Inotify { dirs: usize },
-    Polling { reason: String },
+    Native {
+        backend: WatchBackend,
+        /// Directories covered. Linux: inotify watches
+        /// armed. Windows/macOS: roots under a recursive
+        /// kernel watch (one handle/stream each).
+        dirs: usize,
+        /// Coverage is partial (a recursive watch reported
+        /// truncation/skipped dirs): the scheduled stale
+        /// run is the backstop and the label says so.
+        partial: bool,
+    },
+    Polling {
+        reason: String,
+    },
 }
 
 impl WatchMode {
     pub fn is_native(&self) -> bool {
-        matches!(self, WatchMode::Inotify { .. })
+        matches!(self, WatchMode::Native { .. })
+    }
+    pub fn backend(&self) -> Option<WatchBackend> {
+        match self {
+            WatchMode::Native { backend, .. } => Some(*backend),
+            WatchMode::Polling { .. } => None,
+        }
     }
     pub fn label(&self) -> String {
         match self {
-            WatchMode::Inotify { dirs } => format!("watching (inotify, {dirs} dirs)"),
+            WatchMode::Native {
+                backend,
+                dirs,
+                partial,
+            } => {
+                let unit = match backend {
+                    WatchBackend::NativeInotify => "dirs",
+                    _ => "root(s)",
+                };
+                let partial = if *partial {
+                    ", partial coverage - periodic rescan covers the rest"
+                } else {
+                    ""
+                };
+                format!("watching ({}, {dirs} {unit}{partial})", backend.label())
+            }
             WatchMode::Polling { reason } => format!("watching (polling: {reason})"),
         }
+    }
+}
+
+/// How the host arms native watching for one backend. Pure
+/// decision, unit-tested for every backend on any platform,
+/// so the Windows/macOS paths are exercised logically even
+/// where they cannot run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchStrategy {
+    /// Linux inotify: one watch per directory, walked by
+    /// the host so excluded subtrees are never watched and
+    /// depth/count stay bounded; new directories are armed
+    /// as they appear.
+    PerDirectoryPruned,
+    /// Windows `ReadDirectoryChangesW` / macOS FSEvents:
+    /// one recursive kernel watch per root via
+    /// `Watcher::watch_recursive`. New subdirectories are
+    /// covered natively; excluded subtrees cannot be pruned
+    /// from a subtree watch, so their events are filtered
+    /// in `event_is_relevant` instead.
+    RecursiveSubtree,
+    /// No native backend on this platform.
+    Polling,
+}
+
+pub fn watch_strategy(backend: WatchBackend) -> WatchStrategy {
+    match backend {
+        WatchBackend::NativeInotify => WatchStrategy::PerDirectoryPruned,
+        WatchBackend::NativeReadDirectoryChanges | WatchBackend::NativeFsEvents => {
+            WatchStrategy::RecursiveSubtree
+        }
+        WatchBackend::PollingFallback { .. } => WatchStrategy::Polling,
     }
 }
 
 /// The long-lived host the overlay/shell drives: managed
 /// roots + policy + the armed timer + the watcher.
 /// `tick(now, conditions)` is the whole contract: call it
-/// on the UI loop's existing timeout; it drains inotify
-/// events (or polls signatures at most every
+/// on the UI loop's existing timeout; it drains native
+/// watcher events (or polls signatures at most every
 /// [`WATCH_POLL_SECS`] on the fallback path), runs
 /// maintenance when the armed time passes or a debounced
 /// change settles, and re-arms from the executed plan's
@@ -738,7 +810,12 @@ pub struct IndexHost {
     dirty_since: Option<i64>,
     pub last_summary: String,
     watcher: Option<Watcher>,
-    watched: HashMap<PathBuf, i32>,
+    /// Per-directory watches (Linux strategy only):
+    /// directory -> core watch token.
+    watched: HashMap<PathBuf, u32>,
+    /// Recursive root watches (Windows/macOS strategy):
+    /// root -> core watch token.
+    watched_roots: HashMap<PathBuf, u32>,
     watch_mode: WatchMode,
 }
 
@@ -757,6 +834,7 @@ impl IndexHost {
             last_summary: "index host not run yet".into(),
             watcher: None,
             watched: HashMap::new(),
+            watched_roots: HashMap::new(),
             watch_mode: WatchMode::Polling {
                 reason: "not armed yet".into(),
             },
@@ -773,62 +851,128 @@ impl IndexHost {
     /// All-or-nothing: a partial watch set would silently
     /// miss changes, so any failure drops the whole host to
     /// signature polling with the reason kept for the
-    /// status line.
+    /// status line. The one exception is a recursive watch
+    /// reporting partial coverage (truncated/skipped): the
+    /// watch stays native, the label says partial, and the
+    /// scheduled stale run rescans the rest.
     fn arm_watcher(&mut self) {
         self.watcher = None;
         self.watched.clear();
-        if native_backend() != WatchBackend::NativeInotify {
-            self.watch_mode = WatchMode::Polling {
-                reason: native_backend().describe().into(),
-            };
-            return;
+        self.watched_roots.clear();
+        let backend = native_backend();
+        match watch_strategy(backend) {
+            WatchStrategy::Polling => {
+                self.watch_mode = WatchMode::Polling {
+                    reason: backend.describe().into(),
+                };
+            }
+            WatchStrategy::PerDirectoryPruned => self.arm_per_directory(backend),
+            WatchStrategy::RecursiveSubtree => self.arm_recursive(backend),
         }
+    }
+
+    fn degrade_to_polling(&mut self, reason: String) {
+        self.watcher = None;
+        self.watched.clear();
+        self.watched_roots.clear();
+        self.watch_mode = WatchMode::Polling { reason };
+    }
+
+    /// Linux: walk each root (bounded, excluded subtrees
+    /// pruned) and arm one inotify watch per directory.
+    fn arm_per_directory(&mut self, backend: WatchBackend) {
+        let label = backend.label();
         let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for root in &self.roots {
             let budget = MAX_WATCH_DIRS.saturating_sub(dirs.len());
             let (found, truncated) =
                 collect_watch_dirs(&root.root, &self.policy.exclusion_patterns, budget);
             if truncated {
-                self.watch_mode = WatchMode::Polling {
-                    reason: format!("more than {MAX_WATCH_DIRS} directories to watch"),
-                };
+                self.degrade_to_polling(format!("more than {MAX_WATCH_DIRS} directories to watch"));
                 return;
             }
             dirs.extend(found);
         }
         if dirs.is_empty() {
-            self.watch_mode = WatchMode::Polling {
-                reason: "no root directory available to watch".into(),
-            };
+            self.degrade_to_polling("no root directory available to watch".into());
             return;
         }
         let mut watcher = match Watcher::new() {
             Ok(w) => w,
             Err(e) => {
-                self.watch_mode = WatchMode::Polling {
-                    reason: format!("inotify unavailable ({e})"),
-                };
+                self.degrade_to_polling(format!("{label} unavailable ({e})"));
                 return;
             }
         };
-        let mut watched: HashMap<PathBuf, i32> = HashMap::new();
+        let mut watched: HashMap<PathBuf, u32> = HashMap::new();
         for dir in &dirs {
             match watcher.watch(dir.clone()) {
-                Ok(wd) => {
-                    watched.insert(dir.clone(), wd);
+                Ok(token) => {
+                    watched.insert(dir.clone(), token);
                 }
                 Err(e) => {
-                    self.watch_mode = WatchMode::Polling {
-                        reason: format!("inotify watch failed ({e})"),
-                    };
+                    self.degrade_to_polling(format!("{label} watch failed ({e})"));
                     return;
                 }
             }
         }
-        self.watch_mode = WatchMode::Inotify {
+        self.watch_mode = WatchMode::Native {
+            backend,
             dirs: watched.len(),
+            partial: false,
         };
         self.watched = watched;
+        self.watcher = Some(watcher);
+    }
+
+    /// Windows/macOS: one recursive kernel watch per root
+    /// (`ReadDirectoryChangesW` subtree / FSEvents stream).
+    /// Roots that do not exist yet are skipped (the next
+    /// maintenance run re-arms); a watch failure on a root
+    /// that does exist degrades the whole host, same
+    /// all-or-nothing rule as Linux.
+    fn arm_recursive(&mut self, backend: WatchBackend) {
+        let label = backend.label();
+        let roots: Vec<PathBuf> = self
+            .roots
+            .iter()
+            .map(|r| r.root.clone())
+            .filter(|r| r.is_dir())
+            .collect();
+        if roots.is_empty() {
+            self.degrade_to_polling("no root directory available to watch".into());
+            return;
+        }
+        let mut watcher = match Watcher::new() {
+            Ok(w) => w,
+            Err(e) => {
+                self.degrade_to_polling(format!("{label} unavailable ({e})"));
+                return;
+            }
+        };
+        let mut watched_roots: HashMap<PathBuf, u32> = HashMap::new();
+        let mut partial = false;
+        for root in &roots {
+            if watched_roots.contains_key(root) {
+                continue;
+            }
+            match watcher.watch_recursive(root.clone()) {
+                Ok(report) => {
+                    partial |= report.truncated || report.skipped_dirs > 0;
+                    watched_roots.insert(root.clone(), report.token);
+                }
+                Err(e) => {
+                    self.degrade_to_polling(format!("{label} watch failed ({e})"));
+                    return;
+                }
+            }
+        }
+        self.watch_mode = WatchMode::Native {
+            backend,
+            dirs: watched_roots.len(),
+            partial,
+        };
+        self.watched_roots = watched_roots;
         self.watcher = Some(watcher);
     }
 
@@ -859,34 +1003,37 @@ impl IndexHost {
         true
     }
 
-    /// Drain pending inotify events. Returns true when a
-    /// relevant change arrived. New directories get watches
-    /// armed recursively so tomorrow's files are seen;
-    /// overflow or a drain error degrades the host to
-    /// polling (and counts as a change: events were lost,
+    /// Drain pending native watcher events. Returns true
+    /// when a relevant change arrived. On the per-directory
+    /// (Linux) strategy new directories get watches armed
+    /// recursively so tomorrow's files are seen; recursive
+    /// subtree watches (Windows/macOS) cover new directories
+    /// natively. Overflow or a drain error degrades the host
+    /// to polling (and counts as a change: events were lost,
     /// so the next run must re-diff from disk).
     fn drain_watcher(&mut self) -> bool {
+        let label = self
+            .watch_mode
+            .backend()
+            .map(|b| b.label())
+            .unwrap_or("native watcher");
+        let per_directory = matches!(
+            self.watch_mode.backend().map(watch_strategy),
+            Some(WatchStrategy::PerDirectoryPruned)
+        );
         let Some(watcher) = &mut self.watcher else {
             return false;
         };
         let events = match watcher.poll(Duration::ZERO) {
             Ok(events) => events,
             Err(e) => {
-                self.watcher = None;
-                self.watched.clear();
-                self.watch_mode = WatchMode::Polling {
-                    reason: format!("inotify drain failed ({e})"),
-                };
+                self.degrade_to_polling(format!("{label} drain failed ({e})"));
                 self.refresh_signatures();
                 return true;
             }
         };
         if events.iter().any(|e| e.kind == WatchKind::Overflow) {
-            self.watcher = None;
-            self.watched.clear();
-            self.watch_mode = WatchMode::Polling {
-                reason: "inotify queue overflowed; re-diffing from disk".into(),
-            };
+            self.degrade_to_polling(format!("{label} queue overflowed; re-diffing from disk"));
             self.refresh_signatures();
             return true;
         }
@@ -897,7 +1044,8 @@ impl IndexHost {
                 continue;
             }
             changed = true;
-            if ev.is_dir
+            if per_directory
+                && ev.is_dir
                 && matches!(ev.kind, WatchKind::Created | WatchKind::MovedTo)
                 && !self.watched.contains_key(&ev.path)
             {
@@ -905,23 +1053,26 @@ impl IndexHost {
             }
             if matches!(ev.kind, WatchKind::Deleted | WatchKind::SelfDeleted) {
                 self.watched.remove(&ev.path);
+                // A recursive root watch whose root vanished
+                // is dead; drop it so the label stops claiming
+                // coverage. The next maintenance run re-arms
+                // (and degrades honestly if no root remains).
+                if self.watched_roots.remove(&ev.path).is_some() && self.watched_roots.is_empty() {
+                    self.degrade_to_polling("watched root was removed".into());
+                    self.refresh_signatures();
+                    return true;
+                }
             }
         }
         if changed {
-            if let WatchMode::Inotify { dirs } = &mut self.watch_mode {
-                *dirs = self.watched.len();
-            }
+            self.sync_watch_mode_dirs();
         }
         for dir in new_dirs {
             let budget = MAX_WATCH_DIRS.saturating_sub(self.watched.len());
             let (found, truncated) =
                 collect_watch_dirs(&dir, &self.policy.exclusion_patterns, budget);
             if truncated {
-                self.watcher = None;
-                self.watched.clear();
-                self.watch_mode = WatchMode::Polling {
-                    reason: format!("more than {MAX_WATCH_DIRS} directories to watch"),
-                };
+                self.degrade_to_polling(format!("more than {MAX_WATCH_DIRS} directories to watch"));
                 self.refresh_signatures();
                 return true;
             }
@@ -933,25 +1084,31 @@ impl IndexHost {
                     continue;
                 }
                 match watcher.watch(d.clone()) {
-                    Ok(wd) => {
-                        self.watched.insert(d, wd);
+                    Ok(token) => {
+                        self.watched.insert(d, token);
                     }
                     Err(e) => {
-                        self.watcher = None;
-                        self.watched.clear();
-                        self.watch_mode = WatchMode::Polling {
-                            reason: format!("inotify watch failed ({e})"),
-                        };
+                        self.degrade_to_polling(format!("{label} watch failed ({e})"));
                         self.refresh_signatures();
                         return true;
                     }
                 }
             }
-            if let WatchMode::Inotify { dirs } = &mut self.watch_mode {
-                *dirs = self.watched.len();
-            }
+            self.sync_watch_mode_dirs();
         }
         changed
+    }
+
+    /// Keep the status label's coverage count in step with
+    /// the watches actually armed.
+    fn sync_watch_mode_dirs(&mut self) {
+        if let WatchMode::Native { backend, dirs, .. } = &mut self.watch_mode {
+            *dirs = match watch_strategy(*backend) {
+                WatchStrategy::PerDirectoryPruned => self.watched.len(),
+                WatchStrategy::RecursiveSubtree => self.watched_roots.len(),
+                WatchStrategy::Polling => 0,
+            };
+        }
     }
 
     pub fn next_run_at(&self) -> Option<i64> {
@@ -974,7 +1131,7 @@ impl IndexHost {
     /// battery / disk facts; `now` must match
     /// `conditions.now`.
     pub fn tick(&mut self, now: i64, conditions: MaintenanceConditions) -> HostTick {
-        // Change detection: drain inotify when armed (every
+        // Change detection: drain the native watcher when armed (every
         // tick; the UI loop's timeout bounds the rate), else
         // poll signatures at a bounded cadence.
         let changed = if self.watcher.is_some() {
@@ -1044,7 +1201,7 @@ impl IndexHost {
     }
 
     /// Status line: armed time + watcher state, labelled
-    /// with the mechanism actually live (inotify vs the
+    /// with the mechanism actually live (native backend vs the
     /// polling fallback and why).
     pub fn status_line(&self, now: i64) -> String {
         let armed = match self.arm_in_secs(now) {
@@ -1390,6 +1547,90 @@ mod tests {
             HostTick::ChangeDetected { .. }
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_strategy_covers_every_backend() {
+        assert_eq!(
+            watch_strategy(WatchBackend::NativeInotify),
+            WatchStrategy::PerDirectoryPruned
+        );
+        assert_eq!(
+            watch_strategy(WatchBackend::NativeReadDirectoryChanges),
+            WatchStrategy::RecursiveSubtree
+        );
+        assert_eq!(
+            watch_strategy(WatchBackend::NativeFsEvents),
+            WatchStrategy::RecursiveSubtree
+        );
+        assert_eq!(
+            watch_strategy(WatchBackend::PollingFallback {
+                native_name: "native watcher"
+            }),
+            WatchStrategy::Polling
+        );
+        // Labels name the mechanism actually live, per backend.
+        let win = WatchMode::Native {
+            backend: WatchBackend::NativeReadDirectoryChanges,
+            dirs: 2,
+            partial: false,
+        };
+        assert!(win.is_native());
+        assert_eq!(win.label(), "watching (ReadDirectoryChangesW, 2 root(s))");
+        let mac = WatchMode::Native {
+            backend: WatchBackend::NativeFsEvents,
+            dirs: 1,
+            partial: true,
+        };
+        assert!(mac.label().contains("FSEvents"));
+        assert!(mac.label().contains("partial coverage"));
+        let linux = WatchMode::Native {
+            backend: WatchBackend::NativeInotify,
+            dirs: 7,
+            partial: false,
+        };
+        assert_eq!(linux.label(), "watching (inotify, 7 dirs)");
+        assert!(!WatchMode::Polling { reason: "x".into() }.is_native());
+    }
+
+    #[test]
+    fn recursive_watch_filters_excluded_events() {
+        // Exercises the Windows/macOS arming strategy's host
+        // logic (one recursive watch per root, excluded
+        // events filtered rather than pruned) on whatever
+        // native backend this platform has; the kernel
+        // mechanism itself is crabby-core's.
+        if !native_backend().is_native() {
+            return;
+        }
+        let dir = temp_root("recursive");
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        let state = temp_root("recursive-state");
+        let root = ManagedRoot::open(
+            "docs",
+            RootKind::Documents,
+            dir.clone(),
+            state.join("docs.manifest"),
+        );
+        let mut pol = MaintenancePolicy::default();
+        pol.exclusion_patterns = vec!["node_modules".into()];
+        let mut host = IndexHost::new(vec![root], pol);
+        host.arm_recursive(native_backend());
+        assert!(host.watch_mode().is_native(), "{:?}", host.watch_mode());
+        assert_eq!(host.watched_roots.len(), 1);
+        let _ = host.drain_watcher();
+        // Excluded subtree: the kernel watch sees it, the
+        // host must not dirty the index for it.
+        std::fs::write(dir.join("node_modules/pkg/index.js"), "x").unwrap();
+        assert!(!host.drain_watcher(), "excluded write dirtied the index");
+        // Included edit, including in a brand-new nested
+        // directory the recursive watch covers natively.
+        std::fs::create_dir_all(dir.join("fresh/deep")).unwrap();
+        std::fs::write(dir.join("fresh/deep/b.txt"), "two").unwrap();
+        assert!(host.drain_watcher(), "recursive watch missed a change");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]

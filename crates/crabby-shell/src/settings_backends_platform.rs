@@ -227,6 +227,12 @@ pub fn stored_reason(platform: Platform, id: &str) -> Option<&'static str> {
         (Platform::Linux, "bluetooth.discoverable") => {
             Some("needs bluetoothctl (BlueZ); preference stored")
         }
+        (Platform::Windows, "printers.default") => {
+            Some("no stock default-printer CLI on Windows; preference stored")
+        }
+        (Platform::Linux, "printers.default") | (Platform::MacOs, "printers.default") => {
+            Some("needs lpoptions (CUPS); preference stored")
+        }
         (Platform::Linux, "printers.duplex") | (Platform::Linux, "printers.color") => {
             Some("needs lpoptions (CUPS); preference stored")
         }

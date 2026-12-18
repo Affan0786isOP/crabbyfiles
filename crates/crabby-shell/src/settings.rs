@@ -4841,15 +4841,31 @@ pub fn dynamic_backend_status(snap: &Snapshot, s: &Settings, id: &str, value: &s
         "printers.default" => {
             // lpoptions is CUPS: present on Linux and macOS, not
             // Windows (no stock default-printer CLI there).
-            if platform == crate::settings_display::Platform::Windows {
-                return " (stored; no stock default-printer CLI on Windows)".into();
-            }
-            let args = lpoptions_default_args(value);
-            if run_argv(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()) {
-                " (applied via lpoptions)".into()
-            } else {
-                " (stored; lpoptions unavailable)".into()
-            }
+            // Routed through the plan executor like every
+            // other backend write, so the read-back verifier
+            // re-reads `lpstat -d` and "verified" means CUPS
+            // actually reports this default now. Caller has
+            // already confirmed (asks-first row).
+            let caps = platform_backends::ToolCaps::probe(&backends::path_dirs());
+            let has_lpoptions =
+                platform != crate::settings_display::Platform::Windows && caps.linux.lpoptions;
+            let plan = backends::BackendPlan {
+                id: "printers.default",
+                label: format!("Default printer {value}"),
+                alternatives: if has_lpoptions {
+                    vec![(
+                        "lpoptions",
+                        vec![lpoptions_default_args(value)
+                            .iter()
+                            .map(|a| a.to_string())
+                            .collect()],
+                    )]
+                } else {
+                    Vec::new()
+                },
+                confirmation_required: false,
+            };
+            backend_plan_suffix(platform, id, &plan, true)
         }
         "default_apps.browser" | "default_apps.mail" | "default_apps.files" => {
             if platform != crate::settings_display::Platform::Linux {
