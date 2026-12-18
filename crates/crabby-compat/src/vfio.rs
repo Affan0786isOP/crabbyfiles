@@ -562,6 +562,12 @@ pub fn save_prepared_state(
     }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     let dir = parent.unwrap_or_else(|| Path::new("."));
+    // The temp+rename write must land where the spelled path
+    // says: a symlinked parent component would redirect the
+    // state record into the link target (same guard as the
+    // text-store saves and socket binds).
+    crate::detection::refuse_symlinked_dir_components(dir, "vfio state directory")
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -592,6 +598,12 @@ pub fn save_prepared_state(
 /// symlinked state file refused).
 pub fn load_prepared_state(path: &Path) -> Result<Vec<(PciAddress, Option<String>)>, String> {
     const MAX_STATE_BYTES: u64 = 64 * 1024;
+    // Restore executes sysfs writes from this record, so it
+    // must be read from where the spelled path says, not
+    // through a symlinked parent component.
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::detection::refuse_symlinked_dir_components(parent, "vfio state directory")?;
+    }
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("cannot read vfio state {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -606,9 +618,67 @@ pub fn load_prepared_state(path: &Path) -> Result<Vec<(PciAddress, Option<String
             path.display()
         ));
     }
-    let text = std::fs::read_to_string(path)
+    // Open without following a final symlink and without
+    // blocking on a fifo swapped in after the stat above;
+    // oversize is proven by reading cap+1 bytes, not metadata.
+    let mut file = open_state_no_follow(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidInput {
+            format!("vfio state {} is not a regular file", path.display())
+        } else {
+            format!("cannot read vfio state {}: {e}", path.display())
+        }
+    })?;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read vfio state {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(format!(
+            "vfio state {} exceeds {MAX_STATE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("vfio state {} is not valid UTF-8", path.display()))?;
     parse_prepared_state(&text)
+}
+
+/// Open the state file without following a final symlink or
+/// blocking on a fifo (stat-then-open swap window, same shape
+/// as the spice ticket reader). O_NOFOLLOW/O_NONBLOCK values:
+/// Linux 0o400000/0o4000, macOS/BSD 0x0100/0x0004; other
+/// platforms fall back to the symlink_metadata check in
+/// [`load_prepared_state`].
+fn open_state_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const FLAGS: i32 = 0o400000 | 0o4000;
+        #[cfg(not(target_os = "linux"))]
+        const FLAGS: i32 = 0x0100 | 0x0004;
+        opts.custom_flags(FLAGS);
+    }
+    let file = opts.open(path).map_err(|e| {
+        // ELOOP: a symlink was swapped in after the stat.
+        if matches!(e.raw_os_error(), Some(40) | Some(62)) {
+            // ELOOP: Linux 40, macOS/BSD 62
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "symlinked state file")
+        } else {
+            e
+        }
+    })?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state file is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -993,6 +1063,46 @@ mod tests {
             .count();
         assert_eq!(unbinds, 0);
         assert!(plan.warnings.iter().any(|w| w.contains("does not exist")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_state_refuses_symlinked_parent_and_load_swaps() {
+        let root = fixture_dir("vfio-state-guard");
+        let recorded = vec![(addr("01:00.0"), Some("nvidia".to_string()))];
+        // Save through a symlinked parent component refuses and
+        // writes nothing into the link target.
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(save_prepared_state(&link.join("state.txt"), &recorded).is_err());
+        assert!(!target.join("state.txt").exists());
+        // Load through the symlinked parent refuses too, even
+        // when a valid record sits in the target.
+        std::fs::write(target.join("state.txt"), render_prepared_state(&recorded)).unwrap();
+        assert!(load_prepared_state(&link.join("state.txt")).is_err());
+        // Plain parent still saves and loads.
+        let state = root.join("state.txt");
+        save_prepared_state(&state, &recorded).unwrap();
+        assert_eq!(load_prepared_state(&state).unwrap(), recorded);
+        // Load refuses a symlinked state file (victim intact)
+        // and a fifo instead of blocking on it.
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, render_prepared_state(&recorded)).unwrap();
+        let state_link = root.join("state-link.txt");
+        std::os::unix::fs::symlink(&victim, &state_link).unwrap();
+        assert!(load_prepared_state(&state_link).is_err());
+        let fifo = root.join("state.fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false);
+        if made {
+            assert!(load_prepared_state(&fifo).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
