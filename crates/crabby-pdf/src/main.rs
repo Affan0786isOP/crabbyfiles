@@ -794,6 +794,29 @@ impl App {
                 // if the backup cannot be written, refuse the
                 // save rather than destroy the only copy.
                 let mut backup_note = String::new();
+                let mut create_only = false;
+                if !self.annotations_load_failed {
+                    // The sidecar may have become unreadable
+                    // after opening (another tool, a sync
+                    // conflict): probe before overwriting, as
+                    // the agent save does. First Ctrl+S refuses
+                    // and warns; the flag makes the next one
+                    // back the unreadable file up first.
+                    match AnnotationStore::load_if_present(&sidecar) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => create_only = true,
+                        Err(e) => {
+                            self.annotations_load_failed = true;
+                            self.status = format!(
+                                "Annotations sidecar is now unreadable ({e}); \
+                                 nothing was saved and it was left untouched. \
+                                 Save again to preserve it as .corrupt-<time> \
+                                 before writing."
+                            );
+                            return;
+                        }
+                    }
+                }
                 if self.annotations_load_failed {
                     match backup_corrupt_sidecar(&sidecar, now_unix()) {
                         Ok(Some(backup)) => {
@@ -817,7 +840,12 @@ impl App {
                         }
                     }
                 }
-                match self.annotations.save(&sidecar, &name) {
+                let save_result = if create_only {
+                    self.annotations.save_new(&sidecar, &name)
+                } else {
+                    self.annotations.save(&sidecar, &name)
+                };
+                match save_result {
                     Ok(()) => {
                         self.annotations_dirty = false;
                         self.annotations_load_failed = false;
@@ -1180,7 +1208,24 @@ impl App {
                 if !self.annotations.items.is_empty() {
                     let (remapped, dropped) = plan.remap_annotations(&self.annotations);
                     let sidecar = sidecar_path(&out);
-                    match remapped.save(&sidecar, &self.doc.title) {
+                    // Same no-clobber rule as Ctrl+S: an
+                    // unreadable sidecar at the copy's path is
+                    // preserved and reported, never replaced.
+                    let save_result = match AnnotationStore::load_if_present(&sidecar) {
+                        Ok(Some(_)) => remapped.save(&sidecar, &self.doc.title),
+                        Ok(None) => remapped.save_new(&sidecar, &self.doc.title),
+                        Err(e) => Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "existing sidecar {} is unreadable ({e}) and was preserved untouched",
+                                sidecar
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            ),
+                        )),
+                    };
+                    match save_result {
                         Ok(()) => notes.push(format!(
                             "annotations remapped to {} ({dropped} on removed pages dropped)",
                             sidecar
@@ -8713,6 +8758,70 @@ mod gui_wiring_tests {
             .filter(|p| p.to_string_lossy().contains(".corrupt-"))
             .collect();
         assert_eq!(backups2.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_corrupted_after_open_is_not_clobbered_by_save_or_organize() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-pdf-main-corrupt-after-open-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("doc.pdf");
+        std::fs::write(&pdf, crabby_pdf::sample::sample_pdf()).unwrap();
+        let mut app = app();
+        app.open_path(pdf.clone());
+        assert!(!app.annotations_load_failed);
+        app.annotations
+            .add_note(0, (10.0, 10.0), "fresh note".into(), 0);
+        app.annotations_dirty = true;
+        // Another tool corrupts the sidecar after opening.
+        let sidecar = sidecar_path(&pdf);
+        let corrupt: &[u8] = b"{sync conflict garbage";
+        std::fs::write(&sidecar, corrupt).unwrap();
+        app.save_annotations();
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            corrupt,
+            "first save refuses and preserves"
+        );
+        assert!(app.annotations_dirty, "still unsaved");
+        assert!(app.status.contains("unreadable"), "{}", app.status);
+        // Second save backs the unreadable file up, then saves.
+        app.save_annotations();
+        assert!(!app.annotations_dirty);
+        assert_eq!(AnnotationStore::load(&sidecar).unwrap().items.len(), 1);
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), corrupt);
+
+        // Organize: a corrupt sidecar at the copy's path is
+        // preserved and reported, copy still written.
+        let out = dir.join("doc.organized.pdf");
+        let out_sidecar = sidecar_path(&out);
+        std::fs::write(&out_sidecar, corrupt).unwrap();
+        app.organize_plan = PagePlan {
+            entries: vec![
+                PageEntry::Source {
+                    page: 2,
+                    rotate_delta: 0,
+                },
+                PageEntry::Source {
+                    page: 0,
+                    rotate_delta: 0,
+                },
+            ],
+        };
+        app.save_organized();
+        assert!(out.exists(), "organized copy written");
+        assert_eq!(std::fs::read(&out_sidecar).unwrap(), corrupt);
+        assert!(app.status.contains("preserved untouched"), "{}", app.status);
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
