@@ -683,6 +683,44 @@ def test_linux(rows, tmp):
                "refusing" in proc.stderr),
               f"linux: refuses prefix {bad_prefix!r}")
 
+    # Symlinked prefix: spells past the system check and
+    # uninstall would rm through the link into its target.
+    victim = tmp / "prefix-victim"
+    (victim / "bin").mkdir(parents=True)
+    (victim / "bin/crabbyfiles").write_text("precious")
+    link_prefix = tmp / "link-prefix"
+    link_prefix.symlink_to(victim, target_is_directory=True)
+    proc = run(install + ["--list-apps"],
+               env=dict(os.environ, CRABBY_PREFIX=str(link_prefix)))
+    check(proc.returncode == 0 and
+          (victim / "bin/crabbyfiles").read_text() == "precious",
+          "linux: symlinked safe prefix resolves and is allowed")
+    # A link to a safe dir resolves safe and is allowed; the
+    # refusal case is a link (or ancestor link) into a system
+    # dir, plus symlinked components under a real prefix.
+    sys_link = tmp / "sys-link"
+    sys_link.symlink_to("/usr/local", target_is_directory=True)
+    for bad in (str(sys_link), str(sys_link / "crabby")):
+        proc = run(install + ["--uninstall"],
+                   env=dict(os.environ, CRABBY_PREFIX=bad))
+        check(proc.returncode != 0 and "refusing" in proc.stderr,
+              f"linux: refuses symlinked system prefix {bad!r}")
+    sub_prefix = tmp / "sub-link-prefix"
+    (sub_prefix).mkdir()
+    (sub_prefix / "bin").symlink_to(victim / "bin",
+                                    target_is_directory=True)
+    proc = run(install + ["--uninstall"],
+               env=dict(os.environ, CRABBY_PREFIX=str(sub_prefix)))
+    check(proc.returncode != 0 and "symlinked" in proc.stderr and
+          (victim / "bin/crabbyfiles").read_text() == "precious",
+          "linux: refuses symlinked bin component, victim intact")
+    file_prefix = tmp / "file-prefix"
+    file_prefix.write_text("not a dir")
+    proc = run(install + ["--uninstall"],
+               env=dict(os.environ, CRABBY_PREFIX=str(file_prefix)))
+    check(proc.returncode != 0 and "not a directory" in proc.stderr,
+          "linux: refuses non-directory prefix")
+
     # Prefix with spaces and &: Exec lines must quote the path
     # (and sed must not splice the match back in via &).
     space_prefix = tmp / "my files & co"
