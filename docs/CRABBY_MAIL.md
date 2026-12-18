@@ -152,3 +152,18 @@ tokens live in the OS keychain; access tokens stay in memory.
   `unsubscribe_actions`, `calendar_invite`,
   `create_rsvp_draft` (draft only). Still no credentials,
   transport, permanent delete, or sync verbs in the facade.
+- **Message safety** (`src/safety.rs`): attachment risk
+  (executable/script/shortcut, double-extension and RTLO
+  disguises, extension vs Content-Type mismatch, macro/archive/
+  disk-image/html cautions), link heuristics (display-domain
+  mismatch, userinfo-hidden host, IP/punycode/mixed-script
+  hosts, shorteners, http credential links), and sender-spoof
+  signals, each with reasons and a worst-risk banner level.
+  Heuristic triage over metadata and visible text only: not
+  antivirus, archives are not unpacked, links are never
+  fetched or resolved. Read-receipt (MDN, RFC 8098) policy
+  planner: never/ask/own-domain/always, list and auto-submitted
+  mail always refused, draft builder only - nothing is sent.
+  Agent facade: `assess_message_safety` (read, audited; body
+  links only with the body grant). GUI banner wiring in the
+  reading pane is owed.

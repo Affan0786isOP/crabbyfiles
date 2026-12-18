@@ -146,6 +146,14 @@ pub use outbox_planner::{
     MAX_OUTBOX_AGE_SECS, MAX_OUTBOX_ATTEMPTS, MAX_OUTBOX_ID_BYTES, MAX_OUTBOX_MESSAGE_BYTES,
     MAX_OUTBOX_PLAN_ENTRIES, MAX_OUTBOX_RECIPIENTS,
 };
+pub mod safety;
+pub use safety::{
+    assess_attachment, assess_attachments, assess_link, assess_message_safety, assess_sender,
+    build_mdn_draft, extract_links_html, extract_links_text, parse_mdn_request, plan_mdn,
+    AttachmentAssessment, AttachmentKind, AttachmentReport, LinkAssessment, MdnDecision,
+    MdnPlan, MdnPolicy, MessageSafety, RiskLevel, SenderAssessment, MAX_ATTACHMENTS_ASSESSED,
+    MAX_BODY_SCAN_BYTES, MAX_LINKS_ASSESSED,
+};
 pub mod search_index;
 pub mod threading;
 pub use conversation::{

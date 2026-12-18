@@ -49,11 +49,14 @@ use crate::conflict_planner::{
     audit_conflicts, day_loads, planner_events_from_store, suggest_resolutions, ConflictAudit,
     ConflictPlannerConfig, DayLoad, ResolutionSuggestion,
 };
-use crate::datetime::DateTime;
+use crate::datetime::{Date, DateTime};
 use crate::exceptions::OccurrenceEdit;
 use crate::ics::{parse_ics, write_ics, write_invitation_ics};
 use crate::journal::{search_journal, sorted_journal, JournalEntry, JournalStatus};
 use crate::model::{Calendar, CalendarStore, Event, EventStatus, Occurrence};
+use crate::presence::{
+    audit_focus, day_brief, next_up, ooo_conflicts, DayBrief, FocusAudit, PresenceProfile,
+};
 use crate::scheduling::{
     AttendeeAvailability, FbType, HoldBook, SchedulingRequest, SlotCandidate, TentativeHold,
 };
@@ -280,6 +283,10 @@ pub struct AgentApi {
     /// store does not carry them yet, so the facade owns the
     /// list explicitly rather than pretending they are events.
     pub journal: Vec<JournalEntry>,
+    /// Presence profile (working location, out-of-office,
+    /// focus windows) held by the host; the store file does
+    /// not persist it yet, so the facade owns it explicitly.
+    pub presence: PresenceProfile,
     pub permissions: AgentPermissions,
     next_id: u64,
     audit: Vec<AuditEntry>,
@@ -291,6 +298,7 @@ impl AgentApi {
             store,
             holds: HoldBook::new(),
             journal: Vec::new(),
+            presence: PresenceProfile::default(),
             permissions,
             next_id: 1,
             audit: Vec::new(),
@@ -1517,6 +1525,80 @@ impl AgentApi {
         }
     }
 
+    /// Day brief (presence): location, out-of-office state,
+    /// event load, and planned focus for one date. Read-only.
+    pub fn presence_day_brief(&mut self, date: Date, now: i64) -> Result<DayBrief, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "presence_day_brief", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        let brief = day_brief(&self.store, &self.presence, date);
+        self.log(now, "presence_day_brief", brief.summary.clone(), true, "read-only");
+        Ok(brief)
+    }
+
+    /// Focus-time audit (presence): planned focus vs meeting
+    /// intrusions between two dates. Read-only.
+    pub fn presence_focus_audit(
+        &mut self,
+        from: Date,
+        to: Date,
+        now: i64,
+    ) -> Result<FocusAudit, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "presence_focus_audit", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        if to.to_days() - from.to_days() > MAX_WINDOW_DAYS {
+            return Err("focus audit window too wide".into());
+        }
+        let audit = audit_focus(&self.store, &self.presence.focus, from, to);
+        self.log(now, "presence_focus_audit", audit.summary(), true, "read-only");
+        Ok(audit)
+    }
+
+    /// Existing meetings inside out-of-office blocks, plus the
+    /// next upcoming occurrence. Read-only; nothing declined.
+    pub fn presence_ooo_conflicts(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "presence_ooo_conflicts", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        let lines: Vec<String> = ooo_conflicts(&self.store, &self.presence.out_of_office)
+            .iter()
+            .map(|(occ, block)| {
+                format!(
+                    "{} {} overlaps out-of-office {} to {}",
+                    occ.start.iso(),
+                    occ.title,
+                    block.start.iso(),
+                    block.end.iso()
+                )
+            })
+            .collect();
+        self.log(
+            now,
+            "presence_ooo_conflicts",
+            format!("{} out-of-office conflict(s)", lines.len()),
+            true,
+            "read-only; nothing declined",
+        );
+        Ok(lines)
+    }
+
+    /// Next upcoming occurrence from a wall-clock instant.
+    pub fn presence_next_up(
+        &mut self,
+        at: DateTime,
+        now: i64,
+    ) -> Result<Option<Occurrence>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "presence_next_up", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        Ok(next_up(&self.store, at))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1748,6 +1830,34 @@ impl AgentApi {
                 } else {
                     control_reason.clone()
                 },
+            ),
+            info(
+                "presence_day_brief",
+                "Day brief: working location, out-of-office state, event load, planned focus for one date",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "presence_focus_audit",
+                "Audit focus windows against meetings: planned vs intruded minutes and intruding meetings",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "presence_ooo_conflicts",
+                "List existing meetings inside out-of-office blocks; nothing is declined",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "presence_next_up",
+                "Next upcoming occurrence from a wall-clock instant",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "send_invitation",
@@ -2433,8 +2543,10 @@ mod tests {
         assert!(!find("send_invitation").allowed && find("send_invitation").requires_confirmation);
         assert!(find("health").allowed && !find("health").requires_confirmation);
         assert!(find("upcoming_reminders").allowed);
+        assert!(find("presence_day_brief").allowed);
+        assert!(find("presence_focus_audit").allowed);
         assert!(!find("create_calendar").allowed && find("create_calendar").requires_confirmation);
-        assert_eq!(actions.len(), 29); // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions, +Leap-14 series split
+        assert_eq!(actions.len(), 33); // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions, +Leap-14 series split, +presence (4)
     }
 
     #[test]
