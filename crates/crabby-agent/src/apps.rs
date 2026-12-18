@@ -4630,5 +4630,5 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 645; // 631 + 14 Leap-13 facade verbs (shell/search x4 auto-counted since the 631 pin, dispatch now wired)
+    const CATALOG_PIN: usize = 652; // 645 + 7 post-Leap-13 facade verbs wired since (Leap-14 shell/search digest pair et al.); measured 2026-12-18, pins/claims aligned by glint
 }

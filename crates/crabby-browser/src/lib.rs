@@ -7,7 +7,10 @@
 //! find-in-page, reader-mode extraction, privacy settings and
 //! clear-data, tab groups, address suggestions, site permissions, the Leap-15
 //! modal chrome editor (reading item title/tags/note and
-//! tab-group name/color, [`editor`]) -- and now fetching plus
+//! tab-group name/color, [`editor`]), Leap-16 tab-strip drag-to-group /
+//! narrow-window chip+tab shrinking / RTL chrome mirroring
+//! ([`strip`]) and save-for-later metadata (site/length tags
+//! + excerpt note) -- and now fetching plus
 //! rendering simple pages: `file://`, `data:text/html|plain`,
 //! `http://`, and `https://` over the foundation TLS 1.3 client,
 //! with an own HTML tokenizer/DOM, basic CSS cascade and box /
@@ -108,6 +111,7 @@ pub mod service_worker;
 pub mod session;
 pub mod site_data;
 pub mod storage;
+pub mod strip;
 pub mod tools;
 pub mod url;
 pub mod webfonts;
@@ -220,7 +224,7 @@ pub use print::{
     PrintLine, PrintPage, PrintSettings,
 };
 pub use profile::{profile_dir, Profile, PROFILE_ENV, PROFILE_FILE};
-pub use reading_list::{ReadingItem, ReadingList, ReadingSort};
+pub use reading_list::{derive_save_metadata, ReadingItem, ReadingList, ReadingSort, SaveMetadata};
 pub use restore::{
     apply_restore_plan, capture_snapshot, plan_restore, sanitize_form_fields, validate_restore_url,
     DedupeMode, FormFieldInput, LoadReport as RestoreLoadReport, LoadedStore, PlannedTab,
@@ -248,6 +252,12 @@ pub use site_data::{
 pub use storage::{
     clear_web_storage, open_web_storage, origin_for_url, storage_counts,
     MAX_STORAGE_BYTES_PER_ORIGIN,
+};
+pub use strip::{
+    apply_drop, mirror_x, move_tab_keyboard, plan_strip, reorder_destination, resolve_drop,
+    ChipMode, DragEffect, DropCell, DropTarget, StripCellInput, StripPlan, StripRect, TabDrag,
+    TabMode, CAPTION_W, CELL_GAP, CHIP_COUNT_W, CHIP_MAX_W, DRAG_THRESHOLD_PX, LEADING_W,
+    NEW_TAB_W, PINNED_W, TAB_MAX_W, TAB_MIN_W,
 };
 pub use tools::{
     apply_clear, extract_reader, suggestions, suggestions_with_reading, ClearReport,

@@ -334,4 +334,91 @@ mod tests {
         let m = parse_xmp(&packet);
         assert!(m.title.is_none_or(|t| t.chars().count() <= 512));
     }
+
+    #[test]
+    fn mutation_sweep_of_valid_seeds_never_panics() {
+        // Every-byte mutation (zero / 0xFF / flip) and every
+        // truncation of small *valid* files for each own
+        // parser, fed through every untrusted-bytes entry
+        // point. Bounded: seeds are tiny, and decoders must
+        // preflight allocations against input size so a mutated
+        // dimension cannot force a giant allocation either.
+        let img = synthetic_photo(1, 16, 12);
+        let mut pam =
+            b"P7\nWIDTH 2\nHEIGHT 2\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB\nENDHDR\n".to_vec();
+        pam.extend([255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9]);
+        let mut pfm = b"PF\n2 2\n-1.0\n".to_vec();
+        for v in [0.0f32, 0.5, 1.0, 0.25] {
+            pfm.extend(v.to_le_bytes());
+            pfm.extend(v.to_le_bytes());
+            pfm.extend(v.to_le_bytes());
+        }
+        let mut ff = b"farbfeld".to_vec();
+        ff.extend(2u32.to_be_bytes());
+        ff.extend(1u32.to_be_bytes());
+        ff.extend([0xff; 16]);
+        // 2x2 24bpp TGA, top-left origin.
+        let mut tga = vec![0u8; 18];
+        tga[2] = 2;
+        tga[12..14].copy_from_slice(&2u16.to_le_bytes());
+        tga[14..16].copy_from_slice(&2u16.to_le_bytes());
+        tga[16] = 24;
+        tga[17] = 0x20;
+        tga.extend([0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255]);
+        // 2x2 32bpp ICO/DIB with AND mask.
+        let mut dib = Vec::new();
+        dib.extend(40u32.to_le_bytes());
+        dib.extend(2i32.to_le_bytes());
+        dib.extend(4i32.to_le_bytes());
+        dib.extend(1u16.to_le_bytes());
+        dib.extend(32u16.to_le_bytes());
+        dib.extend([0u8; 24]);
+        dib.extend([255, 0, 0, 255, 255, 255, 255, 255]);
+        dib.extend([0, 0, 255, 255, 0, 255, 0, 255]);
+        dib.extend([0u8; 8]);
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 2, 2, 0, 0];
+        ico.extend(1u16.to_le_bytes());
+        ico.extend(32u16.to_le_bytes());
+        ico.extend((dib.len() as u32).to_le_bytes());
+        ico.extend(22u32.to_le_bytes());
+        ico.extend(&dib);
+        let jpeg = encode_jpeg(&img, 85);
+        let seeds: Vec<Vec<u8>> = vec![
+            encode_qoi(&img),
+            pam,
+            pfm,
+            ff,
+            tga,
+            ico,
+            jpeg,
+            b"<x:xmpmeta><dc:title>Hi</dc:title><xmp:Rating>4</xmp:Rating></x:xmpmeta>".to_vec(),
+        ];
+        for seed in &seeds {
+            for cut in 0..seed.len() {
+                let data = &seed[..cut];
+                let _ = decode_still(data);
+                let _ = decode_animation(data);
+                let _ = parse_exif_fields(data);
+                let _ = xmp_metadata(data);
+                let _ = color_info(data);
+                let _ = tiff_info(data);
+            }
+            for at in 0..seed.len() {
+                for value in [0u8, 0xFF, seed[at] ^ 0xFF] {
+                    if value == seed[at] {
+                        continue;
+                    }
+                    let mut data = seed.clone();
+                    data[at] = value;
+                    let _ = decode_still(&data);
+                    let _ = decode_animation(&data);
+                    let _ = parse_exif_fields(&data);
+                    let _ = parse_orientation(&data);
+                    let _ = xmp_metadata(&data);
+                    let _ = color_info(&data);
+                    let _ = tiff_info(&data);
+                }
+            }
+        }
+    }
 }

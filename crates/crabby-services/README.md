@@ -49,6 +49,18 @@ control with per-action confirmation.
 ## Limits
 
 Offline listing cannot prove a service is stopped (only unique
-/proc matches prove running). Template instances, user units
-(`systemctl --user`), socket/timer units, and journal logs are not
-covered yet. See `docs/TESTING_BACKLOG.md`.
+/proc matches prove running).
+
+System-admin depth (`src/units.rs` + `unitfiles`): `.socket`,
+`.timer` and `.path` unit files parse alongside `.service`
+(listen addresses, `OnCalendar`/monotonic schedules, path triggers,
+triggered-unit defaults); template instances (`foo@bar.service`)
+enumerate and templates instantiate with `%i/%I/%p/%n/%N` expansion
+(plan/preview only); user-unit search paths and `--user` scope are
+modelled; dependency-graph analysis reports missing deps, cycles,
+conflicts and a deterministic start order; systemd timespans and an
+`OnCalendar` subset compute next elapse in UTC (no timezone
+database, labelled as such); journal tail is a validated
+`journalctl` argv plan plus a redacting JSON parser, never executed
+here. GUI/agent wiring for the new kinds and real systemd-host proof
+are still owed. See `docs/TESTING_BACKLOG.md`.

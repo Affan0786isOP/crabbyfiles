@@ -6,8 +6,10 @@
 //! fall back to English through the catalog chain -- labeled
 //! partial coverage, not a claim of full localization. Arabic
 //! is RTL: the locale direction feeds `SuiteA11y::set_rtl`
-//! (Tab order) and the settings row says so; full mirrored
-//! chrome layout is not done yet.
+//! (Tab order) and, since Leap-16, the shell mirrors the
+//! tab strip, toolbar, bookmarks bar, menu, omnibox and
+//! status bar (see `strip`); internal-page bodies and page
+//! content are not mirrored.
 
 use foundation::i18n::{Locale, MessageCatalog, PluralCategory};
 
@@ -619,6 +621,15 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("all_tags", ["All tags", "Todas las etiquetas", "Toutes les étiquettes", "Alle Tags", "كل الوسوم"]),
     ("import", ["Import", "Importar", "Importer", "Importieren", "استيراد"]),
     ("export", ["Export", "Exportar", "Exporter", "Exportieren", "تصدير"]),
+    // Leap-16 drag-to-group / narrow strip / save metadata.
+    ("tab_moved", ["Tab moved", "Pestaña movida", "Onglet déplacé", "Tab verschoben", "تم نقل علامة التبويب"]),
+    ("tab_grouped", ["Tab added to group", "Pestaña añadida al grupo", "Onglet ajouté au groupe", "Tab zur Gruppe hinzugefügt", "أُضيفت علامة التبويب إلى المجموعة"]),
+    ("drag_tab_hint", ["Drag a tab onto a group chip to group it", "Arrastra una pestaña a un grupo para agruparla", "Glissez un onglet sur un groupe pour le grouper", "Tab auf eine Gruppe ziehen, um ihn zu gruppieren", "اسحب علامة تبويب إلى مجموعة لتجميعها"]),
+    ("drop_to_group", ["Drop to add to this group", "Suelta para añadir a este grupo", "Déposez pour ajouter à ce groupe", "Loslassen, um zur Gruppe hinzuzufügen", "أفلت للإضافة إلى هذه المجموعة"]),
+    ("min_read", ["min read", "min de lectura", "min de lecture", "Min. Lesezeit", "دقيقة قراءة"]),
+    ("saved_with_tags", ["Saved to reading list with tags", "Guardado en la lista de lectura con etiquetas", "Enregistré dans la liste de lecture avec étiquettes", "Mit Tags in der Leseliste gespeichert", "تم الحفظ في قائمة القراءة مع الوسوم"]),
+    ("move_tab_left", ["Move tab left", "Mover pestaña a la izquierda", "Déplacer l'onglet à gauche", "Tab nach links verschieben", "نقل علامة التبويب لليسار"]),
+    ("move_tab_right", ["Move tab right", "Mover pestaña a la derecha", "Déplacer l'onglet à droite", "Tab nach rechts verschieben", "نقل علامة التبويب لليمين"]),
 ];
 
 fn catalog() -> MessageCatalog {
@@ -847,6 +858,38 @@ mod tests {
             "field_group_name",
             "editor_hint",
             "unread_only",
+        ] {
+            for loc in ["es", "fr", "de", "ar"] {
+                assert_ne!(
+                    tr(&Locale::parse(loc), key),
+                    tr(&Locale::english(), key),
+                    "{key} {loc}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leap16_drag_keys_translate() {
+        assert_eq!(
+            tr(&Locale::parse("es"), "tab_grouped"),
+            "Pestaña añadida al grupo"
+        );
+        assert_eq!(
+            tr(&Locale::parse("de"), "move_tab_left"),
+            "Tab nach links verschieben"
+        );
+        assert_eq!(tr(&Locale::english(), "min_read"), "min read");
+        assert_ne!(
+            tr(&Locale::parse("ar"), "drag_tab_hint"),
+            "Drag a tab onto a group chip to group it"
+        );
+        assert_eq!(tr(&Locale::parse("pt"), "tab_moved"), "Tab moved");
+        for key in [
+            "tab_moved",
+            "drop_to_group",
+            "saved_with_tags",
+            "move_tab_right",
         ] {
             for loc in ["es", "fr", "de", "ar"] {
                 assert_ne!(

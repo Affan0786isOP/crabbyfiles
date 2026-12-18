@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 
 pub mod access;
 pub mod analytics;
+pub mod correlate;
+pub mod correlation;
 pub mod i18n;
 pub mod retention;
 pub mod saved_views;
@@ -34,6 +36,17 @@ pub use access::{describe_view, event_label, Node as AccessNode, Role as AccessR
 pub use analytics::{
     collapse_consecutive, crabby_log_dirs, crabby_sources, discover_crabby_logs_in,
     provider_rollup, sort_events, summary_line, time_histogram, EventSort, ProviderStat,
+};
+pub use correlate::{
+    detect_incidents, find_escalations, format_duration, pair_recoveries, parse_view_query,
+    plan_correlation, provider_health, BurstConfig, BurstIncident, BurstReport, CmpOp,
+    CompiledView, CorrelationConfig, CorrelationPlan, Escalation, EscalationReport, HealthConfig,
+    HealthGrade, ProviderHealth, ProviderHealthReport, QueryParseError, RecoveryPair,
+    RecoveryReport, TextOp, UnrecoveredError, ViewExpr, ViewTerm, MAX_QUERY_DEPTH, MAX_QUERY_LEN,
+};
+pub use correlation::{
+    correlate, detect_bursts, fingerprint, format_epoch_offset, group_events, offset_label,
+    timeline, Burst, CorrelationReport, EventGroup, TimelineBucket,
 };
 pub use i18n::{tr, Locale, Msg};
 pub use saved_views::{

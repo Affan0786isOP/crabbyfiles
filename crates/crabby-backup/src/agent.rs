@@ -33,7 +33,7 @@ use crate::coverage::{plan_coverage, CoveragePlan, CoveragePoint, CoveragePolicy
 use crate::diffplan::{
     diff_snapshots_detailed, dry_run_restore, RestoreDryRun, SnapshotDiffDetail,
 };
-use crate::drill::{plan_drill, DrillPlan, DrillPoint, DrillPolicy, DrillVerdict};
+use crate::drill::{drill_points_for_job, plan_drill, DrillPlan, DrillPolicy, DrillVerdict};
 use crate::integrity::verify_chain;
 use crate::planning::{assess_job, last_success_from_history, plan_gfs_retention, GfsPolicy};
 use crate::retention::{plan_prune, PrunePlan, PrunePolicy, SnapshotMeta};
@@ -904,16 +904,16 @@ impl AgentApi {
         }
     }
 
-    /// Leap-14 restore-drill plan: cadence due state,
-    /// rotation-selected point and the rehearsal checklist
-    /// for one job. This facade persists no drill history,
-    /// verification history or location registry, so points
-    /// are honestly never-drilled / `verified: None` /
-    /// location unknown (never assumed drilled, verified or
-    /// offsite); the plan therefore reports never-drilled
-    /// until a host supplies real history through the
-    /// library API. Plan only; restores/copies/deletes
-    /// nothing. Read-only; audited.
+    /// Leap-14 restore-drill plan, Leap-15 history: cadence
+    /// due state, rotation-selected point and the rehearsal
+    /// checklist for one job, folding the job's recorded
+    /// `drill-history.log` outcomes into the points (a pass
+    /// resets cadence, a failure makes retry due,
+    /// inconclusive is neither). Verification history and
+    /// location are still not persisted, so points stay
+    /// `verified: None` / location unknown (never assumed
+    /// verified or offsite). Plan only; restores/copies/
+    /// deletes nothing. Read-only; audited.
     pub fn restore_drill_plan(
         &mut self,
         job_id: &str,
@@ -935,19 +935,7 @@ impl AgentApi {
             None => DrillPolicy::default(),
         };
         let job = self.job(job_id)?.clone();
-        let points: Vec<DrillPoint> = list_snapshots(&job)
-            .iter()
-            .map(|s| DrillPoint {
-                id: s.id.clone(),
-                created_unix: s.manifest.created_unix,
-                logical_bytes: s.manifest.total_bytes(),
-                file_count: s.manifest.files.len() as u64,
-                verified: None,
-                location: LocationClass::Unknown,
-                last_drill_unix: None,
-                last_drill_ok: None,
-            })
-            .collect();
+        let points = drill_points_for_job(&job);
         match plan_drill(&points, &policy, now.max(0) as u64) {
             Ok(plan) => {
                 self.log(

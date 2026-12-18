@@ -12,6 +12,13 @@
 //! profile layer can store; parsing never panics on hostile
 //! input and drops invalid lines instead of failing whole.
 //!
+//! Leap-16 adds save-time metadata: [`derive_save_metadata`]
+//! turns the loaded page's reader paragraphs into a site tag,
+//! a length tag, and an excerpt note, so Save for later no
+//! longer stores a bare title/URL until the user edits it.
+//! Auto metadata never overwrites tags or a note the user
+//! already set on the item.
+//!
 //! Wired end to end since Leap-5: shell UI
 //! (`crabby://reading-list`, menu save-for-later), profile
 //! persistence (reading block in profile.txt), and agent
@@ -116,6 +123,150 @@ impl ReadingSort {
     }
 }
 
+/// Metadata derived at save time (Leap-16): what Save for
+/// later can honestly know about a page without fetching
+/// anything new -- the site, how long it reads, and a short
+/// excerpt. All fields are display-cleaned and capped with
+/// the same discipline as user-entered tags/notes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaveMetadata {
+    /// Auto tags: site label first, then a length tag
+    /// (`quick-read` / `long-read`) when the page text is
+    /// known, then `article` for multi-paragraph pages.
+    pub tags: Vec<String>,
+    /// Excerpt note (first substantial paragraph, truncated
+    /// at a word boundary). Empty when no page text is known
+    /// or the excerpt would just repeat the title.
+    pub note: String,
+    /// Estimated reading time at 200 wpm; 0 when the page
+    /// text is unknown (never guessed from the URL).
+    pub reading_minutes: usize,
+    /// Words counted across the supplied paragraphs (bounded).
+    pub word_count: usize,
+    /// Host without a leading `www.`, empty for file URLs.
+    pub host: String,
+}
+
+/// Site tag for a host: the registrable label, so
+/// `docs.rust-lang.org` tags `rust-lang` and
+/// `www.bbc.co.uk` tags `bbc`. IP literals and empty hosts
+/// get no tag -- a tag nobody would filter by is noise.
+fn site_tag(host: &str) -> Option<String> {
+    let host = host.trim().trim_matches(['[', ']']).to_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    if host.is_empty()
+        || host
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == ':')
+    {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+    let label = match labels.len() {
+        0 => return None,
+        1 => labels[0],
+        2 => labels[0],
+        n => {
+            // Two-part public suffixes (co.uk, com.au, ...):
+            // the site label sits one step further left.
+            let suffix2 = labels[n - 2];
+            if labels[n - 1].len() == 2
+                && matches!(suffix2, "co" | "com" | "org" | "net" | "ac" | "gov" | "edu")
+            {
+                labels[n - 3]
+            } else {
+                labels[n - 2]
+            }
+        }
+    };
+    let cleaned = clean_display_text(label, MAX_TAG_CHARS).to_lowercase();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Derive save-time metadata from a page's reader paragraphs
+/// (empty when the page is not loaded -- then only the site
+/// tag is known, and the note/minutes stay honestly empty).
+/// Input is bounded: at most 200 paragraphs are counted, so
+/// a hostile page cannot make saving expensive.
+pub fn derive_save_metadata(url: &str, title: &str, paragraphs: &[String]) -> SaveMetadata {
+    let host = stored_host(url)
+        .trim()
+        .trim_matches(['[', ']'])
+        .to_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    let mut word_count = 0usize;
+    let mut excerpt = String::new();
+    let mut longest = String::new();
+    let mut substantial = 0usize;
+    for para in paragraphs.iter().take(200) {
+        let cleaned = clean_display_text(para, 4_000);
+        if cleaned.is_empty() {
+            continue;
+        }
+        // Count words on the raw paragraph (bounded), not the
+        // excerpt-capped cleaning, or long pages read short.
+        word_count += para.split_whitespace().take(20_000).count();
+        if cleaned.chars().count() >= 80 {
+            substantial += 1;
+            if excerpt.is_empty() {
+                excerpt = cleaned.clone();
+            }
+        }
+        if cleaned.chars().count() > longest.chars().count() {
+            longest = cleaned;
+        }
+    }
+    if excerpt.is_empty() {
+        excerpt = longest;
+    }
+    // Truncate at a word boundary so the note never ends
+    // mid-word; the ellipsis marks the cut honestly.
+    let note = if excerpt.chars().count() > 240 {
+        let cut: String = excerpt.chars().take(240).collect();
+        let trimmed = cut
+            .rsplit_once(' ')
+            .map(|(head, _)| head)
+            .unwrap_or(&cut)
+            .trim_end();
+        format!("{trimmed}\u{2026}")
+    } else {
+        excerpt
+    };
+    let note = if note.eq_ignore_ascii_case(title.trim()) {
+        String::new()
+    } else {
+        clean_display_text(&note, MAX_NOTE_CHARS)
+    };
+    let reading_minutes = if word_count == 0 {
+        0
+    } else {
+        word_count.div_ceil(200).max(1)
+    };
+    let mut tags: Vec<String> = Vec::new();
+    if let Some(tag) = site_tag(&host) {
+        tags.push(tag);
+    }
+    if reading_minutes > 0 && reading_minutes <= 2 {
+        tags.push("quick-read".into());
+    } else if reading_minutes >= 10 {
+        tags.push("long-read".into());
+    }
+    if substantial >= 3 {
+        tags.push("article".into());
+    }
+    SaveMetadata {
+        tags: clean_tags(&tags.iter().map(|t| t.as_str()).collect::<Vec<_>>()),
+        note,
+        reading_minutes,
+        word_count,
+        host,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadingList {
     items: Vec<ReadingItem>,
@@ -206,6 +357,46 @@ impl ReadingList {
             Some(normalized) => self.items.iter().any(|i| i.url == normalized),
             None => false,
         }
+    }
+
+    /// Save with Leap-16 metadata derived from the loaded
+    /// page's reader paragraphs. Like [`Self::save`] this
+    /// dedupes by normalized URL, moves the item to the
+    /// front, and marks it unread -- but auto metadata only
+    /// fills empty fields: tags or a note the user already
+    /// set (via the editor) survive a re-save untouched.
+    /// Returns the item id and the derived metadata (for the
+    /// shell's status line), or None for an unstorable URL /
+    /// a full list.
+    pub fn save_with_metadata(
+        &mut self,
+        url: &str,
+        title: &str,
+        paragraphs: &[String],
+        now: u64,
+    ) -> Option<(u64, SaveMetadata)> {
+        let normalized = storable_url(url, false)?;
+        let metadata = derive_save_metadata(&normalized, title, paragraphs);
+        let tag_refs: Vec<&str> = metadata.tags.iter().map(|t| t.as_str()).collect();
+        if let Some(pos) = self.items.iter().position(|i| i.url == normalized) {
+            let mut item = self.items.remove(pos);
+            let cleaned_title = clean_display_text(title, crate::library::MAX_TITLE_CHARS);
+            if !cleaned_title.is_empty() {
+                item.title = cleaned_title;
+            }
+            if item.tags.is_empty() {
+                item.tags = clean_tags(&tag_refs);
+            }
+            if item.note.is_empty() {
+                item.note = metadata.note.clone();
+            }
+            item.read_unix = None;
+            let id = item.id;
+            self.items.insert(0, item);
+            return Some((id, metadata));
+        }
+        let id = self.save(url, title, &tag_refs, &metadata.note, now)?;
+        Some((id, metadata))
     }
 
     pub fn mark_read(&mut self, id: u64, now: u64) -> bool {
@@ -952,5 +1143,75 @@ mod tests {
         list.save("http://[::1]:8080/page", "Local", &[], "", 1)
             .unwrap();
         assert_eq!(list.items()[0].host(), "[::1]");
+    }
+    #[test]
+    fn leap16_save_metadata_derives_site_length_and_excerpt() {
+        let paras = vec![
+            "Short intro.".to_string(),
+            "After a quiet winter, the tide pools below the lighthouse are busy              again, and every rock pool now holds a small, determined tenant              that keeps its neighbours honest through the whole spring season."
+                .to_string(),
+            "Biologists credit the mild spring and the new no-take zone along              the eastern shore for the recovery, which they call the best in              a decade of careful counting along this stretch of coast."
+                .to_string(),
+            "Visitors are asked to look without lifting, because a turned rock              is a roof removed and the tenants, however small, notice at once              and take days to settle again afterwards."
+                .to_string(),
+        ];
+        let meta = derive_save_metadata(
+            "https://www.docs.rust-lang.org/book/ch01.html",
+            "The Rust Book",
+            &paras,
+        );
+        assert_eq!(meta.host, "docs.rust-lang.org");
+        assert_eq!(meta.tags.first().map(|t| t.as_str()), Some("rust-lang"));
+        assert!(meta.tags.contains(&"quick-read".to_string()));
+        assert!(meta.tags.contains(&"article".to_string()));
+        assert_eq!(meta.reading_minutes, 1);
+        assert!(meta.note.starts_with("After a quiet winter"));
+        assert!(meta.note.chars().count() <= 241);
+        // Two-part suffix + no page text: site tag only, no
+        // invented minutes or note.
+        let meta = derive_save_metadata("https://www.bbc.co.uk/news/x", "News", &[]);
+        assert_eq!(meta.tags, vec!["bbc"]);
+        assert_eq!(meta.reading_minutes, 0);
+        assert!(meta.note.is_empty());
+        // IP / file hosts get no site tag; long pages tag long.
+        let long = vec!["word ".repeat(2_400)];
+        let meta = derive_save_metadata("http://127.0.0.1:8080/a", "Local", &long);
+        assert!(!meta.tags.iter().any(|t| t.contains("127")));
+        assert!(meta.tags.contains(&"long-read".to_string()));
+        assert_eq!(meta.reading_minutes, 12);
+        assert!(meta.note.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn leap16_save_with_metadata_fills_but_never_overwrites_user_fields() {
+        let mut list = ReadingList::new();
+        let paras = vec![
+            "A substantial paragraph about crabs and tide pools that runs              well past eighty characters so it qualifies as the excerpt              for this saved page in the reading list."
+                .to_string(),
+        ];
+        let (id, meta) = list
+            .save_with_metadata("https://example.com/tide", "Tide Pools", &paras, 100)
+            .unwrap();
+        assert_eq!(meta.tags.first().map(|t| t.as_str()), Some("example"));
+        let item = &list.items()[0];
+        assert!(item.tags.contains(&"example".to_string()));
+        assert!(item.note.starts_with("A substantial paragraph"));
+        // User edits, then re-saves: their fields survive.
+        list.set_tags(id, &["mine"]);
+        list.set_note(id, "my own note");
+        list.mark_read(id, 200);
+        let (again, _) = list
+            .save_with_metadata("https://example.com/tide", "Tide Pools v2", &paras, 300)
+            .unwrap();
+        assert_eq!(again, id);
+        let item = &list.items()[0];
+        assert_eq!(item.tags, vec!["mine"]);
+        assert_eq!(item.note, "my own note");
+        assert_eq!(item.title, "Tide Pools v2");
+        assert!(item.is_unread());
+        // Unstorable URLs still refuse, metadata or not.
+        assert!(list
+            .save_with_metadata("javascript:alert(1)", "x", &paras, 1)
+            .is_none());
     }
 }

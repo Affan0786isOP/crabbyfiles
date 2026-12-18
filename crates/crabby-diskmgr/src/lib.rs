@@ -26,10 +26,28 @@
 use std::collections::HashMap;
 
 pub mod analytics;
+pub mod health;
+pub mod opplan;
 pub mod table;
+pub use health::{
+    assess_gpt_image, parse_ata_smart, parse_nvme_health_log, partition_gaps, smart_attribute_name,
+    AtaSmart, GptAssessment, GptRecovery, HealthAssessment, HealthVerdict, LayoutGap, NvmeHealth,
+    SmartAttribute,
+};
+pub use opplan::{
+    align_down, align_up, alignment_sectors, analyze_layout, analyze_layout_with_options,
+    bytes_for_sectors, cross_check_table_vs_disk, plan_create, plan_create_with_options,
+    plan_delete, plan_resize, sector_size_valid, sectors_for_bytes, table_partition,
+    AlignmentIssue, CreateRequest, CrossCheckEntry, CrossCheckReport, DeleteRequest, Fragmentation,
+    FreeGap, GapPosition, LayoutAnalysis, LayoutOptions, MatchStatus, OperationPlan, OutOfBounds,
+    OutOfBoundsKind, PartitionFlags, PartitionOverlap, PlanIssue, PlanKind, PlanStep, PlanStepKind,
+    PreviewKind, PreviewRange, ReservedRegion, ResizeRequest, SectorRange, TableKind, TableLimits,
+    UsedRange, DEFAULT_ALIGNMENT_BYTES, GPT_DEFAULT_ENTRY_COUNT, GPT_ENTRY_BYTES,
+    GPT_MAX_NAME_UTF16_UNITS, MBR_MAX_ADDRESSABLE_SECTORS, MBR_MAX_PRIMARY_PARTITIONS,
+};
 pub use table::{
-    parse_fstab, parse_partition_table, probe_partition_table, read_fstab, DiskPrefs, FstabEntry,
-    PartitionTable, TablePartition,
+    guid_string, parse_fstab, parse_partition_table, probe_partition_table, read_fstab, DiskPrefs,
+    FstabEntry, PartitionTable, TablePartition,
 };
 
 pub use analytics::{

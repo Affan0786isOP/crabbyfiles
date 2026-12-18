@@ -15,3 +15,12 @@ spreadsheet formulas, including whitespace-prefixed ones.
 cargo test --manifest-path crates/crabby-eventviewer/Cargo.toml
 cargo run  --manifest-path crates/crabby-eventviewer/Cargo.toml -- --sample
 ```
+
+Correlation depth (`src/correlation.rs`): message fingerprinting
+(numbers/UUIDs/IPs/paths/hex collapse) groups recurring failures,
+burst detection finds dense warning-or-worse windows, timeline
+buckets summarise levels over time, and fixed-offset timestamp
+formatting is arithmetic only (no DST/timezone-database claim).
+Reports export as text/CSV with spreadsheet-formula guarding.
+Events without epoch timestamps are counted and excluded from
+time-window math, never silently placed.

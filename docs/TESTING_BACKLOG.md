@@ -44,9 +44,16 @@ app, the testing still owed before the app can be called done.
 - [ ] crabby-shell: full `cargo test -p crabby-shell` suite
   at end gate (settings_registry/settings subsets only so
   far).
-- [ ] crabby-shell: `settings_registry::core_value` overlay
-  for conditionally-writable ext rows (carried from 21:41
-  cycle below).
+- [x] crabby-shell: `settings_registry::core_value` overlay
+  for conditionally-writable ext rows (2026-12-18, glint):
+  GUI, agent facade (`ext_descriptor`/`ext_row` via
+  `self.snapshot`), and crabby-agent search verb all plumb a
+  real snapshot; `category_rows_with` cfg-injected variant;
+  overlay + composition + facade tests. Search corpus stays
+  host-free by design (labels/links only). No ext row
+  dispatches to resolution/printers/default-apps yet — the
+  conditional overlay is proven at `apply_core_overlay` level
+  and ready when such rows land.
 - [ ] Browser: streaming ranged fetch for resumed downloads
   (Leap-3 records the resume plan/validators; the fetch
   layer still owes the actual ranged streaming).
@@ -67,11 +74,12 @@ app, the testing still owed before the app can be called done.
   22:11 EST chief bundle A on main `0057a4f4` (catalog 435 after Notes
   Leap-2): 133 passed / 0 failed across 15 test binaries. The 8 stale-pin
   failures are gone; pins match measured catalog truth, no assertion weakened.
-- [ ] crabby-shell: `settings_registry::core_value` reads rows with a default
-  Snapshot, so dispatched ext rows for conditionally-writable ids
-  (resolution/printers/default-apps) never get the core-value overlay even
-  when hardware exists. Plumb a real snapshot or read persisted settings
-  directly; add overlay test.
+- [x] crabby-shell: `settings_registry::core_value` default-Snapshot
+  gap closed 2026-12-18 (glint): real snapshot plumbed through
+  GUI + agent facade + agent search; overlay tests added
+  (`leap6_core_overlay_uses_real_snapshot_for_conditional_rows`,
+  `category_rows_with_injected_config_overlays_dispatched_rows`,
+  facade descriptor core-backend assertion).
 - [ ] crabby-agent Windows IPC: malformed-frame auditing parity with Unix ipc.rs.
 - [ ] Search/Shell Leap-2: Light/Dark/Glass screenshot evidence if UI-visible states changed.
 
@@ -991,6 +999,16 @@ app, the testing still owed before the app can be called done.
       explanations, cancel only before dispatch, secret
       never stored/rendered); installer 133 tests + 2
       wizard e2e vs real helper binary, offline
+- [x] Rendered Install step consumes WizardRun (2026-12-18,
+      glint): pure InstallStepView per phase (headline/detail,
+      job rows, refusals, log tail, cancel only pre-dispatch),
+      typed-device confirmation field, validate/execute via
+      pkexec transport, LUKS execute blocked until passphrase
+      field lands; installer 136 tests, install-step
+      Light/Dark/Glass shots indexed, offline
+- [ ] LUKS passphrase field on Install step (secret consumed
+      by transport, never stored/rendered) + real polkit
+      daemon run in live session
 - [ ] Helper real execution backend + security review;
       `execute_real` stays refused until gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
@@ -1401,9 +1419,15 @@ app, the testing still owed before the app can be called done.
       malformed/duplicate/multiple-focus/fold-collision inputs
       refuse; atomic 0600 write + symlink refusals tested;
       compat 214 lib tests
+- [x] Guest seam sync loop + systemd user units
+      (`packaging/guest-agent/crabby-guest-sync.sh`,
+      2026-12-18, glint): enumerator/clipboard-reader output
+      piped into the bounded producers, host seam applied
+      with fixed writer argv, last-applied echo suppression,
+      0700/0600 state, symlinked-state refusal; fake-tool
+      fixture cycles in test-packaging.py
 - [ ] Feed producer against real `wmctrl`/`swaymsg`/`hyprctl`
-      output inside a guest (fixture text only so far);
-      service-unit loop that re-runs the producer on change
+      output inside a guest (fixture text only so far)
 - [x] Clipboard-seam bridge (`clipboard_bridge.rs` +
       `crabby-guest-agent clipboard --from/--apply
       xclip|xsel|wl`, 2026-12-18, glint): intake validation
@@ -1415,8 +1439,7 @@ app, the testing still owed before the app can be called done.
       quoting); bounded regular-only intake read
 - [ ] Clipboard bridge against real `xclip`/`xsel`/
       `wl-clipboard` inside a guest (fixture bytes only so
-      far); service-unit loop syncing both directions
-      without echo loops
+      far); sync loop above is fixture-proven only
 - [x] Drag-drop seam (`drag_drop.rs` + daemon
       `--drag-drop-dir` + `crabby-guest-agent drag-drop
       --offer/--clear/--show-inbox`, 2026-12-18, glint):
