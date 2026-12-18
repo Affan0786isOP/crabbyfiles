@@ -129,9 +129,11 @@ pub use vm::{
     SeamlessVmSpec, SharedFolder, SharedFolderBackend, SnapshotPolicy, VmPlan, VmState,
 };
 pub use vmimage::{
-    execute_image_plan, image_command_plan, inspect_image, parse_image_size, parse_qcow2_header,
-    parse_qemu_snapshot_list, plan_clone_image, plan_create_image, plan_resize_image,
-    plan_snapshot_create, plan_snapshot_delete, plan_snapshot_revert, reconcile_internal_snapshots,
-    valid_snapshot_name, validate_backing_chain, ImageFormat, ImageInspection, ImagePlan,
-    ParsedSnapshot, Snapshot, SnapshotKind, SnapshotReconcileReport, VmImage, VmImageRegistry,
+    execute_image_plan, image_command_plan, inspect_image, load_image_registry_file,
+    parse_image_size, parse_qcow2_header, parse_qemu_snapshot_list, plan_clone_image,
+    plan_create_image, plan_resize_image, plan_snapshot_create, plan_snapshot_delete,
+    plan_snapshot_revert, reconcile_internal_snapshots, register_image_path,
+    save_image_registry_file, valid_snapshot_name, validate_backing_chain, ImageFormat,
+    ImageInspection, ImagePlan, ParsedSnapshot, Snapshot, SnapshotKind, SnapshotReconcileReport,
+    VmImage, VmImageRegistry,
 };

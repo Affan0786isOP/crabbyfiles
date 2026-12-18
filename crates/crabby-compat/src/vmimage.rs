@@ -556,6 +556,229 @@ impl VmImageRegistry {
     }
 }
 
+impl VmImageRegistry {
+    /// Unregister an image. Refused while snapshots are still
+    /// registered against it — dropping those records silently
+    /// would orphan the snapshot tree; delete or reconcile the
+    /// snapshots first. The image file itself is never touched.
+    pub fn remove_image(&mut self, id: &str) -> Result<VmImage, String> {
+        let pos = self
+            .images
+            .iter()
+            .position(|i| i.id == id)
+            .ok_or_else(|| format!("image {id:?} not found"))?;
+        let snaps = self.snapshots_for(id).len();
+        if snaps > 0 {
+            return Err(format!(
+                "image {id:?} still has {snaps} registered snapshot(s); \
+                 remove them before unregistering the image"
+            ));
+        }
+        Ok(self.images.remove(pos))
+    }
+
+    /// Registered entries whose files are gone: images whose file
+    /// is missing or no longer a regular file, and external
+    /// overlays whose overlay file is missing. Report only —
+    /// nothing is unregistered or deleted here.
+    pub fn orphaned_entries(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for image in &self.images {
+            if !image.path.is_file() {
+                out.push(format!(
+                    "image {:?} ({}) is missing",
+                    image.id,
+                    image.path.display()
+                ));
+            }
+        }
+        for snap in &self.snapshots {
+            if let Some(overlay) = &snap.overlay_path {
+                if !overlay.is_file() {
+                    out.push(format!(
+                        "snapshot {:?} overlay {} is missing",
+                        snap.id,
+                        overlay.display()
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Cap on an image registry file, mirroring the prefix registry:
+/// a few hundred images is already far beyond plausible.
+pub const MAX_IMAGE_REGISTRY_BYTES: u64 = 1024 * 1024;
+
+/// Load an image registry file. A missing file is an empty
+/// registry with `existed == false`; oversized or non-UTF-8 is
+/// an error, never a partial parse. Returns the registry,
+/// corrupt lines skipped, and whether the file existed.
+pub fn load_image_registry_file(path: &Path) -> std::io::Result<(VmImageRegistry, usize, bool)> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((VmImageRegistry::new(), 0, false));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE_REGISTRY_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_IMAGE_REGISTRY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "image registry exceeds size cap; refusing to parse",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "image registry is not UTF-8",
+        )
+    })?;
+    let (reg, skipped) = VmImageRegistry::parse(&text);
+    Ok((reg, skipped, true))
+}
+
+/// Save an image registry file atomically (temp + rename, 0600
+/// on Unix). A symlinked or non-file target is refused,
+/// mirroring the prefix registry: writing through a symlink
+/// could clobber an unrelated file, and the registry records
+/// local paths.
+pub fn save_image_registry_file(path: &Path, registry: &VmImageRegistry) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write image registry through a symlink",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "image registry path exists and is not a file",
+            ));
+        }
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "registry".to_string());
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(registry.to_text().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
+}
+
+fn image_slug(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "image".into()
+    } else {
+        slug
+    }
+}
+
+/// Register an existing disk image, inspecting it first.
+/// Missing, non-file, and unknown-format paths are refused
+/// (registering an arbitrary file as a VM disk is how a later
+/// snapshot/clone plan points qemu-img at the user's data);
+/// inspection warnings (unverified format, encryption, backing
+/// file) are propagated, not hidden. The stored path is
+/// absolute; the id is the first free slug of `name`. Returns
+/// the allocated id and warnings. Nothing is created, modified,
+/// or deleted.
+pub fn register_image_path(
+    registry: &mut VmImageRegistry,
+    path: &Path,
+    name: &str,
+    guest: GuestOs,
+    now_unix: i64,
+) -> Result<(String, Vec<String>), String> {
+    if name.is_empty() || name.chars().any(|c| c.is_control()) {
+        return Err("image name must be non-empty without control characters".into());
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("cannot resolve relative image path: {e}"))?
+            .join(path)
+    };
+    match std::fs::metadata(&absolute) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(format!(
+                "refusing to register {}: not a regular file",
+                absolute.display()
+            ));
+        }
+        Err(_) => {
+            return Err(format!(
+                "refusing to register {}: does not exist",
+                absolute.display()
+            ));
+        }
+    }
+    let got = inspect_image(&absolute);
+    if got.format == ImageFormat::Unknown {
+        return Err(format!(
+            "refusing to register {}: unknown disk-image format \
+             (no qcow2 header and no .qcow2/.raw/.img/.vdi/.vmdk extension)",
+            absolute.display()
+        ));
+    }
+    let base = image_slug(name);
+    let mut id = base.clone();
+    for n in 2..1000 {
+        if registry.image(&id).is_none() {
+            break;
+        }
+        id = format!("{base}-{n}");
+    }
+    registry.add_image(VmImage {
+        id: id.clone(),
+        name: name.to_string(),
+        path: absolute,
+        guest,
+        created_unix: now_unix,
+        notes: String::new(),
+    })?;
+    Ok((id, got.warnings))
+}
+
 // -------------------------------------------------------------- plans
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1775,6 +1998,104 @@ mod tests {
         }
         let err = image_command_plan(&hostile(None)).unwrap_err();
         assert!(err.to_string().contains("file operation"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_registry_file_and_register_are_guarded() {
+        let dir = fixture_dir("vmimage-regfile");
+        std::fs::write(dir.join("win.qcow2"), qcow2_bytes(64, None)).unwrap();
+        std::fs::write(dir.join("notes.txt"), b"not a disk").unwrap();
+        let reg_path = dir.join("images.txt");
+
+        // Missing file loads empty and creates nothing.
+        let (mut reg, skipped, existed) = load_image_registry_file(&reg_path).unwrap();
+        assert_eq!((skipped, existed), (0, false));
+        assert!(reg.images().is_empty());
+        assert!(!reg_path.exists());
+
+        // Inspect-first registration allocates slug ids; a second
+        // image with the same name gets the -2 suffix.
+        let (id, warnings) = register_image_path(
+            &mut reg,
+            &dir.join("win.qcow2"),
+            "Windows Apps",
+            GuestOs::Windows,
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(id, "windows-apps");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        std::fs::write(dir.join("win2.qcow2"), qcow2_bytes(32, None)).unwrap();
+        let (id2, _) = register_image_path(
+            &mut reg,
+            &dir.join("win2.qcow2"),
+            "Windows Apps",
+            GuestOs::Windows,
+            1_700_000_001,
+        )
+        .unwrap();
+        assert_eq!(id2, "windows-apps-2");
+        // Missing, directory, unknown-format, and duplicate-path
+        // registrations are refused.
+        assert!(
+            register_image_path(&mut reg, &dir.join("gone.qcow2"), "gone", GuestOs::Linux, 0)
+                .is_err()
+        );
+        assert!(register_image_path(&mut reg, &dir, "dir", GuestOs::Linux, 0).is_err());
+        assert!(
+            register_image_path(&mut reg, &dir.join("notes.txt"), "notes", GuestOs::Linux, 0)
+                .is_err()
+        );
+        assert!(register_image_path(
+            &mut reg,
+            &dir.join("win.qcow2"),
+            "again",
+            GuestOs::Windows,
+            0
+        )
+        .is_err());
+
+        // Save/load round-trips at 0600; symlink and directory
+        // targets are refused.
+        save_image_registry_file(&reg_path, &reg).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&reg_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&reg_path, &link).unwrap();
+            assert!(save_image_registry_file(&link, &reg).is_err());
+        }
+        assert!(save_image_registry_file(&dir, &reg).is_err());
+        let (loaded, skipped, existed) = load_image_registry_file(&reg_path).unwrap();
+        assert_eq!((skipped, existed), (0, true));
+        assert_eq!(loaded.images().len(), 2);
+
+        // Orphans name missing image files; remove refuses while
+        // snapshots are registered and never touches the file.
+        let mut reg = loaded;
+        reg.add_snapshot(Snapshot {
+            id: "snap-1".into(),
+            image_id: "windows-apps".into(),
+            name: "clean".into(),
+            parent: None,
+            kind: SnapshotKind::Internal,
+            overlay_path: None,
+            created_unix: 1_700_000_100,
+            description: String::new(),
+        })
+        .unwrap();
+        assert!(reg.remove_image("windows-apps").is_err());
+        std::fs::remove_file(dir.join("win2.qcow2")).unwrap();
+        let orphans = reg.orphaned_entries();
+        assert_eq!(orphans.len(), 1, "{orphans:?}");
+        assert!(orphans[0].contains("windows-apps-2"), "{orphans:?}");
+        let removed = reg.remove_image("windows-apps-2").unwrap();
+        assert_eq!(removed.id, "windows-apps-2");
+        assert!(reg.remove_image("windows-apps-2").is_err());
+        assert!(dir.join("win.qcow2").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
