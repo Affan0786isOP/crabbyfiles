@@ -109,9 +109,16 @@ gaming import <settings.txt> [--program <exe>]`.
   `qemu-img snapshot -l` output parser, and an image/snapshot
   registry with tree validation (parents, duplicate names,
   cycles). Snapshot create/revert/delete, clone, and grow-only
-  resize are `qemu-img` argv plans; snapshots of a running VM are
-  refused, overlay deletion with children is refused, and
-  shrinking an image is refused outright.
+  resize are `qemu-img` argv plans with a guarded executor
+  (`execute_image_plan`, CLI `image snapshot-create|snapshot-
+  revert|snapshot-delete|clone|resize`): dry-run by default,
+  explicit `--execute` plus a `--state stopped` assertion
+  required, subcommand allowlist with destination/image
+  existence re-checked at spawn, overlay file-operation plans
+  refused rather than faked, and the registry file updated only
+  on exit 0. Snapshots of a running VM are refused, overlay
+  deletion with children is refused, and shrinking an image is
+  refused outright.
 
 - **Execution harness** (`exec.rs`): PE/ELF/MSI/batch/shebang
   sniffing from file bytes (ELF class/endianness/`e_machine`
@@ -143,8 +150,9 @@ gaming import <settings.txt> [--program <exe>]`.
 - No real Wine/Proton/QEMU run has been verified: this VM has
   none of them installed (`crabby-compat tools` reports every
   tool unavailable), so execution evidence is fixture scripts
-  plus native ELF/script launches only. `qemu-img` operations
-  (create/snapshot/clone) remain argv plans, not executed.
+  plus native ELF/script launches only. The `qemu-img` executor
+  is proven against a fake `qemu-img` fixture script (argv,
+  refusals, registry write-back), not a real qemu-img.
   Prefix deletion is implemented behind explicit confirmation
   (`prefix delete <dir> --confirm <dir-name>`; without
   `--confirm` it only prints the plan): the plan is re-run
@@ -171,7 +179,7 @@ gaming import <settings.txt> [--program <exe>]`.
   are enforced, and the plan carries `vfio-pci` QEMU fragments
   plus prepare/restore steps — but nothing unbinds a host
   driver or writes sysfs, and no real passthrough run is
-  verified. No Looking Glass, snapshot execution.
+  verified. No Looking Glass.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
 - Settings gaming profiles are importable (`gaming.rs`): the
