@@ -257,6 +257,90 @@ pub fn first_at_or_after(matches: &[SearchMatch], line: usize) -> Option<usize> 
     Some(matches.iter().position(|m| m.line >= line).unwrap_or(0))
 }
 
+/// One painted highlight run on one line: cells `[start, end)`.
+/// `current` marks the run containing the find bar's current
+/// match, which the pane paints in the stronger colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HighlightSpan {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    pub current: bool,
+}
+
+/// Merge matches into highlight spans for painting: matches on
+/// the same line that overlap or touch become one run (a query
+/// like `aa` over `aaaa` paints one bar, not two abutting
+/// ones with a seam), and the run containing match `current`
+/// is flagged. Input need not be sorted; zero-length matches
+/// paint nothing and are dropped. Output is sorted by
+/// (line, start) so the painter can walk it once.
+pub fn highlight_spans(matches: &[SearchMatch], current: Option<usize>) -> Vec<HighlightSpan> {
+    let mut spans: Vec<HighlightSpan> = matches
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.len > 0)
+        .map(|(i, m)| HighlightSpan {
+            line: m.line,
+            start: m.col,
+            end: m.col.saturating_add(m.len),
+            current: current == Some(i),
+        })
+        .collect();
+    spans.sort_by_key(|s| (s.line, s.start, s.end));
+    let mut merged: Vec<HighlightSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if last.line == span.line && span.start <= last.end => {
+                last.end = last.end.max(span.end);
+                last.current |= span.current;
+            }
+            _ => merged.push(span),
+        }
+    }
+    merged
+}
+
+/// Spans on one line only — the per-row slice the painter
+/// needs, via binary search over [`highlight_spans`] output
+/// (which is sorted by line).
+pub fn spans_on_line(spans: &[HighlightSpan], line: usize) -> &[HighlightSpan] {
+    let lo = spans.partition_point(|s| s.line < line);
+    let hi = spans.partition_point(|s| s.line <= line);
+    if lo >= hi {
+        &[]
+    } else {
+        &spans[lo..hi]
+    }
+}
+
+/// Index of the match covering cell (`line`, `col`), for
+/// click-to-select-a-match. When matches overlap (regex find
+/// can produce abutting but not overlapping matches; a caller
+/// merging two queries could), the first covering match wins.
+pub fn match_at(matches: &[SearchMatch], line: usize, col: usize) -> Option<usize> {
+    matches
+        .iter()
+        .position(|m| m.line == line && col >= m.col && col < m.col.saturating_add(m.len))
+}
+
+/// Per-line match counts, sorted by line: the density strip
+/// beside the scrollbar (where in history the matches cluster)
+/// without painting every match. Only lines with matches
+/// appear.
+pub fn match_density(matches: &[SearchMatch]) -> Vec<(usize, usize)> {
+    let mut sorted: Vec<usize> = matches.iter().map(|m| m.line).collect();
+    sorted.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for line in sorted {
+        match out.last_mut() {
+            Some((l, n)) if *l == line => *n += 1,
+            _ => out.push((line, 1)),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +518,76 @@ mod tests {
         assert_eq!(step(&[], None, true), None);
         assert_eq!(first_at_or_after(&m, 0), Some(0));
         assert_eq!(first_at_or_after(&m, 99), Some(0));
+    }
+
+    #[test]
+    fn highlight_spans_merge_and_flag_current() {
+        // Unsorted input, touching matches, a zero-length match.
+        let m = vec![
+            SearchMatch {
+                line: 2,
+                col: 5,
+                len: 2,
+            },
+            SearchMatch {
+                line: 0,
+                col: 0,
+                len: 2,
+            },
+            SearchMatch {
+                line: 0,
+                col: 2,
+                len: 2,
+            },
+            SearchMatch {
+                line: 0,
+                col: 9,
+                len: 0,
+            },
+            SearchMatch {
+                line: 2,
+                col: 1,
+                len: 2,
+            },
+        ];
+        let spans = highlight_spans(&m, Some(2));
+        assert_eq!(
+            spans,
+            vec![
+                HighlightSpan {
+                    line: 0,
+                    start: 0,
+                    end: 4,
+                    current: true
+                },
+                HighlightSpan {
+                    line: 2,
+                    start: 1,
+                    end: 3,
+                    current: false
+                },
+                HighlightSpan {
+                    line: 2,
+                    start: 5,
+                    end: 7,
+                    current: false
+                },
+            ]
+        );
+        assert_eq!(spans_on_line(&spans, 2).len(), 2);
+        assert!(spans_on_line(&spans, 1).is_empty());
+        assert!(highlight_spans(&[], None).is_empty());
+        // Current index past the end flags nothing, no panic.
+        assert!(highlight_spans(&m, Some(99)).iter().all(|s| !s.current));
+    }
+
+    #[test]
+    fn match_at_and_density() {
+        let m = find_matches(&lines(&["aa aa", "bb", "aa"]), "aa");
+        assert_eq!(match_at(&m, 0, 1), Some(0));
+        assert_eq!(match_at(&m, 0, 2), None);
+        assert_eq!(match_at(&m, 2, 0), Some(2));
+        assert_eq!(match_density(&m), vec![(0, 2), (2, 1)]);
+        assert!(match_density(&[]).is_empty());
     }
 }

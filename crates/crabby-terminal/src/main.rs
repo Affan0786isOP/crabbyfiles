@@ -4305,7 +4305,17 @@ fn main() {
                 // the safe plain paste, with the submit warning.
                 let sent = app.focused_mut().and_then(|tab| tab.paste_text(&pasted));
                 if let Some(bracketed) = sent {
-                    app.notice = Some(if bracketed {
+                    // Paste guard (paste_guard.rs): a suspicious
+                    // payload (download piped to a shell, hidden
+                    // unicode, embedded terminator, …) names
+                    // itself in the notice instead of the generic
+                    // multi-line warning. The paste itself is
+                    // already sanitized either way; this is the
+                    // user-visible half of the guard.
+                    let report = crabby_terminal::paste_guard::analyze_paste(&pasted, bracketed);
+                    app.notice = Some(if let Some(summary) = report.summary() {
+                        summary
+                    } else if bracketed {
                         "Pasted (bracketed) \u{2014} inserted without running".into()
                     } else if paste_submits(&pasted) {
                         "Pasted multi-line text \u{2014} each line runs as a command".into()

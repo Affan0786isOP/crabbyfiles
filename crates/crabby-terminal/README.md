@@ -265,6 +265,50 @@ usage), never silently ignored. `--help` prints usage;
   no reply channel, so malformed/oversized payloads drop
   silently instead of printing.
 
+- **Paste guard** (`src/paste_guard.rs`, Leap-3): clipboard
+  text is analysed before the paste notice is shown —
+  download-or-encoded-payload piped into a shell, recursive
+  forced delete, device writes, fork bombs, an embedded
+  bracketed-paste terminator, hidden/bidi unicode, embedded
+  controls, auto-submitting lines, `sudo`, permissive
+  `chmod`, history tampering. A suspicious paste names the
+  pattern in the status bar (`paste warning: downloads piped
+  into a shell · runs on paste`) instead of the generic
+  multi-line note. The paste itself is still the sanitized
+  one; the guard warns, it does not block or rewrite, and its
+  heuristics are explainable patterns, not a sandbox.
+- **Keybinding profiles** (`src/keybindings.rs`, Leap-3):
+  chord parsing/canonicalisation (`shift+ctrl+t` →
+  `Ctrl+Shift+T`, aliases like `option`/`cmd`/`pgup`), the
+  default binding table mirroring the documented shortcuts
+  (test-pinned against drift), conflict detection (duplicate
+  chords, redundant entries, bindings that would steal
+  shell keys like Ctrl+C), and an `action = chord` override
+  parser (`action = none` unbinds) that reports every bad
+  line. Data layer only so far: the event loop still matches
+  the hard-coded defaults, user overrides are not yet wired.
+- **Scrollback bookmarks + highlight spans**
+  (`src/bookmarks.rs`, `src/search.rs`, Leap-3): a bounded,
+  sorted bookmark set over absolute lines with sanitized
+  labels, strict next/previous navigation with wrap, and
+  shift/prune when scrollback drops lines (a bookmark never
+  silently re-points at different output). Find matches merge
+  into painted highlight spans (touching matches one run,
+  current match flagged), with per-line span slicing,
+  click-to-match lookup, and a match-density summary for a
+  scrollbar strip. Library layer; gutter painting and a
+  bookmark key are follow-ups.
+- **Color schemes** (`src/color_scheme.rs`, Leap-3): parse
+  `#rgb`/`#rrggbb`/`rgb()` colors and whole `key = color`
+  schemes (other terminals' `color0`..`color15` spellings
+  accepted, warnings collected, alpha flagged), WCAG
+  luminance/contrast, whole-scheme validation at AA 4.5:1 by
+  default (foreground, cursor, selection, all 16 ANSI), and
+  least-change repair of failing colors by blending toward
+  black/white. The built-in dark scheme's dim ANSI black is
+  reported as the known failure it is. Not yet wired into
+  the pane palette.
+
 ## Architecture / honest caveats
 
 - The VT grid/parser is the CrabbyFiles embedded-terminal model,
@@ -344,5 +388,10 @@ executable PATH entry checked) — there is no shell-string or
 keystroke-input verb, and shells/interpreters/exec-wrappers
 (including `.com`/script-extension and versioned spellings)
 are refused as the program. The audit trail is bounded at
-1024 entries with a dropped count. See `actions()` for the
+1024 entries with a dropped count. `search_tab` (Leap-3)
+searches a tab's scrollback + screen with the find bar's
+engine (regex included) under the same output grant: bounded
+hits with sanitized line text, total match count, query and
+matched text never in the audit, bad patterns and over-long
+queries as audited errors. See `actions()` for the
 full catalog, including honestly unavailable verbs.

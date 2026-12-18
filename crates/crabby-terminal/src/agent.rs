@@ -42,6 +42,7 @@
 //! Library facade only, not a network service or MCP endpoint.
 
 use crate::profiles::{resolve_current, Os, ProfileKind, ResolvedProfile};
+use crate::search::{find_matches_checked, SearchOptions};
 use crate::session::TabSession;
 use crate::tabs::TabSet;
 use std::path::{Path, PathBuf};
@@ -66,6 +67,11 @@ pub const MAX_AUDIT_ENTRIES: usize = 1024;
 /// resizes via `TabSession::poll` when it adopts the tab set.
 pub const DEFAULT_COLS: usize = 80;
 pub const DEFAULT_ROWS: usize = 24;
+/// Caps on one `search_tab` call: matches returned, and query
+/// length in characters. A search is an output read with a
+/// filter, so it inherits the output-read discipline.
+pub const MAX_SEARCH_MATCHES: usize = 200;
+pub const MAX_SEARCH_QUERY_CHARS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -155,6 +161,19 @@ pub struct HealthInfo {
     pub can_execute: bool,
     pub audit_entries: usize,
     pub audit_dropped: usize,
+}
+
+/// One `search_tab` hit: absolute line (0 = oldest retained
+/// scrollback line, as in `search.rs`), cell column/length,
+/// and the sanitized line text so the caller need not page
+/// scrollback to see context. Output-grant only, like every
+/// other text this facade returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub line: usize,
+    pub col: usize,
+    pub len: usize,
+    pub text: String,
 }
 
 pub struct AgentApi {
@@ -446,6 +465,91 @@ impl AgentApi {
         Ok((lines, total))
     }
 
+    /// Search one tab's scrollback + live screen (the find
+    /// bar's engine, `search.rs`, including regex). Same gate
+    /// and audit discipline as [`Self::read_scrollback`]: the
+    /// query and the matched text never enter the audit, only
+    /// counts. Returns at most [`MAX_SEARCH_MATCHES`] hits
+    /// plus the total match count, so a caller can tell
+    /// "200 of 5,000" from "200". An over-long query and a
+    /// regex that cannot compile are errors, audited as
+    /// refusals — never a silent empty result.
+    pub fn search_tab(
+        &mut self,
+        index: usize,
+        query: &str,
+        options: SearchOptions,
+        now: i64,
+    ) -> Result<(Vec<SearchHit>, usize), String> {
+        self.output_gate("search_tab", index, now)?;
+        if query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+            self.log(
+                now,
+                "search_tab",
+                format!("refused search of tab {index}: query too long"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "query longer than {MAX_SEARCH_QUERY_CHARS} characters"
+            ));
+        }
+        let Some(tab) = self.tabs.iter().nth(index) else {
+            self.log(
+                now,
+                "search_tab",
+                format!("no tab {index}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no tab with index {index}"));
+        };
+        let lines = tab.search_lines();
+        let matches = match find_matches_checked(&lines, query, options) {
+            Ok(m) => m,
+            Err(e) => {
+                self.log(
+                    now,
+                    "search_tab",
+                    format!("refused search of tab {index}: bad pattern"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("invalid search pattern: {e}"));
+            }
+        };
+        let total = matches.len();
+        let mut hits: Vec<SearchHit> = Vec::new();
+        let mut chars = 0usize;
+        for m in matches.into_iter().take(MAX_SEARCH_MATCHES) {
+            let text = sanitize_text(lines[m.line].trim_end(), usize::MAX);
+            // Same char cap as the other output reads: stop
+            // before the hit that would cross it (the total
+            // still reports every match).
+            if chars + text.chars().count() > MAX_OUTPUT_CHARS && !hits.is_empty() {
+                break;
+            }
+            chars += text.chars().count();
+            hits.push(SearchHit {
+                line: m.line,
+                col: m.col,
+                len: m.len,
+                text,
+            });
+        }
+        self.log(
+            now,
+            "search_tab",
+            format!(
+                "searched tab {index} ({} of {total} matches returned)",
+                hits.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok((hits, total))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -485,7 +589,8 @@ impl AgentApi {
             info("list_profiles", "List shell profiles and install state", p.can_read, false, read_reason.clone()),
             info("list_tabs", "List tab metadata (titles/cwd need output grant)", p.can_read, false, read_reason),
             info("read_output", "Read visible screen text of a tab (audited)", output_allowed, false, output_reason.clone()),
-            info("read_scrollback", "Read a bounded page of scrollback history (audited)", output_allowed, false, output_reason),
+            info("read_scrollback", "Read a bounded page of scrollback history (audited)", output_allowed, false, output_reason.clone()),
+            info("search_tab", "Search a tab's scrollback and screen (audited, bounded hits)", output_allowed, false, output_reason),
             // requires_confirmation is only meaningful on an
             // allowed verb; a denied verb reports false.
             info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
@@ -1414,5 +1519,58 @@ mod tests {
         assert_eq!(clean, "safeeviltextx [31m");
         assert_eq!(sanitize_text("a\tb", 256), "a\tb");
         assert_eq!(sanitize_text("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn search_tab_is_output_gated_bounded_and_audited() {
+        let now = 1_700_000_100;
+        // Default grant: refused, audited, catalog says so.
+        let mut api = AgentApi::new(missing_profile_tab(), AgentPermissions::default());
+        assert!(api
+            .search_tab(0, "installed", SearchOptions::default(), now)
+            .is_err());
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].ok);
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "search_tab" && !a.allowed));
+
+        let perms = AgentPermissions {
+            can_read_output: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(missing_profile_tab(), perms);
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "search_tab" && a.allowed));
+        let (hits, total) = api
+            .search_tab(0, "not installed", SearchOptions::default(), now)
+            .unwrap();
+        assert_eq!(total, hits.len());
+        assert!(!hits.is_empty());
+        assert!(hits[0].text.contains("not installed"));
+        // Audit carries counts, never the query or matched text.
+        let detail = &api.audit().last().unwrap().detail;
+        assert!(!detail.contains("installed"), "{detail}");
+        // No match is an empty success; bad regex and over-long
+        // queries are audited errors, not empty successes.
+        let (hits, total) = api
+            .search_tab(0, "zzz-no-such-text", SearchOptions::default(), now)
+            .unwrap();
+        assert!(hits.is_empty() && total == 0);
+        let regex = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        assert!(api.search_tab(0, "(unclosed", regex, now).is_err());
+        let long = "x".repeat(MAX_SEARCH_QUERY_CHARS + 1);
+        assert!(api
+            .search_tab(0, &long, SearchOptions::default(), now)
+            .is_err());
+        assert!(api
+            .search_tab(9, "x", SearchOptions::default(), now)
+            .is_err());
     }
 }
