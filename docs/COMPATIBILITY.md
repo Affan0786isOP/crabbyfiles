@@ -318,10 +318,17 @@ refuse to launch, and `assoc decide` stays decision-only.
   shared file itself can be created guarded (`looking-glass
   prepare [--execute]`, dry-run by default): exact planned
   size, mode 0660, parent must exist, and an existing path or
-  symlink is refused rather than replaced or truncated. But
-  nothing installs the tmpfiles.d entry or the guest host
-  service, or spawns the client, and no real Looking Glass
-  run is verified. It only pays off with a passed-through GPU.
+  symlink is refused rather than replaced or truncated. The
+  config files can be written guarded (`looking-glass
+  write-config --client-dir DIR --tmpfiles-dir DIR --user NAME
+  [--execute]`, dry-run by default): explicit absolute dirs
+  only, validated login name in the tmpfiles line, both
+  targets preflighted before either write, symlinked targets
+  and differing existing files refused (never clobbered),
+  identical files left untouched, atomic 0644 writes. But
+  nothing reloads tmpfiles, installs the guest host service,
+  or spawns the client, and no real Looking Glass run is
+  verified. It only pays off with a passed-through GPU.
 - QMP planning/validation (`qmp.rs`, CLI `qmp plan` /
   `qmp check`) plus a Unix-socket client transport
   (`qmp_transport.rs`, CLI `qmp exec <socket> <command>
