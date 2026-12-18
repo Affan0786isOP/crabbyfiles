@@ -3012,6 +3012,7 @@ mod tests {
             list_unsubscribe_post: false,
             list_id: Some("<list.example.com>".into()),
             auto_submitted: None,
+            authentication: None,
         }
     }
 
