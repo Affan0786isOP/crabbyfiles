@@ -157,8 +157,9 @@ def check_out_destination(raw_out, out, names):
     its target. Every icon destination is preflighted before any
     directory is created or file written, so a refusal never leaves
     a partial set. raw_out is None for the default assets/icons
-    directory, where only the destinations themselves are checked
-    (a checkout may legitimately sit under a symlinked parent).
+    directory: a checkout may legitimately sit under a symlinked
+    parent, so only the components below the repo root (assets
+    and assets/icons) plus the destinations are checked there.
     """
     if raw_out is not None:
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_out):
@@ -195,6 +196,24 @@ def check_out_destination(raw_out, out, names):
                 ) in ("private/tmp", "private/var", "/private/tmp",
                       "/private/var"):
                     continue
+                return (
+                    f"output path component {current} is a symlink; "
+                    "refusing to write icons through it"
+                )
+            if not stat.S_ISDIR(mode):
+                return f"output path component {current} is not a directory"
+    else:
+        # Default assets/icons: check the two components below
+        # the repo root. A symlinked assets/ would otherwise be
+        # written through into its target.
+        for current in (out.parent, out):
+            try:
+                mode = os.lstat(current).st_mode
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                return f"cannot stat output path component {current}: {exc}"
+            if stat.S_ISLNK(mode):
                 return (
                     f"output path component {current} is a symlink; "
                     "refusing to write icons through it"

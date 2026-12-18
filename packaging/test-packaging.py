@@ -721,6 +721,35 @@ def test_linux(rows, tmp):
     check(proc.returncode != 0 and "not a directory" in proc.stderr,
           "linux: refuses non-directory prefix")
 
+    # Destination files: a planted symlink at a generated
+    # desktop entry would be written through by the redirect;
+    # install must refuse before installing anything.
+    dest_prefix = tmp / "dest-link-prefix"
+    (dest_prefix / "share/applications").mkdir(parents=True)
+    dest_victim = tmp / "dest-victim.desktop"
+    dest_victim.write_text("precious\n")
+    (dest_prefix / "share/applications/"
+     "crabby-terminal.desktop").symlink_to(dest_victim)
+    proc = run(install + ["--apps=terminal", f"--bin-dir={bins}",
+                          str(bins / "crabbyfiles")],
+               env=dict(os.environ, CRABBY_PREFIX=str(dest_prefix)))
+    check(proc.returncode != 0 and "destination" in proc.stderr
+          and dest_victim.read_text() == "precious\n"
+          and not (dest_prefix / "bin/crabbyfiles").exists(),
+          "linux: refuses symlinked desktop destination, "
+          "victim intact, nothing installed")
+    (dest_prefix / "share/applications/"
+     "crabby-terminal.desktop").unlink()
+    (dest_prefix / "bin").mkdir()
+    (dest_prefix / "bin/crabby-terminal").mkdir()
+    proc = run(install + ["--apps=terminal", f"--bin-dir={bins}",
+                          str(bins / "crabbyfiles")],
+               env=dict(os.environ, CRABBY_PREFIX=str(dest_prefix)))
+    check(proc.returncode != 0 and "destination" in proc.stderr
+          and not (dest_prefix / "bin/crabbyfiles").exists(),
+          "linux: refuses non-regular binary destination, "
+          "nothing installed")
+
     # Prefix with spaces and &: Exec lines must quote the path
     # (and sed must not splice the match back in via &).
     space_prefix = tmp / "my files & co"
@@ -1697,6 +1726,14 @@ def test_app_manifest_args():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     names = ["website-page.json", "listing-metadata.json"]
+    saved_apps_dir = mod.APPS_DIR
+    try:
+        _app_manifest_guard_cases(mod, names)
+    finally:
+        mod.APPS_DIR = saved_apps_dir
+
+
+def _app_manifest_guard_cases(mod, names):
     with tempfile.TemporaryDirectory(prefix="crabby-amguard-") as td:
         base = pathlib.Path(td)
         victim = base / "victim"
@@ -1890,6 +1927,33 @@ def test_checker_strict_args(tmp):
                 str(tmp / "icons"), "16"])
     check(proc.returncode == 0,
           "make-icon regeneration over regular icon still works")
+    # Default assets/icons: the components below the repo root
+    # are checked too, so a symlinked assets/ is not written
+    # through (a symlinked parent above the root stays fine).
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "make_icon", ROOT / "tools/make-icon.py")
+    icon_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(icon_mod)
+    fake_root = tmp / "icon-root"
+    (fake_root / "assets/icons").mkdir(parents=True)
+    names = ["crabbyfiles-16.png"]
+    check(icon_mod.check_out_destination(
+              None, fake_root / "assets/icons", names) is None,
+          "make-icon default guard allows a plain assets/icons")
+    (fake_root / "assets/icons").rmdir()
+    (fake_root / "assets/icons").symlink_to(
+        victim_dir, target_is_directory=True)
+    check(icon_mod.check_out_destination(
+              None, fake_root / "assets/icons", names) is not None,
+          "make-icon default guard refuses symlinked assets/icons")
+    (fake_root / "assets/icons").unlink()
+    (fake_root / "assets").rmdir()
+    (fake_root / "assets").symlink_to(
+        victim_dir, target_is_directory=True)
+    check(icon_mod.check_out_destination(
+              None, fake_root / "assets/icons", names) is not None,
+          "make-icon default guard refuses symlinked assets/")
 
 
 def main():
