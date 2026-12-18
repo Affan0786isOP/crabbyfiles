@@ -1,0 +1,447 @@
+//! Guarded `virtiofsd` daemon supervision (Leap 8).
+//!
+//! [`crate::vm::VmPlan::daemons`] carries one planned daemon argv
+//! per virtiofs shared folder. Planning alone cannot start a VM:
+//! QEMU connects to each daemon's vhost-user socket, so the
+//! daemons must be running (and their sockets listening) before
+//! QEMU starts, and must be stopped when QEMU exits or they leak
+//! with a stale socket behind them.
+//!
+//! This module is the one place those argv lines become
+//! processes, with the same discipline as the image executor:
+//! exact argv shape re-validated at spawn (a hand-built plan
+//! cannot smuggle extra `virtiofsd` flags), the binary pinned to
+//! a detected absolute `virtiofsd` executable, an existing socket
+//! path refused instead of replaced, shared directory re-checked
+//! (exists, not a sensitive host root), environment cleared, and
+//! readiness proven by the socket appearing while the child is
+//! alive — never assumed. [`DaemonSupervisor::stop`] (also run
+//! on drop) kills and reaps every child and removes its socket.
+//!
+//! Honest limit: evidence is a fake-`virtiofsd` fixture script.
+//! No real virtiofsd has been spawned and no guest mount
+//! verified; that needs a Linux host with virtiofsd + QEMU.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// One validated daemon argv, decomposed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonSpec {
+    pub socket_path: PathBuf,
+    pub shared_dir: PathBuf,
+    pub read_only: bool,
+}
+
+fn argv_safe_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    p.is_absolute() && !s.contains([',', '\n', '\r']) && !s.chars().any(|c| c.is_control())
+}
+
+fn sensitive_root(p: &Path) -> bool {
+    let shown = p.to_string_lossy();
+    let normalized = shown.trim_end_matches('/');
+    matches!(
+        normalized,
+        "" | "/home"
+            | "/root"
+            | "/etc"
+            | "/usr"
+            | "/var"
+            | "/proc"
+            | "/sys"
+            | "/dev"
+            | "/boot"
+            | "/private"
+            | "/System"
+            | "/Library"
+    ) || normalized
+        .strip_prefix("/home/")
+        .is_some_and(|rest| !rest.contains('/'))
+}
+
+/// Parse and validate one planned daemon argv. Only the exact
+/// shape `build_vm_plan` emits is accepted:
+/// `virtiofsd --socket-path=<abs> --shared-dir=<abs>
+/// --cache=auto [--readonly]`. Anything else — extra flags, a
+/// different cache mode, relative paths, a missing shared
+/// directory, a sensitive root — is refused, so a tampered plan
+/// cannot widen what the daemon exposes.
+pub fn parse_daemon_argv(argv: &[String]) -> Result<DaemonSpec, String> {
+    if argv.first().map(String::as_str) != Some("virtiofsd") {
+        return Err("daemon argv must start with the bare name \"virtiofsd\"".into());
+    }
+    if !(4..=5).contains(&argv.len()) {
+        return Err(format!(
+            "daemon argv must have 4 or 5 elements, got {}",
+            argv.len()
+        ));
+    }
+    let socket_path = argv[1]
+        .strip_prefix("--socket-path=")
+        .map(PathBuf::from)
+        .ok_or("daemon argv[1] must be --socket-path=<path>")?;
+    let shared_dir = argv[2]
+        .strip_prefix("--shared-dir=")
+        .map(PathBuf::from)
+        .ok_or("daemon argv[2] must be --shared-dir=<path>")?;
+    if argv[3] != "--cache=auto" {
+        return Err("daemon argv[3] must be --cache=auto".into());
+    }
+    let read_only = match argv.get(4).map(String::as_str) {
+        None => false,
+        Some("--readonly") => true,
+        Some(other) => return Err(format!("unexpected daemon argument {other:?}")),
+    };
+    if !argv_safe_path(&socket_path) {
+        return Err(format!(
+            "daemon socket path {:?} must be absolute and argv-safe",
+            socket_path.display()
+        ));
+    }
+    if !argv_safe_path(&shared_dir) {
+        return Err(format!(
+            "daemon shared dir {:?} must be absolute and argv-safe",
+            shared_dir.display()
+        ));
+    }
+    match socket_path.parent() {
+        Some(parent) if parent.is_dir() => {}
+        _ => {
+            return Err(format!(
+                "daemon socket parent {:?} does not exist",
+                socket_path.parent().map(|p| p.display().to_string())
+            ))
+        }
+    }
+    // Re-check the shared directory against live state: the plan
+    // may have been built long ago (or by hand).
+    let canonical = std::fs::canonicalize(&shared_dir).map_err(|e| {
+        format!(
+            "daemon shared dir {:?} cannot be resolved: {e}",
+            shared_dir.display()
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Err(format!(
+            "daemon shared dir {:?} is not a directory",
+            shared_dir.display()
+        ));
+    }
+    if sensitive_root(&canonical) {
+        return Err(format!(
+            "daemon shared dir {:?} is a sensitive host root; \
+             share a specific subdirectory instead",
+            canonical.display()
+        ));
+    }
+    Ok(DaemonSpec {
+        socket_path,
+        shared_dir: canonical,
+        read_only,
+    })
+}
+
+fn is_executable_file(p: &Path) -> bool {
+    if !p.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn socket_ready(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.exists()
+    }
+}
+
+/// Running daemons plus their socket paths. Dropping the
+/// supervisor stops everything, so a QEMU launch that fails
+/// after daemons started cannot leak them.
+#[derive(Debug, Default)]
+pub struct DaemonSupervisor {
+    children: Vec<(Child, PathBuf)>,
+}
+
+impl DaemonSupervisor {
+    pub fn len(&self) -> usize {
+        self.children.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.children.is_empty()
+    }
+
+    /// Spawn every planned daemon with the detected `binary`
+    /// (absolute, executable, named `virtiofsd`) and wait until
+    /// each socket is listening. Any failure stops the daemons
+    /// already started and reports which one failed; nothing is
+    /// left running half-configured.
+    pub fn spawn_all(
+        daemons: &[Vec<String>],
+        binary: &Path,
+        ready_timeout: Duration,
+    ) -> Result<Self, String> {
+        if daemons.is_empty() {
+            return Ok(Self::default());
+        }
+        if !binary.is_absolute()
+            || binary.file_name().map(|n| n != "virtiofsd").unwrap_or(true)
+            || !is_executable_file(binary)
+        {
+            return Err(format!(
+                "virtiofsd binary {:?} must be an absolute executable named virtiofsd",
+                binary.display()
+            ));
+        }
+        let mut supervisor = Self::default();
+        for argv in daemons {
+            let spec = parse_daemon_argv(argv)?;
+            if std::fs::symlink_metadata(&spec.socket_path).is_ok() {
+                return Err(format!(
+                    "daemon socket {:?} already exists; refusing to replace it \
+                     (another daemon may be using it)",
+                    spec.socket_path.display()
+                ));
+            }
+            // Rebuild argv from the validated spec rather than
+            // forwarding the plan's strings verbatim.
+            let mut cmd = Command::new(binary);
+            cmd.arg(format!("--socket-path={}", spec.socket_path.display()))
+                .arg(format!("--shared-dir={}", spec.shared_dir.display()))
+                .arg("--cache=auto");
+            if spec.read_only {
+                cmd.arg("--readonly");
+            }
+            cmd.env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut child = cmd.spawn().map_err(|e| {
+                format!(
+                    "cannot spawn virtiofsd for {:?}: {e}",
+                    spec.shared_dir.display()
+                )
+            })?;
+            let deadline = Instant::now() + ready_timeout;
+            loop {
+                if socket_ready(&spec.socket_path) {
+                    break;
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        return Err(format!(
+                            "virtiofsd for {:?} exited ({status}) before its socket appeared",
+                            spec.shared_dir.display()
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(format!("cannot poll virtiofsd child: {e}"));
+                    }
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "virtiofsd for {:?} did not create its socket within {:?}",
+                        spec.shared_dir.display(),
+                        ready_timeout
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            supervisor.children.push((child, spec.socket_path));
+        }
+        Ok(supervisor)
+    }
+
+    /// Kill and reap every daemon and remove its socket file.
+    /// Idempotent; also called on drop.
+    pub fn stop(&mut self) {
+        for (child, socket) in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+            if socket_ready(socket) {
+                let _ = std::fs::remove_file(socket);
+            }
+        }
+        self.children.clear();
+    }
+}
+
+impl Drop for DaemonSupervisor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+
+    fn argv(socket: &Path, shared: &Path, ro: bool) -> Vec<String> {
+        let mut v = vec![
+            "virtiofsd".into(),
+            format!("--socket-path={}", socket.display()),
+            format!("--shared-dir={}", shared.display()),
+            "--cache=auto".into(),
+        ];
+        if ro {
+            v.push("--readonly".into());
+        }
+        v
+    }
+
+    #[test]
+    fn parse_accepts_plan_shape_and_refuses_hostile_argv() {
+        let dir = fixture_dir("daemon-parse");
+        let shared = dir.join("share");
+        std::fs::create_dir_all(&shared).unwrap();
+        let socket = dir.join("v.sock");
+        let spec = parse_daemon_argv(&argv(&socket, &shared, true)).unwrap();
+        assert!(spec.read_only);
+        assert_eq!(spec.socket_path, socket);
+
+        // Extra flag smuggled into a hand-built plan.
+        let mut hostile = argv(&socket, &shared, false);
+        hostile.push("--sandbox=none".into());
+        assert!(parse_daemon_argv(&hostile).is_err());
+        // Different cache mode, wrong program, relative paths,
+        // missing shared dir, sensitive root.
+        let mut bad = argv(&socket, &shared, false);
+        bad[3] = "--cache=always".into();
+        assert!(parse_daemon_argv(&bad).is_err());
+        let mut bad = argv(&socket, &shared, false);
+        bad[0] = "/bin/sh".into();
+        assert!(parse_daemon_argv(&bad).is_err());
+        assert!(parse_daemon_argv(&argv(Path::new("rel.sock"), &shared, false)).is_err());
+        assert!(parse_daemon_argv(&argv(&socket, &dir.join("gone"), false)).is_err());
+        assert!(parse_daemon_argv(&argv(&socket, Path::new("/etc"), false)).is_err());
+        assert!(parse_daemon_argv(&argv(&dir.join("nope/v.sock"), &shared, false)).is_err());
+    }
+
+    #[cfg(unix)]
+    fn fake_virtiofsd(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("virtiofsd");
+        // Binds the requested Unix socket and sleeps, like the
+        // real daemon from the supervisor's point of view.
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             for a in \"$@\"; do case \"$a\" in --socket-path=*) S=${a#--socket-path=};; esac; done\n\
+             exec python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(30)' \"$S\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_spawns_waits_and_cleans_up() {
+        let dir = fixture_dir("daemon-sup");
+        let shared = dir.join("share");
+        std::fs::create_dir_all(&shared).unwrap();
+        let bin = fake_virtiofsd(&dir);
+        let socket = dir.join("v.sock");
+        let mut sup = DaemonSupervisor::spawn_all(
+            &[argv(&socket, &shared, false)],
+            &bin,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(sup.len(), 1);
+        assert!(socket_ready(&socket));
+        sup.stop();
+        assert!(sup.is_empty());
+        assert!(!socket.exists(), "socket removed on stop");
+        sup.stop(); // idempotent
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_refusals_leave_nothing_running() {
+        let dir = fixture_dir("daemon-refuse");
+        let shared = dir.join("share");
+        std::fs::create_dir_all(&shared).unwrap();
+        let bin = fake_virtiofsd(&dir);
+        let socket = dir.join("v.sock");
+        // Existing socket path is never replaced.
+        std::fs::write(&socket, b"stale").unwrap();
+        let err = DaemonSupervisor::spawn_all(
+            &[argv(&socket, &shared, false)],
+            &bin,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(&socket).unwrap(), b"stale");
+        // Binary must be an absolute executable named virtiofsd.
+        std::fs::remove_file(&socket).unwrap();
+        assert!(DaemonSupervisor::spawn_all(
+            &[argv(&socket, &shared, false)],
+            Path::new("virtiofsd"),
+            Duration::from_secs(5),
+        )
+        .is_err());
+        assert!(!socket.exists());
+        // Empty plan is a no-op, binary not consulted.
+        assert!(
+            DaemonSupervisor::spawn_all(&[], Path::new("virtiofsd"), Duration::ZERO)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_reports_early_exit_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture_dir("daemon-fail");
+        let shared = dir.join("share");
+        std::fs::create_dir_all(&shared).unwrap();
+        let socket = dir.join("v.sock");
+        let bin = dir.join("virtiofsd");
+        std::fs::write(&bin, "#!/bin/sh\nexit 3\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = DaemonSupervisor::spawn_all(
+            &[argv(&socket, &shared, false)],
+            &bin,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("exited"), "{err}");
+        // Sleeper that never creates the socket: timeout, killed.
+        std::fs::write(&bin, "#!/bin/sh\nsleep 30\n").unwrap();
+        let err = DaemonSupervisor::spawn_all(
+            &[argv(&socket, &shared, false)],
+            &bin,
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(err.contains("did not create"), "{err}");
+        assert!(!socket.exists());
+    }
+}
