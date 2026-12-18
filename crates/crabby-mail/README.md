@@ -309,3 +309,25 @@ loop detection is not possible yet (the header is not in
 the message model). Charset decoding gained ISO-8859-2/-5/
 -7/-9, Windows-1250/-1251, and KOI8-R/-U (see above).
 ManageSieve transport and real-server proof remain owed.
+
+## Leap-6: ManageSieve session, Auto-Submitted, vacation queue (2026-12-18)
+
+`ManageSieveSession` (`src/sieve.rs`): RFC 5804 transport
+session over any `Read + Write` stream — greeting/capability,
+STARTTLS negotiation with hand-off to a TLS-wrapped stream
+(`into_inner` + `resume_after_tls`), SASL PLAIN refused on a
+plaintext channel, script list/get/put/check/set-active/
+rename/delete/logout with bounded line/literal reading
+(hostile-server caps). Incoming RFC 3834 `Auto-Submitted` is
+modelled on `Message` (parse, MIME, store persistence) and
+suppresses vacation replies before any other check; planned
+vacation replies materialize as real Outbox drafts
+(`vacation_reply_draft`, `Auto-Submitted: auto-replied` plus
+threading headers emitted by `OutgoingMessage::build_raw`
+under a reserved-header denylist) with a persistent
+per-sender suppression ledger in the store. Agent verbs
+`vacation_plan` / `queue_vacation_reply` added in-crate
+(bus catalog wiring owed outside this crate). Honest
+limits: no real ManageSieve server proof (4190/TLS socket,
+server-side execution), no automatic vacation trigger, and
+Shift_JIS/GB18030/EUC charset tables remain owed.
