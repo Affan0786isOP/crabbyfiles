@@ -600,6 +600,22 @@ for bad in device-target tiny-disk bad-layout bad-token unknown-key negative-siz
     err "install plan checker accepted fixtures/install/$bad.conf"
   fi
 done
+# Oversized and huge-digit plans are listed problems, never a
+# full-file load or an int-conversion traceback.
+PLAN_TMP=$(mktemp -d)
+python3 -c 'import sys; sys.stdout.write("x" * 70000)' > "$PLAN_TMP/oversized.conf"
+sed "s/^disk_size_gib=.*/disk_size_gib=$(python3 -c 'print("9" * 5000)')/" \
+  "$DISTRO/fixtures/install/plan.conf" > "$PLAN_TMP/huge-digits.conf"
+for bad in oversized huge-digits; do
+  if python3 "$DISTRO/check-install-plan.py" \
+      "$PLAN_TMP/$bad.conf" >"$PLAN_TMP/$bad.log" 2>&1; then
+    err "install plan checker accepted $bad plan"
+  fi
+  if grep -q Traceback "$PLAN_TMP/$bad.log"; then
+    err "install plan checker tracebacked on $bad plan"
+  fi
+done
+rm -rf "$PLAN_TMP"
 INSTALL_TMP=$(mktemp -d)
 if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP" \
     > "$INSTALL_TMP/dry-run.log" 2>&1; then

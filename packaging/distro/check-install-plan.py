@@ -17,7 +17,10 @@ REQUIRED = ALLOWED
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 # Strict decimal only: int() alone accepts "+16", "1_6", and
 # non-ASCII digits, none of which a plan file may smuggle past.
-DECIMAL = re.compile(r"^(0|[1-9][0-9]*)$")
+# Digit length is capped too: a several-thousand-digit value
+# would otherwise trip Python's int-string conversion limit
+# with an uncaught ValueError instead of a listed problem.
+DECIMAL = re.compile(r"^(0|[1-9][0-9]{0,9})$")
 MAX_PLAN_BYTES = 65536
 TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{2,63}$")
 
@@ -26,7 +29,10 @@ def check(path):
     problems = []
     values = {}
     try:
-        raw_bytes = path.read_bytes()
+        # Bounded read: MAX+1 bytes prove oversize without
+        # loading a multi-GB plan into memory first.
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(MAX_PLAN_BYTES + 1)
     except OSError as exc:
         return [f"{path}: unreadable: {exc.strerror or exc}"]
     if len(raw_bytes) > MAX_PLAN_BYTES:
