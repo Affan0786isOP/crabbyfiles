@@ -10,6 +10,30 @@ if [ $# -ne 0 ]; then
 fi
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
+# A symlinked output component or PNG destination would redirect
+# the writes into its target; refuse before any build/render/write.
+guard_out_dir() {
+  if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; then
+    echo "render-density-screenshots.sh: refusing symlinked/non-directory output dir $1" >&2
+    exit 2
+  fi
+}
+guard_out_file() {
+  if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+    echo "render-density-screenshots.sh: refusing symlinked/non-regular output file $1" >&2
+    exit 2
+  fi
+}
+guard_out_dir screenshots
+guard_out_dir screenshots/density
+for theme in light dark glass; do
+  guard_out_dir "screenshots/density/$theme"
+  for preset in compact default spacious large; do
+    for scene in desktop settings; do
+      guard_out_file "screenshots/density/$theme/$preset-$scene.png"
+    done
+  done
+done
 cargo build -q -p crabby-shell
 mkdir -p screenshots/density/light screenshots/density/dark screenshots/density/glass
 # Isolated empty preferences so renders are reproducible.

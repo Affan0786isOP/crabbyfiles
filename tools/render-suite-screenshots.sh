@@ -76,6 +76,36 @@ for a in "${SELECTED[@]}"; do
         exit 2
     fi
 done
+# A symlinked output component or PNG destination would redirect
+# the writes into its target; refuse before any build/render/write.
+guard_out_dir() {
+  if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; then
+    echo "render-suite-screenshots.sh: refusing symlinked/non-directory output dir $1" >&2
+    exit 2
+  fi
+}
+guard_out_file() {
+  if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+    echo "render-suite-screenshots.sh: refusing symlinked/non-regular output file $1" >&2
+    exit 2
+  fi
+}
+guard_out_dir screenshots
+guard_out_dir "$OUT"
+for entry in $APPS; do
+    app=${entry%%:*}
+    if [ ${#SELECTED[@]} -gt 0 ]; then
+        ok=0
+        for a in "${SELECTED[@]}"; do [ "$a" = "$app" ] && ok=1; done
+        [ $ok -eq 1 ] || continue
+    fi
+    guard_out_dir "$OUT/$app"
+    for theme in light dark glass; do
+        dest="$OUT/$app/$app-$theme.png"
+        [ "$app" = agent-host ] && dest="$OUT/$app/agent-host-approval-$theme.png"
+        guard_out_file "$dest"
+    done
+done
 mkdir -p "$OUT"
 
 for entry in $APPS; do
