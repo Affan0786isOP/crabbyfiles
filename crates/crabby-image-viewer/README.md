@@ -53,7 +53,7 @@ mAB/mBA/non-RGB profiles are named in Info and left
 unconverted; QOI-linear converts too. AVIF/HEIC are not
 decoded (no AV1/HEVC decoder): the gallery never lists them
 and an explicit open is a named refusal. Chrome labels are
-localized en/fr/de/es, 48 keys (`--locale`,
+localized en/fr/de/es, 55 keys (`--locale`,
 `CRABBY_VIEWER_LOCALE`): toolbar, panels, status hints,
 empty/error and compare labels; long status prose with
 embedded counts remains English. Multi-page files page through every IFD with `[` / `]`
@@ -91,6 +91,10 @@ tokens) are plain reads; `read_metadata` (XMP) and
 pixels) share the EXIF grant and audit trail, as does
 `read_color_profile` on the bus. Control is navigation/view
 state plus the always-confirm rename/edit/copy verbs;
+`find_duplicates` shares the EXIF grant/audit (hashes, never
+pixels, deletes nothing) and `batch_export`/`contact_sheet`
+are always-confirm, new-files-only (favorites scope is
+GUI-only and refused to agents);
 rotation never writes the file. No delete/wallpaper/
 pixel-read verbs — see `actions()` for the full catalog.
 
@@ -102,6 +106,6 @@ colour management (matrix/TRC and A2B0 LUT profiles converted
 to sRGB), animated GIF/WebP/APNG, multi-page TIFF,
 QOI/TGA/SVG/ICO/PAM/PFM/farbfeld, XMP metadata, palette/
 sharpness analysis, A/B compare, non-destructive edits with
-sidecar undo, slideshow, recents, remembered preferences,
+sidecar undo, duplicate detection with keepers, batch export, contact sheets, slideshow, recents, remembered preferences,
 and Light/Dark/Glass themes. Pure Rust on
 the Crabby engine — no frameworks, no webview, no telemetry.

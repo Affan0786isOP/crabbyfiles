@@ -88,6 +88,13 @@ pub struct Strings {
     pub results: &'static str,
     pub clear_filters: &'static str,
     pub new_album: &'static str,
+    pub tools: &'static str,
+    pub duplicates: &'static str,
+    pub scan_duplicates: &'static str,
+    pub batch_export: &'static str,
+    pub contact_sheet: &'static str,
+    pub keeper: &'static str,
+    pub dismiss_group: &'static str,
 }
 
 pub fn strings(locale: Locale) -> Strings {
@@ -141,6 +148,13 @@ pub fn strings(locale: Locale) -> Strings {
             results: "Results",
             clear_filters: "Clear filters",
             new_album: "New album",
+            tools: "Tools",
+            duplicates: "Duplicates",
+            scan_duplicates: "Scan for duplicates",
+            batch_export: "Batch export",
+            contact_sheet: "Contact sheet",
+            keeper: "Keeper",
+            dismiss_group: "Not duplicates",
         },
         Locale::Fr => Strings {
             gallery: "Galerie",
@@ -191,6 +205,13 @@ pub fn strings(locale: Locale) -> Strings {
             results: "Résultats",
             clear_filters: "Effacer les filtres",
             new_album: "Nouvel album",
+            tools: "Outils",
+            duplicates: "Doublons",
+            scan_duplicates: "Rechercher les doublons",
+            batch_export: "Export par lot",
+            contact_sheet: "Planche contact",
+            keeper: "À garder",
+            dismiss_group: "Pas des doublons",
         },
         Locale::De => Strings {
             gallery: "Galerie",
@@ -241,6 +262,13 @@ pub fn strings(locale: Locale) -> Strings {
             results: "Ergebnisse",
             clear_filters: "Filter zurücksetzen",
             new_album: "Neues Album",
+            tools: "Werkzeuge",
+            duplicates: "Duplikate",
+            scan_duplicates: "Duplikate suchen",
+            batch_export: "Stapelexport",
+            contact_sheet: "Kontaktbogen",
+            keeper: "Behalten",
+            dismiss_group: "Keine Duplikate",
         },
         Locale::Es => Strings {
             gallery: "Galería",
@@ -291,6 +319,13 @@ pub fn strings(locale: Locale) -> Strings {
             results: "Resultados",
             clear_filters: "Borrar filtros",
             new_album: "Álbum nuevo",
+            tools: "Herramientas",
+            duplicates: "Duplicados",
+            scan_duplicates: "Buscar duplicados",
+            batch_export: "Exportación por lotes",
+            contact_sheet: "Hoja de contactos",
+            keeper: "Conservar",
+            dismiss_group: "No son duplicados",
         },
     }
 }
@@ -355,6 +390,13 @@ mod tests {
                 s.results,
                 s.clear_filters,
                 s.new_album,
+                s.tools,
+                s.duplicates,
+                s.scan_duplicates,
+                s.batch_export,
+                s.contact_sheet,
+                s.keeper,
+                s.dismiss_group,
             ] {
                 assert!(!v.is_empty());
             }

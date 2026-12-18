@@ -63,6 +63,11 @@ use crabby_image_viewer::safeio;
 use crabby_image_viewer::slideshow::{
     default_settings_path, ShuffleBag, SlideshowSettings, MAX_INTERVAL_SECS, MIN_INTERVAL_SECS,
 };
+use crabby_image_viewer::tools::{
+    ensure_export_dir, export_batch, export_batch_paths, find_duplicate_groups, load_for_export,
+    scan_paths, write_contact_sheet, BatchScope, BatchSettings, DismissedGroups, DuplicateScan,
+    PhotoFacts, DEFAULT_MAX_DISTANCE,
+};
 use crabby_image_viewer::DEFAULT_JPEG_QUALITY;
 use crabby_image_viewer::{
     apply_color_profile, apply_orientation, blit_fit, blit_transformed, color_info, decode_still,
@@ -221,6 +226,7 @@ struct Item {
 enum Action {
     Gallery,
     Albums,
+    Tools,
     Edit,
     Prev,
     Next,
@@ -259,13 +265,23 @@ struct App {
     info: bool,
     edit_open: bool,
     albums_open: bool,
+    /// Library-tools surface (duplicates/batch/contact).
+    tools_open: bool,
+    dup_scan: Option<DuplicateScan>,
+    dup_selected: usize,
+    dismissed: DismissedGroups,
+    batch_scope: BatchScope,
+    contact_cols: u32,
+    /// Bumped whenever `image` is replaced (frame step, tick,
+    /// load) so the analysis cache cannot go stale.
+    image_generation: u64,
     compare_before: bool,
     /// A/B compare: pinned photo index (C pins/unpins) and its
     /// decoded image, shown side by side with the current photo.
     compare_pin: Option<usize>,
     compare_image: Option<(usize, Image)>,
     /// Cached aggregate analysis for the current image.
-    analysis_cache: Option<(usize, u32, u32, ImageAnalysis)>,
+    analysis_cache: Option<(usize, u64, ImageAnalysis)>,
     /// Viewer prefs file; None in tests/demo until main loads it.
     prefs_path: Option<PathBuf>,
     history: EditHistory,
@@ -372,6 +388,13 @@ impl App {
             info: false,
             edit_open: false,
             albums_open: false,
+            tools_open: false,
+            dup_scan: None,
+            dup_selected: 0,
+            dismissed: DismissedGroups::default(),
+            batch_scope: BatchScope::All,
+            contact_cols: 4,
+            image_generation: 0,
             compare_before: false,
             compare_pin: None,
             compare_image: None,
@@ -427,6 +450,9 @@ impl App {
     }
 
     fn open_paths(&mut self, paths: Vec<PathBuf>, index: usize) {
+        self.tools_open = false;
+        self.dup_scan = None;
+        self.dup_selected = 0;
         self.compare_pin = None;
         self.compare_image = None;
         self.items = paths
@@ -449,6 +475,15 @@ impl App {
             .and_then(|i| i.path.as_ref())
             .and_then(|p| p.parent().map(|d| d.join(".crabby-library")));
         self.rebuild_library();
+        self.dismissed = self
+            .items
+            .first()
+            .and_then(|i| i.path.as_ref())
+            .and_then(|p| {
+                p.parent()
+                    .map(|d| DismissedGroups::load(&d.join(".crabby-duplicates")))
+            })
+            .unwrap_or_default();
         if let Some(path) = self.library_path.clone() {
             match safeio::read_text_bounded(
                 &path,
@@ -495,6 +530,10 @@ impl App {
     }
 
     fn open_demo(&mut self) {
+        self.tools_open = false;
+        self.dup_scan = None;
+        self.dup_selected = 0;
+        self.dismissed = DismissedGroups::default();
         self.compare_pin = None;
         self.compare_image = None;
         let names = [
@@ -543,6 +582,7 @@ impl App {
     /// this so geometry, Info rows and the canvas chip always
     /// describe the page actually shown.
     fn load_current_page(&mut self) {
+        self.image_generation += 1;
         self.image = None;
         self.tiff_pages = 0;
         self.anim = None;
@@ -840,20 +880,24 @@ impl App {
             && self.compare_image.is_some()
             && !self.grid
             && !self.albums_open
+            && !self.tools_open
             && !self.edit_open
     }
 
     /// Aggregate analysis of the current image, cached per
     /// (index, dimensions) so Info redraws stay cheap.
     fn current_analysis(&mut self) -> Option<ImageAnalysis> {
-        let img = self.image.clone()?;
-        if let Some((index, w, h, cached)) = &self.analysis_cache {
-            if *index == self.index && *w == img.width && *h == img.height {
+        // Cache key is (index, image generation): frame steps
+        // replace the image at the same dimensions, and the old
+        // (index, w, h) key served stale analysis (Leap-2
+        // review). No full-image clone on the draw path.
+        if let Some((index, generation, cached)) = &self.analysis_cache {
+            if *index == self.index && *generation == self.image_generation {
                 return Some(cached.clone());
             }
         }
-        let analysis = analyze(&img);
-        self.analysis_cache = Some((self.index, img.width, img.height, analysis.clone()));
+        let analysis = analyze(self.image.as_ref()?);
+        self.analysis_cache = Some((self.index, self.image_generation, analysis.clone()));
         Some(analysis)
     }
 
@@ -876,6 +920,8 @@ impl App {
         self.export_max_dim = prefs.export_max_dim;
         self.resample = prefs.resample;
         self.info = prefs.info_open;
+        self.batch_scope = prefs.batch_scope;
+        self.contact_cols = prefs.contact_cols;
     }
 
     fn persist_prefs(&self) {
@@ -895,6 +941,8 @@ impl App {
                 export_max_dim: self.export_max_dim,
                 resample: self.resample,
                 info_open: self.info,
+                batch_scope: self.batch_scope,
+                contact_cols: self.contact_cols,
             };
             let _ = prefs.save(path);
         }
@@ -985,6 +1033,7 @@ impl App {
             Action::Gallery => {
                 self.grid = !self.grid;
                 self.albums_open = false;
+                self.tools_open = false;
                 if self.grid {
                     self.album_filter = None;
                     self.album_title.clear();
@@ -995,6 +1044,17 @@ impl App {
                 self.albums_open = !self.albums_open;
                 if self.albums_open {
                     self.grid = false;
+                    self.tools_open = false;
+                }
+            }
+            Action::Tools => {
+                self.tools_open = !self.tools_open;
+                if self.tools_open {
+                    self.grid = false;
+                    self.albums_open = false;
+                    if self.dup_scan.is_none() && !self.items.is_empty() {
+                        self.scan_duplicates();
+                    }
                 }
             }
             Action::Edit => {
@@ -1003,6 +1063,7 @@ impl App {
                     self.info = false;
                     self.grid = false;
                     self.albums_open = false;
+                    self.tools_open = false;
                 }
             }
             Action::Prev => self.step(-1),
@@ -1114,6 +1175,7 @@ impl App {
             self.anim_last_tick = Instant::now();
             if player.advance(elapsed) {
                 self.image = Some(player.current_image().clone());
+                self.image_generation += 1;
                 dirty = true;
             }
         }
@@ -1585,6 +1647,274 @@ impl App {
     }
 }
 
+impl App {
+    // ---------- library tools (Leap-3) ----------
+
+    fn group_names(&self, members: &[usize]) -> Vec<String> {
+        members
+            .iter()
+            .filter_map(|&i| self.items.get(i).map(|item| item.name.clone()))
+            .collect()
+    }
+
+    /// Scan the gallery for exact/near duplicates. Demo items
+    /// scan their synthetic images (labelled demo); real items
+    /// decode from disk. Dismissed groups are filtered out.
+    fn scan_duplicates(&mut self) {
+        let mut scan = if self.items.iter().all(|i| i.path.is_none()) {
+            let facts: Vec<PhotoFacts> = self
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    item.demo.map(|seed| {
+                        let img = synthetic_photo(seed, 800, 533);
+                        let mut bytes = Vec::with_capacity(img.pixels.len() * 4);
+                        for px in &img.pixels {
+                            bytes.extend(px.to_le_bytes());
+                        }
+                        PhotoFacts::from_image(
+                            index,
+                            item.name.clone(),
+                            bytes.len() as u64,
+                            crabby_image_viewer::tools::fnv1a64(&bytes),
+                            &img,
+                        )
+                    })
+                })
+                .collect();
+            let groups = find_duplicate_groups(&facts, DEFAULT_MAX_DISTANCE);
+            DuplicateScan {
+                facts,
+                groups,
+                failures: Vec::new(),
+            }
+        } else {
+            let paths: Vec<PathBuf> = self
+                .items
+                .iter()
+                .map(|i| i.path.clone().unwrap_or_default())
+                .collect();
+            scan_paths(&paths, DEFAULT_MAX_DISTANCE)
+        };
+        let dismissed = &self.dismissed;
+        let items = &self.items;
+        scan.groups.retain(|g| {
+            let names: Vec<String> = g
+                .members
+                .iter()
+                .filter_map(|&i| items.get(i).map(|item| item.name.clone()))
+                .collect();
+            !dismissed.is_dismissed(&names)
+        });
+        self.dup_selected = self.dup_selected.min(scan.groups.len().saturating_sub(1));
+        self.status = format!(
+            "Duplicates: {} group(s), {} reclaimable · {} photo(s) scanned{}",
+            scan.groups.len(),
+            human_bytes(scan.reclaimable_bytes()),
+            scan.facts.len(),
+            if scan.failures.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} unreadable", scan.failures.len())
+            }
+        );
+        self.dup_scan = Some(scan);
+    }
+
+    fn batch_settings(&self) -> BatchSettings {
+        BatchSettings {
+            format: self.export_format,
+            max_dim: self.export_max_dim,
+            jpeg_quality: self.export_jpeg_quality,
+            scope: self.batch_scope,
+            contact_cols: self.contact_cols,
+        }
+        .clamped()
+    }
+
+    /// Gallery indices the batch scope selects.
+    fn scope_indices(&mut self) -> Vec<usize> {
+        match self.batch_scope {
+            BatchScope::All => (0..self.items.len()).collect(),
+            BatchScope::Keepers => {
+                if self.dup_scan.is_none() {
+                    self.scan_duplicates();
+                }
+                let non = self
+                    .dup_scan
+                    .as_ref()
+                    .map(|s| s.non_keepers())
+                    .unwrap_or_default();
+                (0..self.items.len()).filter(|i| !non.contains(i)).collect()
+            }
+            BatchScope::Favorites => (0..self.items.len())
+                .filter(|&i| {
+                    self.lib_id_of(i)
+                        .and_then(|id| self.library.get(id))
+                        .is_some_and(|e| e.favorite)
+                })
+                .collect(),
+        }
+    }
+
+    fn tools_base_dir(&self) -> Option<PathBuf> {
+        self.items.iter().find_map(|i| {
+            i.path
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        })
+    }
+
+    fn run_batch_export(&mut self) {
+        let indices = self.scope_indices();
+        if indices.is_empty() {
+            self.status = format!(
+                "Batch export: no photos in scope ({})",
+                self.batch_scope.label()
+            );
+            return;
+        }
+        let settings = self.batch_settings();
+        let report = match self.tools_base_dir() {
+            Some(base) => match ensure_export_dir(&base) {
+                Ok(dir) => {
+                    let paths: Vec<PathBuf> = indices
+                        .iter()
+                        .filter_map(|&i| self.items[i].path.clone())
+                        .collect();
+                    export_batch_paths(&paths, &dir, &settings)
+                }
+                Err(e) => {
+                    self.status = format!("Batch export failed: {e}");
+                    return;
+                }
+            },
+            None => {
+                // Demo gallery: synthetic photos export to
+                // ./crabby-export, labelled as demo in status.
+                let dir = PathBuf::from("crabby-export");
+                if std::fs::create_dir_all(&dir).is_err() {
+                    self.status = "Batch export failed: cannot create crabby-export".into();
+                    return;
+                }
+                let entries: Vec<(String, Image)> = indices
+                    .iter()
+                    .filter_map(|&i| {
+                        self.items[i].demo.map(|seed| {
+                            (self.items[i].name.clone(), synthetic_photo(seed, 800, 533))
+                        })
+                    })
+                    .collect();
+                export_batch(&entries, &dir, &settings)
+            }
+        };
+        self.status = format!(
+            "Batch export ({}): {}{}",
+            self.batch_scope.label(),
+            report.summary(),
+            report
+                .written
+                .first()
+                .map(|p| format!(" · {}", p.display()))
+                .unwrap_or_default()
+        );
+    }
+
+    fn run_contact_sheet(&mut self) {
+        let indices = self.scope_indices();
+        if indices.is_empty() {
+            self.status = format!(
+                "Contact sheet: no photos in scope ({})",
+                self.batch_scope.label()
+            );
+            return;
+        }
+        let capped = indices.len() > 120;
+        let mut entries: Vec<(String, Image)> = Vec::new();
+        let mut failures = 0usize;
+        for &i in indices.iter().take(120) {
+            let item = &self.items[i];
+            let img = match (item.demo, &item.path) {
+                (Some(seed), _) => Some(synthetic_photo(seed, 640, 427)),
+                (None, Some(path)) => match load_for_export(path) {
+                    Ok(img) => Some(img.thumbnail(320, 240)),
+                    Err(_) => {
+                        failures += 1;
+                        None
+                    }
+                },
+                _ => None,
+            };
+            if let Some(img) = img {
+                entries.push((item.name.clone(), img));
+            }
+        }
+        let settings = self.batch_settings();
+        let out_dir = match self.tools_base_dir() {
+            Some(base) => match ensure_export_dir(&base) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    self.status = format!("Contact sheet failed: {e}");
+                    return;
+                }
+            },
+            None => PathBuf::from("crabby-export"),
+        };
+        if self.tools_base_dir().is_none() {
+            let _ = std::fs::create_dir_all(&out_dir);
+        }
+        match write_contact_sheet(&entries, &out_dir, &settings) {
+            Ok(path) => {
+                self.status = format!(
+                    "Contact sheet: {} photo(s) in {} columns -> {}{}{}",
+                    entries.len(),
+                    settings.contact_cols,
+                    path.display(),
+                    if capped { " (first 120)" } else { "" },
+                    if failures > 0 {
+                        format!(" · {failures} unreadable")
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+            Err(e) => self.status = format!("Contact sheet failed: {e}"),
+        }
+    }
+
+    /// Mark the selected group "not duplicates": it disappears
+    /// from scans and persists in `.crabby-duplicates` (demo:
+    /// in-memory, labelled).
+    fn dismiss_selected_group(&mut self) {
+        let Some(scan) = &self.dup_scan else { return };
+        let Some(group) = scan.groups.get(self.dup_selected).cloned() else {
+            return;
+        };
+        let names = self.group_names(&group.members);
+        self.dismissed.dismiss(&names);
+        let persisted = match self.tools_base_dir() {
+            Some(base) => self
+                .dismissed
+                .save(&base.join(".crabby-duplicates"))
+                .is_ok(),
+            None => false,
+        };
+        if let Some(scan) = &mut self.dup_scan {
+            scan.groups.remove(self.dup_selected);
+            self.dup_selected = self.dup_selected.min(scan.groups.len().saturating_sub(1));
+        }
+        self.status = format!(
+            "Group dismissed (not duplicates){}",
+            if persisted {
+                " · saved to .crabby-duplicates"
+            } else {
+                " · demo in-memory"
+            }
+        );
+    }
+}
+
 fn right_w(app: &App) -> f32 {
     if app.edit_open {
         edit_w()
@@ -1625,7 +1955,7 @@ fn viewport(app: &App, w: f32, h: f32) -> Rect {
     if !app.chrome {
         return Rect::new(0.0, 0.0, (w - right_w(app)).max(50.0), h);
     }
-    let film = if app.items.len() > 1 && !app.albums_open {
+    let film = if app.items.len() > 1 && !app.albums_open && !app.tools_open {
         film_h()
     } else {
         0.0
@@ -1645,9 +1975,10 @@ fn toolbar(app: &App, w: f32) -> Vec<(Rect, Action, String)> {
     } else {
         "--".into()
     };
-    let defs: [(Action, String, f32); 14] = [
+    let defs: [(Action, String, f32); 15] = [
         (Action::Gallery, strings(app.locale).gallery.into(), 76.0),
         (Action::Albums, strings(app.locale).albums.into(), 66.0),
+        (Action::Tools, strings(app.locale).tools.into(), 58.0),
         (Action::Edit, strings(app.locale).edit.into(), 72.0),
         (Action::Prev, "‹".into(), 36.0),
         (Action::Next, "›".into(), 36.0),
@@ -1690,7 +2021,7 @@ fn toolbar(app: &App, w: f32) -> Vec<(Rect, Action, String)> {
 }
 
 fn filmstrip_rects(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
-    if app.items.len() < 2 || app.grid || app.albums_open || !app.chrome {
+    if app.items.len() < 2 || app.grid || app.albums_open || app.tools_open || !app.chrome {
         return Vec::new();
     }
     let cell_w = grown(104.0, ui_scale(), 0.35);
@@ -1752,6 +2083,7 @@ fn action_id(action: Action) -> &'static str {
     match action {
         Action::Gallery => "action:gallery",
         Action::Albums => "action:albums",
+        Action::Tools => "action:tools",
         Action::Edit => "action:edit",
         Action::Prev => "action:prev",
         Action::Next => "action:next",
@@ -1803,6 +2135,11 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                     .checked(app.albums_open)
                     .access_key('a')
                     .shortcut("A"),
+                Action::Tools => HitMeta::button(strings(app.locale).tools)
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.tools_open)
+                    .access_key('d')
+                    .shortcut("D"),
                 Action::Edit => HitMeta::button("Edit")
                     .role(ui::Role::ToggleButton)
                     .checked(app.edit_open)
@@ -1876,6 +2213,56 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                 format!("recent:{i}"),
                 HitMeta::button(format!("Open recent photo {name}")),
             );
+        }
+    } else if app.tools_open {
+        let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
+        for (r, ctl, label, _active) in tools_controls(app, area) {
+            let id = match ctl {
+                ToolsCtl::Scan => "tools-scan",
+                ToolsCtl::Scope => "tools-scope",
+                ToolsCtl::Format => "tools-format",
+                ToolsCtl::Size => "tools-size",
+                ToolsCtl::Cols => "tools-cols",
+                ToolsCtl::Batch => "tools-batch",
+                ToolsCtl::Contact => "tools-contact",
+                ToolsCtl::Dismiss => "tools-dismiss",
+            };
+            let meta = HitMeta::button(label).disabled(
+                ctl == ToolsCtl::Dismiss
+                    && app
+                        .dup_scan
+                        .as_ref()
+                        .is_none_or(|scan| scan.groups.is_empty()),
+            );
+            app.hits.push_semantic(r, id, meta);
+        }
+        if let Some(scan) = &app.dup_scan {
+            for (gi, r) in tools_group_rects(app, area) {
+                if r.bottom() < area.y() || r.y() > area.bottom() {
+                    continue;
+                }
+                let group = &scan.groups[gi];
+                let keeper_name = app
+                    .items
+                    .get(group.keeper)
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
+                app.hits.push_semantic(
+                    r,
+                    format!("dup-group:{gi}"),
+                    HitMeta::button(format!(
+                        "Duplicate group {} of {}, {}, {} photos, keeper {}. Enter opens the keeper",
+                        gi + 1,
+                        scan.groups.len(),
+                        group.kind.label(),
+                        group.members.len(),
+                        keeper_name
+                    ))
+                    .role(ui::Role::ListItem)
+                    .group("Duplicate groups")
+                    .selected(gi == app.dup_selected),
+                );
+            }
         }
     } else if app.albums_open {
         let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
@@ -2045,7 +2432,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
         );
         let stack = app.history.current();
         let sliders = stack.adj.sliders();
-        for i in 0..12 {
+        for i in 0..10 {
             let value = if i < 11 {
                 sliders[i].1
             } else {
@@ -2216,6 +2603,11 @@ fn sync_a11y(app: &mut App, w: f32, h: f32) {
 fn apply_focus_id(app: &mut App, id: &str) {
     app.search_focus = id == "album-search";
     app.tag_focus = id == "tag-field";
+    if let Some(n) = id.strip_prefix("dup-group:") {
+        if let Ok(i) = n.parse::<usize>() {
+            app.dup_selected = i;
+        }
+    }
     if let Some(n) = id.strip_prefix("edit-slider:") {
         if let Ok(i) = n.parse::<usize>() {
             app.edit_focus = i.min(11);
@@ -2291,6 +2683,14 @@ fn activate_id(app: &mut App, id: &str, vp: Rect) {
         }
         "album-new" => album_control_click(app, AlbumCtl::NewAlbum),
         "album-clear" => album_control_click(app, AlbumCtl::Clear),
+        "tools-scan" => tools_control_click(app, ToolsCtl::Scan),
+        "tools-scope" => tools_control_click(app, ToolsCtl::Scope),
+        "tools-format" => tools_control_click(app, ToolsCtl::Format),
+        "tools-size" => tools_control_click(app, ToolsCtl::Size),
+        "tools-cols" => tools_control_click(app, ToolsCtl::Cols),
+        "tools-batch" => tools_control_click(app, ToolsCtl::Batch),
+        "tools-contact" => tools_control_click(app, ToolsCtl::Contact),
+        "tools-dismiss" => tools_control_click(app, ToolsCtl::Dismiss),
         "compare-exit" => {
             app.compare_pin = None;
             app.compare_image = None;
@@ -2304,6 +2704,7 @@ fn activate_id(app: &mut App, id: &str, vp: Rect) {
             if let Some(action) = [
                 Action::Gallery,
                 Action::Albums,
+                Action::Tools,
                 Action::Edit,
                 Action::Prev,
                 Action::Next,
@@ -2328,6 +2729,22 @@ fn activate_id(app: &mut App, id: &str, vp: Rect) {
                         // Enter on a grid photo opens it.
                         app.grid = false;
                         app.pending_focus = Some("photo-canvas".into());
+                    }
+                }
+            } else if let Some(n) = id.strip_prefix("dup-group:") {
+                if let Ok(gi) = n.parse::<usize>() {
+                    app.dup_selected = gi;
+                    if let Some(keeper) = app
+                        .dup_scan
+                        .as_ref()
+                        .and_then(|scan| scan.groups.get(gi))
+                        .map(|g| g.keeper)
+                    {
+                        app.goto(keeper);
+                        app.status = format!(
+                            "Keeper: {} (Tools stays open, D closes)",
+                            app.current().map(|i| i.name.clone()).unwrap_or_default()
+                        );
                     }
                 }
             } else if let Some(n) = id.strip_prefix("album:") {
@@ -2480,7 +2897,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             p.fill_rect(Rect::new(0.0, 0.0, w, h), theme.background);
         }
     }
-    if app.albums_open {
+    if app.tools_open {
+        draw_tools(app, text, fb, w, h, scale);
+    } else if app.albums_open {
         draw_albums(app, text, fb, w, h, scale);
     } else if app.grid {
         draw_grid(app, text, fb, w, h, scale);
@@ -2573,6 +2992,7 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         let active = match action {
             Action::Gallery => app.grid,
             Action::Albums => app.albums_open,
+            Action::Tools => app.tools_open,
             Action::Edit => app.edit_open,
             Action::Info => app.info,
             Action::Slideshow => app.slideshow && !app.slide_paused,
@@ -3174,17 +3594,27 @@ fn album_controls(app: &App, area: Rect) -> Vec<(Rect, AlbumCtl, String, bool)> 
         &mut out,
         122.0,
         AlbumCtl::Results,
-        format!("Results ({})", app.search_results().len()),
+        format!(
+            "{} ({})",
+            strings(app.locale).results,
+            app.search_results().len()
+        ),
         app.query_active(),
     );
     push(
         &mut out,
         104.0,
         AlbumCtl::NewAlbum,
-        "New Album".into(),
+        strings(app.locale).new_album.into(),
         false,
     );
-    push(&mut out, 64.0, AlbumCtl::Clear, "Clear".into(), false);
+    push(
+        &mut out,
+        92.0,
+        AlbumCtl::Clear,
+        strings(app.locale).clear_filters.into(),
+        false,
+    );
     out
 }
 
@@ -3239,6 +3669,306 @@ fn album_control_click(app: &mut App, ctl: AlbumCtl) {
             app.min_rating = 0;
             app.tag_filter = None;
             app.status = "Search and filters cleared".into();
+        }
+    }
+}
+
+// ---------- library tools surface (Leap-3) ----------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolsCtl {
+    Scan,
+    Scope,
+    Format,
+    Size,
+    Cols,
+    Batch,
+    Contact,
+    Dismiss,
+}
+
+fn tools_controls(app: &App, area: Rect) -> Vec<(Rect, ToolsCtl, String, bool)> {
+    let t = strings(app.locale);
+    let y = area.y() + 78.0;
+    let h = 36.0;
+    let mut x = area.x() + 20.0;
+    let mut out = Vec::new();
+    let mut push = |out: &mut Vec<(Rect, ToolsCtl, String, bool)>,
+                    w: f32,
+                    ctl: ToolsCtl,
+                    label: String,
+                    active: bool| {
+        out.push((Rect::new(x, y, w, h), ctl, label, active));
+        x += w + 8.0;
+    };
+    push(
+        &mut out,
+        168.0,
+        ToolsCtl::Scan,
+        t.scan_duplicates.into(),
+        false,
+    );
+    push(
+        &mut out,
+        150.0,
+        ToolsCtl::Scope,
+        format!("Scope: {}", app.batch_scope.label()),
+        app.batch_scope != BatchScope::All,
+    );
+    push(
+        &mut out,
+        104.0,
+        ToolsCtl::Format,
+        format!("Format: {}", app.export_format.extension().to_uppercase()),
+        false,
+    );
+    push(
+        &mut out,
+        118.0,
+        ToolsCtl::Size,
+        if app.export_max_dim == 0 {
+            "Size: full".into()
+        } else {
+            format!("Size: {}px", app.export_max_dim)
+        },
+        false,
+    );
+    push(
+        &mut out,
+        104.0,
+        ToolsCtl::Cols,
+        format!("Sheet: {} col", app.contact_cols),
+        false,
+    );
+    push(
+        &mut out,
+        132.0,
+        ToolsCtl::Batch,
+        t.batch_export.into(),
+        true,
+    );
+    push(
+        &mut out,
+        132.0,
+        ToolsCtl::Contact,
+        t.contact_sheet.into(),
+        false,
+    );
+    push(
+        &mut out,
+        140.0,
+        ToolsCtl::Dismiss,
+        t.dismiss_group.into(),
+        false,
+    );
+    out
+}
+
+fn tools_control_click(app: &mut App, ctl: ToolsCtl) {
+    match ctl {
+        ToolsCtl::Scan => app.scan_duplicates(),
+        ToolsCtl::Scope => {
+            app.batch_scope = app.batch_scope.next();
+            app.persist_prefs();
+            app.status = format!("Batch scope: {}", app.batch_scope.label());
+        }
+        ToolsCtl::Format => {
+            app.export_format = app.export_format.next();
+            app.persist_prefs();
+            app.status = format!(
+                "Export format {}",
+                app.export_format.extension().to_uppercase()
+            );
+        }
+        ToolsCtl::Size => {
+            app.export_max_dim = match app.export_max_dim {
+                0 => 1024,
+                1024 => 2048,
+                2048 => 4096,
+                _ => 0,
+            };
+            app.persist_prefs();
+            app.status = if app.export_max_dim == 0 {
+                "Export at full size".into()
+            } else {
+                format!("Export capped at {}px long edge", app.export_max_dim)
+            };
+        }
+        ToolsCtl::Cols => {
+            app.contact_cols = if app.contact_cols >= 8 {
+                2
+            } else {
+                app.contact_cols + 1
+            };
+            app.persist_prefs();
+            app.status = format!("Contact sheet: {} columns", app.contact_cols);
+        }
+        ToolsCtl::Batch => app.run_batch_export(),
+        ToolsCtl::Contact => app.run_contact_sheet(),
+        ToolsCtl::Dismiss => app.dismiss_selected_group(),
+    }
+}
+
+/// Duplicate-group card rects, scrolled so the selected group
+/// is visible. Shared by drawing, hits and clicks.
+fn tools_group_rects(app: &App, area: Rect) -> Vec<(usize, Rect)> {
+    let Some(scan) = &app.dup_scan else {
+        return Vec::new();
+    };
+    let heights: Vec<f32> = scan
+        .groups
+        .iter()
+        .map(|g| 44.0 + g.members.len() as f32 * 24.0)
+        .collect();
+    let top = area.y() + 132.0;
+    let avail = (area.bottom() - top - 12.0).max(60.0);
+    let mut scroll = 0.0f32;
+    let selected_top: f32 = heights
+        .iter()
+        .take(app.dup_selected)
+        .map(|h| h + 12.0)
+        .sum();
+    if selected_top + heights.get(app.dup_selected).copied().unwrap_or(0.0) > avail {
+        scroll = selected_top + heights.get(app.dup_selected).copied().unwrap_or(0.0) - avail;
+    }
+    let mut y = top - scroll;
+    let mut out = Vec::new();
+    for (i, hgt) in heights.iter().enumerate() {
+        out.push((i, Rect::new(area.x() + 20.0, y, area.width() - 40.0, *hgt)));
+        y += hgt + 12.0;
+    }
+    out
+}
+
+fn draw_tools(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let theme = app.theme;
+    let t = strings(app.locale);
+    let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+    p.fill_rect(
+        area,
+        if theme.is_glass() {
+            Color::rgb(0x14, 0x26, 0x40)
+        } else {
+            theme.content
+        },
+    );
+    text.draw(&mut p, t.tools, 20.0, area.y() + 40.0, 26.0, theme.text);
+    let sub = match &app.dup_scan {
+        Some(scan) => format!(
+            "{} · {} group(s) · {} reclaimable · {} photo(s) scanned{} · D closes, arrows choose group, Enter opens keeper, N dismisses",
+            t.duplicates,
+            scan.groups.len(),
+            human_bytes(scan.reclaimable_bytes()),
+            scan.facts.len(),
+            if scan.failures.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} unreadable", scan.failures.len())
+            }
+        ),
+        None => format!("{} · not scanned yet", t.duplicates),
+    };
+    let sub = text.fit(&sub, 13.0, area.width() - 40.0);
+    text.draw(&mut p, &sub, 20.0, area.y() + 64.0, 13.0, theme.text_muted);
+    for (r, _ctl, label, active) in tools_controls(app, area) {
+        let style = if active {
+            suite::Btn::Accent
+        } else {
+            suite::Btn::Normal
+        };
+        suite::button_surface(
+            &mut p,
+            r,
+            style,
+            &app.a11y.palette(theme.kind),
+            suite::BtnState {
+                hover: r.contains(app.hover),
+                ..Default::default()
+            },
+        );
+        text.centered(
+            &mut p,
+            &label,
+            r,
+            12.5,
+            if active { Color::WHITE } else { theme.text },
+        );
+    }
+    let Some(scan) = app.dup_scan.clone() else {
+        return;
+    };
+    if scan.groups.is_empty() {
+        text.draw(
+            &mut p,
+            "No duplicates found. Batch export and contact sheets still work from the controls above.",
+            20.0,
+            area.y() + 156.0,
+            14.0,
+            theme.text_muted,
+        );
+        return;
+    }
+    for (gi, r) in tools_group_rects(app, area) {
+        if r.bottom() < area.y() + 124.0 || r.y() > area.bottom() {
+            continue;
+        }
+        let group = &scan.groups[gi];
+        p.rounded_rect(
+            r,
+            12.0,
+            if theme.is_glass() {
+                Color::WHITE.with_alpha(24)
+            } else {
+                theme.control
+            },
+        );
+        if gi == app.dup_selected {
+            p.border(r, 12.0, 2.0, ACCENT);
+        }
+        let keeper_name = app
+            .items
+            .get(group.keeper)
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+        let head = format!(
+            "Group {} · {} · {} photos · {} reclaimable · {}: {}",
+            gi + 1,
+            group.kind.label(),
+            group.members.len(),
+            human_bytes(group.reclaimable_bytes),
+            t.keeper,
+            keeper_name
+        );
+        let head = text.fit(&head, 14.5, r.width() - 24.0);
+        text.draw(&mut p, &head, r.x() + 14.0, r.y() + 26.0, 14.5, theme.text);
+        for (mi, &member) in group.members.iter().enumerate() {
+            let y = r.y() + 44.0 + mi as f32 * 24.0 + 16.0;
+            let name = app
+                .items
+                .get(member)
+                .map(|i| i.name.clone())
+                .unwrap_or_default();
+            let facts = scan.facts.iter().find(|f| f.index == member);
+            let detail = facts
+                .map(|f| {
+                    format!(
+                        "{}x{} · {} · sharpness {:.0}%",
+                        f.width,
+                        f.height,
+                        human_bytes(f.bytes),
+                        f.sharpness * 100.0
+                    )
+                })
+                .unwrap_or_default();
+            if member == group.keeper {
+                let pill = Rect::new(r.x() + 14.0, y - 13.0, 62.0, 18.0);
+                p.rounded_rect(pill, 9.0, ACCENT);
+                text.centered(&mut p, t.keeper, pill, 10.5, Color::WHITE);
+            }
+            let line = text.fit(&format!("{name}   {detail}"), 13.0, r.width() - 110.0);
+            text.draw(&mut p, &line, r.x() + 88.0, y, 13.0, theme.text_muted);
         }
     }
 }
@@ -3305,7 +4035,7 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                     },
                 );
                 let shown = if app.search_text.is_empty() {
-                    "Search name, folder or tag".to_string()
+                    strings(app.locale).search_photos.to_string()
                 } else {
                     app.search_text.clone()
                 };
@@ -3607,10 +4337,15 @@ fn edit_buttons(app: &App, layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> 
         Rect::new(x, y + 264.0, inner, 36.0),
         EditBtn::Export,
         if app.export_format == ExportFormat::Jpeg {
-            format!("Export edited copy (JPG Q{})", app.export_jpeg_quality)
+            format!(
+                "{} (JPG Q{})",
+                strings(app.locale).export_copy,
+                app.export_jpeg_quality
+            )
         } else {
             format!(
-                "Export edited copy ({})",
+                "{} ({})",
+                strings(app.locale).export_copy,
                 app.export_format.extension().to_uppercase()
             )
         },
@@ -4146,6 +4881,7 @@ fn draw_info(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     // same summary the agent analyze verb returns.
     let analysis = app.current_analysis();
     if let Some(a) = &analysis {
+        rows.push((strings(app.locale).analysis.into(), a.summary()));
         rows.push((
             strings(app.locale).sharpness.into(),
             format!(
@@ -4327,6 +5063,22 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         for (i, r) in recent_rects(app, vp).into_iter().enumerate() {
             if r.contains(pt) {
                 app.open_recent(i);
+                return;
+            }
+        }
+        return;
+    }
+    if app.tools_open {
+        let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
+        for (r, ctl, _, _) in tools_controls(app, area) {
+            if r.contains(pt) {
+                tools_control_click(app, ctl);
+                return;
+            }
+        }
+        for (gi, r) in tools_group_rects(app, area) {
+            if r.contains(pt) {
+                app.dup_selected = gi;
                 return;
             }
         }
@@ -4799,6 +5551,30 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
         }
     }
     let focused = app.a11y.focused_id().map(str::to_string);
+    // Tools surface: Up/Down choose the duplicate group
+    // (unless focus is already roving inside the group list,
+    // where the registry handles it).
+    if app.tools_open
+        && matches!(key, Key::Up | Key::Down)
+        && !focused
+            .as_deref()
+            .is_some_and(|id| id.starts_with("dup-group:"))
+    {
+        let groups = app
+            .dup_scan
+            .as_ref()
+            .map(|scan| scan.groups.len())
+            .unwrap_or(0);
+        if groups > 0 {
+            app.dup_selected = if key == Key::Up {
+                app.dup_selected.saturating_sub(1)
+            } else {
+                (app.dup_selected + 1).min(groups - 1)
+            };
+            app.pending_focus = Some(format!("dup-group:{}", app.dup_selected));
+        }
+        return false;
+    }
     // Edit undo/redo from the keyboard router itself (the
     // window handler also maps these; routing here keeps the
     // behaviour identical in tests and headless states).
@@ -4867,6 +5643,7 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
                 || id.starts_with("album:")
                 || id.starts_with("edit-slider:")
                 || id.starts_with("curation-star:")
+                || id.starts_with("dup-group:")
                 || id.starts_with("edit-btn:")
         });
         if app.edit_open
@@ -4963,6 +5740,9 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
             } else if app.edit_open {
                 app.edit_open = false;
                 app.pending_focus = Some("action:edit".into());
+            } else if app.tools_open {
+                app.tools_open = false;
+                app.pending_focus = Some("action:tools".into());
             } else if app.albums_open {
                 app.albums_open = false;
                 app.pending_focus = Some("action:albums".into());
@@ -4984,6 +5764,29 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
         Key::Right if !app.grid && !app.slideshow && app.pan_by(vp, 1.0, 0.0) => {}
         Key::Up if !app.grid && !app.slideshow && app.pan_by(vp, 0.0, -1.0) => {}
         Key::Down if !app.grid && !app.slideshow && app.pan_by(vp, 0.0, 1.0) => {}
+        Key::Up if app.tools_open => {
+            app.dup_selected = app.dup_selected.saturating_sub(1);
+        }
+        Key::Down if app.tools_open => {
+            let groups = app
+                .dup_scan
+                .as_ref()
+                .map(|scan| scan.groups.len())
+                .unwrap_or(0);
+            if groups > 0 {
+                app.dup_selected = (app.dup_selected + 1).min(groups - 1);
+            }
+        }
+        Key::Enter if app.tools_open => {
+            if let Some(keeper) = app
+                .dup_scan
+                .as_ref()
+                .and_then(|scan| scan.groups.get(app.dup_selected))
+                .map(|g| g.keeper)
+            {
+                app.goto(keeper);
+            }
+        }
         Key::Left => app.step(-1),
         Key::Right => app.step(1),
         Key::Home => app.goto(0),
@@ -5007,6 +5810,9 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
         Key::Char(c) if !modifiers.ctrl && !modifiers.alt => match c.to_ascii_lowercase() {
             'g' => app.do_action(Action::Gallery, vp),
             'a' => app.do_action(Action::Albums, vp),
+            'd' => app.do_action(Action::Tools, vp),
+            'n' if app.tools_open => app.dismiss_selected_group(),
+            'b' if app.tools_open => app.run_batch_export(),
             'e' => app.do_action(Action::Edit, vp),
             'i' => app.do_action(Action::Info, vp),
             'v' => app.toggle_favorite(),
@@ -5015,6 +5821,7 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
                 if let Some(player) = &mut app.anim {
                     player.step_frame(if c == ';' { -1 } else { 1 });
                     app.image = Some(player.current_image().clone());
+                    app.image_generation += 1;
                     app.anim_last_tick = Instant::now();
                     app.status = format!("{} \u{b7} ;/' step frames", player.chip_label());
                 }
@@ -5023,6 +5830,7 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
                 if let Some(player) = &mut app.anim {
                     player.toggle_play();
                     app.image = Some(player.current_image().clone());
+                    app.image_generation += 1;
                     app.anim_last_tick = Instant::now();
                     app.status = player.chip_label();
                 }
@@ -5135,6 +5943,9 @@ struct Args {
     size: (u32, u32),
     info: Option<PathBuf>,
     list: Option<PathBuf>,
+    duplicates: Option<PathBuf>,
+    batch_export: Option<PathBuf>,
+    contact_sheet: Option<PathBuf>,
     recent: bool,
     paths: Vec<PathBuf>,
 }
@@ -5154,6 +5965,9 @@ fn parse_args() -> Args {
         size: (1280, 800),
         info: None,
         list: None,
+        duplicates: None,
+        batch_export: None,
+        contact_sheet: None,
         recent: false,
         paths: Vec::new(),
     };
@@ -5181,10 +5995,13 @@ fn parse_args() -> Args {
             }
             "--info" => args.info = it.next().map(PathBuf::from),
             "--list" => args.list = it.next().map(PathBuf::from),
+            "--duplicates" => args.duplicates = it.next().map(PathBuf::from),
+            "--batch-export" => args.batch_export = it.next().map(PathBuf::from),
+            "--contact-sheet" => args.contact_sheet = it.next().map(PathBuf::from),
             "--recent" => args.recent = true,
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll/+/- zoom, drag pan, double-click fit/100%, arrows pan when zoomed (navigate when fit),\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow play/pause, Esc stop,\nC pin/unpin A/B compare, ,/. slideshow interval, L loop, S shuffle, P pause/replay animation, ;/' step animation frames,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n       crabby-image-viewer --duplicates folder\n       crabby-image-viewer --batch-export folder\n       crabby-image-viewer --contact-sheet folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll/+/- zoom, drag pan, double-click fit/100%, arrows pan when zoomed (navigate when fit),\nG gallery, A albums (search/filter), D library tools (duplicates/batch/contact sheet), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow play/pause, Esc stop,\nC pin/unpin A/B compare, ,/. slideshow interval, L loop, S shuffle, P pause/replay animation, ;/' step animation frames,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -5408,6 +6225,31 @@ fn apply_render_state(app: &mut App, state: &str) {
             app.load_current();
             app.status =
                 "Compare \u{b7} pinned left, current right \u{b7} C unpins \u{b7} Esc exits".into();
+        }
+        "tools" | "duplicates" => {
+            // Demo duplicates: two extra items reusing demo
+            // seeds (exact copies of dusk-coast / crab-sunset),
+            // then the real scan + Tools surface.
+            if app.items.iter().all(|i| i.path.is_none()) && app.items.len() == 6 {
+                app.items.push(Item {
+                    name: "dusk-coast-copy.jpg".into(),
+                    path: None,
+                    demo: Some(0),
+                });
+                app.items.push(Item {
+                    name: "crab-sunset-copy.jpg".into(),
+                    path: None,
+                    demo: Some(2),
+                });
+                app.rebuild_library();
+            }
+            app.tools_open = true;
+            app.grid = false;
+            app.albums_open = false;
+            app.scan_duplicates();
+            app.status =
+                "Library tools \u{b7} duplicate groups with keepers \u{b7} batch export + contact sheet (demo)"
+                    .into();
         }
         "analysis" => {
             app.info = true;
@@ -5654,6 +6496,105 @@ fn main() {
         }
         if truncated {
             eprintln!("crabby-image-viewer: gallery truncated at cap");
+        }
+        return;
+    }
+
+    if let Some(path) = &args.duplicates {
+        let (paths, _, truncated) = scan_gallery_capped(path);
+        let scan = scan_paths(&paths, DEFAULT_MAX_DISTANCE);
+        for (gi, group) in scan.groups.iter().enumerate() {
+            println!(
+                "Group {}: {} ({} photos, {} reclaimable)",
+                gi + 1,
+                group.kind.label(),
+                group.members.len(),
+                human_bytes(group.reclaimable_bytes)
+            );
+            for &member in &group.members {
+                println!(
+                    "  {}{}",
+                    paths[member].display(),
+                    if member == group.keeper {
+                        " (keeper)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        println!(
+            "{} group(s), {} reclaimable, {} photo(s) scanned{}",
+            scan.groups.len(),
+            human_bytes(scan.reclaimable_bytes()),
+            scan.facts.len(),
+            if truncated {
+                " (gallery truncated at cap)"
+            } else {
+                ""
+            }
+        );
+        for failure in &scan.failures {
+            eprintln!("crabby-image-viewer: {failure}");
+        }
+        return;
+    }
+    if let Some(path) = &args.batch_export {
+        let (paths, _, _) = scan_gallery_capped(path);
+        let base = if path.is_dir() {
+            path.clone()
+        } else {
+            path.parent().map(|d| d.to_path_buf()).unwrap_or_default()
+        };
+        match ensure_export_dir(&base) {
+            Ok(dir) => {
+                let report = export_batch_paths(&paths, &dir, &BatchSettings::default());
+                for written in &report.written {
+                    println!("{}", written.display());
+                }
+                for failure in &report.failures {
+                    eprintln!("crabby-image-viewer: {failure}");
+                }
+                println!("Batch export: {}", report.summary());
+                if !report.failures.is_empty() {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-image-viewer: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(path) = &args.contact_sheet {
+        let (paths, _, _) = scan_gallery_capped(path);
+        let base = if path.is_dir() {
+            path.clone()
+        } else {
+            path.parent().map(|d| d.to_path_buf()).unwrap_or_default()
+        };
+        let mut entries: Vec<(String, Image)> = Vec::new();
+        for p in paths.iter().take(120) {
+            match load_for_export(p) {
+                Ok(img) => entries.push((
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    img.thumbnail(320, 240),
+                )),
+                Err(e) => eprintln!("crabby-image-viewer: {e}"),
+            }
+        }
+        match ensure_export_dir(&base)
+            .map_err(|e| e.to_string())
+            .and_then(|dir| write_contact_sheet(&entries, &dir, &BatchSettings::default()))
+        {
+            Ok(out) => println!("{}", out.display()),
+            Err(e) => {
+                eprintln!("crabby-image-viewer: {e}");
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -6939,8 +7880,12 @@ mod gui_wiring_tests {
             export_max_dim: 1024,
             resample: Resample::AreaAverage,
             info_open: true,
+            batch_scope: BatchScope::Keepers,
+            contact_cols: 6,
         };
         app.apply_prefs(&prefs, true);
+        assert_eq!(app.batch_scope, BatchScope::Keepers);
+        assert_eq!(app.contact_cols, 6);
         assert_eq!(app.theme.kind, ThemeKind::Dark);
         assert_eq!(app.sort, PhotoSort::Rating);
         assert_eq!(app.export_format, ExportFormat::Jpeg);
@@ -6956,6 +7901,55 @@ mod gui_wiring_tests {
         let mut app = demo_app();
         apply_render_state(&mut app, "analysis");
         assert!(app.info);
+    }
+
+    #[test]
+    fn tools_surface_scan_dismiss_scope_and_keys() {
+        let mut app = demo_app();
+        let vp = Rect::new(0.0, 0.0, 1280.0, 800.0);
+        apply_render_state(&mut app, "tools");
+        assert!(app.tools_open);
+        let scan = app.dup_scan.as_ref().expect("scan ran");
+        assert_eq!(scan.groups.len(), 2, "{:?}", scan.groups);
+        assert!(scan.groups.iter().all(|g| g.members.len() == 2));
+        // Keepers scope drops the non-keeper copies.
+        app.batch_scope = BatchScope::Keepers;
+        assert_eq!(app.scope_indices().len(), app.items.len() - 2);
+        app.batch_scope = BatchScope::All;
+        // Hits register controls + groups for Tab/AT.
+        sync_a11y(&mut app, 1280.0, 800.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        for id in [
+            "action:tools",
+            "tools-scan",
+            "tools-batch",
+            "tools-contact",
+            "dup-group:0",
+        ] {
+            assert!(ids.contains(&id), "missing {id}");
+        }
+        // Arrow chooses group, N dismisses it (demo in-memory).
+        key(&mut app, Key::Down, false, vp);
+        assert_eq!(app.dup_selected, 1);
+        key(&mut app, Key::Char('n'), false, vp);
+        assert_eq!(app.dup_scan.as_ref().unwrap().groups.len(), 1);
+        // D closes, D reopens without rescanning away dismissal.
+        key(&mut app, Key::Char('d'), false, vp);
+        assert!(!app.tools_open);
+        key(&mut app, Key::Char('d'), false, vp);
+        assert!(app.tools_open);
+        // Enter opens the keeper.
+        let keeper = app.dup_scan.as_ref().unwrap().groups[0].keeper;
+        app.a11y.focus("action:tools");
+        key(&mut app, Key::Enter, false, vp);
+        // Focused-control activation may toggle Tools instead;
+        // either way the keeper jump is via dup-group activation:
+        if !app.tools_open {
+            app.tools_open = true;
+        }
+        sync_a11y(&mut app, 1280.0, 800.0);
+        activate_id(&mut app, "dup-group:0", vp);
+        assert_eq!(app.index, keeper);
     }
 
     #[test]

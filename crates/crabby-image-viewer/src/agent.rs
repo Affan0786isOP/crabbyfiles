@@ -29,7 +29,10 @@
 //! `health`/`search_images` are plain metadata reads;
 //! `read_metadata` (XMP) and `analyze_image` (aggregate
 //! palette/sharpness/hashes, never pixels) share the EXIF
-//! grant and audit trail. Opening a gallery scans the
+//! grant and audit trail, as does `find_duplicates` (hashes,
+//! never pixels, deletes nothing). `batch_export` and
+//! `contact_sheet` are always-confirm file verbs writing new
+//! files only into a `crabby-export` subfolder. Opening a gallery scans the
 //! filesystem, so it always
 //! confirms. There is no delete/trash, wallpaper or share
 //! verb, and no pixel/OCR read: the facade does not expose
@@ -44,6 +47,10 @@ use crate::exif::{format_name, parse_exif_fields, Fields};
 use crate::gallery::{scan_gallery, Gallery};
 use crate::metadata::{xmp_metadata, XmpMetadata};
 use crate::safeio;
+use crate::tools::{
+    ensure_export_dir, export_batch_paths, load_for_export, scan_paths, write_contact_sheet,
+    BatchReport, BatchScope, BatchSettings, DuplicateScan, DEFAULT_MAX_DISTANCE,
+};
 use crate::view::{Rotation, ViewTransform, MAX_SCALE, MIN_SCALE};
 use std::io::Read;
 use std::path::Path;
@@ -548,6 +555,166 @@ impl AgentApi {
         Ok(info)
     }
 
+    /// Scan the gallery for duplicate groups. Content-derived
+    /// (perceptual hashes), so it shares the EXIF grant and
+    /// audit trail; the result carries names/hashes/statistics,
+    /// never pixels, and nothing is deleted.
+    pub fn find_duplicates(
+        &mut self,
+        max_distance: Option<u32>,
+        now: i64,
+    ) -> Result<DuplicateScan, String> {
+        if !self.permissions.can_read_exif {
+            self.log(
+                now,
+                "find_duplicates",
+                "refused: no EXIF permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: content metadata needs the EXIF grant".into());
+        }
+        let scan = scan_paths(
+            &self.gallery.paths,
+            max_distance.unwrap_or(DEFAULT_MAX_DISTANCE).min(20),
+        );
+        self.log(
+            now,
+            "find_duplicates",
+            format!(
+                "scanned {} photos: {} duplicate group(s), {} unreadable",
+                scan.facts.len(),
+                scan.groups.len(),
+                scan.failures.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(scan)
+    }
+
+    fn always_confirm_gate(
+        &mut self,
+        action: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                action,
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if !confirmed {
+            self.log(
+                now,
+                action,
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        Ok(())
+    }
+
+    fn export_dir(&self) -> Result<std::path::PathBuf, String> {
+        let base = self
+            .gallery
+            .paths
+            .first()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .ok_or("no gallery open")?;
+        ensure_export_dir(&base).map_err(|e| format!("export folder: {e}"))
+    }
+
+    /// Batch-export the gallery (all photos, or duplicate
+    /// keepers only) into `crabby-export/` beside the photos.
+    /// Always-confirm; writes new files only, originals and
+    /// edit sidecars untouched. Favorites scope needs the GUI
+    /// library model and is refused here, honestly.
+    pub fn batch_export(
+        &mut self,
+        settings: BatchSettings,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<BatchReport, String> {
+        self.always_confirm_gate("batch_export", confirmed, now)?;
+        if settings.scope == BatchScope::Favorites {
+            self.log(
+                now,
+                "batch_export",
+                "refused: favorites scope needs the GUI library".into(),
+                false,
+                "no state changed",
+            );
+            return Err("favorites scope is not available to agents (GUI library only)".into());
+        }
+        let dir = self.export_dir()?;
+        let paths: Vec<std::path::PathBuf> = if settings.scope == BatchScope::Keepers {
+            let scan = scan_paths(&self.gallery.paths, DEFAULT_MAX_DISTANCE);
+            let non = scan.non_keepers();
+            self.gallery
+                .paths
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !non.contains(i))
+                .map(|(_, p)| p.clone())
+                .collect()
+        } else {
+            self.gallery.paths.clone()
+        };
+        let report = export_batch_paths(&paths, &dir, &settings.clamped());
+        self.log(
+            now,
+            "batch_export",
+            format!(
+                "batch export ({}): {}",
+                settings.scope.label(),
+                report.summary()
+            ),
+            report.failures.is_empty(),
+            "delete the exported copies to undo; originals untouched",
+        );
+        Ok(report)
+    }
+
+    /// Write a labelled contact sheet of the gallery (first
+    /// 120 photos) into `crabby-export/`. Always-confirm.
+    pub fn contact_sheet(
+        &mut self,
+        settings: BatchSettings,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<std::path::PathBuf, String> {
+        self.always_confirm_gate("contact_sheet", confirmed, now)?;
+        let dir = self.export_dir()?;
+        let mut entries = Vec::new();
+        for path in self.gallery.paths.iter().take(120) {
+            if let Ok(img) = load_for_export(path) {
+                entries.push((
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    img.thumbnail(320, 240),
+                ));
+            }
+        }
+        let out = write_contact_sheet(&entries, &dir, &settings.clamped())?;
+        self.log(
+            now,
+            "contact_sheet",
+            format!("contact sheet of {} photos written", entries.len()),
+            true,
+            "delete the contact sheet to undo",
+        );
+        Ok(out)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -687,6 +854,35 @@ impl AgentApi {
             info(
                 "open_gallery",
                 "Open a photo/folder as the gallery (scans the filesystem)",
+                p.can_control,
+                true,
+                if p.can_control {
+                    "allowed with explicit confirmation on every call".into()
+                } else {
+                    control_reason.clone()
+                },
+            ),
+            info(
+                "find_duplicates",
+                "Scan gallery for exact/near-duplicate groups with keeper recommendation (audited; needs EXIF grant, never pixels, deletes nothing)",
+                p.can_read_exif,
+                false,
+                exif_reason.clone(),
+            ),
+            info(
+                "batch_export",
+                "Batch-export gallery photos (all or duplicate keepers) to a crabby-export subfolder; new files only, originals untouched",
+                p.can_control,
+                true,
+                if p.can_control {
+                    "allowed with explicit confirmation on every call".into()
+                } else {
+                    control_reason.clone()
+                },
+            ),
+            info(
+                "contact_sheet",
+                "Write a labelled contact-sheet image of the gallery to a crabby-export subfolder; new file only",
                 p.can_control,
                 true,
                 if p.can_control {
@@ -1494,6 +1690,78 @@ mod tests {
         assert!(!find("edit_image").allowed && find("edit_image").requires_confirmation);
         assert!(!find("copy_to_clipboard").allowed);
         assert!(!find("read_pixels").allowed);
+    }
+
+    #[test]
+    fn duplicates_batch_and_contact_sheet_verbs() {
+        let dir = std::env::temp_dir().join(format!("crabby-viewer-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two identical PNGs + one different photo.
+        let png = |seed: u32| {
+            let img = crate::synthetic_photo(seed, 120, 80);
+            crate::edit::ExportFormat::Png.encode(&img)
+        };
+        std::fs::write(dir.join("a.png"), png(1)).unwrap();
+        std::fs::write(dir.join("a-copy.png"), png(1)).unwrap();
+        std::fs::write(dir.join("b.png"), png(4)).unwrap();
+        let paths = vec![dir.join("a.png"), dir.join("a-copy.png"), dir.join("b.png")];
+        let now = 1_700_000_100;
+        // find_duplicates needs the EXIF grant.
+        let mut api = AgentApi::new(
+            Gallery::new(paths.clone(), 0),
+            AgentPermissions {
+                can_control: true,
+                ..Default::default()
+            },
+        );
+        assert!(api.find_duplicates(None, now).is_err());
+        let mut api = AgentApi::new(
+            Gallery::new(paths.clone(), 0),
+            AgentPermissions {
+                can_control: true,
+                can_read_exif: true,
+                ..Default::default()
+            },
+        );
+        let scan = api.find_duplicates(None, now).unwrap();
+        assert_eq!(scan.groups.len(), 1);
+        assert_eq!(scan.groups[0].members, vec![0, 1]);
+        // Batch/contact always confirm.
+        let settings = BatchSettings {
+            format: crate::edit::ExportFormat::Png,
+            max_dim: 60,
+            scope: BatchScope::Keepers,
+            ..BatchSettings::default()
+        };
+        assert!(api.batch_export(settings, false, now).is_err());
+        assert!(api.contact_sheet(settings, false, now).is_err());
+        let report = api.batch_export(settings, true, now).unwrap();
+        assert_eq!(
+            report.written.len(),
+            2,
+            "keepers only: {:?}",
+            report.failures
+        );
+        assert!(report.written.iter().all(|p| p.exists()));
+        // Originals untouched.
+        assert_eq!(std::fs::read(dir.join("a.png")).unwrap(), png(1));
+        let sheet = api.contact_sheet(settings, true, now).unwrap();
+        assert!(sheet.exists());
+        // Favorites scope is an honest refusal.
+        let fav = BatchSettings {
+            scope: BatchScope::Favorites,
+            ..settings
+        };
+        assert!(api.batch_export(fav, true, now).is_err());
+        let actions = api.actions();
+        for name in ["find_duplicates", "batch_export", "contact_sheet"] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
