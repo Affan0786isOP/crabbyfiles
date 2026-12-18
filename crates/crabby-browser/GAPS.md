@@ -37,16 +37,22 @@ what is real today; this file is the owed list.
   argument yet (`%u` owed with the handler decision).
 - Agent catalog wiring owed for Leap-2 facade verbs
   (`health`, `activate_tab`, `toggle_pin_tab`,
-  `restore_closed_tab`) and Leap-5 reading-list verbs
+  `restore_closed_tab`), Leap-5 reading-list verbs
   (`list_reading_list`, `save_reading_item`,
   `set_reading_item_read`, `remove_reading_item`,
-  `clear_read_reading_items`) in `crates/crabby-agent`
-  (shared lane); facade methods + gating/audit are in and
-  tested.
-- Address-bar suggestions cover bookmarks + history only;
-  reading-list items are not suggested yet. Reading-list
-  tags/notes are model/agent-visible but have no shell
-  editor yet (save-for-later stores title/URL only).
+  `clear_read_reading_items`) and Leap-6 verbs
+  (`update_reading_item`, `export_reading_list`,
+  `import_reading_list`, `forget_history_host`) in
+  `crates/crabby-agent` (shared lane); facade methods +
+  gating/audit are in and tested.
+- Suggestions model covers bookmarks + reading list
+  (unread ranked) + history with merged dedupe (Leap-6),
+  but the GUI address bar does not render a suggestions
+  dropdown yet. Reading-list tags/notes have an editor
+  backend + agent verb and notes render on the page, but
+  no shell editor UI yet (save-for-later stores
+  title/URL only); import/export likewise have no shell
+  file-picker wiring yet.
 - Download resume is a verified model, not yet a streaming
   fetch: validators (ETag/Last-Modified), Range/If-Range
   resume planning, 206-vs-200 verdicts, bounded retry and

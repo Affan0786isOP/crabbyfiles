@@ -46,6 +46,7 @@ pub mod tasks;
 pub use tasks::{
     busy_minutes_in_working_hours, find_free_slots, overdue_tasks, parse_tasks, sorted_tasks,
     tasks_due_between, tasks_due_on, write_tasks_ics, FreeSlot, Task, TaskStatus, WorkingHours,
+    MAX_TASK_RECURRENCE_DATES,
 };
 pub mod tz;
 pub mod vtimezone;
@@ -54,7 +55,7 @@ pub mod views;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    EventSummary, Invitation, JournalSummary,
+    EventSummary, Invitation, JournalSummary, TaskOccurrenceSummary,
 };
 pub use caldav::{
     calendar_list_request, calendar_multiget_request, calendar_query_request,

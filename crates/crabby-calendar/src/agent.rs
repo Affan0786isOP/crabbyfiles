@@ -214,6 +214,19 @@ pub struct JournalSummary {
     pub excerpt: Option<String>,
 }
 
+/// One task from `task_occurrences` (Leap-6): summary fields
+/// plus occurrence anchors in the requested window, with
+/// EXDATE/RDATE applied. No description text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskOccurrenceSummary {
+    pub uid: String,
+    pub summary: String,
+    pub status: crate::tasks::TaskStatus,
+    pub due: Option<DateTime>,
+    pub recurring: bool,
+    pub occurrences: Vec<DateTime>,
+}
+
 pub struct AgentApi {
     pub store: CalendarStore,
     /// Journal entries (VJOURNAL) held by the host; the event
@@ -775,6 +788,63 @@ impl AgentApi {
         Ok(out)
     }
 
+    /// Preview VTODO tasks from ICS text (Leap-6): parse
+    /// bounded, expand each task's recurrence set in
+    /// `[from, to)` with EXDATE/RDATE applied. Stateless —
+    /// the store does not carry tasks yet, so nothing is
+    /// imported or mutated; this is the honest preview a
+    /// host can show before wiring a task collection.
+    pub fn task_occurrences(
+        &mut self,
+        ics_text: &str,
+        from: DateTime,
+        to: DateTime,
+        now: i64,
+    ) -> Result<Vec<TaskOccurrenceSummary>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "task_occurrences",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the calendar".into());
+        }
+        if ics_text.len() > MAX_IMPORT_BYTES {
+            return Err(format!("task ICS too large (max {MAX_IMPORT_BYTES} bytes)"));
+        }
+        if to <= from || from.seconds_until(to) > MAX_WINDOW_DAYS * 86_400 {
+            return Err(format!(
+                "task occurrence window must be within {MAX_WINDOW_DAYS} days"
+            ));
+        }
+        let tasks = crate::tasks::parse_tasks(ics_text, "");
+        let out: Vec<TaskOccurrenceSummary> = tasks
+            .iter()
+            .take(MAX_RESULTS)
+            .map(|t| TaskOccurrenceSummary {
+                uid: t.uid.clone(),
+                summary: t.summary.clone(),
+                status: t.status,
+                due: t.due,
+                recurring: t.recurrence.is_some() || !t.rdates.is_empty(),
+                occurrences: t.occurrence_anchors_between(from, to),
+            })
+            .collect();
+        self.log(
+            now,
+            "task_occurrences",
+            format!(
+                "{} task(s) previewed from ICS text; nothing imported",
+                out.len()
+            ),
+            true,
+            "read-only preview",
+        );
+        Ok(out)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -845,6 +915,13 @@ impl AgentApi {
             info(
                 "search_journal",
                 "Search/list journal entries (description text only with details grant, audited)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "task_occurrences",
+                "Preview VTODO tasks from ICS text with EXDATE/RDATE applied (stateless, nothing imported)",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -1594,7 +1671,7 @@ mod tests {
         assert!(find("health").allowed && !find("health").requires_confirmation);
         assert!(find("upcoming_reminders").allowed);
         assert!(!find("create_calendar").allowed && find("create_calendar").requires_confirmation);
-        assert_eq!(actions.len(), 15);
+        assert_eq!(actions.len(), 16); // +Leap-6 task_occurrences
     }
 
     #[test]
@@ -1970,5 +2047,36 @@ mod tests {
             .limits
             .iter()
             .any(|l| l.contains("audit log retains")));
+    }
+    #[test]
+    fn leap6_task_occurrences_preview() {
+        let mut api = AgentApi::new(CalendarStore::default(), AgentPermissions::default());
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:water\r\nSUMMARY:Water plants\r\n\
+            DTSTART:20261201T090000\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n\
+            EXDATE:20261208T090000\r\nRDATE:20261225T090000\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+        let from = DateTime::at(crate::datetime::Date::new(2026, 12, 1).unwrap(), 0, 0);
+        let to = DateTime::at(crate::datetime::Date::new(2027, 1, 31).unwrap(), 0, 0);
+        let out = api.task_occurrences(ics, from, to, 0).unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].recurring);
+        assert_eq!(
+            out[0].occurrences.len(),
+            3,
+            "Dec 1, 15 (8 excluded), 25 RDATE"
+        );
+        // Window and size bounds, read gate.
+        assert!(api.task_occurrences(ics, to, from, 0).is_err());
+        let mut denied = AgentApi::new(
+            CalendarStore::default(),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.task_occurrences(ics, from, to, 0).is_err());
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "task_occurrences" && a.allowed));
     }
 }
