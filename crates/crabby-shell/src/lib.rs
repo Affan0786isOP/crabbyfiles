@@ -8,6 +8,7 @@ pub mod agent;
 pub mod capture;
 pub mod core;
 pub mod desktop;
+pub mod desktop_icon_layout;
 pub mod layer_taskbar;
 pub mod lock_screen_policy;
 pub mod notification_center_model;
