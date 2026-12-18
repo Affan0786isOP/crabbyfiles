@@ -1570,9 +1570,12 @@ impl App {
 
     /// External files dropped on the window: destination from the
     /// drop point (folder entry / sidebar / tab / current folder),
-    /// validated like an internal drop but always a copy — the
-    /// platform does not expose the negotiated XDND/OLE action, and
-    /// copy never destroys the source app's files.
+    /// executed under the negotiated action the platform reports
+    /// (XDND suggested action, Wayland offer action, NSDrag
+    /// operation, OLE/shell copy). A performed Move under
+    /// XDND/Wayland executes as a copy because the source deletes
+    /// the originals itself; under OLE/macOS we move. Ask/Private
+    /// and unnegotiated drops copy — never an unoffered action.
     pub(crate) fn drop_external_files(
         &mut self,
         paths: Vec<PathBuf>,
@@ -1580,26 +1583,38 @@ impl App {
         y: f32,
         w: f32,
         h: f32,
-    ) {
+        action: Option<platform::dnd::DropAction>,
+        source_deletes: bool,
+    ) -> bool {
         self.external_drop_dest = None;
+        self.external_drop_action = None;
         if self.shelf_open && self.shelf_rect(w, h).contains(Point::new(x, y)) {
             organize::shelf_add(&mut self.shelf, &paths);
-            return;
+            // Shelfing is not a move: if the source would delete
+            // the originals on a performed Move, report failure
+            // so it keeps them (the shelf holds their paths).
+            return !(source_deletes && action == Some(platform::dnd::DropAction::Move));
         }
         let Some(dest) = self.drop_dest_at(x, y, w, h) else {
             self.tab().status = i18n::t("main.drag_cancelled");
-            return;
+            return false;
         };
-        let plan = crabby_core::plan_drop(
+        let performed = match action {
+            Some(platform::dnd::DropAction::Move) => crabby_core::DropEffect::Move,
+            Some(platform::dnd::DropAction::Link) => crabby_core::DropEffect::Link,
+            _ => crabby_core::DropEffect::Copy,
+        };
+        let external = crabby_core::drag_drop::plan_external_drop_negotiated(
             &paths,
             &dest,
-            crabby_core::DragModifiers {
-                ctrl: true,
-                ..Default::default()
-            },
+            performed,
+            source_deletes,
         );
-        let status = self.execute_drop_plan(plan);
-        self.tab().status = status;
+        let describe = external.describe();
+        let legal = external.is_legal();
+        let status = self.execute_drop_plan(external.plan);
+        self.tab().status = if legal { describe } else { status };
+        legal
     }
 
     pub(crate) fn draw_drag_ghost(&self, p: &mut Painter, text: &TextRenderer) {
