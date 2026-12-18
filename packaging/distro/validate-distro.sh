@@ -383,6 +383,14 @@ printf 'boot=live crabby.recovery=1 quiet\n' > "$STAGE_TMP/cmdline"
 HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE="$STAGE_TMP/cmdline" sh "$FB"
 [ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "recovery boot ran first-boot wizard"
 [ ! -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "recovery boot consumed first-boot marker"
+# A quoted label carrying the recovery token is not a recovery
+# boot: exact-token parsing must still run the wizard.
+rm -rf "$STAGE_TMP/home/.config"
+printf 'boot=live label="x crabby.recovery=1 y" quiet\n' > "$STAGE_TMP/cmdline"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE="$STAGE_TMP/cmdline" sh "$FB"
+grep -qx 'wizard=1' "$STAGE_TMP/home/first-boot-runs" \
+  || err "quoted recovery label falsely skipped first-boot wizard"
+rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
 # A failing wizard writes no done marker and retries next login.
 cat > "$STAGE_TMP/stubbin/crabby-installer" <<'EOS'
 #!/bin/sh
@@ -733,6 +741,28 @@ esac
 case "$(probe "$BASE crabby.persistprobe=write crabby.persisttoken=tok-1")" in
   CRABBY_PERSIST_FAIL:*) ;;
   *) err "probe write accepted a boot without the persistence param" ;;
+esac
+# Quote-aware exact tokens: a quoted label must not arm the root
+# probe, satisfy the persistence gate, or hide behind duplicates.
+case "$(probe 'boot=live label="x crabby.smoke=1 y" persistence crabby.persistprobe=write crabby.persisttoken=tok-1')" in
+  *no-op*) ;;
+  *) err "quoted smoke label armed the boot-smoke probe" ;;
+esac
+case "$(probe "$BASE crabby.persistprobe=write crabby.persisttoken=tok-1 label=\"x persistence y\"")" in
+  CRABBY_PERSIST_FAIL:*persistence-param-missing*) ;;
+  *) err "quoted persistence label satisfied the persistence gate" ;;
+esac
+case "$(probe "$BASE crabby.smoke=0 crabby.persistprobe=write crabby.persisttoken=tok-1 persistence")" in
+  *no-op*) ;;
+  *) err "conflicting crabby.smoke=0/1 still armed the probe" ;;
+esac
+case "$(probe "$BASE crabby.persistprobe=write crabby.persistprobe=absent crabby.persisttoken=tok-1 persistence")" in
+  CRABBY_PERSIST_FAIL:*bad-mode:conflict*) ;;
+  *) err "conflicting persistprobe modes did not fail closed" ;;
+esac
+case "$(probe "$BASE crabby.persistprobe=absent crabby.persisttoken=tok-1 persistence nopersistence")" in
+  CRABBY_PERSIST_FAIL:*persistence-param-ambiguous*) ;;
+  *) err "persistence+nopersistence did not fail closed" ;;
 esac
 # Symlink safety: the probe runs as root against a
 # user-controlled persisted home, so a planted symlink at the
