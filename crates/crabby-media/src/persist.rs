@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use crate::library::Library;
 use crate::player::{Player, RepeatMode};
 use crate::playlist::{Playlist, RecentlyPlayed};
+use crate::settings::MediaSettings;
 
 pub const STATE_HEADER: &str = "crabby-media-state v1";
 
@@ -39,6 +40,7 @@ pub const MAX_PLAYLISTS: usize = 512;
 pub const MAX_PLAYLIST_TRACKS_TOTAL: usize = 100_000;
 pub const MAX_QUEUE_ENTRIES: usize = 10_000;
 pub const MAX_RECENT_ENTRIES: usize = 10_000;
+pub const MAX_BOOKMARKS: usize = 10_000;
 /// Volume used when a saved/player value is not finite.
 pub const DEFAULT_VOLUME: f32 = 0.8;
 
@@ -57,6 +59,11 @@ pub struct MediaState {
     pub queue: Vec<PathBuf>,
     pub current: Option<PathBuf>,
     pub position_secs: f64,
+    /// Leap-3 settings (additive `setting` lines; old state
+    /// files load with defaults).
+    pub settings: MediaSettings,
+    /// (track path, position secs, label) bookmarks.
+    pub bookmarks: Vec<(PathBuf, f64, String)>,
 }
 
 impl Default for MediaState {
@@ -71,6 +78,8 @@ impl Default for MediaState {
             queue: Vec::new(),
             current: None,
             position_secs: 0.0,
+            settings: MediaSettings::default(),
+            bookmarks: Vec::new(),
         }
     }
 }
@@ -119,7 +128,27 @@ pub fn capture(
             .collect(),
         current: player.current_id().and_then(path_of),
         position_secs: player.position_secs,
+        settings: player.settings.clone(),
+        bookmarks: Vec::new(),
     }
+}
+
+/// Capture plus caller-held bookmarks (path-keyed, capped).
+pub fn capture_with_bookmarks(
+    library: &Library,
+    playlists: &[Playlist],
+    recent: &RecentlyPlayed,
+    player: &Player,
+    bookmarks: &[(PathBuf, f64, String)],
+) -> MediaState {
+    let mut state = capture(library, playlists, recent, player);
+    state.bookmarks = bookmarks
+        .iter()
+        .filter(|(_, pos, _)| pos.is_finite() && *pos >= 0.0)
+        .take(MAX_BOOKMARKS)
+        .cloned()
+        .collect();
+    state
 }
 
 /// What a restore had to drop because files left the library.
@@ -177,6 +206,7 @@ pub fn apply(
         }
     }
     recent.restore(recent_entries);
+    player.settings = state.settings.clone().validated();
     player.set_volume(state.volume);
     if state.muted && !player.muted {
         player.toggle_mute();
@@ -296,6 +326,22 @@ pub fn serialize(state: &MediaState) -> String {
             break;
         }
     }
+    for (key, value) in state.settings.to_pairs() {
+        if !push(&mut out, format!("setting\t{key}\t{}\n", esc(&value))) {
+            break;
+        }
+    }
+    for (path, pos, label) in state.bookmarks.iter().take(MAX_BOOKMARKS) {
+        if !pos.is_finite() || *pos < 0.0 {
+            continue;
+        }
+        if !push(
+            &mut out,
+            format!("bookmark\t{pos:.3}\t{}\t{}\n", esc(label), path_str(path)),
+        ) {
+            break;
+        }
+    }
     let mut playlist_tracks_total = 0usize;
     'playlists: for (name, paths) in state.playlists.iter().take(MAX_PLAYLISTS) {
         if !push(&mut out, format!("playlist\t{}\n", esc(name))) {
@@ -400,9 +446,27 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
                     }
                 }
             }
+            "setting" => {
+                if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                    let _ = state.settings.apply_pair(k, &unesc(v));
+                }
+            }
+            "bookmark" => {
+                if state.bookmarks.len() < MAX_BOOKMARKS {
+                    let pos = parts
+                        .next()
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0);
+                    let label = parts.next().map(unesc);
+                    if let (Some(pos), Some(label), Some(p)) = (pos, label, parts.next()) {
+                        state.bookmarks.push((PathBuf::from(unesc(p)), pos, label));
+                    }
+                }
+            }
             _ => {}
         }
     }
+    state.settings = state.settings.clone().validated();
     Ok(state)
 }
 
@@ -567,6 +631,13 @@ mod tests {
             queue: vec![PathBuf::from("/m/a\\b.mp3"), PathBuf::from("/m/c.mp3")],
             current: Some(PathBuf::from("/m/c.mp3")),
             position_secs: 42.5,
+            settings: {
+                let mut s = MediaSettings::default();
+                s.apply_pair("playback_speed", "1.25").unwrap();
+                s.apply_pair("eq_preset", "jazz").unwrap();
+                s
+            },
+            bookmarks: vec![(PathBuf::from("/m/c.mp3"), 12.5, "chorus\ttab".into())],
         };
         let back = deserialize(&serialize(&state)).unwrap();
         assert_eq!(back, state);

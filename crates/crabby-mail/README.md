@@ -270,3 +270,18 @@ counts-only verb with a bounded audit ring and export caps, and
 a 105-key en/es/fr/de chrome catalog. Local gate: crabby-mail
 165 lib + 5 bin tests. Real-server interop, screenshots, and
 native-speaker review remain owed (see GAPS.md).
+
+## Leap-4 continued: Sieve (2026-12-18)
+
+`src/sieve.rs`: RFC 5228 parser/validator/local evaluator
+(core + fileinto/reject/imap4flags/copy/vacation/body;
+`:contains`/`:is`/`:matches`, allof/anyof/not, implicit-keep
+semantics), generation from local rules with an explicit
+unmappable list (unread/flagged/label/date/attachment-presence
+have no generated server equivalent), and RFC 5804 ManageSieve
+framing (capabilities, PUTSCRIPT/CHECKSCRIPT literals, SASL
+PLAIN, LISTSCRIPTS/response parsing). Honest limits: no
+ManageSieve transport is wired and nothing has run against a
+real server (port 4190, STARTTLS, server execution owed);
+`:regex` is reported unsupported, never approximated; vacation
+is modelled/reported only, this client sends no replies.

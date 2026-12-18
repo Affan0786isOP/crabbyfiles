@@ -120,11 +120,13 @@ pub mod celt;
 pub mod celt_synth;
 pub mod decoder;
 pub mod demo;
+pub mod dsp;
 pub mod flac;
 pub mod h264;
 pub mod h264_recon;
 pub mod i18n;
 pub mod library;
+pub mod lyrics;
 pub mod matroska;
 pub mod mp3;
 pub mod mp3_l3_tables;
@@ -137,6 +139,7 @@ pub mod persist;
 pub mod player;
 pub mod playlist;
 pub mod resample;
+pub mod settings;
 pub mod silk;
 pub mod smart;
 pub mod subtitles;
@@ -194,6 +197,10 @@ pub use celt::{
 };
 pub use celt_synth::CeltDecoder;
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
+pub use dsp::{
+    crossfade_gains, crossfade_mix, normalize_gain, sleep_fade_gain, varispeed, Equalizer,
+    EQ_BANDS_HZ,
+};
 pub use h264::{
     parse_annex_b_access_units, parse_avcc, parse_cabac_b_slice, parse_cabac_i_slice,
     parse_cabac_p_slice, parse_cavlc_i_slice, parse_cavlc_slice, parse_nal_header, parse_pps,
@@ -208,6 +215,7 @@ pub use h264_recon::{
     IntraNeighbours, ReconFrame, ReconMb,
 };
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
+pub use lyrics::{load_sidecar as load_sidecar_lyrics, parse_lrc, LyricLine, Lyrics};
 pub use matroska::{
     codec_label as matroska_codec_label, embedded_subtitle_codec_supported, extract_subtitle_cues,
     looks_like_ebml, parse_matroska, Chapter, DocType, MatroskaError, MatroskaInfo,
@@ -237,6 +245,7 @@ pub use persist::{
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};
 pub use resample::Resampler;
+pub use settings::{EqPreset, MediaSettings, NormalizeMode, OutputSink};
 pub use silk::{
     interpolate_lsf_q15, lpc_synthesize, lsf_to_lpc_q12, parse_silk_frame,
     reconstruct_excitation_q23, reconstruct_lsf_q15, silk_config, silk_lsf_halves,

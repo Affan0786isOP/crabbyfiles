@@ -7,6 +7,6 @@ Comment=Restore points and recovery options
 Exec=crabby-recovery
 Icon=crabby-recovery
 Terminal=false
-Categories=System;
+Categories=System;Utility;
 Keywords=crabby;recovery;restore;points;reset;repair;boot;rescue;
 StartupNotify=true

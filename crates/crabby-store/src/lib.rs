@@ -101,6 +101,12 @@ pub use deps::{
 pub mod delta;
 pub mod library;
 pub mod remote;
+pub mod schedule;
+pub use schedule::{
+    backoff_secs, AutoUpdateMode, AutoUpdatePolicy, DeferReason, DeviceConditions,
+    MaintenanceWindow, PendingUpdate, QueuePlan, UpdateAction, UpdateDecision, BASE_BACKOFF_SECS,
+    MAX_BACKOFF_SECS, MAX_PENDING_UPDATES, MAX_WINDOWS,
+};
 pub mod state;
 pub use channels::{
     assess_channel_switch, evaluate_offer, evaluate_offers, plan_rollback, rollout_bucket, Channel,

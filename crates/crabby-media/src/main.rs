@@ -49,14 +49,14 @@
 //!   CRABBY_MEDIA_RENDER_DELAY_MS=n      let playback advance first
 //!   CRABBY_MEDIA_SEEK_SECS=n            seek before headless render
 //!   CRABBY_MEDIA_THEME=light|dark|glass
-//!   CRABBY_MEDIA_VIEW=library|songs|videos|albums|artists|playlists|recent|smart
+//!   CRABBY_MEDIA_VIEW=library|songs|videos|albums|artists|playlists|recent|smart|settings
 //!   CRABBY_UI_SCALE=<pct> (shared suite density override) also
 //!   scales the headless framebuffer: 125% renders 1600x1000 and
 //!   150% renders 1920x1200 physical pixels for the same
 //!   1280x800 logical window (issue #11 display-scale QA). Layout
 //!   geometry grows sub-linearly (sqrt of scale) while text grows
 //!   linearly, so labels keep fitting at 125%/150%.
-//!   CRABBY_MEDIA_RENDER_STATE=search-no-matches|queue-shuffle|recent|keyboard
+//!   CRABBY_MEDIA_RENDER_STATE=search-no-matches|queue-shuffle|recent|keyboard|settings
 //!     (screenshot states; unknown names are inert)
 
 use std::cell::RefCell;
@@ -71,6 +71,7 @@ use crabby_media::analysis::{
 use crabby_media::demo::demo_library;
 use crabby_media::i18n::Locale;
 use crabby_media::persist;
+use crabby_media::settings::{EqPreset, NormalizeMode};
 use crabby_media::smart::{
     presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats,
 };
@@ -196,6 +197,7 @@ enum View {
     Playlists,
     Recent,
     Smart,
+    Settings,
 }
 
 impl View {
@@ -209,6 +211,7 @@ impl View {
             View::Playlists => "playlists",
             View::Recent => "recent",
             View::Smart => "smart",
+            View::Settings => "settings",
         })
     }
 }
@@ -235,6 +238,7 @@ struct App {
     /// First visible row index (wheel / PageUp / PageDown).
     scroll: usize,
     playlist_selected: usize,
+    settings_selected: usize,
     search_focus: bool,
     /// Local session state file (real folders only).
     state_path: Option<PathBuf>,
@@ -308,6 +312,7 @@ impl App {
             status,
             scroll: 0,
             playlist_selected: 0,
+            settings_selected: 0,
             search_focus: false,
             state_path: if demo { None } else { state_path },
             state_load_failed: false,
@@ -594,7 +599,129 @@ impl App {
         self.spec_label = label;
     }
 
+    /// Settings rows: (i18n key, value label). Order is the
+    /// keyboard/click order; `adjust_setting` uses same index.
+    fn settings_rows(&self) -> Vec<(&'static str, String)> {
+        let s = &self.player.settings;
+        let on_off = |b: bool| self.locale.tr(if b { "on" } else { "off" }).to_string();
+        vec![
+            ("set_speed", format!("{:.2}x", s.playback_speed)),
+            (
+                "set_crossfade",
+                if s.crossfade_secs <= 0.0 {
+                    on_off(false)
+                } else {
+                    format!("{:.0}s", s.crossfade_secs)
+                },
+            ),
+            ("set_gapless", on_off(s.gapless)),
+            ("set_normalize", s.normalize.id().to_string()),
+            (
+                "set_eq",
+                format!("{} {:?}", s.eq_preset.id(), s.eq_gains_db.map(|g| g as i32)),
+            ),
+            (
+                "set_sleep",
+                if s.sleep_timer_mins == 0 {
+                    on_off(false)
+                } else {
+                    format!("{} min", s.sleep_timer_mins)
+                },
+            ),
+            (
+                "set_sub_lang",
+                if s.subtitle_lang.is_empty() {
+                    "-".into()
+                } else {
+                    s.subtitle_lang.clone()
+                },
+            ),
+            ("set_sub_scale", format!("{}%", s.subtitle_scale_pct)),
+            ("set_resume", on_off(s.resume_on_launch)),
+            ("set_autoplay", on_off(s.autoplay_on_launch)),
+            ("set_sink", s.output_sink.id().to_string()),
+            ("set_seek_step", format!("{:.0}s", s.seek_step_secs)),
+        ]
+    }
+
+    /// Adjust settings row `i` by `dir` (+1/-1); applies to the
+    /// player immediately and marks session state dirty.
+    fn adjust_setting(&mut self, i: usize, dir: i32) {
+        let mut s = self.player.settings.clone();
+        match i {
+            0 => s.playback_speed = ((s.playback_speed + dir as f32 * 0.25) * 4.0).round() / 4.0,
+            1 => s.crossfade_secs += dir as f32,
+            2 => s.gapless = !s.gapless,
+            3 => {
+                s.normalize = if dir >= 0 {
+                    s.normalize.cycle()
+                } else {
+                    match s.normalize {
+                        NormalizeMode::Off => NormalizeMode::Album,
+                        NormalizeMode::Album => NormalizeMode::Track,
+                        NormalizeMode::Track => NormalizeMode::Off,
+                    }
+                };
+            }
+            4 => {
+                let p = if dir >= 0 {
+                    s.eq_preset.cycle()
+                } else {
+                    EqPreset::ALL[(EqPreset::ALL
+                        .iter()
+                        .position(|x| *x == s.eq_preset)
+                        .unwrap_or(0)
+                        + EqPreset::ALL.len()
+                        - 1)
+                        % EqPreset::ALL.len()]
+                };
+                s.set_eq_preset(p);
+            }
+            5 => {
+                const STEPS: [u32; 7] = [0, 5, 10, 15, 30, 45, 60];
+                let pos = STEPS
+                    .iter()
+                    .position(|x| *x == s.sleep_timer_mins)
+                    .unwrap_or(0) as i32;
+                s.sleep_timer_mins = STEPS[(pos + dir).clamp(0, STEPS.len() as i32 - 1) as usize];
+            }
+            6 => {
+                const LANGS: [&str; 6] = ["en", "fr", "de", "es", "ja", ""];
+                let pos = LANGS
+                    .iter()
+                    .position(|x| *x == s.subtitle_lang)
+                    .unwrap_or(0) as i32;
+                s.subtitle_lang = LANGS[(pos + dir).rem_euclid(LANGS.len() as i32) as usize].into();
+            }
+            7 => {
+                s.subtitle_scale_pct =
+                    (s.subtitle_scale_pct as i32 + dir * 10).clamp(50, 200) as u16
+            }
+            8 => s.resume_on_launch = !s.resume_on_launch,
+            9 => s.autoplay_on_launch = !s.autoplay_on_launch,
+            10 => s.output_sink = s.output_sink.cycle(),
+            11 => s.seek_step_secs += dir as f32 * 5.0,
+            _ => return,
+        }
+        let label = self
+            .settings_rows()
+            .get(i)
+            .map(|(k, _)| *k)
+            .unwrap_or("settings");
+        self.player.apply_settings(&self.library, s);
+        let value = self
+            .settings_rows()
+            .get(i)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        self.status = format!("{}: {value}", self.locale.tr(label));
+        self.mark_state_dirty();
+    }
+
     fn visible(&self) -> Vec<Track> {
+        if self.view == View::Settings {
+            return Vec::new();
+        }
         let base: Vec<Track> = match self.view {
             View::Smart => self
                 .smart_ids()
@@ -1393,7 +1520,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
         Color::WHITE.with_alpha(140),
     );
     let lib = &app.library;
-    let nav: [(View, &str, usize); 8] = [
+    let nav: [(View, &str, usize); 9] = [
         (View::Library, View::Library.title_in(app.locale), lib.len()),
         (
             View::Songs,
@@ -1430,6 +1557,11 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
             View::Smart.title_in(app.locale),
             app.smart.len(),
         ),
+        (
+            View::Settings,
+            View::Settings.title_in(app.locale),
+            app.settings_rows().len(),
+        ),
     ];
     for (i, (view, label, count)) in nav.iter().enumerate() {
         let r = nav_rect(i);
@@ -1452,6 +1584,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
             View::Playlists => icon_list(p, cx, cy, 11.0 * v, fg),
             View::Recent => icon_clock(p, cx, cy, 11.0 * v, fg),
             View::Smart => icon_shuffle(p, cx, cy, 11.0 * v, fg),
+            View::Settings => icon_list(p, cx, cy, 11.0 * v, fg),
         }
         text.draw(
             p,
@@ -1557,6 +1690,10 @@ fn draw_main(
     );
     if app.view == View::Smart {
         draw_smart(app, text, p, main, ink, muted, line_c, dark);
+        return;
+    }
+    if app.view == View::Settings {
+        draw_settings(app, text, p, main, ink, muted, line_c, dark);
         return;
     }
     let visible = app.visible();
@@ -2041,6 +2178,60 @@ fn spec_color(intensity: f32) -> Color {
         }
     }
     Color::rgb(0xff, 0xe8, 0xa3)
+}
+
+fn draw_settings(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    main: Rect,
+    ink: Color,
+    muted: Color,
+    line_c: Color,
+    dark: bool,
+) {
+    let v = layout_s();
+    let x = main.x() + 24.0 * v;
+    text.draw_fit(
+        p,
+        app.locale.tr("settings_hint"),
+        x,
+        main.y() + 66.0 * v,
+        13.0,
+        main.width() - 48.0 * v,
+        muted,
+    );
+    let rows = app.settings_rows();
+    let top = main.y() + 92.0 * v;
+    let rh = ((main.bottom() - top - 12.0 * v) / rows.len() as f32).min(row_h());
+    for (i, (key, value)) in rows.iter().enumerate() {
+        let r = Rect::new(
+            main.x() + 12.0 * v,
+            top + i as f32 * rh,
+            main.width() - 24.0 * v,
+            rh - 4.0,
+        );
+        let selected = i == app.settings_selected;
+        suite::list_row(p, r, &suite::palette(app.theme.kind), selected, false);
+        if selected {
+            p.border(r, 8.0, 2.0, CRAB);
+        }
+        text.draw(p, app.locale.tr(key), x, r.center().y + 5.0 * v, 13.5, ink);
+        text.draw_right(
+            p,
+            value,
+            r.right() - 16.0 * v,
+            r.center().y + 5.0 * v,
+            13.5,
+            if dark { Color::WHITE } else { NAVY },
+        );
+        p.line(
+            Point::new(x, r.bottom()),
+            Point::new(r.right() - 12.0 * v, r.bottom()),
+            1.0,
+            line_c,
+        );
+    }
 }
 
 fn draw_smart(
@@ -2826,6 +3017,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         View::Playlists,
         View::Recent,
         View::Smart,
+        View::Settings,
     ];
     if search_rect(w).contains(pt) {
         app.search_focus = true;
@@ -2838,6 +3030,22 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             app.scroll = 0;
             return;
         }
+    }
+    // Settings rows: click selects + adjusts forward
+    // (Right-click semantics via keyboard Left for reverse).
+    if app.view == View::Settings {
+        let main = main_rect(w, h);
+        let rows = app.settings_rows().len();
+        let top = main.y() + 92.0 * layout_s();
+        let rh = ((main.bottom() - top - 12.0 * layout_s()) / rows as f32).min(row_h());
+        if main.contains(pt) && y >= top {
+            let idx = ((y - top) / rh) as usize;
+            if idx < rows {
+                app.settings_selected = idx;
+                app.adjust_setting(idx, 1);
+            }
+        }
+        return;
     }
     // Action chips (not drawn in Smart view, which has cards).
     if app.view != View::Smart {
@@ -3412,12 +3620,34 @@ fn handle_key(app: &mut App, key: Key, primary: bool) {
             app.status = format!("Volume {}%", (v * 100.0).round() as i32);
             app.mark_state_dirty();
         }
+        Key::Left if !app.search_focus && app.view == View::Settings => {
+            let i = app.settings_selected;
+            app.adjust_setting(i, -1);
+        }
+        Key::Right if !app.search_focus && app.view == View::Settings => {
+            let i = app.settings_selected;
+            app.adjust_setting(i, 1);
+        }
+        Key::Enter if !app.search_focus && app.view == View::Settings => {
+            let i = app.settings_selected;
+            app.adjust_setting(i, 1);
+        }
+        Key::Down | Key::Up if !app.search_focus && app.view == View::Settings => {
+            let n = app.settings_rows().len();
+            app.settings_selected = if key == Key::Down {
+                (app.settings_selected + 1).min(n - 1)
+            } else {
+                app.settings_selected.saturating_sub(1)
+            };
+        }
         Key::Left if !app.search_focus => {
-            app.player.seek_by(&app.library, -10.0);
+            let step = f64::from(app.player.settings.seek_step_secs);
+            app.player.seek_by(&app.library, -step);
             app.mark_state_dirty();
         }
         Key::Right if !app.search_focus => {
-            app.player.seek_by(&app.library, 10.0);
+            let step = f64::from(app.player.settings.seek_step_secs);
+            app.player.seek_by(&app.library, step);
             app.mark_state_dirty();
         }
         Key::PageDown => {
@@ -3523,6 +3753,25 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
             app.status = "Keyboard: Down selects, - volume, S shuffle.".into();
             true
         }
+        Some("settings") => {
+            app.view = View::Settings;
+            app.query.clear();
+            app.search_focus = false;
+            // Drive real adjustments through the key handler.
+            app.settings_selected = 0;
+            handle_key(app, Key::Right, false);
+            handle_key(app, Key::Down, false);
+            handle_key(app, Key::Right, false);
+            handle_key(app, Key::Right, false);
+            handle_key(app, Key::Down, false);
+            handle_key(app, Key::Down, false);
+            handle_key(app, Key::Right, false);
+            handle_key(app, Key::Down, false);
+            handle_key(app, Key::Right, false);
+            app.settings_selected = 4;
+            app.status = "Settings apply and save immediately.".into();
+            true
+        }
         Some("locale-fr") => {
             app.locale = Locale::Fr;
             app.view = View::Library;
@@ -3580,6 +3829,7 @@ fn main() {
         Ok("playlists") => View::Playlists,
         Ok("recent") => View::Recent,
         Ok("smart") => View::Smart,
+        Ok("settings") => View::Settings,
         _ => View::Library,
     };
     let kind = match std::env::var("CRABBY_MEDIA_THEME").as_deref() {
@@ -3791,6 +4041,15 @@ mod tests {
         assert_eq!(app.player.repeat, RepeatMode::One);
         assert!(!app.player.up_next(5).is_empty());
         assert!(app.player.current_id().is_some());
+
+        // Settings: real key-driven adjustments applied.
+        let mut app = demo_app();
+        assert!(apply_render_state(&mut app, Some("settings")));
+        assert_eq!(app.view, View::Settings);
+        assert_eq!(app.player.settings.playback_speed, 1.25);
+        assert_eq!(app.player.settings.crossfade_secs, 2.0);
+        assert_eq!(app.settings_rows().len(), 12);
+        assert!(app.visible().is_empty());
 
         // Recently played: playing tracks populates the view.
         let mut app = demo_app();

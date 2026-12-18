@@ -276,7 +276,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         ) | (
             "backup",
             "list_jobs" | "list_snapshots" | "history" | "verify" | "plan_restore"
-        ) | ("media", "search" | "player_info" | "queue")
+        ) | ("media", "search" | "player_info" | "queue" | "settings")
     )
 }
 
@@ -506,7 +506,6 @@ impl SemanticApp for BrowserApp {
                 ),
                 destructive("remove_bookmark", &[("id", "integer", true)]),
                 verb("cancel_download", true, &[("id", "integer", true)]),
-                verb("retry_download", true, &[("id", "integer", true)]),
                 destructive("remove_history_entry", &[("url", "string", true)]),
                 destructive(
                     "clear_data",
@@ -840,17 +839,6 @@ impl SemanticApp for BrowserApp {
                 ok_mutated(
                     Json::obj(vec![]),
                     "a cancelled download cannot be resumed by agents",
-                )
-            }
-            "retry_download" => {
-                let id = arg_u64(args, "id")?;
-                let plan = self
-                    .api
-                    .retry_download(id, confirmed, now)
-                    .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![("id", Json::Num(id as f64)), ("plan", Json::s(plan))]),
-                    "cancel the download to undo the queued retry",
                 )
             }
             "remove_history_entry" => {
@@ -3623,6 +3611,26 @@ impl SemanticApp for MediaApp {
                 destructive("clear_playlist", &[("name", "string", true)]),
                 destructive("remove_from_library", &[("id", "integer", true)]),
                 destructive("scan", &[("roots", "array", true)]),
+                verb("settings", false, &[]),
+                verb(
+                    "set_setting",
+                    true,
+                    &[("key", "string", true), ("value", "string", true)],
+                ),
+                verb(
+                    "ab_loop",
+                    true,
+                    &[("a_secs", "number", false), ("b_secs", "number", false)],
+                ),
+                verb(
+                    "bookmark",
+                    true,
+                    &[
+                        ("id", "integer", true),
+                        ("position_secs", "number", true),
+                        ("label", "string", false),
+                    ],
+                ),
             ],
             vec![],
         )
@@ -3887,6 +3895,69 @@ impl SemanticApp for MediaApp {
                         ("truncated", Json::Bool(report.truncated)),
                     ]),
                     "scan only adds catalog entries",
+                )
+            }
+            "settings" => {
+                let pairs = self.api.settings().map_err(classify)?;
+                ok_read(Json::obj(
+                    pairs.iter().map(|(k, v)| (*k, Json::s(v))).collect(),
+                ))
+            }
+            "set_setting" => {
+                self.api
+                    .set_setting(arg_str(args, "key")?, arg_str(args, "value")?, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![]),
+                    "setting applied; set_setting back to undo",
+                )
+            }
+            "ab_loop" => {
+                let set = self
+                    .api
+                    .set_ab_loop(
+                        args.get("a_secs").and_then(Json::as_f64),
+                        args.get("b_secs").and_then(Json::as_f64),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("ab_loop_set", Json::Bool(set))]),
+                    "call ab_loop with no a/b to clear",
+                )
+            }
+            "bookmark" => {
+                let pos = args
+                    .get("position_secs")
+                    .and_then(Json::as_f64)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "missing number argument \"position_secs\"".into(),
+                    })?;
+                let all = self
+                    .api
+                    .add_bookmark(
+                        arg_u64(args, "id")?,
+                        pos,
+                        opt_str(args, "label").unwrap_or(""),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![(
+                        "bookmarks",
+                        Json::Arr(
+                            all.iter()
+                                .map(|(id, pos, label)| {
+                                    Json::obj(vec![
+                                        ("id", Json::Num(*id as f64)),
+                                        ("position_secs", Json::Num(*pos)),
+                                        ("label", Json::s(label)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    )]),
+                    "bookmarks are additive",
                 )
             }
             other => Err(BusError::UnknownAction {
