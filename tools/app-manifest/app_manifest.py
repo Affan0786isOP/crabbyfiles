@@ -30,6 +30,41 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 APPS_DIR = ROOT / "apps"
 
+# Manifests, crate Cargo.toml files, generated JSON, and the README
+# table are all small text; anything larger is not a manifest.
+MAX_READ_BYTES = 1024 * 1024
+
+
+def read_bounded_bytes(path, limit=MAX_READ_BYTES):
+    """Read a regular file, refusing fifos/devices and oversize.
+
+    O_NONBLOCK so a fifo swapped in after any stat cannot block the
+    open; the fstat re-check proves regular-file-ness on the opened
+    descriptor, and reading limit+1 bytes proves oversize without
+    trusting metadata. Symlinks to regular files still follow, as
+    before. Raises OSError/ValueError with a clean message.
+    """
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path}: not a regular file")
+        chunks, total = [], 0
+        while total <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            raise ValueError(f"{path}: exceeds {limit} bytes")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_bounded_text(path, limit=MAX_READ_BYTES):
+    return read_bounded_bytes(path, limit).decode("utf-8")
+
 CATEGORIES = {
     "file-manager", "web-browser", "email", "document-viewer", "archiver",
     "terminal", "graphics", "notes", "media-player", "office-suite",
@@ -83,9 +118,9 @@ def load_manifests():
     manifests, errors = {}, []
     for path in sorted(APPS_DIR.glob("*/app.toml")):
         try:
-            with open(path, "rb") as fh:
-                manifests[path.parent.name] = (path, tomllib.load(fh))
-        except (OSError, tomllib.TOMLDecodeError) as exc:
+            manifests[path.parent.name] = (
+                path, tomllib.loads(read_bounded_text(path)))
+        except (OSError, ValueError) as exc:
             errors.append(f"apps/{path.parent.name}/app.toml: cannot parse: {exc}")
     return manifests, errors
 
@@ -96,9 +131,9 @@ def crate_field(crate_path, field):
     if not cargo.is_file():
         return None
     try:
-        with open(cargo, "rb") as fh:
-            return tomllib.load(fh).get("package", {}).get(field)
-    except (OSError, tomllib.TOMLDecodeError):
+        return tomllib.loads(
+            read_bounded_text(cargo)).get("package", {}).get(field)
+    except (OSError, ValueError):
         return None
 
 
@@ -428,7 +463,14 @@ def check_generated(manifests):
             if not committed.is_file():
                 errors.append(f"apps/{slug}/generated/{filename}: missing "
                               "(generated pair must be committed together)")
-            elif committed.read_text() != expected:
+                continue
+            try:
+                actual = read_bounded_text(committed)
+            except (OSError, ValueError) as exc:
+                errors.append(f"apps/{slug}/generated/{filename}: "
+                              f"cannot read: {exc}")
+                continue
+            if actual != expected:
                 errors.append(f"apps/{slug}/generated/{filename}: drifted from "
                               f"apps/{slug}/app.toml; regenerate, never hand-edit")
     return errors
@@ -457,8 +499,8 @@ def check_readme_table(manifests, readme_text=None):
     """
     if readme_text is None:
         try:
-            readme_text = (ROOT / "README.md").read_text()
-        except OSError as exc:
+            readme_text = read_bounded_text(ROOT / "README.md")
+        except (OSError, ValueError) as exc:
             return [f"README.md: cannot read: {exc}"]
     rows = {}
     errors = []

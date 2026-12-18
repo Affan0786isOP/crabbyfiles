@@ -37,7 +37,9 @@ Usage: python3 tools/check-i18n-parity.py [--strict] [--verbose]
 Run from anywhere; paths resolve relative to this file's repo root.
 """
 
+import os
 import re
+import stat
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -51,6 +53,37 @@ EXTRA_FILE = ROOT / "crates/app/src/i18n_extra.rs"
 APP_SRC = ROOT / "crates/app/src"
 LANGS = ["en", "es", "fr", "de", "ru", "ja", "ar"]
 EXTRA_LANGS = ["hi", "pt", "zh", "ko", "it"]
+
+# Catalogs and app sources are a few hundred KiB each; anything
+# larger is not a catalog. Bounded reads keep a fifo or huge file
+# planted in the tree from hanging or ballooning the checker.
+MAX_READ_BYTES = 8 * 1024 * 1024
+
+
+def read_bounded_text(path, limit=MAX_READ_BYTES):
+    """Read a regular UTF-8 file, refusing fifos/devices/oversize.
+
+    O_NONBLOCK so a fifo swapped in after any stat cannot block the
+    open; the fstat re-check proves regular-file-ness on the opened
+    descriptor, and reading limit+1 bytes proves oversize without
+    trusting metadata. Raises OSError/ValueError, cleanly.
+    """
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path}: not a regular file")
+        chunks, total = [], 0
+        while total <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            raise ValueError(f"{path}: exceeds {limit} bytes")
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
 
 # Categories foundation::i18n::plural_category can actually return per
 # shipped language. (CLDR also gives fr a "many" for exact millions;
@@ -200,7 +233,7 @@ def script_of(lang, cell):
     return any(lo <= ord(c) <= hi for c in cell for lo, hi in ranges)
 
 
-def main():
+def run():
     args = sys.argv[1:]
     if (any(a not in ("--strict", "--verbose") for a in args)
             or len(set(args)) != len(args)):
@@ -213,7 +246,7 @@ def main():
 
     rows = {}  # key -> cells
     for path in CATALOG_FILES:
-        text = path.read_text(encoding="utf-8")
+        text = read_bounded_text(path)
         for key, cells in parse_catalog_rows(text):
             if key in rows:
                 errors.append(f"duplicate key {key} ({path.name})")
@@ -259,7 +292,7 @@ def main():
 
     # ---- partial catalogs (i18n_extra.rs) ----
     extra_rows = {}
-    extra_text = EXTRA_FILE.read_text(encoding="utf-8")
+    extra_text = read_bounded_text(EXTRA_FILE)
     for key, cells in parse_catalog_rows(extra_text):
         if key in extra_rows:
             errors.append(f"duplicate extra key {key} ({EXTRA_FILE.name})")
@@ -302,7 +335,7 @@ def main():
 
     # ---- plurals ----
     plural_keys = {}
-    text = CATALOG_FILES[0].read_text(encoding="utf-8")
+    text = read_bounded_text(CATALOG_FILES[0])
     for key, per_lang in parse_plurals(text):
         plural_keys[key] = per_lang
         if len(per_lang) != len(LANGS):
@@ -384,7 +417,7 @@ def main():
     referenced = set()
     haystack = ""
     for path in sorted(APP_SRC.glob("*.rs")):
-        src = path.read_text(encoding="utf-8")
+        src = read_bounded_text(path)
         if path == CATALOG_FILES[0]:
             src = src[src.index("fn catalog()") :]  # code + tests, not rows
         elif path in CATALOG_FILES:
@@ -397,7 +430,7 @@ def main():
         r'\b(?:i18n::)?(t|tf|tn)\(\s*"([a-z][a-z0-9_.]*)"', re.S
     )
     for path in sorted(APP_SRC.glob("*.rs")):
-        src = path.read_text(encoding="utf-8")
+        src = read_bounded_text(path)
         # Call-site checks everywhere except catalog definitions in
         # i18n_dialogs.rs (no calls there) -- i18n.rs kind/place_label
         # use bare t("...") and are real call sites.
@@ -507,6 +540,14 @@ def main():
         + (" [strict]" if strict else "")
     )
     return 1 if errors or (strict and warnings) else 0
+
+
+def main():
+    try:
+        return run()
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: cannot read catalog/source: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
