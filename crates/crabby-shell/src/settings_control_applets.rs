@@ -294,8 +294,8 @@ pub const APPLETS: &[Applet] = &[
         ],
         description: "Performance, environment variables, startup and recovery",
         windows_ref: "sysdm.cpl (Advanced)",
-        status: NotImplemented,
-        mapping: gap("environment variables are shell config files today; no editor model yet"),
+        status: ModelOnly,
+        mapping: page("advanced", "environment-variables"),
         admin: true,
     },
     Applet {
@@ -464,8 +464,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["scheduled tasks", "cron", "run at logon", "trigger"],
         description: "Schedule programs to run on a trigger",
         windows_ref: "taskschd.msc",
-        status: NotImplemented,
-        mapping: gap("no scheduler model yet; startup apps are in Settings > Apps"),
+        status: ModelOnly,
+        mapping: page("scheduler", "tasks"),
         admin: true,
     },
     Applet {
@@ -535,8 +535,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["fix problems", "diagnostics", "troubleshooter"],
         description: "Guided fix-it diagnostics for common problems",
         windows_ref: "Troubleshooting (Control Panel)",
-        status: NotImplemented,
-        mapping: gap("no guided-diagnostics model yet"),
+        status: ModelOnly,
+        mapping: page("troubleshooting", "flows"),
         admin: false,
     },
     Applet {
@@ -557,8 +557,8 @@ pub const APPLETS: &[Applet] = &[
         keywords: &["defrag", "trim", "optimize", "ssd"],
         description: "Optimize and trim drives",
         windows_ref: "dfrgui.exe",
-        status: NotImplemented,
-        mapping: gap("no trim/defrag scheduling model; storage overview is in Settings > Storage"),
+        status: ModelOnly,
+        mapping: page("storage", "optimize"),
         admin: true,
     },
     // ---------------------------------------- Network and Internet
@@ -1106,6 +1106,7 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
 /// `settings_*.rs` model plus the shell's built-in categories).
 pub const ALLOWED_PAGES: &[&str] = &[
     "accessibility",
+    "advanced",
     "accounts",
     "apps",
     "control-panel",
@@ -1118,11 +1119,13 @@ pub const ALLOWED_PAGES: &[&str] = &[
     "notifications",
     "personalization",
     "privacy-security",
+    "scheduler",
     "search",
     "sound",
     "storage",
     "system-update",
     "time-language",
+    "troubleshooting",
 ];
 
 // --------------------------------------------------------------- registry

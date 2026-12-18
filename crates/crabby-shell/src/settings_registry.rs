@@ -21,10 +21,11 @@ use foundation::{Config, ConfigValue};
 use crate::settings::{self, Action, Category, Confirmation, Row, RowKind};
 use crate::{
     settings_accessibility, settings_accounts, settings_apps, settings_control_applets,
-    settings_devices, settings_display, settings_gaming, settings_input, settings_multitasking,
-    settings_network, settings_notifications, settings_personalization, settings_power,
-    settings_privacy_security, settings_search, settings_sound, settings_storage,
-    settings_system_update, settings_time_language,
+    settings_devices, settings_display, settings_env, settings_gaming, settings_input,
+    settings_multitasking, settings_network, settings_notifications, settings_optimize,
+    settings_personalization, settings_power, settings_privacy_security, settings_scheduler,
+    settings_search, settings_sound, settings_storage, settings_system_update,
+    settings_time_language, settings_troubleshoot,
 };
 
 /// One registered extension page.
@@ -152,6 +153,30 @@ pub const PAGES: &[Page] = &[
         title: "Input",
         category: Category::Accessibility,
         keywords: "mouse pointer touchpad keyboard pen touch speed scroll",
+    },
+    Page {
+        module: "advanced",
+        title: "Advanced System Settings",
+        category: Category::Update,
+        keywords: "environment variables performance startup recovery sysdm advanced",
+    },
+    Page {
+        module: "scheduler",
+        title: "Task Scheduler",
+        category: Category::Startup,
+        keywords: "scheduled tasks cron trigger logon boot timer automation",
+    },
+    Page {
+        module: "optimize",
+        title: "Optimize Drives",
+        category: Category::Storage,
+        keywords: "defrag trim ssd hdd fragmentation optimize drives dfrgui",
+    },
+    Page {
+        module: "troubleshooting",
+        title: "Troubleshooting",
+        category: Category::Update,
+        keywords: "troubleshooter diagnostics fix problems guided repair",
     },
 ];
 
@@ -635,6 +660,19 @@ fn native_rows(module: &str) -> Vec<Row> {
                 )
             })
             .collect(),
+        "advanced" => text_rows(module, &settings_env::EnvSettings::default().to_text()),
+        "scheduler" => text_rows(
+            module,
+            &settings_scheduler::SchedulerSettings::default().to_text(),
+        ),
+        "optimize" => text_rows(
+            module,
+            &settings_optimize::OptimizeSettings::default().to_text(),
+        ),
+        "troubleshooting" => text_rows(
+            module,
+            &settings_troubleshoot::TroubleshootSettings::default().to_text(),
+        ),
         _ => Vec::new(),
     }
 }
@@ -1386,7 +1424,7 @@ mod tests {
 
     #[test]
     fn every_page_renders_rows() {
-        assert_eq!(PAGES.len(), 19);
+        assert_eq!(PAGES.len(), 23);
         for page in PAGES {
             let rows = module_rows_with(page, &Config::new());
             assert!(!rows.is_empty(), "{} renders no rows", page.module);

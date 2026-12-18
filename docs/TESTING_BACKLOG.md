@@ -1319,6 +1319,16 @@ app, the testing still owed before the app can be called done.
       suite::packaged_desktop_files_match_registry
       (shell+search run: 599 + 99 tests, this 1 failure);
       fix the packaging registry drift and re-run
+- [ ] Complete-OS later settings models (env/scheduler/
+      optimize/troubleshoot, 2026-12-18): rendered page
+      Light/Dark/Glass for the four new core pages
+      (system.advanced, apps.scheduler,
+      system.optimize-drives, update.troubleshooting);
+      backend wiring proof (env apply to new processes,
+      scheduler host executor firing due tasks, trim/
+      defrag via privileged helper on real SSD/HDD,
+      troubleshooter probes + confirmed fix plans on a
+      real host) — pure-model unit evidence only so far
 
 ## Compat guest-agent binary (2026-12-18, glint)
 - [x] `crabby-guest-agent` session loop vs fixture host over

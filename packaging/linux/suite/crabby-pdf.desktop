@@ -8,6 +8,6 @@ Exec=crabby-pdf %F
 Icon=crabby-pdf
 Terminal=false
 Categories=Office;Viewer;
-MimeType=application/pdf;
 Keywords=crabby;pdf;document;reader;annotations;forms;print;
 StartupNotify=true
+MimeType=application/pdf;

@@ -8,6 +8,6 @@ Exec=crabby-image-viewer %F
 Icon=crabby-image-viewer
 Terminal=false
 Categories=Graphics;Viewer;Photography;
-MimeType=image/png;image/jpeg;image/gif;image/webp;image/bmp;image/svg+xml;
 Keywords=crabby;photos;pictures;images;gallery;exif;viewer;
 StartupNotify=true
+MimeType=image/png;image/jpeg;image/gif;image/webp;image/bmp;image/svg+xml;
