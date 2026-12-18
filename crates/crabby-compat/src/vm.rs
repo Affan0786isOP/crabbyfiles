@@ -89,6 +89,12 @@ pub struct SeamlessVmSpec {
     /// Request KVM acceleration; validation downgrades honestly
     /// when `/dev/kvm` is absent instead of failing the plan.
     pub want_kvm: bool,
+    /// Host Unix socket for the Crabby guest-agent virtio-serial
+    /// channel (`org.crabbyfiles.guest-agent.0`). `None` (the
+    /// default) plans no guest-agent port at all: the channel is
+    /// opt-in surface, and the guest-side agent binary is still
+    /// owed, so a spec must ask for it explicitly.
+    pub guest_agent_socket: Option<PathBuf>,
 }
 
 impl SeamlessVmSpec {
@@ -106,6 +112,7 @@ impl SeamlessVmSpec {
             drag_and_drop: true,
             network: NetworkMode::Nat,
             want_kvm: true,
+            guest_agent_socket: None,
         }
     }
 }
@@ -251,6 +258,43 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
     if spec.disk_path.to_string_lossy().contains([',', '\n', '\r']) {
         v.errors
             .push("disk image path must not contain commas or newlines (argv safety)".into());
+    }
+    if let Some(socket) = &spec.guest_agent_socket {
+        // Same rules as the standalone channel plan
+        // (virtio_serial.rs): the path lands in a QEMU chardev
+        // fragment and must fit sun_path.
+        let s = socket.to_string_lossy();
+        if !socket.is_absolute() {
+            v.errors
+                .push(format!("guest-agent socket path {s} must be absolute"));
+        }
+        if s.contains(',') || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            v.errors.push(format!(
+                "guest-agent socket path {s:?} contains a comma, whitespace, or \
+                 control character (argv safety)"
+            ));
+        }
+        if s.len() > 107 {
+            v.errors.push(format!(
+                "guest-agent socket path is {} bytes; sun_path allows at most 107",
+                s.len()
+            ));
+        }
+        // Path::file_name normalizes a trailing slash away
+        // ("/run/user/1000/" -> "1000"), so reject it explicitly:
+        // the socket path must name the file itself.
+        if socket.file_name().is_none() || s.ends_with('/') {
+            v.errors.push(format!(
+                "guest-agent socket path {s} must name a socket file, not a directory"
+            ));
+        }
+        if socket.exists() {
+            v.warnings.push(format!(
+                "a file already exists at the guest-agent socket path {s}; \
+                 QEMU creates the listening socket there, so remove a stale \
+                 socket before launch"
+            ));
+        }
     }
     let mut tags: Vec<&str> = Vec::new();
     for folder in &spec.shared_folders {
@@ -417,9 +461,14 @@ pub fn build_vm_plan(
     // (it is the VM's console window, not an integration channel).
     let vdagent_channel = spec.seamless_windows || spec.shared_clipboard || spec.drag_and_drop;
     let mut warnings = validation.warnings.clone();
-    if vdagent_channel {
+    if vdagent_channel || spec.guest_agent_socket.is_some() {
+        // One virtio-serial bus carries both ports; planning a
+        // second controller for the guest-agent port would be a
+        // needless extra PCI device.
         argv.push("-device".into());
         argv.push("virtio-serial-pci".into());
+    }
+    if vdagent_channel {
         argv.push("-chardev".into());
         argv.push("spicevmc,id=vdagent,name=vdagent".into());
         argv.push("-device".into());
@@ -437,6 +486,23 @@ pub fn build_vm_plan(
                     .into(),
             );
         }
+    }
+    if let Some(socket) = &spec.guest_agent_socket {
+        // server=on,wait=off: QEMU creates the listening socket;
+        // the host validator (`guest-agent serve`) connects as
+        // client, or the guest agent connects first — hello-first
+        // applies regardless of connect order. Unix socket only:
+        // a TCP chardev would expose the channel to the network.
+        argv.push("-chardev".into());
+        argv.push(format!(
+            "socket,id=crabby-agent,path={},server=on,wait=off",
+            socket.display()
+        ));
+        argv.push("-device".into());
+        argv.push(format!(
+            "virtserialport,chardev=crabby-agent,name={}",
+            crate::virtio_serial::GUEST_AGENT_PORT_NAME
+        ));
     }
     match spec.network {
         NetworkMode::Nat => {
@@ -531,6 +597,28 @@ pub fn build_vm_plan(
                 .into()
         },
     ];
+    if let Some(socket) = &spec.guest_agent_socket {
+        steps.push(format!(
+            "Guest-agent channel planned on {} ({}); start the host \
+             listener with: crabby-compat guest-agent serve {} — the \
+             guest-side agent binary is still owed, so no live session \
+             is claimed",
+            socket.display(),
+            crate::virtio_serial::GUEST_AGENT_PORT_NAME,
+            socket.display()
+        ));
+        steps.push(match spec.guest {
+            GuestOs::Linux => format!(
+                "In the Linux guest the port appears as \
+                 /dev/virtio-ports/{}",
+                crate::virtio_serial::GUEST_AGENT_PORT_NAME
+            ),
+            GuestOs::Windows => "In the Windows guest install the virtio-win \
+                 serial driver (vioser); the port appears as a COM device \
+                 whose friendly name carries the port name"
+                .into(),
+        });
+    }
     for folder in &spec.shared_folders {
         match folder.backend {
             SharedFolderBackend::NineP => steps.push(format!(
@@ -974,6 +1062,63 @@ mod tests {
         assert!(plan.argv.join(" ").contains("accel=tcg"));
         assert!(plan.warnings.iter().any(|w| w.contains("KVM")));
         assert!(plan.warnings.iter().any(|w| w.contains("QEMU")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_agent_socket_plans_channel_on_shared_bus() {
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        // Default: no guest-agent surface at all.
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        assert!(!plan.argv.join(" ").contains("crabby-agent"));
+        spec.guest_agent_socket = Some(PathBuf::from("/run/user/1000/crabby-agent.sock"));
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(
+            joined.contains(
+                "socket,id=crabby-agent,path=/run/user/1000/crabby-agent.sock,server=on,wait=off"
+            ),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("name=org.crabbyfiles.guest-agent.0"),
+            "{joined}"
+        );
+        // vdagent + guest-agent share one virtio-serial bus.
+        assert_eq!(joined.matches("virtio-serial-pci").count(), 1, "{joined}");
+        assert!(joined.contains("com.redhat.spice.0"), "{joined}");
+        assert!(plan.steps.iter().any(|s| s.contains("guest-agent serve")));
+        assert!(plan.steps.iter().any(|s| s.contains("still owed")));
+        // Channel survives all seamless toggles off (bus planned
+        // for the guest-agent port alone, no vdagent).
+        spec.seamless_windows = false;
+        spec.shared_clipboard = false;
+        spec.drag_and_drop = false;
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let joined = plan.argv.join(" ");
+        assert!(joined.contains("org.crabbyfiles.guest-agent.0"), "{joined}");
+        assert!(!joined.contains("com.redhat.spice.0"), "{joined}");
+        assert_eq!(joined.matches("virtio-serial-pci").count(), 1, "{joined}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_agent_socket_validation_refuses_hostile_paths() {
+        for bad in [
+            "relative/agent.sock",
+            "/run/user/1000/has space.sock",
+            "/run/user/1000/comma,sock",
+            "/run/user/1000/",
+        ] {
+            let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+            spec.guest_agent_socket = Some(PathBuf::from(bad));
+            let v = validate_vm_spec(&spec, &host());
+            assert!(!v.is_ok(), "{bad}: {v:?}");
+            assert!(build_vm_plan(&spec, &host(), "qemu").is_err(), "{bad}");
+        }
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        spec.guest_agent_socket = Some(PathBuf::from(format!("/{}.sock", "a".repeat(110))));
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
     }
 
     #[test]

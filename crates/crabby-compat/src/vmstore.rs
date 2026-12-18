@@ -137,8 +137,15 @@ impl VmRegistry {
     pub fn to_text(&self) -> String {
         let mut out = String::from("# crabby-compat VM registry v1\n");
         for vm in &self.vms {
+            // Optional 10th field: guest-agent socket, written
+            // only when set so socket-less registries keep the
+            // exact legacy 9-field shape.
+            let socket = match &vm.guest_agent_socket {
+                Some(p) => format!("\t{}", esc(&p.to_string_lossy())),
+                None => String::new(),
+            };
             out.push_str(&format!(
-                "vm\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}\t{}\n",
+                "vm\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}\t{}{socket}\n",
                 esc(&vm.name),
                 guest_word(vm.guest),
                 vm.vcpus,
@@ -208,7 +215,8 @@ impl VmRegistry {
 }
 
 fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
-    if fields.len() != 9 {
+    // 9 fields legacy; optional 10th is the guest-agent socket.
+    if fields.len() != 9 && fields.len() != 10 {
         return None;
     }
     let guest = match fields[2] {
@@ -240,6 +248,10 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         network,
         want_kvm: flag_at(3)?,
         disk_path: PathBuf::from(unesc(fields[8])),
+        guest_agent_socket: match fields.get(9) {
+            Some(raw) if !raw.is_empty() => Some(PathBuf::from(unesc(raw))),
+            _ => None,
+        },
     })
 }
 
@@ -400,6 +412,35 @@ mod tests {
         assert!(registry.remove("windows-apps").is_ok());
         assert!(registry.remove("windows-apps").is_err());
         assert_eq!(registry.vms.len(), 1);
+    }
+
+    #[test]
+    fn guest_agent_socket_round_trips_and_hostile_is_skipped() {
+        let mut registry = VmRegistry::new();
+        let mut with_socket = spec("agent-vm");
+        with_socket.guest_agent_socket = Some(PathBuf::from("/run/user/1000/crabby-agent.sock"));
+        registry.add(with_socket).unwrap();
+        registry.add(spec("plain-vm")).unwrap();
+        let text = registry.to_text();
+        // Socket-less VM keeps the legacy 9-field line shape.
+        assert!(text
+            .lines()
+            .any(|l| l.starts_with("vm\tplain-vm\t") && l.split('\t').count() == 9));
+        let (loaded, skipped) = VmRegistry::parse(&text);
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            loaded.get("agent-vm").unwrap().guest_agent_socket,
+            Some(PathBuf::from("/run/user/1000/crabby-agent.sock"))
+        );
+        assert_eq!(loaded.get("plain-vm").unwrap().guest_agent_socket, None);
+        // A hand-edited relative socket path is structurally
+        // invalid and the entry is skipped, never repaired.
+        let hostile = format!(
+            "{text}vm\tsneaky\twindows\t4\t8192\t64\tnat\t1111\t/vm/s.qcow2\trelative.sock\n"
+        );
+        let (loaded, skipped) = VmRegistry::parse(&hostile);
+        assert_eq!(loaded.vms.len(), 2);
+        assert_eq!(skipped, 1);
     }
 
     #[test]
