@@ -25,6 +25,11 @@ Guards the counts that silently stale between releases:
   point at the current crabbyfiles/crabbyfiles owner, their
   contact-link/doc targets exist, and issue-form field ids
   are unique (a stale pre-transfer owner link shipped once).
+- GitHub repo URLs in the public docs (README badge/clone/
+  releases links, CONTRIBUTING, SECURITY, CONTRIBUTORS, …)
+  use the current owner, blob/tree main targets exist, and
+  actions/workflows/<name> badge/link targets are real
+  workflow files.
 
 Read-only. Exit 1 with one line per drift.
 """
@@ -103,6 +108,7 @@ def check(root):
     problems.extend(version_problems(root, size, shots, crates, rows))
     problems.extend(doc_path_problems(root))
     problems.extend(github_template_problems(root))
+    problems.extend(github_url_problems(root))
     return problems
 
 
@@ -275,6 +281,48 @@ def github_template_problems(root):
     return problems
 
 
+# Same stale-owner risk in the public docs themselves: the
+# README CI badge, clone URL, and releases link, plus any
+# blob/tree deep link or workflow badge, must name the current
+# owner and a target that exists. Personal profile links
+# (github.com/<user> with no /crabbyfiles) are not repo URLs
+# and are left alone.
+_URL_DOCS = _DOCS + ("SECURITY.md", "CONTRIBUTORS.md")
+_TREE_RE = re.compile(
+    r"github\.com/crabbyfiles/crabbyfiles/(?:blob|tree)/main/"
+    r"([A-Za-z0-9_./-]+)"
+)
+_WORKFLOW_RE = re.compile(
+    r"github\.com/crabbyfiles/crabbyfiles/actions/workflows/"
+    r"([A-Za-z0-9_.-]+\.ya?ml)\b"
+)
+
+
+def github_url_problems(root):
+    problems = []
+    for rel in _URL_DOCS:
+        doc = root / rel
+        if not doc.exists():
+            problems.append(f"{rel} is missing")
+            continue
+        text = doc.read_text()
+        for owner in _REPO_URL_RE.findall(text):
+            if owner != "crabbyfiles":
+                problems.append(
+                    f"{rel} links to stale owner {owner}/crabbyfiles"
+                )
+        for target in _TREE_RE.findall(text):
+            target = target.rstrip(".,")
+            if not (root / target).exists():
+                problems.append(f"{rel} links to missing {target}")
+        for name in _WORKFLOW_RE.findall(text):
+            if not (root / ".github/workflows" / name).exists():
+                problems.append(
+                    f"{rel} links to missing workflow {name}"
+                )
+    return problems
+
+
 def self_test():
     # Wrong-count detection on synthetic text via check() pieces.
     assert re.findall(r"\*\*(\d+) typed actions\*\*", "**1 typed actions**") == ["1"]
@@ -334,6 +382,33 @@ def self_test():
             "Update docs/GONE.md\n"
         )
         problems = github_template_problems(root)
+        assert len(problems) == 3, problems
+        # GitHub doc-URL pin: current owner, existing blob
+        # target and workflow pass (personal profile links are
+        # not repo URLs); stale owner, missing blob target,
+        # and missing workflow each fail.
+        (root / "SECURITY.md").write_text("")
+        (root / "CONTRIBUTORS.md").write_text(
+            "[Roshan](https://github.com/roshan1595)\n"
+        )
+        workflows = root / ".github/workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "ci.yml").write_text("")
+        (root / "README.md").write_text(
+            "[![CI](https://github.com/crabbyfiles/crabbyfiles/"
+            "actions/workflows/ci.yml/badge.svg)](https://"
+            "github.com/crabbyfiles/crabbyfiles/actions/"
+            "workflows/ci.yml) [guide](https://github.com/"
+            "crabbyfiles/crabbyfiles/blob/main/docs/GUIDE.md)\n"
+        )
+        assert github_url_problems(root) == []
+        (root / "README.md").write_text(
+            "https://github.com/oldowner/crabbyfiles/releases "
+            "https://github.com/crabbyfiles/crabbyfiles/blob/"
+            "main/docs/GONE.md https://github.com/crabbyfiles/"
+            "crabbyfiles/actions/workflows/gone.yml\n"
+        )
+        problems = github_url_problems(root)
         assert len(problems) == 3, problems
         # Version/snapshot pin: matching claims pass, stale fail.
         (root / "crates/app").mkdir(parents=True)
