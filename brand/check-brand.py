@@ -201,10 +201,13 @@ def check(root):
 
 def main(argv):
     root = pathlib.Path(__file__).resolve().parent.parent
+    seen_root = False
     i = 0
     while i < len(argv):
-        if argv[i] == "--root" and i + 1 < len(argv):
+        if (argv[i] == "--root" and i + 1 < len(argv)
+                and not argv[i + 1].startswith("-") and not seen_root):
             root = pathlib.Path(argv[i + 1])
+            seen_root = True
             i += 2
         else:
             print(f"check-brand: unknown or incomplete argument "

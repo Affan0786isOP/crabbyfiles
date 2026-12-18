@@ -1421,6 +1421,33 @@ def test_smoke_scripts():
           f"(got {len(fixture)} problems)")
 
 
+def test_repeat_root():
+    # Every --root checker refuses a repeated --root (last-wins
+    # would silently check a different tree than the first flag
+    # named) and a flag-shaped --root value, both rc2 usage.
+    checkers = [
+        "android/check-android.py", "assets/check-icons.py",
+        "brand/check-brand.py", "examples/check-examples.py",
+        "packaging/aur/check-aur.py",
+        "packaging/check-dependencies.py",
+        "packaging/check-suite-catalog.py",
+        "packaging/check-workspace.py",
+        "packaging/macos/check-macos.py",
+        "packaging/nix/check-nix.py",
+        "packaging/windows/winget/check-winget.py",
+        "packaging/windows/validate-iss.py",
+    ]
+    for rel in checkers:
+        for args, label in (
+                (["--root", ".", "--root", "."], "repeated --root"),
+                (["--root", "--bogus"], "flag-shaped --root value")):
+            r = run(["python3", str(ROOT / rel), *args])
+            check(r.returncode == 2 and "Traceback" not in r.stderr,
+                  f"{rel} refuses {label} rc2 "
+                  f"(got {r.returncode})")
+    r = run(["python3", str(ROOT / "packaging/windows/validate-iss.py"),
+             "--iss", "a", "--iss", "b"])
+    check(r.returncode == 2, "validate-iss refuses repeated --iss rc2")
 def test_app_manifest_args():
     # Exact argv shapes: extra/unknown args refuse rc2 before any
     # manifest load, and `generate <slug> extra` writes nothing.
@@ -1526,6 +1553,7 @@ def main():
         test_gitignore_secrets()
         test_gitattributes(tmp)
         test_smoke_scripts()
+        test_repeat_root()
         test_app_manifest_args()
         test_render_tools_strict()
         test_linux(rows, tmp)

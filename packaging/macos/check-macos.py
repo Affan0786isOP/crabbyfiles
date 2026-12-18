@@ -52,6 +52,8 @@ def load_plist(path):
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--root", default=None)
+    if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
+        parser.error("--root given more than once")
     args = parser.parse_args()
     root = (pathlib.Path(args.root) if args.root
             else pathlib.Path(__file__).resolve().parent.parent.parent)

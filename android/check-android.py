@@ -70,6 +70,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--root", default=str(ROOT),
                     help="repo root to check (fixture testing)")
+    if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
+        ap.error("--root given more than once")
     ROOT = Path(ap.parse_args().root)
     APP = ROOT / "android/app/src/main/java/com/crabbyfiles/app"
     nearby = read(ROOT / "crates/core/src/nearby.rs")

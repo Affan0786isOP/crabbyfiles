@@ -556,6 +556,10 @@ def main():
     parser.add_argument("--require-binaries", action="store_true",
                         help="also require every target/release "
                              "build output to exist and be non-empty")
+    if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
+        parser.error("--root given more than once")
+    if sum(a == "--iss" or a.startswith("--iss=") for a in sys.argv[1:]) > 1:
+        parser.error("--iss given more than once")
     args = parser.parse_args()
     root = args.root or pathlib.Path(__file__).resolve().parents[2]
     iss = args.iss or root / "packaging/windows/crabbyfiles.iss"
