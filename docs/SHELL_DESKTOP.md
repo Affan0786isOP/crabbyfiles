@@ -57,3 +57,25 @@ Screenshot QA env: `CRABBY_SHELL_VIEW=desktop|calendar`,
 `CRABBY_SHELL_MENU=desktop|entry|taskbar|clock`,
 `CRABBY_SHELL_SELECT=file`, `CRABBY_SHELL_HOVER=x,y`,
 `CRABBY_SHELL_RENDER=/path/out.ppm`.
+
+## Taskbar progress + desktop icon layout models (2026-12-18)
+
+- `crates/crabby-shell/src/taskbar_progress_model.rs`: per-window
+  progress reports (normal/paused/error/indeterminate), per-app
+  taskbar aggregation (Error > Paused > Normal > Indeterminate,
+  mean fraction of the winning state), smoothed-rate ETA offered
+  only when honestly computable, stale-report expiry (120s
+  determinate / 30s indeterminate), captions sanitized, a11y
+  labels and tooltips. Renderer wiring (button bar + thumbnail
+  overlay in Light/Dark/Glass) is owed; the model is complete
+  and unit-tested standalone.
+- `crates/crabby-shell/src/desktop_icon_layout.rs`: cell-based
+  icon layout with snap/auto-arrange/free modes, sort keys
+  (name/kind/modified/size), collision-free placement,
+  nearest-free drop, swap, rename cell carry-over, folder
+  reconcile without shuffling, resize/display-change remapping
+  with deterministic overflow (icons never lost), rubber-band
+  selection, keyboard navigation, and a tolerant versioned
+  persistence format that repairs collisions instead of
+  overlapping. Wiring into the desktop surface renderer and
+  persisted shell state is owed.
