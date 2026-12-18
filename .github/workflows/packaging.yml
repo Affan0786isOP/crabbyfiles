@@ -54,6 +54,10 @@ on:
       - "android/**"
       - "crates/core/src/nearby.rs"
       - "crates/crabby-nearby-jni/**"
+      - "examples/**"
+      - "docs/PLUGINS.md"
+      - "crates/ui/src/plugin.rs"
+      - "crates/ui/src/plugin_wasm.rs"
   pull_request:
     paths:
       - "packaging/**"
@@ -77,6 +81,10 @@ on:
       - "android/**"
       - "crates/core/src/nearby.rs"
       - "crates/crabby-nearby-jni/**"
+      - "examples/**"
+      - "docs/PLUGINS.md"
+      - "crates/ui/src/plugin.rs"
+      - "crates/ui/src/plugin_wasm.rs"
   workflow_dispatch:
     inputs:
       full_installer:
@@ -105,6 +113,8 @@ jobs:
         run: python3 packaging/aur/check-aur.py
       - name: Android companion lockstep (static, no SDK)
         run: python3 android/check-android.py
+      - name: Example plugin lockstep (static, no wasm build)
+        run: python3 examples/check-examples.py
       - name: Distro profile validates against the catalog
         run: sh packaging/distro/validate-distro.sh
       - name: Functional install/uninstall tests (temp prefix)

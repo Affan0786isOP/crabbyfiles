@@ -237,6 +237,30 @@ def test_checker(rows, tmp):
     proc = android_on_fixture()
     check(proc.returncode == 1 and "FRAME_ACK" in proc.stdout,
           "android lockstep check fails on drifted FRAME_ACK")
+    proc = run([sys.executable, "examples/check-examples.py"])
+    check(proc.returncode == 0,
+          f"example plugin lockstep check passes ({proc.stdout.strip()})")
+    examples_fixture = tmp / "examples-fixture"
+    shutil.copytree(ROOT / "examples", examples_fixture / "examples")
+    (examples_fixture / "crates/ui/src").mkdir(parents=True)
+    for name in ["plugin.rs", "plugin_wasm.rs"]:
+        shutil.copy(ROOT / "crates/ui/src" / name,
+                    examples_fixture / "crates/ui/src" / name)
+    (examples_fixture / "docs").mkdir()
+    shutil.copy(ROOT / "docs/PLUGINS.md", examples_fixture / "docs/PLUGINS.md")
+    def examples_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "examples/check-examples.py"),
+                    "--root", str(examples_fixture)])
+    check(examples_on_fixture().returncode == 0,
+          "example plugin lockstep check passes on unmutated fixture")
+    toml = examples_fixture / "examples/hello-plugin/plugin.toml"
+    toml.write_text(toml.read_text().replace(
+        'requires = ["fs.read", "ui.notify"]',
+        'requires = ["fs.write", "ui.notify"]'))
+    proc = examples_on_fixture()
+    check(proc.returncode == 1 and "not requested" in proc.stdout + proc.stderr,
+          "example plugin lockstep check fails on unrequested capability")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
 
@@ -657,7 +681,12 @@ def test_workflow_wiring():
                 # check-android.py pins the Android companion to
                 # nearby.rs + the JNI crate; all sides trigger.
                 "android/**", "crates/core/src/nearby.rs",
-                "crates/crabby-nearby-jni/**"]
+                "crates/crabby-nearby-jni/**",
+                # check-examples.py pins the example plugin to
+                # the host ABI; all sides trigger.
+                "examples/**", "docs/PLUGINS.md",
+                "crates/ui/src/plugin.rs",
+                "crates/ui/src/plugin_wasm.rs"]
     for path in required:
         check(f'"{path}"' in wf, f"packaging path filter covers {path}")
     check("validate-iss.py" in wf and
@@ -669,6 +698,8 @@ def test_workflow_wiring():
           "+ SHA256SUMS generator tests (not ISCC)")
     check("check-android.py" in wf,
           "packaging.yml Linux job runs android lockstep check")
+    check("check-examples.py" in wf,
+          "packaging.yml Linux job runs example plugin lockstep check")
     check("windows-installer:" in wf and "build-installer.ps1 -StubBinaries -SmokeTest" in wf,
           "packaging.yml runs ISCC stub compile + silent smoke on Windows")
     check("full_installer" in wf and "windows-installer-full:" in wf,
