@@ -270,6 +270,15 @@ pub(crate) fn address_history_path() -> PathBuf {
     data_dir().join("address-history.txt")
 }
 
+/// Open-with association store sidecar (core
+/// `AssociationStore` text form), next to the session file.
+pub(crate) fn associations_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CRABBY_ASSOCIATIONS_FILE") {
+        return PathBuf::from(path);
+    }
+    data_dir().join("associations.txt")
+}
+
 pub(crate) fn folder_views_path() -> PathBuf {
     if let Some(path) = std::env::var_os("CRABBY_FOLDER_VIEWS_FILE") {
         return PathBuf::from(path);

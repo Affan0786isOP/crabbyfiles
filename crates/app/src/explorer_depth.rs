@@ -1569,6 +1569,49 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             }
             app.tab().status.clear();
         }
+        "open-with" => {
+            // Chooser with a masquerade warning and ranked
+            // candidates, seeded directly (no filesystem or
+            // handler discovery in the render harness).
+            let ident = crabby_core::identify("invoice.pdf", Some(b"MZ\x90\x00\x03\x00"));
+            let candidate = |id: &str, name: &str, reason, score| crabby_core::RankedHandler {
+                handler: crabby_core::HandlerApp {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    exec: format!("{id} %f"),
+                    icon: None,
+                    mime_types: vec!["application/pdf".to_string()],
+                    terminal: false,
+                    try_exec: None,
+                    source: crabby_core::HandlerSource::DesktopFile,
+                    desktop_path: None,
+                },
+                reason,
+                score,
+            };
+            app.open_with_dlg = Some(crate::open_with_ui::OpenWithDlg {
+                path: root.join("invoice.pdf"),
+                name: "invoice.pdf".to_string(),
+                ident,
+                candidates: vec![
+                    candidate(
+                        "pdf-viewer",
+                        "PDF Viewer",
+                        crabby_core::HandlerRankReason::MimeAppsDefault,
+                        800,
+                    ),
+                    candidate(
+                        "doc-reader",
+                        "Document Reader",
+                        crabby_core::HandlerRankReason::DeclaredMimeType,
+                        200,
+                    ),
+                ],
+                selected: 0,
+                scroll: 0,
+                always: true,
+            });
+        }
         _ => return false,
     }
     let mut fb = Framebuffer::new(w as u32, h as u32);

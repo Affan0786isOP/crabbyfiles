@@ -112,6 +112,11 @@
 //!   validation/planning, edge auto-scroll, spring-loaded hover
 //! - [`shell_extensions`]: honest shell-extension support matrix
 //!   (outbound registration vs never-loaded native handlers)
+//! - [`open_with`]: file-type identification (registry + magic
+//!   sniffing + masquerade/double-extension warnings), handler
+//!   discovery (.desktop + mimeapps.list), user association
+//!   overrides/always-ask/recents sidecar, handler ranking,
+//!   Exec field-code launch plans (argv only), open decision
 
 pub mod agent;
 pub mod archive;
@@ -135,6 +140,7 @@ pub mod namecheck;
 pub mod nearby;
 pub mod net;
 pub mod ntfs_acl;
+pub mod open_with;
 pub mod opjournal;
 pub mod opqueue;
 pub mod ops;
@@ -461,12 +467,25 @@ pub use links::{
     MAX_REPAIR_CANDIDATES, MAX_SHORTCUT_BYTES, MAX_SHORTCUT_FIELD_CHARS,
 };
 
+pub use open_with::{
+    build_launch_plan, category_for_mime, desktop_handler_dirs, discover_handlers,
+    extensions_for_mime, file_url, identify, identify_name, identify_path, is_dangerous_extension,
+    is_executable_mime, is_macro_extension, load_mimeapps, mime_for_extension, mimeapps_dirs,
+    normalize_handler_id, parse_desktop_handler, parse_desktop_handler_localized, parse_mimeapps,
+    plan_open, rank_handlers, read_head, scan_desktop_handlers, sniff_bytes, sniff_zip_family,
+    type_info_for_extension, AskReason, AssociationOverride, AssociationStore, FileIdentification,
+    HandlerApp, HandlerRankReason, HandlerSource, IdentificationVerdict, LaunchError, LaunchPlan,
+    MimeApps, NameIdentification, OpenDecision, OpenWarning, RankedHandler, RecentHandler,
+    SniffedType, TypeCategory, TypeInfo, MAX_ASSOCIATIONS, MAX_HANDLERS, MAX_RECENT_PER_TYPE,
+    MAX_SNIFF_BYTES,
+};
+
 pub use path_input::{
     complete_from_names, complete_path_input, format_resolved_path, levenshtein_capped,
     natural_cmp, probe_resolved, resolve_path_input, AddressHistory, Breadcrumb,
     CompletionCandidate, CompletionCycle, CompletionOptions, CompletionResult, ExistingProbe,
-    HistoryEntry, InputKind, PathFlavor, PathInputError, PathIssue, PathIssueKind,
-    ResolveOptions, ResolvedPath, RootKind, TargetKind, UnknownEnvPolicy,
-    DEFAULT_HISTORY_CAP, DEFAULT_MAX_COMPLETIONS, MAX_COMPONENT_CHARS, MAX_PATH_INPUT_CHARS,
-    MAX_SUGGESTIONS, WINDOWS_MAX_PATH_CHARS,
+    HistoryEntry, InputKind, PathFlavor, PathInputError, PathIssue, PathIssueKind, ResolveOptions,
+    ResolvedPath, RootKind, TargetKind, UnknownEnvPolicy, DEFAULT_HISTORY_CAP,
+    DEFAULT_MAX_COMPLETIONS, MAX_COMPONENT_CHARS, MAX_PATH_INPUT_CHARS, MAX_SUGGESTIONS,
+    WINDOWS_MAX_PATH_CHARS,
 };
