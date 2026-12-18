@@ -16,7 +16,7 @@
 //! operator/content search when opted in (`file_search`,
 //! `--index`/`--index-cache`; synchronous at open), index
 //! maintenance executes through `index_executor::IndexHost`
-//! (inotify watcher on Linux, polling fallback elsewhere, + armed next-run timer, ticked by the
+//! (native watcher per platform - inotify/ReadDirectoryChangesW/FSEvents - polling fallback, + armed next-run timer, ticked by the
 //! overlay loop; `--index-maintain` one-shot), clipboard
 //! reads the real Crabby Clipboard store
 //! when one is supplied (`--clipboard-store`, loaded once
@@ -81,8 +81,9 @@ pub use overlay::{
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use providers::{
-    demo_providers, live_providers, live_providers_indexed, live_providers_indexed_with_clipboard,
-    live_providers_with_clipboard, ClipboardProvider, FilesProvider,
+    conversion_item, conversion_item_from_id, demo_providers, live_providers,
+    live_providers_indexed, live_providers_indexed_with_clipboard, live_providers_with_clipboard,
+    ClipboardProvider, FilesProvider, UnitConversionProvider,
 };
 pub use smart_folder::{
     evaluate_smart_folder, preset_smart_folders, smart_folder_from_text, smart_folder_to_text,

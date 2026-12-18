@@ -4445,6 +4445,9 @@ Usage:
   crabby-store --resolve-install --request <app-id> ...
                [--depends <app>:<dependency>[@<min-version>] ...]
                [--conflicts <app>:<other-app> ...]
+               [--range-depends <app>:<dependency>:<required|recommended|optional>:<range> ...]
+               [--opt-in <app-id> ...] [--no-recommended]
+               [--budget-bytes <n>]
                [--manifest-file <signed manifest> --pubkey <64 hex>]
                [--installed <app-id>=<version> ...]
                [--free-disk-bytes <n>]
@@ -4453,14 +4456,22 @@ Usage:
                signed depends/conflicts lines only from the
                signature-verified manifest (Leap-8),
                --depends/--conflicts may add or tighten but
-               never weaken signed relations; plan only,
-               exits nonzero when blocked)
+               never weaken signed relations; Leap-20 signed
+               ranged relations also apply: required ranges
+               pull/block, recommended included when clean
+               (skipped named), optional only with --opt-in,
+               --budget-bytes drops optional then
+               recommended; plan only, exits nonzero when
+               blocked)
   crabby-store --offline-bundle --request <app-id> ...
                --manifest-file <signed manifest> --pubkey <64 hex>
                [--depends <app>:<dependency>[@<min-version>] ...]
                [--conflicts <app>:<other-app> ...]
                [--installed <app-id>=<version> ...]
                [--purpose fresh|update] [--volume-bytes <n>]
+               [--range-depends <app>:<dependency>:<kind>:<range> ...]
+               [--opt-in <app-id> ...] [--no-recommended]
+               [--budget-bytes <n>]
                [--max-manifest-age-days <n>]
                [--target-free-bytes <n>] [--now <epoch>]
                [--present <app>:<version>:<bytes>:<sha256hex> ...]
@@ -4876,6 +4887,82 @@ fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
     Ok(rows)
 }
 
+/// Leap-20 `--range-depends app:dep:kind:range` specs plus
+/// the optional-inclusion policy flags shared by
+/// `--resolve-install` and `--offline-bundle`. The range is
+/// the rest of the spec (it may carry spaces/`||`, never a
+/// leading `:`); it is validated by parsing here so a typo
+/// fails before any planning.
+fn parse_ranged_specs(args: &[String]) -> Result<(Vec<RangedRelation>, OptionalPolicy), String> {
+    fn id_ok(id: &str) -> bool {
+        !id.is_empty() && id.chars().count() <= 128 && !id.chars().any(char::is_control)
+    }
+    let mut ranged: Vec<RangedRelation> = Vec::new();
+    let mut policy = OptionalPolicy::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--range-depends" => {
+                let spec = args
+                    .get(i + 1)
+                    .ok_or("--range-depends needs <app>:<dependency>:<kind>:<range>")?;
+                let mut parts = spec.splitn(4, ':');
+                let (app, dep, kind, range) = (
+                    parts.next().unwrap_or_default(),
+                    parts.next().unwrap_or_default(),
+                    parts.next().unwrap_or_default(),
+                    parts.next().unwrap_or_default(),
+                );
+                let kind = RelationKind::from_token(kind).ok_or_else(|| {
+                    format!(
+                        "bad kind in --range-depends {spec:?} (want required|recommended|optional)"
+                    )
+                })?;
+                if !id_ok(app) || !id_ok(dep) || VersionRange::parse(range).is_none() {
+                    return Err(format!(
+                        "bad --range-depends {spec:?} (want app:dependency:kind:range, e.g. app:lib:required:^1.0.0)"
+                    ));
+                }
+                ranged.push(RangedRelation {
+                    app_id: app.to_string(),
+                    dependency: dep.to_string(),
+                    kind,
+                    range: range.to_string(),
+                });
+                i += 1;
+            }
+            "--opt-in" => {
+                let id = args.get(i + 1).ok_or("--opt-in needs an app id")?;
+                if !id_ok(id) {
+                    return Err(format!("bad --opt-in app id {id:?}"));
+                }
+                policy.opt_in.insert(id.clone());
+                i += 1;
+            }
+            "--no-recommended" => policy.include_recommended = false,
+            "--budget-bytes" => {
+                let v = args.get(i + 1).ok_or("--budget-bytes needs a byte count")?;
+                policy.max_download_bytes = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("--budget-bytes needs a byte count, got {v:?}"))?,
+                );
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok((ranged, policy))
+}
+
+/// Skipped recommended/optional lines for a full plan.
+fn format_skipped(skipped: &[SkippedApp]) -> Vec<String> {
+    skipped
+        .iter()
+        .map(|s| format!("skipped: {} {} ({})", s.kind.label(), s.app_id, s.reason))
+        .collect()
+}
+
 /// Human lines for a `--resolve-install` plan.
 fn format_resolution_plan(plan: &ResolutionPlan, free_disk_bytes: Option<u64>) -> Vec<String> {
     let mut lines = Vec::new();
@@ -5006,6 +5093,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
             "--purpose",
             "--max-manifest-age-days",
             "--target-free-bytes",
+            "--budget-bytes",
         ] {
             if args.iter().filter(|a| *a == flag).count() > 1 {
                 return Err(format!("{flag} given more than once"));
@@ -5078,6 +5166,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
             cli_channel_gate(args, &manifest)?;
             let caller_relations = parse_relation_specs(args)?;
             let relations = merge_relations(&relations_from_manifest(&manifest), &caller_relations);
+            let (caller_ranged, optional_policy) = parse_ranged_specs(args)?;
+            let ranged =
+                merge_ranged_relations(&ranged_relations_from_manifest(&manifest), &caller_ranged);
             let parse_u64 = |flag: &str| -> Result<Option<u64>, String> {
                 match arg_value(args, flag) {
                     Some(v) => v
@@ -5110,13 +5201,15 @@ fn run_cli(args: &[String]) -> Option<i32> {
             };
             let generated_unix =
                 generated_at_epoch(&manifest.generated_at).and_then(|t| u64::try_from(t).ok());
-            let plan = plan_offline_bundle(
+            let plan = plan_offline_bundle_ranged(
                 &requested,
                 &relations,
+                &ranged,
                 &manifest.entries,
                 &installed_set(args)?,
                 generated_unix,
                 &policy,
+                &optional_policy,
                 now.max(0) as u64,
             )?;
             for line in format_offline_bundle(&plan) {
@@ -5198,6 +5291,18 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 );
             }
             let relations = merge_relations(&signed_relations, &caller_relations);
+            let (caller_ranged, optional_policy) = parse_ranged_specs(args)?;
+            let signed_ranged = manifest
+                .as_ref()
+                .map(ranged_relations_from_manifest)
+                .unwrap_or_default();
+            if !signed_ranged.is_empty() {
+                println!(
+                    "signed ranged relations from verified manifest: {}",
+                    signed_ranged.len()
+                );
+            }
+            let ranged = merge_ranged_relations(&signed_ranged, &caller_ranged);
             let offered: Vec<ManifestEntry> = manifest
                 .as_ref()
                 .map(|m| m.entries.clone())
@@ -5210,8 +5315,19 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 ),
                 None => None,
             };
-            let plan = resolve_install(&requested, &relations, &offered, &installed);
-            for line in format_resolution_plan(&plan, free_disk) {
+            let full = resolve_install_full(
+                &requested,
+                &relations,
+                &ranged,
+                &offered,
+                &installed,
+                &optional_policy,
+            );
+            let plan = &full.plan;
+            for line in format_resolution_plan(plan, free_disk) {
+                println!("{line}");
+            }
+            for line in format_skipped(&full.skipped) {
                 println!("{line}");
             }
             if !plan.can_proceed() {
@@ -7340,6 +7456,30 @@ mod gui_wiring_tests {
         assert!(lines.iter().any(|l| l.starts_with("blocked:")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("plan only")), "{lines:?}");
         assert!(HELP.contains("--resolve-install"));
+        assert!(HELP.contains("--range-depends"));
+        let args: Vec<String> = [
+            "--range-depends",
+            "app:lib:required:^1.0.0",
+            "--opt-in",
+            "themes",
+            "--budget-bytes",
+            "1000",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (ranged, policy) = parse_ranged_specs(&args).unwrap();
+        assert_eq!(ranged.len(), 1);
+        assert_eq!(ranged[0].kind, RelationKind::Required);
+        assert!(policy.opt_in.contains("themes"));
+        assert_eq!(policy.max_download_bytes, Some(1000));
+        assert!(
+            parse_ranged_specs(&["--range-depends".into(), "app:lib:wanted:*".into()]).is_err()
+        );
+        assert!(
+            parse_ranged_specs(&["--range-depends".into(), "app:lib:required:bogus!!".into()])
+                .is_err()
+        );
     }
 
     #[test]

@@ -179,9 +179,8 @@ lines directly (`deps::signed_install_blockers` in
 installed at their minimum and conflicts absent, otherwise
 the install refuses and names what to install/uninstall
 first. GUI wiring (detail-page relation display, GUI install
-gate) and bus registration are still owed; no optional or
-recommended dependencies and no version ranges beyond a
-minimum. Agent `health` verb reports catalog/install counts,
+gate) and bus registration are still owed; optional/recommended and ranged relations are Leap-19/20
+(below). Agent `health` verb reports catalog/install counts,
 update/revocation state and honest blockers (no pinned key / no
 verified manifest / expired manifest). Manifest validation caps
 aggregate artifact bytes (32 GiB), artifact URL length, and
@@ -247,6 +246,7 @@ optional/recommended dependency planner over verified offers
 optional only on opt-in, conflicts/cycles handled, download
 budget drops optional then recommended and never required).
 Signed ranged lines and GUI wiring landed in Leap-19
+(below); unified batch resolution landed in Leap-20
 (below); bus wiring is still owed. Nothing here downloads
 or installs.
 
@@ -297,6 +297,35 @@ block a single install and feed `plan_optional` via
 shows a Signed relations row (verified-manifest pinned or
 honestly unavailable, install-gate state included, also in
 the semantic label). Bus registration is still owed;
+nothing here downloads or installs.
+
+## Unified batch resolution (Leap-20)
+
+`deps::resolve_install_full` closes the gap Leap-19 left:
+the batch resolver now honours signed ranged relations, not
+just the single-app install gate. Required ranges pull their
+target into the ordered plan and block when the version that
+would be present (installed-satisfied or offered) falls
+outside the range, including forcing an update when the
+installed build is outside and the offer is inside (a
+would-be downgrade still blocks). Recommended relations are
+included when they and their own plain/ranged requirements
+resolve cleanly, and skipped with a named reason otherwise —
+a broken recommendation never blocks the app that
+recommended it. Optional relations need caller opt-in; a
+download budget drops optional then recommended inclusions
+and blocks when required downloads alone exceed it. Caller
+ranged relations merge with signed ones union-style
+(`merge_ranged_relations`): add/tighten, never drop/weaken.
+Wired into `--resolve-install` (`--range-depends
+app:dep:kind:range`, `--opt-in`, `--no-recommended`,
+`--budget-bytes`, skipped lines printed), `--offline-bundle`
+(same flags; skipped recommendations are bundle warnings),
+the agent facade (`resolve_plan` now applies signed ranged
+relations; `resolve_plan_full` takes caller relations +
+policy and returns skipped reasons), and the unified update
+plan (required ranges gate/pull; recommended/optional are
+not pulled into an update). Bus registration is still owed;
 nothing here downloads or installs.
 
 ## Tests

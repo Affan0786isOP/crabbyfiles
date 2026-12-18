@@ -633,9 +633,20 @@ pub fn grouped_content_height(
 }
 
 /// Y offset (from content top, before scroll) of display row `vi`.
+/// O(log groups): headers are in display order (`at` non-decreasing),
+/// so the band count is a binary search, not a scan — paint calls
+/// this per visible row and a huge folder grouped by extension can
+/// have thousands of groups.
 pub fn grouped_row_top(vi: usize, headers: &[GroupHeader], row_h: f32, band_h: f32) -> f32 {
-    let bands = headers.iter().filter(|h| h.at <= vi).count();
+    let bands = headers.partition_point(|h| h.at <= vi);
     vi as f32 * row_h + bands as f32 * band_h
+}
+
+/// Index of the group owning display row `vi` (last header at or
+/// before it; a collapsed group shares its `at` with the next, so
+/// the last such header is the expanded owner). O(log groups).
+fn grouped_owner(vi: usize, headers: &[GroupHeader]) -> usize {
+    headers.partition_point(|h| h.at <= vi).saturating_sub(1)
 }
 
 /// Y offset of header band `index` (headers are in display order).
@@ -764,14 +775,52 @@ pub fn grouped_grid_cell_top(
     if headers.is_empty() {
         return (vi / cols.max(1)) as f32 * cell_h;
     }
-    // The group owning vi is the last header at or before it; a
-    // collapsed group shares its `at` with the next group, so the
-    // last such header is the expanded owner.
-    let owner = headers.iter().rposition(|h| h.at <= vi).unwrap_or(0);
+    let owner = grouped_owner(vi, headers);
     let within = vi.saturating_sub(headers[owner].at);
     grouped_grid_header_top(owner, visible_len, headers, cols, cell_h, band_h)
         + band_h
         + (within / cols.max(1)) as f32 * cell_h
+}
+
+/// Header-band tops for every group in a grouped grid, in one
+/// O(groups) pass. Paint must use this (plus
+/// [`grouped_grid_cell_top_with_tops`]) instead of calling
+/// [`grouped_grid_header_top`] per band/cell, which is O(groups)
+/// each and O(groups^2) per frame on extension-grouped huge
+/// folders.
+pub fn grouped_grid_header_tops(
+    visible_len: usize,
+    headers: &[GroupHeader],
+    cols: usize,
+    cell_h: f32,
+    band_h: f32,
+) -> Vec<f32> {
+    let mut tops = Vec::with_capacity(headers.len());
+    let mut y = 0.0f32;
+    for i in 0..headers.len() {
+        tops.push(y);
+        y += band_h
+            + grid_rows_for(grouped_segment_len(i, visible_len, headers), cols) as f32 * cell_h;
+    }
+    tops
+}
+
+/// [`grouped_grid_cell_top`] with precomputed header tops:
+/// O(log groups) per cell.
+pub fn grouped_grid_cell_top_with_tops(
+    vi: usize,
+    headers: &[GroupHeader],
+    header_tops: &[f32],
+    cols: usize,
+    cell_h: f32,
+    band_h: f32,
+) -> f32 {
+    if headers.is_empty() {
+        return (vi / cols.max(1)) as f32 * cell_h;
+    }
+    let owner = grouped_owner(vi, headers);
+    let within = vi.saturating_sub(headers[owner].at);
+    header_tops.get(owner).copied().unwrap_or(0.0) + band_h + (within / cols.max(1)) as f32 * cell_h
 }
 
 /// Column of display index `vi` within its group row.
@@ -780,7 +829,7 @@ pub fn grouped_grid_col(vi: usize, headers: &[GroupHeader], cols: usize) -> usiz
     if headers.is_empty() {
         return vi % cols;
     }
-    let owner = headers.iter().rposition(|h| h.at <= vi).unwrap_or(0);
+    let owner = grouped_owner(vi, headers);
     vi.saturating_sub(headers[owner].at) % cols
 }
 
@@ -2209,6 +2258,58 @@ mod tests {
             grouped_grid_hit(100.0, 7, &[], cols, cell_h, band_h),
             GroupedHit::Row(4)
         );
+    }
+
+    #[test]
+    fn grouped_geometry_at_100k_items_5k_groups() {
+        // Huge-folder proof: 100k display rows in 5,000 groups
+        // (extension grouping). Row tops, owners, header tops and
+        // hit-testing must agree, and the tops-prefix path must
+        // match the direct formulas exactly.
+        let visible = 100_000usize;
+        let headers: Vec<GroupHeader> = (0..5_000)
+            .map(|i| GroupHeader {
+                at: i * 20,
+                id: format!("ext{i}"),
+                label: format!("ext{i}"),
+                count: 20,
+                total_size: 0,
+                folder_count: 0,
+                collapsed: false,
+            })
+            .collect();
+        let (row_h, band_h, cell_h, cols) = (28.0f32, 30.0f32, 110.0f32, 6usize);
+        for &vi in &[0usize, 1, 19, 20, 21, 50_000, 99_999] {
+            let top = grouped_row_top(vi, &headers, row_h, band_h);
+            // Inverse: hit at the row's middle returns the row.
+            assert_eq!(
+                grouped_hit(top + row_h / 2.0, visible, &headers, row_h, band_h),
+                GroupedHit::Row(vi),
+                "vi {vi}"
+            );
+            assert_eq!(grouped_grid_col(vi, &headers, cols), (vi % 20) % cols);
+        }
+        let tops = grouped_grid_header_tops(visible, &headers, cols, cell_h, band_h);
+        assert_eq!(tops.len(), headers.len());
+        assert!(tops.windows(2).all(|w| w[1] > w[0]), "tops monotonic");
+        for &hi in &[0usize, 1, 2_500, 4_999] {
+            assert_eq!(
+                tops[hi],
+                grouped_grid_header_top(hi, visible, &headers, cols, cell_h, band_h)
+            );
+        }
+        for &vi in &[0usize, 20, 50_001, 99_999] {
+            assert_eq!(
+                grouped_grid_cell_top_with_tops(vi, &headers, &tops, cols, cell_h, band_h),
+                grouped_grid_cell_top(vi, visible, &headers, cols, cell_h, band_h),
+                "vi {vi}"
+            );
+        }
+        // Collapsed groups share `at`; owner is the expanded one.
+        let mut collapsed = headers[..3].to_vec();
+        collapsed[1].collapsed = true;
+        collapsed[1].at = collapsed[2].at;
+        assert_eq!(grouped_grid_col(collapsed[2].at, &collapsed, cols), 0);
     }
 
     #[test]

@@ -111,6 +111,24 @@ pub use sieve::{
     VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
+pub mod dsn;
+pub use dsn::{
+    parse_delivery_status, parse_disposition_notification, plan_dsn_follow_up, DeliveryStatus,
+    DispositionKind, DispositionNotification, DsnAction, DsnError, DsnPlan, DsnRecipient,
+    DsnResult, EnhancedStatus, FollowUp as DsnFollowUp, RecipientPlan, StatusClass, MAX_DSN_BYTES,
+    MAX_DSN_FIELD_BYTES, MAX_DSN_RECIPIENTS,
+};
+pub mod carddav;
+pub use carddav::{
+    addressbook_home_request, apply_remote_cards, card_content_hash, collection_list_request,
+    contact_content_hash, delete_request, href_for_uid, href_in_collection, multiget_request,
+    parse_card_listing, parse_discovery, plan_carddav_sync, principal_discovery_request,
+    put_new_request, put_update_request, query_request, sync_collection_request,
+    ApplyReport as CardDavApplyReport, CardDavAction, CardDavActionKind, CardDavError, CardDavPlan,
+    CardDavPlanOptions, CardDavResult, CardDavState, CardListing, CollectionInfo, DavRequest,
+    Discovery as CardDavDiscovery, RemoteCard, SyncEntry as CardDavSyncEntry, MAX_CARDDAV_BYTES,
+    MAX_CARDDAV_RESOURCES,
+};
 pub mod contacts;
 pub use contacts::{
     autocomplete, history_counts, import_contacts, normalize_email, parse_contacts_csv,
@@ -162,6 +180,11 @@ pub use quota::{
     QuotaSnapshot, MAX_QUOTA_RESOURCES, MAX_QUOTA_ROOTS, MAX_QUOTA_SNAPSHOTS,
     QUOTA_STALE_AFTER_SECS,
 };
+pub mod itip_queue;
+pub use itip_queue::{
+    parse_itip_handoff, queue_itip_reply, serialize_itip_handoff, ItipQueueOutcome,
+    ItipQueueRequest, ItipQueueState, ITIP_HANDOFF_VERSION, MAX_ITIP_HANDOFF_BYTES,
+};
 pub mod openpgp;
 pub mod pgp_surface;
 pub use openpgp::{
@@ -177,11 +200,17 @@ pub use openpgp::{
     Signature as PgpSignature, Subkey, UserId,
 };
 pub use pgp_surface::{
-    build_compose_pgp_mime, build_inner_mime_part, encryption_recommendation, harvest_message,
-    harvest_store, import_fetched_key, key_rows, parse_keyserver_index, plan_key_lookup,
-    resolve_recipient_keys, wkd_url, zbase32_encode, AutocryptPeer, AutocryptPeers, ComposePgpMode,
-    EncryptionRecommendation, HarvestAction, HarvestOutcome, KeyAction, KeyLookupPlan, KeyManager,
-    KeyRow, KeyserverIndexEntry, LookupSource, MAX_AUTOCRYPT_PEERS,
+    build_compose_pgp_mime, build_inner_mime_part, build_key_get_request,
+    encryption_recommendation, fetch_key_lookup, fetch_key_lookup_chain, harvest_message,
+    harvest_message_fingerprint, harvest_store, harvest_store_watermarked, import_fetched_key,
+    key_rows, parse_key_http_response, parse_key_https_url, parse_keyserver_index, plan_key_lookup,
+    plan_key_lookup_chain, resolve_key_redirect, resolve_recipient_keys, wkd_url, zbase32_encode,
+    AutocryptPeer, AutocryptPeers, AutocryptPreference, ComposePgpMode, EncryptionRecommendation,
+    HarvestAction, HarvestOutcome, HarvestWatermark, HttpsKeyFetchTransport, KeyAction,
+    KeyFetchResponse, KeyFetchTransport, KeyFormMode, KeyFormState, KeyLookupAttempt,
+    KeyLookupFetchReport, KeyLookupPlan, KeyManager, KeyPager, KeyRow, KeyserverIndexEntry,
+    LookupSource, MAX_AUTOCRYPT_PEERS, MAX_HARVEST_WATERMARK, MAX_KEY_FETCH_BYTES,
+    MAX_KEY_FETCH_REDIRECTS,
 };
 pub mod safety;
 pub use safety::{

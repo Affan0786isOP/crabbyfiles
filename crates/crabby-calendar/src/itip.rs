@@ -1554,6 +1554,115 @@ pub fn outcome_status_line(outcome: &ItipOutcome, plan: &ReplyTransportPlan) -> 
     }
 }
 
+// ------------------------------------------------------------ Mail handoff (Leap-17)
+
+/// Version line of the Calendar -> Mail scheduling-reply
+/// handoff document (mirrored by `crabby-mail`'s
+/// `itip_queue` parser; the apps share no crate, so the
+/// format is the contract).
+pub const ITIP_HANDOFF_VERSION: &str = "crabby-itip-handoff v1";
+
+impl ReplyTransportState {
+    pub fn handoff_label(self) -> &'static str {
+        match self {
+            ReplyTransportState::NoReplyOwed => "no-reply-owed",
+            ReplyTransportState::Blocked => "blocked",
+            ReplyTransportState::ReadyToQueue => "ready-to-queue",
+        }
+    }
+}
+
+fn escape_handoff_field(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
+/// Serialize a reply transport plan as a handoff document
+/// for Crabby Mail to consume into its Outbox queue.
+/// Returns `None` when no reply is owed. A `Blocked` plan
+/// serializes too (Mail re-validates and refuses it with
+/// the gate text), but only a `ReadyToQueue` plan — which
+/// already required a configured mail account and explicit
+/// user confirmation here — can actually be queued there,
+/// and Mail asks for its own confirmation before queueing.
+/// Writing the handoff sends nothing.
+pub fn serialize_reply_handoff(plan: &ReplyTransportPlan, uid: &str) -> Option<String> {
+    if plan.state == ReplyTransportState::NoReplyOwed {
+        return None;
+    }
+    let (content_type, body) = plan
+        .imip
+        .clone()
+        .unwrap_or_else(|| (String::new(), String::new()));
+    let ics = plan.ics.clone().unwrap_or_default();
+    Some(format!(
+        "{ITIP_HANDOFF_VERSION}\n\
+         state={}\nmethod={}\nuid={}\nto={}\nsubject={}\n\
+         imip-content-type={}\ngate={}\n\
+         imip-body-bytes={}\n{}\n\
+         ics-bytes={}\n{}\n",
+        plan.state.handoff_label(),
+        escape_handoff_field(plan.method.map(|m| m.ics_name()).unwrap_or("")),
+        escape_handoff_field(uid),
+        escape_handoff_field(plan.to.as_deref().unwrap_or("")),
+        escape_handoff_field(&plan.subject),
+        escape_handoff_field(&content_type),
+        escape_handoff_field(&plan.gate),
+        body.len(),
+        body,
+        ics.len(),
+        ics,
+    ))
+}
+
+/// Build the handoff document for an outcome's reply,
+/// ready for *review* in Crabby Mail. The state stays
+/// `blocked`: Calendar has neither a mail account nor the
+/// user's queueing confirmation, so it must not mint a
+/// `ReadyToQueue` plan. Mail re-validates the payload,
+/// checks its account, and queues only after its own
+/// explicit confirmation. Returns `None` when no reply is
+/// owed or the reply cannot be addressed safely.
+pub fn build_reply_handoff(
+    outcome: &ItipOutcome,
+    my_address: &str,
+    boundary_seed: u64,
+) -> Option<String> {
+    let ics = outcome.reply_ics.as_ref()?;
+    let method = extract_method(ics)?;
+    if !matches!(method, ItipMethod::Reply | ItipMethod::Request) {
+        return None;
+    }
+    let to = outcome
+        .reply_to
+        .as_deref()
+        .filter(|t| valid_reply_addr(t))?;
+    if same_person(to, my_address) {
+        return None;
+    }
+    let summary = format!(
+        "Scheduling reply ({}) for event {}.",
+        method.ics_name(),
+        outcome.uid
+    );
+    let plan = ReplyTransportPlan {
+        state: ReplyTransportState::Blocked,
+        method: Some(method),
+        to: Some(normalize_addr(to)),
+        subject: match method {
+            ItipMethod::Reply => format!("Re: {}", outcome.uid),
+            _ => format!("Invitation update: {}", outcome.uid),
+        },
+        imip: Some(build_imip_body(method, ics, &summary, boundary_seed)),
+        ics: Some(ics.clone()),
+        gate: "Reply document is ready for review in Crabby Mail but NOT queued or sent:                queue it there explicitly (scheduling replies are never auto-sent on import)."
+            .into(),
+    };
+    serialize_reply_handoff(&plan, &outcome.uid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1945,5 +2054,41 @@ mod tests {
             plan_reply_transport(&selfish, "me@example.com", true, true, 7).state,
             ReplyTransportState::Blocked
         );
+    }
+
+    #[test]
+    fn reply_handoff_serializes_ready_and_blocked() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#3b82f6"));
+        let request = doc(
+            "REQUEST",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@example.com\r\n",
+            0,
+        );
+        let outcomes =
+            apply_itip(&mut store, &request, "work", "me@example.com", dt(20, 12)).unwrap();
+        let outcome = &outcomes[0];
+        let ready = plan_reply_transport(outcome, "me@example.com", true, true, 7);
+        let handoff = serialize_reply_handoff(&ready, &outcome.uid).unwrap();
+        assert!(handoff.starts_with("crabby-itip-handoff v1\n"));
+        assert!(handoff.contains("state=ready-to-queue\n"));
+        assert!(handoff.contains("method=REPLY\n"));
+        assert!(handoff.contains("to=organizer@example.com\n"));
+        assert!(handoff.contains("imip-body-bytes="));
+        assert!(handoff.contains("text/calendar; method=REPLY"));
+        assert!(handoff.contains("ics-bytes="));
+        assert!(handoff.contains("METHOD:REPLY"));
+        // Blocked plans serialize with their gate; no-reply
+        // plans serialize to nothing.
+        let handoff = build_reply_handoff(outcome, "me@example.com", 7).unwrap();
+        assert!(handoff.contains("state=blocked\n"));
+        assert!(handoff.contains("NOT queued or sent"));
+        assert!(handoff.contains("method=REPLY\n"));
+        assert!(handoff.contains("text/calendar; method=REPLY"));
+        let mut bare = outcome.clone();
+        bare.reply_ics = None;
+        bare.reply_to = None;
+        let none = plan_reply_transport(&bare, "me@example.com", true, true, 7);
+        assert!(serialize_reply_handoff(&none, &outcome.uid).is_none());
     }
 }

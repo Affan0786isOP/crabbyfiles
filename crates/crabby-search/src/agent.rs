@@ -843,7 +843,7 @@ impl AgentApi {
             }
             ItemAction::OpenSetting(setting) => {
                 execution.message = format!(
-                    "Not wired yet: settings page '{setting}' has no shell deep link yet, so nothing was opened."
+                    "Not wired yet: settings page '{setting}' resolves as crabby-settings://{setting} in the shell, but this overlay is not shell-hosted yet, so nothing was opened."
                 );
             }
             ItemAction::Info => {

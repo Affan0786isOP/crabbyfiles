@@ -43,12 +43,13 @@ use crate::verify_plan::{
     VerificationPlan, VerifyEntry, VerifyPolicy,
 };
 use crate::{
-    apply_retention, compare_snapshots, execute_bundle_import, execute_restore, export_bundle,
-    inspect_bundle, list_snapshots, load_history, plan_bundle_import, plan_gc, plan_restore,
-    run_backup, verify_snapshot, BackupJob, BundleImportPlan, BundleImportReport, BundleInfo,
-    ChainHealth, Churn, ConflictPolicy, DeletedFile, FileEntry, FileVersion, GcPlan, GfsDecision,
-    HistoryEntry, JobDraft, QuotaForecast, RestorePlan, RestoreReport, RunReport, SnapshotDiff,
-    SnapshotGrowth, Timeline, TimelineRestorePlan, VerifyReport,
+    apply_retention, compare_snapshots, execute_bundle_import, execute_restore,
+    execute_shared_store_migration, export_bundle, inspect_bundle, list_snapshots, load_history,
+    plan_bundle_import, plan_gc, plan_restore, plan_shared_store_for_jobs, run_backup,
+    verify_snapshot, BackupJob, BundleImportPlan, BundleImportReport, BundleInfo, ChainHealth,
+    Churn, ConflictPolicy, DeletedFile, FileEntry, FileVersion, GcPlan, GfsDecision, HistoryEntry,
+    JobDraft, QuotaForecast, RestorePlan, RestoreReport, RunReport, SharedStorePlan,
+    SharedStorePolicy, SnapshotDiff, SnapshotGrowth, Timeline, TimelineRestorePlan, VerifyReport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -308,11 +309,18 @@ struct PendingRepair {
     plan: RepairPlan,
 }
 
+struct PendingSharedStore {
+    job_ids: Vec<String>,
+    shared_store: PathBuf,
+    fingerprint: String,
+}
+
 pub struct AgentApi {
     pub jobs: Vec<BackupJob>,
     pending_restore: Option<RestorePlan>,
     pending_bundle_import: Option<PendingBundleImport>,
     pending_repair: Option<PendingRepair>,
+    pending_shared_store: Option<PendingSharedStore>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
@@ -324,6 +332,7 @@ impl AgentApi {
             pending_restore: None,
             pending_bundle_import: None,
             pending_repair: None,
+            pending_shared_store: None,
             permissions,
             audit: Vec::new(),
         }
@@ -1687,6 +1696,140 @@ impl AgentApi {
         }
     }
 
+    /// Plan a cross-job shared chunk-store migration for
+    /// `job_ids` into `shared_store` (Leap-20). Writes nothing
+    /// and stores the plan fingerprint for a later confirmed
+    /// `execute_shared_store`, exactly like repair planning.
+    /// Read-only; audited.
+    pub fn plan_shared_store(
+        &mut self,
+        job_ids: &[String],
+        shared_store: &Path,
+        now: i64,
+    ) -> Result<SharedStorePlan, String> {
+        self.read_gate("plan_shared_store", now)?;
+        let jobs = match self.jobs_for(job_ids) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                self.log(
+                    now,
+                    "plan_shared_store",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        match plan_shared_store_for_jobs(&jobs, shared_store, &SharedStorePolicy::default()) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "plan_shared_store",
+                    format!("{}: {}", shared_store.display(), plan.summary()),
+                    true,
+                    "planning writes nothing; execute_shared_store is the writing step",
+                );
+                self.pending_shared_store = Some(PendingSharedStore {
+                    job_ids: job_ids.to_vec(),
+                    shared_store: shared_store.to_path_buf(),
+                    fingerprint: plan.fingerprint.clone(),
+                });
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "plan_shared_store",
+                    format!("{}: {e}", shared_store.display()),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    fn jobs_for(&self, job_ids: &[String]) -> Result<Vec<BackupJob>, String> {
+        job_ids.iter().map(|id| self.job(id).cloned()).collect()
+    }
+
+    /// Execute the shared-store migration stored by
+    /// `plan_shared_store`, exactly once (Leap-20). Control +
+    /// confirmation; `retire` (deleting per-job copies after
+    /// a healthy post-repoint verify) additionally needs the
+    /// prune grant. The engine re-plans under every job lock
+    /// and refuses a changed inventory.
+    pub fn execute_shared_store(
+        &mut self,
+        confirmed: bool,
+        retire: bool,
+        now: i64,
+    ) -> Result<crate::SharedStoreMigrationReport, String> {
+        self.gate("execute_shared_store", confirmed, now)?;
+        if retire && !self.permissions.can_prune {
+            self.log(
+                now,
+                "execute_shared_store",
+                "refused: retiring per-job copies needs can_prune".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: retiring per-job copies needs can_prune".into());
+        }
+        let Some(pending) = self.pending_shared_store.take() else {
+            self.log(
+                now,
+                "execute_shared_store",
+                "refused: no pending plan".into(),
+                false,
+                "no state changed",
+            );
+            return Err("no pending shared-store plan; call plan_shared_store first".into());
+        };
+        let jobs = match self.jobs_for(&pending.job_ids) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                self.log(
+                    now,
+                    "execute_shared_store",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        match execute_shared_store_migration(
+            &jobs,
+            &pending.shared_store,
+            &SharedStorePolicy::default(),
+            &pending.fingerprint,
+            retire,
+        ) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "execute_shared_store",
+                    report.summary(),
+                    true,
+                    "jobs repointed by marker; per-job copies retired only after healthy verify when retire was granted",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "execute_shared_store",
+                    format!("{}: {e}", pending.shared_store.display()),
+                    false,
+                    "refusals before repointing delete/repoint nothing",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
     /// Re-hash a snapshot. Read-only, but touches every backed-up
     /// file, so it is audited.
     pub fn verify(
@@ -2034,6 +2177,13 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             mk(
+                "plan_shared_store",
+                "Plan cross-job shared chunk-store migration, writes nothing; stores the plan",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
                 "plan_repair",
                 "Plan snapshot repair from verified donors, writes nothing; stores the plan",
                 self.permissions.can_read,
@@ -2126,6 +2276,13 @@ impl AgentApi {
             mk(
                 "execute_repair",
                 "Execute the pending repair plan (fresh-plan intersection, post-verify)",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "execute_shared_store",
+                "Execute the pending shared-store migration (retire needs can_prune)",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 control_reason.clone(),

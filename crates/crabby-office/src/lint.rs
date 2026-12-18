@@ -776,6 +776,45 @@ pub fn lint_sheets(sheets: &[Sheet], policy: &LintPolicy) -> Result<LintReport, 
                 }
             }
         }
+        // Conditional formatting (Leap-20): a rule whose fill
+        // and ink are too close to read, and a rule matching
+        // nothing at all (stale range/operand), are facts the
+        // model proves; both are reported, never auto-fixed.
+        for rule in &sheet.cf_rules {
+            if let (Some(fill), Some(ink)) = (rule.style.fill, rule.style.ink) {
+                let a = contrast_vs_white_x100(fill).max(1);
+                let b = contrast_vs_white_x100(ink).max(1);
+                let ratio_x100 = a.max(b) * 100 / a.min(b);
+                if ratio_x100 < policy.min_contrast_x100 {
+                    finding(
+                        &mut out,
+                        LintKind::LowContrastColor,
+                        LintSeverity::Warning,
+                        format!("sheet {:?} {}", sheet.name, rule.reference()),
+                        format!(
+                            "conditional rule {} ink #{ink:06x} on fill #{fill:06x} contrast {}.{:02}:1 is below {}.{:02}:1",
+                            rule.label(),
+                            ratio_x100 / 100,
+                            ratio_x100 % 100,
+                            policy.min_contrast_x100 / 100,
+                            policy.min_contrast_x100 % 100
+                        ),
+                    );
+                }
+            }
+            if sheet.cf_match_count(rule) == 0 {
+                finding(
+                    &mut out,
+                    LintKind::EmptySheet,
+                    LintSeverity::Info,
+                    format!("sheet {:?} {}", sheet.name, rule.reference()),
+                    format!(
+                        "conditional rule {} matches no cells right now (stale range or operand?)",
+                        rule.label()
+                    ),
+                );
+            }
+        }
         if errors > 0 {
             finding(
                 &mut out,

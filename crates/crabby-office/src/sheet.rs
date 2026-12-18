@@ -609,11 +609,13 @@ fn dependencies(e: &Expr, names: &BTreeMap<String, NamedRange>, out: &mut Vec<Ce
 
 const UNDO_CAP: usize = 100;
 
-/// Undo/redo snapshot: cells plus merged ranges.
+/// Undo/redo snapshot: cells, merged ranges, defined names
+/// and conditional-formatting rules.
 type SheetSnapshot = (
     BTreeMap<CellAddr, Cell>,
     Vec<(CellAddr, CellAddr)>,
     BTreeMap<String, NamedRange>,
+    Vec<CfRule>,
 );
 
 /// Largest rectangle copy/paste/fill will move, matching the
@@ -1628,6 +1630,353 @@ impl AutoFilter {
     }
 }
 
+/// Conditional-formatting differential style (Leap-20): only
+/// the properties a rule actually sets; `None` leaves the
+/// cell's own format (or a lower-priority rule) in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CfStyle {
+    pub fill: Option<u32>,
+    pub ink: Option<u32>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+}
+
+impl CfStyle {
+    pub fn is_empty(&self) -> bool {
+        self.fill.is_none() && self.ink.is_none() && self.bold.is_none() && self.italic.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfOp {
+    Equal,
+    NotEqual,
+    GreaterThan,
+    GreaterEqual,
+    LessThan,
+    LessEqual,
+    Between,
+    NotBetween,
+}
+
+impl CfOp {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Equal => "equal",
+            Self::NotEqual => "notEqual",
+            Self::GreaterThan => "greaterThan",
+            Self::GreaterEqual => "greaterThanOrEqual",
+            Self::LessThan => "lessThan",
+            Self::LessEqual => "lessThanOrEqual",
+            Self::Between => "between",
+            Self::NotBetween => "notBetween",
+        }
+    }
+    pub fn from_token(text: &str) -> Option<Self> {
+        Some(match text {
+            "equal" => Self::Equal,
+            "notEqual" => Self::NotEqual,
+            "greaterThan" => Self::GreaterThan,
+            "greaterThanOrEqual" => Self::GreaterEqual,
+            "lessThan" => Self::LessThan,
+            "lessThanOrEqual" => Self::LessEqual,
+            "between" => Self::Between,
+            "notBetween" => Self::NotBetween,
+            _ => return None,
+        })
+    }
+    fn test(self, value: f64, a: f64, b: Option<f64>) -> bool {
+        match self {
+            Self::Equal => value == a,
+            Self::NotEqual => value != a,
+            Self::GreaterThan => value > a,
+            Self::GreaterEqual => value >= a,
+            Self::LessThan => value < a,
+            Self::LessEqual => value <= a,
+            Self::Between => b.is_some_and(|b| value >= a.min(b) && value <= a.max(b)),
+            Self::NotBetween => b.is_some_and(|b| value < a.min(b) || value > a.max(b)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfTextOp {
+    Contains,
+    NotContains,
+    BeginsWith,
+    EndsWith,
+    Equal,
+}
+
+impl CfTextOp {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Contains => "containsText",
+            Self::NotContains => "notContainsText",
+            Self::BeginsWith => "beginsWith",
+            Self::EndsWith => "endsWith",
+            Self::Equal => "equalText",
+        }
+    }
+    pub fn from_token(text: &str) -> Option<Self> {
+        Some(match text {
+            "containsText" => Self::Contains,
+            "notContainsText" => Self::NotContains,
+            "beginsWith" => Self::BeginsWith,
+            "endsWith" => Self::EndsWith,
+            "equalText" => Self::Equal,
+            _ => return None,
+        })
+    }
+    fn test(self, value: &str, needle: &str) -> bool {
+        let (v, n) = (value.to_lowercase(), needle.to_lowercase());
+        match self {
+            Self::Contains => v.contains(&n),
+            Self::NotContains => !v.contains(&n),
+            Self::BeginsWith => v.starts_with(&n),
+            Self::EndsWith => v.ends_with(&n),
+            Self::Equal => v == n,
+        }
+    }
+}
+
+/// What a conditional-formatting rule tests (Leap-20).
+/// `CellIs` operands are formula text (`100`, `$B$1`,
+/// `AVERAGE($A$1:$A$9)`), evaluated per cell like Excel.
+/// `Formula` is relative to the rule range's top-left cell:
+/// relative refs shift per cell, `$`-anchored axes stay.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CfKind {
+    CellIs {
+        op: CfOp,
+        value: String,
+        value2: Option<String>,
+    },
+    Text {
+        op: CfTextOp,
+        text: String,
+    },
+    Duplicate {
+        unique: bool,
+    },
+    Top {
+        count: u32,
+        percent: bool,
+        bottom: bool,
+    },
+    AboveAverage {
+        below: bool,
+        equal: bool,
+    },
+    Formula(String),
+}
+
+/// One conditional-formatting rule over an inclusive range.
+/// Rules are priority-ordered in [`Sheet::cf_rules`]: earlier
+/// wins per property, later rules still contribute properties
+/// the earlier ones did not set, and `stop_if_true` ends the
+/// cascade for a cell it matches (Excel semantics).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CfRule {
+    pub lo: CellAddr,
+    pub hi: CellAddr,
+    pub kind: CfKind,
+    pub style: CfStyle,
+    pub stop_if_true: bool,
+}
+
+pub const MAX_CF_RULES: usize = 256;
+pub const MAX_CF_RANGE_CELLS: u64 = 1_000_000;
+
+impl CfRule {
+    pub fn reference(&self) -> String {
+        if self.lo == self.hi {
+            self.lo.name()
+        } else {
+            format!("{}:{}", self.lo.name(), self.hi.name())
+        }
+    }
+    pub fn contains(&self, addr: CellAddr) -> bool {
+        addr.col >= self.lo.col
+            && addr.col <= self.hi.col
+            && addr.row >= self.lo.row
+            && addr.row <= self.hi.row
+    }
+    pub fn label(&self) -> String {
+        let what = match &self.kind {
+            CfKind::CellIs { op, value, value2 } => match value2 {
+                Some(v2) => format!("{} {value} and {v2}", op.token()),
+                None => format!("{} {value}", op.token()),
+            },
+            CfKind::Text { op, text } => format!("{} {text:?}", op.token()),
+            CfKind::Duplicate { unique } => {
+                if *unique {
+                    "unique values".into()
+                } else {
+                    "duplicate values".into()
+                }
+            }
+            CfKind::Top {
+                count,
+                percent,
+                bottom,
+            } => format!(
+                "{} {count}{}",
+                if *bottom { "bottom" } else { "top" },
+                if *percent { "%" } else { "" }
+            ),
+            CfKind::AboveAverage { below, equal } => format!(
+                "{}{} average",
+                if *below { "below" } else { "above" },
+                if *equal { " or equal" } else { "" }
+            ),
+            CfKind::Formula(expr) => format!("formula {expr}"),
+        };
+        format!("{}: {what}", self.reference())
+    }
+
+    /// Prompt spelling (Data > Conditional): `>100`,
+    /// `between 10 20`, `contains:foo`, `begins:`, `ends:`,
+    /// `duplicate`, `unique`, `top:10`, `bottom:10%`,
+    /// `above-average`, `below-average`, `formula:$B2>100`,
+    /// each optionally followed by style tokens
+    /// `fill:FFC7CE ink:9C0006 bold italic stop`. No style
+    /// token means the default light-amber highlight.
+    pub fn parse(text: &str, lo: CellAddr, hi: CellAddr) -> Option<Self> {
+        let mut style = CfStyle::default();
+        let mut stop_if_true = false;
+        let mut words: Vec<&str> = Vec::new();
+        for word in text.split_whitespace() {
+            if let Some(hex) = word.strip_prefix("fill:") {
+                style.fill = Some(u32::from_str_radix(hex, 16).ok()? & 0xFF_FFFF);
+            } else if let Some(hex) = word.strip_prefix("ink:") {
+                style.ink = Some(u32::from_str_radix(hex, 16).ok()? & 0xFF_FFFF);
+            } else if word == "bold" {
+                style.bold = Some(true);
+            } else if word == "italic" {
+                style.italic = Some(true);
+            } else if word == "stop" {
+                stop_if_true = true;
+            } else {
+                words.push(word);
+            }
+        }
+        if style.is_empty() {
+            style.fill = Some(0xFF_E6_99);
+            style.ink = Some(0x7F_60_03);
+        }
+        let first = *words.first()?;
+        let kind = if let Some(rest) = first.strip_prefix("contains:") {
+            CfKind::Text {
+                op: CfTextOp::Contains,
+                text: rest.to_string(),
+            }
+        } else if let Some(rest) = first.strip_prefix("notcontains:") {
+            CfKind::Text {
+                op: CfTextOp::NotContains,
+                text: rest.to_string(),
+            }
+        } else if let Some(rest) = first.strip_prefix("begins:") {
+            CfKind::Text {
+                op: CfTextOp::BeginsWith,
+                text: rest.to_string(),
+            }
+        } else if let Some(rest) = first.strip_prefix("ends:") {
+            CfKind::Text {
+                op: CfTextOp::EndsWith,
+                text: rest.to_string(),
+            }
+        } else if let Some(rest) = first.strip_prefix("formula:") {
+            if rest.is_empty() {
+                return None;
+            }
+            // The rest of the prompt is the formula (style
+            // tokens were already lifted out above).
+            let expr = std::iter::once(rest)
+                .chain(words[1..].iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ");
+            CfKind::Formula(expr)
+        } else if first == "duplicate" {
+            CfKind::Duplicate { unique: false }
+        } else if first == "unique" {
+            CfKind::Duplicate { unique: true }
+        } else if first == "above-average" {
+            CfKind::AboveAverage {
+                below: false,
+                equal: false,
+            }
+        } else if first == "below-average" {
+            CfKind::AboveAverage {
+                below: true,
+                equal: false,
+            }
+        } else if first == "above-equal-average" {
+            CfKind::AboveAverage {
+                below: false,
+                equal: true,
+            }
+        } else if first == "below-equal-average" {
+            CfKind::AboveAverage {
+                below: true,
+                equal: true,
+            }
+        } else if let Some(rest) = first
+            .strip_prefix("top:")
+            .or_else(|| first.strip_prefix("bottom:"))
+        {
+            let bottom = first.starts_with("bottom:");
+            let (count, percent) = match rest.strip_suffix('%') {
+                Some(n) => (n.parse::<u32>().ok()?, true),
+                None => (rest.parse::<u32>().ok()?, false),
+            };
+            TopFilter::new(count, percent, bottom)?;
+            CfKind::Top {
+                count,
+                percent,
+                bottom,
+            }
+        } else if first == "between" || first == "notbetween" {
+            CfKind::CellIs {
+                op: if first == "between" {
+                    CfOp::Between
+                } else {
+                    CfOp::NotBetween
+                },
+                value: words.get(1)?.to_string(),
+                value2: Some(words.get(2)?.to_string()),
+            }
+        } else {
+            // Comparison form: >100, >=$B$1, =done, <>0 ...
+            let (op, operand) = [
+                (">=", CfOp::GreaterEqual),
+                ("<=", CfOp::LessEqual),
+                ("<>", CfOp::NotEqual),
+                (">", CfOp::GreaterThan),
+                ("<", CfOp::LessThan),
+                ("=", CfOp::Equal),
+            ]
+            .iter()
+            .find_map(|(prefix, op)| first.strip_prefix(prefix).map(|rest| (*op, rest)))?;
+            if operand.is_empty() {
+                return None;
+            }
+            CfKind::CellIs {
+                op,
+                value: operand.to_string(),
+                value2: None,
+            }
+        };
+        Some(Self {
+            lo: CellAddr::new(lo.col.min(hi.col), lo.row.min(hi.row)),
+            hi: CellAddr::new(lo.col.max(hi.col), lo.row.max(hi.row)),
+            kind,
+            style,
+            stop_if_true,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
@@ -1643,6 +1992,8 @@ pub struct Sheet {
     /// Frozen panes: (columns, rows) pinned at top-left.
     pub freeze: (u32, u32),
     pub filter: Option<AutoFilter>,
+    /// Conditional-formatting rules, priority order (Leap-20).
+    pub cf_rules: Vec<CfRule>,
     pub selected: CellAddr,
     pub dirty: bool,
     cache: HashMap<CellAddr, CellValue>,
@@ -1666,6 +2017,7 @@ impl Sheet {
             names: BTreeMap::new(),
             freeze: (0, 0),
             filter: None,
+            cf_rules: Vec::new(),
             selected: CellAddr::new(0, 0),
             dirty: false,
             cache: HashMap::new(),
@@ -1675,8 +2027,12 @@ impl Sheet {
     }
 
     fn checkpoint(&mut self) {
-        self.undo
-            .push((self.cells.clone(), self.merges.clone(), self.names.clone()));
+        self.undo.push((
+            self.cells.clone(),
+            self.merges.clone(),
+            self.names.clone(),
+            self.cf_rules.clone(),
+        ));
         if self.undo.len() > UNDO_CAP {
             self.undo.remove(0);
         }
@@ -1688,11 +2044,12 @@ impl Sheet {
     }
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
-            Some((prev_cells, prev_merges, prev_names)) => {
+            Some((prev_cells, prev_merges, prev_names, prev_cf)) => {
                 let cur = (
                     std::mem::replace(&mut self.cells, prev_cells),
                     std::mem::replace(&mut self.merges, prev_merges),
                     std::mem::replace(&mut self.names, prev_names),
+                    std::mem::replace(&mut self.cf_rules, prev_cf),
                 );
                 self.redo.push(cur);
                 self.recalc();
@@ -1703,11 +2060,12 @@ impl Sheet {
     }
     pub fn redo(&mut self) -> bool {
         match self.redo.pop() {
-            Some((next_cells, next_merges, next_names)) => {
+            Some((next_cells, next_merges, next_names, next_cf)) => {
                 let cur = (
                     std::mem::replace(&mut self.cells, next_cells),
                     std::mem::replace(&mut self.merges, next_merges),
                     std::mem::replace(&mut self.names, next_names),
+                    std::mem::replace(&mut self.cf_rules, next_cf),
                 );
                 self.undo.push(cur);
                 self.recalc();
@@ -2122,6 +2480,337 @@ impl Sheet {
         let total = (f.hi.row - f.lo.row) as usize;
         (total - self.hidden_rows().len(), total)
     }
+
+    /// Add a conditional-formatting rule at the end of the
+    /// priority list (one undo step). Bounded: at most
+    /// [`MAX_CF_RULES`] rules, each over at most
+    /// [`MAX_CF_RANGE_CELLS`] cells, operands bounded.
+    pub fn add_cf_rule(&mut self, mut rule: CfRule) -> bool {
+        let (lo, hi) = (
+            CellAddr::new(rule.lo.col.min(rule.hi.col), rule.lo.row.min(rule.hi.row)),
+            CellAddr::new(rule.lo.col.max(rule.hi.col), rule.lo.row.max(rule.hi.row)),
+        );
+        rule.lo = lo;
+        rule.hi = hi;
+        let cells = u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1);
+        let operand_ok = match &rule.kind {
+            CfKind::CellIs { value, value2, .. } => {
+                !value.is_empty()
+                    && value.len() <= 1_024
+                    && value2
+                        .as_ref()
+                        .is_none_or(|v| !v.is_empty() && v.len() <= 1_024)
+            }
+            CfKind::Text { text, .. } => text.len() <= 1_024,
+            CfKind::Formula(expr) => !expr.is_empty() && expr.len() <= 4_096,
+            CfKind::Top {
+                count,
+                percent,
+                bottom,
+            } => TopFilter::new(*count, *percent, *bottom).is_some(),
+            _ => true,
+        };
+        if self.cf_rules.len() >= MAX_CF_RULES || cells > MAX_CF_RANGE_CELLS || !operand_ok {
+            return false;
+        }
+        self.checkpoint();
+        self.cf_rules.push(rule);
+        true
+    }
+    /// Record a rule without undo (import / own-format load).
+    pub(crate) fn add_cf_rule_quiet(&mut self, rule: CfRule) -> bool {
+        let cells =
+            u64::from(rule.hi.col - rule.lo.col + 1) * u64::from(rule.hi.row - rule.lo.row + 1);
+        if self.cf_rules.len() >= MAX_CF_RULES || cells > MAX_CF_RANGE_CELLS {
+            return false;
+        }
+        self.cf_rules.push(rule);
+        true
+    }
+    pub fn remove_cf_rule(&mut self, index: usize) -> bool {
+        if index >= self.cf_rules.len() {
+            return false;
+        }
+        self.checkpoint();
+        self.cf_rules.remove(index);
+        true
+    }
+    /// Remove every rule intersecting `lo..=hi` (Excel's
+    /// Clear Rules from Selected Cells); returns how many.
+    pub fn clear_cf_rules_in(&mut self, lo: CellAddr, hi: CellAddr) -> usize {
+        let before = self.cf_rules.len();
+        if before == 0 {
+            return 0;
+        }
+        self.checkpoint();
+        self.cf_rules.retain(|r| {
+            r.hi.col < lo.col || r.lo.col > hi.col || r.hi.row < lo.row || r.lo.row > hi.row
+        });
+        let removed = before - self.cf_rules.len();
+        if removed == 0 {
+            self.undo.pop();
+        }
+        removed
+    }
+    /// Numeric values inside a rule range (finite only).
+    fn cf_numbers(&self, rule: &CfRule) -> Vec<f64> {
+        let mut out = Vec::new();
+        for row in rule.lo.row..=rule.hi.row {
+            for col in rule.lo.col..=rule.hi.col {
+                if let CellValue::Number(n) = self.value(CellAddr::new(col, row)) {
+                    if n.is_finite() {
+                        out.push(n);
+                    }
+                }
+            }
+        }
+        out
+    }
+    /// Evaluate a CellIs operand / formula text at `addr`:
+    /// formula text is translated from the rule's top-left
+    /// (relative refs shift, `$` axes stay) and evaluated;
+    /// a bare word that is not a formula is its literal text.
+    fn cf_eval_operand(&self, rule: &CfRule, addr: CellAddr, text: &str) -> Option<CellValue> {
+        let shifted = translate_formula(
+            text,
+            i64::from(addr.col) - i64::from(rule.lo.col),
+            i64::from(addr.row) - i64::from(rule.lo.row),
+        );
+        match parse_formula(&shifted) {
+            Ok(expr) => {
+                let mut visiting = HashSet::new();
+                self.eval(&expr, &mut visiting).ok()
+            }
+            Err(_) => Some(CellValue::Text(text.to_string())),
+        }
+    }
+    /// Does `rule` match the cell at `addr`? Aggregates
+    /// (top/average/duplicate) scan the rule range; callers
+    /// rendering a viewport pay that per visible cell, bounded
+    /// by [`MAX_CF_RANGE_CELLS`] at rule creation.
+    pub fn cf_matches(&self, rule: &CfRule, addr: CellAddr) -> bool {
+        if !rule.contains(addr) {
+            return false;
+        }
+        let value = self.value(addr);
+        match &rule.kind {
+            CfKind::CellIs {
+                op,
+                value: operand,
+                value2,
+            } => {
+                // Excel cellIs compares numbers numerically and
+                // text/bools by equality; errors/empties match
+                // nothing except notEqual on a present value.
+                let Some(a) = self.cf_eval_operand(rule, addr, operand) else {
+                    return false;
+                };
+                match (&value, &a) {
+                    (CellValue::Number(n), CellValue::Number(m)) if n.is_finite() => {
+                        let b = value2
+                            .as_ref()
+                            .and_then(|t| self.cf_eval_operand(rule, addr, t))
+                            .and_then(|v| match v {
+                                CellValue::Number(x) => Some(x),
+                                _ => None,
+                            });
+                        op.test(*n, *m, b)
+                    }
+                    (CellValue::Empty, _) | (CellValue::Error(_), _) => false,
+                    _ => match op {
+                        CfOp::Equal => value.display().eq_ignore_ascii_case(&a.display()),
+                        CfOp::NotEqual => !value.display().eq_ignore_ascii_case(&a.display()),
+                        _ => false,
+                    },
+                }
+            }
+            CfKind::Text { op, text } => match &value {
+                CellValue::Empty | CellValue::Error(_) => false,
+                _ => op.test(&value.display(), text),
+            },
+            CfKind::Duplicate { unique } => {
+                if matches!(value, CellValue::Empty) {
+                    return false;
+                }
+                let key = cf_value_key(&value);
+                let mut count = 0usize;
+                'scan: for row in rule.lo.row..=rule.hi.row {
+                    for col in rule.lo.col..=rule.hi.col {
+                        if cf_value_key(&self.value(CellAddr::new(col, row))) == key {
+                            count += 1;
+                            if count > 1 {
+                                break 'scan; // both answers decided
+                            }
+                        }
+                    }
+                }
+                if *unique {
+                    count == 1
+                } else {
+                    count > 1
+                }
+            }
+            CfKind::Top {
+                count,
+                percent,
+                bottom,
+            } => {
+                let Some(top) = TopFilter::new(*count, *percent, *bottom) else {
+                    return false;
+                };
+                match (top.threshold(&self.cf_numbers(rule)), value) {
+                    (Some(t), CellValue::Number(n)) if n.is_finite() => {
+                        if *bottom {
+                            n <= t
+                        } else {
+                            n >= t
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            CfKind::AboveAverage { below, equal } => {
+                let nums = self.cf_numbers(rule);
+                if nums.is_empty() {
+                    return false;
+                }
+                let avg = nums.iter().sum::<f64>() / nums.len() as f64;
+                match value {
+                    CellValue::Number(n) if n.is_finite() => match (below, equal) {
+                        (false, false) => n > avg,
+                        (false, true) => n >= avg,
+                        (true, false) => n < avg,
+                        (true, true) => n <= avg,
+                    },
+                    _ => false,
+                }
+            }
+            CfKind::Formula(expr) => match self.cf_eval_operand(rule, addr, expr) {
+                Some(v) => v.truthy().unwrap_or(false),
+                None => false,
+            },
+        }
+    }
+    /// Rules matching `addr`, in priority order, honouring
+    /// stop-if-true (the stopping rule is included).
+    pub fn cf_matching_rules(&self, addr: CellAddr) -> Vec<&CfRule> {
+        let mut out = Vec::new();
+        for rule in &self.cf_rules {
+            if self.cf_matches(rule, addr) {
+                let stop = rule.stop_if_true;
+                out.push(rule);
+                if stop {
+                    break;
+                }
+            }
+        }
+        out
+    }
+    /// The format a cell actually renders with: its own
+    /// format overlaid by matching conditional rules, earlier
+    /// (higher-priority) rules winning per property.
+    pub fn effective_format(&self, addr: CellAddr) -> CellFormat {
+        let mut fmt = self.format(addr);
+        if self.cf_rules.is_empty() {
+            return fmt;
+        }
+        let (mut fill_set, mut ink_set, mut bold_set, mut italic_set) =
+            (false, false, false, false);
+        for rule in self.cf_matching_rules(addr) {
+            if !fill_set {
+                if let Some(fill) = rule.style.fill {
+                    fmt.fill = Some(fill);
+                    fill_set = true;
+                }
+            }
+            if !ink_set {
+                if let Some(ink) = rule.style.ink {
+                    fmt.ink = Some(ink);
+                    ink_set = true;
+                }
+            }
+            if !bold_set {
+                if let Some(bold) = rule.style.bold {
+                    fmt.bold = bold;
+                    bold_set = true;
+                }
+            }
+            if !italic_set {
+                if let Some(italic) = rule.style.italic {
+                    fmt.italic = italic;
+                    italic_set = true;
+                }
+            }
+        }
+        fmt
+    }
+    /// How many cells in `rule`'s range it currently matches
+    /// (inspector/status counts; bounded by the range cap).
+    pub fn cf_match_count(&self, rule: &CfRule) -> usize {
+        // Aggregate kinds get one pass over the range instead
+        // of a range scan per cell (quadratic on big ranges).
+        match &rule.kind {
+            CfKind::Duplicate { unique } => {
+                let mut freq: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for row in rule.lo.row..=rule.hi.row {
+                    for col in rule.lo.col..=rule.hi.col {
+                        let v = self.value(CellAddr::new(col, row));
+                        if !matches!(v, CellValue::Empty) {
+                            *freq.entry(cf_value_key(&v)).or_default() += 1;
+                        }
+                    }
+                }
+                return freq
+                    .values()
+                    .filter(|&&n| if *unique { n == 1 } else { n > 1 })
+                    .sum();
+            }
+            CfKind::Top {
+                count,
+                percent,
+                bottom,
+            } => {
+                let Some(top) = TopFilter::new(*count, *percent, *bottom) else {
+                    return 0;
+                };
+                let nums = self.cf_numbers(rule);
+                let Some(t) = top.threshold(&nums) else {
+                    return 0;
+                };
+                return nums
+                    .iter()
+                    .filter(|&&n| if *bottom { n <= t } else { n >= t })
+                    .count();
+            }
+            CfKind::AboveAverage { below, equal } => {
+                let nums = self.cf_numbers(rule);
+                if nums.is_empty() {
+                    return 0;
+                }
+                let avg = nums.iter().sum::<f64>() / nums.len() as f64;
+                return nums
+                    .iter()
+                    .filter(|&&n| match (below, equal) {
+                        (false, false) => n > avg,
+                        (false, true) => n >= avg,
+                        (true, false) => n < avg,
+                        (true, true) => n <= avg,
+                    })
+                    .count();
+            }
+            _ => {}
+        }
+        let mut count = 0;
+        for row in rule.lo.row..=rule.hi.row {
+            for col in rule.lo.col..=rule.hi.col {
+                if self.cf_matches(rule, CellAddr::new(col, row)) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
     /// The merged range covering `addr`, if any.
     pub fn merge_at(&self, addr: CellAddr) -> Option<(CellAddr, CellAddr)> {
         self.merges.iter().copied().find(|(a, b)| {
@@ -2521,6 +3210,24 @@ impl Sheet {
                 named.hi.row += 1;
             }
         }
+        for rule in &mut self.cf_rules {
+            if rule.lo.row >= at {
+                rule.lo.row += 1;
+            }
+            if rule.hi.row >= at {
+                rule.hi.row += 1;
+            }
+            match &mut rule.kind {
+                CfKind::Formula(expr) => *expr = shift_formula_refs(expr, 0, at, 1),
+                CfKind::CellIs { value, value2, .. } => {
+                    *value = shift_formula_refs(value, 0, at, 1);
+                    if let Some(v2) = value2 {
+                        *v2 = shift_formula_refs(v2, 0, at, 1);
+                    }
+                }
+                _ => {}
+            }
+        }
         self.recalc();
     }
     /// Delete row `at`, shifting cells up. Formula refs below the
@@ -2574,6 +3281,49 @@ impl Sheet {
             }
             if named.hi.row >= at && named.hi.row > named.lo.row {
                 named.hi.row -= 1;
+            }
+            true
+        });
+        self.cf_rules.retain_mut(|rule| {
+            if rule.lo.row == at && rule.hi.row == at {
+                return false;
+            }
+            if rule.lo.row > at {
+                rule.lo.row -= 1;
+            }
+            if rule.hi.row >= at && rule.hi.row > rule.lo.row {
+                rule.hi.row -= 1;
+            }
+            match &mut rule.kind {
+                CfKind::Formula(expr) => {
+                    *expr = rewrite_refs(expr, |a, other| {
+                        if a.row < at || (a.row == at && other.is_some_and(|o| o.row != at)) {
+                            Some(a)
+                        } else if a.row == at {
+                            None
+                        } else {
+                            Some(CellAddr::new(a.col, a.row - 1))
+                        }
+                    })
+                }
+                CfKind::CellIs { value, value2, .. } => {
+                    let shift = |text: &str| {
+                        rewrite_refs(text, |a, other| {
+                            if a.row < at || (a.row == at && other.is_some_and(|o| o.row != at)) {
+                                Some(a)
+                            } else if a.row == at {
+                                None
+                            } else {
+                                Some(CellAddr::new(a.col, a.row - 1))
+                            }
+                        })
+                    };
+                    *value = shift(value);
+                    if let Some(v2) = value2 {
+                        *v2 = shift(v2);
+                    }
+                }
+                _ => {}
             }
             true
         });
@@ -2631,6 +3381,49 @@ impl Sheet {
             }
             if named.hi.col >= at && named.hi.col > named.lo.col {
                 named.hi.col -= 1;
+            }
+            true
+        });
+        self.cf_rules.retain_mut(|rule| {
+            if rule.lo.col == at && rule.hi.col == at {
+                return false;
+            }
+            if rule.lo.col > at {
+                rule.lo.col -= 1;
+            }
+            if rule.hi.col >= at && rule.hi.col > rule.lo.col {
+                rule.hi.col -= 1;
+            }
+            match &mut rule.kind {
+                CfKind::Formula(expr) => {
+                    *expr = rewrite_refs(expr, |a, other| {
+                        if a.col < at || (a.col == at && other.is_some_and(|o| o.col != at)) {
+                            Some(a)
+                        } else if a.col == at {
+                            None
+                        } else {
+                            Some(CellAddr::new(a.col - 1, a.row))
+                        }
+                    })
+                }
+                CfKind::CellIs { value, value2, .. } => {
+                    let shift = |text: &str| {
+                        rewrite_refs(text, |a, other| {
+                            if a.col < at || (a.col == at && other.is_some_and(|o| o.col != at)) {
+                                Some(a)
+                            } else if a.col == at {
+                                None
+                            } else {
+                                Some(CellAddr::new(a.col - 1, a.row))
+                            }
+                        })
+                    };
+                    *value = shift(value);
+                    if let Some(v2) = value2 {
+                        *v2 = shift(v2);
+                    }
+                }
+                _ => {}
             }
             true
         });
@@ -5258,6 +6051,63 @@ impl Sheet {
                 named.hi.row
             ));
         }
+        for rule in &self.cf_rules {
+            let opt_colour = |c: Option<u32>| {
+                c.map(|c| format!("{:06x}", c & 0xFF_FFFF))
+                    .unwrap_or_default()
+            };
+            let opt_bool = |b: Option<bool>| match b {
+                Some(true) => "1",
+                Some(false) => "0",
+                None => "",
+            };
+            let mut line = format!(
+                "cf|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                rule.lo.col,
+                rule.lo.row,
+                rule.hi.col,
+                rule.hi.row,
+                rule.stop_if_true as u8,
+                opt_colour(rule.style.fill),
+                opt_colour(rule.style.ink),
+                opt_bool(rule.style.bold),
+                opt_bool(rule.style.italic),
+            );
+            match &rule.kind {
+                CfKind::CellIs { op, value, value2 } => {
+                    line.push_str(&format!(
+                        "|cellis|{}|{}|{}",
+                        op.token(),
+                        esc(value),
+                        esc(value2.as_deref().unwrap_or_default())
+                    ));
+                }
+                CfKind::Text { op, text } => {
+                    line.push_str(&format!("|text|{}|{}", op.token(), esc(text)));
+                }
+                CfKind::Duplicate { unique } => {
+                    line.push_str(&format!("|duplicate|{}", *unique as u8));
+                }
+                CfKind::Top {
+                    count,
+                    percent,
+                    bottom,
+                } => {
+                    line.push_str(&format!(
+                        "|top|{count}|{}|{}",
+                        *percent as u8, *bottom as u8
+                    ));
+                }
+                CfKind::AboveAverage { below, equal } => {
+                    line.push_str(&format!("|average|{}|{}", *below as u8, *equal as u8));
+                }
+                CfKind::Formula(expr) => {
+                    line.push_str(&format!("|formula|{}", esc(expr)));
+                }
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
         out
     }
     pub fn from_own_format(s: &str) -> Result<Self, String> {
@@ -5444,6 +6294,71 @@ impl Sheet {
                             if !kind.needs_reference() || reference.is_some() || val.is_some() {
                                 sheet.set_filter_dynamic(c, dynamic);
                             }
+                        }
+                    }
+                }
+                Some("cf") => {
+                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
+                    let colour = |i: usize| {
+                        f.get(i)
+                            .filter(|v| v.len() == 6)
+                            .and_then(|v| u32::from_str_radix(v, 16).ok())
+                    };
+                    let opt_bool = |i: usize| match f.get(i).map(|v| v.as_str()) {
+                        Some("1") => Some(true),
+                        Some("0") => Some(false),
+                        _ => None,
+                    };
+                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
+                        let kind = match f.get(10).map(|v| v.as_str()) {
+                            Some("cellis") => {
+                                f.get(11).and_then(|t| CfOp::from_token(t)).map(|op| {
+                                    CfKind::CellIs {
+                                        op,
+                                        value: f.get(12).cloned().unwrap_or_default(),
+                                        value2: f.get(13).filter(|v| !v.is_empty()).cloned(),
+                                    }
+                                })
+                            }
+                            Some("text") => {
+                                f.get(11).and_then(|t| CfTextOp::from_token(t)).map(|op| {
+                                    CfKind::Text {
+                                        op,
+                                        text: f.get(12).cloned().unwrap_or_default(),
+                                    }
+                                })
+                            }
+                            Some("duplicate") => Some(CfKind::Duplicate {
+                                unique: f.get(11).map(|v| v == "1").unwrap_or(false),
+                            }),
+                            Some("top") => n(11).map(|count| CfKind::Top {
+                                count,
+                                percent: f.get(12).map(|v| v == "1").unwrap_or(false),
+                                bottom: f.get(13).map(|v| v == "1").unwrap_or(false),
+                            }),
+                            Some("average") => Some(CfKind::AboveAverage {
+                                below: f.get(11).map(|v| v == "1").unwrap_or(false),
+                                equal: f.get(12).map(|v| v == "1").unwrap_or(false),
+                            }),
+                            Some("formula") => f
+                                .get(11)
+                                .filter(|v| !v.is_empty())
+                                .map(|expr| CfKind::Formula(expr.clone())),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            sheet.add_cf_rule_quiet(CfRule {
+                                lo: CellAddr::new(c1.min(c2), r1.min(r2)),
+                                hi: CellAddr::new(c1.max(c2), r1.max(r2)),
+                                kind,
+                                style: CfStyle {
+                                    fill: colour(6),
+                                    ink: colour(7),
+                                    bold: opt_bool(8),
+                                    italic: opt_bool(9),
+                                },
+                                stop_if_true: f.get(5).map(|v| v == "1").unwrap_or(false),
+                            });
                         }
                     }
                 }
@@ -6047,6 +6962,19 @@ fn text_format_section(n: f64, section: &str) -> Option<String> {
         "{prefix}{body}{}{suffix}",
         if percent { "%" } else { "" }
     ))
+}
+
+/// Duplicate/unique comparison key: type-aware, text
+/// case-insensitive, numbers by exact bits (Excel compares
+/// the stored value, not the display rounding).
+fn cf_value_key(value: &CellValue) -> String {
+    match value {
+        CellValue::Empty => "empty".into(),
+        CellValue::Number(n) => format!("n:{}", n.to_bits()),
+        CellValue::Text(t) => format!("t:{}", t.to_lowercase()),
+        CellValue::Bool(b) => format!("b:{b}"),
+        CellValue::Error(e) => format!("e:{e}"),
+    }
 }
 
 fn literal_value(input: &str) -> CellValue {
@@ -8925,5 +9853,87 @@ mod tests {
         assert!(d.is_stale(serial + 1));
         assert!(!d.is_stale(serial));
         assert!(d.reanchored(0).is_none());
+    }
+    #[test]
+    fn leap20_conditional_formatting_kinds_and_priority() {
+        let mut s = Sheet::new("CF");
+        for (addr, input) in [
+            ("A1", "10"),
+            ("A2", "200"),
+            ("A3", "200"),
+            ("A4", "5"),
+            ("B1", "done"),
+            ("B2", "pending"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), input);
+        }
+        let a = |x: &str| CellAddr::parse(x).unwrap();
+        // CellIs + duplicate + text + top + average + formula.
+        assert!(s.add_cf_rule(
+            CfRule::parse(">100 fill:FFC7CE ink:9C0006 bold", a("A1"), a("A4")).unwrap()
+        ));
+        assert!(s.add_cf_rule(CfRule::parse("duplicate fill:FFEB9C", a("A1"), a("A4")).unwrap()));
+        assert!(s.add_cf_rule(
+            CfRule::parse("contains:done fill:C6EFCE ink:006100", a("B1"), a("B2")).unwrap()
+        ));
+        assert!(s.add_cf_rule(CfRule::parse("top:1 fill:DDEBF7", a("A1"), a("A4")).unwrap()));
+        assert!(
+            s.add_cf_rule(CfRule::parse("formula:$A1>50 fill:FFF2CC", a("A1"), a("A4")).unwrap())
+        );
+        // A2: >100 wins fill/ink/bold; duplicate/top/formula
+        // also match but contribute nothing already set.
+        let fmt = s.effective_format(a("A2"));
+        assert_eq!(fmt.fill, Some(0xFFC7CE));
+        assert_eq!(fmt.ink, Some(0x9C0006));
+        assert!(fmt.bold);
+        assert_eq!(s.cf_matching_rules(a("A2")).len(), 4);
+        // A1 matches none; B1 matches text; B2 none.
+        assert_eq!(s.effective_format(a("A1")).fill, None);
+        assert_eq!(s.effective_format(a("B1")).fill, Some(0xC6EFCE));
+        assert_eq!(s.effective_format(a("B2")).fill, None);
+        // Between / average / unique on a fresh sheet.
+        let mut t = Sheet::new("T");
+        for (i, v) in ["1", "2", "3", "100"].iter().enumerate() {
+            t.set(CellAddr::new(0, i as u32), *v);
+        }
+        assert!(t.add_cf_rule(CfRule::parse("between 2 3 fill:111111", a("A1"), a("A4")).unwrap()));
+        assert!(
+            t.add_cf_rule(CfRule::parse("above-average fill:222222", a("A1"), a("A4")).unwrap())
+        );
+        assert!(t.add_cf_rule(CfRule::parse("unique ink:333333", a("A1"), a("A4")).unwrap()));
+        assert_eq!(t.effective_format(a("A2")).fill, Some(0x111111));
+        assert_eq!(t.effective_format(a("A4")).fill, Some(0x222222));
+        assert_eq!(t.effective_format(a("A1")).ink, Some(0x333333));
+        // Stop-if-true ends the cascade.
+        let mut u = Sheet::new("U");
+        u.set(a("A1"), "50");
+        assert!(u.add_cf_rule(CfRule::parse(">10 fill:AAAAAA stop", a("A1"), a("A1")).unwrap()));
+        assert!(u.add_cf_rule(CfRule::parse(">10 ink:BBBBBB", a("A1"), a("A1")).unwrap()));
+        assert_eq!(u.cf_matching_rules(a("A1")).len(), 1);
+        assert_eq!(u.effective_format(a("A1")).ink, None);
+        // Undo removes the last rule; clear-in-range counts.
+        assert!(u.undo());
+        assert_eq!(u.cf_rules.len(), 1);
+        assert_eq!(u.clear_cf_rules_in(a("A1"), a("A1")), 1);
+        assert!(u.cf_rules.is_empty());
+        // Own-format round trip keeps every kind + style.
+        let text = s.to_own_format();
+        assert!(text.contains("cf|"), "{text}");
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(back.cf_rules, s.cf_rules);
+        assert_eq!(back.effective_format(a("A2")).fill, Some(0xFFC7CE));
+        // Insert/delete row shifts rule ranges.
+        let mut v = Sheet::new("V");
+        v.set(a("A2"), "9");
+        assert!(v.add_cf_rule(CfRule::parse(">5 fill:123456", a("A2"), a("A3")).unwrap()));
+        v.insert_row(0);
+        assert_eq!(v.cf_rules[0].lo, a("A3"));
+        assert_eq!(v.effective_format(a("A3")).fill, Some(0x123456));
+        v.delete_row(0);
+        assert_eq!(v.cf_rules[0].lo, a("A2"));
+        // Bad prompt forms refuse.
+        assert!(CfRule::parse("frobnicate", a("A1"), a("A2")).is_none());
+        assert!(CfRule::parse("> fill:ZZZZZZ", a("A1"), a("A2")).is_none());
+        assert!(CfRule::parse("top:9999", a("A1"), a("A2")).is_none());
     }
 }

@@ -1045,11 +1045,15 @@ app, the testing still owed before the app can be called done.
       snapper/timeshift, pactl/udisksctl/upower/rfkill/
       brightnessctl userspace, locales/keyboard/tzdata),
       validator presence-pinned in validate-distro
-- [ ] Snapshot tool configuration (snapper config or
-      timeshift.json) wired into installer/first-boot so
-      crabby-update's snapshot gate can pass without the
-      --i-understand-no-snapshot override; packages ship,
-      nothing configures or restores a snapshot yet
+- [x] Snapshot tool configuration wired into first boot
+      (2026-12-18, glint): crabby-snapshot-setup.service runs
+      --boot-apply every boot (gated off recovery/smoke);
+      installed btrfs root staged once, live/ext4/absent-snapper
+      log a skip at rc0, idempotent already-ready, interrupted
+      staging repaired config-untouched; fixture-tested in
+      validate-distro.sh. Timeshift still needs the user's
+      backup-device choice; subvolume conversion + real
+      snapshot/rollback proof stay owed below
 - [x] Helper security review (2026-12-18, glint): validation
       core, sandbox executor, GUI client and wizard bridge
       reviewed; findings fixed with regression tests (see
@@ -1546,14 +1550,24 @@ app, the testing still owed before the app can be called done.
       bounded 0600 decision log (rotation, corrupt/symlink
       refusal, sanitization). crabby-shell 834 lib + 16 bin
       offline; model/fixture evidence only
+- [x] Complete-OS applet consumers round 6 (2026-12-18,
+      glint): `session_services` orchestrator — one
+      injected-input tick drives idle_watcher -> actuator
+      batch via executor seam, family_session events, and
+      policy_audit recording of family-block and idle
+      lock/sleep/hibernate dispatch/refusal decisions
+      (audit failure surfaced, never fatal), next-wake =
+      min(idle deadline, family cadence, caller cap).
+      crabby-shell 892 lib + 16 bin offline (14 new,
+      fake executor); model/seam evidence only
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade
       consulting `policy_gate`, login/lock consulting
       `family_decision_now` (usage accounting landed round 3,
       `family_usage`), shell file views consuming
-      `explorer_view_defaults`, session loop driving the
-      `idle_watcher` + `idle_actuators` models with real
+      `explorer_view_defaults`, session loop driving
+      `session_services` with real
       blank/lock/suspend on a live session, family session
       watcher observing a real login, policy audit written
       by the real agent facade,

@@ -3556,6 +3556,12 @@ pub struct OutgoingMessage {
     /// `attachments` must be empty (they are inside the
     /// protected inner part).
     pub pgp_mime_content_type: Option<String>,
+    /// Leap-17 iMIP: prebuilt `multipart/alternative`
+    /// content type carrying a `text/calendar` scheduling
+    /// part; `body` is emitted verbatim under it and
+    /// `attachments` must be empty. Mutually exclusive with
+    /// the PGP/MIME prebuilt body.
+    pub imip_content_type: Option<String>,
     /// Leap-16 Autocrypt header value for our own key,
     /// emitted folded. `None` when no own key / opted out.
     pub autocrypt_header: Option<String>,
@@ -3733,6 +3739,7 @@ impl OutgoingMessage {
             date_unix: now_unix,
             attachments: draft.attachments.clone(),
             pgp_mime_content_type: draft.pgp_mime_content_type.clone(),
+            imip_content_type: None,
             autocrypt_header: None,
         }
     }
@@ -3909,7 +3916,31 @@ impl OutgoingMessage {
         }
         out.push_str("MIME-Version: 1.0\r\n");
         let body = self.body.replace("\r\n", "\n").replace('\r', "\n");
-        if let Some(content_type) = &self.pgp_mime_content_type {
+        if self.pgp_mime_content_type.is_some() && self.imip_content_type.is_some() {
+            return invalid("message carries both PGP/MIME and iMIP prebuilt bodies");
+        }
+        if let Some(content_type) = &self.imip_content_type {
+            // Leap-17 iMIP scheduling reply: prebuilt
+            // multipart/alternative with a text/calendar
+            // part. Anything else is refused so a draft
+            // cannot smuggle an arbitrary content type.
+            if !self.attachments.is_empty() {
+                return invalid("iMIP message carries attachments outside the scheduling part");
+            }
+            let lower = content_type.to_ascii_lowercase();
+            if !lower.starts_with("multipart/alternative")
+                || !lower.contains("boundary=")
+                || content_type.chars().any(|c| c.is_control())
+                || content_type.len() > 512
+                || !body.contains("text/calendar")
+                || !body.contains("BEGIN:VCALENDAR")
+            {
+                return invalid("iMIP content type/body is not a scheduling multipart");
+            }
+            out.push_str(&fold_header(&format!("Content-Type: {content_type}")));
+            out.push_str("\r\n\r\n");
+            out.push_str(&body.replace('\n', "\r\n"));
+        } else if let Some(content_type) = &self.pgp_mime_content_type {
             // Leap-16 PGP/MIME: body is the prebuilt RFC 3156
             // multipart. Attachments outside it would leak
             // around the envelope, so they are refused.
@@ -5514,10 +5545,7 @@ fn sync_with_client_auth_view<T: Transport>(
                     report.quota_error = Some(scrub(&e.to_string(), Some(secret)));
                 }
             }
-            report.quota_pressure = store
-                .quota
-                .worst_pressure(account_id)
-                .map(|p| p.label());
+            report.quota_pressure = store.quota.worst_pressure(account_id).map(|p| p.label());
         }
         Ok(())
     })();
@@ -7708,6 +7736,7 @@ mod tests {
             date_unix: 1_765_000_000,
             attachments: Vec::new(),
             pgp_mime_content_type: None,
+            imip_content_type: None,
             autocrypt_header: None,
         }
     }
@@ -10593,6 +10622,7 @@ mod tests {
             date_unix: 1_700_000_000,
             attachments: vec![],
             pgp_mime_content_type: None,
+            imip_content_type: None,
             autocrypt_header: None,
         };
         let raw = msg.build_raw().unwrap();
@@ -12014,6 +12044,7 @@ mod tests {
                 b"%PDF".to_vec(),
             )],
             pgp_mime_content_type: None,
+            imip_content_type: None,
             autocrypt_header: None,
         };
         let raw = msg.build_raw().unwrap();

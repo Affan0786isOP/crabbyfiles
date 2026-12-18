@@ -6349,6 +6349,39 @@ fn build_app(args: &Args) -> Result<App, String> {
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
+            // Leap-17: write the reply handoff for Crabby
+            // Mail to consume into its Outbox (review +
+            // confirm there, or --queue-itip-reply). Writing
+            // the handoff sends nothing; the plan above is
+            // unconfirmed, so Mail re-validates and asks for
+            // its own confirmation before queueing.
+            for outcome in &outcomes {
+                if let Some(handoff) = crabby_calendar::build_reply_handoff(outcome, &my_address, 0)
+                {
+                    let handoff_path = std::env::var("CRABBY_ITIP_HANDOFF")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|_| {
+                            store_path
+                                .as_ref()
+                                .and_then(|p| p.parent().map(|d| d.join("itip-reply.handoff")))
+                                .unwrap_or_else(|| std::path::PathBuf::from("itip-reply.handoff"))
+                        });
+                    match std::fs::write(&handoff_path, handoff) {
+                        Ok(()) => {
+                            status = format!(
+                                "{status}; reply handoff written to {} for Crabby Mail to review and queue (nothing sent)",
+                                handoff_path.display()
+                            );
+                        }
+                        Err(e) => {
+                            status = format!(
+                                "{status}; could not write reply handoff {}: {e}",
+                                handoff_path.display()
+                            );
+                        }
+                    }
+                }
+            }
             if let Some(path) = &store_path {
                 save_store_with_meta(&store, &meta, path)
                     .map_err(|e| format!("cannot save store {}: {e}", path.display()))?;
@@ -6367,8 +6400,7 @@ fn build_app(args: &Args) -> Result<App, String> {
                         docs.push(doc);
                     }
                 }
-                meta.availability_ics =
-                    write_vavailability_ics(&docs, DateTime::midnight(today));
+                meta.availability_ics = write_vavailability_ics(&docs, DateTime::midnight(today));
             }
             if store_path.is_some() {
                 let report = merge_import(&mut store, imp);

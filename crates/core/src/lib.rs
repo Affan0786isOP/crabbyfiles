@@ -101,12 +101,21 @@
 //!   path+size+mtime+target box (no stale thumbnails, no clear-all)
 //! - [`update`]: signed release manifest (Ed25519), verified download,
 //!   staged replace-on-restart; no server/key configured yet
+//! - [`clipboard_formats`]: file-clipboard wire formats (marker text,
+//!   text/uri-list, GNOME copied-files, CF_HDROP + Preferred
+//!   DropEffect, macOS filenames plist) parse/encode
+//! - [`drag_drop`]: internal drag-and-drop effect rules, drop
+//!   validation/planning, edge auto-scroll, spring-loaded hover
+//! - [`shell_extensions`]: honest shell-extension support matrix
+//!   (outbound registration vs never-loaded native handlers)
 
 pub mod agent;
 pub mod archive;
 pub mod bzip2;
 pub mod checksum;
+pub mod clipboard_formats;
 pub mod containers;
+pub mod drag_drop;
 pub mod dup_detect;
 pub mod dup_plan;
 pub mod duplicates;
@@ -118,14 +127,14 @@ pub mod library;
 pub mod links;
 pub mod loader;
 pub mod lzma;
-pub mod nearby;
 pub mod namecheck;
+pub mod nearby;
 pub mod net;
 pub mod ntfs_acl;
 pub mod opjournal;
-pub mod organize_plan;
 pub mod opqueue;
 pub mod ops;
+pub mod organize_plan;
 pub mod password_prompt;
 pub mod permissions;
 pub mod preview;
@@ -137,6 +146,7 @@ pub mod search;
 pub mod sevenzip;
 pub mod sftp;
 pub mod sha256;
+pub mod shell_extensions;
 pub mod smb;
 pub mod speedtest;
 pub mod storage;
@@ -169,6 +179,12 @@ pub use archive::{
     ZipWriter,
 };
 pub use bzip2::{decode_bzip2, is_bzip2};
+pub use checksum::{
+    build_manifest, find_manifest, format_manifest, is_manifest_name, parse_manifest,
+    verify_manifest, ManifestBuild, ManifestEntry, ManifestError, ManifestOptions, ManifestParse,
+    SkipReason, SkippedEntry, VerifyEntry, VerifyOptions, VerifyReport, VerifyStatus,
+    MANIFEST_CANDIDATES, MANIFEST_NAME,
+};
 pub use dup_detect::{
     format_detect_plan_text, has_hostile_chars, is_system_path, normalize_name,
     plan_duplicate_detection, sanitize_display_name, CandidateKind, DetectCandidate, DetectGroup,
@@ -190,9 +206,18 @@ pub use entry::{
     folder_size, format_size, home_dir, list_directory, places, sort_entries, usage_report, Entry,
     Kind, Listing, Place, SortKey, UsageReport,
 };
+pub use folder_compare::{
+    apply_folder_sync_plan, compare_folders, format_folder_compare_report, plan_folder_sync,
+    sync_folders, FolderCompareEntry, FolderCompareFailure, FolderCompareKind,
+    FolderCompareOptions, FolderCompareReport, FolderCompareStatus, FolderCompareSummary,
+    FolderHashMode, FolderSideInfo, FolderSyncAction, FolderSyncActionKind, FolderSyncApplyOptions,
+    FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan, FolderSyncSummary,
+    DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES, MAX_COMPARE_FAILURES,
+};
 pub use grouping::{
     civil_from_days, date_bucket, days_from_civil, group_entries, grouped_content_height,
-    grouped_grid_cell_top, grouped_grid_col, grouped_grid_content_height, grouped_grid_header_top,
+    grouped_grid_cell_top, grouped_grid_cell_top_with_tops, grouped_grid_col,
+    grouped_grid_content_height, grouped_grid_header_top, grouped_grid_header_tops,
     grouped_grid_hit, grouped_header_top, grouped_hit, grouped_row_top, grouped_visible_order,
     is_structured_filter_query, local_day, name_bucket, parse_date, parse_filter_query, parse_size,
     posix_tz_utc_offset_minutes, size_bucket, sort_entries_spec, summarize_selection,
@@ -209,6 +234,10 @@ pub use loader::{spawn_loader, LoadEvent, LoadRequest, LoadResult, Loader, LOAD_
 pub use lzma::{
     decode_lzma, decode_lzma2, decode_lzma_alone, decode_lzma_consumed, encode_lzma,
     encode_lzma_alone, lzma2_dict_size, LzmaProps,
+};
+pub use namecheck::{
+    audit_name, audit_names, audit_tree, suggest_safe_name, windows_equivalence_key, NameAudit,
+    NameAuditOptions, NameIssue, NameIssueKind, MAX_COMPONENT, MAX_PATH_CHARS,
 };
 pub use nearby::{
     decode_header, decode_packet, derive_pin, encode_announcement, encode_discovery_query,
@@ -227,26 +256,15 @@ pub use ntfs_acl::{
     GenericMapping, IssueSeverity, RightsPreset, Sid, SpecificRight, SPECIFIC_RIGHTS,
 };
 pub use opjournal::{
-    assess_step, decode_journal, decode_journal_recover, encode_journal,
-    execute_batch_rename_plan, execute_recovery_actions, execute_redo, execute_undo,
-    plan_batch_renames, plan_batch_renames_fs, plan_recovery, plan_redo, plan_undo,
-    probe_existence, requests_from_spec, BatchExecutionReport, BatchRenameOptions,
-    BatchRenamePlan, BatchRenameSummary, CaseMode, CollisionPolicy, ExecutionStep, Existence,
-    Journal, JournalError, JournalStep, JournalStepKind, JournalStore, JournalTransaction,
-    PlanError, PlannedRename, RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport,
-    RenameIssue, RenameRequest, StepAssessment, StepKind, StepState, StepVerdict,
-    TransactionState, UndoPlan, MAX_BATCH_RENAMES, MAX_JOURNAL_BYTES, MAX_JOURNAL_STEPS,
-    MAX_JOURNAL_TRANSACTIONS,
-};
-pub use organize_plan::{
-    format_organize_plan_text, organize_category_for_extension, organize_extension_of,
-    plan_organize_rules, validate_organize_rules, OrganizeBlockReason, OrganizeCandidate,
-    OrganizeCollision, OrganizeExcludeReason, OrganizeExcluded, OrganizeFolderSummary,
-    OrganizeKind, OrganizeMoveStatus, OrganizeOptions, OrganizePlanReport, OrganizeRuleIssue,
-    OrganizeRuleIssueKind, OrganizeRuleReport, OrganizeRuleSpec, OrganizeSummary,
-    PlannedOrganizeMove, MAX_ORGANIZE_CANDIDATES, MAX_ORGANIZE_DEST_DEPTH,
-    MAX_ORGANIZE_EXISTING, MAX_ORGANIZE_EXTENSIONS, MAX_ORGANIZE_LISTED, MAX_ORGANIZE_MOVES,
-    MAX_ORGANIZE_PATH_BYTES, MAX_ORGANIZE_RULES, MAX_ORGANIZE_TEMPLATE_BYTES,
+    assess_step, decode_journal, decode_journal_recover, encode_journal, execute_batch_rename_plan,
+    execute_recovery_actions, execute_redo, execute_undo, plan_batch_renames,
+    plan_batch_renames_fs, plan_recovery, plan_redo, plan_undo, probe_existence,
+    requests_from_spec, BatchExecutionReport, BatchRenameOptions, BatchRenamePlan,
+    BatchRenameSummary, CaseMode, CollisionPolicy, ExecutionStep, Existence, Journal, JournalError,
+    JournalStep, JournalStepKind, JournalStore, JournalTransaction, PlanError, PlannedRename,
+    RecoveryAction, RecoveryDirection, RecoveryPlan, RecoveryReport, RenameIssue, RenameRequest,
+    StepAssessment, StepKind, StepState, StepVerdict, TransactionState, UndoPlan,
+    MAX_BATCH_RENAMES, MAX_JOURNAL_BYTES, MAX_JOURNAL_STEPS, MAX_JOURNAL_TRANSACTIONS,
 };
 pub use opqueue::{
     default_copy_workers, ConflictAnswer, ConflictChoice, JobControl, JobKind, JobOutcome, OpEvent,
@@ -256,6 +274,16 @@ pub use ops::{
     copy_path, copy_path_report, delete_path, delete_path_report, move_path, ConflictPolicy,
     CopyReport, DeleteReport, OpError, OpFailure, OpProgress, OpResult, UndoAction, UndoStack,
     MAX_RECORDED_FAILURES, MAX_TREE_DEPTH, MAX_UNDO_ACTIONS,
+};
+pub use organize_plan::{
+    format_organize_plan_text, organize_category_for_extension, organize_extension_of,
+    plan_organize_rules, validate_organize_rules, OrganizeBlockReason, OrganizeCandidate,
+    OrganizeCollision, OrganizeExcludeReason, OrganizeExcluded, OrganizeFolderSummary,
+    OrganizeKind, OrganizeMoveStatus, OrganizeOptions, OrganizePlanReport, OrganizeRuleIssue,
+    OrganizeRuleIssueKind, OrganizeRuleReport, OrganizeRuleSpec, OrganizeSummary,
+    PlannedOrganizeMove, MAX_ORGANIZE_CANDIDATES, MAX_ORGANIZE_DEST_DEPTH, MAX_ORGANIZE_EXISTING,
+    MAX_ORGANIZE_EXTENSIONS, MAX_ORGANIZE_LISTED, MAX_ORGANIZE_MOVES, MAX_ORGANIZE_PATH_BYTES,
+    MAX_ORGANIZE_RULES, MAX_ORGANIZE_TEMPLATE_BYTES,
 };
 pub use permissions::{
     aggregate_modes, apply_bit_masks, apply_mode_batch, apply_uniform_mode, parse_octal_mode,
@@ -299,6 +327,10 @@ pub use sevenzip::{
     SevenZipWriter,
 };
 pub use sha256::{sha256_hex, Sha256};
+pub use speedtest::{
+    fmt_bytes as speed_fmt_bytes, fmt_count as speed_fmt_count, fmt_duration as speed_fmt_duration,
+    run_speed_test, SpeedConfig, SpeedProgress, SpeedReport,
+};
 pub use storage::{
     decode_snapshot, diff_snapshots, encode_snapshot, format_storage_report, scan_storage,
     scan_storage_with, storage_category_for_extension, storage_extension, AgeBucket,
@@ -312,32 +344,10 @@ pub use storage::{
     DEFAULT_STALE_AFTER_SECS as STORAGE_DEFAULT_STALE_AFTER_SECS,
     MAX_RECORDED_ERRORS as STORAGE_MAX_RECORDED_ERRORS,
 };
-pub use speedtest::{
-    fmt_bytes as speed_fmt_bytes, fmt_count as speed_fmt_count, fmt_duration as speed_fmt_duration,
-    run_speed_test, SpeedConfig, SpeedProgress, SpeedReport,
-};
 pub use tar::{
     extract_tar, extract_tar_gz, extract_tar_gz_with_report, extract_tar_with_report, gunzip, gzip,
     gzip_filename, gzip_mtime, is_gzip, list_tar, list_tar_gz, looks_like_tar, read_tar_entry,
     write_tar_file, write_tar_gz_file, TarEntry, TarKind, TarWriter,
-};
-pub use checksum::{
-    build_manifest, find_manifest, format_manifest, is_manifest_name, parse_manifest,
-    verify_manifest, ManifestBuild, ManifestEntry, ManifestError, ManifestOptions,
-    ManifestParse, SkipReason, SkippedEntry, VerifyEntry, VerifyOptions, VerifyReport,
-    VerifyStatus, MANIFEST_CANDIDATES, MANIFEST_NAME,
-};
-pub use namecheck::{
-    audit_name, audit_names, audit_tree, suggest_safe_name, windows_equivalence_key, NameAudit,
-    NameAuditOptions, NameIssue, NameIssueKind, MAX_COMPONENT, MAX_PATH_CHARS,
-};
-pub use folder_compare::{
-    apply_folder_sync_plan, compare_folders, format_folder_compare_report, plan_folder_sync,
-    sync_folders, FolderCompareEntry, FolderCompareFailure, FolderCompareKind,
-    FolderCompareOptions, FolderCompareReport, FolderCompareStatus, FolderCompareSummary,
-    FolderHashMode, FolderSideInfo, FolderSyncAction, FolderSyncActionKind, FolderSyncApplyOptions,
-    FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan, FolderSyncSummary,
-    DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES, MAX_COMPARE_FAILURES,
 };
 pub use xz::{decode_xz, encode_xz, is_xz};
 pub use zstd::{decode_zstd, is_zstd};
@@ -354,9 +364,9 @@ pub use transfer_plan::{
     TransferCandidate, TransferConflict, TransferExcludeReason, TransferKind, TransferOptions,
     TransferOrder, TransferPlanReport, TransferSummary, VerifyMode, VerifyStep, WorkerLane,
     DEFAULT_TRANSFER_CHECKPOINT_BYTES, DEFAULT_TRANSFER_CHUNK_BYTES, MAX_TRANSFER_CHECKPOINTS,
-    MAX_TRANSFER_DEPTH, MAX_TRANSFER_EXISTING, MAX_TRANSFER_ITEMS, MAX_TRANSFER_LISTED,
-    MAX_TRANSFER_PATH_BYTES, MAX_TRANSFER_RENAME_SUFFIX, MAX_TRANSFER_WORKERS,
-    MAX_TRANSFER_CHUNK_BYTES, MIN_TRANSFER_CHUNK_BYTES, TRANSFER_SAMPLE_RANGE_BYTES,
+    MAX_TRANSFER_CHUNK_BYTES, MAX_TRANSFER_DEPTH, MAX_TRANSFER_EXISTING, MAX_TRANSFER_ITEMS,
+    MAX_TRANSFER_LISTED, MAX_TRANSFER_PATH_BYTES, MAX_TRANSFER_RENAME_SUFFIX, MAX_TRANSFER_WORKERS,
+    MIN_TRANSFER_CHUNK_BYTES, TRANSFER_SAMPLE_RANGE_BYTES,
 };
 pub use trash::{Trash, TrashItem};
 pub use watch::{
@@ -370,8 +380,8 @@ pub use watch_coalesce::{
 pub use watch_session::{
     merge_changes, WatchMode, WatchSession, WatchSessionOptions, WatchSessionStats,
     DEFAULT_INDEX_POLL_INTERVAL_MS, DEFAULT_INDEX_TRUNCATION_RESCAN_COOLDOWN_MS,
-    DEFAULT_INDEX_WATCH_DEPTH, DEFAULT_MAX_INDEX_ROOTS,
-    DEFAULT_POLL_INTERVAL_MS, DEFAULT_TRUNCATION_RESCAN_COOLDOWN_MS,
+    DEFAULT_INDEX_WATCH_DEPTH, DEFAULT_MAX_INDEX_ROOTS, DEFAULT_POLL_INTERVAL_MS,
+    DEFAULT_TRUNCATION_RESCAN_COOLDOWN_MS,
 };
 pub use watch_snapshot::{
     collect_snapshot, file_id_for_metadata, file_id_for_path, mix_file_id, snapshot_entry,
@@ -413,6 +423,20 @@ pub use update::{
     UPDATE_PUBLIC_KEY,
 };
 
+pub use clipboard_formats::{
+    decode_cf_hdrop, decode_mac_filenames_plist, encode_cf_hdrop, encode_crabby_marker,
+    encode_gnome_copied_files, encode_mac_filenames_plist, encode_uri_list, file_uri_for_path,
+    parse_clipboard_text, path_from_file_uri, ClipboardEffect, ClipboardFormat, FileClipboard,
+    CRABBY_CLIP_MARKER, MAX_CLIPBOARD_PATHS,
+};
+pub use drag_drop::{
+    drag_autoscroll_velocity, marquee_rows, plan_drop, resolve_drop_effect, same_volume,
+    volume_key, DragModifiers, DropEffect, DropPlan, DropReject, SpringLoad,
+};
+pub use shell_extensions::{
+    format_shell_extension_matrix, shell_extension_matrix, shell_extension_summary,
+    ShellExtensionKind, ShellExtensionRow, ShellExtensionSupport, ShellOs,
+};
 pub use thumb_cache::{
     PendingThumbs, ThumbCache, ThumbCacheStats, ThumbKey, DEFAULT_THUMB_BUDGET_BYTES,
     DEFAULT_THUMB_MAX_ENTRIES, DEFAULT_THUMB_MAX_PENDING, NEGATIVE_ENTRY_BYTES,

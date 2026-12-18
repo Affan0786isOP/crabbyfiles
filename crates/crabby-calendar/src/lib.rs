@@ -30,6 +30,20 @@ pub use availability::{
     MAX_AVAILABILITY_SLOTS, MAX_DAILY_WINDOWS,
 };
 pub mod caldav;
+pub mod calendar_meta;
+pub use calendar_meta::{
+    normalize_color, normalize_source, parse_calendar_meta, parse_document_meta, plan_subscription,
+    uri_host, write_calendar_meta, write_conference, CalendarImage, CalendarMeta, Conference,
+    ConferenceFeature, ConferenceSafety, DocumentMeta, EventConferences, ImageDisplay, ImagePlan,
+    MetaError, MetaResult, SubscriptionPlan, MAX_CONFERENCES_PER_EVENT, MAX_INLINE_IMAGE_BYTES,
+    MAX_META_BYTES, MAX_REFRESH_SECS, MIN_REFRESH_SECS,
+};
+pub mod participant;
+pub use participant::{
+    normalize_address, parse_participants, plan_roster, write_participant, Participant,
+    ParticipantError, ParticipantResult, ParticipantType, RosterEntry, RosterEntryKind, RosterPlan,
+    MAX_PARTICIPANTS_PER_EVENT, MAX_PARTICIPANT_BYTES, MAX_PARTICIPANT_FIELD_BYTES,
+};
 pub mod caldav_sync;
 pub mod conflict_planner;
 pub use conflict_planner::{
@@ -47,10 +61,11 @@ pub mod itip;
 pub use itip::{
     accept_counter, apply_itip, apply_proposal, build_add, build_cancel, build_cancel_document,
     build_counter, build_decline_counter, build_imip_body, build_publish, build_refresh,
-    build_refresh_request, build_request, event_changes, extract_imip, extract_method,
-    imip_subject, outcome_status_line, parse_itip, plan_itip, plan_reply_transport, ItipAction,
-    ItipMessage, ItipMethod, ItipOutcome, ItipProposal, ProposalKind as ItipProposalKind,
-    ReplyTransportPlan, ReplyTransportState, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
+    build_refresh_request, build_reply_handoff, build_request, event_changes, extract_imip,
+    extract_method, imip_subject, outcome_status_line, parse_itip, plan_itip, plan_reply_transport,
+    serialize_reply_handoff, ItipAction, ItipMessage, ItipMethod, ItipOutcome, ItipProposal,
+    ProposalKind as ItipProposalKind, ReplyTransportPlan, ReplyTransportState,
+    ITIP_HANDOFF_VERSION, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
 };
 pub mod journal;
 pub use journal::{
@@ -111,7 +126,7 @@ pub mod tz;
 pub mod vavailability;
 pub use vavailability::{
     combined_free_spans, parse_vavailability, write_vavailability_ics, AvailabilityDoc,
-    AvailablePeriod, BusyType, MAX_AVAILABLE_PERIODS, MAX_AVAILABILITY_DOCS,
+    AvailablePeriod, BusyType, MAX_AVAILABILITY_DOCS, MAX_AVAILABLE_PERIODS,
 };
 pub mod vtimezone;
 pub use crabby_suite_ui::png;

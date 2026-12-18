@@ -10,8 +10,11 @@
 //!
 //! Honest limits (no fidelity claim): only what the Crabby
 //! models hold is written. There are no images, headers /
-//! footers, footnotes, comments, hyperlinks, charts,
-//! conditional formatting or defined names. The `.pptx`
+//! footers, footnotes, comments, hyperlinks or charts.
+//! Conditional formatting (Leap-20) is written to `.xlsx`
+//! (`<conditionalFormatting>` + `<dxfs>`); `.ods` has no
+//! database-range-style equivalent in this writer and omits
+//! it (documented in GAPS.md, never approximated). The `.pptx`
 //! writer emits one master, the five Crabby layouts and a
 //! minimal theme; the `.odp`
 //! writer emits one master page and a 16:9 page layout. In
@@ -32,7 +35,9 @@ use std::collections::HashMap;
 
 use crabby_core::ZipWriter;
 
-use crate::sheet::{CellAddr, CellFormat, CellValue, DynamicFilterKind, NumFmt, Sheet};
+use crate::sheet::{
+    CellAddr, CellFormat, CellValue, CfKind, CfStyle, CfTextOp, DynamicFilterKind, NumFmt, Sheet,
+};
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle, Paragraph, Table};
 
 const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
@@ -603,9 +608,10 @@ struct XlsxStyles {
     fonts: Vec<(bool, bool, Option<u32>)>,
     fills: Vec<Option<u32>>,
     xfs: Vec<(u32, usize, usize, bool)>, // numFmtId, fontId, fillId, align_right
-    /// Differential formats for colour filters (Leap-18):
-    /// (colour, is_font). `None` colour = no fill/automatic.
-    dxfs: Vec<(Option<u32>, bool)>,
+    /// Differential formats: colour filters (Leap-18, with a
+    /// sentinel preserving explicit no-fill/automatic) and
+    /// conditional formatting (Leap-20, sentinel `None`).
+    dxfs: Vec<(CfStyle, Option<(Option<u32>, bool)>)>,
 }
 
 impl XlsxStyles {
@@ -620,7 +626,32 @@ impl XlsxStyles {
     }
 
     fn dxf_index(&mut self, colour: Option<u32>, font: bool) -> usize {
-        let entry = (colour.map(|c| c & 0xFF_FFFF), font);
+        let colour = colour.map(|c| c & 0xFF_FFFF);
+        let style = if font {
+            CfStyle {
+                ink: colour,
+                ..Default::default()
+            }
+        } else {
+            CfStyle {
+                fill: colour,
+                ..Default::default()
+            }
+        };
+        self.dxf_entry(style, Some((colour, font)))
+    }
+
+    fn cf_dxf_index(&mut self, style: CfStyle) -> usize {
+        let style = CfStyle {
+            fill: style.fill.map(|c| c & 0xFF_FFFF),
+            ink: style.ink.map(|c| c & 0xFF_FFFF),
+            ..style
+        };
+        self.dxf_entry(style, None)
+    }
+
+    fn dxf_entry(&mut self, style: CfStyle, sentinel: Option<(Option<u32>, bool)>) -> usize {
+        let entry = (style, sentinel);
         match self.dxfs.iter().position(|d| *d == entry) {
             Some(i) => i,
             None => {
@@ -730,26 +761,46 @@ impl XlsxStyles {
             "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>",
         );
         if !self.dxfs.is_empty() {
-            // Colour-filter differential formats (Leap-18).
-            // Excel stores the fill colour in bgColor here.
+            // Differential formats (colour filters Leap-18,
+            // conditional formatting Leap-20). Excel stores
+            // the dxf fill colour in bgColor.
             out.push_str(&format!("<dxfs count=\"{}\">", self.dxfs.len()));
-            for (colour, font) in &self.dxfs {
-                match (colour, font) {
-                    (Some(c), true) => out.push_str(&format!(
-                        "<dxf><font><color rgb=\"FF{:06X}\"/></font></dxf>",
-                        c & 0xFF_FFFF
-                    )),
-                    (Some(c), false) => out.push_str(&format!(
-                        "<dxf><fill><patternFill><bgColor rgb=\"FF{:06X}\"/></patternFill></fill></dxf>",
-                        c & 0xFF_FFFF
-                    )),
-                    (None, true) => {
-                        out.push_str("<dxf><font><color auto=\"1\"/></font></dxf>")
+            for (style, sentinel) in &self.dxfs {
+                out.push_str("<dxf>");
+                if style.bold.is_some()
+                    || style.italic.is_some()
+                    || style.ink.is_some()
+                    || *sentinel == Some((None, true))
+                {
+                    out.push_str("<font>");
+                    if let Some(bold) = style.bold {
+                        out.push_str(if bold { "<b/>" } else { "<b val=\"0\"/>" });
                     }
-                    (None, false) => out.push_str(
-                        "<dxf><fill><patternFill patternType=\"none\"/></fill></dxf>",
-                    ),
+                    if let Some(italic) = style.italic {
+                        out.push_str(if italic { "<i/>" } else { "<i val=\"0\"/>" });
+                    }
+                    match style.ink {
+                        Some(c) => {
+                            out.push_str(&format!("<color rgb=\"FF{:06X}\"/>", c & 0xFF_FFFF))
+                        }
+                        None if *sentinel == Some((None, true)) => {
+                            out.push_str("<color auto=\"1\"/>")
+                        }
+                        None => {}
+                    }
+                    out.push_str("</font>");
                 }
+                match style.fill {
+                    Some(c) => out.push_str(&format!(
+                        "<fill><patternFill><bgColor rgb=\"FF{:06X}\"/></patternFill></fill>",
+                        c & 0xFF_FFFF
+                    )),
+                    None if *sentinel == Some((None, false)) => {
+                        out.push_str("<fill><patternFill patternType=\"none\"/></fill>")
+                    }
+                    None => {}
+                }
+                out.push_str("</dxf>");
             }
             out.push_str("</dxfs>");
         }
@@ -1098,6 +1149,103 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
             out.push_str("</filters></filterColumn>");
         }
         out.push_str("</autoFilter>");
+    }
+    // Conditional formatting (Leap-20): one element per rule,
+    // priority = model order. Text rules carry the formula
+    // Excel itself writes for them; the model re-derives the
+    // test from type/operator/text on import.
+    for (i, rule) in sheet.cf_rules.iter().enumerate() {
+        let dxf = styles.cf_dxf_index(rule.style);
+        let stop = if rule.stop_if_true {
+            " stopIfTrue=\"1\""
+        } else {
+            ""
+        };
+        let (rule_type, extra_attrs, formulas): (&str, String, Vec<String>) = match &rule.kind {
+            CfKind::CellIs { op, value, value2 } => (
+                "cellIs",
+                format!(" operator=\"{}\"", op.token()),
+                std::iter::once(value.clone())
+                    .chain(value2.iter().cloned())
+                    .collect(),
+            ),
+            CfKind::Text { op, text } => {
+                let quoted = format!("\"{}\"", text.replace('"', "\"\""));
+                let anchor = rule.lo.name();
+                let formula = match op {
+                    CfTextOp::Contains => {
+                        format!("NOT(ISERROR(SEARCH({quoted},{anchor})))")
+                    }
+                    CfTextOp::NotContains => {
+                        format!("ISERROR(SEARCH({quoted},{anchor}))")
+                    }
+                    CfTextOp::BeginsWith => {
+                        format!("LEFT({anchor},LEN({quoted}))={quoted}")
+                    }
+                    CfTextOp::EndsWith => {
+                        format!("RIGHT({anchor},LEN({quoted}))={quoted}")
+                    }
+                    CfTextOp::Equal => format!("{anchor}={quoted}"),
+                };
+                let rule_type = match op {
+                    CfTextOp::Equal => "cellIs",
+                    _ => "containsText",
+                };
+                let operator = match op {
+                    CfTextOp::Equal => "equal".to_string(),
+                    _ => op.token().to_string(),
+                };
+                (
+                    rule_type,
+                    format!(" operator=\"{operator}\" text=\"{}\"", esc_attr(text)),
+                    vec![formula],
+                )
+            }
+            CfKind::Duplicate { unique } => (
+                if *unique {
+                    "uniqueValues"
+                } else {
+                    "duplicateValues"
+                },
+                String::new(),
+                Vec::new(),
+            ),
+            CfKind::Top {
+                count,
+                percent,
+                bottom,
+            } => (
+                "top10",
+                format!(
+                    " rank=\"{count}\"{}{}",
+                    if *percent { " percent=\"1\"" } else { "" },
+                    if *bottom { " bottom=\"1\"" } else { "" }
+                ),
+                Vec::new(),
+            ),
+            CfKind::AboveAverage { below, equal } => (
+                "aboveAverage",
+                format!(
+                    "{}{}",
+                    if *below { " aboveAverage=\"0\"" } else { "" },
+                    if *equal { " equalAverage=\"1\"" } else { "" }
+                ),
+                Vec::new(),
+            ),
+            CfKind::Formula(expr) => ("expression", String::new(), vec![expr.clone()]),
+        };
+        out.push_str(&format!(
+            "<conditionalFormatting sqref=\"{}\"><cfRule type=\"{rule_type}\"{extra_attrs} priority=\"{}\" dxfId=\"{dxf}\"{stop}>",
+            rule.reference(),
+            i + 1
+        ));
+        for formula in &formulas {
+            out.push_str(&format!(
+                "<formula>{}</formula>",
+                esc_text(&xlsx_formula_text(formula.trim().trim_start_matches('=')))
+            ));
+        }
+        out.push_str("</cfRule></conditionalFormatting>");
     }
     out.push_str("</worksheet>");
     out
@@ -6667,5 +6815,62 @@ mod tests {
         assert_eq!(crit.len(), 1, "only the top column survives ODS");
         assert_eq!(crit[&1], sheet.filter.as_ref().unwrap().criteria[&1]);
         assert_eq!(back[0].filter_counts(), (2, 3), "top:2 of 10/20/40");
+    }
+    #[test]
+    fn leap20_conditional_formatting_round_trip_xlsx() {
+        use crate::sheet::CfRule;
+        let mut sheet = Sheet::new("Data");
+        for (addr, v) in [
+            ("A1", "10"),
+            ("A2", "200"),
+            ("A3", "200"),
+            ("B1", "done"),
+            ("B2", "pending"),
+        ] {
+            sheet.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        let a = |x: &str| CellAddr::parse(x).unwrap();
+        assert!(sheet.add_cf_rule(
+            CfRule::parse(">100 fill:FFC7CE ink:9C0006 bold stop", a("A1"), a("A3")).unwrap()
+        ));
+        assert!(
+            sheet.add_cf_rule(CfRule::parse("duplicate fill:FFEB9C", a("A1"), a("A3")).unwrap())
+        );
+        assert!(sheet.add_cf_rule(
+            CfRule::parse("contains:done fill:C6EFCE ink:006100", a("B1"), a("B2")).unwrap()
+        ));
+        assert!(sheet.add_cf_rule(CfRule::parse("top:1 fill:DDEBF7", a("A1"), a("A3")).unwrap()));
+        assert!(sheet
+            .add_cf_rule(CfRule::parse("above-average fill:FFF2CC", a("A1"), a("A3")).unwrap()));
+        assert!(sheet
+            .add_cf_rule(CfRule::parse("formula:$A1>50 fill:E2EFDA", a("A1"), a("A3")).unwrap()));
+        let bytes = export_xlsx(std::slice::from_ref(&sheet), 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(
+            xml.contains("<conditionalFormatting sqref=\"A1:A3\">"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("type=\"cellIs\" operator=\"greaterThan\""),
+            "{xml}"
+        );
+        assert!(xml.contains("stopIfTrue=\"1\""), "{xml}");
+        assert!(xml.contains("type=\"duplicateValues\""), "{xml}");
+        assert!(
+            xml.contains("type=\"containsText\" operator=\"containsText\" text=\"done\""),
+            "{xml}"
+        );
+        assert!(xml.contains("type=\"top10\" rank=\"1\""), "{xml}");
+        assert!(xml.contains("type=\"aboveAverage\""), "{xml}");
+        assert!(xml.contains("type=\"expression\""), "{xml}");
+        let styles = part(&bytes, "xl/styles.xml");
+        assert!(styles.contains("<dxfs count=\"6\">"), "{styles}");
+        assert!(styles.contains("<bgColor rgb=\"FFFFC7CE\"/>"), "{styles}");
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport xlsx cf");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(back[0].cf_rules, sheet.cf_rules);
+        assert_eq!(back[0].effective_format(a("A2")).fill, Some(0xFFC7CE));
+        assert!(back[0].effective_format(a("A2")).bold);
+        assert_eq!(back[0].effective_format(a("B1")).fill, Some(0xC6EFCE));
     }
 }

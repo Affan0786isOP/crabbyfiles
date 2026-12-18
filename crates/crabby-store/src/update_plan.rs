@@ -41,7 +41,8 @@ use crate::channels::{
     assess_channel_switch, evaluate_offer, plan_rollback, rollout_bucket, Channel, ChannelSwitch,
     OfferDecision, RollbackPlan, RollbackRefusal, UpdatePolicy, VersionHistory,
 };
-use crate::deps::{merge_relations, relations_from_manifest, resolve_install, AppRelations};
+use crate::deps::{merge_relations, relations_from_manifest, resolve_install_full, AppRelations};
+use crate::version_range::{ranged_relations_from_manifest, OptionalPolicy};
 use crate::{check_updates, hex_encode, Manifest, UpdateOffer, Version};
 
 // ------------------------------------------------------- version relation
@@ -443,7 +444,22 @@ pub fn build_update_plan(
     if !requested.is_empty() {
         let signed = relations_from_manifest(manifest);
         let merged = merge_relations(&signed, caller_relations);
-        let resolution = resolve_install(&requested, &merged, &manifest.entries, installed);
+        // Leap-20: signed required ranges gate/pull exactly
+        // like plain depends; recommended/optional relations
+        // are not pulled into an update the user did not ask
+        // for (they surface in resolve/bundle planning).
+        let ranged = ranged_relations_from_manifest(manifest);
+        let mut optional_policy = OptionalPolicy::new();
+        optional_policy.include_recommended = false;
+        let resolution = resolve_install_full(
+            &requested,
+            &merged,
+            &ranged,
+            &manifest.entries,
+            installed,
+            &optional_policy,
+        )
+        .plan;
         blockers.extend(resolution.blockers.iter().cloned());
         let offer_by_id: BTreeMap<&str, &UpdatePlanRow> =
             rows.iter().map(|r| (r.offer.app_id.as_str(), r)).collect();

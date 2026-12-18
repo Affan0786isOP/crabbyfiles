@@ -70,7 +70,7 @@ pub const MAX_RECORDED_SNAPSHOT_ERRORS: usize = 64;
 
 /// Options for [`collect_snapshot`]. All limits are clamped to at
 /// least 1 rather than panicking on a zero from a settings file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotOptions {
     /// Maximum entries retained (root included when present).
     pub max_entries: usize,
@@ -80,6 +80,19 @@ pub struct SnapshotOptions {
     /// Record the root itself as an entry. The differ needs it to
     /// notice the root being replaced (kind flip / new inode).
     pub include_root: bool,
+    /// Paths pruned from the walk: an excluded entry is neither
+    /// recorded nor descended into, and does not consume the
+    /// entry cap. Index roots pass their exclusion list (cache
+    /// dirs, the index database itself) here so a huge excluded
+    /// tree cannot truncate the snapshot of everything else, and
+    /// churn inside it is never even diffed. Exclusions are
+    /// matched as path prefixes exactly as given (no
+    /// canonicalization, like every other path in this module);
+    /// nested/duplicate exclusions are harmless. An exclusion
+    /// equal to the root prunes the whole snapshot (empty, not an
+    /// error). Open-folder listing snapshots pass none: the user
+    /// must see the cache folder they opened.
+    pub exclusions: Vec<PathBuf>,
 }
 
 impl Default for SnapshotOptions {
@@ -88,6 +101,7 @@ impl Default for SnapshotOptions {
             max_entries: DEFAULT_MAX_SNAPSHOT_ENTRIES,
             max_depth: DEFAULT_SNAPSHOT_DEPTH,
             include_root: true,
+            exclusions: Vec::new(),
         }
     }
 }
@@ -106,7 +120,19 @@ impl SnapshotOptions {
             max_entries,
             max_depth,
             include_root: true,
+            exclusions: Vec::new(),
         }
+    }
+
+    /// Builder: prune `exclusions` from the walk (see the field).
+    pub fn with_exclusions(mut self, exclusions: Vec<PathBuf>) -> Self {
+        self.exclusions = exclusions;
+        self
+    }
+
+    /// True when `path` is at or under an exclusion.
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        self.exclusions.iter().any(|e| path.starts_with(e))
     }
 
     fn clamped(self) -> Self {
@@ -114,6 +140,7 @@ impl SnapshotOptions {
             max_entries: self.max_entries.max(1),
             max_depth: self.max_depth,
             include_root: self.include_root,
+            exclusions: self.exclusions,
         }
     }
 }
@@ -146,6 +173,11 @@ pub struct CollectedSnapshot {
     pub scanned_dirs: usize,
     /// Symlinked directories recorded but not descended into.
     pub skipped_symlink_dirs: usize,
+    /// Entries pruned by `SnapshotOptions::exclusions` (each
+    /// excluded child counts once; its subtree is never walked,
+    /// so this is a lower bound on work avoided, not a file
+    /// count). Excluded entries never consume the entry cap.
+    pub pruned_excluded: usize,
     /// Exact count of per-entry errors (stat/read failures below
     /// the root); `errors` keeps only a bounded sample.
     pub error_count: usize,
@@ -362,6 +394,10 @@ pub fn collect_snapshot(root: &Path, options: SnapshotOptions) -> CollectedSnaps
         ..Default::default()
     };
 
+    if options.is_excluded(root) {
+        out.pruned_excluded = 1;
+        return out;
+    }
     let root_meta = match fs::symlink_metadata(root) {
         Ok(meta) => meta,
         Err(e) => {
@@ -419,6 +455,13 @@ pub fn collect_snapshot(root: &Path, options: SnapshotOptions) -> CollectedSnaps
         // descend afterwards so the cap cuts deterministically.
         let mut subdirs: Vec<PathBuf> = Vec::new();
         for child in children {
+            // Prune before the cap check and before stat: an
+            // excluded tree must neither truncate the snapshot
+            // nor cost a syscall per entry inside it.
+            if options.is_excluded(&child) {
+                out.pruned_excluded += 1;
+                continue;
+            }
             if out.entries.len() >= options.max_entries {
                 out.truncated = true;
                 break;
@@ -767,6 +810,71 @@ mod tests {
         assert!(capped1.truncated && capped1.is_partial());
         assert_eq!(capped1.entries.len(), 3);
         assert_eq!(capped1.entries, capped2.entries);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusions_prune_before_cap_and_never_descend() {
+        let dir = temp_dir("exclusions");
+        fs::create_dir_all(dir.join("cache").join("deep")).unwrap();
+        for i in 0..20 {
+            write(&dir.join("cache").join(format!("blob{i}.bin")), b"x");
+        }
+        write(&dir.join("cache").join("deep").join("leaf.bin"), b"x");
+        write(&dir.join("index.db"), b"db");
+        write(&dir.join("keep.txt"), b"keep");
+        fs::create_dir(dir.join("docs")).unwrap();
+        write(&dir.join("docs").join("note.txt"), b"note");
+
+        // Cap of 5 would truncate on cache blobs alone without
+        // pruning; with exclusions the whole real tree fits.
+        let options = SnapshotOptions::recursive(8, 5)
+            .with_exclusions(vec![dir.join("cache"), dir.join("index.db")]);
+        let snap = collect_snapshot(&dir, options);
+        assert!(!snap.truncated, "excluded tree must not eat the cap");
+        assert_eq!(snap.pruned_excluded, 2, "cache dir + index.db");
+        assert!(snap.entries.iter().any(|e| e.path.ends_with("keep.txt")));
+        assert!(snap.entries.iter().any(|e| e.path.ends_with("note.txt")));
+        assert!(!snap
+            .entries
+            .iter()
+            .any(|e| e.path.starts_with(dir.join("cache"))));
+        // Only root + docs were read; cache was never descended.
+        assert_eq!(snap.scanned_dirs, 2);
+
+        // Churn inside the exclusion diffs to nothing.
+        let before = collect_snapshot(
+            &dir,
+            SnapshotOptions::recursive(8, 1000).with_exclusions(vec![dir.join("cache")]),
+        );
+        write(&dir.join("cache").join("new-blob.bin"), b"churn");
+        let after = collect_snapshot(
+            &dir,
+            SnapshotOptions::recursive(8, 1000).with_exclusions(vec![dir.join("cache")]),
+        );
+        assert!(diff_snapshots(&before.entries, &after.entries)
+            .changes
+            .is_empty());
+
+        // Excluding the root itself: empty snapshot, not an error.
+        let root_gone = collect_snapshot(
+            &dir,
+            SnapshotOptions::recursive(8, 1000).with_exclusions(vec![dir.clone()]),
+        );
+        assert!(root_gone.entries.is_empty());
+        assert!(root_gone.root_error.is_none());
+        assert_eq!(root_gone.pruned_excluded, 1);
+
+        // Nested/duplicate exclusions are harmless.
+        let dup = collect_snapshot(
+            &dir,
+            SnapshotOptions::recursive(8, 1000).with_exclusions(vec![
+                dir.join("cache"),
+                dir.join("cache").join("deep"),
+                dir.join("cache"),
+            ]),
+        );
+        assert!(!dup.truncated);
         let _ = fs::remove_dir_all(&dir);
     }
 

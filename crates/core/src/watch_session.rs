@@ -129,7 +129,7 @@ impl WatchMode {
 }
 
 /// Session tuning. Zero values are clamped, never panics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchSessionOptions {
     pub debounce_ms: u64,
     pub max_delay_ms: u64,
@@ -175,6 +175,7 @@ impl Default for WatchSessionOptions {
                 max_entries: crate::watch_snapshot::DEFAULT_MAX_SNAPSHOT_ENTRIES,
                 max_depth: DEFAULT_INDEX_WATCH_DEPTH,
                 include_root: true,
+                exclusions: Vec::new(),
             },
             max_index_roots: DEFAULT_MAX_INDEX_ROOTS,
             index_truncation_rescan_cooldown_ms: DEFAULT_INDEX_TRUNCATION_RESCAN_COOLDOWN_MS,
@@ -191,6 +192,9 @@ pub struct WatchSessionStats {
     pub snapshots_collected: u64,
     pub snapshot_error_count: u64,
     pub truncated_snapshots: u64,
+    /// Excluded entries pruned by the snapshot collector before
+    /// stat/diff (index exclusions; see watch_snapshot).
+    pub pruned_excluded_entries: u64,
     pub root_errors: u64,
     pub watch_failures: u64,
     pub mode_fallbacks: u64,
@@ -352,11 +356,13 @@ impl WatchSession {
     }
 
     pub fn with_options(options: WatchSessionOptions) -> Self {
+        let (enabled, force_polling) = (options.enabled, options.force_polling);
+        let coalescer = Coalescer::new(options.debounce_ms, options.max_delay_ms);
         let mut session = Self {
             options,
             mode: WatchMode::Polling,
             fallback_reason: None,
-            coalescer: Coalescer::new(options.debounce_ms, options.max_delay_ms),
+            coalescer,
             watcher: None,
             open_folders: BTreeSet::new(),
             watches: BTreeMap::new(),
@@ -390,12 +396,12 @@ impl WatchSession {
             stats: WatchSessionStats::default(),
             last_tick_ms: 0,
         };
-        if !options.enabled {
+        if !enabled {
             session.mode = WatchMode::Disabled;
             session.fallback_reason = Some("folder watching disabled".to_string());
             return session;
         }
-        if options.force_polling {
+        if force_polling {
             session.fallback_reason = Some("polling forced by caller".to_string());
             return session;
         }
@@ -991,9 +997,16 @@ impl WatchSession {
             return false;
         }
         let options = if kind.is_index() {
-            self.options.index_snapshot
+            // Prune exclusions in the collector itself: walking a
+            // huge cache tree only to filter its changes later
+            // wastes the entry cap (false truncation) and diffs
+            // churn nobody wants. Open-folder snapshots keep no
+            // exclusions — the listing must show what is there.
+            let mut options = self.options.index_snapshot.clone();
+            options.exclusions = self.index_exclusions.iter().cloned().collect();
+            options
         } else {
-            self.options.snapshot
+            self.options.snapshot.clone()
         };
         if self.options.background_snapshots && !self.worker_failed {
             if self.worker.is_none() {
@@ -1021,7 +1034,7 @@ impl WatchSession {
                     id,
                     tag: kind.tag(),
                     root: root.clone(),
-                    options,
+                    options: options.clone(),
                 }) {
                     self.pending_jobs.insert(id, PendingJob { root, kind });
                     self.snapshot_in_flight.insert(key);
@@ -1082,6 +1095,7 @@ impl WatchSession {
         if snapshot.truncated {
             self.stats.truncated_snapshots += 1;
         }
+        self.stats.pruned_excluded_entries += snapshot.pruned_excluded as u64;
         if snapshot.root_error.is_some() {
             self.stats.root_errors += 1;
         }
@@ -1587,6 +1601,7 @@ mod tests {
                     max_entries: 4,
                     max_depth: 1,
                     include_root: true,
+                    exclusions: Vec::new(),
                 },
                 truncation_rescan_cooldown_ms: 10_000,
                 ..Default::default()

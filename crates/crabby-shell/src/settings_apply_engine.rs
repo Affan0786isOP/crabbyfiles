@@ -19,8 +19,11 @@
 //!   re-reads the system and compares. Read-back checks are
 //!   derived from the applied plan's own argv
 //!   ([`read_back_checks`]: `gsettings set` -> `gsettings
-//!   get`, `defaults write` -> `defaults read`, and the other
-//!   stock tools with a query form); a step may instead carry
+//!   get`, `defaults write` -> `defaults read`, audio writes
+//!   -> the same tool's volume/mute query, `lpoptions`
+//!   default/options -> `lpstat -d` / `lpoptions` listing,
+//!   and the other stock tools with a query form); a step
+//!   may instead carry
 //!   an explicit `verify_key` for the caller-supplied
 //!   verifier. A mismatch is reported `VerifyFailed` even
 //!   though the command exited 0 (some tools exit 0 and
@@ -549,6 +552,243 @@ pub enum ReadBackExpect {
     Exact(String),
     /// Whitespace-collapsed stdout contains this.
     Contains(String),
+    /// One whitespace-separated token equals this exactly
+    /// (`lpoptions` lists `key=value` tokens; a substring
+    /// match would let `sides=one-sided` pass for a longer
+    /// value that merely starts the same way).
+    Token(String),
+    /// Audio volume/mute re-read through the same tool that
+    /// wrote it. Percent compares within the tool's
+    /// quantization tolerance (hardware mixer steps rarely
+    /// land on the exact percent); mute compares exactly.
+    /// `None` fields are not checked (a mute-only write does
+    /// not claim a volume).
+    Volume {
+        tool: VolumeTool,
+        pct: Option<u8>,
+        muted: Option<bool>,
+    },
+    /// `lpstat -d` names exactly this default destination
+    /// (parsed, not substring: `Laser` must not pass when
+    /// the default is `LaserJet`).
+    DefaultPrinter(String),
+}
+
+/// Which audio tool's query output a volume read-back parses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeTool {
+    Wpctl,
+    PactlVolume,
+    PactlMute,
+    Amixer,
+    Osascript,
+}
+
+impl VolumeTool {
+    /// Percent tolerance for the re-read. PipeWire/CoreAudio
+    /// report the set value back near-exactly; PulseAudio
+    /// raw steps and ALSA hardware steps quantize coarsely.
+    fn pct_tolerance(self) -> i32 {
+        match self {
+            VolumeTool::Wpctl | VolumeTool::Osascript => 1,
+            VolumeTool::PactlVolume | VolumeTool::PactlMute | VolumeTool::Amixer => 2,
+        }
+    }
+}
+
+/// Parse a written volume argument: `60%` (wpctl/pactl/
+/// amixer plans) or a bare fraction `0.60` (wpctl also
+/// accepts it). Anything else (relative `5%+`, dB) is not
+/// an absolute claim and derives no check.
+fn parse_written_pct(text: &str) -> Option<u8> {
+    if let Some(pct) = text.strip_suffix('%') {
+        return pct.parse::<i64>().ok().map(|v| v.clamp(0, 100) as u8);
+    }
+    let frac: f64 = text.parse().ok()?;
+    if (0.0..=1.5).contains(&frac) {
+        Some(((frac * 100.0).round()).clamp(0.0, 100.0) as u8)
+    } else {
+        None
+    }
+}
+
+fn parse_written_mute(text: &str) -> Option<bool> {
+    match text {
+        "1" | "true" | "yes" | "on" | "mute" => Some(true),
+        "0" | "false" | "no" | "off" | "unmute" => Some(false),
+        _ => None,
+    }
+}
+
+/// Does one audio query output agree with the written
+/// volume/mute? Unparseable output never agrees.
+fn volume_matches(tool: VolumeTool, pct: Option<u8>, muted: Option<bool>, stdout: &str) -> bool {
+    use crate::settings_backends as backends;
+    let (got_pct, got_muted): (Option<u8>, Option<bool>) = match tool {
+        VolumeTool::Wpctl => match backends::parse_wpctl_volume(stdout) {
+            Some((p, m)) => (Some(p), Some(m)),
+            None => (None, None),
+        },
+        VolumeTool::PactlVolume => (
+            stdout.split_whitespace().find_map(|t| {
+                t.strip_suffix('%')
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .map(|v| v.clamp(0, 100) as u8)
+            }),
+            None,
+        ),
+        VolumeTool::PactlMute => {
+            let lower = stdout.to_ascii_lowercase();
+            let m = if lower.contains("mute: yes") {
+                Some(true)
+            } else if lower.contains("mute: no") {
+                Some(false)
+            } else {
+                None
+            };
+            (None, m)
+        }
+        VolumeTool::Amixer => match backends::parse_amixer_volume(stdout) {
+            Some((p, m)) => (Some(p), Some(m)),
+            None => (None, None),
+        },
+        VolumeTool::Osascript => {
+            match crate::settings_backends_platform::parse_osascript_volume(stdout) {
+                Some((p, m)) => (Some(p), Some(m)),
+                None => (None, None),
+            }
+        }
+    };
+    if let Some(want) = pct {
+        match got_pct {
+            Some(got) if (i32::from(got) - i32::from(want)).abs() <= tool.pct_tolerance() => {}
+            _ => return false,
+        }
+    }
+    if let Some(want) = muted {
+        if got_muted != Some(want) {
+            return false;
+        }
+    }
+    pct.is_some() || muted.is_some()
+}
+
+/// `lpstat -d` output -> default destination name.
+/// `system default destination: NAME`, or `no system
+/// default destination` (None). Locale variants that do
+/// not parse return None, which never matches a claim.
+fn parse_lpstat_default(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        if let Some((_, name)) = line.split_once("default destination:") {
+            let name = name.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Read-back checks for one `lpoptions` write argv, or
+/// None when the argv is not a form we can verify:
+/// - `lpoptions -d NAME` -> `lpstat -d` names NAME.
+/// - `lpoptions [-p PR] -o k=v [-o k2=v2]` -> the
+///   `lpoptions [-p PR]` listing carries each `k=v` token.
+fn lpoptions_checks(a: &[&str]) -> Option<Vec<ReadBackCheck>> {
+    if a.first() != Some(&"lpoptions") {
+        return None;
+    }
+    if let ["lpoptions", "-d", name] = a {
+        if name.is_empty() || name.starts_with('-') {
+            return None;
+        }
+        return Some(vec![ReadBackCheck {
+            argv: argv(&["lpstat", "-d"]),
+            expect: ReadBackExpect::DefaultPrinter((*name).into()),
+            label: format!("lpstat default printer {name}"),
+        }]);
+    }
+    let mut printer: Option<&str> = None;
+    let mut options: Vec<&str> = Vec::new();
+    let mut i = 1;
+    while i < a.len() {
+        match a[i] {
+            "-p" => {
+                printer = Some(*a.get(i + 1)?);
+                i += 2;
+            }
+            "-o" => {
+                let opt = *a.get(i + 1)?;
+                // Only key=value claims are verifiable; a
+                // bare boolean option lists differently.
+                if !opt.contains('=') {
+                    return None;
+                }
+                options.push(opt);
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    if options.is_empty() {
+        return None;
+    }
+    let mut query = vec!["lpoptions".to_string()];
+    if let Some(pr) = printer {
+        query.push("-p".into());
+        query.push(pr.into());
+    }
+    Some(
+        options
+            .iter()
+            .map(|opt| ReadBackCheck {
+                argv: query.clone(),
+                expect: ReadBackExpect::Token((*opt).into()),
+                label: format!("lpoptions {opt}"),
+            })
+            .collect(),
+    )
+}
+
+/// Read-back check for one `osascript` volume write:
+/// `-e 'set volume output volume N'` and/or
+/// `-e 'set volume output muted true|false'`, verified by
+/// `get volume settings`. Any other script in the argv
+/// makes the whole step unverifiable (we do not verify a
+/// claim we only partly understood).
+fn osascript_volume_check(a: &[&str]) -> Option<ReadBackCheck> {
+    if a.first() != Some(&"osascript") {
+        return None;
+    }
+    let mut pct = None;
+    let mut muted = None;
+    let mut i = 1;
+    while i < a.len() {
+        if a[i] != "-e" {
+            return None;
+        }
+        let script = a.get(i + 1)?.trim();
+        if let Some(v) = script.strip_prefix("set volume output volume ") {
+            pct = Some(v.trim().parse::<i64>().ok()?.clamp(0, 100) as u8);
+        } else if let Some(v) = script.strip_prefix("set volume output muted ") {
+            muted = Some(parse_written_mute(v.trim())?);
+        } else {
+            return None;
+        }
+        i += 2;
+    }
+    if pct.is_none() && muted.is_none() {
+        return None;
+    }
+    Some(ReadBackCheck {
+        argv: argv(&["osascript", "-e", "get volume settings"]),
+        expect: ReadBackExpect::Volume {
+            tool: VolumeTool::Osascript,
+            pct,
+            muted,
+        },
+        label: "osascript output volume".into(),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -605,6 +845,16 @@ pub fn read_back_checks(plan: &BackendPlan, via: &str) -> Vec<ReadBackCheck> {
     let mut checks = Vec::new();
     for step in steps {
         let a: Vec<&str> = step.iter().map(|s| s.as_str()).collect();
+        // lpoptions option writes derive one check per
+        // option; everything else derives at most one.
+        if let Some(multi) = lpoptions_checks(&a) {
+            for check in multi {
+                if !checks.contains(&check) {
+                    checks.push(check);
+                }
+            }
+            continue;
+        }
         let check = match a.as_slice() {
             ["gsettings", "set", schema, key, value] => Some(ReadBackCheck {
                 argv: argv(&["gsettings", "get", schema, key]),
@@ -696,6 +946,76 @@ pub fn read_back_checks(plan: &BackendPlan, via: &str) -> Vec<ReadBackCheck> {
                     label: format!("pmset {key}"),
                 })
             }
+            ["wpctl", "set-volume", sink, volume] => {
+                parse_written_pct(volume).map(|pct| ReadBackCheck {
+                    argv: argv(&["wpctl", "get-volume", sink]),
+                    expect: ReadBackExpect::Volume {
+                        tool: VolumeTool::Wpctl,
+                        pct: Some(pct),
+                        muted: None,
+                    },
+                    label: format!("wpctl volume {sink}"),
+                })
+            }
+            ["wpctl", "set-mute", sink, state] => {
+                parse_written_mute(state).map(|muted| ReadBackCheck {
+                    argv: argv(&["wpctl", "get-volume", sink]),
+                    expect: ReadBackExpect::Volume {
+                        tool: VolumeTool::Wpctl,
+                        pct: None,
+                        muted: Some(muted),
+                    },
+                    label: format!("wpctl mute {sink}"),
+                })
+            }
+            ["pactl", "set-sink-volume", sink, volume] => {
+                parse_written_pct(volume).map(|pct| ReadBackCheck {
+                    argv: argv(&["pactl", "get-sink-volume", sink]),
+                    expect: ReadBackExpect::Volume {
+                        tool: VolumeTool::PactlVolume,
+                        pct: Some(pct),
+                        muted: None,
+                    },
+                    label: format!("pactl volume {sink}"),
+                })
+            }
+            ["pactl", "set-sink-mute", sink, state] => {
+                parse_written_mute(state).map(|muted| ReadBackCheck {
+                    argv: argv(&["pactl", "get-sink-mute", sink]),
+                    expect: ReadBackExpect::Volume {
+                        tool: VolumeTool::PactlMute,
+                        pct: None,
+                        muted: Some(muted),
+                    },
+                    label: format!("pactl mute {sink}"),
+                })
+            }
+            ["amixer", "sset", control, volume] => {
+                parse_written_pct(volume).map(|pct| ReadBackCheck {
+                    argv: argv(&["amixer", "sget", control]),
+                    expect: ReadBackExpect::Volume {
+                        tool: VolumeTool::Amixer,
+                        pct: Some(pct),
+                        muted: None,
+                    },
+                    label: format!("amixer volume {control}"),
+                })
+            }
+            ["amixer", "sset", control, volume, state] => {
+                match (parse_written_pct(volume), parse_written_mute(state)) {
+                    (Some(pct), Some(muted)) => Some(ReadBackCheck {
+                        argv: argv(&["amixer", "sget", control]),
+                        expect: ReadBackExpect::Volume {
+                            tool: VolumeTool::Amixer,
+                            pct: Some(pct),
+                            muted: Some(muted),
+                        },
+                        label: format!("amixer volume {control}"),
+                    }),
+                    _ => None,
+                }
+            }
+            ["osascript", ..] => osascript_volume_check(&a),
             ["powercfg", "/SETACVALUEINDEX" | "/SETDCVALUEINDEX", scheme, sub, setting, value] => {
                 value.parse::<u32>().ok().map(|v| ReadBackCheck {
                     argv: argv(&["powercfg", "/QUERY", scheme, sub, setting]),
@@ -750,6 +1070,15 @@ pub fn verify_plan(runner: &dyn CommandRunner, plan: &BackendPlan, via: &str) ->
         let matched = match &check.expect {
             ReadBackExpect::Exact(want) => normalize_scalar(&out.stdout) == *want,
             ReadBackExpect::Contains(want) => collapse_ws(&out.stdout).contains(want.as_str()),
+            ReadBackExpect::Token(want) => {
+                out.stdout.split_whitespace().any(|t| t == want.as_str())
+            }
+            ReadBackExpect::Volume { tool, pct, muted } => {
+                volume_matches(*tool, *pct, *muted, &out.stdout)
+            }
+            ReadBackExpect::DefaultPrinter(want) => {
+                parse_lpstat_default(&out.stdout).as_deref() == Some(want.as_str())
+            }
         };
         if !matched {
             let got = collapse_ws(&out.stdout);
@@ -1307,6 +1636,272 @@ mod tests {
         assert_eq!(checks[0].expect, ReadBackExpect::Exact("1".into()));
         assert_eq!(normalize_scalar("uint32 600\n"), "600");
         assert_eq!(normalize_scalar("'suspend'"), "suspend");
+    }
+
+    fn plan_via(id: &'static str, via: &'static str, steps: &[&[&str]]) -> BackendPlan {
+        BackendPlan {
+            id,
+            label: id.to_string(),
+            alternatives: vec![(
+                via,
+                steps
+                    .iter()
+                    .map(|argv| argv.iter().map(|s| s.to_string()).collect())
+                    .collect(),
+            )],
+            confirmation_required: false,
+        }
+    }
+
+    #[test]
+    fn read_back_derivation_covers_audio_and_lpoptions() {
+        // wpctl volume+mute (the plan_volume shape).
+        let p = plan_via(
+            "sound.volume",
+            "wpctl",
+            &[
+                &["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                &["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "60%"],
+            ],
+        );
+        let checks = read_back_checks(&p, "wpctl");
+        assert_eq!(checks.len(), 2);
+        assert!(checks
+            .iter()
+            .all(|c| c.argv == ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]));
+        assert!(checks.iter().any(|c| c.expect
+            == ReadBackExpect::Volume {
+                tool: VolumeTool::Wpctl,
+                pct: Some(60),
+                muted: None
+            }));
+        assert!(checks.iter().any(|c| c.expect
+            == ReadBackExpect::Volume {
+                tool: VolumeTool::Wpctl,
+                pct: None,
+                muted: Some(false)
+            }));
+        // pactl + amixer + osascript shapes.
+        let p = plan_via(
+            "sound.volume",
+            "pactl",
+            &[
+                &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1"],
+                &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "45%"],
+            ],
+        );
+        let checks = read_back_checks(&p, "pactl");
+        assert_eq!(checks[0].argv, ["pactl", "get-sink-mute", "@DEFAULT_SINK@"]);
+        assert_eq!(
+            checks[1].argv,
+            ["pactl", "get-sink-volume", "@DEFAULT_SINK@"]
+        );
+        let p = plan_via(
+            "sound.volume",
+            "amixer",
+            &[&["amixer", "sset", "Master", "60%", "unmute"]],
+        );
+        let checks = read_back_checks(&p, "amixer");
+        assert_eq!(checks[0].argv, ["amixer", "sget", "Master"]);
+        assert_eq!(
+            checks[0].expect,
+            ReadBackExpect::Volume {
+                tool: VolumeTool::Amixer,
+                pct: Some(60),
+                muted: Some(false)
+            }
+        );
+        let p = plan_via(
+            "sound.volume",
+            "osascript",
+            &[&[
+                "osascript",
+                "-e",
+                "set volume output volume 60",
+                "-e",
+                "set volume output muted true",
+            ]],
+        );
+        let checks = read_back_checks(&p, "osascript");
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].argv, ["osascript", "-e", "get volume settings"]);
+        // Relative / toggle writes claim no absolute state:
+        // no check, honestly unverifiable.
+        let p = plan_via(
+            "sound.volume",
+            "wpctl",
+            &[&["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"]],
+        );
+        assert!(read_back_checks(&p, "wpctl").is_empty());
+        let p = plan_via(
+            "sound.volume",
+            "amixer",
+            &[&["amixer", "sset", "Master", "60%", "toggle"]],
+        );
+        assert!(read_back_checks(&p, "amixer").is_empty());
+        // lpoptions default + options.
+        let p = plan_via(
+            "printers.default",
+            "lpoptions",
+            &[&["lpoptions", "-d", "Laser"]],
+        );
+        let checks = read_back_checks(&p, "lpoptions");
+        assert_eq!(checks[0].argv, ["lpstat", "-d"]);
+        assert_eq!(
+            checks[0].expect,
+            ReadBackExpect::DefaultPrinter("Laser".into())
+        );
+        let p = plan_via(
+            "printers.option",
+            "lpoptions",
+            &[&[
+                "lpoptions",
+                "-p",
+                "Laser",
+                "-o",
+                "sides=two-sided-long-edge",
+                "-o",
+                "print-color-mode=monochrome",
+            ]],
+        );
+        let checks = read_back_checks(&p, "lpoptions");
+        assert_eq!(checks.len(), 2);
+        assert!(checks
+            .iter()
+            .all(|c| c.argv == ["lpoptions", "-p", "Laser"]));
+        assert_eq!(
+            checks[0].expect,
+            ReadBackExpect::Token("sides=two-sided-long-edge".into())
+        );
+    }
+
+    #[test]
+    fn verify_plan_audio_and_printer_read_backs() {
+        // wpctl: exact re-read verifies; a different volume
+        // or a mute disagreement is a mismatch, and mixer
+        // quantization within tolerance still verifies.
+        let p = plan_via(
+            "sound.volume",
+            "wpctl",
+            &[
+                &["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                &["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "60%"],
+            ],
+        );
+        let ok = MockRunner::new().on(
+            &["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+            CommandOutput::ok("Volume: 0.60\n"),
+        );
+        assert_eq!(
+            verify_plan(&ok, &p, "wpctl"),
+            VerifyOutcome::Verified { checks: 2 }
+        );
+        let wrong = MockRunner::new().on(
+            &["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+            CommandOutput::ok("Volume: 0.30 [MUTED]\n"),
+        );
+        assert!(matches!(
+            verify_plan(&wrong, &p, "wpctl"),
+            VerifyOutcome::Mismatch { .. }
+        ));
+        // amixer hardware steps: 59% for a 60% write verifies,
+        // muted-when-unmute-claimed does not.
+        let p = plan_via(
+            "sound.volume",
+            "amixer",
+            &[&["amixer", "sset", "Master", "60%", "unmute"]],
+        );
+        let ok = MockRunner::new().on(
+            &["amixer", "sget", "Master"],
+            CommandOutput::ok("  Front Left: Playback 40 [59%] [-20.00dB] [on]\n"),
+        );
+        assert!(matches!(
+            verify_plan(&ok, &p, "amixer"),
+            VerifyOutcome::Verified { .. }
+        ));
+        let muted = MockRunner::new().on(
+            &["amixer", "sget", "Master"],
+            CommandOutput::ok("  Front Left: Playback 40 [60%] [-20.00dB] [off]\n"),
+        );
+        assert!(matches!(
+            verify_plan(&muted, &p, "amixer"),
+            VerifyOutcome::Mismatch { .. }
+        ));
+        // osascript re-read.
+        let p = plan_via(
+            "sound.volume",
+            "osascript",
+            &[&[
+                "osascript",
+                "-e",
+                "set volume output volume 60",
+                "-e",
+                "set volume output muted false",
+            ]],
+        );
+        let ok = MockRunner::new().on(
+            &["osascript", "-e", "get volume settings"],
+            CommandOutput::ok(
+                "output volume:60, input volume:50, alert volume:100, output muted:false\n",
+            ),
+        );
+        assert!(matches!(
+            verify_plan(&ok, &p, "osascript"),
+            VerifyOutcome::Verified { .. }
+        ));
+        // Printer default: exact name verifies; a longer name
+        // sharing the prefix, and no default, do not.
+        let p = plan_via(
+            "printers.default",
+            "lpoptions",
+            &[&["lpoptions", "-d", "Laser"]],
+        );
+        let ok = MockRunner::new().on(
+            &["lpstat", "-d"],
+            CommandOutput::ok("system default destination: Laser\n"),
+        );
+        assert!(matches!(
+            verify_plan(&ok, &p, "lpoptions"),
+            VerifyOutcome::Verified { .. }
+        ));
+        let prefix = MockRunner::new().on(
+            &["lpstat", "-d"],
+            CommandOutput::ok("system default destination: LaserJet\n"),
+        );
+        assert!(matches!(
+            verify_plan(&prefix, &p, "lpoptions"),
+            VerifyOutcome::Mismatch { .. }
+        ));
+        let none = MockRunner::new().on(
+            &["lpstat", "-d"],
+            CommandOutput::ok("no system default destination\n"),
+        );
+        assert!(matches!(
+            verify_plan(&none, &p, "lpoptions"),
+            VerifyOutcome::Mismatch { .. }
+        ));
+        // Printer options: token must be present exactly.
+        let p = plan_via(
+            "printers.option",
+            "lpoptions",
+            &[&["lpoptions", "-p", "Laser", "-o", "sides=one-sided"]],
+        );
+        let ok = MockRunner::new().on(
+            &["lpoptions", "-p", "Laser"],
+            CommandOutput::ok("copies=1 sides=one-sided media=Letter\n"),
+        );
+        assert!(matches!(
+            verify_plan(&ok, &p, "lpoptions"),
+            VerifyOutcome::Verified { .. }
+        ));
+        let other = MockRunner::new().on(
+            &["lpoptions", "-p", "Laser"],
+            CommandOutput::ok("copies=1 sides=two-sided-long-edge media=Letter\n"),
+        );
+        assert!(matches!(
+            verify_plan(&other, &p, "lpoptions"),
+            VerifyOutcome::Mismatch { .. }
+        ));
     }
 
     #[test]

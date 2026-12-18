@@ -11,7 +11,7 @@
 //!   the scan roots (executor + planner), prints the plan,
 //!   per-root results and the armed next run, then exits.
 //!   In the overlay, the same host ticks on the event loop:
-//!   inotify watcher (polling fallback) + next_run_at arming (see index_executor).
+//!   native watcher (inotify/ReadDirectoryChangesW/FSEvents, polling fallback) + next_run_at arming (see index_executor).
 //!   crabby-search --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_SEARCH_THEME / _RENDER / _QUERY.
 //!
@@ -1186,7 +1186,7 @@ until Crabby Shell integration lands (Enter explains, never
 pretends); files are a bounded live scan of home folders by
 default, or the persistent index with --index/--index-cache
 (synchronous at startup, capped); index maintenance runs on
-the overlay loop with an inotify watcher (polling fallback) and an armed
+the overlay loop with a native watcher (polling fallback) and an armed
 next-run timer (--index-maintain for a one-shot pass);
 clipboard
 entries come from --clipboard-store, loaded once at startup

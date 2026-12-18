@@ -99,11 +99,12 @@ use crabby_core::ops;
 use crabby_core::thumb_cache::{PendingThumbs, ThumbCache, ThumbKey};
 use crabby_core::viewport::Viewport;
 use crabby_core::{
-    format_size, grouped_content_height, grouped_grid_cell_top, grouped_grid_col,
-    grouped_grid_content_height, grouped_grid_header_top, grouped_grid_hit, grouped_header_top,
-    grouped_hit, grouped_row_top, grouped_visible_order, list_directory, places, sort_entries_spec,
-    spawn_loader, CollapsedGroups, Entry, FolderViewState, FolderViewStore, GroupHeader, GroupKey,
-    GroupedHit, LoadEvent, Loader, Place, SortKey, SortSpec,
+    format_size, grouped_content_height, grouped_grid_cell_top, grouped_grid_cell_top_with_tops,
+    grouped_grid_col, grouped_grid_content_height, grouped_grid_header_tops, grouped_grid_hit,
+    grouped_header_top, grouped_hit, grouped_row_top, grouped_visible_order, list_directory,
+    places, sort_entries_spec, spawn_loader, CollapsedGroups, Entry, FolderViewState,
+    FolderViewStore, GroupHeader, GroupKey, GroupedHit, LoadEvent, Loader, Place, SortKey,
+    SortSpec,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect, ScaleFactor};
@@ -215,7 +216,6 @@ fn apply_grouping(
 const STATUS_H: f32 = 34.0;
 const SIDEBAR_W: f32 = 232.0;
 const CELL_W: f32 = 118.0;
-const CLIP_MARKER: &str = "crabbyfiles-clipboard-v1";
 
 fn load_font() -> Option<Font> {
     // Recursive scored discovery over the system font dirs
@@ -855,6 +855,9 @@ struct App {
     shelf_sel: HashSet<PathBuf>,
     drag: Option<DragState>,
     pending_external_drag: Option<Vec<PathBuf>>,
+    /// Folder highlighted under an external drag (DragOver), so a
+    /// drop from another app shows its destination before release.
+    external_drop_dest: Option<PathBuf>,
     paste_as_file_pending: bool,
     paste_text_as_file_pending: bool,
     ops: OpsUi,
@@ -1044,6 +1047,7 @@ impl App {
             shelf_sel: HashSet::new(),
             drag: None,
             pending_external_drag: None,
+            external_drop_dest: None,
             paste_as_file_pending: false,
             paste_text_as_file_pending: false,
             ops: OpsUi::new(),
@@ -1732,17 +1736,27 @@ impl App {
 
     // ---- file operations -------------------------------------------------
     fn set_clipboard_files(&mut self, window: &mut dyn Window, cut: bool) {
-        let paths: Vec<String> = self
+        let paths: Vec<PathBuf> = self
             .selected_entries()
             .iter()
-            .map(|e| e.path.display().to_string())
+            .map(|e| e.path.clone())
             .collect();
         if paths.is_empty() {
             return;
         }
-        let mode = if cut { "cut" } else { "copy" };
-        window.set_primary_text(paths.join("\n"));
-        window.set_clipboard_text(format!("{CLIP_MARKER}:{mode}\n{}", paths.join("\n")));
+        let plain: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+        window.set_primary_text(plain.join("\n"));
+        // Marker text through the text-only platform clipboard;
+        // core clipboard_formats also encodes uri-list/GNOME/
+        // CF_HDROP/plist for when the platform offers file targets.
+        window.set_clipboard_text(crabby_core::encode_crabby_marker(
+            &paths,
+            if cut {
+                crabby_core::ClipboardEffect::Move
+            } else {
+                crabby_core::ClipboardEffect::Copy
+            },
+        ));
         self.tab().status = i18n::tf(
             if cut {
                 "main.cut_items"
@@ -1762,25 +1776,23 @@ impl App {
         if self.network_paste(text) {
             return;
         }
-        let (cut, lines): (bool, Vec<&str>) = if let Some(rest) = text.strip_prefix(CLIP_MARKER) {
-            let mut it = rest.lines();
-            let mode = it.next().unwrap_or("");
-            (mode == ":cut", it.collect())
-        } else {
-            (false, text.lines().collect())
+        // Every file-clipboard format other file managers produce:
+        // our marker, text/uri-list, GNOME copied-files (cut
+        // honored), quoted/plain absolute paths. Prose is not a
+        // file list and pastes as nothing here.
+        let Some(clip) = crabby_core::parse_clipboard_text(text) else {
+            return;
         };
-        let dest_dir = self.tab_ref().current.clone();
-        let sources: Vec<PathBuf> = lines
-            .iter()
-            .map(|line| line.trim().trim_start_matches("file://"))
-            .filter(|line| !line.is_empty())
-            .map(PathBuf::from)
+        let sources: Vec<PathBuf> = clip
+            .paths
+            .into_iter()
             .filter(|src| src.file_name().is_some())
             .collect();
         if sources.is_empty() {
             return;
         }
-        let kind = if cut {
+        let dest_dir = self.tab_ref().current.clone();
+        let kind = if clip.effect.is_cut() {
             crabby_core::JobKind::Move
         } else {
             crabby_core::JobKind::Copy
@@ -2607,7 +2619,11 @@ impl App {
             if place.path == tab.current {
                 p.rounded_rect(row, 6.0, t.surface_selected);
                 p.rounded_rect(Rect::new(sx + 10.0, y + 10.0, 3.0, 16.0), 1.5, t.accent);
-            } else {
+            }
+            if self.drop_highlight_dest().as_ref() == Some(&place.path) {
+                p.rounded_rect(row, 6.0, t.accent.with_alpha(40));
+                p.border(row, 6.0, 2.0, t.accent);
+            } else if place.path != tab.current {
                 self.draw_hover(
                     &mut p,
                     row,
@@ -3042,10 +3058,24 @@ impl App {
         // Group header bands: label, count, total size, collapse
         // chevron. Clicking a band toggles collapse (entry_at /
         // grouped_hit share this geometry).
-        for (hi, header) in headers.iter().enumerate() {
+        let first_band = {
+            let (mut lo, mut hi) = (0usize, headers.len());
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if top + grouped_header_top(mid, headers, self.row_h(), GROUP_BAND_H) + GROUP_BAND_H
+                    < top + scroll
+                {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        for (hi, header) in headers.iter().enumerate().skip(first_band) {
             let y = top + grouped_header_top(hi, headers, self.row_h(), GROUP_BAND_H) - scroll;
-            if y + GROUP_BAND_H < top || y > top + content_h {
-                continue;
+            if y > top + content_h {
+                break;
             }
             let band = Rect::new(list_x + 6.0, y + 2.0, list_w - 12.0, GROUP_BAND_H - 4.0);
             p.rounded_rect(band, 6.0, t.surface_hover);
@@ -3080,7 +3110,10 @@ impl App {
                 continue;
             };
             let row = Rect::new(list_x + 6.0, y + 2.0, list_w - 12.0, self.row_h() - 4.0);
-            if tab.selected.contains(&entry.path) {
+            if self.drop_highlight_dest().as_ref() == Some(&entry.path) {
+                p.rounded_rect(row, 6.0, t.accent.with_alpha(40));
+                p.border(row, 6.0, 2.0, t.accent);
+            } else if tab.selected.contains(&entry.path) {
                 p.rounded_rect(row, 6.0, t.surface_selected);
             } else {
                 self.draw_hover(
@@ -3187,6 +3220,16 @@ impl App {
         // hit-testing/wheel/keyboard). Ungrouped keeps the plain
         // virtualized viewport window.
         let headers: &[GroupHeader] = if self.dual { &[] } else { &tab.group_headers };
+        // Header tops in one O(groups) pass; per-band/per-cell
+        // formula calls were O(groups) each (O(groups^2) a frame on
+        // extension-grouped huge folders).
+        let header_tops = grouped_grid_header_tops(
+            tab.visible.len(),
+            headers,
+            cols,
+            self.cell_h(),
+            GROUP_BAND_H,
+        );
         let (scroll, range) = if headers.is_empty() {
             // Grid content starts 10px below the top edge; fold that
             // into the viewport height so the window covers every
@@ -3217,10 +3260,10 @@ impl App {
             let mut hi = tab.visible.len();
             while lo < hi {
                 let mid = (lo + hi) / 2;
-                let cell_top = grouped_grid_cell_top(
+                let cell_top = grouped_grid_cell_top_with_tops(
                     mid,
-                    tab.visible.len(),
                     headers,
+                    &header_tops,
                     cols,
                     self.cell_h(),
                     GROUP_BAND_H,
@@ -3233,20 +3276,13 @@ impl App {
             }
             (scroll, lo..tab.visible.len())
         };
-        for (hi, header) in headers.iter().enumerate() {
-            let y = top
-                + 10.0
-                + grouped_grid_header_top(
-                    hi,
-                    tab.visible.len(),
-                    headers,
-                    cols,
-                    self.cell_h(),
-                    GROUP_BAND_H,
-                )
-                - scroll;
-            if y + GROUP_BAND_H < top || y > top + content_h {
-                continue;
+        // Only bands intersecting the viewport (tops are monotonic).
+        let first_band =
+            header_tops.partition_point(|&t| top + 10.0 + t + GROUP_BAND_H < top + scroll);
+        for (hi, header) in headers.iter().enumerate().skip(first_band) {
+            let y = top + 10.0 + header_tops[hi] - scroll;
+            if y > top + content_h {
+                break;
             }
             let band = Rect::new(list_x + 6.0, y + 2.0, w - list_x - 12.0, GROUP_BAND_H - 4.0);
             p.rounded_rect(band, 6.0, t.surface_hover);
@@ -3276,10 +3312,10 @@ impl App {
                 let x = list_x + 12.0 + vis_col as f32 * CELL_W;
                 let y = top
                     + 10.0
-                    + grouped_grid_cell_top(
+                    + grouped_grid_cell_top_with_tops(
                         vi,
-                        tab.visible.len(),
                         headers,
+                        &header_tops,
                         cols,
                         self.cell_h(),
                         GROUP_BAND_H,
@@ -3289,7 +3325,10 @@ impl App {
                     break;
                 }
                 let cell = Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0);
-                if tab.selected.contains(&entry.path) {
+                if self.drop_highlight_dest().as_ref() == Some(&entry.path) {
+                    p.rounded_rect(cell, 10.0, t.accent.with_alpha(40));
+                    p.border(cell, 10.0, 2.0, t.accent);
+                } else if tab.selected.contains(&entry.path) {
                     p.rounded_rect(cell, 10.0, t.surface_selected);
                 } else {
                     self.draw_hover(
@@ -4176,17 +4215,14 @@ impl App {
                     self.kb_focus = Some(FocusTarget::Row(vi));
                     let entry = self.visible_entry(vi).cloned();
                     self.select_click(vi, mods);
-                    self.drag = Some(DragState {
-                        paths: self
-                            .selected_entries()
+                    self.drag = Some(DragState::new(
+                        self.selected_entries()
                             .iter()
                             .map(|e| e.path.clone())
                             .collect(),
-                        start: Point::new(x, y),
-                        active: false,
-                        from_shelf: false,
-                        external_started: false,
-                    });
+                        Point::new(x, y),
+                        false,
+                    ));
                     if let Some(entry) = entry {
                         let now = Instant::now();
                         let double = register_click(&mut self.last_click, entry.path.clone(), now);
@@ -5347,7 +5383,7 @@ fn main() {
                     }
                     dirty = true;
                 }
-                Some(Event::MouseMove { x, y, .. }) => {
+                Some(Event::MouseMove { x, y, modifiers }) => {
                     app.hover = Point::new(x as f32, y as f32);
                     if app.dual_dragging {
                         let left = app.content_left(width as f32);
@@ -5355,7 +5391,7 @@ fn main() {
                         app.dual_split = explorer_depth::dual_split_from_x(x as f32, left, right);
                     }
                     dirty = true; // hover states repaint (damage-present keeps it cheap)
-                    app.drag_move(x as f32, y as f32, width as f32, height as f32);
+                    app.drag_move(x as f32, y as f32, width as f32, height as f32, modifiers);
                     if app.drag.as_ref().map(|d| d.active).unwrap_or(false) {
                         dirty = true;
                     }
@@ -5365,9 +5401,11 @@ fn main() {
                         }
                     }
                 }
-                Some(Event::MouseUp { x, y, .. }) => {
+                Some(Event::MouseUp {
+                    x, y, modifiers, ..
+                }) => {
                     app.dual_dragging = false;
-                    app.drag_up(x as f32, y as f32, width as f32, height as f32);
+                    app.drag_up(x as f32, y as f32, width as f32, height as f32, modifiers);
                     dirty = true;
                 }
                 Some(Event::PointerLeave) => {
@@ -5462,25 +5500,30 @@ fn main() {
                     app.paste_image(&mime, &bytes, &mut *window);
                     dirty = true;
                 }
+                Some(Event::DragOver { x, y }) => {
+                    app.hover = Point::new(x as f32, y as f32);
+                    app.external_drop_dest =
+                        app.drop_dest_at(x as f32, y as f32, width as f32, height as f32);
+                    dirty = true;
+                }
+                Some(Event::DragLeave) => {
+                    app.external_drop_dest = None;
+                    dirty = true;
+                }
                 Some(Event::DropFiles { paths, x, y }) => {
                     if app.archive.prompt.is_some() {
                         // Modal password prompt: drops are ignored.
-                    } else if app.shelf_open
-                        && app
-                            .shelf_rect(width as f32, height as f32)
-                            .contains(Point::new(x as f32, y as f32))
-                    {
-                        organize::shelf_add(&mut app.shelf, &paths);
-                        dirty = true;
+                        app.external_drop_dest = None;
                     } else {
-                        let text = paths
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        app.paste_text(&text);
-                        dirty = true;
+                        app.drop_external_files(
+                            paths,
+                            x as f32,
+                            y as f32,
+                            width as f32,
+                            height as f32,
+                        );
                     }
+                    dirty = true;
                 }
                 Some(_) => {}
                 None => {}

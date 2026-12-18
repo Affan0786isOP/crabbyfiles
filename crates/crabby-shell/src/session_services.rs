@@ -1,0 +1,1103 @@
+//! Session services orchestrator: the runner that drives the
+//! idle watcher, idle actuators, family session watcher, and
+//! policy audit log together on one tick.
+//!
+//! Each of those modules is a model or seam with no caller:
+//! [`crate::idle_watcher`] only requests actions,
+//! [`crate::idle_actuators`] only plans and executes argv
+//! batches, [`crate::family_session`] only accrues and reports,
+//! and [`crate::policy_audit`] only records what it is handed.
+//! [`SessionServices`] is the composition: constructed once
+//! from a [`SessionServicesConfig`], then ticked by the shell
+//! loop with injected inputs ([`TickInput`]: current time,
+//! whether activity was seen, current power source, local
+//! date/hour for the family watcher, and an optional wake cap).
+//! One tick, in order:
+//!
+//! 1. A power-source change re-derives idle deadlines from the
+//!    stored timeouts for the new source (AC and DC timeouts
+//!    are both captured at construction, so a plug event needs
+//!    no file read; [`SessionServices::refresh_timeouts_from_roots`]
+//!    re-reads them when settings change).
+//! 2. Reported activity rebases the idle watcher *before* the
+//!    idle tick, so activity arriving at a deadline prevents
+//!    that deadline firing.
+//! 3. Due idle actions are planned as one batch
+//!    ([`plan_batch`]: lock before suspend, display-off
+//!    coalesced into a suspend, fail-closed locking) and run
+//!    through the caller's [`ActuatorExecutor`]
+//!    ([`execute_batch`]).
+//! 4. The family watcher, when a child and roots are
+//!    configured, ticks and its decision/events are surfaced.
+//!    A recording error is reported, not fatal: idle handling
+//!    in the same tick still stands, and the watcher's queued
+//!    events arrive with its next successful tick.
+//! 5. Consequential outcomes are written to the policy audit
+//!    log when roots are configured: a family block
+//!    transition, and each idle lock/sleep/hibernate dispatch
+//!    (`allowed`), plan refusal, or execution failure
+//!    (`denied`). Display-off is not audited. Audit is written
+//!    after the outcome it records, and an audit failure never
+//!    breaks ticking — it is collected into the report so the
+//!    loop can surface it.
+//! 6. The next wake delay is the minimum of the idle watcher's
+//!    next deadline, the family watcher's next meaningful
+//!    tick, and the caller's cap, ignoring absent candidates.
+//!    The family watcher exposes no deadline of its own, so
+//!    its candidate is the time until its next whole minute
+//!    accrues (its recording/warning cadence; `0` when whole
+//!    minutes are waiting on a recording retry).
+//!
+//! Determinism: `tick` reads no clock, environment, or process
+//! state; time, activity, power source, and calendar all arrive
+//! in [`TickInput`], and execution goes through the injected
+//! executor, so tests drive everything with a fake and never
+//! run a real `systemctl`/`loginctl`/`xset`. The only IO a tick
+//! can do is the family usage record and the audit append,
+//! both through the configured [`BackendRoots`].
+//!
+//! Honest limits: this is still a model/seam composition, not
+//! a running session service. Nothing calls it from the shell
+//! loop yet: activity detection, power-source observation, the
+//! loop's sleep/wake scheduling, and acting on family events
+//! (warning UI, ending or locking a blocked session) are the
+//! loop's job and are owed. Login/lock enforcement of family
+//! decisions is likewise owed — a `Blocked` event here is
+//! surfaced and audited, not enforced — and there is no
+//! live-session proof that a dispatched lock/sleep/hibernate
+//! or a family block does anything in a running Crabby
+//! session. Audit entries record outcomes after the fact; a
+//! failed audit write does not undo or block the action (see
+//! step 5), so this is a trace, not a gate.
+
+use crate::family_session::{FamilySessionWatcher, SessionEvent};
+use crate::idle_actuators::{
+    execute_batch, plan_batch, ActuatorExecutor, ActuatorOptions, ActuatorPlan, SessionKind,
+};
+use crate::idle_watcher::{IdleAction, IdleWatcher};
+use crate::policy_audit::record_decision;
+use crate::settings_applet_backends::BackendRoots;
+use crate::settings_applet_consumers::{effective_timeouts_now, FamilyDecision, PolicyGate};
+use crate::settings_power_plans::EffectiveTimeouts;
+
+/// Actor name written to the policy audit log for every entry
+/// this orchestrator records.
+pub const AUDIT_ACTOR: &str = "session-services";
+
+/// Which child the family watcher follows, and the app
+/// category being launched, if any (checked against the
+/// profile's blocked categories, as in
+/// [`FamilySessionWatcher::new`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilyConfig {
+    pub child: String,
+    pub category: Option<String>,
+}
+
+impl FamilyConfig {
+    pub fn new(child: &str, category: Option<&str>) -> FamilyConfig {
+        FamilyConfig {
+            child: child.to_string(),
+            category: category.map(str::to_string),
+        }
+    }
+}
+
+/// Construction inputs for [`SessionServices`].
+///
+/// `timeouts_ac` / `timeouts_dc` are the idle timeouts
+/// effective on each power source (minutes, 0 = never, as in
+/// [`EffectiveTimeouts`]); capturing both up front is what
+/// lets a power-source switch re-derive deadlines without IO.
+/// `lock_idle_timeout_secs` is the lock policy's idle timeout
+/// (seconds, 0 = never). `roots` enables the family usage
+/// record and the policy audit log; without it, a configured
+/// family child cannot tick (surfaced per tick, not silently
+/// dropped) and nothing is audited.
+#[derive(Clone, Debug)]
+pub struct SessionServicesConfig {
+    pub timeouts_ac: EffectiveTimeouts,
+    pub timeouts_dc: EffectiveTimeouts,
+    pub lock_idle_timeout_secs: i64,
+    pub on_ac: bool,
+    pub session_kind: SessionKind,
+    pub actuator_options: ActuatorOptions,
+    pub family: Option<FamilyConfig>,
+    pub roots: Option<BackendRoots>,
+}
+
+impl SessionServicesConfig {
+    /// A config with default actuator options (hibernate not
+    /// established as available), no family child, and no
+    /// roots; set the public fields to enable those.
+    pub fn new(
+        timeouts_ac: EffectiveTimeouts,
+        timeouts_dc: EffectiveTimeouts,
+        lock_idle_timeout_secs: i64,
+        on_ac: bool,
+        session_kind: SessionKind,
+    ) -> SessionServicesConfig {
+        SessionServicesConfig {
+            timeouts_ac,
+            timeouts_dc,
+            lock_idle_timeout_secs,
+            on_ac,
+            session_kind,
+            actuator_options: ActuatorOptions::default(),
+            family: None,
+            roots: None,
+        }
+    }
+}
+
+/// Injected inputs for one [`SessionServices::tick`]. The loop
+/// owns every observation behind these values; the tick itself
+/// reads nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TickInput<'a> {
+    /// Current epoch seconds (the loop's clock).
+    pub now_secs: i64,
+    /// User activity was seen since the last tick (input
+    /// events, unlock, …). Rebases the idle watcher before it
+    /// ticks, so activity at a deadline suppresses that fire.
+    pub activity: bool,
+    /// Current power source. A change from the previous tick
+    /// re-derives idle deadlines from the stored timeouts for
+    /// the new source.
+    pub on_ac: bool,
+    /// Local date (`YYYY-MM-DD`) for family usage attribution.
+    /// Only read when a family child is configured.
+    pub date: &'a str,
+    /// Local hour, 0..=23, for the family bedtime check. Only
+    /// read when a family child is configured.
+    pub hour: u8,
+    /// Caller cap on the reported next wake delay (for
+    /// example the loop's own heartbeat). Negative values are
+    /// clamped to 0. `None` means no cap.
+    pub max_wake_delay_secs: Option<i64>,
+}
+
+impl<'a> TickInput<'a> {
+    /// An input with no activity, no calendar, and no wake cap;
+    /// set the public fields for the rest.
+    pub fn new(now_secs: i64, on_ac: bool) -> TickInput<'a> {
+        TickInput {
+            now_secs,
+            activity: false,
+            on_ac,
+            date: "",
+            hour: 0,
+            max_wake_delay_secs: None,
+        }
+    }
+}
+
+/// Outcome of one [`SessionServices::tick`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionTickReport {
+    /// Idle actions whose deadline passed this tick, in the
+    /// watcher's deadline order, before batch coalescing.
+    pub idle_actions: Vec<IdleAction>,
+    /// Actuator plans the executor ran successfully, in
+    /// execution order (lock before any suspend).
+    pub executed: Vec<ActuatorPlan>,
+    /// Plans the executor was asked to run that failed,
+    /// including suspends `execute_batch` refused to attempt
+    /// after a lock failure.
+    pub execution_failures: Vec<(IdleAction, String)>,
+    /// Actions the batch planner refused (for example Wayland
+    /// display-off, unavailable hibernate, or a suspend gated
+    /// by an unplannable lock), with reasons.
+    pub refusals: Vec<(IdleAction, String)>,
+    /// Actions dropped by batch coalescing (display-off into
+    /// a suspend, sleep superseded by hibernate), with
+    /// reasons. Coalesced actions are neither executed nor
+    /// refused and are not audited.
+    pub coalesced: Vec<(IdleAction, String)>,
+    /// Family decision after this tick, when a family child
+    /// ticked (or its last known decision when recording
+    /// failed). `None` when no family child is configured, or
+    /// one is configured without roots to tick against.
+    pub family_decision: Option<FamilyDecision>,
+    /// Whole usage minutes the family watcher recorded this
+    /// tick (0 when unconfigured or recording failed).
+    pub family_recorded_mins: u32,
+    /// Family events raised this tick (warnings, decision
+    /// changes, block entry), in the order they arose.
+    pub family_events: Vec<SessionEvent>,
+    /// Why the family watcher could not tick (recording
+    /// error, or a child configured without roots). Never
+    /// fatal to the tick.
+    pub family_error: Option<String>,
+    /// Audit writes that failed, as `policy_id: error`. The
+    /// outcomes they would have recorded still stand; an
+    /// empty vec with roots configured means every
+    /// consequential outcome was recorded.
+    pub audit_errors: Vec<String>,
+    /// Seconds the loop may sleep before the next tick is
+    /// due: the minimum of the idle next deadline, the family
+    /// minute cadence, and the caller's cap. `Some(0)` means
+    /// tick again now. `None` means nothing is pending and
+    /// no cap was given.
+    pub next_wake_delay_secs: Option<i64>,
+}
+
+/// The orchestrator. See the module docs for the tick order
+/// and the honest limits.
+#[derive(Clone, Debug)]
+pub struct SessionServices {
+    timeouts_ac: EffectiveTimeouts,
+    timeouts_dc: EffectiveTimeouts,
+    session_kind: SessionKind,
+    actuator_options: ActuatorOptions,
+    roots: Option<BackendRoots>,
+    idle: IdleWatcher,
+    family: Option<FamilySessionWatcher>,
+}
+
+impl SessionServices {
+    pub fn new(config: SessionServicesConfig) -> SessionServices {
+        let timeouts = if config.on_ac {
+            config.timeouts_ac
+        } else {
+            config.timeouts_dc
+        };
+        SessionServices {
+            timeouts_ac: config.timeouts_ac,
+            timeouts_dc: config.timeouts_dc,
+            session_kind: config.session_kind,
+            actuator_options: config.actuator_options,
+            roots: config.roots,
+            idle: IdleWatcher::new(timeouts, config.lock_idle_timeout_secs, config.on_ac),
+            family: config
+                .family
+                .map(|family| FamilySessionWatcher::new(&family.child, family.category.as_deref())),
+        }
+    }
+
+    /// Construct from backend roots: idle timeouts for both
+    /// power sources via `effective_timeouts_now` (synced
+    /// power plan, then backend state, then Balanced
+    /// defaults), and the same roots retained for family usage
+    /// and policy audit. The lock timeout, session kind, and
+    /// actuator options remain the caller's to establish
+    /// (lock policy, session detection, hibernate probe).
+    pub fn load(
+        roots: BackendRoots,
+        lock_idle_timeout_secs: i64,
+        on_ac: bool,
+        session_kind: SessionKind,
+        actuator_options: ActuatorOptions,
+        family: Option<FamilyConfig>,
+    ) -> SessionServices {
+        let mut config = SessionServicesConfig::new(
+            effective_timeouts_now(&roots, true),
+            effective_timeouts_now(&roots, false),
+            lock_idle_timeout_secs,
+            on_ac,
+            session_kind,
+        );
+        config.actuator_options = actuator_options;
+        config.family = family;
+        config.roots = Some(roots);
+        SessionServices::new(config)
+    }
+
+    pub fn idle_watcher(&self) -> &IdleWatcher {
+        &self.idle
+    }
+
+    pub fn family_watcher(&self) -> Option<&FamilySessionWatcher> {
+        self.family.as_ref()
+    }
+
+    pub fn on_ac(&self) -> bool {
+        self.idle.on_ac()
+    }
+
+    /// Replace the stored AC/DC timeouts (settings changed)
+    /// and re-derive the current source's deadlines from the
+    /// last activity. Fired flags are kept, exactly as a
+    /// power-source switch keeps them.
+    pub fn set_idle_timeouts(
+        &mut self,
+        timeouts_ac: EffectiveTimeouts,
+        timeouts_dc: EffectiveTimeouts,
+    ) {
+        self.timeouts_ac = timeouts_ac;
+        self.timeouts_dc = timeouts_dc;
+        let on_ac = self.idle.on_ac();
+        self.idle.set_on_ac(on_ac, self.timeouts_for(on_ac));
+    }
+
+    /// Re-read both sources' timeouts from the configured
+    /// roots via `effective_timeouts_now`. Returns false (and
+    /// changes nothing) when no roots are configured.
+    pub fn refresh_timeouts_from_roots(&mut self) -> bool {
+        let Some(roots) = &self.roots else {
+            return false;
+        };
+        let timeouts_ac = effective_timeouts_now(roots, true);
+        let timeouts_dc = effective_timeouts_now(roots, false);
+        self.set_idle_timeouts(timeouts_ac, timeouts_dc);
+        true
+    }
+
+    /// Record any accrued whole family minutes for `date`
+    /// without accruing new time (session end / shutdown).
+    /// `Ok(0)` when no family child is configured; an error
+    /// when one is configured without roots, or recording
+    /// fails (the balance is retained for retry, as in
+    /// [`FamilySessionWatcher::flush`]).
+    pub fn flush_family(&mut self, date: &str) -> std::io::Result<u32> {
+        match (&mut self.family, &self.roots) {
+            (Some(family), Some(roots)) => family.flush(roots, date),
+            (Some(_), None) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "family child configured without roots; cannot record usage",
+            )),
+            (None, _) => Ok(0),
+        }
+    }
+
+    fn timeouts_for(&self, on_ac: bool) -> EffectiveTimeouts {
+        if on_ac {
+            self.timeouts_ac
+        } else {
+            self.timeouts_dc
+        }
+    }
+
+    /// Advance every service to `input.now_secs`. See the
+    /// module docs for the order of operations. The executor
+    /// is the only way anything runs; pass
+    /// [`crate::idle_actuators::CommandExecutor`] in the real
+    /// loop and a fake in tests.
+    pub fn tick<E: ActuatorExecutor + ?Sized>(
+        &mut self,
+        input: &TickInput,
+        executor: &mut E,
+    ) -> SessionTickReport {
+        // 1-2. Power source, then activity, then idle tick.
+        if input.on_ac != self.idle.on_ac() {
+            self.idle
+                .set_on_ac(input.on_ac, self.timeouts_for(input.on_ac));
+        }
+        if input.activity {
+            self.idle.note_activity(input.now_secs);
+        }
+        let idle_actions = self.idle.tick(input.now_secs);
+
+        // 3. Plan and execute the batch.
+        let batch = plan_batch(&idle_actions, self.session_kind, &self.actuator_options);
+        let results = execute_batch(executor, &batch);
+        let mut executed = Vec::new();
+        let mut execution_failures = Vec::new();
+        for (plan, (_, result)) in batch.plans.iter().zip(results) {
+            match result {
+                Ok(()) => executed.push(plan.clone()),
+                Err(reason) => execution_failures.push((plan.action, reason)),
+            }
+        }
+
+        // 4. Family watcher.
+        let mut family_decision = None;
+        let mut family_recorded_mins = 0;
+        let mut family_events = Vec::new();
+        let mut family_error = None;
+        match (&mut self.family, &self.roots) {
+            (Some(family), Some(roots)) => {
+                match family.tick(roots, input.now_secs, input.date, input.hour) {
+                    Ok(tick) => {
+                        family_decision = Some(tick.decision);
+                        family_recorded_mins = tick.recorded_mins;
+                        family_events = tick.events;
+                    }
+                    Err(error) => {
+                        // Events from the fail-closed decision
+                        // stay queued in the watcher for its
+                        // next successful tick; surface the
+                        // last known decision and the error.
+                        family_decision = family.last_decision().cloned();
+                        family_error = Some(error.to_string());
+                    }
+                }
+            }
+            (Some(_), None) => {
+                family_error = Some(
+                    "family child configured without roots; usage and decision not ticked"
+                        .to_string(),
+                );
+            }
+            (None, _) => {}
+        }
+
+        // 5. Audit consequential outcomes. Failures collect;
+        // they never break the tick or undo an outcome.
+        let mut audit_errors = Vec::new();
+        if let Some(roots) = &self.roots {
+            let mut audit = |policy_id: &str, gate: &PolicyGate| {
+                if let Err(error) =
+                    record_decision(roots, input.now_secs, policy_id, gate, AUDIT_ACTOR)
+                {
+                    audit_errors.push(format!("{policy_id}: {error}"));
+                }
+            };
+            for plan in &executed {
+                if let Some(policy_id) = idle_audit_policy_id(plan.action) {
+                    audit(
+                        policy_id,
+                        &PolicyGate::Allowed(Some("dispatched".to_string())),
+                    );
+                }
+            }
+            for (action, _) in batch.refusals.iter().chain(execution_failures.iter()) {
+                if let Some(policy_id) = idle_audit_policy_id(*action) {
+                    audit(policy_id, &PolicyGate::Denied);
+                }
+            }
+            for event in &family_events {
+                if matches!(event, SessionEvent::Blocked(_)) {
+                    audit("family.session.blocked", &PolicyGate::Denied);
+                }
+            }
+        }
+
+        // 6. Next wake: idle deadline, family minute cadence,
+        // caller cap — minimum of whichever are present.
+        let mut next_wake_delay_secs = self.idle.next_deadline_secs(input.now_secs);
+        if let (Some(family), Some(_)) = (&self.family, &self.roots) {
+            let accrued = family.accrued_unrecorded_secs();
+            // Whole minutes still unrecorded means a recording
+            // retry is due now; otherwise wake when the next
+            // whole minute accrues.
+            let family_delay = if accrued >= 60 {
+                0
+            } else {
+                60 - accrued as i64
+            };
+            next_wake_delay_secs = Some(match next_wake_delay_secs {
+                Some(idle_delay) => idle_delay.min(family_delay),
+                None => family_delay,
+            });
+        }
+        if let Some(cap) = input.max_wake_delay_secs {
+            let cap = cap.max(0);
+            next_wake_delay_secs = Some(match next_wake_delay_secs {
+                Some(delay) => delay.min(cap),
+                None => cap,
+            });
+        }
+
+        SessionTickReport {
+            idle_actions,
+            executed,
+            execution_failures,
+            refusals: batch.refusals,
+            coalesced: batch.coalesced,
+            family_decision,
+            family_recorded_mins,
+            family_events,
+            family_error,
+            audit_errors,
+            next_wake_delay_secs,
+        }
+    }
+}
+
+/// Audit policy id for a consequential idle action, or `None`
+/// for display-off, which is not audited.
+fn idle_audit_policy_id(action: IdleAction) -> Option<&'static str> {
+    match action {
+        IdleAction::DisplayOff => None,
+        IdleAction::Lock => Some("session.idle.lock"),
+        IdleAction::SleepRequest => Some("session.idle.sleep"),
+        IdleAction::HibernateRequest => Some("session.idle.hibernate"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy_audit::{read_decisions, AuditVerdict};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Records every argv it is asked to run; optionally fails
+    /// one action. Never spawns anything.
+    #[derive(Default)]
+    struct FakeExecutor {
+        ran: Vec<Vec<String>>,
+        fail: Option<IdleAction>,
+    }
+
+    impl ActuatorExecutor for FakeExecutor {
+        fn run(&mut self, plan: &ActuatorPlan) -> Result<(), String> {
+            self.ran.push(plan.argv.clone());
+            if self.fail == Some(plan.action) {
+                Err(format!("fake failure for {:?}", plan.action))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// Unique temp roots, removed on drop.
+    struct TempRoots {
+        base: PathBuf,
+        roots: BackendRoots,
+    }
+
+    impl TempRoots {
+        fn new(tag: &str) -> TempRoots {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::temp_dir().join(format!(
+                "crabby-sessionservices-{tag}-{}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let roots = BackendRoots {
+                state_dir: base.join("applets"),
+                config_home: base.join("config"),
+            };
+            TempRoots { base, roots }
+        }
+    }
+
+    impl Drop for TempRoots {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn timeouts(display_mins: u32, sleep_mins: u32, hibernate_mins: u32) -> EffectiveTimeouts {
+        EffectiveTimeouts {
+            display_mins,
+            sleep_mins,
+            hibernate_mins,
+        }
+    }
+
+    /// X11, on AC, no family, no roots; tests opt into more.
+    fn services(ac: EffectiveTimeouts, dc: EffectiveTimeouts, lock_secs: i64) -> SessionServices {
+        SessionServices::new(SessionServicesConfig::new(
+            ac,
+            dc,
+            lock_secs,
+            true,
+            SessionKind::X11,
+        ))
+    }
+
+    fn activity_tick(
+        services: &mut SessionServices,
+        executor: &mut FakeExecutor,
+        now_secs: i64,
+    ) -> SessionTickReport {
+        let mut input = TickInput::new(now_secs, true);
+        input.activity = true;
+        services.tick(&input, executor)
+    }
+
+    /// Jo: 15-minute daily cap, no bedtime. Mirrors the
+    /// family_session test seeding.
+    fn seed_family(roots: &BackendRoots) {
+        let mut settings = crate::settings_family::FamilySettings::default();
+        let mut jo = crate::settings_family::ChildProfile::new(
+            "Jo",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        jo.screen_time_daily_limit_mins = Some(15);
+        settings.add_child(jo).unwrap();
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(roots, "family"),
+            settings.to_text(),
+        )
+        .unwrap();
+    }
+
+    fn family_services(roots: BackendRoots) -> SessionServices {
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.family = Some(FamilyConfig::new("Jo", None));
+        config.roots = Some(roots);
+        SessionServices::new(config)
+    }
+
+    fn family_input(now_secs: i64) -> TickInput<'static> {
+        let mut input = TickInput::new(now_secs, true);
+        input.date = "2026-12-18";
+        input.hour = 12;
+        input
+    }
+
+    #[test]
+    fn idle_display_off_dispatches_through_executor() {
+        let mut svc = services(timeouts(5, 0, 0), timeouts(5, 0, 0), 0);
+        let mut exec = FakeExecutor::default();
+        // First tick seeds the baseline and fires nothing.
+        let report = svc.tick(&TickInput::new(1_000, true), &mut exec);
+        assert!(report.idle_actions.is_empty());
+        assert!(exec.ran.is_empty());
+
+        let report = svc.tick(&TickInput::new(1_300, true), &mut exec);
+        assert_eq!(report.idle_actions, vec![IdleAction::DisplayOff]);
+        assert_eq!(report.executed.len(), 1);
+        assert_eq!(report.executed[0].action, IdleAction::DisplayOff);
+        assert_eq!(exec.ran, vec![vec!["xset", "dpms", "force", "off"]]);
+        assert!(report.refusals.is_empty());
+        assert!(report.execution_failures.is_empty());
+        // Everything fired, no family, no cap: no wake needed.
+        assert_eq!(report.next_wake_delay_secs, None);
+    }
+
+    #[test]
+    fn lock_before_sleep_and_display_coalesced_through_orchestrator() {
+        let temp = TempRoots::new("lock-sleep");
+        let mut config = SessionServicesConfig::new(
+            timeouts(5, 10, 0),
+            timeouts(5, 10, 0),
+            120,
+            true,
+            SessionKind::X11,
+        );
+        config.roots = Some(temp.roots.clone());
+        let mut svc = SessionServices::new(config);
+        let mut exec = FakeExecutor::default();
+        activity_tick(&mut svc, &mut exec, 0);
+
+        // One long jump: display, lock, and sleep all due.
+        let report = svc.tick(&TickInput::new(600, true), &mut exec);
+        assert_eq!(
+            report.idle_actions,
+            vec![
+                IdleAction::Lock,
+                IdleAction::DisplayOff,
+                IdleAction::SleepRequest
+            ]
+        );
+        // Batch order locks before suspending; display-off is
+        // coalesced into the suspend, not executed or refused.
+        let executed: Vec<IdleAction> = report.executed.iter().map(|p| p.action).collect();
+        assert_eq!(executed, vec![IdleAction::Lock, IdleAction::SleepRequest]);
+        assert_eq!(
+            exec.ran,
+            vec![
+                vec!["loginctl", "lock-session"],
+                vec!["systemctl", "suspend"]
+            ]
+        );
+        assert_eq!(report.coalesced.len(), 1);
+        assert_eq!(report.coalesced[0].0, IdleAction::DisplayOff);
+        assert!(report.refusals.is_empty());
+        // Both consequential dispatches audited as allowed.
+        assert!(report.audit_errors.is_empty());
+        let entries = read_decisions(&temp.roots).unwrap();
+        let audited: Vec<(&str, AuditVerdict)> = entries
+            .iter()
+            .map(|e| (e.policy_id.as_str(), e.verdict))
+            .collect();
+        assert_eq!(
+            audited,
+            vec![
+                ("session.idle.lock", AuditVerdict::Allowed),
+                ("session.idle.sleep", AuditVerdict::Allowed)
+            ]
+        );
+        assert!(entries
+            .iter()
+            .all(|e| e.actor == AUDIT_ACTOR && e.secs == 600));
+    }
+
+    #[test]
+    fn wayland_display_off_refusal_surfaced_not_executed_not_audited() {
+        let temp = TempRoots::new("wayland");
+        let mut config = SessionServicesConfig::new(
+            timeouts(5, 0, 0),
+            timeouts(5, 0, 0),
+            0,
+            true,
+            SessionKind::Wayland,
+        );
+        config.roots = Some(temp.roots.clone());
+        let mut svc = SessionServices::new(config);
+        let mut exec = FakeExecutor::default();
+        activity_tick(&mut svc, &mut exec, 0);
+
+        let report = svc.tick(&TickInput::new(300, true), &mut exec);
+        assert_eq!(report.idle_actions, vec![IdleAction::DisplayOff]);
+        assert!(report.executed.is_empty());
+        assert!(exec.ran.is_empty(), "refused plan never reaches executor");
+        assert_eq!(report.refusals.len(), 1);
+        assert_eq!(report.refusals[0].0, IdleAction::DisplayOff);
+        assert!(report.refusals[0].1.contains("Wayland"));
+        // Display-off is not consequential: no audit entry.
+        assert!(report.audit_errors.is_empty());
+        assert!(read_decisions(&temp.roots).unwrap().is_empty());
+    }
+
+    #[test]
+    fn activity_resets_idle_and_suppresses_deadline_fire() {
+        let mut svc = services(timeouts(5, 0, 0), timeouts(5, 0, 0), 120);
+        let mut exec = FakeExecutor::default();
+        activity_tick(&mut svc, &mut exec, 0);
+        // Activity exactly at the lock deadline: no fire.
+        let report = activity_tick(&mut svc, &mut exec, 120);
+        assert!(report.idle_actions.is_empty());
+        assert!(exec.ran.is_empty());
+        // Deadlines re-derive from the new anchor.
+        let report = svc.tick(&TickInput::new(239, true), &mut exec);
+        assert!(report.idle_actions.is_empty());
+        let report = svc.tick(&TickInput::new(240, true), &mut exec);
+        assert_eq!(report.idle_actions, vec![IdleAction::Lock]);
+        // Activity re-arms fired actions for the next period.
+        activity_tick(&mut svc, &mut exec, 10_000);
+        let report = svc.tick(&TickInput::new(10_120, true), &mut exec);
+        assert_eq!(report.idle_actions, vec![IdleAction::Lock]);
+    }
+
+    #[test]
+    fn ac_dc_switch_rederives_deadlines() {
+        // AC display 30m, DC display 5m.
+        let mut svc = services(timeouts(30, 0, 0), timeouts(5, 0, 0), 0);
+        let mut exec = FakeExecutor::default();
+        activity_tick(&mut svc, &mut exec, 0);
+        let report = svc.tick(&TickInput::new(600, true), &mut exec);
+        assert!(report.idle_actions.is_empty(), "AC deadline not reached");
+        // Unplug at 10m idle: the 5m battery deadline is
+        // already passed, so this tick fires it.
+        let report = svc.tick(&TickInput::new(600, false), &mut exec);
+        assert!(!svc.on_ac());
+        assert_eq!(report.idle_actions, vec![IdleAction::DisplayOff]);
+        assert_eq!(exec.ran.len(), 1);
+        // Plugging back in does not refire this idle period.
+        let report = svc.tick(&TickInput::new(3_600, true), &mut exec);
+        assert!(report.idle_actions.is_empty());
+        assert_eq!(exec.ran.len(), 1);
+    }
+
+    #[test]
+    fn family_warn_block_events_surfaced_and_block_audited() {
+        let temp = TempRoots::new("family");
+        seed_family(&temp.roots);
+        let mut svc = family_services(temp.roots.clone());
+        let mut exec = FakeExecutor::default();
+
+        // Seed tick: allowed with the full 15 minutes, which
+        // is already at the 15-minute warning threshold.
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        assert_eq!(
+            report.family_decision,
+            Some(FamilyDecision::Allowed {
+                remaining_mins: Some(15)
+            })
+        );
+        assert_eq!(
+            report.family_events,
+            vec![SessionEvent::Warning { remaining_mins: 15 }]
+        );
+        assert_eq!(report.family_error, None);
+
+        // 14 minutes later: 1 minute remains, the 5-minute
+        // warning fires.
+        let report = svc.tick(&family_input(1_000_000 + 14 * 60), &mut exec);
+        assert_eq!(report.family_recorded_mins, 14);
+        assert_eq!(
+            report.family_events,
+            vec![SessionEvent::Warning { remaining_mins: 1 }]
+        );
+        assert!(read_decisions(&temp.roots).unwrap().is_empty());
+
+        // One more minute: exhausted, block transition audited.
+        let report = svc.tick(&family_input(1_000_000 + 15 * 60), &mut exec);
+        assert_eq!(
+            report.family_decision,
+            Some(FamilyDecision::ScreenTimeExhausted)
+        );
+        assert!(report
+            .family_events
+            .contains(&SessionEvent::Blocked(FamilyDecision::ScreenTimeExhausted)));
+        assert!(report.audit_errors.is_empty());
+        let entries = read_decisions(&temp.roots).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].policy_id, "family.session.blocked");
+        assert_eq!(entries[0].verdict, AuditVerdict::Denied);
+        assert_eq!(entries[0].actor, AUDIT_ACTOR);
+        assert_eq!(entries[0].secs, 1_000_000 + 15 * 60);
+        assert!(exec.ran.is_empty(), "idle timeouts are all never");
+    }
+
+    #[test]
+    fn audit_failure_surfaced_not_fatal() {
+        let temp = TempRoots::new("audit-failure");
+        // Corrupt audit log: record_decision must refuse and
+        // leave the evidence untouched.
+        std::fs::create_dir_all(&temp.roots.state_dir).unwrap();
+        let audit_path = crate::policy_audit::audit_file(&temp.roots);
+        std::fs::write(&audit_path, "not an audit line\n").unwrap();
+
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            60,
+            true,
+            SessionKind::X11,
+        );
+        config.roots = Some(temp.roots.clone());
+        let mut svc = SessionServices::new(config);
+        let mut exec = FakeExecutor::default();
+        activity_tick(&mut svc, &mut exec, 0);
+
+        let report = svc.tick(&TickInput::new(60, true), &mut exec);
+        // The lock still dispatched; only the trace failed.
+        assert_eq!(report.executed.len(), 1);
+        assert_eq!(report.executed[0].action, IdleAction::Lock);
+        assert_eq!(exec.ran, vec![vec!["loginctl", "lock-session"]]);
+        assert_eq!(report.audit_errors.len(), 1);
+        assert!(report.audit_errors[0].starts_with("session.idle.lock:"));
+        assert_eq!(
+            std::fs::read_to_string(&audit_path).unwrap(),
+            "not an audit line\n",
+            "corrupt log preserved"
+        );
+        // Ticking continues cleanly afterwards.
+        let report = svc.tick(&TickInput::new(120, true), &mut exec);
+        assert!(report.idle_actions.is_empty());
+        assert!(report.audit_errors.is_empty());
+    }
+
+    #[test]
+    fn no_family_no_audit_config_ticks_clean() {
+        let mut svc = services(timeouts(0, 0, 0), timeouts(0, 0, 0), 60);
+        let mut exec = FakeExecutor::default();
+        activity_tick(&mut svc, &mut exec, 0);
+        let report = svc.tick(&TickInput::new(60, true), &mut exec);
+        assert_eq!(report.executed.len(), 1);
+        assert_eq!(report.family_decision, None);
+        assert_eq!(report.family_recorded_mins, 0);
+        assert!(report.family_events.is_empty());
+        assert_eq!(report.family_error, None);
+        assert!(
+            report.audit_errors.is_empty(),
+            "no roots, no audit, no error"
+        );
+        assert_eq!(svc.flush_family("2026-12-18").unwrap(), 0);
+    }
+
+    #[test]
+    fn next_wake_is_min_of_idle_family_and_cap() {
+        // Idle lock in 120s, no family: idle deadline wins
+        // over a larger cap, cap wins when smaller.
+        let mut svc = services(timeouts(10, 0, 0), timeouts(10, 0, 0), 120);
+        let mut exec = FakeExecutor::default();
+        activity_tick(&mut svc, &mut exec, 1_000);
+        let mut input = TickInput::new(1_000, true);
+        input.max_wake_delay_secs = Some(3_600);
+        assert_eq!(svc.tick(&input, &mut exec).next_wake_delay_secs, Some(120));
+        input.max_wake_delay_secs = Some(30);
+        assert_eq!(svc.tick(&input, &mut exec).next_wake_delay_secs, Some(30));
+        input.max_wake_delay_secs = None;
+        assert_eq!(svc.tick(&input, &mut exec).next_wake_delay_secs, Some(120));
+
+        // Family minute cadence beats a distant idle deadline:
+        // seed tick accrues nothing, next minute in 60s; after
+        // 25s accrued, 35s remain.
+        let temp = TempRoots::new("wake-family");
+        seed_family(&temp.roots);
+        let mut config = SessionServicesConfig::new(
+            timeouts(60, 0, 0),
+            timeouts(60, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.family = Some(FamilyConfig::new("Jo", None));
+        config.roots = Some(temp.roots.clone());
+        let mut svc = SessionServices::new(config);
+        let mut input = family_input(2_000_000);
+        input.activity = true;
+        assert_eq!(svc.tick(&input, &mut exec).next_wake_delay_secs, Some(60));
+        let report = svc.tick(&family_input(2_000_025), &mut exec);
+        assert_eq!(report.next_wake_delay_secs, Some(35));
+        // A negative cap clamps to tick-now.
+        let mut input = family_input(2_000_025);
+        input.max_wake_delay_secs = Some(-5);
+        assert_eq!(svc.tick(&input, &mut exec).next_wake_delay_secs, Some(0));
+    }
+
+    #[test]
+    fn backwards_clock_no_early_fire() {
+        let mut svc = services(timeouts(5, 10, 0), timeouts(5, 10, 0), 0);
+        let mut exec = FakeExecutor::default();
+        activity_tick(&mut svc, &mut exec, 10_000);
+        // Clock steps backwards: nothing fires, wake delay is
+        // the full display timeout (elapsed clamps to zero).
+        let report = svc.tick(&TickInput::new(5_000, true), &mut exec);
+        assert!(report.idle_actions.is_empty());
+        assert!(exec.ran.is_empty());
+        assert_eq!(report.next_wake_delay_secs, Some(300));
+        // Recovery to the real deadline fires exactly once.
+        let report = svc.tick(&TickInput::new(10_300, true), &mut exec);
+        assert_eq!(report.idle_actions, vec![IdleAction::DisplayOff]);
+        let report = svc.tick(&TickInput::new(0, true), &mut exec);
+        assert!(report.idle_actions.is_empty());
+        let report = svc.tick(&TickInput::new(10_600, true), &mut exec);
+        assert_eq!(report.idle_actions, vec![IdleAction::SleepRequest]);
+    }
+
+    #[test]
+    fn lock_execution_failure_blocks_sleep_and_audits_denied() {
+        let temp = TempRoots::new("lock-failure");
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 10, 0),
+            timeouts(0, 10, 0),
+            120,
+            true,
+            SessionKind::X11,
+        );
+        config.roots = Some(temp.roots.clone());
+        let mut svc = SessionServices::new(config);
+        let mut exec = FakeExecutor {
+            ran: Vec::new(),
+            fail: Some(IdleAction::Lock),
+        };
+        activity_tick(&mut svc, &mut exec, 0);
+
+        let report = svc.tick(&TickInput::new(600, true), &mut exec);
+        assert!(report.executed.is_empty());
+        // Executor saw the lock only; sleep was not attempted.
+        assert_eq!(exec.ran, vec![vec!["loginctl", "lock-session"]]);
+        let failed: Vec<IdleAction> = report.execution_failures.iter().map(|(a, _)| *a).collect();
+        assert_eq!(failed, vec![IdleAction::Lock, IdleAction::SleepRequest]);
+        assert!(report.execution_failures[1].1.contains("not attempted"));
+        let entries = read_decisions(&temp.roots).unwrap();
+        let audited: Vec<(&str, AuditVerdict)> = entries
+            .iter()
+            .map(|e| (e.policy_id.as_str(), e.verdict))
+            .collect();
+        assert_eq!(
+            audited,
+            vec![
+                ("session.idle.lock", AuditVerdict::Denied),
+                ("session.idle.sleep", AuditVerdict::Denied)
+            ]
+        );
+    }
+
+    #[test]
+    fn hibernate_refusal_falls_back_to_sleep_and_audits_both() {
+        let temp = TempRoots::new("hibernate-refusal");
+        // Hibernate timeout set but availability not
+        // established (default options): refused, sleep kept.
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 5, 5),
+            timeouts(0, 5, 5),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.roots = Some(temp.roots.clone());
+        let mut svc = SessionServices::new(config);
+        let mut exec = FakeExecutor::default();
+        activity_tick(&mut svc, &mut exec, 0);
+
+        let report = svc.tick(&TickInput::new(300, true), &mut exec);
+        let executed: Vec<IdleAction> = report.executed.iter().map(|p| p.action).collect();
+        assert_eq!(executed, vec![IdleAction::SleepRequest]);
+        assert_eq!(report.refusals.len(), 1);
+        assert_eq!(report.refusals[0].0, IdleAction::HibernateRequest);
+        let entries = read_decisions(&temp.roots).unwrap();
+        let audited: Vec<(&str, AuditVerdict)> = entries
+            .iter()
+            .map(|e| (e.policy_id.as_str(), e.verdict))
+            .collect();
+        assert_eq!(
+            audited,
+            vec![
+                ("session.idle.sleep", AuditVerdict::Allowed),
+                ("session.idle.hibernate", AuditVerdict::Denied)
+            ]
+        );
+    }
+
+    #[test]
+    fn family_without_roots_surfaces_error_idle_still_ticks() {
+        let mut config = SessionServicesConfig::new(
+            timeouts(5, 0, 0),
+            timeouts(5, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.family = Some(FamilyConfig::new("Jo", None));
+        // No roots: family cannot tick, idle still works.
+        let mut svc = SessionServices::new(config);
+        let mut exec = FakeExecutor::default();
+        activity_tick(&mut svc, &mut exec, 0);
+        let report = svc.tick(&TickInput::new(300, true), &mut exec);
+        assert_eq!(report.executed.len(), 1);
+        assert_eq!(report.family_decision, None);
+        assert!(report
+            .family_error
+            .as_deref()
+            .is_some_and(|e| e.contains("without roots")));
+        assert!(svc.flush_family("2026-12-18").is_err());
+        assert!(!svc.refresh_timeouts_from_roots());
+    }
+
+    #[test]
+    fn load_reads_timeouts_for_both_sources_and_refreshes() {
+        let temp = TempRoots::new("load");
+        let plan_file = crate::settings_applet_consumers::power_plan_file(&temp.roots);
+        std::fs::create_dir_all(plan_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &plan_file,
+            "plan.id=test\nac.display_mins=7\nac.sleep_mins=0\nac.hibernate_mins=0\n\
+             dc.display_mins=2\ndc.sleep_mins=3\ndc.hibernate_mins=0\n",
+        )
+        .unwrap();
+        let mut svc = SessionServices::load(
+            temp.roots.clone(),
+            90,
+            false,
+            SessionKind::X11,
+            ActuatorOptions::default(),
+            None,
+        );
+        assert!(!svc.on_ac());
+        assert_eq!(svc.idle_watcher().timeouts(), timeouts(2, 3, 0));
+        let mut exec = FakeExecutor::default();
+        let mut input = TickInput::new(0, false);
+        input.activity = true;
+        svc.tick(&input, &mut exec);
+        // DC: lock 90s, display 2m, sleep 3m.
+        let report = svc.tick(&TickInput::new(90, false), &mut exec);
+        assert_eq!(report.idle_actions, vec![IdleAction::Lock]);
+        // Switch to AC timeouts without touching files.
+        let report = svc.tick(&TickInput::new(120, true), &mut exec);
+        assert!(report.idle_actions.is_empty(), "AC display is 7m");
+        assert_eq!(svc.idle_watcher().timeouts(), timeouts(7, 0, 0));
+        // Refresh re-reads the synced plan after an edit.
+        std::fs::write(
+            &plan_file,
+            "plan.id=test\nac.display_mins=1\nac.sleep_mins=0\nac.hibernate_mins=0\n\
+             dc.display_mins=2\ndc.sleep_mins=3\ndc.hibernate_mins=0\n",
+        )
+        .unwrap();
+        assert!(svc.refresh_timeouts_from_roots());
+        assert_eq!(svc.idle_watcher().timeouts(), timeouts(1, 0, 0));
+        let report = svc.tick(&TickInput::new(120, true), &mut exec);
+        assert_eq!(report.idle_actions, vec![IdleAction::DisplayOff]);
+    }
+}
