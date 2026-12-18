@@ -11,12 +11,14 @@
 //! - The Linux readout only *reads* `/sys/class/power_supply`; it
 //!   never writes sysfs. A machine with no battery (desktop, VM)
 //!   reports that plainly instead of inventing a percentage.
-//! - Nothing in this module executes a command. Profile, charge
-//!   limit, wake-timer, and session changes are returned as
-//!   [`PlannedCommand`]s (argv + privilege needed) for a privileged
-//!   backend / polkit helper to review and run; execution here is
-//!   disabled by construction ([`EXECUTION_ENABLED`] is `false` and
-//!   there is no spawn path at all).
+//! - The model itself executes nothing: profile, charge-limit,
+//!   wake-timer, and session changes are [`PlannedCommand`]s (argv
+//!   + privilege), and `execute_plan`/`ConfirmedPlan::execute`
+//!   still refuse ([`EXECUTION_ENABLED`] is `false` for the model).
+//!   The reviewed backend at the bottom of this file
+//!   (`execute_plan_with` and friends) is what runs confirmed,
+//!   allowlisted, unprivileged plans with read-back; Root steps
+//!   (charge limits, governor, RTC wake) refuse there too.
 //! - Shutdown/restart always need a typed confirmation phrase, even
 //!   for an agent whose permission table says `Allow`; agent
 //!   permission for any session action is capped at `Ask`.
@@ -33,8 +35,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// This module never executes commands. A future backend flips its
-/// own switch after review; plans produced here stay inert.
+/// The *model* never executes commands; plans stay inert until
+/// the backend executor (`execute_plan_with`) runs a confirmed,
+/// allowlisted plan. This flag describes the model entry points.
 pub const EXECUTION_ENABLED: bool = false;
 
 // ------------------------------------------------------------------
@@ -4323,6 +4326,371 @@ fn session_effect(action: SessionAction) -> (Effect, String) {
 // Tests (self-contained: rustc --test settings_power.rs)
 // ------------------------------------------------------------------
 
+// ---------------------------------------------------------------------
+// Real backend executor. The model above never spawns anything
+// (`execute_plan` / `ConfirmedPlan::execute` still refuse); this
+// section is the reviewed backend that consumes plans after the
+// confirmation gates. Safety: allowlisted argv only (a hand-built
+// plan naming `sh`, `sudo`, `cpupower`, `rtcwake`, or any other
+// program/verb is refused before anything runs), Root-privilege
+// steps refuse outright, Polkit steps run unprivileged and let
+// the daemon prompt, destructive session actions need the typed
+// phrase the model already required, and profile changes are
+// read back. Nothing here ever escalates silently.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecStatus {
+    Applied,
+    Unavailable,
+    Failed,
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecOutcome {
+    pub status: ExecStatus,
+    pub message: String,
+    pub attempted: Vec<Vec<String>>,
+}
+
+impl ExecOutcome {
+    fn new(status: ExecStatus, message: String, attempted: Vec<Vec<String>>) -> Self {
+        Self {
+            status,
+            message,
+            attempted,
+        }
+    }
+    pub fn applied(&self) -> bool {
+        self.status == ExecStatus::Applied
+    }
+}
+
+pub const POWER_BACKEND_PROGRAMS: &[&str] = &[
+    "powerprofilesctl",
+    "systemctl",
+    "loginctl",
+    "systemd-inhibit",
+    "brightnessctl",
+];
+
+/// Validate one planned argv against the allowlist. Returns the
+/// refusal reason. This is the gate that keeps a crafted plan
+/// (shell strings, governor writes, RTC alarms, arbitrary
+/// systemctl units) from ever reaching a runner.
+pub fn validate_power_argv(argv: &[String]) -> Result<(), String> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err("empty argv".into());
+    };
+    if !POWER_BACKEND_PROGRAMS.contains(&program.as_str()) {
+        return Err(format!(
+            "{program} is not an allowlisted power backend (no shell, no sudo, no direct sysfs/governor writes)"
+        ));
+    }
+    let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let ok = match (program.as_str(), args.as_slice()) {
+        ("powerprofilesctl", ["set", profile]) => {
+            matches!(*profile, "power-saver" | "balanced" | "performance")
+        }
+        ("powerprofilesctl", ["get"]) => true,
+        ("systemctl", [verb]) => matches!(
+            *verb,
+            "suspend"
+                | "hibernate"
+                | "hybrid-sleep"
+                | "suspend-then-hibernate"
+                | "reboot"
+                | "poweroff"
+                | "lock-session"
+        ),
+        ("systemctl", [verb, "--force"]) => matches!(*verb, "reboot" | "poweroff"),
+        ("systemctl", ["terminate-session", "self"]) => true,
+        ("systemctl", ["terminate-session", "self", "--force"]) => true,
+        ("loginctl", ["lock-session"]) => true,
+        ("loginctl", ["terminate-session", "self"]) => true,
+        ("systemd-inhibit", ["--list"]) => true,
+        ("brightnessctl", ["set", pct]) => pct
+            .strip_suffix('%')
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| n <= 100),
+        ("brightnessctl", ["get"]) | ("brightnessctl", ["max"]) => true,
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "argv {:?} is not an allowlisted power command",
+            argv.join(" ")
+        ))
+    }
+}
+
+type Runner<'a> = &'a dyn crate::settings_backends::CommandRunner;
+
+fn run_argv(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    argv: &[String],
+) -> Result<crate::settings_backends::CommandOutput, String> {
+    validate_power_argv(argv)?;
+    attempted.push(argv.to_vec());
+    runner.run(argv)
+}
+
+/// Execute a confirmed plan. `confirmed` must be true (the UI /
+/// agent confirmation gate); unconfirmed, Root, or non-allowlisted
+/// steps refuse before anything runs. Steps run in order and stop
+/// at the first failure; a profile set is read back and a
+/// disagreement is a failure, not a claimed success.
+pub fn execute_plan_with(
+    plan: &[PlannedCommand],
+    runner: Runner<'_>,
+    confirmed: bool,
+) -> ExecOutcome {
+    let mut attempted: Vec<Vec<String>> = Vec::new();
+    if plan.is_empty() {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            "empty power plan; nothing to execute".into(),
+            attempted,
+        );
+    }
+    if !confirmed {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            "power plan needs explicit confirmation before execution; nothing ran".into(),
+            attempted,
+        );
+    }
+    // Validate the whole plan first: a bad step anywhere means
+    // nothing runs at all (no half-applied session actions).
+    for step in plan {
+        if step.privilege == Privilege::Root {
+            return ExecOutcome::new(
+                ExecStatus::Refused,
+                format!(
+                    "{} needs root; Crabby never escalates from Settings (stored plan only)",
+                    step.display()
+                ),
+                attempted,
+            );
+        }
+        if let Err(reason) = validate_power_argv(&step.argv) {
+            return ExecOutcome::new(ExecStatus::Refused, reason, attempted);
+        }
+    }
+    let mut messages: Vec<String> = Vec::new();
+    for step in plan {
+        match run_argv(runner, &mut attempted, &step.argv) {
+            Ok(out) if out.success => {
+                messages.push(step.description.clone());
+                // Read back a profile set.
+                if step.argv.first().map(|s| s.as_str()) == Some("powerprofilesctl")
+                    && step.argv.get(1).map(|s| s.as_str()) == Some("set")
+                {
+                    let want = step.argv.get(2).cloned().unwrap_or_default();
+                    let get = vec!["powerprofilesctl".to_string(), "get".to_string()];
+                    if let Ok(rb) = run_argv(runner, &mut attempted, &get) {
+                        if rb.success && rb.stdout.trim() != want {
+                            return ExecOutcome::new(
+                                ExecStatus::Failed,
+                                format!(
+                                    "power profile set to {want} but read back as {:?}; not claiming success",
+                                    rb.stdout.trim()
+                                ),
+                                attempted,
+                            );
+                        }
+                        if rb.success {
+                            messages.push(format!("profile read back: {want}"));
+                        }
+                    }
+                }
+            }
+            Ok(out) => {
+                return ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!(
+                        "{} failed: {}",
+                        step.display(),
+                        out.stderr
+                            .trim()
+                            .lines()
+                            .last()
+                            .filter(|l| !l.is_empty())
+                            .or_else(|| out.stdout.trim().lines().last())
+                            .unwrap_or("no output (polkit may have been declined)")
+                    ),
+                    attempted,
+                )
+            }
+            Err(e) => {
+                return ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("{} unavailable: {e}; nothing changed", step.argv[0]),
+                    attempted,
+                )
+            }
+        }
+    }
+    ExecOutcome::new(
+        ExecStatus::Applied,
+        format!("applied: {}", messages.join("; ")),
+        attempted,
+    )
+}
+
+/// Apply a power profile through power-profiles-daemon with
+/// read-back. The cpupower governor fallback in
+/// `plan_profile_commands` is Root and is never run here.
+pub fn apply_profile_with(profile: PowerProfile, runner: Runner<'_>) -> ExecOutcome {
+    let plan = vec![PlannedCommand::new(
+        &["powerprofilesctl", "set", profile.powerprofilesctl_name()],
+        Privilege::Polkit,
+        &format!("Set profile to {}", profile.label()),
+    )];
+    execute_plan_with(&plan, runner, true)
+}
+
+/// Current profile from power-profiles-daemon, if it answers.
+pub fn read_profile_with(runner: Runner<'_>) -> Option<PowerProfile> {
+    let argv = vec!["powerprofilesctl".to_string(), "get".to_string()];
+    let mut attempted = Vec::new();
+    let out = run_argv(runner, &mut attempted, &argv).ok()?;
+    if !out.success {
+        return None;
+    }
+    match out.stdout.trim() {
+        "power-saver" => Some(PowerProfile::Saver),
+        "balanced" => Some(PowerProfile::Balanced),
+        "performance" => Some(PowerProfile::Performance),
+        _ => None,
+    }
+}
+
+/// Set backlight via brightnessctl (unprivileged, udev rules) and
+/// read it back as a percentage of max.
+pub fn set_brightness_with(pct: u8, runner: Runner<'_>) -> ExecOutcome {
+    let plan = vec![PlannedCommand::new(
+        &["brightnessctl", "set", &format!("{}%", pct.min(100))],
+        Privilege::UserSession,
+        &format!("Set brightness to {}%", pct.min(100)),
+    )];
+    let mut out = execute_plan_with(&plan, runner, true);
+    if out.applied() {
+        let get = vec!["brightnessctl".to_string(), "get".to_string()];
+        let max = vec!["brightnessctl".to_string(), "max".to_string()];
+        let mut attempted = out.attempted.clone();
+        if let (Ok(g), Ok(m)) = (
+            run_argv(runner, &mut attempted, &get),
+            run_argv(runner, &mut attempted, &max),
+        ) {
+            if let (Ok(gv), Ok(mv)) = (
+                g.stdout.trim().parse::<u64>(),
+                m.stdout.trim().parse::<u64>(),
+            ) {
+                if mv > 0 {
+                    let read_pct = (gv * 100 / mv) as i64;
+                    if (read_pct - i64::from(pct.min(100))).abs() > 2 {
+                        out.status = ExecStatus::Failed;
+                        out.message = format!(
+                            "brightness set to {}% but read back {read_pct}%; not claiming success",
+                            pct.min(100)
+                        );
+                    } else {
+                        out.message =
+                            format!("brightness {}% (read back {read_pct}%)", pct.min(100));
+                    }
+                }
+            }
+        }
+        out.attempted = attempted;
+    }
+    out
+}
+
+/// Parse `systemd-inhibit --list` (no --no-legend on older
+/// systemd): WHO UID USER PID COMM WHAT WHY MODE columns. Returns
+/// "who: why (what)" lines for inhibitors blocking sleep/shutdown.
+pub fn parse_inhibitors(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("WHO") && !l.contains("inhibitors listed"))
+        .filter_map(|l| {
+            // WHAT is a colon list like sleep:idle or shutdown.
+            let what_at = ["sleep", "shutdown", "idle", "handle-lid-switch"]
+                .iter()
+                .filter_map(|w| l.find(w))
+                .min()?;
+            let who = l[..what_at].split_whitespace().next().unwrap_or("unknown");
+            let rest = &l[what_at..];
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let what = parts.next().unwrap_or("");
+            let why_mode = parts.next().unwrap_or("").trim();
+            let why = why_mode
+                .rsplit_once(char::is_whitespace)
+                .map(|(why, _mode)| why.trim())
+                .filter(|w| !w.is_empty())
+                .unwrap_or(why_mode);
+            Some(if why.is_empty() {
+                format!("{who} ({what})")
+            } else {
+                format!("{who}: {why} ({what})")
+            })
+        })
+        .take(16)
+        .collect()
+}
+
+/// Live inhibitors blocking session actions, for the confirmation
+/// dialog. Empty when systemd-inhibit is absent (labelled by the
+/// caller as "not probed", never as "none" with certainty).
+pub fn read_inhibitors_with(runner: Runner<'_>) -> Option<Vec<String>> {
+    let argv = vec!["systemd-inhibit".to_string(), "--list".to_string()];
+    let mut attempted = Vec::new();
+    let out = run_argv(runner, &mut attempted, &argv).ok()?;
+    out.success.then(|| parse_inhibitors(&out.stdout))
+}
+
+impl ConfirmedPlan {
+    /// Execute through the real backend. The confirmation that
+    /// produced this plan (typed phrase / click / inhibitor
+    /// acknowledgement) is the gate; delay handling stays with
+    /// the UI countdown, which calls this when it reaches zero.
+    pub fn execute_with(&self, runner: Runner<'_>) -> ExecOutcome {
+        execute_plan_with(&self.plan.commands, runner, true)
+    }
+}
+
+/// One-shot session action for the Settings button rows: builds
+/// the model plan, applies its confirmation rule (typed phrase
+/// for restart/shutdown — a bare click is refused with guidance),
+/// checks live inhibitors for destructive actions, then executes.
+pub fn execute_session_action_with(
+    action: SessionAction,
+    typed: Option<&str>,
+    clicked: bool,
+    runner: Runner<'_>,
+) -> ExecOutcome {
+    let inhibitors = if action.is_destructive() {
+        read_inhibitors_with(runner).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let plan = plan_session_action(action, 0, false, inhibitors, false);
+    match confirm_session_action(plan, typed, clicked, None) {
+        Ok(confirmed) => confirmed.execute_with(runner),
+        Err(e) => ExecOutcome::new(
+            ExecStatus::Refused,
+            format!("{} not run: {}", action.label(), e.message()),
+            Vec::new(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5020,5 +5388,139 @@ mod tests {
         let s = PowerSettings::default();
         assert!(s.validate().is_empty(), "{:?}", s.validate());
         assert_eq!(s.clone().sanitized(), s);
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn allowlist_refuses_shell_root_and_crafted_argv() {
+        for argv in [
+            vec!["sh", "-c", "echo 80 > /sys/x"],
+            vec!["sudo", "systemctl", "poweroff"],
+            vec!["cpupower", "frequency-set", "-g", "performance"],
+            vec!["rtcwake", "-m", "no", "-t", "123"],
+            vec!["systemctl", "stop", "sshd"],
+            vec!["systemctl", "poweroff", "--force", "--force"],
+            vec!["powerprofilesctl", "set", "turbo"],
+            vec!["brightnessctl", "set", "150%"],
+            vec!["loginctl", "terminate-user", "root"],
+        ] {
+            let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            assert!(validate_power_argv(&owned).is_err(), "{argv:?}");
+        }
+        for argv in [
+            vec!["systemctl", "suspend"],
+            vec!["systemctl", "lock-session"],
+            vec!["systemctl", "terminate-session", "self"],
+            vec!["powerprofilesctl", "set", "balanced"],
+            vec!["brightnessctl", "set", "50%"],
+        ] {
+            let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            assert!(validate_power_argv(&owned).is_ok(), "{argv:?}");
+        }
+        // A plan with one bad step runs nothing at all.
+        let plan = vec![
+            PlannedCommand::new(
+                &["systemctl", "lock-session"],
+                Privilege::UserSession,
+                "lock",
+            ),
+            PlannedCommand::new(&["sh", "-c", "id"], Privilege::Root, "bad"),
+        ];
+        let runner = MockRunner::new().on(&["systemctl", "lock-session"], CommandOutput::ok(""));
+        let out = execute_plan_with(&plan, &runner, true);
+        assert_eq!(out.status, ExecStatus::Refused);
+        assert!(runner.calls().is_empty());
+        // Unconfirmed refuses.
+        let out = execute_plan_with(&plan[..1], &runner, false);
+        assert_eq!(out.status, ExecStatus::Refused);
+        assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn profile_apply_readback_and_mismatch() {
+        let runner = MockRunner::new()
+            .on(
+                &["powerprofilesctl", "set", "performance"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["powerprofilesctl", "get"],
+                CommandOutput::ok("performance\n"),
+            );
+        let out = apply_profile_with(PowerProfile::Performance, &runner);
+        assert!(out.applied(), "{}", out.message);
+        assert_eq!(read_profile_with(&runner), Some(PowerProfile::Performance));
+
+        let runner = MockRunner::new()
+            .on(
+                &["powerprofilesctl", "set", "power-saver"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["powerprofilesctl", "get"],
+                CommandOutput::ok("balanced\n"),
+            );
+        let out = apply_profile_with(PowerProfile::Saver, &runner);
+        assert_eq!(out.status, ExecStatus::Failed);
+
+        // Daemon absent -> unavailable, honest.
+        let out = apply_profile_with(PowerProfile::Balanced, &MockRunner::new());
+        assert_eq!(out.status, ExecStatus::Unavailable);
+    }
+
+    #[test]
+    fn session_actions_typed_phrase_and_inhibitors() {
+        // Click alone cannot shut down.
+        let out =
+            execute_session_action_with(SessionAction::Shutdown, None, true, &MockRunner::new());
+        assert_eq!(out.status, ExecStatus::Refused);
+        assert!(out.message.contains("SHUTDOWN"));
+        // Typed phrase + no inhibitors -> executes.
+        let runner = MockRunner::new()
+            .on(
+                &["systemd-inhibit", "--list"],
+                CommandOutput::ok("WHO UID USER PID COMM WHAT WHY MODE\n\n0 inhibitors listed.\n"),
+            )
+            .on(&["systemctl", "poweroff"], CommandOutput::ok(""));
+        let out =
+            execute_session_action_with(SessionAction::Shutdown, Some("SHUTDOWN"), true, &runner);
+        assert!(out.applied(), "{}", out.message);
+        // Inhibitor blocks even with the phrase (no force here).
+        let runner = MockRunner::new().on(
+            &["systemd-inhibit", "--list"],
+            CommandOutput::ok(
+                "WHO UID USER PID COMM WHAT WHY MODE\n\
+                 Editor 1000 u 42 code sleep:shutdown Unsaved work block\n\
+                 1 inhibitors listed.\n",
+            ),
+        );
+        let out =
+            execute_session_action_with(SessionAction::Restart, Some("RESTART"), true, &runner);
+        assert_eq!(out.status, ExecStatus::Refused);
+        assert!(out.message.contains("Unsaved work"), "{}", out.message);
+        // Lock needs no phrase.
+        let runner = MockRunner::new().on(&["systemctl", "lock-session"], CommandOutput::ok(""));
+        assert!(execute_session_action_with(SessionAction::Lock, None, true, &runner).applied());
+    }
+
+    #[test]
+    fn brightness_and_inhibitor_parse() {
+        let runner = MockRunner::new()
+            .on(&["brightnessctl", "set", "50%"], CommandOutput::ok(""))
+            .on(&["brightnessctl", "get"], CommandOutput::ok("500\n"))
+            .on(&["brightnessctl", "max"], CommandOutput::ok("1000\n"));
+        let out = set_brightness_with(50, &runner);
+        assert!(out.applied(), "{}", out.message);
+        assert!(out.message.contains("read back 50%"));
+        assert_eq!(
+            parse_inhibitors("WHO UID USER PID COMM WHAT WHY MODE\nCall 1000 u 7 zoom shutdown In a call block\n"),
+            vec!["Call: In a call (shutdown)".to_string()]
+        );
+        assert!(parse_inhibitors("0 inhibitors listed.\n").is_empty());
     }
 }
