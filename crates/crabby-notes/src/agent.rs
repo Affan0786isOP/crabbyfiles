@@ -35,8 +35,8 @@
 //! or MCP endpoint; see README.
 
 use crate::model::{
-    Id, LibraryStats, Note, NoteRevision, NoteTemplate, Notebook, RevisionDiff, Store,
-    TagChangeReport, View,
+    valid_reminder_at, Id, LibraryStats, Note, NoteRevision, NoteTemplate, Notebook, Reminder,
+    ReminderState, RevisionDiff, Store, TagChangeReport, View,
 };
 use crate::search::SearchIndex;
 
@@ -67,6 +67,18 @@ pub struct NoteSummary {
     pub updated_at: i64,
     pub word_count: usize,
     pub excerpt: String,
+    pub reminder_at: Option<i64>,
+    pub reminder_done: bool,
+}
+
+/// One pending reminder for `list_reminders`: metadata only
+/// (title + due instant + state), no body text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReminderSummary {
+    pub summary: NoteSummary,
+    pub at: i64,
+    /// `overdue` | `due-soon` | `upcoming`.
+    pub state: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -133,6 +145,8 @@ impl AgentApi {
             trashed: n.trashed,
             updated_at: n.updated_at,
             word_count: n.word_count(),
+            reminder_at: n.reminder.map(|r| r.at),
+            reminder_done: n.reminder.is_some_and(|r| r.done),
             excerpt: if self.permissions.can_read_sensitive {
                 n.excerpt(120)
             } else {
@@ -234,6 +248,8 @@ impl AgentApi {
                         .map(|nb| nb.name.as_str()),
                     created_at: n.created_at,
                     updated_at: n.updated_at,
+                    reminder_at: n.reminder.map(|r| r.at),
+                    reminder_done: n.reminder.is_some_and(|r| r.done),
                     ..Default::default()
                 };
                 let field_ok = |f: &crate::search::FieldFilter| f.matches(&ctx);
@@ -597,7 +613,35 @@ impl AgentApi {
                 "Create a note from a built-in template",
                 p.can_control,
                 p.require_confirmation,
-                control_reason,
+                control_reason.clone(),
+            ),
+            info(
+                "list_reminders",
+                "List pending reminders on live notes, soonest due first (metadata only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "set_reminder",
+                "Set or replace a note's reminder (Unix seconds; in-app only, no background alert)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "clear_reminder",
+                "Remove a note's reminder",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "set_reminder_done",
+                "Mark a note's reminder done or not done",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
             ),
             info(
                 "purge_note",
@@ -1566,6 +1610,155 @@ impl AgentApi {
         Ok(id)
     }
 
+    /// Pending reminders on live notes, soonest due first.
+    /// Metadata only, so `can_read` suffices (titles ride along
+    /// exactly as in `list_notes`).
+    pub fn list_reminders(&self, now: i64) -> Result<Vec<ReminderSummary>, String> {
+        self.read_gate()?;
+        Ok(self
+            .store
+            .pending_reminders(now)
+            .into_iter()
+            .take(MAX_RESULTS)
+            .map(|(n, state)| ReminderSummary {
+                at: n.reminder.map(|r| r.at).unwrap_or(0),
+                state: match state {
+                    ReminderState::Overdue => "overdue",
+                    ReminderState::DueSoon => {
+                        if n.reminder_overdue(now) {
+                            "overdue"
+                        } else {
+                            "due-soon"
+                        }
+                    }
+                    _ => "upcoming",
+                },
+                summary: self.summary(n),
+            })
+            .collect())
+    }
+
+    fn reminder_gate_note(
+        &mut self,
+        action: &str,
+        id: Id,
+        now: i64,
+    ) -> Result<Option<Reminder>, String> {
+        match self.store.note(id) {
+            None => {
+                self.log(
+                    now,
+                    action,
+                    format!("no note {id}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no note with id {id}"))
+            }
+            Some(n) if n.trashed => {
+                self.log(
+                    now,
+                    action,
+                    format!("note {id} is trashed"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("note {id} is in Trash; restore it first"))
+            }
+            Some(n) => Ok(n.reminder),
+        }
+    }
+
+    pub fn set_reminder(
+        &mut self,
+        id: Id,
+        at: i64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("set_reminder", confirmed, now)?;
+        let before = self.reminder_gate_note("set_reminder", id, now)?;
+        if !valid_reminder_at(at) {
+            self.log(
+                now,
+                "set_reminder",
+                format!("reminder_at {at} out of range"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("reminder_at {at} out of range"));
+        }
+        self.store.set_reminder(id, at, now);
+        self.log(
+            now,
+            "set_reminder",
+            format!(
+                "note {id} {:?} reminder set to {at} (was {before:?})",
+                self.title_of(id)
+            ),
+            true,
+            "set the previous reminder (or clear it) to undo",
+        );
+        Ok(())
+    }
+
+    pub fn clear_reminder(&mut self, id: Id, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("clear_reminder", confirmed, now)?;
+        let before = self.reminder_gate_note("clear_reminder", id, now)?;
+        if self.store.clear_reminder(id, now) {
+            self.log(
+                now,
+                "clear_reminder",
+                format!(
+                    "note {id} {:?} reminder cleared (was {before:?})",
+                    self.title_of(id)
+                ),
+                true,
+                "set the reminder again to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "clear_reminder",
+                format!("note {id} has no reminder"),
+                false,
+                "no state changed",
+            );
+            Err(format!("note {id} has no reminder"))
+        }
+    }
+
+    pub fn set_reminder_done(
+        &mut self,
+        id: Id,
+        done: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("set_reminder_done", confirmed, now)?;
+        self.reminder_gate_note("set_reminder_done", id, now)?;
+        if self.store.set_reminder_done(id, done, now) {
+            self.log(
+                now,
+                "set_reminder_done",
+                format!("note {id} {:?} reminder done={done}", self.title_of(id)),
+                true,
+                "flip done back to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "set_reminder_done",
+                format!("note {id} has no reminder in the other state"),
+                false,
+                "no state changed",
+            );
+            Err(format!("note {id} has no reminder to mark done={done}"))
+        }
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -1575,6 +1768,7 @@ fn parse_view(view: &str) -> Result<View, String> {
     Ok(match view {
         "all" => View::All,
         "pinned" => View::Pinned,
+        "reminders" => View::Reminders,
         "unfiled" => View::Unfiled,
         "archived" => View::Archived,
         "trash" => View::Trash,
@@ -1588,7 +1782,7 @@ fn parse_view(view: &str) -> Result<View, String> {
                 View::Tag(crate::model::normalize_tag(tag))
             } else {
                 return Err(format!(
-                    "unknown view {view:?}; use all|pinned|unfiled|archived|trash|notebook:<id>|tag:<tag>"
+                    "unknown view {view:?}; use all|pinned|reminders|unfiled|archived|trash|notebook:<id>|tag:<tag>"
                 ));
             }
         }
@@ -2127,5 +2321,50 @@ mod tests {
             .search_notes("has:incomplete-checklist", now)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn reminder_verbs_gate_audit_and_list() {
+        let mut store = Store::new();
+        let id = store.create_note("Call bank", "secret body", None, 100);
+        let mut api = AgentApi::new(
+            store,
+            AgentPermissions {
+                can_read: true,
+                can_read_sensitive: false,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        let now = 1_767_744_000;
+        // Confirmation required; nothing changes without it.
+        assert!(api.set_reminder(id, now + 3_600, false, now).is_err());
+        assert_eq!(api.store.note(id).unwrap().reminder, None);
+        api.set_reminder(id, now - 2 * 86_400, true, now).unwrap();
+        let list = api.list_reminders(now).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].state, "overdue");
+        assert_eq!(list[0].summary.reminder_at, Some(now - 2 * 86_400));
+        assert_eq!(list[0].summary.excerpt, "", "no body without grant");
+        assert_eq!(api.list_notes("reminders").unwrap().len(), 1);
+        // Out-of-range and done/clear flows.
+        assert!(api.set_reminder(id, -5, true, now).is_err());
+        api.set_reminder_done(id, true, true, now).unwrap();
+        assert!(api.list_reminders(now).unwrap().is_empty());
+        api.clear_reminder(id, true, now).unwrap();
+        assert!(api.clear_reminder(id, true, now).is_err());
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for v in [
+            "list_reminders",
+            "set_reminder",
+            "clear_reminder",
+            "set_reminder_done",
+        ] {
+            assert!(names.contains(&v), "{v} in catalog");
+        }
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "set_reminder" && e.ok));
     }
 }

@@ -24,6 +24,10 @@
 //! preview otherwise. Edits autosave to the store file. The
 //! sidebar "+ Notebook" and editor "+ Tag" chips create notebooks
 //! (type to rename, Enter to finish) and tags. The Organize
+//! Reminders view lists pending per-note reminders due-first;
+//! the Remind inspector (Ctrl+R) sets presets (1 hour /
+//! tomorrow / next week), snoozes, marks done and clears them
+//! (in-app only: no background alert while closed). The Organize
 //! inspector (Ctrl+O) sets the list sort order, creates notes
 //! from templates, moves the selected note between notebooks,
 //! and renames/deletes tags and notebooks (two-click confirm;
@@ -56,8 +60,8 @@ use crabby_notes::{
     load_store, load_sync_state, now_unix, orphan_notes, outgoing_links, parse_markdown,
     related_notes, relative_date, rename_note, restore_revision_rewriting_links,
     rewrite_inbound_links, save_store, save_sync_state, slugify, sync_with_folder, tr_chrome,
-    ChromeKey, EditorBuffer, Id, Locale, NoteTemplate, Resolution, SearchIndex, SortOrder, Span,
-    Store, View,
+    ChromeKey, EditorBuffer, Id, Locale, NoteTemplate, ReminderState, Resolution, SearchIndex,
+    SortOrder, Span, Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -99,6 +103,20 @@ fn card_h() -> f32 {
 /// exactly like glyph sizes do in `Text::draw_styled`.
 fn text_scale() -> f32 {
     crabby_suite_ui::current_density().text()
+}
+
+/// `2026-12-16 09:30 UTC` for a reminder instant. The app has
+/// no timezone database (dates elsewhere are UTC too), so the
+/// label says UTC rather than pretending local time; presets
+/// are relative to now, so they land when expected regardless.
+fn due_label(at: i64) -> String {
+    let secs = at.rem_euclid(86_400);
+    format!(
+        "{} {:02}:{:02} UTC",
+        crabby_notes::civil_date(at),
+        secs / 3600,
+        (secs % 3600) / 60
+    )
 }
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -278,6 +296,7 @@ enum Icon {
     Check,
     Restore,
     Export,
+    Bell,
 }
 fn icon(p: &mut Painter, kind: Icon, c: Point, s: f32, color: Color) {
     // s = half-size of the icon box.
@@ -441,6 +460,30 @@ fn icon(p: &mut Painter, kind: Icon, c: Point, s: f32, color: Color) {
             p.line(Point::new(x - s, y), Point::new(x + s, y), 2.0, color);
             p.line(Point::new(x, y - s), Point::new(x, y + s), 2.0, color);
         }
+        Icon::Bell => {
+            // Dome + skirt + clapper.
+            p.circle_border(Point::new(x, y - s * 0.25), s * 0.62, 1.7, color);
+            p.line(
+                Point::new(x - s * 0.85, y + s * 0.55),
+                Point::new(x + s * 0.85, y + s * 0.55),
+                1.8,
+                color,
+            );
+            p.line(
+                Point::new(x - s * 0.62, y - s * 0.1),
+                Point::new(x - s * 0.85, y + s * 0.55),
+                1.6,
+                color,
+            );
+            p.line(
+                Point::new(x + s * 0.62, y - s * 0.1),
+                Point::new(x + s * 0.85, y + s * 0.55),
+                1.6,
+                color,
+            );
+            p.circle(Point::new(x, y + s * 0.85), s * 0.2, color);
+            p.circle(Point::new(x, y - s * 0.95), s * 0.16, color);
+        }
         Icon::Check => {
             p.line(
                 Point::new(x - s, y),
@@ -584,6 +627,7 @@ enum Panel {
     Links,
     Library,
     Organize,
+    Remind,
 }
 
 struct Layout {
@@ -1251,6 +1295,17 @@ impl App {
                 self.selected = Some(id);
                 self.sync_buffers();
             }
+            Some("reminders") => {
+                self.view = View::Reminders;
+                self.query.clear();
+                self.selected = self.visible_ids().first().copied();
+                self.sync_buffers();
+                self.panel = Some(Panel::Remind);
+                let (overdue, soon, upcoming) = self.store.reminder_counts(now_unix());
+                self.status = format!(
+                    "Reminders: {overdue} overdue, {soon} due soon, {upcoming} upcoming (in-app only)."
+                );
+            }
             Some("organize") => {
                 self.panel = Some(Panel::Organize);
                 self.status =
@@ -1449,6 +1504,56 @@ impl App {
             "panel:links" => self.panel = Some(Panel::Links),
             "panel:library" => self.panel = Some(Panel::Library),
             "panel:organize" => self.panel = Some(Panel::Organize),
+            "panel:remind" => self.panel = Some(Panel::Remind),
+            _ if id.starts_with("reminder:") => {
+                if let Some(note_id) = self.selected {
+                    let verb = &id["reminder:".len()..];
+                    let msg = match verb {
+                        "hour" => self
+                            .store
+                            .set_reminder(note_id, now + 3_600, now)
+                            .then(|| format!("Reminder set for {}.", due_label(now + 3_600))),
+                        "tomorrow" => self
+                            .store
+                            .set_reminder(note_id, now + 86_400, now)
+                            .then(|| format!("Reminder set for {}.", due_label(now + 86_400))),
+                        "week" => self
+                            .store
+                            .set_reminder(note_id, now + 7 * 86_400, now)
+                            .then(|| format!("Reminder set for {}.", due_label(now + 7 * 86_400))),
+                        "snooze-day" => self
+                            .store
+                            .snooze_reminder(note_id, 86_400, now)
+                            .map(|at| format!("Snoozed until {}.", due_label(at))),
+                        "done" => self
+                            .store
+                            .set_reminder_done(note_id, true, now)
+                            .then(|| "Reminder marked done.".to_string()),
+                        "undone" => self
+                            .store
+                            .set_reminder_done(note_id, false, now)
+                            .then(|| "Reminder reopened.".to_string()),
+                        "clear" => self
+                            .store
+                            .clear_reminder(note_id, now)
+                            .then(|| "Reminder cleared.".to_string()),
+                        _ => None,
+                    };
+                    match msg {
+                        Some(msg) => {
+                            self.after_change(msg);
+                            self.selected = Some(note_id);
+                            self.panel = Some(Panel::Remind);
+                        }
+                        None => {
+                            self.status =
+                                "No reminder change: the note is trashed or has no reminder."
+                                    .into();
+                            self.panel = Some(Panel::Remind);
+                        }
+                    }
+                }
+            }
             "panel:close" => self.panel = None,
             "rev:snapshot" => {
                 if let Some(note_id) = self.selected {
@@ -1807,6 +1912,7 @@ impl App {
         match view {
             View::All => "view:all".into(),
             View::Pinned => "view:pinned".into(),
+            View::Reminders => "view:reminders".into(),
             View::Unfiled => "view:unfiled".into(),
             View::Notebook(id) => format!("view:notebook:{id}"),
             View::Tag(tag) => format!("view:tag:{tag}"),
@@ -1820,6 +1926,7 @@ impl App {
         Some(match rest {
             "all" => View::All,
             "pinned" => View::Pinned,
+            "reminders" => View::Reminders,
             "unfiled" => View::Unfiled,
             "archived" => View::Archived,
             "trash" => View::Trash,
@@ -2431,6 +2538,14 @@ fn panel_label(app: &App, id: &str) -> String {
         "panel:links" => "Links inspector".into(),
         "panel:library" => "Library inspector".into(),
         "panel:organize" => "Organize inspector".into(),
+        "panel:remind" => "Reminders inspector".into(),
+        "reminder:hour" => "Remind in 1 hour".into(),
+        "reminder:tomorrow" => "Remind tomorrow".into(),
+        "reminder:week" => "Remind next week".into(),
+        "reminder:snooze-day" => "Snooze reminder 1 day".into(),
+        "reminder:done" => "Mark reminder done".into(),
+        "reminder:undone" => "Mark reminder not done".into(),
+        "reminder:clear" => "Clear reminder".into(),
         "panel:close" => "Close inspector panel".into(),
         "rev:snapshot" => "Snapshot now".into(),
         "export-all" => "Export all notes as markdown".into(),
@@ -2555,14 +2670,24 @@ fn register_hits(app: &mut App, w: f32, h: f32) {
     for (rect, view) in app.nav_rects.clone() {
         let active = app.view == view && app.query.trim().is_empty();
         let count = app.store.count(&view);
+        let overdue = if view == View::Reminders {
+            app.store.reminder_counts(now_unix()).0
+        } else {
+            0
+        };
         app.hits.push_semantic(
             rect,
             App::view_id(&view),
             HitMeta::button(format!(
-                "{}, {} {}",
+                "{}, {} {}{}",
                 view.label(&app.store),
                 count,
-                if count == 1 { "note" } else { "notes" }
+                if count == 1 { "note" } else { "notes" },
+                if overdue > 0 {
+                    format!(", {overdue} overdue")
+                } else {
+                    String::new()
+                }
             ))
             .role(ui::Role::ListItem)
             .selected(active)
@@ -2607,6 +2732,15 @@ fn register_hits(app: &mut App, w: f32, h: f32) {
         }
         if note.trashed {
             label.push_str(", in Trash");
+        }
+        if let Some(r) = note.reminder {
+            if r.done {
+                label.push_str(", reminder done");
+            } else if note.reminder_overdue(now_unix()) {
+                label.push_str(&format!(", reminder overdue, due {}", due_label(r.at)));
+            } else {
+                label.push_str(&format!(", reminder due {}", due_label(r.at)));
+            }
         }
         let (done, total) = note.checklist_progress();
         if total > 0 {
@@ -2685,6 +2819,7 @@ fn register_hits(app: &mut App, w: f32, h: f32) {
                 Panel::Organize,
                 "panel:organize",
             ),
+            (app.tr(ChromeKey::Remind), Panel::Remind, "panel:remind"),
         ] {
             if let Some((rect, _)) = app.panel_rects.iter().find(|(_, pid)| pid == id) {
                 let rect = *rect;
@@ -3002,9 +3137,10 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
         &app.tr(ChromeKey::Library).to_uppercase(),
     );
     y += 22.0;
-    let rows: [(View, &str, Icon); 3] = [
+    let rows: [(View, &str, Icon); 4] = [
         (View::All, app.tr(ChromeKey::AllNotes), Icon::Note),
         (View::Pinned, app.tr(ChromeKey::Pinned), Icon::Pin),
+        (View::Reminders, app.tr(ChromeKey::Reminders), Icon::Bell),
         (View::Unfiled, app.tr(ChromeKey::Unfiled), Icon::Book),
     ];
     for (view, label, ic) in rows {
@@ -3153,6 +3289,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         match &app.view {
             View::All => app.tr(ChromeKey::AllNotes).to_string(),
             View::Pinned => app.tr(ChromeKey::Pinned).to_string(),
+            View::Reminders => app.tr(ChromeKey::Reminders).to_string(),
             View::Unfiled => app.tr(ChromeKey::Unfiled).to_string(),
             View::Archived => app.tr(ChromeKey::Archived).to_string(),
             View::Trash => app.tr(ChromeKey::Trash).to_string(),
@@ -3178,11 +3315,24 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         } else {
             app.tr(ChromeKey::NotePlural)
         },
-        match app.sort {
-            SortOrder::UpdatedDesc => app.tr(ChromeKey::SortUpdated),
-            SortOrder::CreatedDesc => app.tr(ChromeKey::SortCreated),
-            SortOrder::TitleAsc => app.tr(ChromeKey::SortTitle),
-            SortOrder::WordsDesc => app.tr(ChromeKey::SortWords),
+        if app.view == View::Reminders && !searching {
+            // Due order + overdue count, not the Organize sort.
+            let (overdue, soon, _) = app.store.reminder_counts(now_unix());
+            if overdue > 0 {
+                format!("{}: {overdue}", app.tr(ChromeKey::Overdue))
+            } else if soon > 0 {
+                format!("{}: {soon}", app.tr(ChromeKey::DueSoon))
+            } else {
+                app.tr(ChromeKey::Upcoming).to_string()
+            }
+        } else {
+            match app.sort {
+                SortOrder::UpdatedDesc => app.tr(ChromeKey::SortUpdated),
+                SortOrder::CreatedDesc => app.tr(ChromeKey::SortCreated),
+                SortOrder::TitleAsc => app.tr(ChromeKey::SortTitle),
+                SortOrder::WordsDesc => app.tr(ChromeKey::SortWords),
+            }
+            .to_string()
         }
     );
     text.draw(
@@ -3374,6 +3524,16 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
                 meta.push_str("  ·  Archived");
             }
         }
+        if let Some(r) = note.reminder {
+            if !r.done {
+                let state = if note.reminder_overdue(now) {
+                    app.tr(ChromeKey::Overdue)
+                } else {
+                    app.tr(ChromeKey::Remind)
+                };
+                meta.push_str(&format!("  ·  {state} {}", crabby_notes::civil_date(r.at)));
+            }
+        }
         let (done, total) = note.checklist_progress();
         // Reserve exactly what the progress bar + label need at
         // the current scale; a fixed reserve overlapped the bar
@@ -3384,7 +3544,12 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
             28.0
         };
         let meta = text.fit(&meta, 11.5, (r.width() - reserve).max(0.0));
-        text.draw(p, &meta, r.x() + 14.0, r.bottom() - 12.0, 11.5, pal.faint);
+        let meta_color = if note.reminder_overdue(now) {
+            hex(0xdc2626)
+        } else {
+            pal.faint
+        };
+        text.draw(p, &meta, r.x() + 14.0, r.bottom() - 12.0, 11.5, meta_color);
         if total > 0 {
             let label = format!("{done}/{total}");
             let lw = text.width(&label, 11.5);
@@ -3745,6 +3910,7 @@ fn draw_panel_tabs(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal:
             Panel::Organize,
             "panel:organize",
         ),
+        (app.tr(ChromeKey::Remind), Panel::Remind, "panel:remind"),
     ];
     let mut x = l.editor.right() - 28.0;
     for (label, panel, id) in labels.iter().rev() {
@@ -3876,6 +4042,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         Panel::Links => app.tr(ChromeKey::LinksAndRelated),
         Panel::Library => app.tr(ChromeKey::LibraryAndExport),
         Panel::Organize => app.tr(ChromeKey::Organize),
+        Panel::Remind => app.tr(ChromeKey::Reminders),
     };
     text.draw_styled(p, title, r.x() + 18.0, r.y() + 30.0, 16.0, pal.ink, true);
     let close = Rect::new(r.right() - 80.0, r.y() + 12.0, 62.0, 28.0);
@@ -4314,6 +4481,195 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     false,
                 );
                 y += 42.0;
+            }
+        }
+        Panel::Remind => {
+            let now = now_unix();
+            let half = (inner_w - 8.0) / 2.0;
+            // Current state for the selected note.
+            let current = note_id.and_then(|id| app.store.note(id)).cloned();
+            match current.as_ref().and_then(|n| n.reminder.map(|r| (n, r))) {
+                Some((note, r)) => {
+                    let state = match note.reminder_state(now) {
+                        ReminderState::Done => app.tr(ChromeKey::ReminderDone),
+                        ReminderState::Overdue => app.tr(ChromeKey::Overdue),
+                        ReminderState::DueSoon => {
+                            if note.reminder_overdue(now) {
+                                app.tr(ChromeKey::Overdue)
+                            } else {
+                                app.tr(ChromeKey::DueSoon)
+                            }
+                        }
+                        _ => app.tr(ChromeKey::Upcoming),
+                    };
+                    panel_row(
+                        app,
+                        text,
+                        p,
+                        Rect::new(x, y, inner_w, 48.0),
+                        &format!("{state} · {}", due_label(r.at)),
+                        &note.display_title().to_string(),
+                        None,
+                        pal,
+                    );
+                    y += 58.0;
+                }
+                None => {
+                    text.draw(
+                        p,
+                        app.tr(ChromeKey::NoReminder),
+                        x,
+                        y + 16.0,
+                        12.5,
+                        pal.muted,
+                    );
+                    y += 30.0;
+                }
+            }
+            // Presets replace any existing reminder.
+            panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::Remind), pal);
+            y += 18.0;
+            for (i, (key, id)) in [
+                (ChromeKey::RemindInHour, "reminder:hour"),
+                (ChromeKey::RemindTomorrow, "reminder:tomorrow"),
+                (ChromeKey::RemindNextWeek, "reminder:week"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(
+                        x + (i % 2) as f32 * (half + 8.0),
+                        y + (i / 2) as f32 * 40.0,
+                        half,
+                        34.0,
+                    ),
+                    app.tr(key),
+                    id.into(),
+                    pal,
+                    false,
+                );
+            }
+            y += 88.0;
+            if let Some(r) = current.as_ref().and_then(|n| n.reminder) {
+                if !r.done {
+                    panel_button(
+                        app,
+                        text,
+                        p,
+                        Rect::new(x, y, half, 34.0),
+                        app.tr(ChromeKey::SnoozeDay),
+                        "reminder:snooze-day".into(),
+                        pal,
+                        false,
+                    );
+                    panel_button(
+                        app,
+                        text,
+                        p,
+                        Rect::new(x + half + 8.0, y, half, 34.0),
+                        app.tr(ChromeKey::MarkDone),
+                        "reminder:done".into(),
+                        pal,
+                        true,
+                    );
+                    y += 40.0;
+                } else {
+                    panel_button(
+                        app,
+                        text,
+                        p,
+                        Rect::new(x, y, half, 34.0),
+                        app.tr(ChromeKey::MarkNotDone),
+                        "reminder:undone".into(),
+                        pal,
+                        false,
+                    );
+                    y += 40.0;
+                }
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, half, 34.0),
+                    app.tr(ChromeKey::ClearReminder),
+                    "reminder:clear".into(),
+                    pal,
+                    false,
+                );
+                y += 48.0;
+            }
+            // Every pending reminder, soonest first; click to open.
+            panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::Reminders), pal);
+            y += 18.0;
+            let pending: Vec<(Id, String, String)> = app
+                .store
+                .pending_reminders(now)
+                .into_iter()
+                .take(5)
+                .map(|(n, state)| {
+                    let label = match state {
+                        ReminderState::Overdue => app.tr(ChromeKey::Overdue),
+                        ReminderState::DueSoon => {
+                            if n.reminder_overdue(now) {
+                                app.tr(ChromeKey::Overdue)
+                            } else {
+                                app.tr(ChromeKey::DueSoon)
+                            }
+                        }
+                        _ => app.tr(ChromeKey::Upcoming),
+                    };
+                    (
+                        n.id,
+                        n.display_title().to_string(),
+                        format!(
+                            "{label} · {}",
+                            due_label(n.reminder.map(|r| r.at).unwrap_or(0))
+                        ),
+                    )
+                })
+                .collect();
+            if pending.is_empty() {
+                text.draw(
+                    p,
+                    app.tr(ChromeKey::NoReminder),
+                    x,
+                    y + 14.0,
+                    12.0,
+                    pal.muted,
+                );
+                y += 24.0;
+            }
+            for (id, title, sub) in pending {
+                if y + 54.0 > r.bottom() - 34.0 {
+                    break;
+                }
+                panel_row(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, inner_w, 48.0),
+                    &title,
+                    &sub,
+                    Some(id),
+                    pal,
+                );
+                y += 54.0;
+            }
+            // Honest limit, in the panel where it matters.
+            let note = "In-app only: no background alert while Notes is closed; overdue reminders wait here and in the sidebar.";
+            for (i, line) in text.wrap_plain(note, 11.0, inner_w, 3).iter().enumerate() {
+                text.draw(
+                    p,
+                    line,
+                    x,
+                    (r.bottom() - 40.0 + i as f32 * 15.0).max(y + 12.0),
+                    11.0,
+                    pal.faint,
+                );
             }
         }
         Panel::Organize => {
@@ -4948,7 +5304,7 @@ Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo] [--locale
   --help           This text
 
 In the window: click views/notebooks/tags and notes, tick
-checkboxes, type in search for full-text search (#tag, is:pinned,\nhas:attachment, before:/after: dates, \"phrases\", -exclusions),
+checkboxes, type in search for full-text search (#tag, is:pinned,\nhas:attachment, has:reminder, due-before:/due-after:, before:/after:\ndates, \"phrases\", -exclusions),
 Ctrl+N new note, Ctrl+D duplicate, Ctrl+F search, Ctrl+S save,
 Up/Down move in the list, Delete trashes the selected note
 (permanent delete needs a confirming second click). Click the
@@ -5237,6 +5593,9 @@ fn main() {
                         }
                         Key::Char(c) if primary && c.eq_ignore_ascii_case(&'o') => {
                             app.panel = Some(Panel::Organize)
+                        }
+                        Key::Char(c) if primary && c.eq_ignore_ascii_case(&'r') => {
+                            app.panel = Some(Panel::Remind)
                         }
                         Key::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
                             app.focus = Focus::Search;
@@ -6111,5 +6470,51 @@ mod gui_wiring_tests {
             .unwrap()
             .name
             .contains("active"));
+    }
+
+    #[test]
+    fn reminder_panel_actions_and_render_state() {
+        // Render state: Reminders view (due order, overdue first)
+        // with the Remind inspector open on the overdue note.
+        let mut app = demo_app();
+        app.apply_render_state(Some("reminders"));
+        assert_eq!(app.view, View::Reminders);
+        assert_eq!(app.panel, Some(Panel::Remind));
+        let ids = app.visible_ids();
+        assert_eq!(ids.len(), 3, "demo seeds three pending reminders");
+        let first = app.store.note(ids[0]).unwrap();
+        assert!(first.reminder_overdue(now_unix()));
+        assert_eq!(app.selected, Some(ids[0]));
+        assert!(app.status.contains("1 overdue"), "{}", app.status);
+        // Snooze pushes it a day past now; it leaves the front.
+        app.panel_action("reminder:snooze-day");
+        let snoozed = app.store.note(ids[0]).unwrap().reminder.unwrap();
+        assert!(!snoozed.done && snoozed.at >= now_unix() + 86_400 - 5);
+        assert_eq!(app.panel, Some(Panel::Remind));
+        // Mark done removes it from the view; undone restores it.
+        app.selected = Some(ids[0]);
+        app.panel_action("reminder:done");
+        assert!(!app.visible_ids().contains(&ids[0]));
+        app.selected = Some(ids[0]);
+        app.panel_action("reminder:undone");
+        assert!(app.visible_ids().contains(&ids[0]));
+        // Preset + clear on a note without a reminder.
+        let welcome = app
+            .store
+            .notes
+            .iter()
+            .find(|n| n.reminder.is_none() && !n.trashed && !n.archived)
+            .map(|n| n.id)
+            .unwrap();
+        app.selected = Some(welcome);
+        app.panel_action("reminder:tomorrow");
+        let at = app.store.note(welcome).unwrap().reminder.unwrap().at;
+        assert!((at - (now_unix() + 86_400)).abs() <= 5);
+        app.selected = Some(welcome);
+        app.panel_action("reminder:clear");
+        assert_eq!(app.store.note(welcome).unwrap().reminder, None);
+        // Semantic ids round-trip for the sidebar view.
+        assert_eq!(App::view_id(&View::Reminders), "view:reminders");
+        assert_eq!(app.view_from_id("view:reminders"), Some(View::Reminders));
     }
 }

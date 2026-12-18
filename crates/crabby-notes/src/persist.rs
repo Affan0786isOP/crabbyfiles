@@ -22,7 +22,9 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::model::{normalize_tag, Attachment, Id, Note, NoteRevision, Notebook, Store};
+use crate::model::{
+    normalize_tag, valid_reminder_at, Attachment, Id, Note, NoteRevision, Notebook, Reminder, Store,
+};
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -271,6 +273,14 @@ pub fn serialize_store(store: &Store) -> String {
         for tag in &note.tags {
             out.push_str(&format!("note-tag\t{}\t{}\n", note.id, escape(tag)));
         }
+        if let Some(r) = note.reminder {
+            // Optional record (older v2 files simply lack it and
+            // load with no reminder).
+            out.push_str(&format!(
+                "note-reminder\t{}\t{}\t{}\n",
+                note.id, r.at, r.done as u8
+            ));
+        }
         for att in &note.attachments {
             out.push_str(&format!(
                 "attachment\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -465,6 +475,7 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     title,
                     body: String::new(),
                     attachments: Vec::new(),
+                    reminder: None,
                 });
             }
             "body" if fields.len() == 3 => {
@@ -531,6 +542,21 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     file_name,
                     relative_path,
                 });
+            }
+            "note-reminder" if fields.len() == 4 => {
+                let id = parse_u64(fields[1], "note-reminder note id")?;
+                let due = parse_i64(fields[2], "reminder_at")?;
+                if !valid_reminder_at(due) {
+                    return Err(at(format!("reminder_at out of range for note {id}")));
+                }
+                let done = parse_flag(fields[3])?;
+                let idx = *note_index
+                    .get(&id)
+                    .ok_or_else(|| at(format!("note-reminder for unknown note {id}")))?;
+                if store.notes[idx].reminder.is_some() {
+                    return Err(at(format!("duplicate note-reminder record for note {id}")));
+                }
+                store.notes[idx].reminder = Some(Reminder { at: due, done });
             }
             "note-tag" if fields.len() == 3 => {
                 let id = parse_u64(fields[1], "note-tag note id")?;
@@ -947,6 +973,11 @@ pub fn export_note_markdown(store: &Store, note: &Note) -> String {
         out.push_str(&format!("tags: [{}]\n", tags.join(", ")));
     }
     out.push_str(&format!("pinned: {}\n", note.pinned));
+    if let Some(r) = note.reminder {
+        out.push_str(&format!("reminder_at: {}\n", r.at));
+        out.push_str(&format!("reminder: {}\n", yaml_quote(&rfc3339_utc(r.at))));
+        out.push_str(&format!("reminder_done: {}\n", r.done));
+    }
     out.push_str(&format!("archived: {}\n", note.archived));
     out.push_str(&format!("created_at: {}\n", note.created_at));
     out.push_str(&format!(
@@ -994,6 +1025,9 @@ pub struct ImportedNote {
     /// [`import_markdown_dir_with_attachments`]; a plain
     /// [`import_into`] registers the metadata only.
     pub attachments: Vec<ImportedAttachment>,
+    /// Reminder from `reminder_at`/`reminder` + `reminder_done`
+    /// front matter, when present and in range.
+    pub reminder: Option<Reminder>,
 }
 
 /// One `attachment:` front-matter record.
@@ -1106,6 +1140,8 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
     let mut tags: Vec<String> = Vec::new();
     let mut pinned = false;
     let mut archived = false;
+    let mut reminder_at: Option<i64> = None;
+    let mut reminder_done = false;
     let mut created_at = None;
     let mut updated_at = None;
     let mut attachments: Vec<ImportedAttachment> = Vec::new();
@@ -1134,6 +1170,19 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
                             .collect();
                     }
                     "pinned" => pinned = value == "true",
+                    // Epoch authoritative, RFC 3339 fallback,
+                    // range-checked like the store record: a
+                    // bogus reminder is dropped, never invented.
+                    "reminder_at" => {
+                        reminder_at = parse_epoch(value)
+                            .filter(|v| valid_reminder_at(*v))
+                            .or(reminder_at)
+                    }
+                    "reminder" => {
+                        reminder_at = reminder_at
+                            .or_else(|| parse_rfc3339_utc(value).filter(|v| valid_reminder_at(*v)))
+                    }
+                    "reminder_done" => reminder_done = value == "true",
                     "archived" => archived = value == "true",
                     // Epoch fields are authoritative; the RFC
                     // 3339 `created`/`updated` pair (written by
@@ -1217,6 +1266,10 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
         created_at,
         updated_at,
         attachments,
+        reminder: reminder_at.map(|at| Reminder {
+            at,
+            done: reminder_done,
+        }),
     }
 }
 
@@ -1233,6 +1286,11 @@ pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
     let id = store.create_note(&imported.title, &imported.body, notebook_id, now);
     for tag in &imported.tags {
         store.add_tag(id, tag, now);
+    }
+    if let Some(r) = imported.reminder {
+        if let Some(note) = store.notes.iter_mut().find(|n| n.id == id) {
+            note.reminder = Some(r);
+        }
     }
     store.set_pinned(id, imported.pinned);
     if imported.archived {
@@ -2548,5 +2606,49 @@ mod tests {
         assert_eq!(slugify("Hello, World!"), "hello-world");
         assert_eq!(slugify("  --  "), "untitled-note");
         assert_eq!(slugify("Café notes"), "café-notes");
+    }
+
+    #[test]
+    fn reminder_roundtrips_store_export_import_and_old_files_load() {
+        let mut s = Store::new();
+        let id = s.create_note("Pay rent", "body", None, 100);
+        assert!(s.set_reminder(id, 1_800_000_000, 100));
+        assert!(s.set_reminder_done(id, true, 100));
+        let back = deserialize_store(&serialize_store(&s)).unwrap();
+        assert_eq!(
+            back.note(id).unwrap().reminder,
+            Some(Reminder {
+                at: 1_800_000_000,
+                done: true
+            })
+        );
+        // Export/import front matter carries it too.
+        let md = export_note_markdown(&s, s.note(id).unwrap());
+        assert!(md.contains("reminder_at: 1800000000"), "{md}");
+        let imported = parse_imported_markdown(&md, "fallback");
+        assert_eq!(
+            imported.reminder,
+            Some(Reminder {
+                at: 1_800_000_000,
+                done: true
+            })
+        );
+        let mut s2 = Store::new();
+        let id2 = import_into(&mut s2, imported, 200);
+        assert_eq!(s2.note(id2).unwrap().reminder, s.note(id).unwrap().reminder);
+        // Bogus front matter is dropped, not invented.
+        let bad = parse_imported_markdown(
+            "---\ntitle: X\nreminder_at: 99999999999\n---\n\nbody\n",
+            "fallback",
+        );
+        assert_eq!(bad.reminder, None);
+        // Duplicate / unknown / out-of-range records are format errors.
+        let text = serialize_store(&s);
+        let dup = format!("{text}note-reminder\t{id}\t1800000000\t0\n");
+        assert!(deserialize_store(&dup).is_err());
+        let unknown = format!("{text}note-reminder\t9999\t1800000000\t0\n");
+        assert!(deserialize_store(&unknown).is_err());
+        let range = text.replace("1800000000", "99999999999");
+        assert!(deserialize_store(&range).is_err());
     }
 }

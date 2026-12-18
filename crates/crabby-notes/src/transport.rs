@@ -331,6 +331,9 @@ pub fn serialize_blob(note: &Note, notebook_name: Option<&str>) -> String {
         "times\t{}\t{}\n",
         note.created_at, note.updated_at
     ));
+    if let Some(r) = note.reminder {
+        out.push_str(&format!("reminder\t{}\t{}\n", r.at, r.done as u8));
+    }
     for att in &note.attachments {
         out.push_str(&format!(
             "attachment\t{}\t{}\t{}\t{}\t{}\n",
@@ -366,6 +369,7 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
         created_at: 0,
         updated_at: 0,
         attachments: Vec::new(),
+        reminder: None,
     };
     let mut notebook = None;
     for line in lines {
@@ -395,6 +399,22 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
             ["times", c, u] => {
                 note.created_at = c.parse().map_err(|_| err("bad blob created_at"))?;
                 note.updated_at = u.parse().map_err(|_| err("bad blob updated_at"))?;
+            }
+            ["reminder", at, done] => {
+                // Older blobs lack this line (no reminder);
+                // duplicate/out-of-range is malformed, and the
+                // content hash check would refuse it anyway.
+                if note.reminder.is_some() {
+                    return Err(err("duplicate blob reminder"));
+                }
+                let at: i64 = at.parse().map_err(|_| err("bad blob reminder_at"))?;
+                if !crate::model::valid_reminder_at(at) {
+                    return Err(err("blob reminder_at out of range"));
+                }
+                note.reminder = Some(crate::model::Reminder {
+                    at,
+                    done: *done == "1",
+                });
             }
             ["attachment", name, mime, size, sha, rel] => {
                 if note.attachments.len() >= MAX_BLOB_ATTACHMENTS
@@ -962,5 +982,35 @@ mod tests {
         }
         text.push_str("\nbody");
         assert!(parse_blob(&text).is_err());
+    }
+
+    #[test]
+    fn blob_carries_reminder_and_old_blobs_still_parse() {
+        let mut store = Store::new();
+        let id = store.create_note("Dentist", "body", None, 100);
+        store.set_reminder(id, 1_800_000_000, 100);
+        let note = store.note(id).unwrap().clone();
+        let blob = serialize_blob(&note, None);
+        let (back, _) = parse_blob(&blob).unwrap();
+        assert_eq!(back.reminder, note.reminder);
+        assert_eq!(
+            note_content_hash(&back, None),
+            note_content_hash(&note, None)
+        );
+        // A pre-reminder blob (no reminder line) parses with no
+        // reminder and keeps its original hash.
+        let mut plain = note.clone();
+        plain.reminder = None;
+        let old_blob = serialize_blob(&plain, None);
+        assert!(!old_blob.contains("reminder"));
+        let (back, _) = parse_blob(&old_blob).unwrap();
+        assert_eq!(back.reminder, None);
+        // Tampered reminder line breaks the hash, as it should.
+        let tampered = blob.replace("1800000000", "1800003600");
+        let (back, _) = parse_blob(&tampered).unwrap();
+        assert_ne!(
+            note_content_hash(&back, None),
+            note_content_hash(&note, None)
+        );
     }
 }

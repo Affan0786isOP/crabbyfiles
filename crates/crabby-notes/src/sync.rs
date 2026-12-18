@@ -174,6 +174,12 @@ pub fn note_content_hash(note: &Note, notebook_name: Option<&str>) -> String {
     field(notebook_name.unwrap_or("").as_bytes());
     field(note.tags.join("\u{1f}").as_bytes());
     field(&[note.pinned as u8, note.archived as u8, note.trashed as u8]);
+    // Reminder is sync content, but only hashed when present:
+    // notes without one keep their pre-reminder hash, so old
+    // manifests/blobs still verify instead of all conflicting.
+    if let Some(r) = note.reminder {
+        field(format!("reminder:{}:{}", r.at, r.done as u8).as_bytes());
+    }
     let mut atts: Vec<&str> = note
         .attachments
         .iter()
@@ -711,6 +717,14 @@ fn validate_remote_note(
         return Err("too many remote attachments".into());
     }
     let mut sanitized = remote.clone();
+    // An out-of-range reminder from a hostile blob is dropped,
+    // not a reason to refuse the whole note.
+    if sanitized
+        .reminder
+        .is_some_and(|r| !crate::model::valid_reminder_at(r.at))
+    {
+        sanitized.reminder = None;
+    }
     sanitized.attachments.retain(|att| {
         att.size_bytes <= MAX_REMOTE_ATTACHMENT_SIZE
             && att.sha256_hex.as_deref().is_none_or(valid_sha256_hex)
@@ -797,6 +811,7 @@ fn insert_remote(
         note.created_at = remote.created_at;
         note.updated_at = remote.updated_at;
         note.trashed = remote.trashed;
+        note.reminder = remote.reminder;
     }
     id
 }
@@ -861,6 +876,7 @@ pub fn apply_merge_plan(
                             note.pinned = remote.pinned;
                             note.archived = remote.archived;
                             note.trashed = remote.trashed;
+                            note.reminder = remote.reminder;
                             note.updated_at = remote.updated_at;
                         }
                         apply_remote_attachments(store, local_id, remote);
