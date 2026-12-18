@@ -32,6 +32,7 @@ pub mod exec;
 pub mod gaming;
 pub mod guest_agent;
 pub mod guest_agent_client;
+pub mod guest_transport;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
@@ -44,6 +45,7 @@ pub mod qmp;
 pub mod spice;
 mod textfmt;
 pub mod vfio;
+pub mod virtio_serial;
 pub mod vm;
 pub mod vmimage;
 
@@ -70,6 +72,7 @@ pub use guest_agent::{
     SessionState, MAX_STREAM_MESSAGES,
 };
 pub use guest_agent_client::{run_client, ClientReport, ClientSession, MAX_RECEIVED_MESSAGES};
+pub use guest_transport::{serve_session, TransportReport, DEFAULT_MAX_MESSAGES};
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
     RuntimeChoice,
@@ -106,6 +109,9 @@ pub use spice::{plan_spice, SpiceDisplay, SpiceListen, SpicePlan, SpiceRequest};
 pub use vfio::{
     plan_passthrough, probe_iommu_groups, IommuGroup, PassthroughPlan, PassthroughRequest,
     PciAddress, PciDevice, VfioStep,
+};
+pub use virtio_serial::{
+    plan_virtio_serial, VirtioSerialPlan, VirtioSerialRequest, GUEST_AGENT_PORT_NAME,
 };
 pub use vm::{
     build_vm_plan, detect_qemu, detect_virtiofsd, hypervisor_caps, preferred_hypervisor,
