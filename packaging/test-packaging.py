@@ -23,6 +23,10 @@ where:
 - android/check-android.py passes, and fails on a fixture whose
   Protocol.kt frame kind drifts from crates/core/src/nearby.rs
   (static lockstep only -- Gradle/device build still owed);
+- packaging/check-workspace.py passes, and fails on fixtures
+  with a desynced crate version and an unaccounted crates/
+  directory (static metadata pin only -- cargo build remains
+  the compile authority);
 - every repo path referenced by a workflow file (run scripts,
   path filters) exists / glob-matches, so a rename cannot
   silently break a CI trigger or step;
@@ -123,6 +127,39 @@ def test_checker(rows, tmp):
     proc = aur_on_fixture()
     check(proc.returncode == 1 and "desync" in proc.stdout,
           "AUR check fails on desynced .SRCINFO (drift guard)")
+    proc = run([sys.executable, "packaging/check-workspace.py"])
+    check(proc.returncode == 0,
+          f"workspace metadata pin passes ({proc.stdout.strip()})")
+    ws = tmp / "workspace-fixture"
+    ws.mkdir(parents=True)
+    shutil.copy(ROOT / "Cargo.toml", ws / "Cargo.toml")
+    for manifest in ROOT.glob("crates/*/Cargo.toml"):
+        dest = ws / "crates" / manifest.parent.name
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy(manifest, dest / "Cargo.toml")
+    (ws / "research/kernel").mkdir(parents=True)
+
+    def workspace_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "packaging/check-workspace.py"),
+                    "--root", str(ws)])
+
+    check(workspace_on_fixture().returncode == 0,
+          "workspace pin passes on unmutated fixture")
+    core_manifest = ws / "crates/core/Cargo.toml"
+    core_manifest.write_text(core_manifest.read_text().replace(
+        'version = "0.2.0"', 'version = "0.2.1"', 1))
+    proc = workspace_on_fixture()
+    check(proc.returncode == 1 and "crates/core" in proc.stdout,
+          "workspace pin fails on desynced crate version "
+          "(drift guard)")
+    core_manifest.write_text(core_manifest.read_text().replace(
+        'version = "0.2.1"', 'version = "0.2.0"', 1))
+    (ws / "crates/crabby-orphan").mkdir()
+    proc = workspace_on_fixture()
+    check(proc.returncode == 1 and "crabby-orphan" in proc.stdout,
+          "workspace pin fails on unaccounted crates/ directory "
+          "(drift guard)")
     proc = run([sys.executable, "packaging/windows/winget/check-winget.py"])
     check(proc.returncode == 0,
           f"winget static check passes ({proc.stdout.strip()})")

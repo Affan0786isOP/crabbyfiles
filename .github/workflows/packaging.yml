@@ -26,6 +26,8 @@
 # crates/crabby-nearby-jni/** are here because
 # android/check-android.py pins the Android companion's
 # protocol/JNI/manifest to those Rust sources.
+# Cargo.toml + crates/*/Cargo.toml also feed
+# packaging/check-workspace.py (members/version/license pin).
 # (found 2026-12-16: doc claimed 38 installer tests, source 48).
 # Keep push and pull_request lists
 # identical (test-packaging.py asserts both).
@@ -105,6 +107,8 @@ jobs:
         run: python3 packaging/aur/check-aur.py
       - name: Android companion lockstep (static, no SDK)
         run: python3 android/check-android.py
+      - name: Workspace metadata pin (members/version/license)
+        run: python3 packaging/check-workspace.py
       - name: Distro profile validates against the catalog
         run: sh packaging/distro/validate-distro.sh
       - name: Functional install/uninstall tests (temp prefix)
