@@ -362,9 +362,24 @@ pub struct ProbeResult {
 pub fn probe_live_system() -> ProbeResult {
     #[cfg(target_os = "linux")]
     {
-        let mounts = crate::read_kernel_text(std::path::Path::new("/proc/mounts"), 4 * 1024 * 1024)
-            .map(|t| parse_mounts(&t))
-            .unwrap_or_default();
+        // Fail closed: without a complete mount table the
+        // boot-medium / running-root / mounted-partition
+        // refusals cannot be proven, so no disk is offerable
+        // (callers keep labelled demo data, never a guess).
+        let mounts = match crate::read_kernel_text(
+            std::path::Path::new("/proc/mounts"),
+            4 * 1024 * 1024,
+        ) {
+            Ok(t) => parse_mounts(&t),
+            Err(e) => {
+                return ProbeResult {
+                    disks: Vec::new(),
+                    note: format!(
+                        "mount table unreadable ({e}); disk probing unavailable, no target offerable"
+                    ),
+                };
+            }
+        };
         let mut facts = Vec::new();
         if let Ok(entries) = std::fs::read_dir("/sys/block") {
             for entry in entries.flatten() {
