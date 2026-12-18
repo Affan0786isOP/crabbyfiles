@@ -35,6 +35,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::entry::{format_date_utc, now_unix, SortKey};
+use crate::grouping::{CollapsedGroups, GroupKey, SortSpec};
 use crate::search::SearchIndex;
 use crate::sha256::hash_file;
 
@@ -912,8 +913,17 @@ impl TabState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneState {
     pub path: PathBuf,
+    /// Primary sort level, kept for older session readers; the
+    /// full multi-key spec is `sort_spec` (serialized alongside).
     pub sort: SortKey,
     pub ascending: bool,
+    /// Full multi-key sort incl. secondary levels + folder
+    /// placement. On parse this wins over `sort`/`ascending`;
+    /// legacy sessions without it synthesize a single-level spec.
+    pub sort_spec: SortSpec,
+    /// Group-by key + collapsed groups for this pane's folder.
+    pub group_key: GroupKey,
+    pub collapsed_groups: CollapsedGroups,
     pub view: ViewMode,
     pub show_hidden: bool,
     pub selected: Option<PathBuf>,
@@ -925,10 +935,162 @@ impl PaneState {
             path,
             sort: SortKey::Name,
             ascending: true,
+            sort_spec: SortSpec::default(),
+            group_key: GroupKey::None,
+            collapsed_groups: CollapsedGroups::new(),
             view: ViewMode::Details,
             show_hidden: false,
             selected: None,
         }
+    }
+
+    /// Keep the legacy primary fields in sync with `sort_spec`
+    /// before serializing, so older builds still restore the
+    /// primary level.
+    pub fn sync_primary(&mut self) {
+        if let Some(first) = self.sort_spec.levels.first() {
+            self.sort = first.key;
+            self.ascending = first.ascending;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-folder view state (sort spec + group-by + collapsed groups)
+// ---------------------------------------------------------------------------
+
+/// The remembered listing arrangement for one folder: full
+/// multi-key sort, group-by key, and collapsed groups. Explorer
+/// remembers these per folder; the app applies the stored state
+/// when a folder is (re)entered and records changes made in it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FolderViewState {
+    pub sort_spec: SortSpec,
+    pub group_key: GroupKey,
+    pub collapsed_groups: CollapsedGroups,
+}
+
+impl FolderViewState {
+    pub fn is_default(&self) -> bool {
+        *self == FolderViewState::default()
+    }
+}
+
+/// Most folders with remembered view state. Beyond this the
+/// least-recently-recorded folders are forgotten, so the sidecar
+/// cannot grow without bound over years of browsing.
+pub const FOLDER_VIEW_CAP: usize = 512;
+
+/// Per-folder view states, most-recently-recorded last. Persisted
+/// as `[[folder_view]]` sections in its own sidecar file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FolderViewStore {
+    entries: Vec<(PathBuf, FolderViewState)>,
+}
+
+impl FolderViewStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, path: &Path) -> Option<&FolderViewState> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(p, _)| p == path)
+            .map(|(_, s)| s)
+    }
+
+    /// Record `state` for `path` (most-recent position). A default
+    /// state removes the entry instead of storing noise, so
+    /// resetting a folder to defaults forgets it.
+    pub fn remember(&mut self, path: PathBuf, state: FolderViewState) {
+        self.entries.retain(|(p, _)| p != &path);
+        if state.is_default() {
+            return;
+        }
+        self.entries.push((path, state));
+        if self.entries.len() > FOLDER_VIEW_CAP {
+            let drop = self.entries.len() - FOLDER_VIEW_CAP;
+            self.entries.drain(..drop);
+        }
+    }
+
+    pub fn forget(&mut self, path: &Path) {
+        self.entries.retain(|(p, _)| p != path);
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# crabby-folder-views v1\n");
+        for (path, state) in &self.entries {
+            out.push_str("\n[[folder_view]]\n");
+            out.push_str(&format!("path = {}\n", quote(&path.to_string_lossy())));
+            out.push_str(&format!(
+                "sort_spec = {}\n",
+                quote(&state.sort_spec.serialize())
+            ));
+            out.push_str(&format!("group_by = {}\n", quote(state.group_key.as_str())));
+            let collapsed: Vec<String> = state
+                .collapsed_groups
+                .ids()
+                .map(|s| s.to_string())
+                .collect();
+            out.push_str(&format!("collapsed = {}\n", quote_array(&collapsed)));
+        }
+        out
+    }
+
+    /// Parse the sidecar; tolerant of malformed sections (skipped),
+    /// duplicate paths (last wins), and oversized files (capped).
+    pub fn parse(text: &str) -> FolderViewStore {
+        let mut store = FolderViewStore::new();
+        for section in parse_sections(text) {
+            if section.name != "folder_view" {
+                continue;
+            }
+            let Some(path) = section.get_string("path") else {
+                continue;
+            };
+            if path.is_empty() || path.len() > 4096 {
+                continue;
+            }
+            let state = FolderViewState {
+                sort_spec: section
+                    .get_string("sort_spec")
+                    .map(|s| SortSpec::parse(&s))
+                    .unwrap_or_default(),
+                group_key: section
+                    .get_string("group_by")
+                    .and_then(|s| GroupKey::from_str(&s))
+                    .unwrap_or(GroupKey::None),
+                collapsed_groups: section
+                    .get_array("collapsed")
+                    .map(|ids| CollapsedGroups::parse(&ids.join("\n")))
+                    .unwrap_or_default(),
+            };
+            store.remember(PathBuf::from(path), state);
+        }
+        store
+    }
+
+    pub fn load(path: &Path) -> io::Result<FolderViewStore> {
+        match read_sidecar(path) {
+            Ok(text) => Ok(FolderViewStore::parse(&text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(FolderViewStore::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_atomic(path, &self.serialize())
     }
 }
 
@@ -1053,6 +1215,14 @@ impl Session {
             out.push_str(&format!("path = {}\n", quote(&pane.path.to_string_lossy())));
             out.push_str(&format!("sort = {}\n", quote(sort_key_str(pane.sort))));
             out.push_str(&format!("ascending = {}\n", pane.ascending));
+            out.push_str(&format!(
+                "sort_spec = {}\n",
+                quote(&pane.sort_spec.serialize())
+            ));
+            out.push_str(&format!("group_by = {}\n", quote(pane.group_key.as_str())));
+            let collapsed: Vec<String> =
+                pane.collapsed_groups.ids().map(|s| s.to_string()).collect();
+            out.push_str(&format!("collapsed = {}\n", quote_array(&collapsed)));
             out.push_str(&format!("view = {}\n", quote(pane.view.as_str())));
             out.push_str(&format!("show_hidden = {}\n", pane.show_hidden));
             if let Some(selected) = &pane.selected {
@@ -1114,20 +1284,39 @@ impl Session {
                 }
                 "pane" => {
                     if let Some(path) = section.get_string("path") {
-                        session.panes.push(PaneState {
+                        let sort = section
+                            .get_string("sort")
+                            .and_then(|s| SortKey::from_str(&s))
+                            .unwrap_or(SortKey::Name);
+                        let ascending = section.get_bool("ascending").unwrap_or(true);
+                        // Full spec wins; legacy sessions (primary
+                        // only) synthesize a single-level spec.
+                        let sort_spec = section
+                            .get_string("sort_spec")
+                            .map(|s| SortSpec::parse(&s))
+                            .unwrap_or_else(|| SortSpec::single(sort, ascending));
+                        let mut pane = PaneState {
                             path: PathBuf::from(path),
-                            sort: section
-                                .get_string("sort")
-                                .and_then(|s| SortKey::from_str(&s))
-                                .unwrap_or(SortKey::Name),
-                            ascending: section.get_bool("ascending").unwrap_or(true),
+                            sort,
+                            ascending,
+                            sort_spec,
+                            group_key: section
+                                .get_string("group_by")
+                                .and_then(|s| GroupKey::from_str(&s))
+                                .unwrap_or(GroupKey::None),
+                            collapsed_groups: section
+                                .get_array("collapsed")
+                                .map(|ids| CollapsedGroups::parse(&ids.join("\n")))
+                                .unwrap_or_default(),
                             view: section
                                 .get_string("view")
                                 .and_then(|s| ViewMode::from_str(&s))
                                 .unwrap_or_default(),
                             show_hidden: section.get_bool("show_hidden").unwrap_or(false),
                             selected: section.get_string("selected").map(PathBuf::from),
-                        });
+                        };
+                        pane.sync_primary();
+                        session.panes.push(pane);
                     }
                 }
                 _ => {}
@@ -1932,6 +2121,9 @@ mod tests {
                     path: PathBuf::from("/home/user"),
                     sort: SortKey::Modified,
                     ascending: false,
+                    sort_spec: SortSpec::parse("modified:desc,size:desc,name:asc,folders=last"),
+                    group_key: GroupKey::Extension,
+                    collapsed_groups: CollapsedGroups::parse("ext:txt\nfolders"),
                     view: ViewMode::Grid,
                     show_hidden: true,
                     selected: Some(PathBuf::from("/home/user/file.txt")),
@@ -1954,6 +2146,72 @@ mod tests {
         broken.normalize();
         assert_eq!(broken.active_tab, 0);
         assert_eq!(Session::parse("garbage"), Session::default());
+    }
+
+    #[test]
+    fn session_legacy_pane_synthesizes_sort_spec() {
+        // Pre-Leap-6 session: primary sort only, no group keys.
+        let legacy = "# crabby-session v1\n\n[[pane]]\npath = \"/home/user\"\n\
+                      sort = \"size\"\nascending = false\nview = \"grid\"\n";
+        let session = Session::parse(legacy);
+        let pane = &session.panes[0];
+        assert_eq!(pane.sort_spec, SortSpec::single(SortKey::Size, false));
+        assert_eq!(pane.group_key, GroupKey::None);
+        assert!(pane.collapsed_groups.is_empty());
+        // Re-serializing upgrades the file without losing the pane.
+        let upgraded = Session::parse(&session.serialize());
+        assert_eq!(upgraded.panes[0].sort_spec, pane.sort_spec);
+    }
+
+    #[test]
+    fn folder_view_store_round_trip_cap_and_forget() {
+        let dir = TempDir::new("folder-views");
+        let mut store = FolderViewStore::new();
+        let downloads = PathBuf::from("/home/user/Downloads");
+        let state = FolderViewState {
+            sort_spec: SortSpec::parse("modified:desc,name:asc"),
+            group_key: GroupKey::Modified,
+            collapsed_groups: CollapsedGroups::parse("long-ago\nlast-year"),
+        };
+        store.remember(downloads.clone(), state.clone());
+        // Default state is never stored; remembering it forgets.
+        store.remember(PathBuf::from("/home/user"), FolderViewState::default());
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.get(&downloads), Some(&state));
+        assert_eq!(FolderViewStore::parse(&store.serialize()), store);
+        let file = dir.path().join("folder-views.toml");
+        store.save(&file).unwrap();
+        assert_eq!(FolderViewStore::load(&file).unwrap(), store);
+        assert_eq!(
+            FolderViewStore::load(&dir.path().join("nope.toml")).unwrap(),
+            FolderViewStore::new()
+        );
+        store.remember(downloads.clone(), FolderViewState::default());
+        assert!(store.is_empty());
+        // Corrupt sections are skipped, duplicates last-wins.
+        let junk = FolderViewStore::parse(
+            "junk\n[[folder_view]]\npath = 42\n[[folder_view]]\n\
+             path = \"/a\"\ngroup_by = \"bogus\"\n[[folder_view]]\n\
+             path = \"/a\"\ngroup_by = \"size\"\ncollapsed = [\"tiny\"]\n",
+        );
+        assert_eq!(junk.len(), 1);
+        assert_eq!(junk.get(Path::new("/a")).unwrap().group_key, GroupKey::Size);
+        // Cap: oldest folders are forgotten past FOLDER_VIEW_CAP.
+        let mut big = FolderViewStore::new();
+        for i in 0..FOLDER_VIEW_CAP + 5 {
+            big.remember(
+                PathBuf::from(format!("/f/{i}")),
+                FolderViewState {
+                    group_key: GroupKey::Name,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(big.len(), FOLDER_VIEW_CAP);
+        assert!(big.get(Path::new("/f/0")).is_none());
+        assert!(big
+            .get(&PathBuf::from(format!("/f/{}", FOLDER_VIEW_CAP + 4)))
+            .is_some());
     }
 
     #[test]
