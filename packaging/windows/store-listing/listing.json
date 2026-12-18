@@ -3,7 +3,8 @@
   "age_rating_expected": "Everyone",
   "app_name": "CrabbyFiles",
   "capabilities": [
-    "runFullTrust"
+    "runFullTrust",
+    "privateNetworkClientServer"
   ],
   "category": "Productivity",
   "collects_personal_information": false,

@@ -80,9 +80,15 @@ def validate(listing, repo=REPO):
          "advertising must be false (no ads in app)")
     need(listing.get("in_app_purchases") is False,
          "in_app_purchases must be false (no monetization in app)")
-    need(set(listing.get("capabilities", [])) <= {"runFullTrust"},
-         f"unexpected capabilities: {listing.get('capabilities')} "
-         "(only runFullTrust is justified today)")
+    # Must match AppxManifest.xml.in exactly: runFullTrust (packaged
+    # Win32) + privateNetworkClientServer (opt-in LAN nearby
+    # sharing). internetClient is deliberately absent (offline,
+    # no telemetry); adding any capability needs manifest + cert
+    # notes justification first.
+    need(set(listing.get("capabilities", [])) ==
+         {"runFullTrust", "privateNetworkClientServer"},
+         f"capabilities {listing.get('capabilities')} != manifest set "
+         "runFullTrust + privateNetworkClientServer")
 
     shots = listing["screenshots"]
     need(1 <= len(shots) <= 10, f"{len(shots)} screenshots (want 1..10)")
