@@ -173,7 +173,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   execution, the target must be an absolute existing directory
   (a relative symlink target would resolve against
   `dosdevices/`), an existing entry of any kind on the letter
-  is refused and never replaced, a symlinked `dosdevices` is
+  is refused and never replaced, a symlinked `dosdevices` (or a
+  symlinked prefix parent / Proton `pfx` component) is
   refused, and removal unlinks only a real mapping symlink —
   never `c:`, never a regular file squatting on the letter,
   never the target directory. Proton compatdata mappings land
@@ -182,7 +183,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   init command — it initializes on first launch. Creation also
   has a guarded executor (`prefix create <base> <name>
   [--execute]`, dry-run by default): the base must already exist
-  as a real directory, only the allocated target is created
+  as a real directory with no symlinked ancestor component,
+  only the allocated target is created
   (never replaced), Wine init runs the exact `wineboot --init`
   argv through the guarded exec harness from a probed runtime
   only (no runtime = refusal before anything is created), and
@@ -298,7 +300,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   Prefix deletion is implemented behind explicit confirmation
   (`prefix delete <dir> --confirm <dir-name>`; without
   `--confirm` it only prints the plan): the plan is re-run
-  against live state at execution, symlinked roots and
+  against live state at execution, symlinked roots, symlinked
+  parent components, and
   foreign/missing/shallow targets are refused, and symlinks
   inside the tree are unlinked, never followed. Evidence is
   fixture trees only; no real user prefix has been deleted.
