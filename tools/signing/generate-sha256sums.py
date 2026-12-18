@@ -69,9 +69,47 @@ class _OnceTrue(_Once):
         super().__call__(parser, namespace, True, option_string)
 
 
+MAX_SUMS_BYTES = 1024 * 1024
+
+
+def open_regular(path):
+    """Open path read-only, refusing anything but a regular file.
+
+    O_NONBLOCK + fstat closes the stat-then-open window: a fifo
+    swapped in after collect()'s is_file() check refuses here
+    instead of blocking the open forever. Raises OSError, or
+    ValueError for a non-regular file.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path} is not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
+
+def read_bounded_text(path, cap=MAX_SUMS_BYTES):
+    """UTF-8 text of a regular file, at most cap bytes.
+
+    Oversize is proven by reading cap+1 bytes rather than trusting
+    metadata. Raises OSError/ValueError (incl. non-UTF-8).
+    """
+    with open_regular(path) as fh:
+        data = fh.read(cap + 1)
+    if len(data) > cap:
+        raise ValueError(f"{path} is larger than {cap} bytes")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path} is not valid UTF-8: {exc}") from exc
+
+
 def digest(path):
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
+    with open_regular(path) as fh:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
@@ -121,12 +159,15 @@ def render(assets):
 
 def check(out_path, assets):
     """Problems list comparing out_path against the asset set."""
-    if not out_path.is_file():
+    if not os.path.lexists(out_path):
         return [f"{out_path} does not exist (--check)"]
     expected = {name: digest(path) for name, path in assets}
     problems, seen = [], {}
-    for lineno, line in enumerate(
-            out_path.read_text().splitlines(), 1):
+    try:
+        text = read_bounded_text(out_path)
+    except (OSError, ValueError) as exc:
+        return [f"cannot read sums file: {exc}"]
+    for lineno, line in enumerate(text.splitlines(), 1):
         if not line or line.startswith("#"):
             continue
         m = LINE_RE.match(line)
@@ -264,7 +305,11 @@ def main(argv=None):
         print(f"generate-sha256sums: {exc}", file=sys.stderr)
         return 2
     if args.check:
-        problems = check(out, assets)
+        try:
+            problems = check(out, assets)
+        except (OSError, ValueError) as exc:
+            print(f"generate-sha256sums: {exc}", file=sys.stderr)
+            return 2
         if problems:
             for problem in problems:
                 print(f"  - {problem}", file=sys.stderr)
@@ -283,7 +328,11 @@ def main(argv=None):
               f"to regenerate it from the current assets",
               file=sys.stderr)
         return 2
-    text = render(assets)
+    try:
+        text = render(assets)
+    except (OSError, ValueError) as exc:
+        print(f"generate-sha256sums: {exc}", file=sys.stderr)
+        return 2
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=".SHA256SUMS-")
     try:

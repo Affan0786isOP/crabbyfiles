@@ -10,6 +10,7 @@ cross-checks the generated file with verify-release.sh, the
 verifier users/CI already run, when sh is available.
 """
 import hashlib
+import os
 import pathlib
 import subprocess
 import sys
@@ -39,7 +40,7 @@ class GenerateSha256SumsTests(unittest.TestCase):
     def run_gen(self, *args):
         return subprocess.run(
             [sys.executable, str(SCRIPT), *args],
-            text=True, capture_output=True)
+            text=True, capture_output=True, timeout=30)
 
     def test_dir_mode_sorted_known_hashes_and_self_excluded(self):
         proc = self.run_gen("--dir", str(self.dir))
@@ -196,6 +197,28 @@ class GenerateSha256SumsTests(unittest.TestCase):
         proc = self.run_gen("--out", str(self.sums), str(self.zip))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(self.sums.is_file())
+
+    def test_bounded_sums_reads(self):
+        # A fifo sums file used to hang --check forever; an
+        # oversized one loaded whole and a non-UTF-8 one
+        # tracebacked. All refuse cleanly now (run_gen timeout
+        # proves no hang).
+        self.sums.write_bytes(b"x" * (1024 * 1024 + 1))
+        proc = self.run_gen("--dir", str(self.dir), "--check")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("larger than", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.sums.write_bytes(b"\xff\xfe not utf-8\n")
+        proc = self.run_gen("--dir", str(self.dir), "--check")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("not valid UTF-8", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        if hasattr(os, "mkfifo"):
+            self.sums.unlink()
+            os.mkfifo(self.sums)
+            proc = self.run_gen("--dir", str(self.dir), "--check")
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("not a regular file", proc.stderr)
 
 
 if __name__ == "__main__":
