@@ -980,6 +980,31 @@ def test_portable_zips(rows, tmp):
           "macos zip: no zip written through symlinked dist")
     (fix / "dist").unlink()
 
+    # A fifo staged doc must refuse in preflight, before the
+    # stage dir is rm -rf'd (cp of a fifo would hang forever).
+    if hasattr(os, "mkfifo"):
+        stage_keep = fix / "dist/crabbyfiles-macos-arm64"
+        stage_keep.mkdir(parents=True)
+        (stage_keep / "keep.txt").write_text("keep\n")
+        doc = fix / "packaging/macos/INSTALL-MACOS.md"
+        doc.unlink()
+        os.mkfifo(doc)
+        try:
+            proc = subprocess.run(
+                ["sh", mac, str(bins / "crabbyfiles"), "arm64"],
+                capture_output=True, text=True, timeout=30)
+            check(proc.returncode == 1
+                  and "not a regular file" in proc.stderr,
+                  f"macos zip: fifo INSTALL-MACOS.md refused "
+                  f"({proc.stderr})")
+        except subprocess.TimeoutExpired:
+            check(False, "macos zip: fifo INSTALL-MACOS.md hung")
+        check((stage_keep / "keep.txt").read_text() == "keep\n",
+              "macos zip: fifo doc refusal left stage intact")
+        doc.unlink()
+        shutil.copy(ROOT / "packaging/macos/INSTALL-MACOS.md", doc)
+        shutil.rmtree(fix / "dist")
+
     # Windows zip (cross script, SKIP_BUILD): exe + DLL side by
     # side under the versioned stage dir, docs staged, version
     # parsed from Cargo.toml.

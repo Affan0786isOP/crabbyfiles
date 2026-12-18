@@ -53,7 +53,8 @@ class SigningReadinessTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k not in SIGNING_VARS}
         env.update(env_extra or {})
         return subprocess.run(["sh", str(self.script), *args],
-                              capture_output=True, text=True, env=env)
+                              capture_output=True, text=True, env=env,
+                              timeout=30)
 
     def test_none_keys_are_missing(self):
         self.write_keys("None", "None")
@@ -159,6 +160,42 @@ class SigningReadinessTests(unittest.TestCase):
         self.assertIn("not an https setup.exe", self.run_script().stdout)
         self.write_winget(marker="# DO NOT SUBMIT\n")
         self.assertIn("DO-NOT-SUBMIT markers", self.run_script().stdout)
+
+    def test_fifo_or_oversized_inputs_are_missing_not_hung(self):
+        # A fifo update.rs hung the unbounded grep forever; an
+        # oversized one must not parse as pinned from a prefix.
+        self.write_keys(None, "None")
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.root / "crates/core/src/update.rs")
+            proc = self.run_script()
+            self.assertIn("declaration not found", proc.stdout)
+            self.assertNotIn("UPDATE_PUBLIC_KEY is pinned", proc.stdout)
+            (self.root / "crates/core/src/update.rs").unlink()
+        (self.root / "crates/core/src/update.rs").write_text(
+            "pub const UPDATE_PUBLIC_KEY: Option<[u8; 32]> = "
+            "Some([1; 32]);\n//" + "x" * 1048576 + "\n")
+        proc = self.run_script()
+        self.assertIn("declaration not found", proc.stdout)
+        self.assertNotIn("UPDATE_PUBLIC_KEY is pinned", proc.stdout)
+
+    def test_fifo_or_oversized_winget_yaml_is_missing_not_hung(self):
+        self.write_keys("None", "None")
+        self.write_winget()
+        installer = (self.root / "packaging/windows/winget"
+                     / "X.CrabbyFiles.installer.yaml")
+        if hasattr(os, "mkfifo"):
+            installer.unlink()
+            os.mkfifo(installer)
+            proc = self.run_script()
+            self.assertIn("not a regular file", proc.stdout)
+            self.assertNotIn("submittable (real hash", proc.stdout)
+            installer.unlink()
+        self.write_winget()
+        with installer.open("a") as fh:
+            fh.write("#" + "x" * 262144 + "\n")
+        proc = self.run_script()
+        self.assertIn("over 262144 bytes", proc.stdout)
+        self.assertNotIn("submittable (real hash", proc.stdout)
 
     def test_winget_complete_set_is_ready(self):
         self.write_keys("None", "None")
