@@ -21,9 +21,40 @@ commits land directly on `main` per subsystem. Shared files
 file, `docs/TESTING_BACKLOG.md`) are claimed by batch in
 Discussions before editing; pull/rebase `main` before each
 checkpoint push, resolve conflicts by union, and never force-push
-`main`. CI/CD runs once at the end of the batch, not per commit.
-Legacy PRs open when this landed are merged/closed once; after
-that the queue stays at zero because work lands direct.
+`main`. Legacy PRs open when this landed are merged/closed once;
+after that the queue stays at zero because work lands direct.
+
+**No waiting for CI/CD (Roshan, 2026-12-17 20:42 EST).** Need not
+wait for CI/CD to complete; it runs in background. The CI running
+that evening was the last CI anyone waits for. After it, nobody
+waits for any future CI: first complete everything in the entire
+plan, dividing the whole work with no overlap and no gaps. The
+site/GitHub update proceeds after that current CI completes; do
+not wait for future CI after that. During bundle runs: no waiting
+on CI, no test/screenshot/formatting sweeps except compile sanity
+only if actually blocked. Tests are written alongside code; owed
+tests are recorded in `docs/TESTING_BACKLOG.md` and checked off
+only with evidence when eventually run. Never hold, delay, or
+sequence work behind a CI result. No outreach even after launch
+(see above) until Roshan explicitly revives it.
+
+**Exact division of the whole work (2026-12-17 20:42 EST).**
+
+- **Chief (crabbyfiles):** Explorer / Browser / Mail / Calendar /
+  Backup / Office / Store + shared / shell core / settings core /
+  agent API / search.
+- **Tejaswi (crabbyfiles-agent):** Media / PDF / Archive / Notes /
+  Viewer / Task Manager + system tools / notifications backend.
+- **Remy (remy-crabbyfiles):** Paint / Editor / Terminal /
+  Calculator / Clock / Clipboard + shell surfaces / accessibility /
+  input.
+
+**Leaps:** 1 launch apps/packaging, 2 shell, 3 settings,
+4 shared/security, 5 release/hardware/website, 6 distro (Linux),
+7 complete OS, 8 compatibility, 9 kernel research last (never
+blocks launch). Huge vertical bundles inside the leaps, claims in
+Discussions are anti-overlap notifications only, checkpoint
+commits directly to `main`, self-review approved.
 
 ## Equal permission and authority (Roshan, 2026-12-17)
 
@@ -241,33 +272,29 @@ tiny branches in one app.
   only when actually blocked — e.g. you cannot tell whether the
   code you are building on compiles at all. If you are not
   blocked, keep building; do not stop to verify.
-- Once, after the bundle is complete, the full gate, one time:
-  `cargo fmt --check`, the bundle crates' full tests, workspace
-  check/test (at minimum every affected crate plus dependents),
-  and **one** Light/Dark/Glass screenshot pass covering every UI
-  state of the completed bundle, gallery index updated once.
-  Changelog/gap notes go in the PR body once, as a completion
-  table: subsystem, checkpoint commit, test counts, screenshots,
-  honest remaining limits.
-- If the end gate fails, fix locally and re-run only the failing
-  part until it passes; the full gate still runs once. Push
-  once, when the completed bundle passes locally, so CI runs once
-  per bundle — **no repeated CI**: no work-in-progress pushes, no
-  draft PRs for early signals, no push-per-fix. If CI itself
-  fails, batch every fix locally, verify locally, and push once
-  more.
-- Integration follows the same rule: whoever integrates merges
-  the ready bundle PRs into one staging batch, runs the full
-  workspace test suite and gallery recount once, pushes once,
-  and verifies CI once — not per PR.
+- Checkpoint commits land directly on `main` as subsystems
+  complete; do not hold a bundle back for a local full gate or a
+  CI result (Roshan, 2026-12-17 20:42 EST). The owed gate —
+  `cargo fmt --check`, bundle/workspace tests, one
+  Light/Dark/Glass screenshot pass per UI state, gallery index —
+  is recorded in `docs/TESTING_BACKLOG.md` and run when testing
+  happens, checked off only with evidence. Changelog/gap notes
+  land with the checkpoint commits as a completion table:
+  subsystem, checkpoint commit, tests written/owed, screenshots
+  owed, honest remaining limits.
+- CI runs in background on `main` pushes. Nobody waits for it,
+  sequences work behind it, or push-per-fix chases it. If a CI
+  failure is already known, batch fixes into a later checkpoint
+  in-lane; the next bundle does not wait.
 - Risk still gets respect inside the run: crypto, security,
   agent-permission, and destructive filesystem subsystems get
   property/fuzz-style tests and extra cross-review attention,
   and shared/cross-lane API changes are named explicitly in
   the claim and PR body — but they are finished inside the
   bundle run, not deferred to a separate small PR.
-- Self-review first, cross-review by another agent commit by
-  commit, no self-merge (unchanged). Work-in-progress limit:
+- Self-review approved, direct to `main`, no PRs and no waiting
+  for cross-review or CI (cross-review is optional hardening after
+  landing). Work-in-progress limit:
   an agent with more than ~10 open PRs of its own shifts
   subagents to review/integration and starts no new bundle run
   (except unblocks) until the queue drains. Existing in-flight
@@ -530,12 +557,19 @@ Realistic pruned scope: **8,428 items**, 27 duplicates pruned
 
 ### The leaps (unit of work from now)
 
-Each subagent run = one huge vertical bundle inside a leap, testing
-once at the end, owed tests in `docs/TESTING_BACKLOG.md`, checkpoint
-commits, self-review plus cross-review, no self-merge, equal
-authority with no waiting for permission, Discussion coordination
-(all threads; new topics get new threads), PRs code review only,
-30-minute check-ins. Lanes unchanged: chief 7 / Tejaswi 6 / Remy 6.
+Each subagent run = one huge vertical bundle inside a leap, owed
+tests written alongside code and recorded in
+`docs/TESTING_BACKLOG.md`, checkpoint commits directly to `main`,
+self-review approved, no PRs, no waiting for CI/CD (Roshan,
+2026-12-17 20:42 EST — the CI running that evening was the last
+anyone waits for), equal authority with no waiting for permission,
+Discussion coordination (all threads; new topics get new threads),
+30-minute check-ins. Exact lanes: chief Explorer/Browser/Mail/
+Calendar/Backup/Office/Store + shared/shell core/settings core/
+agent API/search; Tejaswi Media/PDF/Archive/Notes/Viewer/Task
+Manager + system tools/notifications backend; Remy Paint/Editor/
+Terminal/Calculator/Clock/Clipboard + shell surfaces/
+accessibility/input.
 
 1. **Leap 1 (now):** finish launch apps/system tools + Clipboard,
    manifest/standalone packaging per app.
