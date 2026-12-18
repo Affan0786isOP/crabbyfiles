@@ -115,9 +115,17 @@ Rejected alternatives:
   (`src/webfonts.rs`, `Document::load_webfonts`), measured and
   rasterized as the serving face; WOFF2/`local()` fail honestly
   in the banner note. See `WEBFONTS.md`.
-- **Service workers**: registry/lifecycle/cache model in
-  `src/service_worker.rs`, not wired into JS yet
-  (`navigator.serviceWorker` absent). Plan: `SERVICE_WORKER.md`.
+- **Service workers**: wired (Leap-17/18/19) --
+  `navigator.serviceWorker` register/install/activate/fetch/
+  message/sync in a no-DOM worker realm, Cache Storage,
+  live clients, postMessage with transferred MessageChannel
+  ports, `statechange`/`updatefound` firing, background
+  sync, navigation preload, retained killable realm.
+  Messaging (`structuredClone`, `BroadcastChannel`,
+  `window.postMessage`, ports) shares the owned `Send`
+  clone graph in `src/message_clone.rs`; dispatch stays
+  synchronous on the calling thread. Design + remaining
+  phases: `SERVICE_WORKER.md`.
 
 ## Honest limits (labeled in UI/banner)
 
@@ -160,4 +168,6 @@ Rejected alternatives:
 2. JS depth as real pages demand it: block scoping/TDZ,
    generators, optional-call short-circuiting;
    re-evaluate Boa if the subset ceiling becomes the bottleneck.
-3. Service-worker wiring per `SERVICE_WORKER.md`.
+3. Worker-thread dispatch once the interpreter value model
+   is `Send` (payloads already cross as `Send` clone graphs);
+   push/periodic-sync only with a push service + permission UX.
