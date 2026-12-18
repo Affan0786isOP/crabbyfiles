@@ -873,8 +873,14 @@ app, the testing still owed before the app can be called done.
 ## Settings core LEAP 3 (2026-12-17, chief/leap3-settings-core)
 - [ ] End gate at integration: fmt, crabby-shell + crabby-agent
       tests (catalog 414 unchanged), workspace check once
-- [ ] Light/Dark/Glass screenshot trio: Settings search with core
-      page hits (bundle + backend status), dispatched ext row
+- [x] Light/Dark/Glass screenshot trio: Settings search with core
+      page hits (bundle + backend status) (2026-12-18, glint;
+      settings/core-search-{light,dark,glass}.png seeded
+      CRABBY_SETTINGS_QUERY=system via
+      tools/render-settings-screenshots.sh, six System-bundle
+      page hits with backend status, glass visually checked;
+      gallery 2102 -> 2105 exact)
+- [ ] Light/Dark/Glass screenshot trio: dispatched ext row
       confirmation copy, es bundle labels; gallery recount once
 - [ ] Real hardware: dispatched ext writes (bluetooth, night
       light, reduce motion, storage sense) apply via core
@@ -1014,8 +1020,13 @@ app, the testing still owed before the app can be called done.
       installer 139 tests, install-step shots refreshed
 - [ ] Real polkit daemon run in live session (helper
       invocation through an actual auth_admin prompt)
-- [ ] Helper real execution backend + security review;
-      `execute_real` stays refused until gates 3/5 pass
+- [x] Helper security review (2026-12-18, glint): validation
+      core, sandbox executor, GUI client and wizard bridge
+      reviewed; findings fixed with regression tests (see
+      docs/DISTRO_HELPER.md "Security review" — residual
+      TOCTOU/disk-identity items recorded there)
+- [ ] Helper real execution backend; `execute_real` stays
+      refused until gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
       dual-boot alongside shrink vs real Windows partition,
       Secure Boot story, driver/firmware verdicts on real
@@ -1027,9 +1038,26 @@ app, the testing still owed before the app can be called done.
       glint): `a11y.rs` per-step roles/labels/focus order/
       shortcuts/live-region announcements, `--a11y-tree`
       dump over demo and probed state; installer 148 tests
+- [x] Keyboard pass over installer wizard + first-boot GUI
+      (2026-12-18, glint): focus model synced from the
+      renderer's semantic hit registry (same ids/order/
+      disabled state), Tab/Shift+Tab wrap, arrows select in
+      radio groups, Enter/Space = click handler, refused
+      disks/blocked Execute/disabled footer/locked telemetry
+      skipped by Tab and explained on click, step-change
+      entry focus, teal focus ring Light/Dark/Glass,
+      label-only status announcements, secrets never echoed;
+      exact Tab order asserted per rendered step incl.
+      probed-shaped refused-disk state; installer 164 tests
+      after union with the a11y model, keyboard/partitions/
+      install/privacy trios refreshed, gallery 1997 exact,
+      offline
 - [ ] Rendered screen-reader pass (Orca/AT-SPI) over the
-      installer wizard on a live session; platform
-      accessibility bridge for the Crabby UI engine
+      installer wizard on a live session with probed
+      (non-demo) data states; platform accessibility bridge
+      for the Crabby UI engine (semantic metadata and the
+      a11y model exist, no AT-SPI/UIA tree is published and
+      no real screen reader has verified the wizard yet)
 
 ## Explorer Leap-5 group-by + multi-key sort (2026-12-18, chief)
 - [x] Core grouped_visible_order + grouped geometry
@@ -1373,29 +1401,39 @@ app, the testing still owed before the app can be called done.
       suite::packaged_desktop_files_match_registry
       (shell+search run: 599 + 99 tests, this 1 failure);
       fix the packaging registry drift and re-run
-- [ ] Complete-OS later settings models (env/scheduler/
+- [x] Complete-OS later settings models (env/scheduler/
       optimize/troubleshoot, 2026-12-18): rendered page
       Light/Dark/Glass for the four new core pages
       (system.advanced, apps.scheduler,
-      system.optimize-drives, update.troubleshooting);
-      backend wiring proof (env apply to new processes,
+      system.optimize-drives, update.troubleshooting) —
+      `screenshots/settings/applet-{advanced,scheduler,
+      optimize,troubleshooting}-{light,dark,glass}.png`
+      via tools/render-applet-screenshots.sh
+- [ ] Complete-OS later settings models backend wiring proof (env apply to new processes,
       scheduler host executor firing due tasks, trim/
       defrag via privileged helper on real SSD/HDD,
       troubleshooter probes + confirmed fix plans on a
       real host) — pure-model unit evidence only so far
-- [ ] Complete-OS later applet models round 2 (storage
+- [x] Complete-OS later applet models round 2 (storage
       spaces/policy/config editor/color/fonts/charmap,
       2026-12-18): rendered page Light/Dark/Glass for the
-      six new core pages; backend wiring proof (pool create
+      six new core pages —
+      `screenshots/settings/applet-{storage_spaces,policy,
+      config_editor,color,fonts,charmap}-{light,dark,glass}.png`
+- [ ] Complete-OS later applet models round 2 backend wiring proof (pool create
       via privileged helper, policy apply, config file write,
       ICC assignment to display backend, font install/enable,
       glyph rendering + clipboard copy) — pure-model unit
       evidence only so far
-- [ ] Complete-OS later applet models round 3 (remote/
+- [x] Complete-OS later applet models round 3 (remote/
       power plans/phone-modem/graphics diagnostic/family/
       explorer options/speech, 2026-12-18; applet map
       61/61): rendered page Light/Dark/Glass for the seven
-      new core pages; backend wiring proof (remote host
+      new core pages —
+      `screenshots/settings/applet-{remote,power_plans,
+      phone_modem,graphics_diag,family,explorer_options,
+      speech}-{light,dark,glass}.png`
+- [ ] Complete-OS later applet models round 3 backend wiring proof (remote host
       enable + auth, power-plan apply via privileged
       helper, modem enumeration, GPU/driver probing,
       family enforcement, explorer option consumption by
@@ -1408,9 +1446,56 @@ app, the testing still owed before the app can be called done.
       text keys so stored overrides keep applying) instead
       of the registry text dump; crabby-shell 696 lib + 7
       bin tests, registry test pins no text-dump fallback
-- [ ] Applet native rows: rendered Light/Dark/Glass pass
-      over the 17 applet pages with native rows; backend
-      wiring proof per module stays owed above
+- [x] Applet native rows: rendered Light/Dark/Glass pass
+      over the 17 applet pages with native rows
+      (2026-12-18, glint; 51 shots, all distinct, advanced
+      glass + remote light visually checked; gallery
+      2003 -> 2054 exact); backend wiring proof per
+      module stays owed above
+- [x] Core settings categories: rendered Light/Dark/Glass
+      pass over the 16 core categories (2026-12-18, glint;
+      48 shots via tools/render-settings-screenshots.sh, all
+      distinct, display-glass + network-light visually
+      checked; gallery 2054 -> 2102 exact). Duplicate
+      unchecked applet-rendered item from the #596 union
+      removed (checked item above is the record)
+- [x] Applet file backends round 1 (2026-12-18, glint):
+      `settings_applet_backends` guarded per-module state
+      files for the 16 text-form applet modules (graphics_diag
+      report-only), override merge + parser validation, row
+      overlay under overrides, honest applied/stored-only
+      suffixes; external syncs env -> environment.d, hidden
+      fonts -> fontconfig reject conf, scheduler -> systemd
+      user units (written, not enabled); color state-only
+      (colord not driven). crabby-shell 746 lib + 13 bin
+      tests (8 new incl. symlink/fifo victim-intact)
+- [x] Applet backends round 2 consumers (2026-12-18,
+      glint): `settings_applet_consumers` — config-editor
+      materializes non-protected tree to
+      `crabby/config-tree.txt` + `load_config_value` reader
+      (protected never served); power-plans active timeouts
+      synced to `crabby/power-plan.txt` +
+      `effective_timeouts_now` idle-watcher read side
+      (lid/button/processor not applied, said so);
+      explorer-options via `explorer_view_defaults` (toggles
+      + folder memory); charmap copy buffer to 0600
+      clipboard seam (system clipboard not driven); policy
+      via `policy_gate`/`agent_access_allowed` (computer
+      scope wins); family via `family_decision`
+      (bedtime/screen-time/category); troubleshooting
+      observe-only host probes + report file;
+      remote/speech/phone/storage/optimize explicitly
+      state-only in the apply status. Fixture tests incl.
+      symlink victim-intact
+- [ ] Applet backends live-session proof: environment.d at
+      login, fontconfig rejection in a real app, systemd
+      timer enable/fire, colord assignment, agent facade
+      consulting `policy_gate`, login/lock consulting
+      `family_decision` with real usage tracking, shell
+      file views consuming `explorer_view_defaults`, idle
+      watcher consuming `effective_timeouts_now`,
+      per-module rendered proof that backend state shows
+      in the page
 
 ## Compat guest-agent binary (2026-12-18, glint)
 - [x] `crabby-guest-agent` session loop vs fixture host over
@@ -1421,9 +1506,9 @@ app, the testing still owed before the app can be called done.
 - [ ] Live guest verification: agent inside a real QEMU guest
       over the virtio-serial chardev (windows/clipboard seams
       fed by a real enumerator/bridge), reconnect across VM
-      snapshot revert; native Wayland enumerator + native
-      clipboard replacing the remaining seams (X11 enumerator
-      landed, see below)
+      snapshot revert; native clipboard replacing the
+      remaining seam (X11 + Wayland enumerators landed, see
+      below)
 - [x] Native X11/EWMH enumerator (`x11_enum.rs` +
       `crabby-guest-agent feed --from x11 [--display DISPLAY]`,
       2026-12-18, glint): pure-std wire protocol over the
@@ -1433,6 +1518,18 @@ app, the testing still owed before the app can be called done.
       server tests (auth offered, title fallback, focus,
       skips, missing client list honest error); compat 227
       lib tests. No live guest X session verified
+- [x] Native Wayland enumerator (`wayland_enum.rs` +
+      `crabby-guest-agent feed --from wayland
+      [--display DISPLAY]`, 2026-12-18, glint): pure-std wire
+      protocol over the compositor socket, registry sync,
+      `zwlr_foreign_toplevel_manager_v1` bind (missing global
+      = honest error), title/app_id/state events, activated =
+      focused, minimized/untitled skipped, socket confined to
+      `$XDG_RUNTIME_DIR`, bounded timed reads; fixture
+      compositor tests (focus, skips, missing-manager error,
+      socket-resolution rules); guest sync `--feed wayland`
+      native cycle in test-packaging. No live guest Wayland
+      session verified
 - [x] Windows-feed producer (`window_feed.rs` +
       `crabby-guest-agent feed --from wmctrl|sway|hyprland`,
       2026-12-18, glint): fixture enumerator output for all
@@ -1458,9 +1555,32 @@ app, the testing still owed before the app can be called done.
       refusal with victim intact; format-aware apply-plan
       (PNG target for xclip/wl, xsel+PNG refuses, shell
       quoting); bounded regular-only intake read
+- [x] Native X11 clipboard (`x11_clipboard.rs` +
+      `crabby-guest-agent clipboard --from x11` /
+      `--apply x11`, 2026-12-18, glint): TARGETS negotiation
+      (PNG preferred, UTF8/text aliases, STRING Latin-1
+      conversion, TARGETS-refusal fallback), INCR
+      reassembly and INCR serving over 64 KiB, oversize
+      refused whole by bytes-after, serve window ending on
+      SelectionClear, sync loop native intake + background
+      serve with echo suppression; fixture X server +
+      fake-agent cycles
+- [x] Native Wayland clipboard (`wayland_clipboard.rs` +
+      `crabby-guest-agent clipboard --from wayland` /
+      `--apply wayland`, 2026-12-18, glint): data-control
+      client (ext preferred, zwlr fallback, neither =
+      honest error), mime negotiation (PNG preferred, then
+      UTF-8 text), SCM_RIGHTS pipe transfer bounded by the
+      seam cap, serve window ending on cancelled with
+      unknown-mime refusal, sync loop native intake +
+      background serve with echo suppression; fixture
+      compositor + fake-agent cycles
 - [ ] Clipboard bridge against real `xclip`/`xsel`/
-      `wl-clipboard` inside a guest (fixture bytes only so
-      far); sync loop above is fixture-proven only
+      `wl-clipboard`, native X11 clipboard against a live
+      guest X session, and native Wayland clipboard
+      against a live guest Wayland session (fixture
+      evidence only so far); sync loop above is
+      fixture-proven only
 - [x] Drag-drop seam (`drag_drop.rs` + daemon
       `--drag-drop-dir` + `crabby-guest-agent drag-drop
       --offer/--clear/--show-inbox`, 2026-12-18, glint):

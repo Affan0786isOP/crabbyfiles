@@ -3877,6 +3877,8 @@ fn main() {
         || args.restore_plan.is_some()
         || args.drill_plan.is_some()
         || args.drill_record.is_some()
+        || args.repair_plan.is_some()
+        || args.repair_execute.is_some()
     {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
@@ -4030,6 +4032,61 @@ fn main() {
                 limit: args.timeline_limit.unwrap_or(20),
             }) {
                 println!("{line}");
+            }
+            return;
+        }
+        if args.repair_plan.is_some() || args.repair_execute.is_some() {
+            // Leap-16 repair CLI: plan (read-only) or execute
+            // (lock-held fresh-plan intersection + post-verify).
+            let spec = args
+                .repair_plan
+                .as_ref()
+                .or(args.repair_execute.as_ref())
+                .unwrap();
+            let Some((job_id, snapshot_id)) = spec.split_once(':') else {
+                eprintln!("crabby-backup: repair needs <job-id>:<snapshot-id>");
+                std::process::exit(2);
+            };
+            let jobs = match load_jobs_file(path) {
+                Ok(jobs) => jobs,
+                Err(e) => fail(e),
+            };
+            let Some(job) = jobs.iter().find(|j| j.id == job_id) else {
+                eprintln!(
+                    "crabby-backup: no job with id {job_id:?} in {}",
+                    path.display()
+                );
+                std::process::exit(2);
+            };
+            let plan = match crabby_backup::integrity::plan_repair(job, snapshot_id) {
+                Ok(plan) => plan,
+                Err(e) => fail(e),
+            };
+            println!("repair plan: {}", plan.summary());
+            for action in &plan.actions {
+                println!(
+                    "  repairable: {} ({} bytes, donor snapshot {})",
+                    action.rel_path, action.size, action.donor_snapshot_id
+                );
+            }
+            for rel in &plan.unrecoverable {
+                println!("  unrecoverable: {rel}");
+            }
+            if args.repair_plan.is_some() {
+                println!("plan only: nothing was copied, recreated or deleted");
+                if !plan.is_fully_repairable() {
+                    std::process::exit(1);
+                }
+                return;
+            }
+            match crabby_backup::integrity::execute_repair(job, &plan) {
+                Ok(report) => {
+                    println!("repair: {}", report.summary());
+                    if !report.is_fully_repaired() {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => fail(e),
             }
             return;
         }

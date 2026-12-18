@@ -136,6 +136,13 @@ pub fn sidecar_candidates(track_path: &Path) -> Vec<PathBuf> {
 /// that blocks playback).
 pub fn load_sidecar(track_path: &Path) -> Option<Lyrics> {
     for cand in sidecar_candidates(track_path) {
+        // Same planted-symlink refusal as subtitle/cover
+        // sidecars: lyrics must be a regular file beside
+        // the track.
+        match std::fs::symlink_metadata(&cand) {
+            Ok(m) if m.file_type().is_file() => {}
+            _ => continue,
+        }
         if let Ok(text) =
             crate::bounded::read_text_capped(&cand, crate::bounded::MAX_SUBTITLE_FILE_BYTES)
         {

@@ -1,15 +1,70 @@
 # Crabby Browser service workers design
 
-Status: **design + pure model implemented** (`src/service_worker.rs`:
-registration validation, lifecycle state machine, longest-scope
-controller matching, fetch-interception decision, Cache Storage
-entry model, all unit-tested). **Nothing is wired yet**:
-`navigator.serviceWorker` does not exist in the JS subset, no
-worker script is fetched or run, and no fetch is intercepted.
-Pages feature-detect (`'serviceWorker' in navigator`) and degrade
-honestly, which is the correct behavior until the wiring below
-lands as coherent slices. This document is that wiring plan, so
-the model does not drift into a fake.
+Status: **wired (Leap-17), clients/messaging/sync/preload
+(Leap-18)** -- phases 1-4 of the plan below landed: `navigator.serviceWorker`
+(register/getRegistration(s)/ready/controller) in secure
+contexts, script fetch with interception bypass + JS
+content-type/scope/`Service-Worker-Allowed` validation,
+install/activate lifecycle (`waitUntil`, `skipWaiting`,
+waiting updates), a worker realm with no DOM
+(`self`/`registration`/`clients.claim`/`importScripts`/
+`caches`/`fetch`; `document`/`window`/storage absent), Cache
+Storage in page + worker realms (open/has/delete/keys/match,
+add/addAll-atomic/put/match/matchAll/delete/keys, quota),
+fetch interception at the engine `fetch_kind` choke point for
+controlled navigations/subresources/JS `fetch()`
+(respondWith re-enters content-type gating; fallthrough on no
+respondWith; rejected respondWith is a network error; worker
+responses never set cookies or enter the HTTP cache),
+persistence under the profile (`service-workers.txt`, atomic,
+owner-only), and clear-data/clear-on-exit removal. The
+sections below are the original design, kept for the
+remaining phases.
+
+Leap-18 landed: live client registry (`clients.matchAll`
+with `includeUncontrolled`/`type`, `clients.get`, `claim()`
+queueing `controllerchange`, `WindowClient`
+id/url/type/frameType/focused/visibilityState/focus;
+`client.navigate`/`clients.openWindow` reject
+NotSupportedError, labeled), `postMessage` both ways
+(page -> worker `message` event with `data`/`origin`/
+`source`/`ports: []`, worker -> client over a bounded
+per-client mailbox delivered at page synchronous checkpoints
+-- register/postMessage/`startMessages` return -- with a
+JSON-shaped structured-clone subset and DataCloneError
+otherwise), `updatefound` queueing, background sync
+(`registration.sync.register/getTags`, tags persisted and
+de-duplicated, `sync` event dispatched on the next online
+opportunity in this synchronous subset -- register call,
+activation, controlled fetch -- removed only on fulfilled
+waitUntil), navigation preload
+(`registration.navigationPreload.enable/disable/
+setHeaderValue/getState`, persisted; preload fetch runs
+before dispatch with the
+`Service-Worker-Navigation-Preload` header, resolves
+`preloadResponse`, and serves the navigation when the
+worker does not respondWith), a retained worker realm per
+scope on the dispatching thread (top-level state and
+listeners survive between events; killable on script
+update/unregister/clear-data/bounded-cache eviction, per
+spec), agent-facade registration listing behind the history
+grant plus a confirmed unregister verb, and the `--page sw`
+screenshot fixture (seeded offline worker, labeled).
+
+Still not done, labeled: synchronous dispatch on the
+calling (navigation) thread -- a worker thread needs a
+`Send` JS value model first (today's interpreter values are
+`Rc`-based) and an async engine fetch; no push service,
+periodic sync, or notifications (`PushManager`,
+`registration.pushManager`, `registration.periodicSync`
+are absent, pages feature-detect); no MessageChannel ports
+(`ports` is always `[]`); worker `statechange` listeners
+are accepted but not fired; `updateViaCache` bypasses the
+HTTP cache for the main script and imports alike;
+register() settles after install/activate in the
+synchronous subset; one page document per thread is the
+client model (the shell may report more clients through
+`service_worker::sw_client_open` directly).
 
 ## Why this is a big slice, in dependency order
 
@@ -150,19 +205,23 @@ is worse than no worker (sites then assume offline support).
 
 ## Phased wiring plan
 
-1. **Registry persistence + register()** (no fetch events):
+1. **Registry persistence + register()** -- DONE (Leap-17,
+   with fetch events in the same bundle):
    page can register, install/activate run, `ready`/`controller`
    resolve, update/waiting lifecycle observable. Page note says
    fetch interception is not wired yet.
-2. **Cache Storage** in worker scope + `caches` in page scope
-   (spec allows both), quota + clear-data integration.
-3. **Fetch interception** in `fetch_kind` for navigations and
-   subresources, `respondWith` fallthrough, navigation preload
-   after that.
-4. **Clients/messaging**: `clients.claim/matchAll`, `postMessage`
-   both ways, `controllerchange`.
-5. Later, with permission UX: push, background sync, periodic
-   sync. Not before.
+2. **Cache Storage** -- DONE (Leap-17): worker + page scope,
+   quota + clear-data integration.
+3. **Fetch interception** -- DONE (Leap-17) in `fetch_kind`
+   for navigations, subresources and JS fetch, with
+   `respondWith` fallthrough; navigation preload still owed.
+4. **Clients/messaging**: DONE (Leap-18) -- live registry,
+   `clients.claim/matchAll/get`, `postMessage` both ways,
+   `controllerchange`/`updatefound`, background sync tags,
+   navigation preload, retained killable realm.
+5. Later, with permission UX and a push service: push,
+   periodic sync, notifications. Not before; the APIs stay
+   absent until then.
 
 ## Test plan for the wiring slices
 
@@ -175,6 +234,8 @@ is worse than no worker (sites then assume offline support).
   intercept `/other/`); insecure/cross-origin registration
   rejects with the modeled errors; clear-data removes
   registrations + caches.
-- Screenshot fixture (`--page sw`) only once phase 3 lands,
-  showing the offline-served page labeled as such. Until then
-  no fixture may imply worker support.
+- Screenshot fixture (`--page sw`, Leap-18): seeded offline
+  worker on a fixture origin, rows computed by the page
+  script from the real registration/controller/cache/fetch
+  interception, labeled as a fixture. Gallery trio remains
+  a shared-lane step.

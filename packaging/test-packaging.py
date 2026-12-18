@@ -1468,23 +1468,34 @@ def test_guest_agent(tmp):
     bindir = tmp / "guest-bin"
     bindir.mkdir()
     fake_agent = bindir / "crabby-guest-agent"
+    clip_state = tmp / "fake-clipboard"
     fake_agent.write_text(
         "#!/usr/bin/env python3\n"
-        "import pathlib, shutil, sys\n"
+        "import os, pathlib, sys, time\n"
         "args = sys.argv[1:]\n"
         "def val(flag):\n"
         "    return args[args.index(flag) + 1] if flag in args else None\n"
+        "clip = pathlib.Path(os.environ['CRABBY_FAKE_CLIPBOARD'])\n"
         "if '--apply' in args:\n"
         "    seam = pathlib.Path(val('--seam'))\n"
-        "    sys.exit(0 if seam.is_file() and seam.stat().st_size else 1)\n"
+        "    if not (seam.is_file() and seam.stat().st_size):\n"
+        "        sys.exit(1)\n"
+        "    if val('--apply') in ('x11', 'wayland') and '--execute' in args:\n"
+        "        clip.write_bytes(seam.read_bytes())\n"
+        "        with open(str(clip) + '.applies', 'a') as fh:\n"
+        "            fh.write('apply\\n')\n"
+        "        time.sleep(float(os.environ.get('CRABBY_FAKE_SERVE_SLEEP', '2')))\n"
+        "    sys.exit(0)\n"
         "src, out = val('--input'), val('--out')\n"
-        "if val('--from') == 'x11':\n"
-        "    pathlib.Path(out).write_text('513\\tNative X11\\tfocused\\n')\n"
+        "if args and args[0] == 'clipboard' and val('--from') in ('x11', 'wayland'):\n"
+        "    pathlib.Path(out).write_bytes(clip.read_bytes())\n"
+        "    sys.exit(0)\n"
+        "if val('--from') in ('x11', 'wayland'):\n"
+        "    pathlib.Path(out).write_text('513\\tNative ' + val('--from') + '\\tfocused\\n')\n"
         "    sys.exit(0)\n"
         "data = pathlib.Path(src).read_bytes() if src else sys.stdin.buffer.read()\n"
         "pathlib.Path(out).write_bytes(data)\n")
     fake_agent.chmod(0o755)
-    clip_state = tmp / "fake-clipboard"
     clip_state.write_text("guest hello")
     fake_xclip = bindir / "xclip"
     fake_xclip.write_text(
@@ -1503,6 +1514,7 @@ def test_guest_agent(tmp):
     script = ROOT / "packaging/guest-agent/crabby-guest-sync.sh"
     state = tmp / "guest-state"
     env = dict(os.environ)
+    env["CRABBY_FAKE_CLIPBOARD"] = str(clip_state)
     env["CRABBY_GUEST_XCLIP_BIN"] = str(fake_xclip)
     env["CRABBY_GUEST_WMCTRL_BIN"] = str(fake_wmctrl)
     base = [str(script), "--once", "--state-dir", str(state),
@@ -1550,11 +1562,93 @@ def test_guest_agent(tmp):
                 "--agent-bin", str(fake_agent)], env=env)
     check(proc.returncode == 0
           and (state / "windows.feed").read_text()
-          == "513\tNative X11\tfocused\n",
+          == "513\tNative x11\tfocused\n",
           f"guest sync x11 feed writes native feed rc{proc.returncode} "
           f"({proc.stderr.strip()})")
+    # Native Wayland feed: same native path as x11.
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(state), "--feed", "wayland",
+                "--clipboard", "none",
+                "--agent-bin", str(fake_agent)], env=env)
+    check(proc.returncode == 0
+          and (state / "windows.feed").read_text()
+          == "513\tNative wayland\tfocused\n",
+          f"guest sync wayland feed writes native feed rc{proc.returncode} "
+          f"({proc.stderr.strip()})")
+    # Native X11 clipboard: intake reads the selection via
+    # the agent; host seam is served by a background agent
+    # process and its echo is suppressed.
+    clip_state.write_text("native guest")
+    xstate = tmp / "guest-state-x11"
+    xbase = [str(script), "--once", "--state-dir", str(xstate),
+             "--feed", "none", "--clipboard", "x11",
+             "--agent-bin", str(fake_agent)]
+    proc = run([*xbase, "--execute"], env=env)
+    xseam = xstate / "clipboard.seam"
+    check(proc.returncode == 0 and xseam.read_text() == "native guest",
+          f"guest sync x11 clipboard intakes native selection "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    xseam.write_text("native host")
+    proc = run([*xbase, "--execute"], env=env)
+    check(proc.returncode == 0 and clip_state.read_text() == "native host"
+          and xseam.read_text() == "native host",
+          f"guest sync x11 clipboard serves host seam without echo "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    # Native Wayland clipboard: same native path as x11
+    # (data-control intake; host seam served in background).
+    clip_state.write_text("wayland guest")
+    wstate = tmp / "guest-state-wayland"
+    wbase = [str(script), "--once", "--state-dir", str(wstate),
+             "--feed", "none", "--clipboard", "wayland",
+             "--agent-bin", str(fake_agent)]
+    proc = run([*wbase, "--execute"], env=env)
+    wseam = wstate / "clipboard.seam"
+    check(proc.returncode == 0 and wseam.read_text() == "wayland guest",
+          f"guest sync wayland clipboard intakes native selection "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    wseam.write_text("wayland host")
+    proc = run([*wbase, "--execute"], env=env)
+    check(proc.returncode == 0 and clip_state.read_text() == "wayland host"
+          and wseam.read_text() == "wayland host",
+          f"guest sync wayland clipboard serves host seam without echo "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    # Serve liveness (loop mode): the fake serve process
+    # dies ~0.3s after each apply; the loop must notice and
+    # re-apply the unchanged seam instead of silently
+    # leaving the host bytes unserved.
+    import time as time_mod
+    lstate = tmp / "guest-state-liveness"
+    lstate.mkdir()
+    (lstate / "clipboard.seam").write_text("liveness host")
+    clip_state.write_text("stale guest")
+    applies = pathlib.Path(str(clip_state) + ".applies")
+    applies.write_text("")
+    lenv = dict(env)
+    lenv["CRABBY_FAKE_SERVE_SLEEP"] = "0.3"
+    loop = subprocess.Popen(
+        [str(script), "--loop", "--execute",
+         "--interval-ms", "100",
+         "--state-dir", str(lstate), "--feed", "none",
+         "--clipboard", "x11",
+         "--agent-bin", str(fake_agent)],
+        env=lenv, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL)
+    try:
+        deadline = time_mod.time() + 10
+        while time_mod.time() < deadline:
+            if applies.read_text().count("apply") >= 2:
+                break
+            time_mod.sleep(0.1)
+    finally:
+        loop.terminate()
+        loop.wait(timeout=10)
+    check(applies.read_text().count("apply") >= 2
+          and clip_state.read_text() == "liveness host"
+          and (lstate / "clipboard.seam").read_text() == "liveness host",
+          "guest sync loop re-applies seam after serve death")
     for bad in (["--bogus"], ["--once", "--once"],
-                ["--interval-ms", "5"], ["--feed", "bogus"]):
+                ["--interval-ms", "5"], ["--feed", "bogus"],
+                ["--clipboard", "bogus"]):
         proc = run([str(script), *bad], env=env)
         check(proc.returncode == 2,
               f"guest sync {bad} refused rc2 (got {proc.returncode})")
@@ -2335,6 +2429,8 @@ def test_render_tools_strict(tmp):
         ["python3", "tools/render-compat-screenshots.py", "--bogus"],
         ["sh", "tools/render-density-screenshots.sh", "--bogus"],
         ["sh", "tools/render-os-screenshots.sh", "--bogus"],
+        ["sh", "tools/render-applet-screenshots.sh", "--bogus"],
+        ["sh", "tools/render-settings-screenshots.sh", "--bogus"],
         ["bash", "tools/render-scale-screenshots.sh", "--bogus"],
         ["bash", "tools/render-suite-screenshots.sh", "--bogus"],
         ["bash", "tools/render-suite-screenshots.sh", "nosuchapp"],
@@ -2357,6 +2453,10 @@ def test_render_tools_strict(tmp):
          "screenshots/density/light", "compact-desktop.png"),
         ("tools/render-os-screenshots.sh", "sh", [],
          "docs/screenshot-os-desktop-light.png", None),
+        ("tools/render-applet-screenshots.sh", "sh", [],
+         "screenshots/settings", "applet-advanced-light.png"),
+        ("tools/render-settings-screenshots.sh", "sh", [],
+         "screenshots/settings", "core-display-light.png"),
         ("tools/render-scale-screenshots.sh", "bash", [],
          "screenshots/apps/notes", "notes-scale100-light.png"),
         ("tools/render-compat-screenshots.py", sys.executable, [],

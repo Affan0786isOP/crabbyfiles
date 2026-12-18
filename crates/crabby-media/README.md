@@ -132,6 +132,33 @@ missing synthesis stage.
   video 4 GiB, subtitle sidecar 16 MiB) with honest
   too-large errors — refusals, not streaming decode
   (WAV streams in-file).
+- **Leap-5 release-readiness**: deterministic
+  truncation/mutation sweeps over the MP4/Matroska/Ogg/
+  ADTS-AAC/H.264/subtitle/text parser entry points
+  (`src/hostile_tests.rs`; found and fixed an ASS
+  char-boundary panic). State parsing is strict for known
+  records (malformed known line fails the load, so saving
+  stays disabled and the original is kept) while unknown
+  future-build lines — including unknown `setting` keys —
+  are preserved verbatim across load/save; the GUI also
+  carries loaded bookmarks through saves. Library scan
+  never follows symlinks inside a tree (counted in the
+  report; an explicitly named root may be a symlink),
+  enforces file/entry caps inside flooded directories,
+  and dedupes overlapping roots lexically. Folder cover,
+  subtitle, and lyrics sidecars refuse planted symlinks;
+  cover bytes must sniff as a real image (claimed
+  mime/extension is not trusted). Smart-playlist text
+  persistence is capped (rules/limit/size, finite numbers,
+  no record injection via names). Agent facade: audit log
+  capped + sanitized, validation failures audited,
+  `search_page`/`queue_page` report total counts so page
+  truncation is never silent, queue/enqueue/play-window
+  capped. Not done: coverage-guided corpus fuzzing (the
+  sweep is deterministic regression, not a fuzzer),
+  streaming decode for over-cap media, WASAPI/CoreAudio,
+  screen-reader proof, native-speaker i18n review. No UI
+  change in this bundle, so no new screenshots.
 - **Demo catalog**: with no folder arguments the UI shows
   built-in demo data, labeled "Demo data" in the title bar,
   on a stub output that produces no audio.
@@ -155,6 +182,7 @@ default read-only search/player state with no filesystem paths
 in track views; play/queue control; confirmation for
 clear-queue/clear-playlist/remove-from-library (catalog-only,
 media files are never deleted); scanning new roots needs a
-separate `can_scan` grant. Every control attempt is audited.
+separate `can_scan` grant. Every control attempt is audited
+(capped, sanitized; dropped count reported).
 It is a library facade, not a network endpoint/MCP server,
 until a suite agent bus with caller authentication exists.

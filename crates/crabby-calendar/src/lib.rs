@@ -45,9 +45,11 @@ pub mod i18n;
 pub mod ics;
 pub mod itip;
 pub use itip::{
-    accept_counter, apply_itip, build_add, build_cancel, build_counter, build_decline_counter,
-    build_imip_body, build_publish, build_refresh, build_request, extract_imip, extract_method,
-    imip_subject, parse_itip, ItipAction, ItipMessage, ItipMethod, ItipOutcome,
+    accept_counter, apply_itip, apply_proposal, build_add, build_cancel, build_cancel_document,
+    build_counter, build_decline_counter, build_imip_body, build_publish, build_refresh,
+    build_refresh_request, build_request, event_changes, extract_imip, extract_method,
+    imip_subject, parse_itip, plan_itip, ItipAction, ItipMessage, ItipMethod, ItipOutcome,
+    ItipProposal, ProposalKind as ItipProposalKind, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
 };
 pub mod journal;
 pub use journal::{
@@ -56,6 +58,14 @@ pub use journal::{
 };
 pub mod model;
 pub mod persist;
+pub mod presence;
+pub use presence::{
+    audit_focus, countdown_label, day_brief, focus_blocks_between, next_focus_block, next_up,
+    ooo_conflicts, parse_presence, plan_invite_during_ooo, serialize_presence, DayBrief,
+    FocusAudit, FocusBlock, FocusIntrusion, FocusWindow, InviteDecision, InvitePlan,
+    LocationCounts, LocationSchedule, OooDeclinePolicy, OutOfOffice, PresenceProfile,
+    WorkingLocation, MAX_FOCUS_WINDOWS, MAX_LOCATION_OVERRIDES, MAX_OOO_BLOCKS,
+};
 pub mod reminders;
 pub mod scheduling;
 pub use scheduling::{

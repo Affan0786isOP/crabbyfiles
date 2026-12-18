@@ -1299,6 +1299,13 @@ impl CountdownTimer {
 /// Rejects empty, negative, unknown units and overflow beyond
 /// 7 days, naming the problem instead of guessing.
 pub fn parse_duration(text: &str) -> Result<i64, String> {
+    // Bound hostile input before allocating a lowercased copy
+    // or echoing it back in an error (the sibling
+    // `planner::parse_time_expression` already caps at 200
+    // chars; this parser previously accepted unbounded text).
+    if text.chars().count() > 200 || text.chars().any(|c| c.is_control()) {
+        return Err("duration too long or contains control characters".into());
+    }
     let t = text.trim().to_ascii_lowercase();
     if t.is_empty() {
         return Err("enter a duration like 5m or 1:30".into());
@@ -2480,6 +2487,9 @@ mod tests {
         assert!(parse_duration("5x").is_err());
         assert!(parse_duration("1:99").is_err());
         assert!(parse_duration("30d").is_err());
+        // Hostile input is capped before allocation/echo.
+        assert!(parse_duration(&"1m".repeat(500)).is_err());
+        assert!(parse_duration("5m\u{7}").is_err());
     }
 
     #[test]

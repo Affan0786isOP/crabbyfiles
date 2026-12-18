@@ -12,23 +12,29 @@
 //! confirmation-gated by the shell, and confirmed writes persist
 //! as `ext.<module>.<row-id>` overrides in the shared settings
 //! file via the merge-save in [`crate::settings`], never by
-//! truncating it. Modules with a native `rows()` use it; modules
-//! without one render their serialized model defaults; the
-//! Control Panel applet catalogue renders as deep-link rows.
+//! truncating it. Dispatched rows share the core backend; the
+//! 16 text-form Control Panel applet modules sync into guarded
+//! backend state files (plus environment.d / fontconfig /
+//! systemd user units where a real consumer exists) via
+//! [`crate::settings_applet_backends`], with applied-vs-stored
+//! status reported per write. Modules with a native `rows()`
+//! use it; modules without one render their serialized model
+//! defaults; the Control Panel applet catalogue renders as
+//! deep-link rows.
 
 use foundation::{Config, ConfigValue};
 
 use crate::settings::{self, Action, Category, Confirmation, Row, RowKind};
 use crate::{
-    settings_accessibility, settings_accounts, settings_apps, settings_charmap, settings_color,
-    settings_config_editor, settings_control_applets, settings_devices, settings_display,
-    settings_env, settings_explorer_options, settings_family, settings_fonts, settings_gaming,
-    settings_graphics_diag, settings_input, settings_multitasking, settings_network,
-    settings_notifications, settings_optimize, settings_personalization, settings_phone_modem,
-    settings_policy, settings_power, settings_power_plans, settings_privacy_security,
-    settings_remote, settings_scheduler, settings_search, settings_sound, settings_speech,
-    settings_storage, settings_storage_spaces, settings_system_update, settings_time_language,
-    settings_troubleshoot,
+    settings_accessibility, settings_accounts, settings_applet_backends, settings_apps,
+    settings_charmap, settings_color, settings_config_editor, settings_control_applets,
+    settings_devices, settings_display, settings_env, settings_explorer_options, settings_family,
+    settings_fonts, settings_gaming, settings_graphics_diag, settings_input, settings_multitasking,
+    settings_network, settings_notifications, settings_optimize, settings_personalization,
+    settings_phone_modem, settings_policy, settings_power, settings_power_plans,
+    settings_privacy_security, settings_remote, settings_scheduler, settings_search,
+    settings_sound, settings_speech, settings_storage, settings_storage_spaces,
+    settings_system_update, settings_time_language, settings_troubleshoot,
 };
 
 /// One registered extension page.
@@ -323,17 +329,27 @@ fn apply_override(cfg: &Config, r: &mut Row) {
     let Some(v) = cfg.get_string(&override_key(&r.id)) else {
         return;
     };
+    apply_value(r, v, "stored override");
+}
+
+/// Apply one stored/backend scalar value to a row, strict by
+/// kind: a value that does not match the row kind is ignored
+/// (model default shows), never coerced. Backend state stores
+/// booleans as true/false where overrides store on/off; both
+/// spellings are accepted for toggles here because both sources
+/// are Crabby-written, and the desc suffix says which one won.
+fn apply_value(r: &mut Row, v: &str, source: &str) {
     // Strict: a hand-edited/corrupt override that does not match
     // the row kind is ignored (model default shows), never
     // coerced — "yes"/"1"/"150%" must not silently flip a toggle
     // or peg a stepper.
     let applied = match &mut r.kind {
         RowKind::Toggle { on, .. } => match v {
-            "on" => {
+            "on" | "true" => {
                 *on = true;
                 true
             }
-            "off" => {
+            "off" | "false" => {
                 *on = false;
                 true
             }
@@ -361,8 +377,8 @@ fn apply_override(cfg: &Config, r: &mut Row) {
     if !applied {
         return;
     }
-    if !r.desc.contains("stored override") {
-        r.desc = format!("{} (stored override)", r.desc);
+    if !r.desc.contains(source) {
+        r.desc = format!("{} ({source})", r.desc);
     }
 }
 
@@ -387,10 +403,27 @@ pub fn module_rows_with_snapshot(page: &Page, cfg: &Config, snap: &settings::Sna
     // Dedupe by id (some modules repeat ids across sections).
     let mut seen = std::collections::BTreeSet::new();
     rows.retain(|r| seen.insert(r.id.clone()));
+    // Applet backend state overlays under confirmed overrides:
+    // the panel shows what the backend file actually holds, and
+    // an override that has not synced yet still wins.
+    let backend_scalars = if settings_applet_backends::has_backend(page.module) {
+        settings_applet_backends::state_scalars(
+            &settings_applet_backends::default_roots(),
+            page.module,
+        )
+    } else {
+        Vec::new()
+    };
     for r in &mut rows {
         if core_dispatch_target(&r.id).is_some() {
             apply_core_overlay(cfg, snap, r);
         } else {
+            let native =
+                r.id.strip_prefix(&format!("ext.{}.", page.module))
+                    .unwrap_or(&r.id);
+            if let Some((_, v)) = backend_scalars.iter().find(|(k, _)| k == native) {
+                apply_value(r, v, "backend state");
+            }
             apply_override(cfg, r);
         }
     }
@@ -1445,6 +1478,27 @@ pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
             ),
             "Apply",
         ),
+        None if applet_module_of(&row.id)
+            .map(settings_applet_backends::has_backend)
+            .unwrap_or(false) =>
+        {
+            (
+                format!(
+                    "This stores the preference locally ({}) and applies it to the applet backend state file{}.",
+                    row.id,
+                    match applet_module_of(&row.id) {
+                        Some("advanced") =>
+                            ", syncing user-scope variables to environment.d for the next login",
+                        Some("fonts") =>
+                            ", syncing hidden families to a fontconfig reject conf",
+                        Some("scheduler") =>
+                            ", writing systemd user timer/service units (not enabled or run)",
+                        _ => "",
+                    }
+                ),
+                "Apply",
+            )
+        }
         None => (
             format!(
                 "This stores the preference locally ({}). No system backend applies it yet, and nothing else changes.",
@@ -1459,6 +1513,11 @@ pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
         confirm_label: confirm_label.into(),
         danger: matches!(&row.kind, RowKind::Button { danger: true, .. }),
     }
+}
+
+/// Module slug of an extension row id (`ext.<module>.<native>`).
+fn applet_module_of(id: &str) -> Option<&str> {
+    id.strip_prefix("ext.")?.split_once('.').map(|(m, _)| m)
 }
 
 fn capitalize(s: &str) -> String {
@@ -1521,6 +1580,35 @@ pub fn apply_write(
     owned.set(&override_key(&row.id), ConfigValue::String(value.clone()));
     settings::write_config_merged(&owned).map_err(|e| e.to_string())?;
     let _ = crate::settings_bundle::record_history(&row.id, &value);
+    // Applet modules with a file backend: sync the module's
+    // full override set into its backend state (and external
+    // consumers where they exist). A sync failure never undoes
+    // the stored override; it is reported honestly instead.
+    if let Some(module) = applet_module_of(&row.id) {
+        if settings_applet_backends::has_backend(module) {
+            let cfg = settings::load_config_file();
+            let prefix = format!("ext.{module}.");
+            let overrides: Vec<(String, String)> = cfg
+                .keys()
+                .into_iter()
+                .filter_map(|k| {
+                    let native = k.strip_prefix(&prefix)?;
+                    cfg.get_string(k)
+                        .map(|v| (native.to_string(), v.to_string()))
+                })
+                .collect();
+            return Ok(
+                match settings_applet_backends::sync_module(
+                    &settings_applet_backends::default_roots(),
+                    module,
+                    &overrides,
+                ) {
+                    Ok(report) => format!("{} stored as {value}; {}", row.label, report.suffix()),
+                    Err(e) => format!("{} stored as {value} (backend sync failed: {e})", row.label),
+                },
+            );
+        }
+    }
     Ok(format!(
         "{} stored as {value} (no backend applies it yet)",
         row.label

@@ -24,8 +24,18 @@
 //! DOM hooks (`getElementById`, `querySelector(All)`,
 //! `textContent`/`innerHTML`, attributes, `classList`, `style`,
 //! `createElement`/`appendChild`, `document.title`/`write`,
-//! `addEventListener` with `DOMContentLoaded`/`load` fired).
-//! Scripts (inline and external `src=`) run in document order
+//! `addEventListener` with `DOMContentLoaded`/`load` fired),
+//! and service workers in secure contexts
+//! (`navigator.serviceWorker.register`, worker realm with no
+//! DOM, install/activate/fetch/message/sync events, Cache
+//! Storage via `caches`, live `clients.matchAll/get/claim`,
+//! `postMessage` both ways, navigation preload, fetch
+//! interception at the engine choke point; synchronous
+//! dispatch on the calling thread, worker realm retained per
+//! scope but killable -- see SERVICE_WORKER.md). Push and
+//! periodic sync are absent (no push service), so pages
+//! feature-detect and degrade honestly. Scripts (inline and external `src=`)
+//! run in document order
 //! against the parsed DOM; one script failing does not stop the
 //! next, matching browser behavior.
 //!
@@ -73,9 +83,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::engine::{
-    collapse_ws, document_cookie, escape_html, fetch_api, fetch_subresource_from, parse_html,
-    resolve_url, set_document_cookie, Document, Element, HttpRequest, Node, RedirectMode, Selector,
+    collapse_ws, document_cookie, escape_html, fetch_api, fetch_subresource_from,
+    fetch_worker_script, parse_html, resolve_url, set_document_cookie, set_fetch_interceptor,
+    status_text_for, Document, Element, HttpRequest, InterceptedResponse, Node, RedirectMode,
+    Selector,
 };
+use crate::service_worker as sw;
 
 /// Hard execution bounds (labeled limit, see module docs).
 pub const MAX_STEPS: u64 = 5_000_000;
@@ -735,6 +748,9 @@ impl Env {
         } else {
             vars.push((name.to_string(), value));
         }
+    }
+    fn remove(&self, name: &str) {
+        self.vars.borrow_mut().retain(|(k, _)| k != name);
     }
     /// Assign to the nearest scope that has the name, else create
     /// a global (sloppy-mode semantics, labeled subset choice).
@@ -3093,6 +3109,128 @@ impl PageRuntime {
     }
 }
 
+/// Retained service-worker realm (Leap-18): globals and
+/// listeners survive between events on the dispatching
+/// thread, so top-level worker state persists. Killable per
+/// spec: script update, unregister, clear-data, or eviction
+/// from the bounded retained cache drops it and the next
+/// event re-evaluates the script in a fresh realm.
+struct WorkerRuntime {
+    globals: EnvRef,
+    listeners: Vec<Listener>,
+    detached: Vec<Element>,
+    modules: HashMap<String, Value>,
+    session_storage: Rc<RefCell<std::collections::BTreeMap<String, String>>>,
+    rng_state: u64,
+    script_hash: u64,
+}
+
+/// Retained-realm cache bound (killable-worker contract: the
+/// oldest realm is evicted, losing top-level state, exactly
+/// as a real browser may kill an idle worker).
+const MAX_RETAINED_WORKER_REALMS: usize = 16;
+/// Nested worker-event dispatch bound (message ping-pong).
+const MAX_SW_DISPATCH_DEPTH: usize = 8;
+
+thread_local! {
+    static RETAINED_WORKERS: RefCell<Vec<(String, WorkerRuntime)>> =
+        const { RefCell::new(Vec::new()) };
+    /// This thread's current page document as a service-worker
+    /// client: (client id, url). One document per thread is
+    /// the synchronous-subset model (the shell may also report
+    /// clients through `crate::service_worker` directly);
+    /// navigating the thread's document navigates the client.
+    static PAGE_CLIENT: RefCell<Option<(String, String)>> =
+        const { RefCell::new(None) };
+}
+
+/// Drop a scope's retained worker realm (unregister, update,
+/// clear-data). Next dispatch re-evaluates the script.
+pub(crate) fn sw_drop_worker_realm(scope: &str) {
+    RETAINED_WORKERS.with(|retained| {
+        retained.borrow_mut().retain(|(s, _)| s != scope);
+    });
+}
+
+/// Drop every retained worker realm (clear-data).
+pub(crate) fn sw_drop_all_worker_realms() {
+    RETAINED_WORKERS.with(|retained| retained.borrow_mut().clear());
+}
+
+/// Retained worker realms on this thread (agent/settings
+/// counts; labeled thread-local in SERVICE_WORKER.md).
+pub(crate) fn sw_retained_realm_count() -> usize {
+    RETAINED_WORKERS.with(|retained| retained.borrow().len())
+}
+
+/// Ensure this thread's page document is a registered client
+/// for `url` (secure contexts only create clients; navigating
+/// away to an insecure page still moves the client so waiting
+/// workers can promote). Returns the client id, if any.
+fn ensure_page_client(url: &str) -> Option<String> {
+    let existing = PAGE_CLIENT.with(|client| client.borrow().clone());
+    match existing {
+        Some((id, current)) if current == url => Some(id),
+        Some((id, _)) => {
+            if sw::sw_client_navigate(&id, url) {
+                PAGE_CLIENT.with(|client| {
+                    *client.borrow_mut() = Some((id.clone(), url.to_string()));
+                });
+                promote_ready_workers();
+                Some(id)
+            } else {
+                PAGE_CLIENT.with(|client| *client.borrow_mut() = None);
+                ensure_page_client(url)
+            }
+        }
+        None => {
+            if !sw::is_secure_context(url) {
+                return None;
+            }
+            let id = sw::sw_client_open(url);
+            PAGE_CLIENT.with(|client| {
+                *client.borrow_mut() = Some((id.clone(), url.to_string()));
+            });
+            Some(id)
+        }
+    }
+}
+
+fn current_page_client_id() -> Option<String> {
+    PAGE_CLIENT.with(|client| client.borrow().as_ref().map(|(id, _)| id.clone()))
+}
+
+/// Promote waiting workers whose scope has no live clients
+/// left, dispatching `activate` for each. Called after client
+/// navigation/close checkpoints.
+pub(crate) fn promote_ready_workers() {
+    if SW_DISPATCH_DEPTH.with(|depth| depth.get()) > 0 {
+        return;
+    }
+    for scope in sw::sw_scopes_ready_to_promote() {
+        let Some(reg) = sw::sw_registration_by_scope(&scope) else {
+            continue;
+        };
+        let Some(waiting) = reg.waiting.clone() else {
+            continue;
+        };
+        if !sw::sw_promote_waiting(&scope) {
+            continue;
+        }
+        sw_drop_worker_realm(&scope);
+        let outcome = dispatch_worker_event(
+            &scope,
+            &waiting.script_url,
+            &waiting.script_source,
+            "activate",
+            Vec::new(),
+        );
+        if outcome.wait_until.is_ok() {
+            sw::sw_activate_succeeded(&scope);
+        }
+    }
+}
+
 /// Outcome of one shell-dispatched page event.
 #[derive(Clone, Debug, Default)]
 pub struct DispatchOutcome {
@@ -3102,8 +3240,21 @@ pub struct DispatchOutcome {
     pub errors: Vec<String>,
 }
 
+/// Which global scope an interpreter runs in. A service
+/// worker realm has no DOM: `document`/`window` are absent
+/// (scripts feature-detect on this), `self` is the worker
+/// global scope, and `location` is the script URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Realm {
+    Page,
+    Worker { scope: String, script_url: String },
+}
+
 pub struct Interp<'d> {
     pub doc: &'d mut Document,
+    realm: Realm,
+    /// Set by `self.skipWaiting()` during install/activate.
+    sw_skip_waiting: bool,
     globals: EnvRef,
     pub console: Vec<String>,
     pub alerts: Vec<String>,
@@ -3127,8 +3278,28 @@ pub struct Interp<'d> {
 
 impl<'d> Interp<'d> {
     pub fn new(doc: &'d mut Document) -> Interp<'d> {
+        Self::with_realm(doc, Realm::Page)
+    }
+
+    /// A service worker realm over a dummy document whose
+    /// source/base URL is the worker script URL.
+    fn new_worker(doc: &'d mut Document, scope: String, script_url: String) -> Interp<'d> {
+        Self::with_realm(doc, Realm::Worker { scope, script_url })
+    }
+
+    fn with_realm(doc: &'d mut Document, realm: Realm) -> Interp<'d> {
+        // The engine fetch choke point offers controlled
+        // requests to the worker fetch handler (installed once).
+        set_fetch_interceptor(sw_fetch_interceptor);
+        if matches!(realm, Realm::Page) {
+            // Live-client registry (Leap-18): this document is
+            // a client while it sits in a secure context.
+            ensure_page_client(&doc.source_url.clone());
+        }
         let mut interp = Interp {
             doc,
+            realm,
+            sw_skip_waiting: false,
             globals: Env::root(),
             console: Vec::new(),
             alerts: Vec::new(),
@@ -3180,12 +3351,60 @@ impl<'d> Interp<'d> {
         }
     }
 
+    /// Rebuild a worker interpreter from its retained realm
+    /// (Leap-18): globals/listeners carry over, so top-level
+    /// state and `addEventListener` registrations persist
+    /// between events without re-evaluating the script.
+    fn with_worker_runtime(
+        doc: &'d mut Document,
+        scope: String,
+        script_url: String,
+        runtime: WorkerRuntime,
+    ) -> Interp<'d> {
+        set_fetch_interceptor(sw_fetch_interceptor);
+        Interp {
+            doc,
+            realm: Realm::Worker { scope, script_url },
+            sw_skip_waiting: false,
+            globals: runtime.globals,
+            console: Vec::new(),
+            alerts: Vec::new(),
+            navigation: None,
+            steps: 0,
+            depth: 0,
+            this_stack: vec![Value::Window],
+            detached: runtime.detached,
+            listeners: runtime.listeners,
+            session_storage: runtime.session_storage,
+            timers: Vec::new(),
+            microtasks: Vec::new(),
+            rng_state: runtime.rng_state,
+            home_stack: Vec::new(),
+            modules: runtime.modules,
+            current_module_url: None,
+        }
+    }
+
+    fn into_worker_runtime(self, script_hash: u64) -> WorkerRuntime {
+        WorkerRuntime {
+            globals: self.globals,
+            listeners: self.listeners,
+            detached: self.detached,
+            modules: self.modules,
+            session_storage: self.session_storage,
+            rng_state: self.rng_state,
+            script_hash,
+        }
+    }
+
     /// Rebuild an interpreter over `doc` from a retained
     /// runtime (one dispatch). Globals are not reinstalled:
     /// they already carry the page's bindings.
     pub fn with_runtime(doc: &'d mut Document, runtime: PageRuntime) -> Interp<'d> {
         Interp {
             doc,
+            realm: Realm::Page,
+            sw_skip_waiting: false,
             globals: runtime.globals,
             console: Vec::new(),
             alerts: Vec::new(),
@@ -3454,6 +3673,19 @@ impl<'d> Interp<'d> {
                 }
             }
             if !progressed {
+                break;
+            }
+        }
+        errors
+    }
+
+    /// Drain microtasks/timers until dry (worker event
+    /// dispatch: `waitUntil`/`respondWith` promises settle
+    /// here). Returns uncaught error strings.
+    fn drain_all(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for _ in 0..100 {
+            if !self.drain_round(&mut errors) {
                 break;
             }
         }
@@ -4540,6 +4772,82 @@ impl<'d> Interp<'d> {
                 };
                 make_entry_list(EntryListKind::FormData, entries)
             }
+            "Response" => {
+                // new Response(body?, {status, statusText, headers})
+                let body = match &arg0 {
+                    Value::Undefined | Value::Null => String::new(),
+                    other => other.to_js_string(),
+                };
+                let init = args.get(1).cloned().unwrap_or(Value::Undefined);
+                let status = object_get_own(&init, "status")
+                    .map(|v| v.to_number())
+                    .filter(|n| n.is_finite())
+                    .map(|n| n as i64)
+                    .unwrap_or(200);
+                if !(200..=599).contains(&status) {
+                    return Err(throw_error(
+                        "RangeError",
+                        format!("Response constructor: status {status} is outside 200..599"),
+                    ));
+                }
+                let status_text = object_get_own(&init, "statusText")
+                    .map(|v| v.to_js_string())
+                    .unwrap_or_else(|| status_text_for(status as u16).to_string());
+                let headers = match object_get_own(&init, "headers") {
+                    Some(init_headers) => pairs_from_init(&init_headers).map_err(type_error)?,
+                    None => Vec::new(),
+                };
+                response_object(
+                    status as u16,
+                    status_text,
+                    String::new(),
+                    false,
+                    headers,
+                    body,
+                )
+            }
+            "Request" => {
+                // new Request(url|Request, {method, headers, body})
+                let (mut url, mut method, mut headers, mut body) = match &arg0 {
+                    Value::Object(_) if entry_list_type(&arg0).as_deref() == Some("Request") => (
+                        object_get_own(&arg0, "url")
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default(),
+                        object_get_own(&arg0, "method")
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_else(|| "GET".into()),
+                        object_get_own(&arg0, "headers")
+                            .and_then(|h| pairs_from_init(&h).ok())
+                            .unwrap_or_default(),
+                        object_get_own(&arg0, "__crabby_body")
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default(),
+                    ),
+                    other => (
+                        resolve_url(&self.doc.base_url.clone(), &other.to_js_string())
+                            .unwrap_or_else(|| other.to_js_string()),
+                        "GET".to_string(),
+                        Vec::new(),
+                        String::new(),
+                    ),
+                };
+                let init = args.get(1).cloned().unwrap_or(Value::Undefined);
+                if let Some(m) = object_get_own(&init, "method") {
+                    method = m.to_js_string().to_ascii_uppercase();
+                }
+                if let Some(h) = object_get_own(&init, "headers") {
+                    headers = pairs_from_init(&h).map_err(type_error)?;
+                }
+                if let Some(b) = object_get_own(&init, "body") {
+                    if !matches!(b, Value::Undefined | Value::Null) {
+                        body = b.to_js_string();
+                    }
+                }
+                if url.is_empty() {
+                    url = self.doc.base_url.clone();
+                }
+                request_object(&url, &method, headers, &body, "cors", "")
+            }
             "AggregateError" => {
                 let errors = match &arg0 {
                     Value::Array(items) => items.borrow().clone(),
@@ -4615,7 +4923,7 @@ fn instanceof(left: &Value, right: &Value) -> bool {
         Some("Promise") => matches!(left, Value::Promise(_)),
         Some("Map") => matches!(left, Value::Map(_)),
         Some("Set") => matches!(left, Value::Set(_)),
-        Some(name @ ("Headers" | "FormData" | "URLSearchParams")) => {
+        Some(name @ ("Headers" | "FormData" | "URLSearchParams" | "Response" | "Request")) => {
             entry_list_type(left).as_deref() == Some(name)
         }
         Some(
@@ -6197,7 +6505,13 @@ impl<'d> Interp<'d> {
             Value::ClassList(path) => Ok(class_list_prop(path.clone(), name)),
             Value::Document => Ok(self.document_prop(name)),
             Value::Window => Ok(match name {
-                "window" | "self" | "globalThis" => Value::Window,
+                "self" | "globalThis" => Value::Window,
+                // Worker realm: no window/document (feature
+                // detection must see them absent).
+                "window" | "document" if matches!(self.realm, Realm::Worker { .. }) => {
+                    Value::Undefined
+                }
+                "window" => Value::Window,
                 "document" => Value::Document,
                 "location" => Value::Location,
                 _ => self.globals.lookup(name).unwrap_or(Value::Undefined),
@@ -8791,10 +9105,12 @@ fn response_object(
         url.clone(),
         redirected,
         visible,
-        body,
+        body.clone(),
     );
     let used_getter = used.clone();
     Value::obj(vec![
+        ("__crabby_type".into(), Value::Str("Response".into())),
+        ("__crabby_body".into(), Value::Str(body.clone())),
         ("ok".into(), Value::Bool((200..300).contains(&status))),
         ("status".into(), Value::Num(status as f64)),
         ("statusText".into(), Value::Str(status_text)),
@@ -8920,6 +9236,1381 @@ fn group_by(interp: &mut Interp, args: &[Value], as_map: bool) -> JsResult<Value
         }
         Ok(Value::obj(pairs))
     }
+}
+
+// ---------------------------------------------------------- service workers
+//
+// Leap-17 wiring over `crate::service_worker`: page realm
+// `navigator.serviceWorker` + `caches` (secure contexts only),
+// worker realm with no DOM, install/activate/fetch dispatch,
+// and the engine fetch interceptor. Leap-18: live clients
+// (`clients.matchAll/get/claim`), `postMessage` both ways
+// over the per-client mailbox, `controllerchange`/
+// `updatefound` delivery at synchronous checkpoints,
+// background-sync tags dispatched on the next online
+// opportunity, navigation preload, and a retained (killable)
+// worker realm so top-level state survives between events.
+// Honest limits are in SERVICE_WORKER.md: synchronous
+// dispatch on the calling thread, no push/periodic-sync
+// (absent APIs), register() settles after install/activate
+// in this synchronous subset.
+
+thread_local! {
+    /// >0 while a worker event (or a cache.add fetch) is being
+    /// dispatched: nested fetches bypass interception, so a
+    /// worker never intercepts itself.
+    static SW_DISPATCH_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn sw_bypass_guard() -> SwBypassGuard {
+    SW_DISPATCH_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    SwBypassGuard
+}
+
+struct SwBypassGuard;
+
+impl Drop for SwBypassGuard {
+    fn drop(&mut self) {
+        SW_DISPATCH_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn rejected_named(name: &str, message: String) -> Value {
+    rejected_promise(Value::obj(vec![
+        ("name".into(), Value::Str(name.into())),
+        ("message".into(), Value::Str(message)),
+    ]))
+}
+
+/// The JS `Request` object (url/method/headers + hidden body).
+fn request_object(
+    url: &str,
+    method: &str,
+    headers: Vec<(String, String)>,
+    body: &str,
+    mode: &str,
+    destination: &str,
+) -> Value {
+    let mut header_entries: Vec<(String, String)> = Vec::new();
+    for (name, value) in &headers {
+        entries_append(EntryListKind::Headers, &mut header_entries, name, value);
+    }
+    let clone_parts = (
+        url.to_string(),
+        method.to_string(),
+        headers,
+        body.to_string(),
+        mode.to_string(),
+        destination.to_string(),
+    );
+    let text_body = body.to_string();
+    Value::obj(vec![
+        ("__crabby_type".into(), Value::Str("Request".into())),
+        ("__crabby_body".into(), Value::Str(body.to_string())),
+        ("url".into(), Value::Str(url.to_string())),
+        ("method".into(), Value::Str(method.to_string())),
+        ("mode".into(), Value::Str(mode.to_string())),
+        ("destination".into(), Value::Str(destination.to_string())),
+        ("credentials".into(), Value::Str("same-origin".into())),
+        (
+            "headers".into(),
+            make_entry_list(EntryListKind::Headers, header_entries),
+        ),
+        (
+            "text".into(),
+            Value::native("text", move |_i, _t, _a| {
+                Ok(resolved_promise(Value::Str(text_body.clone())))
+            }),
+        ),
+        (
+            "clone".into(),
+            Value::native("clone", move |_i, _t, _a| {
+                let (url, method, headers, body, mode, destination) = clone_parts.clone();
+                Ok(request_object(
+                    &url,
+                    &method,
+                    headers,
+                    &body,
+                    &mode,
+                    &destination,
+                ))
+            }),
+        ),
+    ])
+}
+
+/// Extract (status, status_text, headers, body) from a JS
+/// Response value, or None when it is not one.
+fn response_parts(value: &Value) -> Option<(u16, String, Vec<(String, String)>, String)> {
+    if entry_list_type(value).as_deref() != Some("Response") {
+        return None;
+    }
+    let status = object_get_own(value, "status")?.to_number();
+    if !status.is_finite() {
+        return None;
+    }
+    let headers = object_get_own(value, "headers")
+        .and_then(|h| pairs_from_init(&h).ok())
+        .unwrap_or_default();
+    Some((
+        status as u16,
+        object_get_own(value, "statusText")
+            .map(|v| v.to_js_string())
+            .unwrap_or_default(),
+        headers,
+        object_get_own(value, "__crabby_body")
+            .map(|v| v.to_js_string())
+            .unwrap_or_default(),
+    ))
+}
+
+fn cached_response_value(resp: &sw::CachedResponse, url: &str) -> Value {
+    response_object(
+        resp.status,
+        status_text_for(resp.status).to_string(),
+        url.to_string(),
+        false,
+        resp.headers.clone(),
+        String::from_utf8_lossy(&resp.body).into_owned(),
+    )
+}
+
+/// Structured-clone subset for postMessage: JSON-shaped data
+/// (null/bool/number/string/array/plain object). Functions,
+/// undefined and host objects are a DataCloneError, honestly,
+/// instead of silently dropping like JSON.stringify would at
+/// the top level.
+fn clone_for_message(value: &Value) -> Result<String, String> {
+    match json_stringify(value, 0) {
+        Some(json) if json.len() <= sw::MAX_MESSAGE_BYTES => Ok(json),
+        Some(_) => Err(format!(
+            "postMessage payload exceeds the {}-byte bound",
+            sw::MAX_MESSAGE_BYTES
+        )),
+        None => Err(
+            "postMessage data is not cloneable in the Crabby subset (JSON-shaped data only)".into(),
+        ),
+    }
+}
+
+fn message_data_value(json: &str) -> Value {
+    if json.is_empty() {
+        return Value::Null;
+    }
+    json_parse(json).unwrap_or(Value::Null)
+}
+
+/// A `Client` / `WindowClient` object as the worker sees it.
+/// `postMessage` queues into the client's mailbox; delivery
+/// to the page realm happens at its next synchronous
+/// checkpoint (register/postMessage/startMessages return),
+/// labeled in SERVICE_WORKER.md.
+fn client_object(client: &sw::ClientRecord, scope: &str) -> Value {
+    let (id, scope_owned) = (client.id.clone(), scope.to_string());
+    let scope_focus = scope.to_string();
+    let focus_id = client.id.clone();
+    Value::obj(vec![
+        ("id".into(), Value::Str(client.id.clone())),
+        ("url".into(), Value::Str(client.url.clone())),
+        ("type".into(), Value::Str("window".into())),
+        ("frameType".into(), Value::Str("top-level".into())),
+        ("focused".into(), Value::Bool(client.focused)),
+        (
+            "visibilityState".into(),
+            Value::Str(if client.focused { "visible" } else { "hidden" }.into()),
+        ),
+        (
+            "postMessage".into(),
+            Value::native("postMessage", move |_i, _t, args| {
+                let data = args.first().cloned().unwrap_or(Value::Null);
+                let json =
+                    clone_for_message(&data).map_err(|e| throw_error("DataCloneError", e))?;
+                sw::sw_queue_message(&id, &scope_owned, "message", &json)
+                    .map_err(|e| throw_error("InvalidStateError", e))?;
+                Ok(Value::Undefined)
+            }),
+        ),
+        (
+            "focus".into(),
+            Value::native("focus", move |_i, _t, _a| {
+                // Focus is registry state in the single-window
+                // shell; no OS window raise is claimed.
+                if sw::sw_client_focus(&focus_id) {
+                    match sw::sw_client_get(&focus_id) {
+                        Some(client) => Ok(resolved_promise(client_object(&client, &scope_focus))),
+                        None => Ok(rejected_named(
+                            "InvalidStateError",
+                            "client is closed".into(),
+                        )),
+                    }
+                } else {
+                    Ok(rejected_named(
+                        "InvalidStateError",
+                        "client is closed".into(),
+                    ))
+                }
+            }),
+        ),
+        (
+            "navigate".into(),
+            Value::native("navigate", |_i, _t, _a| {
+                Ok(rejected_named(
+                    "NotSupportedError",
+                    "client.navigate is not wired yet (SERVICE_WORKER.md)".into(),
+                ))
+            }),
+        ),
+    ])
+}
+
+/// Deliver queued worker->page messages to this page realm's
+/// `navigator.serviceWorker` listeners (`message`,
+/// `controllerchange`, `updatefound`). Called at synchronous
+/// checkpoints where a page interpreter is in hand; a page
+/// that never reaches one keeps its mailbox (bounded).
+fn deliver_pending_page_messages(interp: &mut Interp) {
+    let Some(client_id) = current_page_client_id() else {
+        return;
+    };
+    for queued in sw::sw_take_messages(&client_id) {
+        let mut pairs: Vec<(String, Value)> = vec![
+            ("type".into(), Value::Str(queued.kind.clone())),
+            ("target".into(), Value::Window),
+            ("currentTarget".into(), Value::Window),
+            (
+                "preventDefault".into(),
+                Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+            ),
+        ];
+        if queued.kind == "message" {
+            pairs.push(("data".into(), message_data_value(&queued.data_json)));
+            pairs.push((
+                "origin".into(),
+                Value::Str(crate::storage::origin_for_url(&queued.scope).unwrap_or_default()),
+            ));
+            // Source is the sending worker, so pages can reply
+            // with event.source.postMessage(...).
+            let source = sw::sw_registration_by_scope(&queued.scope)
+                .and_then(|reg| reg.active.clone())
+                .map(|worker| worker_object(&worker, &queued.scope))
+                .unwrap_or(Value::Null);
+            pairs.push(("source".into(), source));
+            pairs.push(("ports".into(), Value::arr(Vec::new())));
+        }
+        let event = Value::obj(pairs);
+        let handlers: Vec<Value> = interp
+            .listeners
+            .iter()
+            .filter(|l| l.target.is_none() && l.event == queued.kind)
+            .map(|l| l.handler.clone())
+            .collect();
+        for handler in handlers {
+            let _ = interp.call_value(&handler, Value::Window, &[event.clone()]);
+        }
+        let _ = interp.drain_all();
+    }
+}
+
+fn worker_object(worker: &sw::Worker, scope: &str) -> Value {
+    let state = match worker.state {
+        sw::WorkerState::Installing => "installing",
+        sw::WorkerState::Waiting => "installed",
+        sw::WorkerState::Activating => "activating",
+        sw::WorkerState::Activated => "activated",
+        sw::WorkerState::Redundant => "redundant",
+    };
+    let (scope_owned, script_owned) = (scope.to_string(), worker.script_url.clone());
+    Value::obj(vec![
+        ("scriptURL".into(), Value::Str(worker.script_url.clone())),
+        ("state".into(), Value::Str(state.into())),
+        (
+            "addEventListener".into(),
+            // `statechange` listeners are accepted but not
+            // fired in this subset (labeled); state is readable
+            // synchronously on every fresh registration object.
+            Value::native("addEventListener", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+        (
+            "postMessage".into(),
+            Value::native("postMessage", move |interp, _t, args| {
+                let data = args.first().cloned().unwrap_or(Value::Null);
+                let json =
+                    clone_for_message(&data).map_err(|e| throw_error("DataCloneError", e))?;
+                let Some(reg) = sw::sw_registration_by_scope(&scope_owned) else {
+                    return Err(throw_error(
+                        "InvalidStateError",
+                        "service worker is redundant (registration gone)".into(),
+                    ));
+                };
+                let Some(target) = [&reg.active, &reg.waiting, &reg.installing]
+                    .into_iter()
+                    .flatten()
+                    .find(|w| w.script_url == script_owned)
+                    .cloned()
+                else {
+                    return Err(throw_error(
+                        "InvalidStateError",
+                        "service worker is redundant".into(),
+                    ));
+                };
+                let page_url = interp.doc.source_url.clone();
+                let client_id = ensure_page_client(&page_url).unwrap_or_default();
+                let source = sw::sw_client_get(&client_id)
+                    .map(|client| client_object(&client, &scope_owned))
+                    .unwrap_or(Value::Null);
+                let outcome = dispatch_worker_event(
+                    &scope_owned,
+                    &target.script_url,
+                    &target.script_source,
+                    "message",
+                    vec![
+                        ("data".into(), message_data_value(&json)),
+                        (
+                            "origin".into(),
+                            Value::Str(
+                                crate::storage::origin_for_url(&page_url).unwrap_or_default(),
+                            ),
+                        ),
+                        ("source".into(), source),
+                        ("ports".into(), Value::arr(Vec::new())),
+                    ],
+                );
+                if let Err(message) = outcome.wait_until {
+                    return Err(throw_error("Error", message));
+                }
+                // Worker replies queued during the handler are
+                // delivered to this page before postMessage
+                // returns (synchronous checkpoint, labeled).
+                deliver_pending_page_messages(interp);
+                Ok(Value::Undefined)
+            }),
+        ),
+    ])
+}
+
+fn registration_object(scope: &str, page_url: &str, base_url: &str) -> Value {
+    let reg = sw::sw_registrations()
+        .into_iter()
+        .find(|r| r.scope == scope);
+    let (installing, waiting, active, script_url) = match &reg {
+        Some(reg) => (
+            reg.installing
+                .as_ref()
+                .map(|w| worker_object(w, scope))
+                .unwrap_or(Value::Null),
+            reg.waiting
+                .as_ref()
+                .map(|w| worker_object(w, scope))
+                .unwrap_or(Value::Null),
+            reg.active
+                .as_ref()
+                .map(|w| worker_object(w, scope))
+                .unwrap_or(Value::Null),
+            reg.script_url.clone(),
+        ),
+        None => (Value::Null, Value::Null, Value::Null, String::new()),
+    };
+    let scope_owned = scope.to_string();
+    let scope_unregister = scope.to_string();
+    let scope_sync = scope.to_string();
+    let scope_sync_tags = scope.to_string();
+    let scope_preload = scope.to_string();
+    let scope_preload_disable = scope.to_string();
+    let scope_preload_header = scope.to_string();
+    let scope_preload_state = scope.to_string();
+    let (page_owned, base_owned) = (page_url.to_string(), base_url.to_string());
+    // No `pushManager` / `periodicSync` properties: there is
+    // no push service or periodic-sync permission surface, so
+    // feature detection sees them absent (honest stub rule).
+    Value::obj(vec![
+        ("scope".into(), Value::Str(scope.to_string())),
+        ("installing".into(), installing),
+        ("waiting".into(), waiting),
+        ("active".into(), active),
+        ("updateViaCache".into(), Value::Str("imports".into())),
+        (
+            "sync".into(),
+            Value::obj(vec![
+                (
+                    "register".into(),
+                    Value::native("register", move |_i, _t, args| {
+                        let tag = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        match sw::sw_sync_register(&scope_sync, &tag) {
+                            Ok(()) => {
+                                // Online opportunity in this
+                                // synchronous subset: dispatch
+                                // pending tags now (the device
+                                // is online; offline queueing
+                                // persists tags until the next
+                                // controlled fetch/navigation).
+                                dispatch_pending_sync(&scope_sync);
+                                Ok(resolved_promise(Value::Undefined))
+                            }
+                            Err(message) => Ok(rejected_named("NotAllowedError", message)),
+                        }
+                    }),
+                ),
+                (
+                    "getTags".into(),
+                    Value::native("getTags", move |_i, _t, _a| {
+                        let tags: Vec<Value> = sw::sw_sync_tags(&scope_sync_tags)
+                            .into_iter()
+                            .map(Value::Str)
+                            .collect();
+                        Ok(resolved_promise(Value::arr(tags)))
+                    }),
+                ),
+            ]),
+        ),
+        (
+            "navigationPreload".into(),
+            Value::obj(vec![
+                (
+                    "enable".into(),
+                    Value::native("enable", move |_i, _t, _a| {
+                        match sw::sw_preload_set(&scope_preload, Some(true), None) {
+                            Ok(()) => Ok(resolved_promise(Value::Undefined)),
+                            Err(m) => Ok(rejected_named("InvalidStateError", m)),
+                        }
+                    }),
+                ),
+                (
+                    "disable".into(),
+                    Value::native("disable", move |_i, _t, _a| {
+                        match sw::sw_preload_set(&scope_preload_disable, Some(false), None) {
+                            Ok(()) => Ok(resolved_promise(Value::Undefined)),
+                            Err(m) => Ok(rejected_named("InvalidStateError", m)),
+                        }
+                    }),
+                ),
+                (
+                    "setHeaderValue".into(),
+                    Value::native("setHeaderValue", move |_i, _t, args| {
+                        let header = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        match sw::sw_preload_set(&scope_preload_header, None, Some(&header)) {
+                            Ok(()) => Ok(resolved_promise(Value::Undefined)),
+                            Err(m) => Ok(rejected_named("TypeError", m)),
+                        }
+                    }),
+                ),
+                (
+                    "getState".into(),
+                    Value::native("getState", move |_i, _t, _a| {
+                        match sw::sw_preload_state(&scope_preload_state) {
+                            Some((enabled, header)) => Ok(resolved_promise(Value::obj(vec![
+                                ("enabled".into(), Value::Bool(enabled)),
+                                ("headerValue".into(), Value::Str(header)),
+                            ]))),
+                            None => Ok(rejected_named(
+                                "InvalidStateError",
+                                "no such registration".into(),
+                            )),
+                        }
+                    }),
+                ),
+            ]),
+        ),
+        (
+            "update".into(),
+            Value::native("update", move |_i, _t, _a| {
+                Ok(register_service_worker(
+                    &page_owned,
+                    &base_owned,
+                    &script_url,
+                    Some(&scope_owned),
+                ))
+            }),
+        ),
+        (
+            "unregister".into(),
+            Value::native("unregister", move |_i, _t, _a| {
+                let removed = sw::sw_unregister(&scope_unregister);
+                if removed {
+                    sw_drop_worker_realm(&scope_unregister);
+                }
+                Ok(resolved_promise(Value::Bool(removed)))
+            }),
+        ),
+        (
+            "addEventListener".into(),
+            Value::native("addEventListener", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+    ])
+}
+
+/// Outcome of one worker event dispatch.
+struct WorkerEventOutcome {
+    /// waitUntil promises after the drain: Err(message) when
+    /// any rejected or never settled.
+    wait_until: Result<(), String>,
+    /// respondWith value (fetch events), if called.
+    response: Option<Value>,
+    skip_waiting: bool,
+}
+
+/// Dispatch one event (`install`/`activate`/`fetch`/
+/// `message`/`sync`) to the worker's listeners
+/// (`addEventListener` + `on<type>` property). The realm is
+/// retained per scope on this thread (Leap-18): the script
+/// is evaluated once, top-level state and listeners survive
+/// between events, and eviction/update/unregister drops it
+/// (killable-worker contract). Dispatch is synchronous on
+/// the calling thread -- labeled in SERVICE_WORKER.md; a
+/// worker thread needs a `Send` value model first.
+fn dispatch_worker_event(
+    scope: &str,
+    script_url: &str,
+    source: &str,
+    event_type: &str,
+    extra_pairs: Vec<(String, Value)>,
+) -> WorkerEventOutcome {
+    if SW_DISPATCH_DEPTH.with(|depth| depth.get()) >= MAX_SW_DISPATCH_DEPTH {
+        return WorkerEventOutcome {
+            wait_until: Err("service worker dispatch depth exceeded".into()),
+            response: None,
+            skip_waiting: false,
+        };
+    }
+    let _guard = sw_bypass_guard();
+    let script_hash = sw::hash_script(source.as_bytes());
+    let retained = RETAINED_WORKERS.with(|retained| {
+        let mut retained = retained.borrow_mut();
+        match retained.iter().position(|(s, _)| s == scope) {
+            Some(index) if retained[index].1.script_hash == script_hash => {
+                Some(retained.remove(index).1)
+            }
+            Some(index) => {
+                // Script updated under the same scope: the old
+                // realm is killed, per spec.
+                retained.remove(index);
+                None
+            }
+            None => None,
+        }
+    });
+    let mut doc = parse_html("", script_url);
+    let (mut interp, fresh) = match retained {
+        Some(runtime) => (
+            Interp::with_worker_runtime(
+                &mut doc,
+                scope.to_string(),
+                script_url.to_string(),
+                runtime,
+            ),
+            false,
+        ),
+        None => (
+            Interp::new_worker(&mut doc, scope.to_string(), script_url.to_string()),
+            true,
+        ),
+    };
+    let mut errors = Vec::new();
+    if fresh {
+        if let Err(error) = interp.run_source(source) {
+            errors.push(format!("service worker script: {error}"));
+            return WorkerEventOutcome {
+                wait_until: Err(errors.join("; ")),
+                response: None,
+                skip_waiting: false,
+            };
+        }
+    }
+    let wait_promises: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+    let respond_value: Rc<RefCell<Option<Value>>> = Rc::new(RefCell::new(None));
+    let wait_capture = wait_promises.clone();
+    let respond_capture = respond_value.clone();
+    let mut pairs: Vec<(String, Value)> = vec![
+        ("type".into(), Value::Str(event_type.to_string())),
+        ("target".into(), Value::Window),
+        ("currentTarget".into(), Value::Window),
+        (
+            "waitUntil".into(),
+            Value::native("waitUntil", move |_i, _t, args| {
+                if let Some(promise) = args.first() {
+                    wait_capture.borrow_mut().push(promise.clone());
+                }
+                Ok(Value::Undefined)
+            }),
+        ),
+        (
+            "respondWith".into(),
+            Value::native("respondWith", move |_i, _t, args| {
+                let mut slot = respond_capture.borrow_mut();
+                if slot.is_some() {
+                    return Err(throw_error(
+                        "InvalidStateError",
+                        "respondWith called more than once".into(),
+                    ));
+                }
+                *slot = Some(args.first().cloned().unwrap_or(Value::Undefined));
+                Ok(Value::Undefined)
+            }),
+        ),
+        (
+            "preventDefault".into(),
+            Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+    ];
+    pairs.extend(extra_pairs);
+    let event = Value::obj(pairs);
+    let mut handlers: Vec<Value> = interp
+        .listeners
+        .iter()
+        .filter(|l| l.target.is_none() && l.event == event_type)
+        .map(|l| l.handler.clone())
+        .collect();
+    if let Some(handler) = interp.globals.lookup(&format!("on{event_type}")) {
+        if is_callable(&handler) {
+            handlers.push(handler);
+        }
+    }
+    for handler in handlers {
+        if let Err(Flow::Throw(thrown)) =
+            interp.call_value(&handler, Value::Window, &[event.clone()])
+        {
+            errors.push(format!(
+                "{event_type} handler: {}",
+                describe_thrown(&thrown)
+            ));
+        }
+    }
+    errors.extend(interp.drain_all());
+    // waitUntil settlement after the drain.
+    let mut wait_until = Ok(());
+    for promise in wait_promises.borrow().iter() {
+        match promise {
+            Value::Promise(state) => match &state.borrow().settled {
+                Some(Ok(_)) => {}
+                Some(Err(reason)) => {
+                    wait_until = Err(format!(
+                        "{event_type} waitUntil rejected: {}",
+                        describe_thrown(reason)
+                    ));
+                }
+                None => {
+                    wait_until = Err(format!(
+                        "{event_type} waitUntil promise did not settle in the synchronous drain"
+                    ));
+                }
+            },
+            _ => {}
+        }
+    }
+    if wait_until.is_ok() && !errors.is_empty() && event_type != "fetch" {
+        // A throwing install/activate handler fails the phase
+        // even without waitUntil (spec: install fails).
+        wait_until = Err(errors.join("; "));
+    }
+    let response = respond_value.borrow().clone();
+    let skip_waiting = interp.sw_skip_waiting;
+    // Retain the realm for the next event (bounded, oldest
+    // evicted -- the killable-worker contract).
+    let runtime = interp.into_worker_runtime(script_hash);
+    RETAINED_WORKERS.with(|retained| {
+        let mut retained = retained.borrow_mut();
+        retained.retain(|(s, _)| s != scope);
+        retained.push((scope.to_string(), runtime));
+        while retained.len() > MAX_RETAINED_WORKER_REALMS {
+            retained.remove(0);
+        }
+    });
+    WorkerEventOutcome {
+        wait_until,
+        response,
+        skip_waiting,
+    }
+}
+
+/// Dispatch pending background-sync tags for one scope to
+/// its active worker. A tag is removed only when its `sync`
+/// event's waitUntil settles fulfilled; a rejection keeps it
+/// for the next online opportunity (persisted). No active
+/// worker or no `sync` listener leaves tags queued, honestly.
+fn dispatch_pending_sync(scope: &str) {
+    if SW_DISPATCH_DEPTH.with(|depth| depth.get()) > 0 {
+        return;
+    }
+    let Some(reg) = sw::sw_registration_by_scope(scope) else {
+        return;
+    };
+    let Some(active) = reg.active.clone() else {
+        return;
+    };
+    for tag in sw::sw_sync_tags(scope) {
+        let outcome = dispatch_worker_event(
+            scope,
+            &active.script_url,
+            &active.script_source,
+            "sync",
+            vec![
+                ("tag".into(), Value::Str(tag.clone())),
+                ("lastChance".into(), Value::Bool(false)),
+            ],
+        );
+        if outcome.wait_until.is_ok() {
+            sw::sw_sync_remove(scope, &tag);
+        }
+    }
+}
+
+/// `navigator.serviceWorker.register(script, {scope})` and
+/// `registration.update()`: validate, fetch the script with
+/// interception bypassed, drive install/activate, resolve
+/// with the registration (synchronous subset: the promise
+/// settles after the lifecycle completes, labeled).
+fn register_service_worker(
+    page_url: &str,
+    base_url: &str,
+    script_arg: &str,
+    scope_arg: Option<&str>,
+) -> Value {
+    let reject = |message: String| rejected_named("TypeError", message);
+    let Some(script_url) = resolve_url(base_url, script_arg) else {
+        return reject(format!(
+            "service worker script {script_arg} is not a loadable URL"
+        ));
+    };
+    let scope_url = match scope_arg {
+        Some(scope) => match resolve_url(base_url, scope) {
+            Some(url) => Some(url),
+            None => {
+                return reject(format!(
+                    "service worker scope {scope} is not a loadable URL"
+                ))
+            }
+        },
+        None => None,
+    };
+    // Secure-context + same-origin first (default scope), so an
+    // insecure page never triggers a script fetch.
+    if let Err(error) = sw::validate_registration(page_url, &script_url, None, None) {
+        return reject(error.to_string());
+    }
+    let fetched = match fetch_worker_script(&script_url, page_url) {
+        Ok(fetched) => fetched,
+        Err(error) => return reject(format!("service worker script fetch failed: {error}")),
+    };
+    if !(200..300).contains(&fetched.status) {
+        return reject(format!(
+            "service worker script fetch returned HTTP {}",
+            fetched.status
+        ));
+    }
+    if !sw::is_js_content_type(&fetched.content_type) {
+        return reject(format!(
+            "service worker script has non-JavaScript content type {}",
+            fetched.content_type
+        ));
+    }
+    if fetched.body.len() > sw::MAX_WORKER_SCRIPT_BYTES {
+        return reject("service worker script exceeds the 512 KiB limit".into());
+    }
+    let allowed = fetched
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("service-worker-allowed"))
+        .map(|(_, value)| value.trim().to_string());
+    let request = match sw::validate_registration(
+        page_url,
+        &script_url,
+        scope_url.as_deref(),
+        allowed.as_deref(),
+    ) {
+        Ok(request) => request,
+        Err(error) => return reject(error.to_string()),
+    };
+    let had_active = sw::sw_registrations()
+        .iter()
+        .any(|r| r.scope == request.scope && r.active.is_some());
+    let outcome = match sw::sw_register(&request, fetched.body.clone()) {
+        Ok(outcome) => outcome,
+        Err(message) => return reject(message),
+    };
+    if outcome == sw::RegisterOutcome::Unchanged {
+        return resolved_promise(registration_object(&request.scope, page_url, base_url));
+    }
+    if outcome == sw::RegisterOutcome::Updated {
+        // New worker installing over an active one.
+        sw::sw_queue_updatefound(&request.scope);
+        sw_drop_worker_realm(&request.scope);
+    }
+    let install = dispatch_worker_event(
+        &request.scope,
+        &request.script_url,
+        &fetched.body,
+        "install",
+        Vec::new(),
+    );
+    if let Err(message) = install.wait_until {
+        sw::sw_install_failed(&request.scope);
+        return reject(format!("service worker install failed: {message}"));
+    }
+    // Live clients under the scope decide waiting vs immediate
+    // activation (Leap-18 registry, not the had-active proxy).
+    let has_clients = sw::sw_has_clients(&request.scope);
+    let state = sw::sw_install_succeeded(&request.scope, install.skip_waiting, has_clients);
+    if state == Some(sw::WorkerState::Activating) {
+        let activate = dispatch_worker_event(
+            &request.scope,
+            &request.script_url,
+            &fetched.body,
+            "activate",
+            Vec::new(),
+        );
+        if let Err(message) = activate.wait_until {
+            // Activation failure: a first registration is
+            // removed; an update leaves the scope without the
+            // new worker (the model already replaced active).
+            if !had_active {
+                sw::sw_unregister(&request.scope);
+            }
+            return reject(format!("service worker activate failed: {message}"));
+        }
+        sw::sw_activate_succeeded(&request.scope);
+        // Online opportunity: flush persisted sync tags.
+        dispatch_pending_sync(&request.scope);
+    }
+    resolved_promise(registration_object(&request.scope, page_url, base_url))
+}
+
+/// Engine fetch interceptor: offer a controlled request to the
+/// worker's fetch handler. No controller / no respondWith
+/// falls through to the network; a rejected respondWith is a
+/// network error.
+fn sw_fetch_interceptor(
+    url: &str,
+    request: &HttpRequest,
+    client_url: Option<&str>,
+    is_navigation: bool,
+) -> Option<Result<InterceptedResponse, String>> {
+    if SW_DISPATCH_DEPTH.with(|depth| depth.get()) > 0 {
+        return None;
+    }
+    if !sw::is_secure_context(url) {
+        return None;
+    }
+    let (scope, worker) = sw::sw_controller(url, client_url)?;
+    if worker.script_source.is_empty() {
+        return None;
+    }
+    let mut headers = request.headers.clone();
+    if let Some(content_type) = &request.content_type {
+        headers.push(("content-type".into(), content_type.clone()));
+    }
+    let request_value = request_object(
+        url,
+        &request.method,
+        headers,
+        &String::from_utf8_lossy(&request.body),
+        if is_navigation { "navigate" } else { "cors" },
+        if is_navigation { "document" } else { "" },
+    );
+    // Navigation preload (Leap-18): when enabled, the preload
+    // fetch runs before dispatch (synchronous engine, so no
+    // parallelism is claimed) carrying the
+    // Service-Worker-Navigation-Preload header; its response
+    // resolves `preloadResponse` and is used directly when
+    // the worker does not respondWith, saving the refetch.
+    let preload = if is_navigation {
+        match sw::sw_preload_state(&scope) {
+            Some((true, header_value)) => {
+                let _guard = sw_bypass_guard();
+                let mut preload_request = HttpRequest::get();
+                preload_request
+                    .headers
+                    .push(("service-worker-navigation-preload".into(), header_value));
+                fetch_api(url, client_url.unwrap_or(url), &preload_request).ok()
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let preload_value = match &preload {
+        Some(fetched) => resolved_promise(response_object(
+            fetched.status,
+            fetched.status_text.clone(),
+            fetched.final_url.clone(),
+            fetched.final_url != url,
+            fetched.headers.clone(),
+            fetched.body.clone(),
+        )),
+        None => resolved_promise(Value::Undefined),
+    };
+    let client_id = client_url
+        .and_then(|client| {
+            sw::sw_clients()
+                .into_iter()
+                .find(|c| c.url == client)
+                .map(|c| c.id)
+        })
+        .unwrap_or_default();
+    let outcome = dispatch_worker_event(
+        &scope,
+        &worker.script_url,
+        &worker.script_source,
+        "fetch",
+        vec![
+            ("request".into(), request_value),
+            ("clientId".into(), Value::Str(client_id.clone())),
+            (
+                "resultingClientId".into(),
+                Value::Str(if is_navigation {
+                    client_id
+                } else {
+                    String::new()
+                }),
+            ),
+            ("preloadResponse".into(), preload_value),
+            ("handled".into(), resolved_promise(Value::Undefined)),
+        ],
+    );
+    // Online opportunity: flush persisted sync tags after the
+    // fetch event (guard depth is back to zero here).
+    dispatch_pending_sync(&scope);
+    let Some(response) = outcome.response else {
+        // No respondWith: a preload response, when present, is
+        // the navigation response (no second fetch).
+        return preload.map(|fetched| {
+            Ok(InterceptedResponse {
+                status: fetched.status,
+                status_text: fetched.status_text,
+                headers: fetched
+                    .headers
+                    .into_iter()
+                    .filter(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"))
+                    .collect(),
+                body: fetched.bytes,
+            })
+        });
+    };
+    // respondWith(promiseOrResponse): settle after the drain
+    // that dispatch already ran.
+    let settled = match &response {
+        Value::Promise(state) => match &state.borrow().settled {
+            Some(Ok(value)) => value.clone(),
+            Some(Err(reason)) => {
+                return Some(Err(format!(
+                    "respondWith rejected: {}",
+                    describe_thrown(reason)
+                )));
+            }
+            None => {
+                return Some(Err(
+                    "respondWith promise did not settle in the synchronous drain".into(),
+                ));
+            }
+        },
+        other => other.clone(),
+    };
+    match response_parts(&settled) {
+        Some((status, status_text, headers, body)) => Some(Ok(InterceptedResponse {
+            status,
+            status_text,
+            headers: headers
+                .into_iter()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"))
+                .collect(),
+            body: body.into_bytes(),
+        })),
+        None => Some(Err("respondWith did not resolve to a Response".into())),
+    }
+}
+
+/// `navigator.serviceWorker` container for a page.
+fn service_worker_container(page_url: &str, base_url: &str) -> Value {
+    let (page_reg, base_reg) = (page_url.to_string(), base_url.to_string());
+    let (page_get, base_get) = (page_url.to_string(), base_url.to_string());
+    let (page_all, base_all) = (page_url.to_string(), base_url.to_string());
+    let controller = sw::sw_controller(page_url, Some(page_url))
+        .map(|(scope, worker)| worker_object(&worker, &scope))
+        .unwrap_or(Value::Null);
+    let ready = match sw::sw_registration_for_url(page_url) {
+        Some(reg) => resolved_promise(registration_object(&reg.scope, page_url, base_url)),
+        // No registration yet: spec `ready` stays pending.
+        None => Value::Promise(new_promise_state()),
+    };
+    Value::obj(vec![
+        ("controller".into(), controller),
+        ("ready".into(), ready),
+        (
+            "register".into(),
+            Value::native("register", move |interp, _t, args| {
+                let script = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                let scope = args
+                    .get(1)
+                    .and_then(|options| object_get_own(options, "scope"))
+                    .map(|v| v.to_js_string());
+                let promise =
+                    register_service_worker(&page_reg, &base_reg, &script, scope.as_deref());
+                // Synchronous checkpoint: controllerchange /
+                // updatefound / worker messages queued during
+                // install/activate reach page listeners now.
+                deliver_pending_page_messages(interp);
+                Ok(promise)
+            }),
+        ),
+        (
+            "getRegistration".into(),
+            Value::native("getRegistration", move |_i, _t, args| {
+                let target = args
+                    .first()
+                    .map(|v| {
+                        resolve_url(&base_get, &v.to_js_string())
+                            .unwrap_or_else(|| v.to_js_string())
+                    })
+                    .unwrap_or_else(|| page_get.clone());
+                Ok(resolved_promise(
+                    sw::sw_registration_for_url(&target)
+                        .map(|reg| registration_object(&reg.scope, &page_get, &base_get))
+                        .unwrap_or(Value::Undefined),
+                ))
+            }),
+        ),
+        (
+            "getRegistrations".into(),
+            Value::native("getRegistrations", move |_i, _t, _a| {
+                let origin = crate::storage::origin_for_url(&page_all);
+                let regs: Vec<Value> = sw::sw_registrations()
+                    .into_iter()
+                    .filter(|reg| {
+                        origin.as_deref() == crate::storage::origin_for_url(&reg.scope).as_deref()
+                    })
+                    .map(|reg| registration_object(&reg.scope, &page_all, &base_all))
+                    .collect();
+                Ok(resolved_promise(Value::arr(regs)))
+            }),
+        ),
+        (
+            "addEventListener".into(),
+            Value::native("addEventListener", |interp, _t, args| {
+                if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
+                    interp.listeners.push(Listener {
+                        target: None,
+                        event: event.to_js_string(),
+                        handler: handler.clone(),
+                        property: false,
+                        once: false,
+                        capture: false,
+                    });
+                }
+                Ok(Value::Undefined)
+            }),
+        ),
+        (
+            "startMessages".into(),
+            Value::native("startMessages", |interp, _t, _a| {
+                deliver_pending_page_messages(interp);
+                Ok(Value::Undefined)
+            }),
+        ),
+    ])
+}
+
+/// Resolve a Cache API request argument (string | Request)
+/// against the realm base. Returns (url, method).
+fn cache_request_arg(base_url: &str, arg: Option<&Value>) -> Option<(String, String)> {
+    match arg {
+        Some(Value::Object(_)) if entry_list_type(arg.unwrap()).as_deref() == Some("Request") => {
+            let value = arg.unwrap();
+            Some((
+                object_get_own(value, "url")?.to_js_string(),
+                object_get_own(value, "method")
+                    .map(|v| v.to_js_string())
+                    .unwrap_or_else(|| "GET".into()),
+            ))
+        }
+        Some(value) => Some((
+            resolve_url(base_url, &value.to_js_string())?,
+            "GET".to_string(),
+        )),
+        None => None,
+    }
+}
+
+fn cache_match_options(arg: Option<&Value>) -> (bool, bool, Option<String>) {
+    let ignore_search = arg
+        .and_then(|o| object_get_own(o, "ignoreSearch"))
+        .map(|v| v.truthy())
+        .unwrap_or(false);
+    let ignore_method = arg
+        .and_then(|o| object_get_own(o, "ignoreMethod"))
+        .map(|v| v.truthy())
+        .unwrap_or(false);
+    let cache_name = arg
+        .and_then(|o| object_get_own(o, "cacheName"))
+        .map(|v| v.to_js_string());
+    (ignore_search, ignore_method, cache_name)
+}
+
+/// Fetch one URL for `cache.add`/`addAll` (interception
+/// bypassed, non-2xx is an error, bytes preserved).
+fn cache_fetch_for_add(url: &str, base_url: &str) -> Result<sw::CachedResponse, String> {
+    let _guard = sw_bypass_guard();
+    let fetched = fetch_api(url, base_url, &HttpRequest::get())
+        .map_err(|e| format!("cache.add fetch failed for {url}: {e}"))?;
+    if !(200..300).contains(&fetched.status) {
+        return Err(format!(
+            "cache.add fetch for {url} returned HTTP {}",
+            fetched.status
+        ));
+    }
+    Ok(sw::CachedResponse {
+        status: fetched.status,
+        headers: fetched
+            .headers
+            .into_iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"))
+            .collect(),
+        body: fetched.bytes,
+    })
+}
+
+/// One named Cache object bound to an origin + realm base.
+fn cache_object(origin: &str, name: &str, base_url: &str) -> Value {
+    let bind = |origin: &str, name: &str, base: &str| {
+        (origin.to_string(), name.to_string(), base.to_string())
+    };
+    let (o1, n1, b1) = bind(origin, name, base_url);
+    let (o2, n2, b2) = bind(origin, name, base_url);
+    let (o3, n3, b3) = bind(origin, name, base_url);
+    let (o4, n4, b4) = bind(origin, name, base_url);
+    let (o5, n5, b5) = bind(origin, name, base_url);
+    let (o6, n6, b6) = bind(origin, name, base_url);
+    let (o7, n7, _b7) = bind(origin, name, base_url);
+    Value::obj(vec![
+        (
+            "match".into(),
+            Value::native("match", move |_i, _t, args| {
+                let Some((url, method)) = cache_request_arg(&b1, args.first()) else {
+                    return Ok(rejected_named(
+                        "TypeError",
+                        "cache.match: bad request".into(),
+                    ));
+                };
+                let (ignore_search, ignore_method, _) = cache_match_options(args.get(1));
+                if method != "GET" && !ignore_method {
+                    return Ok(resolved_promise(Value::Undefined));
+                }
+                Ok(resolved_promise(
+                    sw::cache_match(&o1, &n1, &url, ignore_search)
+                        .map(|resp| cached_response_value(&resp, &url))
+                        .unwrap_or(Value::Undefined),
+                ))
+            }),
+        ),
+        (
+            "matchAll".into(),
+            Value::native("matchAll", move |_i, _t, args| {
+                let (ignore_search, _, _) = cache_match_options(args.get(1));
+                let url = match args.first() {
+                    Some(arg) if !matches!(arg, Value::Undefined) => {
+                        cache_request_arg(&b2, Some(arg)).map(|(url, _)| url)
+                    }
+                    _ => None,
+                };
+                let hits: Vec<Value> = sw::cache_match_all(&o2, &n2, url.as_deref(), ignore_search)
+                    .iter()
+                    .map(|resp| cached_response_value(resp, url.as_deref().unwrap_or("")))
+                    .collect();
+                Ok(resolved_promise(Value::arr(hits)))
+            }),
+        ),
+        (
+            "add".into(),
+            Value::native("add", move |_i, _t, args| {
+                let Some((url, method)) = cache_request_arg(&b3, args.first()) else {
+                    return Ok(rejected_named("TypeError", "cache.add: bad request".into()));
+                };
+                if method != "GET" {
+                    return Ok(rejected_named(
+                        "TypeError",
+                        "cache.add only accepts GET requests".into(),
+                    ));
+                }
+                match cache_fetch_for_add(&url, &b3)
+                    .and_then(|resp| sw::cache_put(&o3, &n3, "GET", &url, resp))
+                {
+                    Ok(()) => Ok(resolved_promise(Value::Undefined)),
+                    Err(message) => Ok(rejected_named("TypeError", message)),
+                }
+            }),
+        ),
+        (
+            "addAll".into(),
+            Value::native("addAll", move |_i, _t, args| {
+                let items = match args.first() {
+                    Some(Value::Array(items)) => items.borrow().clone(),
+                    _ => {
+                        return Ok(rejected_named(
+                            "TypeError",
+                            "cache.addAll: argument is not an array".into(),
+                        ))
+                    }
+                };
+                // Atomic: fetch everything first, store nothing
+                // on any failure (spec).
+                let mut fetched: Vec<(String, sw::CachedResponse)> = Vec::new();
+                for item in &items {
+                    let Some((url, method)) = cache_request_arg(&b4, Some(item)) else {
+                        return Ok(rejected_named(
+                            "TypeError",
+                            "cache.addAll: bad request".into(),
+                        ));
+                    };
+                    if method != "GET" {
+                        return Ok(rejected_named(
+                            "TypeError",
+                            "cache.addAll only accepts GET requests".into(),
+                        ));
+                    }
+                    if fetched.iter().any(|(seen, _)| *seen == url) {
+                        return Ok(rejected_named(
+                            "InvalidStateError",
+                            format!("cache.addAll: duplicate request {url}"),
+                        ));
+                    }
+                    match cache_fetch_for_add(&url, &b4) {
+                        Ok(resp) => fetched.push((url, resp)),
+                        Err(message) => return Ok(rejected_named("TypeError", message)),
+                    }
+                }
+                for (url, resp) in fetched {
+                    if let Err(message) = sw::cache_put(&o4, &n4, "GET", &url, resp) {
+                        return Ok(rejected_named("QuotaExceededError", message));
+                    }
+                }
+                Ok(resolved_promise(Value::Undefined))
+            }),
+        ),
+        (
+            "put".into(),
+            Value::native("put", move |_i, _t, args| {
+                let Some((url, method)) = cache_request_arg(&b5, args.first()) else {
+                    return Ok(rejected_named("TypeError", "cache.put: bad request".into()));
+                };
+                // Cross-origin put would store an opaque
+                // response unpadded; refused until CORS exists
+                // (SERVICE_WORKER.md security rules).
+                if crate::storage::origin_for_url(&url).as_deref() != Some(o5.as_str()) {
+                    return Ok(rejected_named(
+                        "TypeError",
+                        "cache.put: cross-origin responses are refused until CORS exists".into(),
+                    ));
+                }
+                let Some((status, _text, headers, body)) = args.get(1).and_then(response_parts)
+                else {
+                    return Ok(rejected_named(
+                        "TypeError",
+                        "cache.put: second argument is not a Response".into(),
+                    ));
+                };
+                let resp = sw::CachedResponse {
+                    status,
+                    headers,
+                    body: body.into_bytes(),
+                };
+                match sw::cache_put(&o5, &n5, &method, &url, resp) {
+                    Ok(()) => Ok(resolved_promise(Value::Undefined)),
+                    Err(message) => Ok(rejected_named("TypeError", message)),
+                }
+            }),
+        ),
+        (
+            "delete".into(),
+            Value::native("delete", move |_i, _t, args| {
+                let Some((url, _method)) = cache_request_arg(&b6, args.first()) else {
+                    return Ok(rejected_named(
+                        "TypeError",
+                        "cache.delete: bad request".into(),
+                    ));
+                };
+                Ok(resolved_promise(Value::Bool(sw::cache_delete_entry(
+                    &o6, &n6, &url,
+                ))))
+            }),
+        ),
+        (
+            "keys".into(),
+            Value::native("keys", move |_i, _t, _a| {
+                let keys: Vec<Value> = sw::cache_keys(&o7, &n7)
+                    .iter()
+                    .map(|url| request_object(url, "GET", Vec::new(), "", "cors", ""))
+                    .collect();
+                Ok(resolved_promise(Value::arr(keys)))
+            }),
+        ),
+    ])
+}
+
+/// The `caches` Cache Storage object for an origin.
+fn cache_storage_object(origin: &str, base_url: &str) -> Value {
+    let bind = |origin: &str, base: &str| (origin.to_string(), base.to_string());
+    let (o1, b1) = bind(origin, base_url);
+    let (o2, _b2) = bind(origin, base_url);
+    let (o3, _b3) = bind(origin, base_url);
+    let (o4, _b4) = bind(origin, base_url);
+    let (o5, b5) = bind(origin, base_url);
+    Value::obj(vec![
+        (
+            "open".into(),
+            Value::native("open", move |_i, _t, args| {
+                let name = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                match sw::cache_storage_open(&o1, &name) {
+                    Ok(()) => Ok(resolved_promise(cache_object(&o1, &name, &b1))),
+                    Err(message) => Ok(rejected_named("QuotaExceededError", message)),
+                }
+            }),
+        ),
+        (
+            "has".into(),
+            Value::native("has", move |_i, _t, args| {
+                let name = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                Ok(resolved_promise(Value::Bool(sw::cache_storage_has(
+                    &o2, &name,
+                ))))
+            }),
+        ),
+        (
+            "delete".into(),
+            Value::native("delete", move |_i, _t, args| {
+                let name = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                Ok(resolved_promise(Value::Bool(sw::cache_storage_delete(
+                    &o3, &name,
+                ))))
+            }),
+        ),
+        (
+            "keys".into(),
+            Value::native("keys", move |_i, _t, _a| {
+                let names: Vec<Value> = sw::cache_storage_keys(&o4)
+                    .into_iter()
+                    .map(Value::Str)
+                    .collect();
+                Ok(resolved_promise(Value::arr(names)))
+            }),
+        ),
+        (
+            "match".into(),
+            Value::native("match", move |_i, _t, args| {
+                let Some((url, method)) = cache_request_arg(&b5, args.first()) else {
+                    return Ok(rejected_named(
+                        "TypeError",
+                        "caches.match: bad request".into(),
+                    ));
+                };
+                let (ignore_search, ignore_method, cache_name) = cache_match_options(args.get(1));
+                if method != "GET" && !ignore_method {
+                    return Ok(resolved_promise(Value::Undefined));
+                }
+                Ok(resolved_promise(
+                    sw::cache_storage_match(&o5, &url, ignore_search, cache_name.as_deref())
+                        .map(|resp| cached_response_value(&resp, &url))
+                        .unwrap_or(Value::Undefined),
+                ))
+            }),
+        ),
+    ])
 }
 
 impl<'d> Interp<'d> {
@@ -9049,9 +10740,11 @@ impl<'d> Interp<'d> {
                 }
             }),
         );
-        set(
-            "navigator",
-            Value::obj(vec![
+        {
+            // `navigator.serviceWorker` exists only in secure
+            // contexts in the page realm (spec feature
+            // detection: `'serviceWorker' in navigator`).
+            let mut navigator_pairs: Vec<(String, Value)> = vec![
                 (
                     "userAgent".into(),
                     Value::Str(
@@ -9060,8 +10753,21 @@ impl<'d> Interp<'d> {
                 ),
                 ("language".into(), Value::Str("en".into())),
                 ("platform".into(), Value::Str("Crabby".into())),
-            ]),
-        );
+                ("onLine".into(), Value::Bool(true)),
+            ];
+            if matches!(self.realm, Realm::Page)
+                && sw::is_secure_context(&self.doc.source_url.clone())
+            {
+                navigator_pairs.push((
+                    "serviceWorker".into(),
+                    service_worker_container(
+                        &self.doc.source_url.clone(),
+                        &self.doc.base_url.clone(),
+                    ),
+                ));
+            }
+            set("navigator", Value::obj(navigator_pairs));
+        }
         set(
             "screen",
             Value::obj(vec![
@@ -9558,6 +11264,8 @@ impl<'d> Interp<'d> {
         set("Date", ctor_object("Date", Vec::new()));
         set("RegExp", ctor_object("RegExp", Vec::new()));
         set("Headers", ctor_object("Headers", Vec::new()));
+        set("Response", ctor_object("Response", Vec::new()));
+        set("Request", ctor_object("Request", Vec::new()));
         set("FormData", ctor_object("FormData", Vec::new()));
         set(
             "URLSearchParams",
@@ -9748,7 +11456,17 @@ impl<'d> Interp<'d> {
                         ("message".into(), Value::Str(message)),
                     ])))
                 };
-                let raw = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                // fetch(requestObject, init?) merges the
+                // Request's url/method/headers/body under init.
+                let request_arg = args
+                    .first()
+                    .filter(|v| entry_list_type(v).as_deref() == Some("Request"));
+                let raw = match request_arg {
+                    Some(req) => object_get_own(req, "url")
+                        .map(|v| v.to_js_string())
+                        .unwrap_or_default(),
+                    None => args.first().map(|v| v.to_js_string()).unwrap_or_default(),
+                };
                 if raw.is_empty() {
                     return reject("fetch: URL is required".into());
                 }
@@ -9758,6 +11476,11 @@ impl<'d> Interp<'d> {
                 let init_prop = |name: &str| object_get_own(&init, name);
                 let method = init_prop("method")
                     .map(|v| v.to_js_string())
+                    .or_else(|| {
+                        request_arg
+                            .and_then(|req| object_get_own(req, "method"))
+                            .map(|v| v.to_js_string())
+                    })
                     .unwrap_or_else(|| "GET".into());
                 // Standard methods normalize to uppercase; custom
                 // methods keep their case, per spec.
@@ -9768,6 +11491,17 @@ impl<'d> Interp<'d> {
                     _ => method,
                 };
                 let mut headers: Vec<(String, String)> = Vec::new();
+                if init_prop("headers").is_none() {
+                    if let Some(req_headers) =
+                        request_arg.and_then(|req| object_get_own(req, "headers"))
+                    {
+                        if let Ok(pairs) = pairs_from_init(&req_headers) {
+                            for (name, value) in pairs {
+                                entries_append(EntryListKind::Headers, &mut headers, &name, &value);
+                            }
+                        }
+                    }
+                }
                 if let Some(headers_init) = init_prop("headers") {
                     match pairs_from_init(&headers_init) {
                         Ok(pairs) => {
@@ -9823,6 +11557,17 @@ impl<'d> Interp<'d> {
                         },
                     }
                 }
+                if !has_body {
+                    if let Some(req_body) =
+                        request_arg.and_then(|req| object_get_own(req, "__crabby_body"))
+                    {
+                        let text = req_body.to_js_string();
+                        if !text.is_empty() {
+                            body = text.into_bytes();
+                            has_body = true;
+                        }
+                    }
+                }
                 if has_body && (method == "GET" || method == "HEAD") {
                     return reject(format!("fetch: {method} requests cannot have a body"));
                 }
@@ -9874,6 +11619,146 @@ impl<'d> Interp<'d> {
             "sessionStorage",
             make_session_storage(self.session_storage.clone()),
         );
+        // Cache Storage exists in secure contexts in both
+        // realms (page + worker), partitioned by origin.
+        if sw::is_secure_context(&self.doc.source_url.clone()) {
+            if let Some(origin) = crate::storage::origin_for_url(&self.doc.source_url.clone()) {
+                set(
+                    "caches",
+                    cache_storage_object(&origin, &self.doc.base_url.clone()),
+                );
+            }
+        }
+        if let Realm::Worker { scope, script_url } = self.realm.clone() {
+            // Worker global scope: self/registration/clients/
+            // skipWaiting/importScripts, and no DOM or page
+            // globals (feature detection sees them absent).
+            set("self", Value::Window);
+            set(
+                "registration",
+                registration_object(&scope, &script_url, &script_url),
+            );
+            let claim_scope = scope.clone();
+            let match_scope = scope.clone();
+            let get_scope = scope.clone();
+            set(
+                "clients",
+                Value::obj(vec![
+                    (
+                        "matchAll".into(),
+                        Value::native("matchAll", move |_i, _t, args| {
+                            // Live registry (Leap-18): real
+                            // documents under this scope.
+                            let options = args.first();
+                            let include_uncontrolled = options
+                                .and_then(|o| object_get_own(o, "includeUncontrolled"))
+                                .map(|v| v.truthy())
+                                .unwrap_or(false);
+                            let type_filter = options
+                                .and_then(|o| object_get_own(o, "type"))
+                                .map(|v| v.to_js_string())
+                                .unwrap_or_else(|| "window".into());
+                            if type_filter != "window" && type_filter != "all" {
+                                // No worker/sharedworker clients
+                                // exist in this subset.
+                                return Ok(resolved_promise(Value::arr(Vec::new())));
+                            }
+                            let clients: Vec<Value> =
+                                sw::sw_clients_for_scope(&match_scope, include_uncontrolled)
+                                    .iter()
+                                    .map(|client| client_object(client, &match_scope))
+                                    .collect();
+                            Ok(resolved_promise(Value::arr(clients)))
+                        }),
+                    ),
+                    (
+                        "get".into(),
+                        Value::native("get", move |_i, _t, args| {
+                            let id = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                            let found = sw::sw_clients_for_scope(&get_scope, true)
+                                .into_iter()
+                                .find(|client| client.id == id)
+                                .map(|client| client_object(&client, &get_scope))
+                                .unwrap_or(Value::Undefined);
+                            Ok(resolved_promise(found))
+                        }),
+                    ),
+                    (
+                        "claim".into(),
+                        Value::native("claim", move |_i, _t, _a| {
+                            sw::sw_claim(&claim_scope);
+                            Ok(resolved_promise(Value::Undefined))
+                        }),
+                    ),
+                    (
+                        "openWindow".into(),
+                        Value::native("openWindow", |_i, _t, _a| {
+                            Ok(rejected_named(
+                                "NotSupportedError",
+                                "clients.openWindow is not wired yet (SERVICE_WORKER.md)".into(),
+                            ))
+                        }),
+                    ),
+                ]),
+            );
+            set(
+                "skipWaiting",
+                Value::native("skipWaiting", |interp, _t, _a| {
+                    interp.sw_skip_waiting = true;
+                    // A waiting worker promoting itself.
+                    if let Realm::Worker { scope, .. } = interp.realm.clone() {
+                        if sw::sw_promote_waiting(&scope) {
+                            sw::sw_activate_succeeded(&scope);
+                        }
+                    }
+                    Ok(resolved_promise(Value::Undefined))
+                }),
+            );
+            let import_base = script_url.clone();
+            set(
+                "importScripts",
+                Value::native("importScripts", move |interp, _t, args| {
+                    for arg in args {
+                        let raw = arg.to_js_string();
+                        let Some(url) = resolve_url(&import_base, &raw) else {
+                            return Err(type_error(format!(
+                                "importScripts: {raw} is not a loadable URL"
+                            )));
+                        };
+                        let fetched = fetch_worker_script(&url, &import_base).map_err(|e| {
+                            throw_error("NetworkError", format!("importScripts {url} failed: {e}"))
+                        })?;
+                        if !(200..300).contains(&fetched.status) {
+                            return Err(throw_error(
+                                "NetworkError",
+                                format!("importScripts {url} returned HTTP {}", fetched.status),
+                            ));
+                        }
+                        interp
+                            .run_source(&fetched.body)
+                            .map_err(|e| throw_error("Error", e))?;
+                    }
+                    Ok(Value::Undefined)
+                }),
+            );
+            for name in [
+                "window",
+                "document",
+                "innerWidth",
+                "innerHeight",
+                "devicePixelRatio",
+                "matchMedia",
+                "screen",
+                "history",
+                "alert",
+                "confirm",
+                "prompt",
+                "localStorage",
+                "sessionStorage",
+            ] {
+                self.globals.remove(name);
+            }
+        }
     }
 }
 
@@ -11647,5 +13532,543 @@ mod tests {
             Some("local")
         );
         crate::storage::storage_clear_origin("https://example.com");
+    }
+    // ---- service workers (Leap-17): localhost is a secure
+    // context, so a local HTTP fixture exercises the real
+    // register/install/cache/intercept path offline. Each test
+    // binds its own port, so scopes never collide in the
+    // process-wide store.
+
+    fn sw_fixture_server(
+        routes: Vec<(&'static str, &'static str, String)>,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hits_thread = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 8192];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                hits_thread.lock().unwrap().push(path.clone());
+                let (status, content_type, body) = routes
+                    .iter()
+                    .find(|(route, _, _)| *route == path)
+                    .map(|(_, ct, body)| (200, *ct, body.clone()))
+                    .unwrap_or((404, "text/plain", "not found".to_string()));
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (port, hits)
+    }
+
+    fn run_at(url: &str, script: &str) -> (Document, ScriptReport) {
+        let html = format!(
+            "<html><head><title>T</title></head><body><p id=\"out\">idle</p>\
+             <script>{script}</script></body></html>"
+        );
+        let mut doc = parse_html(&html, url);
+        let report = run_document_scripts(&mut doc);
+        (doc, report)
+    }
+
+    #[test]
+    fn service_worker_register_cache_and_offline_navigation() {
+        let _guard = crate::service_worker::SW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let worker = r#"
+            self.addEventListener('install', (e) => {
+              e.waitUntil(caches.open('v1').then((c) => c.addAll(['/offline.html'])));
+            });
+            self.addEventListener('fetch', (e) => {
+              e.respondWith(caches.match(e.request).then((hit) =>
+                hit || new Response('from-worker:' + new URL(e.request.url).pathname,
+                  { headers: { 'Content-Type': 'text/html' } })));
+            });
+        "#;
+        // URL constructor may not exist in the subset; keep the
+        // worker to APIs this slice guarantees.
+        let worker = worker.replace("new URL(e.request.url).pathname", "e.request.url");
+        let (port, hits) = sw_fixture_server(vec![
+            ("/sw.js", "text/javascript", worker),
+            (
+                "/offline.html",
+                "text/html",
+                "<html><body>offline-page</body></html>".to_string(),
+            ),
+        ]);
+        let base = format!("http://127.0.0.1:{port}");
+        let (doc, report) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            const out = document.getElementById('out');
+            out.textContent = ('serviceWorker' in navigator) + '/' + (typeof caches);
+            navigator.serviceWorker.register('/sw.js').then((reg) => {
+              out.textContent += ' scope=' + reg.scope + ' active=' +
+                (reg.active && reg.active.state);
+              return caches.keys();
+            }).then((names) => { out.textContent += ' caches=' + names.join(','); });
+            "#,
+        );
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("true/object"), "{text}");
+        assert!(text.contains(&format!("scope={base}/")), "{text}");
+        assert!(text.contains("active=activated"), "{text}");
+        assert!(text.contains("caches=v1"), "{text}");
+        // Navigation to the cached page is served by the worker
+        // without a network hit for it beyond install's addAll.
+        let before = hits.lock().unwrap().len();
+        let fetched = crate::engine::fetch(&format!("{base}/offline.html")).unwrap();
+        assert!(fetched.body.contains("offline-page"), "{}", fetched.body);
+        assert_eq!(
+            hits.lock().unwrap().len(),
+            before,
+            "cache hit must not fetch"
+        );
+        // An uncached navigation gets the worker's synthetic
+        // response, also without network.
+        let fetched = crate::engine::fetch(&format!("{base}/other.html")).unwrap();
+        assert!(fetched.body.contains("from-worker:"), "{}", fetched.body);
+        assert_eq!(hits.lock().unwrap().len(), before);
+        // JS fetch() from the controlled page is intercepted.
+        let (doc, report) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            fetch('/api/data').then((r) => r.text()).then((t) => {
+              document.getElementById('out').textContent = t;
+            });
+            "#,
+        );
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("from-worker:"),
+            "{}",
+            doc.plain_text()
+        );
+        // Controller is visible on the controlled page.
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            "document.getElementById('out').textContent = \
+             navigator.serviceWorker.controller ? \
+             navigator.serviceWorker.controller.state : 'none';",
+        );
+        assert!(
+            doc.plain_text().contains("activated"),
+            "{}",
+            doc.plain_text()
+        );
+        // Unregister removes control; next navigation hits network.
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            navigator.serviceWorker.getRegistration().then((reg) => reg.unregister())
+              .then((ok) => { document.getElementById('out').textContent = 'unreg=' + ok; });
+            "#,
+        );
+        assert!(
+            doc.plain_text().contains("unreg=true"),
+            "{}",
+            doc.plain_text()
+        );
+        let fetched = crate::engine::fetch(&format!("{base}/offline.html")).unwrap();
+        assert!(hits.lock().unwrap().len() > before);
+        assert!(fetched.body.contains("offline-page"));
+    }
+
+    #[test]
+    fn service_worker_scope_isolation_and_no_dom_in_worker() {
+        let _guard = crate::service_worker::SW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let worker = r#"
+            self.addEventListener('fetch', (e) => {
+              e.respondWith(new Response(
+                'worker doc=' + typeof document + ' win=' + typeof window +
+                ' ls=' + typeof localStorage + ' scope=' + self.registration.scope,
+                { headers: { 'Content-Type': 'text/plain' } }));
+            });
+        "#;
+        let (port, _hits) = sw_fixture_server(vec![
+            ("/app/sw.js", "text/javascript", worker.to_string()),
+            (
+                "/other/page.html",
+                "text/html",
+                "<html><body>network</body></html>".into(),
+            ),
+        ]);
+        let base = format!("http://127.0.0.1:{port}");
+        let (doc, report) = run_at(
+            &format!("{base}/app/index.html"),
+            "navigator.serviceWorker.register('/app/sw.js').then((reg) => {\
+               document.getElementById('out').textContent = reg.scope; });",
+        );
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains(&format!("{base}/app/")),
+            "{}",
+            doc.plain_text()
+        );
+        // Inside scope: intercepted, and the worker realm has no DOM.
+        let fetched = crate::engine::fetch(&format!("{base}/app/page.html")).unwrap();
+        assert!(fetched.body.contains("doc=undefined"), "{}", fetched.body);
+        assert!(fetched.body.contains("win=undefined"), "{}", fetched.body);
+        assert!(fetched.body.contains("ls=undefined"), "{}", fetched.body);
+        assert!(
+            fetched.body.contains(&format!("scope={base}/app/")),
+            "{}",
+            fetched.body
+        );
+        // Outside scope: network, untouched.
+        let fetched = crate::engine::fetch(&format!("{base}/other/page.html")).unwrap();
+        assert!(fetched.body.contains("network"), "{}", fetched.body);
+        // A wider scope than the script directory is refused
+        // without Service-Worker-Allowed.
+        let (doc, _) = run_at(
+            &format!("{base}/app/index.html"),
+            "navigator.serviceWorker.register('/app/sw.js', { scope: '/' })\
+               .then(() => { document.getElementById('out').textContent = 'wide-ok'; })\
+               .catch((e) => { document.getElementById('out').textContent = 'wide-err:' + e.name; });",
+        );
+        assert!(
+            doc.plain_text().contains("wide-err:TypeError"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn service_worker_insecure_and_bad_script_rejected() {
+        let _guard = crate::service_worker::SW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Insecure origin: no serviceWorker, no caches (feature
+        // detection), exactly like real browsers.
+        let (doc, report) = run_at(
+            "http://example.com/page.html",
+            "document.getElementById('out').textContent = \
+             ('serviceWorker' in navigator) + '/' + (typeof caches);",
+        );
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("false/undefined"),
+            "{}",
+            doc.plain_text()
+        );
+        // Cross-origin script and non-JS content type reject.
+        let (port, _hits) = sw_fixture_server(vec![
+            ("/sw.html", "text/html", "<html>not js</html>".into()),
+            (
+                "/bad.js",
+                "text/javascript",
+                "throw new Error('boom');".into(),
+            ),
+        ]);
+        let base = format!("http://127.0.0.1:{port}");
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            const out = document.getElementById('out');
+            navigator.serviceWorker.register('https://example.com/sw.js')
+              .catch((e) => { out.textContent = 'xorigin:' + e.name; });
+            "#,
+        );
+        assert!(
+            doc.plain_text().contains("xorigin:TypeError"),
+            "{}",
+            doc.plain_text()
+        );
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            navigator.serviceWorker.register('/sw.html')
+              .then(() => { document.getElementById('out').textContent = 'html-ok'; })
+              .catch((e) => { document.getElementById('out').textContent = 'html-err'; });
+            "#,
+        );
+        assert!(
+            doc.plain_text().contains("html-err"),
+            "{}",
+            doc.plain_text()
+        );
+        // A worker whose top level throws fails registration and
+        // leaves no registration behind.
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            navigator.serviceWorker.register('/bad.js')
+              .then(() => { document.getElementById('out').textContent = 'bad-ok'; })
+              .catch(() => { document.getElementById('out').textContent = 'bad-err'; });
+            "#,
+        );
+        assert!(doc.plain_text().contains("bad-err"), "{}", doc.plain_text());
+        assert!(crate::service_worker::sw_registration_for_url(&format!("{base}/x")).is_none());
+    }
+
+    #[test]
+    fn service_worker_update_waits_and_respondwith_rejection() {
+        let _guard = crate::service_worker::SW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // v1 active; registering a changed script (different
+        // URL, same scope) waits behind it without skipWaiting.
+        let v1 = "self.addEventListener('fetch', (e) => {\
+                    e.respondWith(new Response('v1', \
+                      { headers: { 'Content-Type': 'text/plain' } })); });";
+        let v2 = "self.addEventListener('fetch', (e) => {\
+                    e.respondWith(Promise.reject(new Error('nope'))); });";
+        let (port, _hits) = sw_fixture_server(vec![
+            ("/sw1.js", "text/javascript", v1.to_string()),
+            ("/sw2.js", "text/javascript", v2.to_string()),
+        ]);
+        let base = format!("http://127.0.0.1:{port}");
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            "navigator.serviceWorker.register('/sw1.js', { scope: '/' })\
+               .then((reg) => { document.getElementById('out').textContent = \
+                 'active=' + reg.active.state; });",
+        );
+        assert!(
+            doc.plain_text().contains("active=activated"),
+            "{}",
+            doc.plain_text()
+        );
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            "navigator.serviceWorker.register('/sw2.js', { scope: '/' })\
+               .then((reg) => { document.getElementById('out').textContent = \
+                 'waiting=' + (reg.waiting && reg.waiting.state) + \
+                 ' active=' + (reg.active && reg.active.scriptURL); });",
+        );
+        let text = doc.plain_text();
+        assert!(text.contains("waiting=installed"), "{text}");
+        assert!(text.contains("sw1.js"), "{text}");
+        // v1 still serves while v2 waits.
+        let fetched = crate::engine::fetch(&format!("{base}/page")).unwrap();
+        assert_eq!(fetched.body, "v1");
+        // Promote v2 via the store (clients-closed path), then a
+        // rejected respondWith is a network error, not a page.
+        assert!(crate::service_worker::sw_promote_waiting(&format!(
+            "{base}/"
+        )));
+        crate::service_worker::sw_activate_succeeded(&format!("{base}/"));
+        let err = crate::engine::fetch(&format!("{base}/page")).unwrap_err();
+        assert!(err.to_string().contains("respondWith rejected"), "{err}");
+    }
+
+    #[test]
+    fn cache_storage_page_api_put_match_delete() {
+        let _guard = crate::service_worker::SW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (port, _hits) = sw_fixture_server(vec![]);
+        let base = format!("http://127.0.0.1:{port}");
+        let (doc, report) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            const out = document.getElementById('out');
+            caches.open('data').then((cache) =>
+              cache.put('/item?x=1', new Response('payload',
+                { headers: { 'Content-Type': 'text/plain' } }))
+              .then(() => cache.match('/item?x=2', { ignoreSearch: true }))
+              .then((hit) => hit.text())
+              .then((t) => { out.textContent = 'hit=' + t; return cache.keys(); })
+              .then((keys) => { out.textContent += ' keys=' + keys.length +
+                ' ' + keys[0].url; return caches.has('data'); })
+              .then((has) => { out.textContent += ' has=' + has;
+                return caches.delete('data'); })
+              .then((deleted) => { out.textContent += ' deleted=' + deleted; })
+            ).catch((e) => { out.textContent = 'err:' + e.message; });
+            "#,
+        );
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("hit=payload"), "{text}");
+        assert!(text.contains("keys=1"), "{text}");
+        assert!(text.contains("/item?x=1"), "{text}");
+        assert!(text.contains("has=true deleted=true"), "{text}");
+        // Cross-origin put is refused honestly.
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            caches.open('x').then((c) =>
+              c.put('https://example.com/a', new Response('no')))
+              .then(() => { document.getElementById('out').textContent = 'xput-ok'; })
+              .catch(() => { document.getElementById('out').textContent = 'xput-err'; });
+            "#,
+        );
+        assert!(
+            doc.plain_text().contains("xput-err"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+    #[test]
+    fn service_worker_clients_postmessage_and_retained_state() {
+        let _guard = crate::service_worker::SW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Top-level `count` must survive between message events
+        // (retained realm, Leap-18); clients.matchAll must see
+        // the live page client; replies travel source.postMessage.
+        let worker = r#"
+            let count = 0;
+            self.addEventListener('activate', (e) => {
+              e.waitUntil(clients.claim());
+            });
+            self.addEventListener('message', (e) => {
+              count += 1;
+              e.source.postMessage({ count: count, got: e.data.n });
+            });
+            self.addEventListener('fetch', (e) => {
+              e.respondWith(clients.matchAll().then((cs) =>
+                new Response('clients=' + cs.length +
+                  ' url=' + (cs[0] && cs[0].url) +
+                  ' focused=' + (cs[0] && cs[0].focused) +
+                  ' count=' + count + ' clientId=' + (e.clientId !== ''),
+                  { headers: { 'Content-Type': 'text/plain' } })));
+            });
+        "#;
+        let (port, _hits) =
+            sw_fixture_server(vec![("/sw.js", "text/javascript", worker.to_string())]);
+        let base = format!("http://127.0.0.1:{port}");
+        let (doc, report) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            const out = document.getElementById('out');
+            let log = '';
+            navigator.serviceWorker.addEventListener('controllerchange', () => {
+              log += 'controllerchange ';
+            });
+            navigator.serviceWorker.addEventListener('message', (e) => {
+              log += 'reply' + e.data.count + ':' + e.data.got + ' ';
+              out.textContent = log;
+            });
+            navigator.serviceWorker.register('/sw.js').then((reg) => {
+              const target = navigator.serviceWorker.controller || reg.active;
+              target.postMessage({ n: 1 });
+              target.postMessage({ n: 2 });
+              out.textContent = log + 'done';
+            });
+            "#,
+        );
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("controllerchange"), "{text}");
+        assert!(text.contains("reply1:1"), "{text}");
+        assert!(text.contains("reply2:2"), "{text}");
+        // Fetch event sees the live client and retained count=2.
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            "fetch('/api').then((r) => r.text()).then((t) => { \
+               document.getElementById('out').textContent = t; });",
+        );
+        let text = doc.plain_text();
+        assert!(text.contains("clients=1"), "{text}");
+        assert!(text.contains(&format!("url={base}/index.html")), "{text}");
+        assert!(text.contains("focused=true"), "{text}");
+        assert!(text.contains("count=2"), "{text}");
+        assert!(text.contains("clientId=true"), "{text}");
+        // Uncloneable payload is a DataCloneError, not a drop.
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            try {
+              navigator.serviceWorker.controller.postMessage(() => 1);
+              document.getElementById('out').textContent = 'clone-ok';
+            } catch (e) {
+              document.getElementById('out').textContent = 'clone-' + e.name;
+            }
+            "#,
+        );
+        assert!(
+            doc.plain_text().contains("clone-DataCloneError"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn service_worker_sync_preload_and_push_absent() {
+        let _guard = crate::service_worker::SW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let worker = r#"
+            self.addEventListener('sync', (e) => {
+              e.waitUntil(caches.open('sync').then((c) =>
+                c.put('/tag', new Response(e.tag))));
+            });
+            self.addEventListener('fetch', (e) => {
+              if (e.request.url.indexOf('plain') !== -1) { return; }
+              e.respondWith(e.preloadResponse.then((pre) =>
+                pre ? pre.text().then((t) =>
+                        new Response('preload:' + t,
+                          { headers: { 'Content-Type': 'text/plain' } }))
+                    : new Response('no-preload',
+                        { headers: { 'Content-Type': 'text/plain' } })));
+            });
+        "#;
+        let (port, hits) = sw_fixture_server(vec![
+            ("/sw.js", "text/javascript", worker.to_string()),
+            ("/page.html", "text/html", "network-page".to_string()),
+            ("/plain.html", "text/html", "plain-network".to_string()),
+        ]);
+        let base = format!("http://127.0.0.1:{port}");
+        let (doc, report) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            const out = document.getElementById('out');
+            navigator.serviceWorker.register('/sw.js').then((reg) => {
+              out.textContent = 'push=' + (typeof PushManager) +
+                '/' + ('pushManager' in reg) +
+                ' periodic=' + ('periodicSync' in reg);
+              return reg.navigationPreload.enable()
+                .then(() => reg.navigationPreload.setHeaderValue('crabby'))
+                .then(() => reg.navigationPreload.getState())
+                .then((state) => {
+                  out.textContent += ' preload=' + state.enabled + '/' + state.headerValue;
+                  return reg.sync.register('outbox');
+                })
+                .then(() => reg.sync.getTags())
+                .then((tags) => {
+                  out.textContent += ' tags=' + tags.length;
+                  return caches.match('/tag');
+                })
+                .then((hit) => hit.text())
+                .then((t) => { out.textContent += ' synced=' + t; });
+            }).catch((e) => { out.textContent = 'err:' + e.message; });
+            "#,
+        );
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains("push=undefined/false periodic=false"),
+            "{text}"
+        );
+        assert!(text.contains("preload=true/crabby"), "{text}");
+        assert!(text.contains("tags=0 synced=outbox"), "{text}");
+        // Navigation preload: worker answers from preloadResponse.
+        let fetched = crate::engine::fetch(&format!("{base}/page.html")).unwrap();
+        assert_eq!(fetched.body, "preload:network-page");
+        // No respondWith: the preload response serves directly,
+        // exactly one network hit for the navigation.
+        let before = hits.lock().unwrap().len();
+        let fetched = crate::engine::fetch(&format!("{base}/plain.html")).unwrap();
+        assert_eq!(fetched.body, "plain-network");
+        assert_eq!(hits.lock().unwrap().len(), before + 1);
     }
 }

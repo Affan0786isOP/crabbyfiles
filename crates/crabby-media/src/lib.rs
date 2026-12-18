@@ -124,6 +124,8 @@ pub mod dsp;
 pub mod flac;
 pub mod h264;
 pub mod h264_recon;
+#[cfg(test)]
+mod hostile_tests;
 pub mod i18n;
 pub mod library;
 pub mod lyrics;
@@ -240,7 +242,9 @@ pub use opus::{parse_opus_head, parse_opus_packet, OpusHead, OpusMode, OpusPacke
 pub use output::{Engine, EngineOutput, NullSink, PcmSink, PipeSink, ResamplingSink};
 pub use persist::{
     apply as apply_media_state, capture as capture_media_state, default_state_path,
-    load as load_media_state, save as save_media_state, MediaState, RestoreReport,
+    load as load_media_state, save as save_media_state,
+    save_with_report as save_media_state_with_report, MediaState, RestoreReport, SaveOutcome,
+    SerializeReport,
 };
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};

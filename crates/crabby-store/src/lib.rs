@@ -134,6 +134,7 @@ pub use channels::{
     assess_channel_switch, evaluate_offer, evaluate_offers, plan_rollback, rollout_bucket, Channel,
     ChannelSwitch, OfferDecision, RollbackPlan, RollbackRefusal, UpdatePolicy, VersionHistory,
 };
+pub mod txn;
 pub mod update_plan;
 pub use library::{
     audit_library, reclaim_library, ArtifactLocation, ArtifactRole, Integrity, LibraryAudit,
@@ -142,6 +143,10 @@ pub use library::{
 pub use state::{
     generate_device_id, load_state, save_state, state_path, valid_app_id, valid_device_id,
     JournalEntry, JournalKind, StoreState, MAX_JOURNAL_ENTRIES, STATE_FILE,
+};
+pub use txn::{
+    begin_install, commit_install, pending_txn, recover_installs, txn_path, InstallTxn,
+    RecoveryOutcome, RecoveryReport, TXN_FILE,
 };
 pub use update_plan::{
     assess_migration, build_update_plan, channel_switch_report, compare_versions, downgrade_guard,

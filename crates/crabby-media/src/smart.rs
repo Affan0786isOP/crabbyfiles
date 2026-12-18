@@ -281,6 +281,11 @@ pub enum SmartSort {
     Rating,
 }
 
+/// Persistence caps for smart playlists.
+pub const MAX_SMART_RULES: usize = 256;
+pub const MAX_SMART_LIMIT: usize = 100_000;
+pub const MAX_SMART_TEXT_BYTES: usize = 256 * 1024;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SmartPlaylist {
     pub name: String,
@@ -379,11 +384,35 @@ impl SmartPlaylist {
         out
     }
 
-    /// Compact persistence form (one rule per line).
+    /// Compact persistence form (one rule per line). Name
+    /// and rule text are single-lined/capped so a crafted
+    /// name cannot inject extra records into the file.
     pub fn to_text(&self) -> String {
+        self.to_text_with_report().0
+    }
+
+    /// [`SmartPlaylist::to_text`] plus the number of rules
+    /// dropped. Serialize-side caps mirror [`from_text`]:
+    /// at most [`MAX_SMART_RULES`] rules and
+    /// [`MAX_SMART_TEXT_BYTES`] bytes total (first rules
+    /// win; a rule that does not fit is skipped whole,
+    /// never truncated mid-line), the limit is clamped to
+    /// [`MAX_SMART_LIMIT`], and non-finite number/range
+    /// rules — which `from_text` would drop — are not
+    /// written. The output therefore always reloads
+    /// instead of producing a text `from_text` refuses.
+    ///
+    /// [`from_text`]: SmartPlaylist::from_text
+    pub fn to_text_with_report(&self) -> (String, usize) {
+        let one_line = |t: &str| -> String {
+            t.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(500)
+                .collect()
+        };
         let mut out = format!(
             "crabby-smart 1\nname {}\nmode {}\nsort {:?} {}\n",
-            self.name,
+            one_line(&self.name),
             match self.mode {
                 MatchMode::All => "all",
                 MatchMode::Any => "any",
@@ -392,29 +421,50 @@ impl SmartPlaylist {
             if self.descending { "desc" } else { "asc" },
         );
         if let Some(limit) = self.limit {
-            out.push_str(&format!("limit {limit}\n"));
+            out.push_str(&format!("limit {}\n", limit.min(MAX_SMART_LIMIT)));
         }
-        for rule in &self.rules {
-            out.push_str(&format!("rule {:?} {:?} ", rule.field, rule.op));
-            match &rule.value {
-                RuleValue::Text(t) => out.push_str(&format!("text {t}\n")),
-                RuleValue::Number(n) => out.push_str(&format!("num {n}\n")),
-                RuleValue::Range(lo, hi) => out.push_str(&format!("range {lo} {hi}\n")),
+        let mut dropped = self.rules.len().saturating_sub(MAX_SMART_RULES);
+        for rule in self.rules.iter().take(MAX_SMART_RULES) {
+            let line = match &rule.value {
+                RuleValue::Text(t) => {
+                    format!("rule {:?} {:?} text {}\n", rule.field, rule.op, one_line(t))
+                }
+                RuleValue::Number(n) if n.is_finite() => {
+                    format!("rule {:?} {:?} num {n}\n", rule.field, rule.op)
+                }
+                RuleValue::Range(lo, hi) if lo.is_finite() && hi.is_finite() => {
+                    format!("rule {:?} {:?} range {lo} {hi}\n", rule.field, rule.op)
+                }
+                _ => {
+                    dropped += 1;
+                    continue;
+                }
+            };
+            if out.len() + line.len() > MAX_SMART_TEXT_BYTES {
+                dropped += 1;
+                continue;
             }
+            out.push_str(&line);
         }
-        out
+        debug_assert!(out.len() <= MAX_SMART_TEXT_BYTES);
+        (out, dropped)
     }
 
     pub fn from_text(text: &str) -> Option<SmartPlaylist> {
+        // Bounded input: a planted smart-playlist file cannot
+        // carry unbounded rules/name text into evaluation.
+        if text.len() > MAX_SMART_TEXT_BYTES || text.contains('\0') {
+            return None;
+        }
         let mut lines = text.lines();
-        if !lines.next()?.trim().starts_with("crabby-smart ") {
+        if lines.next()?.trim() != "crabby-smart 1" {
             return None;
         }
         let mut playlist = SmartPlaylist::new("Smart Playlist");
         for line in lines {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("name ") {
-                playlist.name = rest.to_string();
+                playlist.name = rest.chars().take(500).collect();
             } else if let Some(rest) = line.strip_prefix("mode ") {
                 playlist.mode = if rest == "any" {
                     MatchMode::Any
@@ -422,7 +472,7 @@ impl SmartPlaylist {
                     MatchMode::All
                 };
             } else if let Some(rest) = line.strip_prefix("limit ") {
-                playlist.limit = rest.parse().ok();
+                playlist.limit = rest.parse::<usize>().ok().map(|n| n.min(MAX_SMART_LIMIT));
             } else if let Some(rest) = line.strip_prefix("sort ") {
                 let mut parts = rest.split_whitespace();
                 playlist.sort = match parts.next() {
@@ -438,8 +488,10 @@ impl SmartPlaylist {
                 };
                 playlist.descending = parts.next() == Some("desc");
             } else if let Some(rest) = line.strip_prefix("rule ") {
-                if let Some(rule) = parse_rule(rest) {
-                    playlist.rules.push(rule);
+                if playlist.rules.len() < MAX_SMART_RULES {
+                    if let Some(rule) = parse_rule(rest) {
+                        playlist.rules.push(rule);
+                    }
                 }
             }
             // Unknown lines ignored (forward compatibility).
@@ -478,12 +530,13 @@ fn parse_rule(rest: &str) -> Option<Rule> {
     };
     let kind = parts.next()?;
     let value = parts.next().unwrap_or("");
+    let finite = |v: &str| v.parse::<f64>().ok().filter(|n| n.is_finite());
     let value = match kind {
-        "text" => RuleValue::Text(value.to_string()),
-        "num" => RuleValue::Number(value.parse().ok()?),
+        "text" => RuleValue::Text(value.chars().take(500).collect()),
+        "num" => RuleValue::Number(finite(value)?),
         "range" => {
             let mut nums = value.split_whitespace();
-            RuleValue::Range(nums.next()?.parse().ok()?, nums.next()?.parse().ok()?)
+            RuleValue::Range(finite(nums.next()?)?, finite(nums.next()?)?)
         }
         _ => return None,
     };
@@ -664,6 +717,60 @@ mod tests {
         let back = SmartPlaylist::from_text(&playlist.to_text()).unwrap();
         assert_eq!(back, playlist);
         assert!(SmartPlaylist::from_text("nope").is_none());
+        // Hostile persistence: NaN rules dropped, rule/limit
+        // caps enforced, name cannot inject records.
+        let mut text = String::from("crabby-smart 1\nname x\nlimit 999999999\n");
+        text.push_str("rule Year Is num NaN\n");
+        for _ in 0..(MAX_SMART_RULES + 10) {
+            text.push_str("rule Genre Contains text jazz\n");
+        }
+        let back = SmartPlaylist::from_text(&text).unwrap();
+        assert_eq!(back.rules.len(), MAX_SMART_RULES);
+        assert_eq!(back.limit, Some(MAX_SMART_LIMIT));
+        let evil = SmartPlaylist::new("a\nrule Year Is num 1");
+        let back = SmartPlaylist::from_text(&evil.to_text()).unwrap();
+        assert!(back.rules.is_empty());
+        assert!(SmartPlaylist::from_text(&"x".repeat(MAX_SMART_TEXT_BYTES + 1)).is_none());
+    }
+
+    #[test]
+    fn to_text_never_exceeds_from_text_caps() {
+        // 256 rules with max-length multibyte text would
+        // serialize past the 256 KiB load cap: rules drop
+        // whole (first win), the text always reloads, and
+        // the drop count is reported, not silent.
+        let mut playlist = SmartPlaylist::new("Huge");
+        playlist.limit = Some(usize::MAX);
+        for _ in 0..MAX_SMART_RULES {
+            playlist.rules.push(Rule::text(
+                RuleField::Title,
+                RuleOp::Contains,
+                "é".repeat(500),
+            ));
+        }
+        playlist
+            .rules
+            .push(Rule::number(RuleField::Year, RuleOp::Is, f64::NAN));
+        let (text, dropped) = playlist.to_text_with_report();
+        assert!(text.len() <= MAX_SMART_TEXT_BYTES, "{}", text.len());
+        assert!(dropped > 1, "byte-cap and entry-cap drops counted");
+        let back = SmartPlaylist::from_text(&text).unwrap();
+        assert_eq!(back.rules.len() + dropped, playlist.rules.len());
+        assert_eq!(back.limit, Some(MAX_SMART_LIMIT));
+        // Non-finite rules are not written at all.
+        let mut nan = SmartPlaylist::new("NaN");
+        nan.rules
+            .push(Rule::number(RuleField::Year, RuleOp::Is, f64::INFINITY));
+        // Direct construction: Rule::between sanitizes via
+        // min/max, but the fields are public.
+        nan.rules.push(Rule {
+            field: RuleField::Year,
+            op: RuleOp::Between,
+            value: RuleValue::Range(1950.0, f64::NAN),
+        });
+        let (text, dropped) = nan.to_text_with_report();
+        assert_eq!(dropped, 2);
+        assert!(SmartPlaylist::from_text(&text).unwrap().rules.is_empty());
     }
 
     #[test]

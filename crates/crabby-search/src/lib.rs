@@ -28,6 +28,7 @@ pub mod calc;
 pub mod explain;
 pub mod federation;
 pub mod file_search;
+pub mod index_executor;
 pub mod index_maintenance;
 pub mod installed_apps;
 pub mod model;
@@ -35,6 +36,7 @@ pub mod overlay;
 pub use crabby_suite_ui::png;
 pub mod providers;
 pub mod smart_folder;
+pub mod unit_convert;
 
 pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,

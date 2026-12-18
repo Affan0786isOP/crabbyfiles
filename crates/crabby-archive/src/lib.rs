@@ -104,14 +104,16 @@ use std::path::{Path, PathBuf};
 
 pub use crabby_core::archive::MtimeWarning;
 use crabby_core::archive::{
-    contained_join, create_contained_dir, detect_format, list_archive, list_zip,
-    mtime_warning_summary, prepare_dest, read_archive_entry, safe_join, write_contained_file,
-    ArchiveError, ExtractionBudget, MtimeRestorer, ZipWriter,
+    contained_join, create_contained_dir, detect_format, list_zip, mtime_warning_summary,
+    prepare_dest, read_archive_entry, safe_join, write_contained_file, ArchiveError,
+    ExtractionBudget, MtimeRestorer, ZipWriter,
 };
 use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 
 pub mod agent;
 pub mod analysis;
+#[cfg(test)]
+mod hostile;
 pub use crabby_core::password_prompt;
 pub mod probe;
 pub use analysis::{
@@ -194,6 +196,13 @@ pub struct EntryView {
     pub decryptable: bool,
     /// Link entries are refused at extract time (targets can escape).
     pub is_link: bool,
+    /// Special-file kind (device/fifo/socket/7z anti-item/unknown
+    /// tar typeflag) when the entry is not a regular file, dir, or
+    /// link. Special entries list only: read/extract/convert refuse
+    /// them by name and never create device nodes or fifos, and
+    /// stored permission bits (incl. setuid/setgid) are never
+    /// applied to extracted files.
+    pub special: Option<&'static str>,
     /// Stored CRC-32 when the format carries one (ZIP/7z/RAR).
     pub crc32: Option<u32>,
     /// Entry lives in a solid block/folder (7z solid, RAR solid).
@@ -207,6 +216,10 @@ pub struct EntryView {
 }
 
 impl EntryView {
+    /// Link or special entry: listed, never read/extracted/converted.
+    pub fn is_refused_kind(&self) -> bool {
+        self.is_link || self.special.is_some()
+    }
     pub fn ratio_percent(&self) -> Option<f64> {
         match self.packed_size {
             Some(p) if self.size > 0 => Some(p as f64 * 100.0 / self.size as f64),
@@ -396,7 +409,7 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
     // Spanned ZIP: name.z01, name.z02, ..., name.zip (last).
     let spanned = if lower.ends_with(".zip") {
         Some(name[..name.len() - 4].to_string())
-    } else if lower.len() > 4 {
+    } else if lower.len() > 4 && lower.is_char_boundary(lower.len() - 4) {
         let (stem, ext) = lower.split_at(lower.len() - 4);
         if ext.starts_with(".z") && ext[2..].bytes().all(|b| b.is_ascii_digit()) && !stem.is_empty()
         {
@@ -506,7 +519,7 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
 /// - token with `*`/`?`: glob matched against the full name or
 ///   the file name (`*.txt`, `docs/*.md`)
 /// - `ext:txt`: file-name extension (leading dot optional)
-/// - `type:dir|file|link`
+/// - `type:dir|file|link|special`
 /// - `size:>1mb`, `size:<500kb`, `size:>=1024` (units b/kb/mb/gb,
 ///   1024-based; a bare number is bytes)
 /// An unrecognized `key:` token is treated as plain substring
@@ -526,8 +539,9 @@ pub fn entry_matches_query(entry: &EntryView, query: &str) -> bool {
         if let Some(kind) = token.strip_prefix("type:") {
             return match kind {
                 "dir" | "directory" | "folder" => entry.is_dir,
-                "file" => !entry.is_dir && !entry.is_link,
+                "file" => !entry.is_dir && !entry.is_refused_kind(),
                 "link" => entry.is_link,
+                "special" => entry.special.is_some(),
                 _ => name.contains(&token),
             };
         }
@@ -779,11 +793,12 @@ impl ArchiveDoc {
     }
 
     pub fn total_unpacked(&self) -> u64 {
+        // Saturating: declared sizes are attacker-controlled and
+        // their sum must never panic/wrap in a listing summary.
         self.entries
             .iter()
             .filter(|e| !e.is_dir)
-            .map(|e| e.size)
-            .sum()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size))
     }
     pub fn file_count(&self) -> usize {
         self.entries.iter().filter(|e| !e.is_dir).count()
@@ -927,10 +942,23 @@ impl ArchiveDoc {
                 entry.name
             )));
         }
+        if let Some(kind) = entry.special {
+            return Err(ArchiveError::UnsafePath(format!(
+                "{} ({kind} entry; special files list only)",
+                entry.name
+            )));
+        }
         // Decompression-bomb budget on the declared sizes before
         // any bytes are decrypted or inflated into memory.
         // (Core's decoders additionally cap while inflating.)
-        ExtractionBudget::default().check_single(entry.size, entry.packed_size)?;
+        // Entries without a per-entry packed size (solid 7z) are
+        // ratio-checked against the whole archive instead of not
+        // at all; the denominator is larger, so this only catches
+        // the classic small-archive/huge-entry bomb shape.
+        let packed = entry
+            .packed_size
+            .or_else(|| (self.archive_size > 0).then_some(self.archive_size));
+        ExtractionBudget::default().check_single(entry.size, packed)?;
         let bytes = if self.format == ArchiveFormat::Rar {
             // Core re-lists with the password (header-encrypted
             // RAR5/RAR4 needs it even to reach the entry) or reads
@@ -1106,7 +1134,7 @@ impl ArchiveDoc {
         let mut budget_error: Option<String> = None;
         for entry in &self.entries {
             if entry.is_dir
-                || entry.is_link
+                || entry.is_refused_kind()
                 || (entry.encryption.is_encrypted() && !decryptable(entry))
             {
                 continue;
@@ -1116,13 +1144,18 @@ impl ArchiveDoc {
                 break;
             }
         }
+        if budget_error.is_none() && self.archive_size > 0 {
+            if let Err(e) = budget.check_archive_ratio(budget.total_bytes(), self.archive_size) {
+                budget_error = Some(e.to_string());
+            }
+        }
         let mut results = Vec::new();
         for entry in &self.entries {
             let status = if entry.is_dir {
                 EntryStatus::Directory
             } else if entry.encryption.is_encrypted() && !decryptable(entry) {
                 EntryStatus::EncryptedSkipped
-            } else if entry.is_link {
+            } else if entry.is_refused_kind() {
                 EntryStatus::LinkSkipped
             } else if let Some(e) = &budget_error {
                 EntryStatus::Failed(format!("not tested: {e}"))
@@ -1197,6 +1230,12 @@ impl ArchiveDoc {
                     entry.name
                 )));
             }
+            if let Some(kind) = entry.special {
+                return Err(ArchiveError::UnsafePath(format!(
+                    "{} ({kind} entry; special files list only)",
+                    entry.name
+                )));
+            }
             if entry.encryption.is_encrypted() {
                 if self.format == ArchiveFormat::Rar {
                     if !entry.decryptable {
@@ -1243,18 +1282,48 @@ impl ArchiveDoc {
             entries.push(entry);
         }
         let dest = prepare_dest(dest)?;
-        let mut plan: Vec<(&EntryView, PathBuf)> = Vec::new();
-        let mut seen: HashSet<PathBuf> = HashSet::new();
+        // (entry, destination, existed-before-write) — the last
+        // drives rollback: a mid-write failure removes files and
+        // directories this extraction created, never pre-existing
+        // ones (replaced files cannot be restored; see below).
+        let mut plan: Vec<(&EntryView, PathBuf, bool)> = Vec::new();
+        let mut seen: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
+        let mut folded: std::collections::HashMap<String, PathBuf> =
+            std::collections::HashMap::new();
         let mut budget = ExtractionBudget::default();
         for entry in entries {
             let path = contained_join(&dest, &entry.name)?;
-            if !seen.insert(path.clone()) {
+            // Case-insensitive destination collision: on Windows /
+            // default macOS filesystems `A.txt` and `a.txt` are one
+            // file, so the second entry would silently replace the
+            // first even under Overwrite::Fail. Refuse up front on
+            // every platform (the tree may be copied to NTFS).
+            let fold = path.to_string_lossy().replace('\\', "/").to_lowercase();
+            if let Some(prev) = folded.get(&fold) {
+                if *prev != path {
+                    return Err(ArchiveError::Invalid(
+                        "entry destinations collide on case-insensitive filesystems",
+                    ));
+                }
+            } else {
+                folded.insert(fold, path.clone());
+            }
+            if let Some(&prev_is_dir) = seen.get(&path) {
+                // Repeated directory entries are common in tar and
+                // idempotent; dedupe them. Any duplicate involving
+                // a file is a refusal (one would replace the other).
+                if prev_is_dir && entry.is_dir {
+                    continue;
+                }
                 return Err(ArchiveError::Invalid(
                     "duplicate destination in extraction selection",
                 ));
             }
+            seen.insert(path.clone(), entry.is_dir);
             budget.check_entry(if entry.is_dir { 0 } else { entry.size }, entry.packed_size)?;
+            let mut existed = false;
             if let Ok(meta) = fs::symlink_metadata(&path) {
+                existed = true;
                 if entry.is_dir && !meta.is_dir() {
                     return Err(ArchiveError::Invalid(
                         "destination exists and is not a directory",
@@ -1269,21 +1338,53 @@ impl ArchiveDoc {
                     return Err(ArchiveError::Invalid("destination file exists"));
                 }
             }
-            plan.push((entry, path));
+            plan.push((entry, path, existed));
+        }
+        // Whole-archive ratio for formats without per-entry packed
+        // sizes (solid 7z): per-entry checks above cannot see it.
+        if self.archive_size > 0 {
+            budget.check_archive_ratio(budget.total_bytes(), self.archive_size)?;
         }
         // A file entry that is also an ancestor of another entry
-        // can never extract cleanly; refuse before writing.
-        for (entry, path) in &plan {
-            if !entry.is_dir
-                && plan
+        // can never extract cleanly; refuse before writing. The
+        // ancestor test is case-insensitive for the same reason
+        // as the destination collision check.
+        let fold_of = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+        for (entry, path, _) in &plan {
+            if !entry.is_dir {
+                let prefix = format!("{}/", fold_of(path));
+                if plan
                     .iter()
-                    .any(|(_, other)| other != path && other.starts_with(path))
-            {
-                return Err(ArchiveError::Invalid(
-                    "archive entry is both a file and a parent directory",
-                ));
+                    .any(|(_, other, _)| other != path && fold_of(other).starts_with(&prefix))
+                {
+                    return Err(ArchiveError::Invalid(
+                        "archive entry is both a file and a parent directory",
+                    ));
+                }
             }
         }
+        // Directories this extraction may create (explicit dir
+        // entries plus implicit parents) that do not exist yet:
+        // rollback candidates, deepest first.
+        let mut new_dirs: Vec<PathBuf> = Vec::new();
+        for (_, path, _) in &plan {
+            let mut cur = path.parent().map(|p| p.to_path_buf());
+            while let Some(dir) = cur {
+                if dir == dest || !dir.starts_with(&dest) {
+                    break;
+                }
+                if fs::symlink_metadata(&dir).is_err() && !new_dirs.contains(&dir) {
+                    new_dirs.push(dir.clone());
+                }
+                cur = dir.parent().map(|p| p.to_path_buf());
+            }
+        }
+        for (entry, path, existed) in &plan {
+            if entry.is_dir && !existed && !new_dirs.contains(path) {
+                new_dirs.push(path.clone());
+            }
+        }
+        new_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         // Verify pass: decode every file entry (CRC checks run
         // inside core) and confirm the decoded length matches
         // the listing *before* writing anything, so a corrupt
@@ -1291,10 +1392,11 @@ impl ArchiveDoc {
         // unwritten instead of leaving a partial tree. Decoded
         // bytes are discarded here and re-decoded on write, so
         // memory stays bounded by the largest single entry.
-        // (I/O errors during the write pass itself can still
-        // leave earlier files in place; that is reported, not
-        // hidden.)
-        for (entry, path) in &plan {
+        // (I/O errors during the write pass itself roll back
+        // files/directories this extraction created; a file it
+        // replaced under Overwrite::Replace cannot be restored
+        // and that limit is documented, not hidden.)
+        for (entry, path, _) in &plan {
             if entry.is_dir {
                 continue;
             }
@@ -1310,28 +1412,51 @@ impl ArchiveDoc {
         }
         let mut report = ExtractReport::default();
         let mut mtimes = MtimeRestorer::new();
-        for (entry, path) in plan {
-            if entry.is_dir {
-                let dir = create_contained_dir(&dest, &entry.name)?;
-                mtimes.dir(&dir, entry.modified_unix);
-                continue;
+        let mut created_files: Vec<PathBuf> = Vec::new();
+        let write_result = (|report: &mut ExtractReport,
+                             mtimes: &mut MtimeRestorer,
+                             created_files: &mut Vec<PathBuf>|
+         -> Result<()> {
+            for (entry, path, existed) in &plan {
+                if entry.is_dir {
+                    let dir = create_contained_dir(&dest, &entry.name)?;
+                    mtimes.dir(&dir, entry.modified_unix);
+                    continue;
+                }
+                if *existed && overwrite == Overwrite::Skip {
+                    // Not written, so not stamped either: the existing
+                    // file keeps its own time.
+                    report.skipped.push(path.clone());
+                    continue;
+                }
+                let bytes = self.read_entry_with_password(entry.index, password)?;
+                if bytes.len() as u64 != entry.size {
+                    return Err(ArchiveError::Invalid(
+                        "decoded entry size does not match the listing",
+                    ));
+                }
+                let written = write_contained_file(&dest, &entry.name, &bytes)?;
+                if !existed {
+                    created_files.push(written.clone());
+                }
+                mtimes.file(&written, entry.modified_unix);
+                report.bytes_written = report.bytes_written.saturating_add(bytes.len() as u64);
+                report.written.push(written);
             }
-            if path.exists() && overwrite == Overwrite::Skip {
-                // Not written, so not stamped either: the existing
-                // file keeps its own time.
-                report.skipped.push(path);
-                continue;
+            Ok(())
+        })(&mut report, &mut mtimes, &mut created_files);
+        if let Err(e) = write_result {
+            // Roll back only what this extraction created: new
+            // files first, then now-empty new directories
+            // (remove_dir refuses non-empty, so anything a
+            // concurrent writer placed there survives).
+            for file in created_files.iter().rev() {
+                let _ = fs::remove_file(file);
             }
-            let bytes = self.read_entry_with_password(entry.index, password)?;
-            if bytes.len() as u64 != entry.size {
-                return Err(ArchiveError::Invalid(
-                    "decoded entry size does not match the listing",
-                ));
+            for dir in &new_dirs {
+                let _ = fs::remove_dir(dir);
             }
-            let written = write_contained_file(&dest, &entry.name, &bytes)?;
-            mtimes.file(&written, entry.modified_unix);
-            report.bytes_written += bytes.len() as u64;
-            report.written.push(written);
+            return Err(e);
         }
         // Directories stamp last (deepest first) so writing their
         // children cannot re-dirty them.
@@ -1459,6 +1584,77 @@ pub enum EntryPreview {
     },
 }
 
+/// Special-file kind from Unix mode type bits, when present and
+/// not a regular file/dir/link. Mode 0 / permission-bits-only
+/// (Windows-created ZIP, ar) carries no type and is not special.
+fn special_from_mode(mode: Option<u32>) -> Option<&'static str> {
+    match mode.map(|m| m & 0o170000) {
+        Some(0o010000) => Some("fifo"),
+        Some(0o020000) => Some("character device"),
+        Some(0o060000) => Some("block device"),
+        Some(0o140000) => Some("socket"),
+        Some(0) | Some(0o040000) | Some(0o100000) | Some(0o120000) | None => None,
+        Some(_) => Some("special file"),
+    }
+}
+
+/// Entry views for TAR entries (plain or unwrapped from a
+/// gzip/xz/bzip2/zstd wrapper). Kind comes from the typeflag via
+/// core's `list_tar`: the format-neutral listing drops it (tar
+/// mode is permission bits only), which used to list symlink /
+/// hardlink / device / fifo entries as ordinary empty files that
+/// extraction then wrote as regular files instead of refusing.
+fn tar_entry_views(data: &[u8], method: &str) -> Result<Vec<EntryView>> {
+    use crabby_core::tar::TarKind;
+    Ok(crabby_core::tar::list_tar(data)?
+        .into_iter()
+        .enumerate()
+        .map(|(index, e)| {
+            let (is_link, special) = match e.kind {
+                TarKind::Symlink | TarKind::Hardlink => (true, None),
+                TarKind::CharDevice => (false, Some("character device")),
+                TarKind::BlockDevice => (false, Some("block device")),
+                TarKind::Fifo => (false, Some("fifo")),
+                TarKind::Other(_) => (false, Some("special file")),
+                TarKind::File | TarKind::Dir => (false, None),
+            };
+            let mut detail = format!("mode {:04o}", e.mode & 0o7777);
+            if e.mode & 0o6000 != 0 {
+                detail.push_str(" (setuid/setgid bits stored; never applied)");
+            }
+            if let Some(target) = &e.link_name {
+                if is_link {
+                    detail.push_str(&format!(", link to {target}"));
+                }
+            }
+            if e.sparse.is_some() {
+                detail.push_str(", sparse");
+            }
+            let is_dir = e.is_dir();
+            EntryView {
+                index,
+                name: e.name,
+                size: e.size,
+                // Stored chunk bytes: exact for sparse entries
+                // (the ratio budget then sees the real expansion),
+                // equal to size for ordinary stored tar data.
+                packed_size: if is_dir { None } else { Some(e.stored_size) },
+                is_dir,
+                modified_unix: Some(e.mtime),
+                method: method.to_string(),
+                encryption: Encryption::No,
+                decryptable: false,
+                is_link,
+                special,
+                crc32: None,
+                solid: false,
+                split: false,
+                detail,
+            }
+        })
+        .collect())
+}
+
 /// Entry views for RAR entries. `volumes_complete` is true when
 /// the entries are merged from a complete volume set loaded from
 /// disk (split stored entries are then readable), false for a
@@ -1539,6 +1735,7 @@ fn rar_entry_views(
                 },
                 decryptable: e.is_decryptable(),
                 is_link: e.link_target.is_some(),
+                special: None,
                 crc32: e.crc32(),
                 solid: e.solid,
                 split: e.split,
@@ -1580,6 +1777,7 @@ fn build_entries(
                         encryption,
                         decryptable: false,
                         is_link: unix_mode & 0o170000 == 0o120000,
+                        special: special_from_mode(Some(unix_mode)),
                         crc32: Some(e.crc32),
                         solid: false,
                         split: false,
@@ -1638,6 +1836,11 @@ fn build_entries(
                     .attrib
                     .map(|a| (a >> 16) & 0o170000 == 0o120000)
                     .unwrap_or(false),
+                special: if e.is_anti {
+                    Some("anti item (deletion marker)")
+                } else {
+                    special_from_mode(e.attrib.map(|a| a >> 16))
+                },
                 crc32: e.crc32,
                 solid: e.solid,
                 split: false,
@@ -1670,6 +1873,7 @@ fn build_entries(
                         encryption: Encryption::No,
                         decryptable: false,
                         is_link: e.is_link(),
+                        special: special_from_mode(e.mode),
                         crc32: None,
                         solid: false,
                         split: false,
@@ -1679,26 +1883,55 @@ fn build_entries(
                 .collect())
         }
         // TAR and the single-file wrappers have no password feature.
-        _ => Ok(list_archive(data)?
-            .into_iter()
-            .enumerate()
-            .map(|(index, e)| EntryView {
-                index,
-                name: e.name,
-                size: e.size,
-                packed_size: None,
-                is_dir: e.is_dir,
-                modified_unix: e.modified_unix,
-                method: format_label(format).into(),
-                encryption: Encryption::No,
-                decryptable: false,
-                is_link: e.mode.is_some_and(|m| m & 0o170000 == 0o120000),
-                crc32: None,
-                solid: false,
-                split: false,
-                detail: String::new(),
-            })
-            .collect()),
+        ArchiveFormat::Tar => tar_entry_views(data, "TAR"),
+        _ => {
+            // Single-file wrapper (gzip/xz/bzip2/zstd), possibly
+            // tar-wrapping. Unwrap here instead of via core's
+            // format-neutral listing so tar entry kinds (link /
+            // device / fifo) survive; budget checks mirror core's
+            // unwrap: total cap + whole-archive ratio, gzip capped
+            // during inflate.
+            let (inner, name, mtime) = match format {
+                ArchiveFormat::Gzip => (
+                    crabby_core::tar::gunzip_capped(
+                        data,
+                        crabby_core::archive::ExtractionLimits::default().max_total_bytes,
+                    )?,
+                    crabby_core::tar::gzip_filename(data),
+                    crabby_core::tar::gzip_mtime(data)
+                        .filter(|&m| m != 0)
+                        .map(|m| m as i64),
+                ),
+                ArchiveFormat::Xz => (crabby_core::xz::decode_xz(data)?, None, None),
+                ArchiveFormat::Bzip2 => (crabby_core::bzip2::decode_bzip2(data)?, None, None),
+                ArchiveFormat::Zstd => (crabby_core::zstd::decode_zstd(data)?, None, None),
+                _ => return Err(ArchiveError::Unsupported("archive format")),
+            };
+            let budget = ExtractionBudget::default();
+            budget.check_single(inner.len() as u64, None)?;
+            budget.check_archive_ratio(inner.len() as u64, data.len() as u64)?;
+            if crabby_core::tar::looks_like_tar(&inner) {
+                tar_entry_views(&inner, format_label(format))
+            } else {
+                Ok(vec![EntryView {
+                    index: 0,
+                    name: name.unwrap_or_else(|| "data".to_string()),
+                    size: inner.len() as u64,
+                    packed_size: Some(data.len() as u64),
+                    is_dir: false,
+                    modified_unix: mtime,
+                    method: format_label(format).into(),
+                    encryption: Encryption::No,
+                    decryptable: false,
+                    is_link: false,
+                    special: None,
+                    crc32: None,
+                    solid: false,
+                    split: false,
+                    detail: String::new(),
+                }])
+            }
+        }
     }
 }
 
@@ -1838,6 +2071,33 @@ fn system_time_to_unix(t: std::time::SystemTime) -> Option<i64> {
 /// Build real archive bytes. Names are validated with the same
 /// path-slip rules as extraction; duplicates are rejected.
 pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>> {
+    // Caps in the writer itself, not only in queue/convert
+    // callers: a direct API caller must not be able to make the
+    // in-memory writers hold unbounded input. Checked arithmetic
+    // on the byte total; a directory item carrying data would
+    // silently drop it in every writer, so refuse it by name.
+    if items.len() > MAX_CREATE_ITEMS {
+        return Err(ArchiveError::LimitExceeded(format!(
+            "more than {MAX_CREATE_ITEMS} items for one archive"
+        )));
+    }
+    let mut total: u64 = 0;
+    for item in items {
+        if item.is_dir && !item.data.is_empty() {
+            return Err(ArchiveError::Invalid(
+                "directory entry carries data that would be dropped",
+            ));
+        }
+        total = total
+            .checked_add(item.data.len() as u64)
+            .ok_or_else(|| ArchiveError::LimitExceeded("queued size overflow".into()))?;
+        if total > MAX_CREATE_BYTES {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "items exceed the {} in-memory create limit",
+                format_size(MAX_CREATE_BYTES)
+            )));
+        }
+    }
     // One preflight for GUI report and writer alike: unsafe,
     // duplicate, case-colliding, Windows-hostile, and
     // file-is-parent names are refused before any bytes exist.
@@ -2109,6 +2369,12 @@ impl ArchiveDoc {
                     entry.name
                 ));
             }
+            if let Some(kind) = entry.special {
+                plan.problems.push(format!(
+                    "{} is a {kind} entry; special files are never carried into a new archive",
+                    entry.name
+                ));
+            }
             match &entry.encryption {
                 Encryption::Yes => {
                     plan.encrypted += 1;
@@ -2141,6 +2407,16 @@ impl ArchiveDoc {
             plan.problems.push(format!(
                 "more than {MAX_CREATE_ITEMS} entries selected for one archive"
             ));
+        }
+        if self.archive_size > 0 {
+            // Same whole-archive bomb ratio as extraction, so a
+            // solid-archive bomb cannot be laundered through
+            // convert (which decodes every entry into memory).
+            if let Err(e) = ExtractionBudget::default()
+                .check_archive_ratio(plan.total_unpacked, self.archive_size)
+            {
+                plan.problems.push(e.to_string());
+            }
         }
         if plan.total_unpacked > MAX_CREATE_BYTES {
             plan.problems.push(format!(
@@ -2291,6 +2567,16 @@ pub struct ArchivePrefs {
     pub sort: SortKey,
     pub overwrite: Overwrite,
     pub recent: Vec<PathBuf>,
+    /// `key=value` lines this build does not understand (a newer
+    /// build's settings), preserved verbatim across a save so a
+    /// downgrade does not silently delete them. Bounded by
+    /// [`MAX_PRESERVED_PREF_LINES`] and the prefs byte cap.
+    pub unknown_lines: Vec<String>,
+    /// The on-disk file existed but could not be loaded strictly
+    /// (corrupt known line, oversized, invalid UTF-8, unreadable).
+    /// Defaults are in effect and saving is refused, so a corrupt
+    /// file is never clobbered by defaults (no-clobber).
+    pub load_failed: bool,
 }
 
 impl Default for ArchivePrefs {
@@ -2300,11 +2586,15 @@ impl Default for ArchivePrefs {
             sort: SortKey::ArchiveOrder,
             overwrite: Overwrite::Skip,
             recent: Vec::new(),
+            unknown_lines: Vec::new(),
+            load_failed: false,
         }
     }
 }
 
 pub const MAX_RECENT_ARCHIVES: usize = 10;
+/// Cap on preserved unknown (future-build) prefs lines.
+pub const MAX_PRESERVED_PREF_LINES: usize = 64;
 
 impl ArchivePrefs {
     /// Record an opened archive at the front of the recent list
@@ -2316,40 +2606,122 @@ impl ArchivePrefs {
     }
 }
 
-/// Lenient `key=value` parse (suite prefs convention): unknown
-/// keys and malformed lines are ignored, never an error.
+/// Strict `key=value` parse (Leap-5 persistence pattern): a
+/// known key with an invalid value, a duplicate scalar key, a
+/// line without `=`, a control character, or an over-cap unknown
+/// section makes the whole load fail (`load_failed`, defaults in
+/// effect, save refused) instead of silently applying a prefix
+/// and later clobbering the file. Unknown `key=value` lines are
+/// a newer build's settings: preserved verbatim in
+/// `unknown_lines`, bounded, and re-emitted on save.
 pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
+    let failed = || ArchivePrefs {
+        load_failed: true,
+        ..ArchivePrefs::default()
+    };
+    if text.len() as u64 > MAX_PREFS_BYTES || text.contains('\0') {
+        return failed();
+    }
     let mut prefs = ArchivePrefs::default();
-    for line in text.lines() {
-        let line = line.trim();
+    let mut seen_scalars: Vec<&'static str> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        if line.chars().any(|c| c.is_control()) {
+            return failed();
+        }
         let Some((key, value)) = line.split_once('=') else {
-            continue;
+            return failed();
         };
-        match (key.trim(), value.trim()) {
-            ("format", "zip") => prefs.spec.format = CreateFormat::Zip,
-            ("format", "tar") => prefs.spec.format = CreateFormat::Tar,
-            ("format", "tar.gz") => prefs.spec.format = CreateFormat::TarGz,
-            ("format", "tar.xz") => prefs.spec.format = CreateFormat::TarXz,
-            ("format", "7z") => prefs.spec.format = CreateFormat::SevenZip,
-            ("level", "store") => prefs.spec.level = CompressionLevel::Store,
-            ("level", "fast") => prefs.spec.level = CompressionLevel::Fast,
-            ("level", "normal") => prefs.spec.level = CompressionLevel::Normal,
-            ("level", "maximum") => prefs.spec.level = CompressionLevel::Maximum,
-            ("sort", "archive") => prefs.sort = SortKey::ArchiveOrder,
-            ("sort", "name") => prefs.sort = SortKey::Name,
-            ("sort", "size-desc") => prefs.sort = SortKey::SizeDesc,
-            ("sort", "size-asc") => prefs.sort = SortKey::SizeAsc,
-            ("sort", "modified") => prefs.sort = SortKey::ModifiedDesc,
-            ("overwrite", "fail") => prefs.overwrite = Overwrite::Fail,
-            ("overwrite", "skip") => prefs.overwrite = Overwrite::Skip,
-            ("overwrite", "replace") => prefs.overwrite = Overwrite::Replace,
-            ("recent", path) if !path.is_empty() && prefs.recent.len() < MAX_RECENT_ARCHIVES => {
-                prefs.recent.push(PathBuf::from(path));
+        let (key, value) = (key.trim(), value.trim());
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return failed();
+        }
+        let static_key: &'static str = match key {
+            "format" => "format",
+            "level" => "level",
+            "sort" => "sort",
+            "overwrite" => "overwrite",
+            _ => "",
+        };
+        let scalar = |seen: &mut Vec<&'static str>| -> bool {
+            if seen.contains(&static_key) {
+                false
+            } else {
+                seen.push(static_key);
+                true
             }
-            _ => {}
+        };
+        match (key, value) {
+            ("format", v) => {
+                if !scalar(&mut seen_scalars) {
+                    return failed();
+                }
+                prefs.spec.format = match v {
+                    "zip" => CreateFormat::Zip,
+                    "tar" => CreateFormat::Tar,
+                    "tar.gz" => CreateFormat::TarGz,
+                    "tar.xz" => CreateFormat::TarXz,
+                    "7z" => CreateFormat::SevenZip,
+                    _ => return failed(),
+                };
+            }
+            ("level", v) => {
+                if !scalar(&mut seen_scalars) {
+                    return failed();
+                }
+                prefs.spec.level = match v {
+                    "store" => CompressionLevel::Store,
+                    "fast" => CompressionLevel::Fast,
+                    "normal" => CompressionLevel::Normal,
+                    "maximum" => CompressionLevel::Maximum,
+                    _ => return failed(),
+                };
+            }
+            ("sort", v) => {
+                if !scalar(&mut seen_scalars) {
+                    return failed();
+                }
+                prefs.sort = match v {
+                    "archive" => SortKey::ArchiveOrder,
+                    "name" => SortKey::Name,
+                    "size-desc" => SortKey::SizeDesc,
+                    "size-asc" => SortKey::SizeAsc,
+                    "modified" => SortKey::ModifiedDesc,
+                    _ => return failed(),
+                };
+            }
+            ("overwrite", v) => {
+                if !scalar(&mut seen_scalars) {
+                    return failed();
+                }
+                prefs.overwrite = match v {
+                    "fail" => Overwrite::Fail,
+                    "skip" => Overwrite::Skip,
+                    "replace" => Overwrite::Replace,
+                    _ => return failed(),
+                };
+            }
+            ("recent", path) => {
+                if path.is_empty() {
+                    return failed();
+                }
+                if prefs.recent.len() < MAX_RECENT_ARCHIVES {
+                    prefs.recent.push(PathBuf::from(path));
+                }
+            }
+            _ => {
+                if prefs.unknown_lines.len() >= MAX_PRESERVED_PREF_LINES {
+                    return failed();
+                }
+                prefs.unknown_lines.push(line.to_string());
+            }
         }
     }
     prefs
@@ -2390,6 +2762,15 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
             out.push_str(&format!("recent={text}\n"));
         }
     }
+    // Preserved future-build lines, verbatim. Parse guarantees
+    // they are single-line key=value with an unknown key, so they
+    // can never masquerade as a known setting on re-load.
+    for line in prefs.unknown_lines.iter().take(MAX_PRESERVED_PREF_LINES) {
+        if !line.contains(['\n', '\r']) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
     out
 }
 
@@ -2414,39 +2795,48 @@ pub fn archive_prefs_path_from_env(get: impl Fn(&str) -> Option<String>) -> Opti
 
 fn load_prefs_from(path: &Path) -> ArchivePrefs {
     use std::io::Read;
-    // Bounded, all-or-nothing: oversized/corrupt = defaults,
-    // never a partially-applied prefix.
-    let read = (|| -> Option<String> {
-        if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_PREFS_BYTES {
-            return None;
+    // Bounded, all-or-nothing. A missing file is a fresh start
+    // (defaults, save allowed); anything present but unreadable,
+    // oversized, non-UTF-8, or strictly invalid is load_failed
+    // (defaults, save refused) so it is never clobbered.
+    let failed = || ArchivePrefs {
+        load_failed: true,
+        ..ArchivePrefs::default()
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PREFS_BYTES {
+                return failed();
+            }
         }
-        let mut buf = Vec::new();
-        fs::File::open(path)
-            .ok()?
-            .take(MAX_PREFS_BYTES + 1)
-            .read_to_end(&mut buf)
-            .ok()?;
-        if buf.len() as u64 > MAX_PREFS_BYTES {
-            return None;
-        }
-        String::from_utf8(buf).ok()
-    })();
-    read.map(|text| parse_archive_prefs(&text))
-        .unwrap_or_default()
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ArchivePrefs::default(),
+        Err(_) => return failed(),
+    }
+    let mut buf = Vec::new();
+    let read_ok = fs::File::open(path)
+        .and_then(|f| f.take(MAX_PREFS_BYTES + 1).read_to_end(&mut buf))
+        .is_ok();
+    if !read_ok || buf.len() as u64 > MAX_PREFS_BYTES {
+        return failed();
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => parse_archive_prefs(&text),
+        Err(_) => failed(),
+    }
 }
 
 /// Atomic private prefs write: refuse a symlink at the prefs
-/// path, refuse to clobber an existing oversized file, else
+/// path, refuse to clobber an existing file that no longer loads
+/// strictly (corrupt/oversized/non-UTF-8 — it may have been
+/// replaced since our load), refuse an over-cap payload, else
 /// temp create_new 0600 (Unix) + fsync + rename + dir fsync.
 fn write_prefs_atomic_to(path: &Path, text: &str) -> bool {
     use std::io::Write;
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return false;
-        }
-        if meta.is_file() && meta.len() > MAX_PREFS_BYTES {
-            return false;
-        }
+    if text.len() as u64 > MAX_PREFS_BYTES {
+        return false;
+    }
+    if fs::symlink_metadata(path).is_ok() && load_prefs_from(path).load_failed {
+        return false;
     }
     let dir = path
         .parent()
@@ -2502,6 +2892,9 @@ pub fn load_archive_prefs() -> ArchivePrefs {
 /// Best-effort save; failure (read-only config dir) is not an
 /// app error and is reported only by the `false` return.
 pub fn save_archive_prefs(prefs: &ArchivePrefs) -> bool {
+    if prefs.load_failed {
+        return false;
+    }
     let Some(path) = archive_prefs_path_from_env(|k| std::env::var(k).ok()) else {
         return false;
     };
@@ -2545,6 +2938,9 @@ impl DropQueue {
     pub fn add_paths(&mut self, paths: &[PathBuf]) -> usize {
         let mut added = 0;
         for path in paths {
+            if self.items.len() >= MAX_CREATE_ITEMS {
+                break;
+            }
             if self.items.iter().any(|i| &i.path == path) {
                 continue;
             }
@@ -2689,6 +3085,15 @@ fn expand_path(
         warnings.push(format!("skipped symlink: {}", path.display()));
         return Ok(());
     }
+    if !meta.is_dir() && !meta.is_file() {
+        // FIFO/device/socket: opening a FIFO would block the app
+        // forever; special files are never archived.
+        warnings.push(format!(
+            "skipped special file (not a regular file): {}",
+            path.display()
+        ));
+        return Ok(());
+    }
     if meta.is_dir() {
         out.push(CreateItem {
             archive_name: archive_name.to_string(),
@@ -2696,15 +3101,24 @@ fn expand_path(
             is_dir: true,
             modified_unix: meta.modified().ok().and_then(system_time_to_unix),
         });
-        let mut children: Vec<PathBuf> = fs::read_dir(path)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
+        // Unreadable children are named in warnings, never
+        // silently dropped from the archive.
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(path)? {
+            match entry {
+                Ok(e) => children.push(e.path()),
+                Err(e) => warnings.push(format!(
+                    "skipped unreadable entry in {}: {e}",
+                    path.display()
+                )),
+            }
+        }
         children.sort();
         for child in children {
-            let name = child
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let Some(name) = child.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                warnings.push(format!("skipped nameless entry: {}", child.display()));
+                continue;
+            };
             expand_path(
                 &child,
                 &format!("{archive_name}/{name}"),
@@ -3071,6 +3485,7 @@ mod tests {
             sort: SortKey::ModifiedDesc,
             overwrite: Overwrite::Replace,
             recent: vec![],
+            ..Default::default()
         };
         prefs.note_opened(Path::new("/tmp/a.zip"));
         prefs.note_opened(Path::new("/tmp/b.7z"));
@@ -3079,13 +3494,21 @@ mod tests {
         assert_eq!(prefs.recent[0], PathBuf::from("/tmp/a.zip"));
         let text = serialize_archive_prefs(&prefs);
         assert_eq!(parse_archive_prefs(&text), prefs);
-        // Corrupt/hand-edited input loads what it can.
-        let parsed =
-            parse_archive_prefs("format=bogus\nlevel=fast\n???\nsort=name\nrecent=/x.zip\n");
-        assert_eq!(parsed.spec.format, CreateFormat::Zip);
+        // Strict load (Leap-5): a corrupt known line fails the
+        // whole load (defaults + load_failed, save refused)
+        // instead of applying a prefix and clobbering the file.
+        let parsed = parse_archive_prefs("format=bogus\nlevel=fast\nsort=name\nrecent=/x.zip\n");
+        assert!(parsed.load_failed);
+        assert_eq!(parsed.spec.level, CompressionLevel::Normal);
+        assert!(parse_archive_prefs("???\n").load_failed);
+        assert!(parse_archive_prefs("level=fast\nlevel=store\n").load_failed);
+        // Unknown future lines are preserved verbatim across save.
+        let parsed = parse_archive_prefs("level=fast\nfuture_setting=on\nrecent=/x.zip\n");
+        assert!(!parsed.load_failed);
         assert_eq!(parsed.spec.level, CompressionLevel::Fast);
-        assert_eq!(parsed.sort, SortKey::Name);
-        assert_eq!(parsed.recent, vec![PathBuf::from("/x.zip")]);
+        assert_eq!(parsed.unknown_lines, vec!["future_setting=on"]);
+        let round = parse_archive_prefs(&serialize_archive_prefs(&parsed));
+        assert_eq!(round, parsed);
     }
 
     #[test]
@@ -4773,9 +5196,59 @@ mod agent_audit_tests {
         // and preserves the original bytes.
         let big = vec![b'x'; (MAX_PREFS_BYTES + 1) as usize];
         fs::write(&path, &big).unwrap();
-        let _ = load_prefs_from(&path);
+        assert!(load_prefs_from(&path).load_failed);
         assert!(!write_prefs_atomic_to(&path, "format=zip\n"));
         assert_eq!(fs::read(&path).unwrap(), big);
+        // Corrupt known line / invalid UTF-8: load_failed and the
+        // file is preserved byte-for-byte on save attempt.
+        for corrupt in [b"level=bogus\n".to_vec(), vec![0xff, 0xfe, b'\n']] {
+            fs::write(&path, &corrupt).unwrap();
+            let prefs = load_prefs_from(&path);
+            assert!(prefs.load_failed);
+            assert!(!write_prefs_atomic_to(
+                &path,
+                &serialize_archive_prefs(&prefs)
+            ));
+            assert_eq!(fs::read(&path).unwrap(), corrupt);
+        }
+        // Unknown future lines survive a load/save round trip.
+        fs::write(&path, "level=fast\nfuture_setting=on\n").unwrap();
+        let prefs = load_prefs_from(&path);
+        assert!(!prefs.load_failed);
+        assert!(write_prefs_atomic_to(
+            &path,
+            &serialize_archive_prefs(&prefs)
+        ));
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("future_setting=on"));
+        // Missing file: fresh defaults, save allowed.
+        let missing = dir.join("missing.conf");
+        assert!(!load_prefs_from(&missing).load_failed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_expand_skips_fifo_without_blocking() {
+        let dir = tempdir("queue-fifo");
+        let fifo = dir.join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if made {
+            fs::write(dir.join("real.txt"), b"real").unwrap();
+            let mut queue = DropQueue::new();
+            queue.add_paths(&[dir.clone()]);
+            let (items, warnings) = queue.expand().unwrap();
+            assert!(items.iter().any(|i| i.archive_name.ends_with("real.txt")));
+            assert!(
+                warnings.iter().any(|w| w.contains("special file")),
+                "{warnings:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5021,6 +5494,171 @@ mod agent_audit_tests {
         // Converting onto its own source refuses; source intact.
         assert!(doc.convert_to_file(None, spec, &src, None).is_err());
         assert_eq!(fs::read(&src).unwrap(), zip);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Hand-crafted tar with arbitrary typeflags/modes (the
+    /// writer only emits files/dirs/symlinks).
+    fn crafted_tar(entries: &[(&str, u8, u32, &str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, typeflag, mode, link, data) in entries {
+            let mut h = [0u8; 512];
+            h[..name.len()].copy_from_slice(name.as_bytes());
+            h[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+            h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            h[136..148].copy_from_slice(format!("{:011o}\0", 1_700_000_000u64).as_bytes());
+            h[156] = *typeflag;
+            h[157..157 + link.len()].copy_from_slice(link.as_bytes());
+            h[257..263].copy_from_slice(b"ustar\0");
+            h[263..265].copy_from_slice(b"00");
+            for b in &mut h[148..156] {
+                *b = b' ';
+            }
+            let sum: u32 = h.iter().map(|&b| b as u32).sum();
+            h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            out.extend_from_slice(&h);
+            out.extend_from_slice(data);
+            out.resize(out.len().div_ceil(512) * 512, 0);
+        }
+        out.extend_from_slice(&[0u8; 1024]);
+        out
+    }
+
+    #[test]
+    fn tar_link_and_special_entries_list_and_refuse() {
+        // Regression (Leap-5 audit): tar kind was dropped by the
+        // format-neutral listing, so symlink/hardlink/device/fifo
+        // entries listed as ordinary empty files and extraction
+        // wrote regular files instead of refusing.
+        let tar = crafted_tar(&[
+            ("real.txt", b'0', 0o644, "", b"data"),
+            ("sym", b'2', 0o777, "/etc/passwd", b""),
+            ("hard", b'1', 0o644, "real.txt", b""),
+            ("chr", b'3', 0o644, "", b""),
+            ("blk", b'4', 0o644, "", b""),
+            ("pipe", b'6', 0o644, "", b""),
+            ("mystery", b'Z', 0o644, "", b""),
+        ]);
+        for (label, bytes) in [
+            ("tar", tar.clone()),
+            ("tar.gz", gzip_level(&tar, 0, None, 6)),
+        ] {
+            let doc = ArchiveDoc::open_bytes(format!("x.{label}"), bytes).unwrap();
+            assert_eq!(doc.entries.len(), 7, "{label}");
+            assert!(doc.entries[1].is_link && doc.entries[2].is_link, "{label}");
+            assert_eq!(doc.entries[3].special, Some("character device"), "{label}");
+            assert_eq!(doc.entries[4].special, Some("block device"), "{label}");
+            assert_eq!(doc.entries[5].special, Some("fifo"), "{label}");
+            assert_eq!(doc.entries[6].special, Some("special file"), "{label}");
+            let health = analyze_listing(&doc.entries);
+            assert_eq!((health.links, health.special), (2, 4), "{label}");
+            assert!(!health.is_clean(), "{label}");
+            // Read/extract/convert refuse the refused kinds; the
+            // real file alone still extracts.
+            assert!(doc.read_entry(1).is_err(), "{label}");
+            assert!(doc.read_entry(5).is_err(), "{label}");
+            let dir = tempdir("tar-special");
+            let dest = dir.join("out");
+            assert!(doc.extract_all(&dest, Overwrite::Fail).is_err(), "{label}");
+            assert!(!dest.join("sym").exists(), "{label}: nothing written");
+            assert!(!doc.convert_plan(None).is_ready(), "{label}");
+            let report = doc.extract(&[0], &dest, Overwrite::Fail).unwrap();
+            assert_eq!(report.written.len(), 1, "{label}");
+            assert_eq!(fs::read(dest.join("real.txt")).unwrap(), b"data");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn extract_case_collision_refused_and_duplicate_dirs_deduped() {
+        // Case-colliding destinations would silently replace each
+        // other on Windows/default-macOS filesystems.
+        let items = vec![
+            CreateItem {
+                archive_name: "Docs/Readme.txt".into(),
+                data: b"one".to_vec(),
+                is_dir: false,
+                modified_unix: None,
+            },
+            CreateItem {
+                archive_name: "docs/README.txt".into(),
+                data: b"two".to_vec(),
+                is_dir: false,
+                modified_unix: None,
+            },
+        ];
+        // create_archive refuses these, so build via the raw writer.
+        let mut w = ZipWriter::new();
+        for item in &items {
+            w.add_file(&item.archive_name, &item.data, false);
+        }
+        let doc = ArchiveDoc::open_bytes("case.zip".into(), w.finish()).unwrap();
+        let dir = tempdir("case-collision");
+        let dest = dir.join("out");
+        let err = doc.extract_all(&dest, Overwrite::Fail).unwrap_err();
+        assert!(err.to_string().contains("case-insensitive"), "{err}");
+        assert!(!dest.join("Docs/Readme.txt").exists());
+        // Repeated directory entries (common in tar) dedupe.
+        let tar = crafted_tar(&[
+            ("d/", b'5', 0o755, "", b""),
+            ("d/", b'5', 0o755, "", b""),
+            ("d/f.txt", b'0', 0o644, "", b"x"),
+        ]);
+        let doc = ArchiveDoc::open_bytes("dup.tar".into(), tar).unwrap();
+        let report = doc.extract_all(&dest, Overwrite::Fail).unwrap();
+        assert_eq!(report.written.len(), 1);
+        assert_eq!(fs::read(dest.join("d/f.txt")).unwrap(), b"x");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_never_applies_setuid_or_stored_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tar = crafted_tar(&[("suid.bin", b'0', 0o4755, "", b"#!/bin/true\n")]);
+        let doc = ArchiveDoc::open_bytes("suid.tar".into(), tar).unwrap();
+        assert!(
+            doc.entries[0].detail.contains("setuid"),
+            "{}",
+            doc.entries[0].detail
+        );
+        let dir = tempdir("suid");
+        let dest = dir.join("out");
+        doc.extract_all(&dest, Overwrite::Fail).unwrap();
+        let mode = fs::metadata(dest.join("suid.bin"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o6000,
+            0,
+            "setuid/setgid must never be applied: {mode:o}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_rolls_back_created_files_on_write_failure() {
+        // Second entry's destination parent is a pre-existing
+        // file, so its write fails mid-pass; the first entry's
+        // newly created file/dir must be rolled back, while the
+        // pre-existing file stays.
+        let mut w = ZipWriter::new();
+        w.add_file("newdir/first.txt", b"first", false);
+        w.add_file("blocker/second.txt", b"second", false);
+        let doc = ArchiveDoc::open_bytes("rollback.zip".into(), w.finish()).unwrap();
+        let dir = tempdir("rollback");
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("blocker"), b"pre-existing").unwrap();
+        assert!(doc.extract_all(&dest, Overwrite::Replace).is_err());
+        assert!(
+            !dest.join("newdir/first.txt").exists(),
+            "created file rolled back"
+        );
+        assert!(!dest.join("newdir").exists(), "created dir rolled back");
+        assert_eq!(fs::read(dest.join("blocker")).unwrap(), b"pre-existing");
         let _ = fs::remove_dir_all(&dir);
     }
 }

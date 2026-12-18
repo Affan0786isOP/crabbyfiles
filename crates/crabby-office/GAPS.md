@@ -95,7 +95,15 @@ external dependencies, no telemetry):
   each), insert/delete row and column with
   formula-ref shifting (merges shift/shrink with them),
   row sort by evaluated values, undo/redo, CSV import/export,
-  own format `CRABSHEET 1` (`.crabsheet`).
+  own format `CRABSHEET 1` (`.crabsheet`), frozen panes +
+  AutoFilter (Leap-16: model with per-column allowed display
+  values + include-blanks, hidden-row evaluation, distinct
+  value lists; own-format `freeze`/`filter` records; .xlsx
+  `<pane state="frozen">` + `<autoFilter>` with hidden rows,
+  imported back with custom/top-10/dynamic criteria reported
+  not faked; .ods `table:database-ranges` filter conditions
+  exported/imported, ODS freeze panes (settings.xml view
+  config) not yet; GUI ribbon wiring still owed).
 - **Slides**: decks of slides (Title / Title+Content /
   Two Column / Section / Blank layouts, applied from the
   inspector cards preserving title/body/notes/shapes), ordered shapes

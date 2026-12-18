@@ -36,7 +36,7 @@ use std::path::Path;
 
 use crabby_core::archive::{list_zip, read_zip_entry, ArchiveError, ZipEntry};
 
-use crate::sheet::{format_number, Cell, CellAddr, CellFormat, NumFmt, Sheet};
+use crate::sheet::{format_number, AutoFilter, Cell, CellAddr, CellFormat, NumFmt, Sheet};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, Slide, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{
     Align, Block, CharStyle, Document, ListKind, ParaStyle, Paragraph, Run, Table,
@@ -2339,6 +2339,71 @@ fn xlsx_sheet(
             w.push("values in cells covered by a merge were dropped (anchor kept)");
         }
     }
+    // Frozen panes: <sheetViews><sheetView><pane state="frozen">.
+    if let Some(pane) = root
+        .child("sheetViews")
+        .and_then(|v| v.child("sheetView"))
+        .and_then(|v| v.child("pane"))
+    {
+        if pane.attr("state") == Some("frozen") {
+            let fc = pane
+                .attr("xSplit")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let fr = pane
+                .attr("ySplit")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            if fc >= 0.0 && fr >= 0.0 && (fc > 0.0 || fr > 0.0) {
+                sheet.set_freeze(fc as u32, fr as u32);
+            }
+        }
+    }
+    // AutoFilter: checkbox criteria only; custom/top10/dynamic
+    // filters are reported, not faked.
+    if let Some(af) = root.child("autoFilter") {
+        let range = af.attr("ref").and_then(|r| {
+            let (a, b) = r.split_once(':')?;
+            Some((CellAddr::parse(a.trim())?, CellAddr::parse(b.trim())?))
+        });
+        if let Some((a, b)) = range {
+            let lo = CellAddr::new(a.col.min(b.col), a.row.min(b.row));
+            let hi = CellAddr::new(a.col.max(b.col), a.row.max(b.row));
+            let mut filter = AutoFilter {
+                lo,
+                hi,
+                criteria: std::collections::BTreeMap::new(),
+            };
+            let mut unsupported = false;
+            for fc in af.children_named("filterColumn") {
+                let Some(col_id) = fc.attr("colId").and_then(|v| v.parse::<u32>().ok()) else {
+                    unsupported = true;
+                    continue;
+                };
+                if fc.child("customFilters").is_some()
+                    || fc.child("top10").is_some()
+                    || fc.child("dynamicFilter").is_some()
+                    || fc.child("colorFilter").is_some()
+                {
+                    unsupported = true;
+                    continue;
+                }
+                if let Some(filters) = fc.child("filters") {
+                    let allowed: Vec<String> = filters
+                        .children_named("filter")
+                        .filter_map(|f| f.attr("val").map(str::to_string))
+                        .take(10_000)
+                        .collect();
+                    let blanks = filters.attr("blank") == Some("1");
+                    filter.criteria.insert(lo.col + col_id, (allowed, blanks));
+                }
+            }
+            if unsupported {
+                w.push("some AutoFilter criteria (custom/top-10/dynamic) were not imported");
+            }
+            sheet.set_filter(filter);
+        }
+    }
     sheet.recalc();
     sheet.dirty = false;
     Ok(sheet)
@@ -3715,6 +3780,83 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
         sheet.recalc();
         sheet.dirty = false;
         sheets.push(sheet);
+    }
+    // AutoFilter database ranges (Leap-16): checkbox criteria
+    // as filter-and of per-column filter-or equality/empty
+    // conditions. Other operators are reported, not faked.
+    // (ODS freeze panes live in settings.xml view config and
+    // are not imported yet.)
+    if let Some(ranges) = body.child("database-ranges") {
+        for range in ranges.children_named("database-range") {
+            let Some(target) = range.attr("target-range-address") else {
+                continue;
+            };
+            // Sheet.A1:Sheet.C5 (sheet name may be quoted).
+            let Some((a, b)) = target.split_once(':') else {
+                continue;
+            };
+            let parse_side = |side: &str| -> Option<(String, CellAddr)> {
+                let (name, addr) = side.rsplit_once('.')?;
+                Some((
+                    name.trim_matches('\'').replace("''", "'"),
+                    CellAddr::parse(addr.trim().trim_start_matches('$'))?,
+                ))
+            };
+            let (Some((name, lo)), Some((_, hi))) = (parse_side(a), parse_side(b)) else {
+                continue;
+            };
+            let Some(sheet) = sheets.iter_mut().find(|sh| sh.name == name) else {
+                continue;
+            };
+            let mut filter = AutoFilter {
+                lo,
+                hi,
+                criteria: std::collections::BTreeMap::new(),
+            };
+            let mut unsupported = false;
+            fn collect_conditions<'a>(el: &'a Xml, out: &mut Vec<&'a Xml>) {
+                for child in el.elements() {
+                    if child.local() == "filter-condition" {
+                        out.push(child);
+                    } else {
+                        collect_conditions(child, out);
+                    }
+                }
+            }
+            if let Some(f) = range.child("filter") {
+                let mut conds = Vec::new();
+                collect_conditions(f, &mut conds);
+                for cond in conds {
+                    let field = cond
+                        .attr("field-number")
+                        .and_then(|v| v.parse::<u32>().ok());
+                    let (Some(field), Some(op)) = (field, cond.attr("operator")) else {
+                        unsupported = true;
+                        continue;
+                    };
+                    let entry = filter
+                        .criteria
+                        .entry(lo.col + field)
+                        .or_insert_with(|| (Vec::new(), false));
+                    match op {
+                        "=" => {
+                            if let Some(v) = cond.attr("value") {
+                                if entry.0.len() < 10_000 {
+                                    entry.0.push(v.to_string());
+                                }
+                            }
+                        }
+                        "empty" => entry.1 = true,
+                        _ => unsupported = true,
+                    }
+                }
+            }
+            if unsupported {
+                w.push("some database-range filter conditions were not imported");
+            }
+            sheet.set_filter(filter);
+            sheet.dirty = false;
+        }
     }
     if sheets.is_empty() {
         return Err(ImportError::InvalidXml {

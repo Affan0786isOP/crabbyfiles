@@ -213,11 +213,41 @@ Real today:
   the bottom margin edge, `contain` is not parsed (so it
   cannot disable body propagation), and `scrollTop` etc.
   are not exposed to JS yet.
-- **Service workers**: designed, with a pure
-  registry/lifecycle/cache model (`src/service_worker.rs`),
-  but **not wired**: `navigator.serviceWorker` does not exist
-  yet, so pages feature-detect and degrade. See
-  `SERVICE_WORKER.md` for the phased wiring plan.
+- **Service workers** (Leap-17/18, `src/service_worker.rs` +
+  `src/js.rs`): wired in secure contexts (https, localhost
+  http) -- `navigator.serviceWorker.register/getRegistration(s)/
+  ready/controller`, script fetch with interception bypass,
+  JS content-type + scope/`Service-Worker-Allowed` validation,
+  install/activate lifecycle with `waitUntil`/`skipWaiting`
+  (updates wait behind the active worker), a worker realm with
+  no DOM (`self`/`registration`/`clients.claim`/`importScripts`/
+  `caches`/`fetch`, no `document`/`window`/storage), Cache
+  Storage in both realms (`caches.open/has/delete/keys/match`,
+  `cache.add/addAll` atomic/`put/match/matchAll/delete/keys`,
+  GET-only/no-206/no-`Vary: *`, cross-origin put refused until
+  CORS exists, 64 MiB per-origin quota), and fetch interception
+  at the engine choke point for controlled navigations,
+  subresources and JS `fetch()` (`respondWith` response
+  re-enters content-type gating/caps; no respondWith falls
+  through to network; a rejected respondWith is a network
+  error; worker responses never set cookies or enter the HTTP
+  cache). Registrations (incl. script source), caches and
+  claims persist under the profile (`service-workers.txt`,
+  atomic, owner-only) and clear-data/clear-on-exit remove them.
+  `new Response()`/`new Request()` constructors included.
+  Leap-18 adds live clients (`clients.matchAll/get/claim`,
+  `controllerchange`), `postMessage` both ways (bounded
+  mailbox, JSON-shaped clone subset), background-sync tags
+  (persisted, dispatched on the next online opportunity),
+  navigation preload (persisted; preload response serves
+  when the worker does not respondWith), a retained killable
+  worker realm (top-level state survives between events),
+  agent-facade registration listing behind the history grant
+  plus a confirmed unregister verb, and the `--page sw`
+  screenshot fixture. Limits: dispatch is synchronous on the
+  calling thread (a worker thread needs a `Send` JS value
+  model), and push/periodic-sync/notifications are absent
+  so pages feature-detect. See `SERVICE_WORKER.md`.
 - Reader fallback from the loaded page's DOM (drops
   script/style/nav/header/footer/aside/form and `display:none`
   subtrees); sample article only when no page is loaded, labeled.
@@ -295,8 +325,10 @@ subset, not a full engine (no generators/proxies/private
 fields/import maps; destructuring, spread and rest/default
 parameters are in; see `JS_ARCHITECTURE.md`); WOFF2
 webfonts need Brotli and `local()` faces are unresolved
-(`WEBFONTS.md`); service workers are designed but not wired
-(`SERVICE_WORKER.md`); SVG is a static subset (no
+(`WEBFONTS.md`); service workers run synchronously with live clients,
+postMessage, background sync and navigation preload but no
+push/periodic-sync (`SERVICE_WORKER.md`);
+SVG is a static subset (no
 text/filters); flex/grid are subsets (no baseline alignment,
 named grid lines, flex column wrap, or true min-content
 sizing -- shrink-to-fit is estimated); floats/positioning are subsets
@@ -372,8 +404,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   decode, loaded-face model.
 - `WEBFONTS.md` -- webfont design + remaining WOFF2 decision.
 - `src/service_worker.rs` -- service worker registry/lifecycle/
-  cache model (design slice, not wired).
-- `SERVICE_WORKER.md` -- service worker wiring plan.
+  Cache Storage/live clients/mailbox/sync+preload store +
+  persistence (wired via `src/js.rs`).
+- `SERVICE_WORKER.md` -- service worker design + remaining phases.
 - `src/gzip.rs` -- own DEFLATE inflate, multi-member gzip and
   zlib (incl. preset-dictionary) wrappers.
 - `src/agent.rs` -- semantic agent facade (see Agent API below).

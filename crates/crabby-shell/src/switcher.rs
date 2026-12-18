@@ -1,0 +1,932 @@
+//! Alt-Tab switcher presentation controller (shell side).
+//!
+//! The window/MRU/workspace model lives in `crabby-wm` and the
+//! shell adapter in [`crate::workspaces`]; this module is the
+//! layer between that model and the pixels: given an owned
+//! snapshot of windows plus the MRU order, it owns one switcher
+//! session end to end.
+//!
+//! What it adds over the raw `AltTabSession`:
+//! - **Scopes**: all windows, current-workspace only, or one
+//!   app's windows (the Alt+` same-app cycle), switchable
+//!   mid-session without losing the selection when possible.
+//! - **Type-to-filter**: typing narrows by title/app substring
+//!   (case-insensitive), Backspace widens, Esc clears the
+//!   filter before it cancels the session (two-stage Esc).
+//! - **Grouping**: tiles can group by app (one tile per app
+//!   with a window count, expanding to that app's windows) or
+//!   stay flat MRU, matching Windows vs GNOME habits.
+//! - **Keyboard model**: Tab/Shift+Tab cycle, arrows move in
+//!   the laid-out grid, Home/End/PageUp/PageDown jump, Enter
+//!   commits, Delete/W closes the selected window (intent),
+//!   M minimizes (intent), digits 1-9 jump directly.
+//! - **Quick-switch**: a tap shorter than the hold threshold
+//!   commits the previous window immediately without ever
+//!   showing the strip (the classic Alt-Tab tap); a longer
+//!   hold shows the strip and release commits.
+//! - **Layout geometry**: pure tile-grid math (columns from
+//!   viewport width, wrapped rows, centered strip rect) so
+//!   the renderer and hit-testing share one source, in any
+//!   theme; Light/Dark/Glass only change paint, not geometry.
+//! - **Intents, not actions**: commit/close/minimize are
+//!   returned as [`SwitcherIntent`] values for the shell to
+//!   execute through the WM model; nothing here moves real
+//!   windows, and labels say so where the UI surfaces them.
+//!
+//! Honest limits: thumbnails are descriptors (app + title +
+//! state), not captured pixels; live window previews need the
+//! compositor channel. No telemetry; filter text never leaves
+//! the session.
+
+use crate::workspaces::WindowEntry;
+
+pub const MAX_WINDOWS: usize = 256;
+pub const MAX_FILTER_CHARS: usize = 64;
+/// Hold Alt shorter than this and release = quick-switch tap.
+pub const QUICK_SWITCH_MS: u64 = 180;
+pub const TILE_W: f32 = 176.0;
+pub const TILE_H: f32 = 124.0;
+pub const TILE_GAP: f32 = 10.0;
+pub const STRIP_PAD: f32 = 14.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitcherScope {
+    All,
+    CurrentWorkspace,
+    /// Only windows of this app id (Alt+` behaviour).
+    App,
+}
+
+impl SwitcherScope {
+    pub fn id(self) -> &'static str {
+        match self {
+            SwitcherScope::All => "all",
+            SwitcherScope::CurrentWorkspace => "workspace",
+            SwitcherScope::App => "app",
+        }
+    }
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "all" => Some(SwitcherScope::All),
+            "workspace" => Some(SwitcherScope::CurrentWorkspace),
+            "app" => Some(SwitcherScope::App),
+            _ => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            SwitcherScope::All => "All windows",
+            SwitcherScope::CurrentWorkspace => "This workspace",
+            SwitcherScope::App => "This app",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitcherGrouping {
+    Flat,
+    ByApp,
+}
+
+impl SwitcherGrouping {
+    pub fn id(self) -> &'static str {
+        match self {
+            SwitcherGrouping::Flat => "flat",
+            SwitcherGrouping::ByApp => "by-app",
+        }
+    }
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "flat" => Some(SwitcherGrouping::Flat),
+            "by-app" => Some(SwitcherGrouping::ByApp),
+            _ => None,
+        }
+    }
+}
+
+/// Persistable switcher preferences (scope/grouping survive
+/// restarts; the session itself never does).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwitcherPrefs {
+    pub scope: SwitcherScope,
+    pub grouping: SwitcherGrouping,
+    pub include_minimized: bool,
+    pub quick_switch_ms: u64,
+}
+
+impl Default for SwitcherPrefs {
+    fn default() -> Self {
+        Self {
+            scope: SwitcherScope::All,
+            grouping: SwitcherGrouping::Flat,
+            include_minimized: true,
+            quick_switch_ms: QUICK_SWITCH_MS,
+        }
+    }
+}
+
+impl SwitcherPrefs {
+    /// `key=value` lines; unknown keys ignored, bad values
+    /// fall back to defaults field by field (never all-or-
+    /// nothing, so one corrupt line cannot reset everything).
+    pub fn to_text(&self) -> String {
+        format!(
+            "scope={}\ngrouping={}\ninclude_minimized={}\nquick_switch_ms={}\n",
+            self.scope.id(),
+            self.grouping.id(),
+            self.include_minimized,
+            self.quick_switch_ms
+        )
+    }
+    pub fn from_text(text: &str) -> Self {
+        let mut p = SwitcherPrefs::default();
+        for line in text.lines().take(64) {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match (k.trim(), v.trim()) {
+                ("scope", v) => {
+                    if let Some(s) = SwitcherScope::from_id(v) {
+                        p.scope = s;
+                    }
+                }
+                ("grouping", v) => {
+                    if let Some(g) = SwitcherGrouping::from_id(v) {
+                        p.grouping = g;
+                    }
+                }
+                ("include_minimized", "true") => p.include_minimized = true,
+                ("include_minimized", "false") => p.include_minimized = false,
+                ("quick_switch_ms", v) => {
+                    if let Ok(ms) = v.parse::<u64>() {
+                        p.quick_switch_ms = ms.min(2_000);
+                    }
+                }
+                _ => {}
+            }
+        }
+        p
+    }
+}
+
+/// One tile in the strip. In ByApp grouping a tile stands for
+/// several windows of one app; `window_id` is the app's most
+/// recent window (what commit focuses) and `group_ids` lists
+/// every window behind the tile, MRU order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwitcherTile {
+    pub window_id: u64,
+    pub title: String,
+    pub app: String,
+    pub workspace: Option<usize>,
+    pub minimized: bool,
+    pub urgent: bool,
+    pub group_ids: Vec<u64>,
+}
+
+impl SwitcherTile {
+    pub fn group_count(&self) -> usize {
+        self.group_ids.len().max(1)
+    }
+    /// Screen-reader / tooltip label, state included.
+    pub fn a11y_label(&self, position: usize, total: usize) -> String {
+        let mut s = format!(
+            "{}, {}, {} of {}",
+            self.title,
+            self.app,
+            position + 1,
+            total
+        );
+        if self.group_count() > 1 {
+            s.push_str(&format!(", {} windows", self.group_count()));
+        }
+        if self.minimized {
+            s.push_str(", minimized");
+        }
+        if self.urgent {
+            s.push_str(", needs attention");
+        }
+        match self.workspace {
+            Some(ws) => s.push_str(&format!(", workspace {}", ws + 1)),
+            None => s.push_str(", on all workspaces"),
+        }
+        s
+    }
+}
+
+/// What the shell should do after a key/click. The controller
+/// never touches the WM model itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitcherIntent {
+    /// Keep the strip open (selection/filter changed).
+    Stay,
+    /// Focus this window and close the strip.
+    Commit(u64),
+    /// Close the strip, focus unchanged.
+    Cancel,
+    /// Close this window; strip stays open, tile removed.
+    CloseWindow(u64),
+    /// Minimize this window; strip stays open.
+    MinimizeWindow(u64),
+    /// Expand a ByApp tile into that app's windows.
+    ExpandApp(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitcherKey {
+    Tab,
+    ShiftTab,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Char(char),
+    Digit(u8),
+    /// Alt released: commit if the strip was shown, or
+    /// quick-switch if this was a tap.
+    ModifierReleased,
+}
+
+/// One live switcher session over a window snapshot.
+#[derive(Clone, Debug)]
+pub struct SwitcherSession {
+    windows: Vec<WindowEntry>,
+    mru: Vec<u64>,
+    current_workspace: usize,
+    focused: Option<u64>,
+    prefs: SwitcherPrefs,
+    scope: SwitcherScope,
+    scope_app: Option<String>,
+    filter: String,
+    tiles: Vec<SwitcherTile>,
+    selected: usize,
+    opened_at_ms: u64,
+    strip_shown: bool,
+    cols: usize,
+}
+
+impl SwitcherSession {
+    /// Begin a session. `reverse` (Shift held) lands on the
+    /// least-recent window, matching Alt+Shift+Tab. Returns
+    /// None when there is nothing to switch to.
+    pub fn begin(
+        windows: Vec<WindowEntry>,
+        mru: Vec<u64>,
+        current_workspace: usize,
+        focused: Option<u64>,
+        prefs: SwitcherPrefs,
+        reverse: bool,
+        now_ms: u64,
+    ) -> Option<Self> {
+        let mut windows = windows;
+        windows.truncate(MAX_WINDOWS);
+        let scope_app = focused
+            .and_then(|id| windows.iter().find(|w| w.id == id))
+            .map(|w| w.app.clone());
+        let mut s = SwitcherSession {
+            windows,
+            mru,
+            current_workspace,
+            focused,
+            prefs,
+            scope: prefs.scope,
+            scope_app,
+            filter: String::new(),
+            tiles: Vec::new(),
+            selected: 0,
+            opened_at_ms: now_ms,
+            strip_shown: false,
+            cols: 1,
+        };
+        s.rebuild_tiles();
+        if s.tiles.is_empty() {
+            return None;
+        }
+        // First Tab lands on the previous window (MRU index 1
+        // in tile terms: the first tile that is not focused),
+        // reverse lands on the least recent.
+        s.selected = if reverse {
+            s.tiles.len() - 1
+        } else {
+            s.tiles
+                .iter()
+                .position(|t| Some(t.window_id) != s.focused)
+                .unwrap_or(0)
+        };
+        Some(s)
+    }
+
+    fn in_scope(&self, w: &WindowEntry) -> bool {
+        if !self.prefs.include_minimized && w.minimized {
+            return false;
+        }
+        match self.scope {
+            SwitcherScope::All => true,
+            SwitcherScope::CurrentWorkspace => {
+                w.workspace.is_none() || w.workspace == Some(self.current_workspace)
+            }
+            SwitcherScope::App => self.scope_app.as_deref() == Some(w.app.as_str()),
+        }
+    }
+
+    fn matches_filter(&self, w: &WindowEntry) -> bool {
+        if self.filter.is_empty() {
+            return true;
+        }
+        let f = self.filter.to_lowercase();
+        w.title.to_lowercase().contains(&f) || w.app.to_lowercase().contains(&f)
+    }
+
+    fn rebuild_tiles(&mut self) {
+        // MRU order first; windows missing from MRU (newly
+        // launched) append in snapshot order.
+        let mut ordered: Vec<&WindowEntry> = Vec::new();
+        for id in &self.mru {
+            if let Some(w) = self.windows.iter().find(|w| w.id == *id) {
+                if !ordered.iter().any(|o| o.id == w.id) {
+                    ordered.push(w);
+                }
+            }
+        }
+        for w in &self.windows {
+            if !ordered.iter().any(|o| o.id == w.id) {
+                ordered.push(w);
+            }
+        }
+        let visible: Vec<&WindowEntry> = ordered
+            .into_iter()
+            .filter(|w| self.in_scope(w) && self.matches_filter(w))
+            .collect();
+        self.tiles = match self.prefs.grouping {
+            SwitcherGrouping::Flat => visible
+                .iter()
+                .map(|w| SwitcherTile {
+                    window_id: w.id,
+                    title: w.title.clone(),
+                    app: w.app.clone(),
+                    workspace: w.workspace,
+                    minimized: w.minimized,
+                    urgent: w.urgent,
+                    group_ids: vec![w.id],
+                })
+                .collect(),
+            SwitcherGrouping::ByApp => {
+                let mut tiles: Vec<SwitcherTile> = Vec::new();
+                for w in visible {
+                    if let Some(t) = tiles.iter_mut().find(|t| t.app == w.app) {
+                        t.group_ids.push(w.id);
+                        t.urgent |= w.urgent;
+                    } else {
+                        tiles.push(SwitcherTile {
+                            window_id: w.id,
+                            title: w.title.clone(),
+                            app: w.app.clone(),
+                            workspace: w.workspace,
+                            minimized: w.minimized,
+                            urgent: w.urgent,
+                            group_ids: vec![w.id],
+                        });
+                    }
+                }
+                tiles
+            }
+        };
+        if self.selected >= self.tiles.len() {
+            self.selected = self.tiles.len().saturating_sub(1);
+        }
+    }
+
+    pub fn tiles(&self) -> &[SwitcherTile] {
+        &self.tiles
+    }
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+    pub fn selected_tile(&self) -> Option<&SwitcherTile> {
+        self.tiles.get(self.selected)
+    }
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+    pub fn scope(&self) -> SwitcherScope {
+        self.scope
+    }
+    pub fn strip_shown(&self) -> bool {
+        self.strip_shown
+    }
+
+    /// Renderer reports viewport width; geometry + arrow
+    /// navigation share the resulting column count.
+    pub fn set_viewport_width(&mut self, width: f32) {
+        self.cols = columns_for_width(width, self.tiles.len());
+    }
+    pub fn columns(&self) -> usize {
+        self.cols.max(1)
+    }
+
+    /// Mark the strip visible (hold threshold passed or a
+    /// second Tab arrived). Before this, release = tap.
+    pub fn mark_shown(&mut self) {
+        self.strip_shown = true;
+    }
+
+    /// Change scope mid-session, keeping the selection on the
+    /// same window when it survives the scope change.
+    pub fn set_scope(&mut self, scope: SwitcherScope) {
+        let keep = self.selected_tile().map(|t| t.window_id);
+        self.scope = scope;
+        self.rebuild_tiles();
+        if let Some(id) = keep {
+            if let Some(pos) = self.tiles.iter().position(|t| t.group_ids.contains(&id)) {
+                self.selected = pos;
+            }
+        }
+    }
+
+    /// Expand a grouped tile: scope narrows to that app and
+    /// grouping flattens for the rest of the session.
+    pub fn expand_selected_app(&mut self) -> SwitcherIntent {
+        let Some(tile) = self.selected_tile().cloned() else {
+            return SwitcherIntent::Stay;
+        };
+        if tile.group_count() <= 1 {
+            return SwitcherIntent::Commit(tile.window_id);
+        }
+        self.scope_app = Some(tile.app.clone());
+        self.scope = SwitcherScope::App;
+        self.prefs.grouping = SwitcherGrouping::Flat;
+        self.rebuild_tiles();
+        self.selected = 0;
+        SwitcherIntent::ExpandApp(tile.window_id)
+    }
+
+    fn cycle(&mut self, forward: bool) {
+        if self.tiles.is_empty() {
+            return;
+        }
+        self.strip_shown = true;
+        self.selected = if forward {
+            (self.selected + 1) % self.tiles.len()
+        } else {
+            (self.selected + self.tiles.len() - 1) % self.tiles.len()
+        };
+    }
+
+    /// Feed one key. `now_ms` drives quick-switch timing.
+    pub fn handle_key(&mut self, key: SwitcherKey, now_ms: u64) -> SwitcherIntent {
+        match key {
+            SwitcherKey::Tab => {
+                self.cycle(true);
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::ShiftTab => {
+                self.cycle(false);
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::Right => {
+                self.cycle(true);
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::Left => {
+                self.cycle(false);
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::Down => {
+                let t = self.selected + self.columns();
+                if t < self.tiles.len() {
+                    self.selected = t;
+                }
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::Up => {
+                self.selected = self.selected.saturating_sub(self.columns());
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::Home => {
+                self.selected = 0;
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::End => {
+                self.selected = self.tiles.len().saturating_sub(1);
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::PageDown => {
+                let step = self.columns() * 2;
+                self.selected = (self.selected + step).min(self.tiles.len().saturating_sub(1));
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::PageUp => {
+                let step = self.columns() * 2;
+                self.selected = self.selected.saturating_sub(step);
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::Digit(d) if (1..=9).contains(&d) => {
+                let idx = (d - 1) as usize;
+                if idx < self.tiles.len() {
+                    self.selected = idx;
+                }
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::Digit(_) => SwitcherIntent::Stay,
+            SwitcherKey::Char(c) => {
+                // W closes, M minimizes only when not filtering
+                // (otherwise they are filter text).
+                if self.filter.is_empty() && (c == 'w' || c == 'W') {
+                    return self.close_selected();
+                }
+                if self.filter.is_empty() && (c == 'm' || c == 'M') {
+                    return match self.selected_tile() {
+                        Some(t) => SwitcherIntent::MinimizeWindow(t.window_id),
+                        None => SwitcherIntent::Stay,
+                    };
+                }
+                if !c.is_control() && self.filter.chars().count() < MAX_FILTER_CHARS {
+                    self.filter.push(c);
+                    self.strip_shown = true;
+                    self.rebuild_tiles();
+                    self.selected = 0;
+                }
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::Backspace => {
+                self.filter.pop();
+                self.rebuild_tiles();
+                self.selected = 0;
+                SwitcherIntent::Stay
+            }
+            SwitcherKey::Delete => self.close_selected(),
+            SwitcherKey::Enter => match self.selected_tile() {
+                Some(t)
+                    if t.group_count() > 1 && self.prefs.grouping == SwitcherGrouping::ByApp =>
+                {
+                    self.expand_selected_app()
+                }
+                Some(t) => SwitcherIntent::Commit(t.window_id),
+                None => SwitcherIntent::Cancel,
+            },
+            SwitcherKey::Escape => {
+                if !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.rebuild_tiles();
+                    SwitcherIntent::Stay
+                } else {
+                    SwitcherIntent::Cancel
+                }
+            }
+            SwitcherKey::ModifierReleased => {
+                let held = now_ms.saturating_sub(self.opened_at_ms);
+                if !self.strip_shown && held <= self.prefs.quick_switch_ms {
+                    // Tap: previous window, strip never shown.
+                    match self.selected_tile() {
+                        Some(t) => SwitcherIntent::Commit(t.window_id),
+                        None => SwitcherIntent::Cancel,
+                    }
+                } else if self.strip_shown {
+                    match self.selected_tile() {
+                        Some(t) => SwitcherIntent::Commit(t.window_id),
+                        None => SwitcherIntent::Cancel,
+                    }
+                } else {
+                    // Held past threshold but renderer never
+                    // marked shown: treat as shown-then-release.
+                    match self.selected_tile() {
+                        Some(t) => SwitcherIntent::Commit(t.window_id),
+                        None => SwitcherIntent::Cancel,
+                    }
+                }
+            }
+        }
+    }
+
+    fn close_selected(&mut self) -> SwitcherIntent {
+        let Some(tile) = self.selected_tile().cloned() else {
+            return SwitcherIntent::Stay;
+        };
+        let id = tile.window_id;
+        self.windows.retain(|w| w.id != id);
+        self.mru.retain(|m| *m != id);
+        let keep = self.selected;
+        self.rebuild_tiles();
+        self.selected = keep.min(self.tiles.len().saturating_sub(1));
+        if self.tiles.is_empty() {
+            SwitcherIntent::Cancel
+        } else {
+            SwitcherIntent::CloseWindow(id)
+        }
+    }
+
+    /// Click a tile: first click selects, click on the
+    /// selected tile commits (matches taskbar thumbnails).
+    pub fn click_tile(&mut self, index: usize) -> SwitcherIntent {
+        if index >= self.tiles.len() {
+            return SwitcherIntent::Stay;
+        }
+        if index == self.selected {
+            SwitcherIntent::Commit(self.tiles[index].window_id)
+        } else {
+            self.selected = index;
+            SwitcherIntent::Stay
+        }
+    }
+
+    /// Status line for the strip footer.
+    pub fn status_line(&self) -> String {
+        let mut s = format!(
+            "{}: {} window{}",
+            self.scope.label(),
+            self.tiles.len(),
+            if self.tiles.len() == 1 { "" } else { "s" }
+        );
+        if !self.filter.is_empty() {
+            s.push_str(&format!(" matching \"{}\"", self.filter));
+        }
+        if let Some(t) = self.selected_tile() {
+            s.push_str(&format!(
+                " - {}",
+                t.a11y_label(self.selected, self.tiles.len())
+            ));
+        }
+        s
+    }
+}
+
+/// Columns that fit a viewport, capped by tile count and a
+/// sane maximum so the strip stays a strip, not a wall.
+pub fn columns_for_width(viewport_w: f32, tiles: usize) -> usize {
+    if tiles == 0 {
+        return 1;
+    }
+    let usable = (viewport_w - STRIP_PAD * 2.0).max(TILE_W);
+    let fit = ((usable + TILE_GAP) / (TILE_W + TILE_GAP)).floor() as usize;
+    fit.clamp(1, 8).min(tiles)
+}
+
+/// Centered strip rect (x, y, w, h) for `tiles` at `cols`.
+pub fn strip_rect(
+    viewport_w: f32,
+    viewport_h: f32,
+    tiles: usize,
+    cols: usize,
+) -> (f32, f32, f32, f32) {
+    let cols = cols.max(1).min(tiles.max(1));
+    let rows = tiles.div_ceil(cols).max(1);
+    let w = STRIP_PAD * 2.0 + cols as f32 * TILE_W + (cols - 1) as f32 * TILE_GAP;
+    let h = STRIP_PAD * 2.0 + rows as f32 * TILE_H + (rows - 1) as f32 * TILE_GAP;
+    (
+        ((viewport_w - w) / 2.0).max(0.0),
+        ((viewport_h - h) / 2.0).max(0.0),
+        w.min(viewport_w),
+        h.min(viewport_h),
+    )
+}
+
+/// Tile rect relative to the strip origin.
+pub fn tile_rect(index: usize, cols: usize) -> (f32, f32, f32, f32) {
+    let cols = cols.max(1);
+    let (col, row) = (index % cols, index / cols);
+    (
+        STRIP_PAD + col as f32 * (TILE_W + TILE_GAP),
+        STRIP_PAD + row as f32 * (TILE_H + TILE_GAP),
+        TILE_W,
+        TILE_H,
+    )
+}
+
+/// Hit-test a point relative to the strip origin.
+pub fn tile_at(x: f32, y: f32, tiles: usize, cols: usize) -> Option<usize> {
+    (0..tiles).find(|&i| {
+        let (tx, ty, tw, th) = tile_rect(i, cols);
+        x >= tx && x < tx + tw && y >= ty && y < ty + th
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(id: u64, title: &str, app: &str, ws: Option<usize>) -> WindowEntry {
+        WindowEntry {
+            id,
+            title: title.into(),
+            app: app.into(),
+            workspace: ws,
+            minimized: false,
+            urgent: false,
+        }
+    }
+    fn session(prefs: SwitcherPrefs) -> SwitcherSession {
+        let windows = vec![
+            win(1, "Files - Home", "crabbyfiles", Some(0)),
+            win(2, "Terminal", "terminal", Some(0)),
+            win(3, "Docs - Crabby", "browser", Some(1)),
+            win(4, "Files - Downloads", "crabbyfiles", Some(0)),
+            win(5, "Mail", "mail", None),
+        ];
+        // MRU: 1 focused, then 2, 3, 4, 5.
+        SwitcherSession::begin(
+            windows,
+            vec![1, 2, 3, 4, 5],
+            0,
+            Some(1),
+            prefs,
+            false,
+            1_000,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn first_tab_lands_on_previous_and_cycles() {
+        let mut s = session(SwitcherPrefs::default());
+        assert_eq!(s.selected_tile().unwrap().window_id, 2);
+        assert_eq!(s.handle_key(SwitcherKey::Tab, 1_100), SwitcherIntent::Stay);
+        assert_eq!(s.selected_tile().unwrap().window_id, 3);
+        s.handle_key(SwitcherKey::ShiftTab, 1_100);
+        assert_eq!(s.selected_tile().unwrap().window_id, 2);
+        // Wrap around both ends.
+        for _ in 0..4 {
+            s.handle_key(SwitcherKey::Tab, 1_100);
+        }
+        assert_eq!(s.selected_tile().unwrap().window_id, 1);
+        assert_eq!(
+            s.handle_key(SwitcherKey::Enter, 1_200),
+            SwitcherIntent::Commit(1)
+        );
+    }
+
+    #[test]
+    fn quick_tap_commits_previous_without_showing() {
+        let mut s = session(SwitcherPrefs::default());
+        assert!(!s.strip_shown());
+        assert_eq!(
+            s.handle_key(SwitcherKey::ModifierReleased, 1_100),
+            SwitcherIntent::Commit(2)
+        );
+        // After cycling, release commits the selection.
+        let mut s = session(SwitcherPrefs::default());
+        s.handle_key(SwitcherKey::Tab, 1_050);
+        assert!(s.strip_shown());
+        assert_eq!(
+            s.handle_key(SwitcherKey::ModifierReleased, 1_400),
+            SwitcherIntent::Commit(3)
+        );
+    }
+
+    #[test]
+    fn reverse_begin_lands_on_least_recent() {
+        let windows = vec![win(1, "A", "a", Some(0)), win(2, "B", "b", Some(0))];
+        let s = SwitcherSession::begin(
+            windows,
+            vec![1, 2],
+            0,
+            Some(1),
+            SwitcherPrefs::default(),
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(s.selected_tile().unwrap().window_id, 2);
+        assert!(SwitcherSession::begin(
+            vec![],
+            vec![],
+            0,
+            None,
+            SwitcherPrefs::default(),
+            false,
+            0
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn scopes_filter_windows() {
+        let mut prefs = SwitcherPrefs::default();
+        prefs.scope = SwitcherScope::CurrentWorkspace;
+        let s = session(prefs);
+        let ids: Vec<u64> = s.tiles().iter().map(|t| t.window_id).collect();
+        assert_eq!(ids, vec![1, 2, 4, 5]); // ws0 + sticky, MRU order
+        let mut s = session(SwitcherPrefs::default());
+        s.set_scope(SwitcherScope::App);
+        let ids: Vec<u64> = s.tiles().iter().map(|t| t.window_id).collect();
+        assert_eq!(ids, vec![1, 4]); // crabbyfiles windows only
+    }
+
+    #[test]
+    fn type_to_filter_and_two_stage_escape() {
+        let mut s = session(SwitcherPrefs::default());
+        for c in "files".chars() {
+            s.handle_key(SwitcherKey::Char(c), 1_100);
+        }
+        assert_eq!(s.tiles().len(), 2);
+        assert_eq!(
+            s.handle_key(SwitcherKey::Escape, 1_100),
+            SwitcherIntent::Stay
+        );
+        assert_eq!(s.tiles().len(), 5);
+        assert_eq!(
+            s.handle_key(SwitcherKey::Escape, 1_100),
+            SwitcherIntent::Cancel
+        );
+        // Backspace widens.
+        let mut s = session(SwitcherPrefs::default());
+        for c in "mailx".chars() {
+            s.handle_key(SwitcherKey::Char(c), 1_100);
+        }
+        assert_eq!(s.tiles().len(), 0);
+        s.handle_key(SwitcherKey::Backspace, 1_100);
+        assert_eq!(s.tiles().len(), 1);
+    }
+
+    #[test]
+    fn grouping_and_expand() {
+        let mut prefs = SwitcherPrefs::default();
+        prefs.grouping = SwitcherGrouping::ByApp;
+        let mut s = session(prefs);
+        assert_eq!(s.tiles().len(), 4);
+        let files = s.tiles().iter().find(|t| t.app == "crabbyfiles").unwrap();
+        assert_eq!(files.group_ids, vec![1, 4]);
+        // Select the grouped tile and Enter expands it.
+        let idx = s
+            .tiles()
+            .iter()
+            .position(|t| t.app == "crabbyfiles")
+            .unwrap();
+        s.click_tile(idx);
+        assert!(matches!(
+            s.handle_key(SwitcherKey::Enter, 1_100),
+            SwitcherIntent::ExpandApp(1)
+        ));
+        assert_eq!(s.tiles().len(), 2);
+        assert_eq!(s.scope(), SwitcherScope::App);
+    }
+
+    #[test]
+    fn close_and_minimize_intents() {
+        let mut s = session(SwitcherPrefs::default());
+        assert_eq!(
+            s.handle_key(SwitcherKey::Char('m'), 1_100),
+            SwitcherIntent::MinimizeWindow(2)
+        );
+        assert_eq!(
+            s.handle_key(SwitcherKey::Delete, 1_100),
+            SwitcherIntent::CloseWindow(2)
+        );
+        assert_eq!(s.tiles().len(), 4);
+        assert!(s.tiles().iter().all(|t| t.window_id != 2));
+    }
+
+    #[test]
+    fn grid_navigation_and_geometry() {
+        let mut s = session(SwitcherPrefs::default());
+        s.set_viewport_width(800.0);
+        assert_eq!(s.columns(), 4);
+        s.handle_key(SwitcherKey::Home, 0);
+        s.handle_key(SwitcherKey::Down, 0);
+        assert_eq!(s.selected(), 4);
+        s.handle_key(SwitcherKey::Up, 0);
+        assert_eq!(s.selected(), 0);
+        s.handle_key(SwitcherKey::Digit(3), 0);
+        assert_eq!(s.selected(), 2);
+        let (x, y, w, h) = strip_rect(1920.0, 1080.0, 5, 4);
+        assert!(x > 0.0 && y > 0.0 && w < 1920.0 && h < 1080.0);
+        let (tx, ty, _, _) = tile_rect(4, 4);
+        assert_eq!(tile_at(tx + 5.0, ty + 5.0, 5, 4), Some(4));
+        assert_eq!(tile_at(0.0, 0.0, 5, 4), None);
+        assert_eq!(columns_for_width(320.0, 5), 1);
+        assert_eq!(columns_for_width(4000.0, 20), 8);
+    }
+
+    #[test]
+    fn prefs_round_trip_and_corruption_tolerance() {
+        let prefs = SwitcherPrefs {
+            scope: SwitcherScope::CurrentWorkspace,
+            grouping: SwitcherGrouping::ByApp,
+            include_minimized: false,
+            quick_switch_ms: 250,
+        };
+        assert_eq!(SwitcherPrefs::from_text(&prefs.to_text()), prefs);
+        let bad = SwitcherPrefs::from_text("scope=nope\nquick_switch_ms=99999\ngarbage\n");
+        assert_eq!(bad.scope, SwitcherScope::All);
+        assert_eq!(bad.quick_switch_ms, 2_000);
+    }
+
+    #[test]
+    fn minimized_exclusion_and_status_line() {
+        let mut windows = vec![win(1, "A", "a", Some(0)), win(2, "B", "b", Some(0))];
+        windows[1].minimized = true;
+        let mut prefs = SwitcherPrefs::default();
+        prefs.include_minimized = false;
+        let s = SwitcherSession::begin(windows, vec![1, 2], 0, Some(1), prefs, false, 0).unwrap();
+        assert_eq!(s.tiles().len(), 1);
+        assert!(s.status_line().contains("All windows: 1 window"));
+        assert!(s.tiles()[0].a11y_label(0, 1).contains("workspace 1"));
+    }
+}

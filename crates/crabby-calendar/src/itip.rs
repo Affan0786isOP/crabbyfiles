@@ -35,14 +35,21 @@
 //!   not sending it; transport stays with the caller and the
 //!   outcome says so.
 //!
-//! Attendee RSVP state is durable as of this leap
+//! Proposal planning (`plan_itip`/`apply_proposal`, review-first) sits beside the direct apply path. Attendee RSVP state is durable as of this leap
 //! (`Event::attendee_partstats`, persisted, ICS round-trip);
 //! before, `attendees_of` always reported NEEDS-ACTION.
 
 use crate::datetime::DateTime;
 use crate::ics::{escape_text, parse_ics, write_ics};
 use crate::model::{Calendar, CalendarStore, Event, EventStatus};
-use crate::sharing::{attendees_of, build_rsvp_reply, store_attendee_states, Attendee, PartStat};
+use crate::sharing::{
+    attendees_of, build_rsvp_reply, parse_attendee_line, store_attendee_states, Attendee, PartStat,
+};
+
+/// Most events one iTIP document may carry.
+pub const MAX_ITIP_EVENTS: usize = 256;
+/// Largest iTIP document accepted (bytes).
+pub const MAX_ITIP_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItipMethod {
@@ -82,6 +89,18 @@ impl ItipMethod {
             _ => None,
         }
     }
+    /// Methods the proposal planner can turn into store
+    /// proposals (the direct `apply_itip` path handles all).
+    pub fn is_supported(self) -> bool {
+        matches!(
+            self,
+            ItipMethod::Publish
+                | ItipMethod::Request
+                | ItipMethod::Reply
+                | ItipMethod::Add
+                | ItipMethod::Cancel
+        )
+    }
     /// Does this method expect the recipient to answer?
     pub fn expects_reply(self) -> bool {
         matches!(
@@ -95,12 +114,29 @@ impl ItipMethod {
 pub struct ItipMessage {
     pub method: ItipMethod,
     pub events: Vec<Event>,
+    /// (uid, rich attendee lines) in document order; the
+    /// plain ICS parse keeps only addresses, PARTSTAT and
+    /// role live here (and in `Event::attendee_partstats`).
+    pub attendees: Vec<(String, Vec<Attendee>)>,
     pub warnings: Vec<String>,
+}
+
+impl ItipMessage {
+    pub fn attendees_for(&self, uid: &str) -> &[Attendee] {
+        self.attendees
+            .iter()
+            .find(|(u, _)| u == uid)
+            .map(|(_, a)| a.as_slice())
+            .unwrap_or(&[])
+    }
 }
 
 /// Extract METHOD and parse components. A document without
 /// METHOD is a plain ICS import, not an iTIP message.
 pub fn parse_itip(text: &str, calendar_id: &str) -> Result<ItipMessage, String> {
+    if text.len() > MAX_ITIP_BYTES {
+        return Err(format!("iTIP document exceeds {MAX_ITIP_BYTES} bytes"));
+    }
     let method = extract_method(text)
         .ok_or_else(|| "no METHOD property; not an iTIP scheduling message".to_string())?;
     let import =
@@ -108,9 +144,41 @@ pub fn parse_itip(text: &str, calendar_id: &str) -> Result<ItipMessage, String> 
     if import.events.is_empty() {
         return Err("iTIP message carries no VEVENT component".into());
     }
+    if import.events.len() > MAX_ITIP_EVENTS {
+        return Err(format!(
+            "iTIP document carries {} events (max {MAX_ITIP_EVENTS})",
+            import.events.len()
+        ));
+    }
+    // Rich attendee lines per uid (PARTSTAT/role), bounded.
+    let unfolded = text.replace("\r\n ", "").replace("\n ", "");
+    let mut attendees: Vec<(String, Vec<Attendee>)> = Vec::new();
+    let mut current_uid = String::new();
+    let mut current: Vec<Attendee> = Vec::new();
+    let mut in_event = false;
+    for line in unfolded.lines() {
+        let upper = line.to_ascii_uppercase();
+        if upper == "BEGIN:VEVENT" {
+            in_event = true;
+            current_uid.clear();
+            current.clear();
+        } else if upper == "END:VEVENT" {
+            if in_event && !current_uid.is_empty() {
+                attendees.push((current_uid.clone(), std::mem::take(&mut current)));
+            }
+            in_event = false;
+        } else if in_event && upper.starts_with("UID:") {
+            current_uid = line[4..].trim().to_string();
+        } else if in_event && upper.starts_with("ATTENDEE") && current.len() < 5_000 {
+            if let Some(a) = parse_attendee_line(line) {
+                current.push(a);
+            }
+        }
+    }
     Ok(ItipMessage {
         method,
         events: import.events,
+        attendees,
         warnings: import.warnings,
     })
 }
@@ -804,6 +872,548 @@ pub fn escape_summary(text: &str) -> String {
     escape_text(text)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProposalKind {
+    /// New event the user is invited to / a published event.
+    Create,
+    /// Organizer update to a known event (higher SEQUENCE).
+    Update,
+    /// Organizer cancelled a known event or one occurrence.
+    Cancel,
+    /// An attendee replied; record their PARTSTAT.
+    AttendeeReply,
+    /// Older SEQUENCE than the local copy: ignore.
+    Stale,
+    /// Same SEQUENCE and same content: already applied.
+    Duplicate,
+    /// Same SEQUENCE but different content, or an authority
+    /// problem: a human must look before anything changes.
+    NeedsReview,
+    /// Method we do not process (COUNTER, REFRESH, ...).
+    Unsupported,
+}
+
+#[derive(Clone, Debug)]
+pub struct ItipProposal {
+    pub kind: ProposalKind,
+    pub uid: String,
+    pub title: String,
+    /// Human-readable explanation / change list for review UI.
+    pub summary: Vec<String>,
+    /// The incoming event (for Create/Update/Cancel).
+    pub incoming: Option<Event>,
+    /// For AttendeeReply: who replied and how.
+    pub reply: Option<(Attendee, PartStat)>,
+    pub incoming_sequence: u32,
+    pub local_sequence: Option<u32>,
+}
+
+/// Field-level change list between the local and incoming copy,
+/// for the review UI. Empty means materially identical.
+pub fn event_changes(local: &Event, incoming: &Event) -> Vec<String> {
+    let mut changes = Vec::new();
+    if local.title != incoming.title {
+        changes.push(format!("title: {:?} -> {:?}", local.title, incoming.title));
+    }
+    if local.start != incoming.start || local.end != incoming.end {
+        changes.push(format!(
+            "time: {}..{} -> {}..{}",
+            fmt_dt(local.start),
+            fmt_dt(local.end),
+            fmt_dt(incoming.start),
+            fmt_dt(incoming.end)
+        ));
+    }
+    if local.location != incoming.location {
+        changes.push(format!(
+            "location: {:?} -> {:?}",
+            local.location, incoming.location
+        ));
+    }
+    if local.description != incoming.description {
+        changes.push("description changed".into());
+    }
+    if local.status != incoming.status {
+        changes.push(format!(
+            "status: {:?} -> {:?}",
+            local.status, incoming.status
+        ));
+    }
+    let mut local_att: Vec<String> = local.attendees.iter().map(|a| normalize_addr(a)).collect();
+    let mut inc_att: Vec<String> = incoming
+        .attendees
+        .iter()
+        .map(|a| normalize_addr(a))
+        .collect();
+    local_att.sort();
+    inc_att.sort();
+    if local_att != inc_att {
+        changes.push(format!(
+            "attendees: {} -> {}",
+            local.attendees.len(),
+            incoming.attendees.len()
+        ));
+    }
+    if local.recurrence != incoming.recurrence {
+        changes.push("recurrence changed".into());
+    }
+    changes
+}
+
+fn fmt_dt(dt: DateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        dt.date.year, dt.date.month, dt.date.day, dt.time.hour, dt.time.minute
+    )
+}
+
+/// Plan what an incoming iTIP document would do to the store.
+/// Pure: the store is only read. `self_addresses` identifies
+/// the user (for REPLY authority: only the organizer records
+/// replies; for REQUEST: whether the user is an attendee).
+/// `sender` is the transport sender when known (mail From:);
+/// a REQUEST/CANCEL whose sender is not the organizer is
+/// flagged NeedsReview, never silently trusted.
+pub fn plan_itip(
+    store: &CalendarStore,
+    message: &ItipMessage,
+    self_addresses: &[&str],
+    sender: Option<&str>,
+) -> Vec<ItipProposal> {
+    let method = message.method;
+    let mut proposals = Vec::new();
+    for incoming in &message.events {
+        let uid = incoming.uid().to_string();
+        let local = store
+            .events
+            .iter()
+            .find(|e| e.uid() == uid && e.recurrence_id == incoming.recurrence_id);
+        let base = |kind: ProposalKind, summary: Vec<String>| ItipProposal {
+            kind,
+            uid: uid.clone(),
+            title: incoming.title.clone(),
+            summary,
+            incoming: Some(incoming.clone()),
+            reply: None,
+            incoming_sequence: incoming.sequence,
+            local_sequence: local.map(|e| e.sequence),
+        };
+        if !method.is_supported() {
+            proposals.push(base(
+                ProposalKind::Unsupported,
+                vec![format!(
+                    "METHOD:{} is not processed automatically; review the document manually",
+                    method.ics_name()
+                )],
+            ));
+            continue;
+        }
+        match method {
+            ItipMethod::Reply => {
+                // Only the organizer records replies, and only
+                // the replier's own PARTSTAT counts.
+                let attendees = message.attendees_for(&uid);
+                let Some(local_event) = local else {
+                    proposals.push(base(
+                        ProposalKind::NeedsReview,
+                        vec!["reply for an event that is not in the local store".into()],
+                    ));
+                    continue;
+                };
+                let organizer_is_self = self_addresses
+                    .iter()
+                    .any(|me| same_person(me, &local_event.organizer));
+                if !local_event.organizer.is_empty() && !organizer_is_self {
+                    proposals.push(base(
+                        ProposalKind::NeedsReview,
+                        vec![
+                            "reply received but the local organizer is not you; not recorded"
+                                .into(),
+                        ],
+                    ));
+                    continue;
+                }
+                let mut recorded = false;
+                for attendee in attendees {
+                    if attendee.partstat == PartStat::NeedsAction {
+                        continue;
+                    }
+                    if let Some(from) = sender {
+                        if !same_person(from, &attendee.address) {
+                            proposals.push(base(
+                                ProposalKind::NeedsReview,
+                                vec![format!(
+                                    "reply claims {} answered {} but the sender is {}; not recorded",
+                                    attendee.address,
+                                    attendee.partstat.label(),
+                                    from
+                                )],
+                            ));
+                            continue;
+                        }
+                    }
+                    if !local_event
+                        .attendees
+                        .iter()
+                        .any(|a| same_person(a, &attendee.address))
+                    {
+                        proposals.push(base(
+                            ProposalKind::NeedsReview,
+                            vec![format!(
+                                "{} replied but is not on the local attendee list",
+                                attendee.address
+                            )],
+                        ));
+                        continue;
+                    }
+                    let mut p = base(
+                        ProposalKind::AttendeeReply,
+                        vec![format!(
+                            "{}: {}",
+                            attendee.address,
+                            attendee.partstat.label()
+                        )],
+                    );
+                    p.reply = Some((attendee.clone(), attendee.partstat));
+                    proposals.push(p);
+                    recorded = true;
+                }
+                if !recorded && attendees.is_empty() {
+                    proposals.push(base(
+                        ProposalKind::NeedsReview,
+                        vec!["reply carries no attendee status".into()],
+                    ));
+                }
+            }
+            ItipMethod::Cancel => {
+                let Some(local_event) = local else {
+                    proposals.push(base(
+                        ProposalKind::Duplicate,
+                        vec!["cancellation for an event not in the store; nothing to do".into()],
+                    ));
+                    continue;
+                };
+                if incoming.sequence < local_event.sequence {
+                    proposals.push(base(
+                        ProposalKind::Stale,
+                        vec![format!(
+                            "cancellation SEQUENCE {} is older than local {}",
+                            incoming.sequence, local_event.sequence
+                        )],
+                    ));
+                    continue;
+                }
+                if let Some(from) = sender {
+                    if !incoming.organizer.is_empty() && !same_person(from, &incoming.organizer) {
+                        proposals.push(base(
+                            ProposalKind::NeedsReview,
+                            vec![format!(
+                                "cancellation sender {from} is not the organizer {}; verify before cancelling",
+                                incoming.organizer
+                            )],
+                        ));
+                        continue;
+                    }
+                }
+                let what = if incoming.recurrence_id.is_some() {
+                    "one occurrence cancelled by the organizer"
+                } else {
+                    "event cancelled by the organizer"
+                };
+                proposals.push(base(ProposalKind::Cancel, vec![what.into()]));
+            }
+            ItipMethod::Publish | ItipMethod::Request | ItipMethod::Add => {
+                if incoming.status == EventStatus::Cancelled && method == ItipMethod::Request {
+                    // A REQUEST carrying STATUS:CANCELLED is a
+                    // cancellation in everything but method.
+                    if local.is_some() {
+                        proposals.push(base(
+                            ProposalKind::Cancel,
+                            vec!["invitation update marks the event cancelled".into()],
+                        ));
+                    } else {
+                        proposals.push(base(
+                            ProposalKind::Duplicate,
+                            vec!["cancelled invitation for an unknown event; nothing to add".into()],
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(from) = sender {
+                    if method == ItipMethod::Request
+                        && !incoming.organizer.is_empty()
+                        && !same_person(from, &incoming.organizer)
+                    {
+                        proposals.push(base(
+                            ProposalKind::NeedsReview,
+                            vec![format!(
+                                "invitation sender {from} is not the organizer {}; verify before accepting",
+                                incoming.organizer
+                            )],
+                        ));
+                        continue;
+                    }
+                }
+                match local {
+                    None => {
+                        let mut summary = vec![format!(
+                            "new {} from {}",
+                            if method == ItipMethod::Request {
+                                "invitation"
+                            } else {
+                                "event"
+                            },
+                            if incoming.organizer.is_empty() {
+                                "an unnamed organizer"
+                            } else {
+                                &incoming.organizer
+                            }
+                        )];
+                        if method == ItipMethod::Request
+                            && !self_addresses.is_empty()
+                            && !incoming
+                                .attendees
+                                .iter()
+                                .any(|a| self_addresses.iter().any(|me| same_person(me, a)))
+                        {
+                            summary.push(
+                                "you are not on the attendee list; check before adding".into(),
+                            );
+                        }
+                        proposals.push(base(ProposalKind::Create, summary));
+                    }
+                    Some(local_event) => {
+                        if incoming.sequence < local_event.sequence {
+                            proposals.push(base(
+                                ProposalKind::Stale,
+                                vec![format!(
+                                    "SEQUENCE {} is older than local {}; ignored",
+                                    incoming.sequence, local_event.sequence
+                                )],
+                            ));
+                        } else if incoming.sequence == local_event.sequence {
+                            let changes = event_changes(local_event, incoming);
+                            if changes.is_empty() {
+                                proposals.push(base(
+                                    ProposalKind::Duplicate,
+                                    vec!["already have this exact version".into()],
+                                ));
+                            } else {
+                                let mut summary = vec![
+                                    "same SEQUENCE as the local copy but content differs; review before replacing"
+                                        .into(),
+                                ];
+                                summary.extend(changes);
+                                proposals.push(base(ProposalKind::NeedsReview, summary));
+                            }
+                        } else {
+                            let mut summary =
+                                vec![format!("organizer update (SEQUENCE {})", incoming.sequence)];
+                            summary.extend(event_changes(local_event, incoming));
+                            proposals.push(base(ProposalKind::Update, summary));
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("unsupported methods handled above"),
+        }
+    }
+    proposals
+}
+
+/// Apply one proposal to the store. Refuses without explicit
+/// confirmation, and refuses Stale/Duplicate/Unsupported
+/// outright. Returns what happened. Never sends anything: a
+/// reply to the organizer is a separate, user-reviewed draft
+/// (`sharing::build_rsvp_reply`).
+pub fn apply_proposal(
+    store: &mut CalendarStore,
+    proposal: &ItipProposal,
+    confirmed: bool,
+) -> Result<String, String> {
+    if !confirmed {
+        return Err("proposal not confirmed by the user; nothing applied".into());
+    }
+    match proposal.kind {
+        ProposalKind::Stale | ProposalKind::Duplicate | ProposalKind::Unsupported => {
+            Err(format!("{:?} proposals are never applied", proposal.kind))
+        }
+        ProposalKind::Create => {
+            let mut event = proposal
+                .incoming
+                .clone()
+                .ok_or("create proposal without an event")?;
+            if store.events.iter().any(|e| e.id == event.id) {
+                event.id = format!("{}-{}", event.id, event.sequence);
+            }
+            let title = event.title.clone();
+            store.events.push(event);
+            Ok(format!("added {title:?}"))
+        }
+        ProposalKind::Update | ProposalKind::NeedsReview => {
+            let incoming = proposal
+                .incoming
+                .clone()
+                .ok_or("update proposal without an event")?;
+            let local = store
+                .events
+                .iter_mut()
+                .find(|e| e.uid() == proposal.uid && e.recurrence_id == incoming.recurrence_id)
+                .ok_or("event no longer in the store")?;
+            // Keep local identity and calendar placement; take
+            // the organizer's content.
+            let keep_id = local.id.clone();
+            let keep_calendar = local.calendar_id.clone();
+            *local = incoming;
+            local.id = keep_id;
+            local.calendar_id = keep_calendar;
+            Ok(format!("updated {:?}", local.title))
+        }
+        ProposalKind::Cancel => {
+            let incoming = proposal.incoming.as_ref();
+            let recurrence_id = incoming.and_then(|e| e.recurrence_id);
+            let mut touched = 0;
+            for e in store.events.iter_mut() {
+                if e.uid() == proposal.uid
+                    && (recurrence_id.is_none() || e.recurrence_id == recurrence_id)
+                {
+                    e.status = EventStatus::Cancelled;
+                    if let Some(inc) = incoming {
+                        e.sequence = e.sequence.max(inc.sequence);
+                    }
+                    touched += 1;
+                }
+            }
+            if touched == 0 {
+                return Err("event no longer in the store".into());
+            }
+            Ok(format!(
+                "marked {touched} component(s) cancelled (kept for history; delete is separate)"
+            ))
+        }
+        ProposalKind::AttendeeReply => {
+            let (attendee, partstat) = proposal
+                .reply
+                .clone()
+                .ok_or("reply proposal without an attendee")?;
+            let mut touched = 0;
+            for e in store.events.iter_mut() {
+                if e.uid() == proposal.uid {
+                    e.attendee_partstats
+                        .retain(|(a, _)| !same_person(a, &attendee.address));
+                    e.attendee_partstats
+                        .push((attendee.address.clone(), partstat.ics_name().to_string()));
+                    touched += 1;
+                }
+            }
+            if touched == 0 {
+                return Err("event no longer in the store".into());
+            }
+            Ok(format!(
+                "recorded {} as {} (PARTSTAT persisted on {touched} component(s))",
+                attendee.address,
+                partstat.label()
+            ))
+        }
+    }
+}
+
+fn fold_line(line: &str, out: &mut String) {
+    let mut rest = line;
+    let mut first = true;
+    loop {
+        let budget = if first { 75 } else { 74 };
+        if rest.len() <= budget {
+            if !first {
+                out.push(' ');
+            }
+            out.push_str(rest);
+            out.push_str("\r\n");
+            return;
+        }
+        let mut cut = budget;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if !first {
+            out.push(' ');
+        }
+        out.push_str(&rest[..cut]);
+        out.push_str("\r\n");
+        rest = &rest[cut..];
+        first = false;
+    }
+}
+
+fn utc_stamp(dt: DateTime) -> String {
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        dt.date.year, dt.date.month, dt.date.day, dt.time.hour, dt.time.minute, dt.time.second
+    )
+}
+
+/// Build a `METHOD:CANCEL` document for an event the user
+/// organizes. Building is not sending; the host shows it as a
+/// draft for review. SEQUENCE is bumped by one, as RFC 5546
+/// requires for a cancellation to supersede the invitation.
+pub fn build_cancel_document(event: &Event, dtstamp_utc: DateTime) -> String {
+    let mut out = String::new();
+    let mut push = |line: String| fold_line(&line, &mut out);
+    push("BEGIN:VCALENDAR".into());
+    push("VERSION:2.0".into());
+    push("PRODID:-//Crabby//Calendar//EN".into());
+    push("METHOD:CANCEL".into());
+    push("BEGIN:VEVENT".into());
+    push(format!("UID:{}", escape_text(event.uid())));
+    push(format!("DTSTAMP:{}", utc_stamp(dtstamp_utc)));
+    push(format!("DTSTART:{}", utc_stamp(event.start)));
+    push(format!("DTEND:{}", utc_stamp(event.end)));
+    push(format!("SEQUENCE:{}", event.sequence.saturating_add(1)));
+    push("STATUS:CANCELLED".into());
+    push(format!("SUMMARY:{}", escape_text(&event.title)));
+    if event.organizer.contains('@') {
+        push(format!(
+            "ORGANIZER:mailto:{}",
+            normalize_addr(&event.organizer)
+        ));
+    }
+    for attendee in &event.attendees {
+        if attendee.contains('@') {
+            push(format!("ATTENDEE:mailto:{}", normalize_addr(attendee)));
+        }
+    }
+    push("END:VEVENT".into());
+    push("END:VCALENDAR".into());
+    out
+}
+
+/// Build a `METHOD:REFRESH` request asking the organizer for
+/// the current version. Draft only; nothing is sent.
+pub fn build_refresh_request(event: &Event, requester: &str, dtstamp_utc: DateTime) -> String {
+    let mut out = String::new();
+    let mut push = |line: String| fold_line(&line, &mut out);
+    push("BEGIN:VCALENDAR".into());
+    push("VERSION:2.0".into());
+    push("PRODID:-//Crabby//Calendar//EN".into());
+    push("METHOD:REFRESH".into());
+    push("BEGIN:VEVENT".into());
+    push(format!("UID:{}", escape_text(event.uid())));
+    push(format!("DTSTAMP:{}", utc_stamp(dtstamp_utc)));
+    push(format!("DTSTART:{}", utc_stamp(event.start)));
+    if event.organizer.contains('@') {
+        push(format!(
+            "ORGANIZER:mailto:{}",
+            normalize_addr(&event.organizer)
+        ));
+    }
+    if requester.contains('@') {
+        push(format!("ATTENDEE:mailto:{}", normalize_addr(requester)));
+    }
+    push("END:VEVENT".into());
+    push("END:VCALENDAR".into());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1084,6 +1694,65 @@ mod tests {
         assert_eq!(
             import.events[0].attendee_partstats,
             vec![("alice@example.com".to_string(), "ACCEPTED".to_string())]
+        );
+    }
+
+    #[test]
+    fn proposal_planner_is_review_first_and_persists_partstat() {
+        // New invitation plans Create; applying needs confirm.
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#3b82f6"));
+        let request = doc(
+            "REQUEST",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@example.com\r\n",
+            0,
+        );
+        let message = parse_itip(&request, "work").unwrap();
+        assert_eq!(message.attendees_for("evt-1").len(), 1);
+        let proposals = plan_itip(
+            &store,
+            &message,
+            &["me@example.com"],
+            Some("organizer@example.com"),
+        );
+        assert_eq!(proposals[0].kind, ProposalKind::Create);
+        assert!(apply_proposal(&mut store, &proposals[0], false).is_err());
+        assert!(store.events.is_empty());
+        apply_proposal(&mut store, &proposals[0], true).unwrap();
+        assert_eq!(store.events.len(), 1);
+        // Sender who is not the organizer needs review.
+        let proposals = plan_itip(
+            &store,
+            &message,
+            &["me@example.com"],
+            Some("mallory@example.com"),
+        );
+        assert_eq!(proposals[0].kind, ProposalKind::NeedsReview);
+        // Reply proposal persists PARTSTAT on apply.
+        let mut store = store_with_event();
+        let reply = doc(
+            "REPLY",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:alice@example.com\r\n",
+            2,
+        );
+        let message = parse_itip(&reply, "work").unwrap();
+        let proposals = plan_itip(
+            &store,
+            &message,
+            &["organizer@example.com"],
+            Some("alice@example.com"),
+        );
+        assert_eq!(proposals[0].kind, ProposalKind::AttendeeReply);
+        apply_proposal(&mut store, &proposals[0], true).unwrap();
+        assert_eq!(
+            store.events[0].attendee_partstats,
+            vec![("alice@example.com".to_string(), "ACCEPTED".to_string())]
+        );
+        // Cancel/refresh documents build.
+        let event = store.events[0].clone();
+        assert!(build_cancel_document(&event, dt(20, 12)).contains("METHOD:CANCEL"));
+        assert!(
+            build_refresh_request(&event, "me@example.com", dt(20, 12)).contains("METHOD:REFRESH")
         );
     }
 }

@@ -19,7 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta]
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw]
 //!       [--width PX] [--height PX] (render size, default 1280x800)
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
@@ -712,6 +712,8 @@ const FETCH_DEMO_HTML: &str = include_str!("../tests/fixtures/fetch.html");
 const FETCH_DEMO_URL: &str = "https://example.com/fetch.html";
 const PROMISE_DEMO_HTML: &str = include_str!("../tests/fixtures/promise.html");
 const PROMISE_DEMO_URL: &str = "https://example.com/promise.html";
+const SW_DEMO_HTML: &str = include_str!("../tests/fixtures/service-worker.html");
+const SW_DEMO_URL: &str = "https://sw-demo.example/index.html";
 const MAP_SET_DEMO_HTML: &str = include_str!("../tests/fixtures/map-set.html");
 const MAP_SET_DEMO_URL: &str = "https://example.com/map-set.html";
 const MEDIA_QUERIES_DEMO_HTML: &str = include_str!("../tests/fixtures/media-queries.html");
@@ -1056,11 +1058,14 @@ impl App {
     /// engine stores (they are no longer modeled counters).
     fn sync_stores(&mut self) {
         let (storage_origins, storage_entries) = storage_counts();
+        let (sw_registrations, _sw_origins, sw_cache_entries, _sw_bytes) = sw_counts();
         self.stores = DataStores {
             cookie_count: cookie_count(),
             cache_bytes: cache_bytes(),
             storage_origins,
             storage_entries,
+            service_worker_registrations: sw_registrations,
+            cache_storage_entries: sw_cache_entries,
         };
     }
 
@@ -1490,6 +1495,51 @@ impl App {
     /// exist after the script runs.
     fn load_map_set_demo_page(&mut self) {
         self.load_fixture_page(MAP_SET_DEMO_HTML, MAP_SET_DEMO_URL);
+    }
+
+    /// Service-worker fixture (--page sw, Leap-18): seeds an
+    /// in-memory registration + cache on the fixture origin
+    /// (demo/render runs never open the profile, so nothing
+    /// persists), then loads the fixture page whose script
+    /// reads the real controller/registration/caches and
+    /// fetches through the worker. Labeled in the page note.
+    fn load_sw_demo_page(&mut self) {
+        use crabby_browser::service_worker as sw;
+        let scope = "https://sw-demo.example/";
+        if sw::sw_registration_by_scope(scope).is_none() {
+            let request = sw::RegistrationRequest {
+                scope: scope.to_string(),
+                script_url: "https://sw-demo.example/sw.js".to_string(),
+            };
+            let source = "self.addEventListener('fetch', (e) => {\
+                e.respondWith(caches.match(e.request).then((hit) =>\
+                  hit || new Response('from-worker',\
+                    { headers: { 'Content-Type': 'text/plain' } })));\
+              });\
+              self.addEventListener('message', (e) => {\
+                if (e.source) { e.source.postMessage({ echo: e.data }); }\
+              });";
+            if sw::sw_register(&request, source.to_string()).is_ok() {
+                sw::sw_install_succeeded(scope, false, false);
+                sw::sw_activate_succeeded(scope);
+                sw::sw_claim(scope);
+                let _ = sw::cache_put(
+                    "https://sw-demo.example",
+                    "v1",
+                    "GET",
+                    "https://sw-demo.example/offline.html",
+                    sw::CachedResponse {
+                        status: 200,
+                        headers: vec![("content-type".into(), "text/plain".into())],
+                        body: b"offline-page served from Cache Storage".to_vec(),
+                    },
+                );
+                let _ = sw::sw_preload_set(scope, Some(true), None);
+            }
+        }
+        self.load_fixture_page(SW_DEMO_HTML, SW_DEMO_URL);
+        self.status =
+            "Service worker fixture: seeded offline worker (demo seed, not persisted)".into();
     }
 
     fn apply_media_env(&self, doc: &mut Document) {
@@ -2099,6 +2149,7 @@ impl App {
             clear_cookies();
             clear_cache();
             clear_web_storage();
+            clear_service_workers();
             self.history.clear();
             self.session = Session::new();
             self.sync_stores();
@@ -2150,6 +2201,9 @@ impl App {
         };
         if let Err(e) = open_web_storage(&dir) {
             net_note = Some(format!("Site storage unavailable: {e}"));
+        }
+        if let Err(e) = open_service_workers(&dir) {
+            net_note = Some(format!("Service worker storage unavailable: {e}"));
         }
         match Profile::load_from(&dir) {
             Ok(profile) => {
@@ -2859,6 +2913,7 @@ impl App {
                         "cookies" => sel.cookies = !sel.cookies,
                         "cache" => sel.cache = !sel.cache,
                         "storage" => sel.storage = !sel.storage,
+                        "service_workers" => sel.service_workers = !sel.service_workers,
                         _ => {}
                     }
                 }
@@ -2875,6 +2930,9 @@ impl App {
                     if sel.storage {
                         clear_web_storage();
                     }
+                    if sel.service_workers {
+                        clear_service_workers();
+                    }
                     let report = apply_clear(
                         sel,
                         &mut self.history,
@@ -2882,12 +2940,13 @@ impl App {
                         &mut self.stores,
                     );
                     self.status = format!(
-                        "Cleared {} history, {} downloads, {} cookies, {} cache, {} storage entries",
+                        "Cleared {} history, {} downloads, {} cookies, {} cache, {} storage entries, {} service workers",
                         report.history_removed,
                         report.downloads_removed,
                         report.cookies_removed,
                         human_bytes(report.cache_bytes_removed),
-                        report.storage_entries_removed
+                        report.storage_entries_removed,
+                        report.service_workers_removed
                     );
                     self.sync_stores();
                     self.refresh_find();
@@ -8415,7 +8474,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     let t = app.theme;
     let sel = app.clear_dialog.unwrap_or_default();
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 130));
-    let rect = Rect::new((w - 480.0) / 2.0, (h - 454.0) / 2.0, 480.0, 454.0);
+    let rect = Rect::new((w - 480.0) / 2.0, (h - 508.0) / 2.0, 480.0, 508.0);
     p.shadow(
         rect,
         16.0,
@@ -8443,7 +8502,7 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         13.0,
         t.text_muted,
     );
-    let rows: [(&str, String, bool, &'static str); 5] = [
+    let rows: [(&str, String, bool, &'static str); 6] = [
         (
             "History",
             format!("{} entries on this device", app.history.len()),
@@ -8476,6 +8535,15 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             ),
             sel.storage,
             "storage",
+        ),
+        (
+            "Service workers",
+            format!(
+                "{} registration(s), {} cached response(s)",
+                app.stores.service_worker_registrations, app.stores.cache_storage_entries
+            ),
+            sel.service_workers,
+            "service_workers",
         ),
     ];
     for (i, (label, sub, on, name)) in rows.iter().enumerate() {
@@ -8557,7 +8625,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta] [--width PX] [--height PX]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw] [--width PX] [--height PX]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -8643,6 +8711,7 @@ fn apply_page(app: &mut App, page: &str) {
         "fetch" => app.load_fetch_demo_page(),
         "promise" => app.load_promise_demo_page(),
         "mapset" => app.load_map_set_demo_page(),
+        "sw" => app.load_sw_demo_page(),
         "mediaqueries" => app.load_media_queries_demo_page(),
         "cssgen" => app.load_css_generated_demo_page(),
         "a11y-focus" => {

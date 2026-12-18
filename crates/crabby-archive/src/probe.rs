@@ -65,7 +65,10 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
         }
     }
     // name.rNN (legacy RAR: .rar is volume 1, .r00 volume 2, ...)
-    if lower.len() > 4 {
+    // Byte-index slicing must respect char boundaries: a hostile
+    // or merely non-ASCII file name (e.g. "ééa") used to panic
+    // here via split_at inside a multi-byte character.
+    if lower.len() > 4 && lower.is_char_boundary(lower.len() - 4) {
         let (stem, ext) = lower.split_at(lower.len() - 4);
         if ext.starts_with(".r") && ext[2..].bytes().all(|b| b.is_ascii_digit()) && !stem.is_empty()
         {
@@ -689,6 +692,9 @@ mod tests {
         assert!(detect_split_volume("notes.001").is_none());
         assert!(detect_split_volume("photo.rar").is_none());
         assert!(detect_split_volume("a.partx.rar").is_none());
+        // Non-ASCII names must not panic on byte-boundary slicing.
+        assert!(detect_split_volume("\u{e9}\u{e9}a").is_none());
+        assert!(detect_split_volume("caf\u{e9}.zip.001").unwrap().is_first);
     }
 
     #[test]

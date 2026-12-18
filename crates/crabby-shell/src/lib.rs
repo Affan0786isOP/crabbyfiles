@@ -8,6 +8,7 @@ pub mod agent;
 pub mod capture;
 pub mod core;
 pub mod desktop;
+pub mod desktop_icon_layout;
 pub mod layer_taskbar;
 pub mod lock_screen_policy;
 pub mod notification_center_model;
@@ -20,6 +21,9 @@ pub mod session_restore;
 pub mod settings;
 pub mod settings_accessibility;
 pub mod settings_accounts;
+pub mod settings_applet_backends;
+pub mod settings_applet_consumers;
+pub mod settings_apply_engine;
 pub mod settings_apps;
 pub mod settings_backends;
 pub mod settings_backends_platform;
@@ -65,8 +69,10 @@ pub mod settings_troubleshoot;
 pub mod start_menu_model;
 pub mod start_search_federation;
 pub mod suite;
+pub mod switcher;
 pub mod system_tray_model;
 pub mod taskbar_pins;
+pub mod taskbar_progress_model;
 
 pub use suite::{
     desktop_entry, exe_dir, launcher_apps, merge_launcher_apps, pinned_defaults, program_name,

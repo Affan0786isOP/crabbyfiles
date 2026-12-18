@@ -36,7 +36,8 @@
 
 use crate::helper::{HelperRequest, Secret, MAX_SECRET_BYTES};
 use crate::helper_client::{
-    invoke, preflight, HelperEvent, HelperInvocation, HelperMode, HelperOutcome,
+    invoke, outcome_from_events_bound, preflight, HelperEvent, HelperInvocation, HelperMode,
+    HelperOutcome,
 };
 use crate::manifest::{build_manifest, InstallManifest, Refusal};
 use crate::model::{InstallerState, Progress};
@@ -65,7 +66,9 @@ pub enum RunPhase {
     Refused,
     /// Transport/protocol failure (helper missing, socket
     /// error, malformed event stream). Distinct from a
-    /// refusal: nothing was decided.
+    /// refusal: after dispatch the outcome is unknown — the
+    /// helper may still be running or may have written — and
+    /// the rendered text says so, never "nothing was written".
     Failed { message: String },
     /// Cancelled by the user before dispatch.
     Cancelled,
@@ -255,6 +258,13 @@ pub struct WizardRun {
     log: Vec<String>,
     request: Option<HelperRequest>,
     current_job: Option<String>,
+    /// Mode of the most recent dispatch, if any. Drives the
+    /// honest post-dispatch failure wording.
+    dispatched: Option<HelperMode>,
+    /// Whether the helper reported job_started/job_done
+    /// events: once true, a refusal can no longer be
+    /// described as "before any disk write".
+    saw_job_events: bool,
 }
 
 impl WizardRun {
@@ -277,6 +287,8 @@ impl WizardRun {
             log,
             request: None,
             current_job: None,
+            dispatched: None,
+            saw_job_events: false,
         })
     }
 
@@ -364,6 +376,7 @@ impl WizardRun {
     /// choices must change and a new run be prepared.
     pub fn run_validate(&mut self, transport: &mut dyn HelperTransport) -> Result<(), String> {
         let request = self.begin(HelperMode::Validate, false)?;
+        self.dispatched = Some(HelperMode::Validate);
         let outcome = transport.run(&request, HelperMode::Validate, None);
         self.complete(HelperMode::Validate, outcome)
     }
@@ -378,6 +391,7 @@ impl WizardRun {
         secret: Option<Secret>,
     ) -> Result<(), String> {
         let request = self.begin(HelperMode::Execute, secret.is_some())?;
+        self.dispatched = Some(HelperMode::Execute);
         self.phase = RunPhase::Executing;
         self.log.push("execute dispatched to helper".into());
         let outcome = transport.run(&request, HelperMode::Execute, secret);
@@ -440,6 +454,15 @@ impl WizardRun {
     }
 
     /// Fold a transport outcome into phase/progress/log.
+    ///
+    /// The outcome is re-bound here (mode allowlist, exit
+    /// code, `validated` digest/target against the confirmed
+    /// request) even though the real transport already binds
+    /// it in `helper_client::invoke`: a transport that hands
+    /// back an unbound success must not render as success.
+    /// A binding failure is `Failed` (outcome unknown),
+    /// except a validated-digest mismatch, which keeps its
+    /// `digest-mismatch` refusal shape.
     fn complete(
         &mut self,
         mode: HelperMode,
@@ -448,6 +471,7 @@ impl WizardRun {
         let outcome = match outcome {
             Ok(o) => o,
             Err(message) => {
+                self.current_job = None;
                 self.log
                     .push(format!("helper invocation failed: {message}"));
                 self.phase = RunPhase::Failed {
@@ -471,17 +495,48 @@ impl WizardRun {
                 });
             }
         }
+        let (approved_digest, typed_device) = match &self.request {
+            Some(req) => (req.approved_digest.clone(), req.typed_device.clone()),
+            None => (
+                self.manifest.digest_hex.clone(),
+                self.manifest.disk_device.clone(),
+            ),
+        };
+        if let Err(message) = outcome_from_events_bound(
+            outcome.events.clone(),
+            outcome.exit_code,
+            mode,
+            &approved_digest,
+            &typed_device,
+        ) {
+            self.current_job = None;
+            if self.refusals.iter().any(|r| r.code == "digest-mismatch") {
+                self.phase = RunPhase::Refused;
+                self.log.push(format!("helper verdict refused: {message}"));
+                return Ok(());
+            }
+            self.log.push(format!(
+                "helper verdict not bound to approved plan: {message}"
+            ));
+            self.phase = RunPhase::Failed {
+                message: message.clone(),
+            };
+            return Err(message);
+        }
         if outcome.refused() || !self.refusals.is_empty() {
+            self.current_job = None;
             self.phase = RunPhase::Refused;
             self.log
                 .push(format!("helper refused ({} gate(s))", self.refusals.len()));
         } else if mode == HelperMode::Validate {
+            self.current_job = None;
             self.phase = RunPhase::Ready { validated: true };
             self.log.push("helper validated the sealed plan".into());
         } else {
             if outcome.verdict == "sandbox-executed" || outcome.verdict == "executed" {
                 self.progress.done_weight = self.progress.plan.total_weight() as f32;
             }
+            self.current_job = None;
             self.log
                 .push(format!("helper finished: verdict {}", outcome.verdict));
             self.phase = RunPhase::Finished {
@@ -496,7 +551,10 @@ impl WizardRun {
             "request_received" => self.log.push("helper received the sealed request".into()),
             "validated" => {
                 let digest = event.field("digest").unwrap_or("");
-                if !digest.is_empty() && digest != self.manifest.digest_hex {
+                let target = event.field("target").unwrap_or("");
+                if (!digest.is_empty() && digest != self.manifest.digest_hex)
+                    || (!target.is_empty() && target != self.manifest.disk_device)
+                {
                     // The helper validated a different plan than
                     // the one Summary approved: never proceed
                     // as if it were ours.
@@ -515,12 +573,14 @@ impl WizardRun {
                     .push("helper reports a LUKS passphrase will be required".into());
             }
             "job_started" => {
+                self.saw_job_events = true;
                 if let Some(job) = event.field("job") {
                     self.current_job = Some(job.to_string());
                     self.log.push(format!("job started: {job}"));
                 }
             }
             "job_done" => {
+                self.saw_job_events = true;
                 let job = event.field("job").unwrap_or("?");
                 if let Some(percent) = event.field("percent").and_then(|p| p.parse::<f32>().ok()) {
                     // Monotonic and clamped: a replayed or
@@ -559,6 +619,22 @@ impl WizardRun {
         }
     }
 
+    /// Progress fraction as rendered: 100% is shown only
+    /// for a finished executed/sandbox-executed verdict.
+    /// A refused/failed run whose last job event claimed
+    /// 100% must not render a full bar implying success.
+    fn display_fraction(&self) -> f32 {
+        let fraction = self.progress.fraction();
+        match &self.phase {
+            RunPhase::Finished { verdict }
+                if verdict == "executed" || verdict == "sandbox-executed" =>
+            {
+                fraction
+            }
+            _ => fraction.min(0.99),
+        }
+    }
+
     /// Lines the Install step renders: phase, progress,
     /// current job, refusals with explanations. No secret
     /// material can appear here (the run never holds one).
@@ -572,7 +648,7 @@ impl WizardRun {
             format!("digest: {}...", self.manifest.short_digest()),
             format!(
                 "progress: {:.0}% ({}/{} jobs)",
-                self.progress.fraction() * 100.0,
+                self.display_fraction() * 100.0,
                 self.progress.completed_jobs(),
                 self.progress.plan.jobs.len()
             ),
@@ -633,10 +709,10 @@ impl WizardRun {
             RunPhase::AwaitingConfirmation => (
                 "Confirm the install target".to_string(),
                 format!(
-                    "Plan sealed for {} ({} GiB), digest {}... Type the target device to bind this confirmation; nothing has been written.",
+                    "Plan sealed for {} ({} GiB). Full plan digest: {}. Confirm only if this matches the digest shown on Summary, then type the target device to bind this confirmation; nothing has been written.",
                     self.manifest.disk_device,
                     self.manifest.disk_size_gib,
-                    self.manifest.short_digest()
+                    self.manifest.digest_hex
                 ),
                 Some(("run:confirm", "Confirm target")),
                 None,
@@ -667,13 +743,25 @@ impl WizardRun {
             ),
             RunPhase::Refused => (
                 "Install refused".to_string(),
-                "The plan was refused before any disk write. Fix the gates below, then review Summary and prepare a new run.".to_string(),
+                if self.saw_job_events {
+                    "The plan was refused after the helper reported job progress, so the disk state may have changed. Check the helper audit log before retrying; then review Summary and prepare a new run.".to_string()
+                } else {
+                    "The plan was refused before any disk write. Fix the gates below, then review Summary and prepare a new run.".to_string()
+                },
                 Some(("run:back", "Back to Summary")),
                 None,
             ),
             RunPhase::Failed { message } => (
                 "Helper invocation failed".to_string(),
-                format!("{message} Nothing was decided and no disk was written."),
+                match self.dispatched {
+                    Some(HelperMode::Execute) => format!(
+                        "{message} The outcome is unknown: the helper may still be running or may have written to the disk. Do not retry blindly; check the helper audit log and the disk state first."
+                    ),
+                    Some(HelperMode::Validate) => format!(
+                        "{message} Validation did not complete, so the plan is not helper-validated; no execution was dispatched."
+                    ),
+                    None => format!("{message} The helper was not dispatched."),
+                },
                 Some(("run:back", "Back to Summary")),
                 None,
             ),
@@ -687,7 +775,7 @@ impl WizardRun {
         InstallStepView {
             headline,
             detail,
-            fraction: self.progress.fraction(),
+            fraction: self.display_fraction(),
             jobs,
             refusals: self
                 .refusals
@@ -852,6 +940,8 @@ impl PassphraseEntry {
         if buf.len() + c.len_utf8() <= MAX_SECRET_BYTES {
             let mut tmp = [0u8; 4];
             buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+            tmp = [0u8; 4];
+            std::hint::black_box(&tmp);
         }
     }
 
@@ -859,18 +949,29 @@ impl PassphraseEntry {
     pub fn backspace(&mut self, field: PassphraseField) {
         let buf = self.buffer(field);
         while let Some(b) = buf.pop() {
+            // Zero the popped byte in the spare capacity so
+            // deleted characters do not linger in the buffer.
+            if let Some(slot) = buf.spare_capacity_mut().first_mut() {
+                slot.write(0);
+            }
             if b & 0xC0 != 0x80 {
                 break;
             }
         }
     }
 
-    /// Overwrite and empty both fields.
+    /// Overwrite and empty both fields, including the full
+    /// spare capacity (deleted/reallocated remnants), with
+    /// the zeroing black-boxed against optimisation.
     pub fn clear(&mut self) {
         for buf in [&mut self.passphrase, &mut self.confirm] {
             for b in buf.iter_mut() {
                 *b = 0;
             }
+            for slot in buf.spare_capacity_mut() {
+                slot.write(0);
+            }
+            std::hint::black_box(&*buf);
             buf.clear();
         }
     }
@@ -1124,10 +1225,15 @@ mod tests {
     #[test]
     fn job_events_drive_progress_monotonically() {
         let mut run = confirmed();
-        let events = "event=job_started job=partition\nevent=job_done job=partition percent=40\n\
-                      event=job_started job=mount\nevent=job_done job=mount percent=25\n\
-                      event=job_done job=umount percent=100\nevent=finished verdict=sandbox-executed\n";
-        let mut transport = FixtureTransport::new(events);
+        let digest = run.manifest().digest_hex.clone();
+        let device = run.manifest().disk_device.clone();
+        let events = format!(
+            "event=validated digest={digest} target={device}\n\
+             event=job_started job=partition\nevent=job_done job=partition percent=40\n\
+             event=job_started job=mount\nevent=job_done job=mount percent=25\n\
+             event=job_done job=umount percent=100\nevent=finished verdict=sandbox-executed\n"
+        );
+        let mut transport = FixtureTransport::new(&events);
         run.run_execute(&mut transport, None).unwrap();
         assert_eq!(
             run.phase(),
@@ -1136,7 +1242,8 @@ mod tests {
             }
         );
         assert_eq!(run.progress().fraction(), 1.0);
-        assert_eq!(run.current_job(), Some("mount"));
+        // Terminal phase clears the current job.
+        assert_eq!(run.current_job(), None);
     }
 
     #[test]
@@ -1348,9 +1455,13 @@ mod tests {
     #[test]
     fn install_step_view_finished_jobs_done() {
         let mut run = confirmed();
-        let events =
-            "event=job_done job=umount percent=100\nevent=finished verdict=sandbox-executed\n";
-        let mut transport = FixtureTransport::new(events);
+        let digest = run.manifest().digest_hex.clone();
+        let device = run.manifest().disk_device.clone();
+        let events = format!(
+            "event=validated digest={digest} target={device}\n\
+             event=job_done job=umount percent=100\nevent=finished verdict=sandbox-executed\n"
+        );
+        let mut transport = FixtureTransport::new(&events);
         run.run_execute(&mut transport, None).unwrap();
         let view = run.install_step_view();
         assert_eq!(view.headline, "Helper finished");
@@ -1358,5 +1469,113 @@ mod tests {
         assert_eq!(view.fraction, 1.0);
         assert!(view.jobs.iter().all(|j| j.state == JobRowState::Done));
         assert!(!view.cancel_available);
+    }
+
+    #[test]
+    fn failed_after_dispatch_wording_is_outcome_unknown() {
+        let mut run = confirmed();
+        let mut transport = FailingTransport;
+        assert!(run.run_execute(&mut transport, None).is_err());
+        let view = run.install_step_view();
+        assert!(
+            view.detail.contains("outcome is unknown"),
+            "{}",
+            view.detail
+        );
+        assert!(
+            view.detail.contains("may still be running"),
+            "{}",
+            view.detail
+        );
+        assert!(
+            !view.detail.contains("nothing was written"),
+            "{}",
+            view.detail
+        );
+        assert!(
+            !view.detail.contains("no disk was written"),
+            "{}",
+            view.detail
+        );
+        assert_eq!(run.current_job(), None);
+    }
+
+    #[test]
+    fn refused_wording_depends_on_job_events() {
+        // No job events: "before any disk write" is honest.
+        let mut run = confirmed();
+        let mut transport =
+            FixtureTransport::new("event=refused code=qemu-gate\nevent=finished verdict=refused\n");
+        run.run_execute(&mut transport, None).unwrap();
+        assert!(run
+            .install_step_view()
+            .detail
+            .contains("before any disk write"));
+
+        // Job progress reported, then refused at 100%: neutral
+        // wording, no full progress bar, no current job.
+        let mut run = confirmed();
+        let digest = run.manifest().digest_hex.clone();
+        let device = run.manifest().disk_device.clone();
+        let events = format!(
+            "event=validated digest={digest} target={device}\n\
+             event=job_started job=partition\n\
+             event=job_done job=partition percent=100\n\
+             event=refused code=sandbox-execution-failed\n\
+             event=finished verdict=refused\n"
+        );
+        let mut transport = FixtureTransport::new(&events);
+        run.run_execute(&mut transport, None).unwrap();
+        assert_eq!(run.phase(), &RunPhase::Refused);
+        let view = run.install_step_view();
+        assert!(
+            !view.detail.contains("before any disk write"),
+            "{}",
+            view.detail
+        );
+        assert!(view.detail.contains("may have changed"), "{}", view.detail);
+        assert!(
+            view.fraction < 1.0,
+            "refused run rendered {}",
+            view.fraction
+        );
+        assert_eq!(run.current_job(), None);
+    }
+
+    #[test]
+    fn unbound_success_verdict_fails_not_finishes() {
+        // Execute success without a validated event binding
+        // the approved digest/target: Failed, never Finished.
+        let mut run = confirmed();
+        let mut transport = FixtureTransport::new("event=finished verdict=sandbox-executed\n");
+        assert!(run.run_execute(&mut transport, None).is_err());
+        assert!(matches!(run.phase(), RunPhase::Failed { .. }));
+        // Validate answering an execute verdict likewise.
+        let mut run = confirmed();
+        let digest = run.manifest().digest_hex.clone();
+        let device = run.manifest().disk_device.clone();
+        let events = format!(
+            "event=validated digest={digest} target={device}\n\
+             event=finished verdict=executed\n"
+        );
+        let mut transport = FixtureTransport::new(&events);
+        assert!(run.run_validate(&mut transport).is_err());
+        assert!(matches!(run.phase(), RunPhase::Failed { .. }));
+    }
+
+    #[test]
+    fn passphrase_clear_zeroes_full_capacity() {
+        let mut e = entry_with("correct-horse-9", "correct-horse-9");
+        e.backspace(PassphraseField::Passphrase);
+        e.clear();
+        assert!(e.is_empty());
+        for buf in [&e.passphrase, &e.confirm] {
+            assert!(buf.capacity() >= 15);
+            for i in 0..buf.capacity() {
+                // SAFETY: reading within the allocation's
+                // capacity to verify zeroing (test only).
+                assert_eq!(unsafe { *buf.as_ptr().add(i) }, 0);
+            }
+        }
     }
 }

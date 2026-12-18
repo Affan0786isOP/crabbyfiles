@@ -5,12 +5,16 @@
 # The agent binary itself never spawns a display tool: it
 # serves operator-maintained seam files. This script is that
 # operator, packaged: it runs the agent's native X11/EWMH
-# enumerator or pipes real enumerator output
+# or Wayland enumerators or pipes real enumerator output
 # (wmctrl/swaymsg/hyprctl) into `crabby-guest-agent feed`,
-# pipes real clipboard-reader output (xclip/xsel/wl-paste)
-# into `crabby-guest-agent clipboard --from`, and applies
+# reads the clipboard natively over X11/Wayland or pipes
+# real clipboard-reader output (xclip/xsel/wl-paste) into
+# `crabby-guest-agent clipboard --from`, and applies
 # host-originated seam changes with the matching clipboard
-# writer. All parsing, caps, and atomic 0600 seam writes stay
+# writer (for x11/wayland, a background agent process owns
+# the selection and serves the seam bytes, replaced
+# whenever the seam changes, like `xclip -i` staying
+# resident). All parsing, caps, and atomic 0600 seam writes stay
 # in the Rust producers; this script only moves bytes between
 # fixed argv commands (no eval, no shell-quoted plans are
 # executed — the apply plan is validated, then the writer is
@@ -31,8 +35,8 @@ umask 077
 usage() {
     cat <<'EOF'
 usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
-                            [--feed x11|wmctrl|sway|hyprland|none]
-                            [--clipboard xclip|xsel|wl|none]
+                            [--feed wayland|x11|wmctrl|sway|hyprland|none]
+                            [--clipboard wayland|x11|xclip|xsel|wl|none]
                             [--interval-ms N] [--agent-bin PATH]
                             [--execute]
 
@@ -42,11 +46,14 @@ usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
                    else /tmp/crabby-guest-$USER); created 0700,
                    symlinked state dirs are refused
   --feed SRC       enumerator (default: auto-detect sway/hyprland/
-                   x11 from the session environment; x11 is the
-                   agent's native EWMH enumerator, no wmctrl
-                   needed, and reports real focus)
-  --clipboard TOOL clipboard tool (default: wl on Wayland,
-                   else xclip, else xsel)
+                   wayland/x11 from the session environment;
+                   wayland and x11 are the agent's native
+                   enumerators, no swaymsg/wmctrl needed, and
+                   report real focus)
+  --clipboard TOOL clipboard source (default: wayland native
+                   data-control client on Wayland, x11 native
+                   selection client on X11, else xclip,
+                   else xsel; wl pipes wl-paste/wl-copy)
   --interval-ms N  loop interval, 100..60000 (default 1000)
   --agent-bin PATH crabby-guest-agent binary (default: PATH lookup)
   --execute        actually sync; without it, print the plan only
@@ -107,10 +114,10 @@ case $interval_ms in
 esac
 [ "$interval_ms" -ge 100 ] && [ "$interval_ms" -le 60000 ] \
     || usage_die "--interval-ms needs an integer 100..60000"
-case $feed_src in ''|x11|wmctrl|sway|hyprland|none) ;; *)
-    usage_die "--feed needs x11, wmctrl, sway, hyprland, or none" ;; esac
-case $clip_tool in ''|xclip|xsel|wl|none) ;; *)
-    usage_die "--clipboard needs xclip, xsel, wl, or none" ;; esac
+case $feed_src in ''|wayland|x11|wmctrl|sway|hyprland|none) ;; *)
+    usage_die "--feed needs wayland, x11, wmctrl, sway, hyprland, or none" ;; esac
+case $clip_tool in ''|wayland|x11|xclip|xsel|wl|none) ;; *)
+    usage_die "--clipboard needs wayland, x11, xclip, xsel, wl, or none" ;; esac
 
 # Auto-detect from the session environment. Detection only
 # picks which fixed command runs; nothing from the
@@ -118,11 +125,13 @@ case $clip_tool in ''|xclip|xsel|wl|none) ;; *)
 if [ -z "$feed_src" ]; then
     if [ -n "${SWAYSOCK:-}" ]; then feed_src=sway
     elif [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then feed_src=hyprland
+    elif [ -n "${WAYLAND_DISPLAY:-}" ]; then feed_src=wayland
     elif [ -n "${DISPLAY:-}" ]; then feed_src=x11
     else feed_src=none; fi
 fi
 if [ -z "$clip_tool" ]; then
-    if [ -n "${WAYLAND_DISPLAY:-}" ]; then clip_tool=wl
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then clip_tool=wayland
+    elif [ -n "${DISPLAY:-}" ]; then clip_tool=x11
     elif command -v xclip >/dev/null 2>&1; then clip_tool=xclip
     elif command -v xsel >/dev/null 2>&1; then clip_tool=xsel
     else clip_tool=none; fi
@@ -182,7 +191,8 @@ while [ -n "$rest" ]; do
 done
 for f in "$feed_file" "$seam_file" "$applied_file" "$refused_file" "$intake_file" \
          "$state_dir/.feed.raw" "$state_dir/.feed.err" "$state_dir/.apply.err" \
-         "$state_dir/.clip.raw" "$state_dir/.clip.err"; do
+         "$state_dir/.clip.raw" "$state_dir/.clip.err" \
+         "$state_dir/.serve.err"; do
     if [ -L "$f" ]; then die "$f is a symlink; refusing"; fi
     if [ -e "$f" ] && [ ! -f "$f" ]; then die "$f is not a regular file; refusing"; fi
 done
@@ -210,10 +220,10 @@ wl_copy_bin=$(tool_bin "${CRABBY_GUEST_WL_COPY_BIN:-}" wl-copy)
 
 sync_feed() {
     [ "$feed_src" = none ] && return 0
-    if [ "$feed_src" = x11 ]; then
+    if [ "$feed_src" = x11 ] || [ "$feed_src" = wayland ]; then
         # Native enumeration: the agent reads the display
         # itself; no enumerator output to pipe.
-        "$agent_bin" feed --from x11 --out "$feed_file" --execute \
+        "$agent_bin" feed --from "$feed_src" --out "$feed_file" --execute \
             >/dev/null 2>"$state_dir/.feed.err"
         rc=$?
         if [ $rc -ne 0 ]; then
@@ -249,6 +259,14 @@ sync_feed() {
     return 0
 }
 
+serve_pid=
+stop_serve() {
+    if [ -n "$serve_pid" ]; then
+        kill "$serve_pid" 2>/dev/null || true
+        serve_pid=
+    fi
+}
+
 seam_is_png() {
     # PNG magic, first 8 bytes. Anything else is treated as
     # text; the Rust apply-plan validation has already
@@ -269,6 +287,26 @@ apply_seam() {
     fi
     rm -f "$state_dir/.apply.err"
     case $clip_tool in
+        x11|wayland)
+            # Native apply: a background agent process owns
+            # the selection and serves the seam bytes
+            # (bounded window; replaced on the next seam
+            # change, and stopped when guest intake takes
+            # the clipboard back). In --once mode it
+            # outlives this script, like xclip -i forking
+            # into the background.
+            stop_serve
+            "$agent_bin" clipboard --apply "$clip_tool" --seam "$seam_file" \
+                --serve-secs 86400 --execute \
+                >/dev/null 2>"$state_dir/.serve.err" &
+            serve_pid=$!
+            sleep 0.2 2>/dev/null || sleep 1
+            if ! kill -0 "$serve_pid" 2>/dev/null; then
+                log "clipboard serve failed to start: $(head -c 200 "$state_dir/.serve.err" 2>/dev/null)"
+                serve_pid=
+                return 1
+            fi
+            ;;
         xclip)
             if seam_is_png; then
                 "$xclip_bin" -selection clipboard -t image/png -i <"$seam_file"
@@ -297,9 +335,73 @@ apply_seam() {
     return 0
 }
 
+publish_intake() {
+    # Publish a validated intake file to the seam only on
+    # real change that is not our own echo.
+    if [ -f "$applied_file" ] && cmp -s "$intake_file" "$applied_file"; then
+        : # echo of what we just applied; do not write back
+    elif [ -f "$seam_file" ] && cmp -s "$intake_file" "$seam_file"; then
+        : # unchanged
+    else
+        # The guest took the clipboard: our serve process
+        # must release CLIPBOARD before the seam moves on.
+        stop_serve
+        if [ "$clip_tool" = x11 ] || [ "$clip_tool" = wayland ]; then
+            # Intake was already validated by the native
+            # read; publish by rename within the state dir.
+            mv "$intake_file" "$seam_file" && chmod 600 "$seam_file" || rc=1
+        else
+            "$agent_bin" clipboard --from "$clip_tool" \
+                --input "$intake_file" --out "$seam_file" --execute \
+                >/dev/null 2>&1 || rc=1
+        fi
+        # Our own intake is now the known seam content.
+        cp "$seam_file" "$applied_file" 2>/dev/null \
+            && chmod 600 "$applied_file"
+        rm -f "$refused_file"
+    fi
+}
+
+native_intake() {
+    # Guest -> host for the native tools: intake current
+    # clipboard to a private temp seam via the Rust bridge
+    # (validation + caps), publish only on real change.
+    if "$agent_bin" clipboard --from "$clip_tool" \
+            --out "$intake_file" --execute \
+            >/dev/null 2>"$state_dir/.clip.err"; then
+        publish_intake
+    elif grep -q "no CLIPBOARD\|no Wayland selection\|refused the conversion\|intake is empty" \
+            "$state_dir/.clip.err" 2>/dev/null; then
+        : # nothing copied / no owner: not an error
+    else
+        log "clipboard intake refused, seam kept: $(head -c 200 "$state_dir/.clip.err" 2>/dev/null)"
+        rc=1
+    fi
+    rm -f "$state_dir/.clip.err"
+}
+
 sync_clipboard() {
     [ "$clip_tool" = none ] && return 0
     rc=0
+    # Serve liveness (native tools): if the background serve
+    # process died after a successful apply (display
+    # disconnect, owner race), the seam bytes silently stop
+    # being served. Intake first in that case — if the guest
+    # copied something new, that wins and clears the pid;
+    # only re-apply when intake shows echo/empty/no-owner.
+    if { [ "$clip_tool" = x11 ] || [ "$clip_tool" = wayland ]; } \
+            && [ -n "$serve_pid" ] \
+            && ! kill -0 "$serve_pid" 2>/dev/null \
+            && [ -f "$seam_file" ] && [ -f "$applied_file" ] \
+            && cmp -s "$seam_file" "$applied_file"; then
+        log "clipboard serve process exited; checking guest clipboard before re-applying seam"
+        native_intake
+        if [ -n "$serve_pid" ]; then
+            serve_pid=
+            apply_seam || rc=1
+        fi
+        return $rc
+    fi
     # Host -> guest first: a seam differing from the last
     # applied copy (and not already refused) is host-written.
     if [ -f "$seam_file" ]; then
@@ -309,9 +411,10 @@ sync_clipboard() {
             fi
         fi
     fi
-    # Guest -> host: intake current clipboard to a private
-    # temp seam via the Rust bridge (validation + caps), then
-    # publish only on real change that is not our own echo.
+    if [ "$clip_tool" = x11 ] || [ "$clip_tool" = wayland ]; then
+        native_intake
+        return $rc
+    fi
     case $clip_tool in
         xclip) "$xclip_bin" -selection clipboard -o ;;
         xsel)  "$xsel_bin" --clipboard --output ;;
@@ -324,19 +427,7 @@ sync_clipboard() {
     if "$agent_bin" clipboard --from "$clip_tool" \
             --input "$state_dir/.clip.raw" --out "$intake_file" --execute \
             >/dev/null 2>"$state_dir/.clip.err"; then
-        if [ -f "$applied_file" ] && cmp -s "$intake_file" "$applied_file"; then
-            : # echo of what we just applied; do not write back
-        elif [ -f "$seam_file" ] && cmp -s "$intake_file" "$seam_file"; then
-            : # unchanged
-        else
-            "$agent_bin" clipboard --from "$clip_tool" \
-                --input "$intake_file" --out "$seam_file" --execute \
-                >/dev/null 2>&1 || rc=1
-            # Our own intake is now the known seam content.
-            cp "$seam_file" "$applied_file" 2>/dev/null \
-                && chmod 600 "$applied_file"
-            rm -f "$refused_file"
-        fi
+        publish_intake
     else
         log "clipboard intake refused, seam kept: $(head -c 200 "$state_dir/.clip.err" 2>/dev/null)"
         rc=1
@@ -357,7 +448,7 @@ if [ "$mode" = once ]; then
     exit $?
 fi
 
-trap 'exit 0' TERM INT
+trap 'stop_serve; exit 0' TERM INT
 interval_s=$(printf '%d.%03d' $((interval_ms / 1000)) $((interval_ms % 1000)))
 while :; do
     cycle || true
