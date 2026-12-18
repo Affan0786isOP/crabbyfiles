@@ -23,7 +23,11 @@
 //! body shows markdown source while editing and the rendered
 //! preview otherwise. Edits autosave to the store file. The
 //! sidebar "+ Notebook" and editor "+ Tag" chips create notebooks
-//! (type to rename, Enter to finish) and tags.
+//! (type to rename, Enter to finish) and tags. The Organize
+//! inspector (Ctrl+O) sets the list sort order, creates notes
+//! from templates, moves the selected note between notebooks,
+//! and renames/deletes tags and notebooks (two-click confirm;
+//! deleting a notebook unfiles its notes, never deletes them).
 //!
 //! Keyboard / assistive tech: Tab and Shift+Tab move through
 //! every control (theme radios, sidebar views, New Notebook,
@@ -52,7 +56,8 @@ use crabby_notes::{
     load_store, load_sync_state, now_unix, orphan_notes, outgoing_links, parse_markdown,
     related_notes, relative_date, rename_note, restore_revision_rewriting_links,
     rewrite_inbound_links, save_store, save_sync_state, slugify, sync_with_folder, tr_chrome,
-    ChromeKey, EditorBuffer, Id, Locale, Resolution, SearchIndex, Span, Store, View,
+    ChromeKey, EditorBuffer, Id, Locale, NoteTemplate, Resolution, SearchIndex, SortOrder, Span,
+    Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -567,6 +572,9 @@ enum Focus {
     ImportPath,
     /// Typing the sync folder path (Library panel).
     SyncPath,
+    /// Renaming a tag in the Organize panel (old name held in
+    /// `App::tag_rename`, new name typed into `tag_input`).
+    TagRename,
 }
 
 /// Inspector panels over the editor (History / Links / Library).
@@ -575,6 +583,7 @@ enum Panel {
     History,
     Links,
     Library,
+    Organize,
 }
 
 struct Layout {
@@ -625,7 +634,7 @@ fn search_rect(list: Rect) -> Rect {
 /// "+ Notebook" chip at the right of the NOTEBOOKS section label.
 /// `section_y` is the label baseline row top used by draw_sidebar.
 fn new_notebook_rect(sidebar: Rect, section_y: f32) -> Rect {
-    let w = 92.0 * text_scale();
+    let w = 118.0 * text_scale();
     Rect::new(
         sidebar.right() - 12.0 - w,
         section_y - 4.0,
@@ -689,6 +698,13 @@ struct App {
     /// Permanent-delete confirmation armed for this note id.
     confirm_purge: Option<Id>,
     tag_input: String,
+    /// List ordering (Organize panel; pinned stays first).
+    sort: SortOrder,
+    /// Tag being renamed in the Organize panel.
+    tag_rename: Option<String>,
+    /// Two-click confirmations armed in the Organize panel.
+    confirm_delete_tag: Option<String>,
+    confirm_delete_notebook: Option<Id>,
     // Hit rects recorded during draw.
     nav_rects: Vec<(Rect, View)>,
     card_rects: Vec<(Rect, Id)>,
@@ -744,6 +760,10 @@ impl App {
             dirty_since: None,
             confirm_purge: None,
             tag_input: String::new(),
+            sort: SortOrder::UpdatedDesc,
+            tag_rename: None,
+            confirm_delete_tag: None,
+            confirm_delete_notebook: None,
             nav_rects: Vec::new(),
             card_rects: Vec::new(),
             checkbox_rects: Vec::new(),
@@ -869,7 +889,11 @@ impl App {
 
     fn visible_ids(&self) -> Vec<Id> {
         if self.query.trim().is_empty() {
-            self.store.list(&self.view).iter().map(|n| n.id).collect()
+            self.store
+                .list_sorted(&self.view, self.sort)
+                .iter()
+                .map(|n| n.id)
+                .collect()
         } else {
             self.index
                 .search(&self.query)
@@ -1227,6 +1251,36 @@ impl App {
                 self.selected = Some(id);
                 self.sync_buffers();
             }
+            Some("organize") => {
+                self.panel = Some(Panel::Organize);
+                self.status =
+                    "Organize: sort order, templates, move, tag and notebook management.".into();
+            }
+            Some("sort-title") => {
+                self.sort = SortOrder::TitleAsc;
+                self.view = View::All;
+                self.query.clear();
+                self.selected = self.visible_ids().first().copied();
+                self.sync_buffers();
+                self.panel = Some(Panel::Organize);
+                self.status = "Sorted by title A-Z (pinned notes stay first).".into();
+            }
+            Some("template") => {
+                // Real template creation on the demo store.
+                let id = self.store.create_from_template(
+                    NoteTemplate::Meeting,
+                    None,
+                    &crabby_notes::civil_date(now_unix()),
+                    now_unix(),
+                );
+                self.view = View::All;
+                self.query.clear();
+                self.selected = Some(id);
+                self.after_change("Created from the Meeting notes template.");
+                self.selected = Some(id);
+                self.buf_note = None;
+                self.sync_buffers();
+            }
             Some("new-note") => {
                 // The real "+ Note" action: an Untitled note with
                 // the title field focused for typing.
@@ -1394,6 +1448,7 @@ impl App {
             "panel:history" => self.panel = Some(Panel::History),
             "panel:links" => self.panel = Some(Panel::Links),
             "panel:library" => self.panel = Some(Panel::Library),
+            "panel:organize" => self.panel = Some(Panel::Organize),
             "panel:close" => self.panel = None,
             "rev:snapshot" => {
                 if let Some(note_id) = self.selected {
@@ -1402,6 +1457,118 @@ impl App {
                         None => self.status = "Nothing new to snapshot.".into(),
                     }
                     self.selected = Some(note_id);
+                }
+            }
+            _ if id.starts_with("sort:") => {
+                if let Some(order) = SortOrder::parse(&id["sort:".len()..]) {
+                    self.sort = order;
+                    self.list_scroll = 0;
+                    let keep = self.selected;
+                    self.status = format!("Sorted: {} (pinned first).", order.label());
+                    self.selected = keep.filter(|id| self.visible_ids().contains(id));
+                    if self.selected.is_none() {
+                        self.selected = self.visible_ids().first().copied();
+                    }
+                    self.sync_buffers();
+                    self.panel = Some(Panel::Organize);
+                }
+            }
+            _ if id.starts_with("template:") => {
+                if let Some(template) = NoteTemplate::parse(&id["template:".len()..]) {
+                    let notebook = match &self.view {
+                        View::Notebook(nb) => Some(*nb),
+                        _ => None,
+                    };
+                    if matches!(self.view, View::Trash | View::Archived) {
+                        self.view = View::All;
+                    }
+                    self.query.clear();
+                    let new_id = self.store.create_from_template(
+                        template,
+                        notebook,
+                        &crabby_notes::civil_date(now),
+                        now,
+                    );
+                    self.selected = Some(new_id);
+                    self.panel = None;
+                    self.after_change(format!("Created from the {} template.", template.label()));
+                    self.selected = Some(new_id);
+                    self.buf_note = None;
+                    self.sync_buffers();
+                    self.focus = Focus::Title;
+                }
+            }
+            _ if id.starts_with("move:") => {
+                if let Some(note_id) = self.selected {
+                    let target = &id["move:".len()..];
+                    let notebook_id = if target == "unfiled" {
+                        Some(None)
+                    } else {
+                        target.parse::<Id>().ok().map(Some)
+                    };
+                    if let Some(notebook_id) = notebook_id {
+                        if self.store.set_notebook(note_id, notebook_id, now) {
+                            let name = notebook_id
+                                .and_then(|nb| self.store.notebook(nb))
+                                .map(|nb| nb.name.clone())
+                                .unwrap_or_else(|| "Unfiled".into());
+                            self.after_change(format!("Moved to {name}."));
+                            self.selected = Some(note_id);
+                            self.panel = Some(Panel::Organize);
+                        }
+                    }
+                }
+            }
+            _ if id.starts_with("tag-rename:") => {
+                let tag = id["tag-rename:".len()..].to_string();
+                self.tag_input = tag.clone();
+                self.tag_rename = Some(tag);
+                self.confirm_delete_tag = None;
+                self.focus = Focus::TagRename;
+                self.status =
+                    "Type the new tag name, Enter renames it everywhere, Esc cancels.".into();
+            }
+            _ if id.starts_with("tag-delete:") => {
+                let tag = id["tag-delete:".len()..].to_string();
+                if self.confirm_delete_tag.as_deref() == Some(tag.as_str()) {
+                    self.confirm_delete_tag = None;
+                    let report = self.store.delete_tag(&tag, now);
+                    let keep = self.selected;
+                    self.after_change(format!(
+                        "Tag #{tag} removed from {} note(s).",
+                        report.notes_changed
+                    ));
+                    self.selected = keep.filter(|id| self.store.note(*id).is_some());
+                    self.panel = Some(Panel::Organize);
+                } else {
+                    self.confirm_delete_tag = Some(tag.clone());
+                    self.status = format!("Click Delete again to remove #{tag} from every note.");
+                }
+            }
+            _ if id.starts_with("notebook-delete:") => {
+                if let Ok(nb_id) = id["notebook-delete:".len()..].parse::<Id>() {
+                    if self.confirm_delete_notebook == Some(nb_id) {
+                        self.confirm_delete_notebook = None;
+                        let name = self
+                            .store
+                            .notebook(nb_id)
+                            .map(|nb| nb.name.clone())
+                            .unwrap_or_default();
+                        if self.store.delete_notebook(nb_id) {
+                            if self.view == View::Notebook(nb_id) {
+                                self.view = View::All;
+                            }
+                            self.after_change(format!(
+                                "Notebook {name} deleted; its notes are now Unfiled."
+                            ));
+                            self.panel = Some(Panel::Organize);
+                        }
+                    } else {
+                        self.confirm_delete_notebook = Some(nb_id);
+                        self.status =
+                            "Click again to delete this notebook (notes become Unfiled, never deleted)."
+                                .into();
+                    }
                 }
             }
             "export-all" => {
@@ -1746,7 +1913,11 @@ impl App {
                 // confirms it first, like Enter.
                 if matches!(
                     self.focus,
-                    Focus::Tag | Focus::Notebook(_) | Focus::ImportPath | Focus::SyncPath
+                    Focus::Tag
+                        | Focus::TagRename
+                        | Focus::Notebook(_)
+                        | Focus::ImportPath
+                        | Focus::SyncPath
                 ) {
                     self.confirm_field();
                 }
@@ -1769,6 +1940,7 @@ impl App {
                     Focus::Title
                         | Focus::Body
                         | Focus::Tag
+                        | Focus::TagRename
                         | Focus::Notebook(_)
                         | Focus::ImportPath
                         | Focus::SyncPath
@@ -1999,6 +2171,12 @@ impl App {
                         id.starts_with("panel:")
                             || id.starts_with("rev")
                             || id.starts_with("goto:")
+                            || id.starts_with("sort:")
+                            || id.starts_with("template:")
+                            || id.starts_with("move:")
+                            || id.starts_with("tag-rename:")
+                            || id.starts_with("tag-delete:")
+                            || id.starts_with("notebook-delete:")
                             || id == "export-all"
                             || id == "export-notebook"
                             || id == "import-dir"
@@ -2046,6 +2224,13 @@ impl App {
                 self.commit_buffers();
             }
             Focus::Tag => {
+                for ch in s.chars() {
+                    if !ch.is_control() && ch != ' ' {
+                        self.tag_input.push(ch);
+                    }
+                }
+            }
+            Focus::TagRename => {
                 for ch in s.chars() {
                     if !ch.is_control() && ch != ' ' {
                         self.tag_input.push(ch);
@@ -2107,6 +2292,9 @@ impl App {
             Focus::Tag => {
                 self.tag_input.pop();
             }
+            Focus::TagRename => {
+                self.tag_input.pop();
+            }
             Focus::ImportPath => {
                 self.import_path.pop();
             }
@@ -2144,6 +2332,32 @@ impl App {
                     } else {
                         self.status = "Tag not added (empty or already present).".into();
                     }
+                }
+                self.tag_input.clear();
+                self.focus = Focus::None;
+            }
+            Focus::TagRename => {
+                if let Some(old) = self.tag_rename.take() {
+                    let new = self.tag_input.trim().trim_start_matches('#').to_string();
+                    let report = self.store.rename_tag(&old, &new, now_unix());
+                    if report.notes_changed > 0 {
+                        if self.view == View::Tag(old.clone()) {
+                            self.view = View::Tag(crabby_notes::model::normalize_tag(&new));
+                        }
+                        self.after_change(format!(
+                            "Tag #{old} renamed to #{} on {} note(s){}.",
+                            crabby_notes::model::normalize_tag(&new),
+                            report.notes_changed,
+                            if report.merged > 0 {
+                                format!(" ({} merged)", report.merged)
+                            } else {
+                                String::new()
+                            }
+                        ));
+                    } else {
+                        self.status = "Tag not renamed (empty, unchanged, or not in use).".into();
+                    }
+                    self.panel = Some(Panel::Organize);
                 }
                 self.tag_input.clear();
                 self.focus = Focus::None;
@@ -2216,6 +2430,7 @@ fn panel_label(app: &App, id: &str) -> String {
         "panel:history" => "History inspector".into(),
         "panel:links" => "Links inspector".into(),
         "panel:library" => "Library inspector".into(),
+        "panel:organize" => "Organize inspector".into(),
         "panel:close" => "Close inspector panel".into(),
         "rev:snapshot" => "Snapshot now".into(),
         "export-all" => "Export all notes as markdown".into(),
@@ -2242,6 +2457,54 @@ fn panel_label(app: &App, id: &str) -> String {
                             }
                         }
                         _ => format!("Revision {label}"),
+                    };
+                }
+            }
+            if let Some(rest) = id.strip_prefix("sort:") {
+                if let Some(order) = SortOrder::parse(rest) {
+                    return format!(
+                        "Sort notes by {}{}",
+                        order.label(),
+                        if app.sort == order { ", active" } else { "" }
+                    );
+                }
+            }
+            if let Some(rest) = id.strip_prefix("template:") {
+                if let Some(t) = NoteTemplate::parse(rest) {
+                    return format!("New note from {} template", t.label());
+                }
+            }
+            if let Some(rest) = id.strip_prefix("move:") {
+                if rest == "unfiled" {
+                    return "Move note to Unfiled".into();
+                }
+                if let Ok(nb) = rest.parse::<Id>() {
+                    if let Some(nb) = app.store.notebook(nb) {
+                        return format!("Move note to notebook {}", nb.name);
+                    }
+                }
+            }
+            if let Some(tag) = id.strip_prefix("tag-rename:") {
+                return format!("Rename tag {tag} everywhere");
+            }
+            if let Some(tag) = id.strip_prefix("tag-delete:") {
+                return if app.confirm_delete_tag.as_deref() == Some(tag) {
+                    format!("Confirm removing tag {tag} from every note")
+                } else {
+                    format!("Remove tag {tag} from every note")
+                };
+            }
+            if let Some(n) = id.strip_prefix("notebook-delete:") {
+                if let Ok(nb) = n.parse::<Id>() {
+                    let name = app
+                        .store
+                        .notebook(nb)
+                        .map(|b| b.name.as_str())
+                        .unwrap_or("notebook");
+                    return if app.confirm_delete_notebook == Some(nb) {
+                        format!("Confirm deleting notebook {name}; notes become Unfiled")
+                    } else {
+                        format!("Delete notebook {name}; notes become Unfiled")
                     };
                 }
             }
@@ -2414,9 +2677,14 @@ fn register_hits(app: &mut App, w: f32, h: f32) {
         }
         // Inspector tabs: tab group, active tab selected.
         for (label, panel, id) in [
-            ("History", Panel::History, "panel:history"),
-            ("Links", Panel::Links, "panel:links"),
-            ("Library", Panel::Library, "panel:library"),
+            (app.tr(ChromeKey::History), Panel::History, "panel:history"),
+            (app.tr(ChromeKey::Links), Panel::Links, "panel:links"),
+            (app.tr(ChromeKey::Library), Panel::Library, "panel:library"),
+            (
+                app.tr(ChromeKey::Organize),
+                Panel::Organize,
+                "panel:organize",
+            ),
         ] {
             if let Some((rect, _)) = app.panel_rects.iter().find(|(_, pid)| pid == id) {
                 let rect = *rect;
@@ -2760,7 +3028,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
     );
     text.draw_styled(
         p,
-        "+ Notebook",
+        app.tr(ChromeKey::NewNotebook),
         nb_rect.x() + 10.0,
         nb_rect.center().y + 4.0,
         11.5,
@@ -2772,7 +3040,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
     if notebooks.is_empty() {
         text.draw(
             p,
-            "No notebooks yet",
+            app.tr(ChromeKey::NoNotebooks),
             x + 8.0,
             y + 18.0,
             12.5,
@@ -2804,7 +3072,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
     if tags.is_empty() {
         text.draw(
             p,
-            "No tags yet",
+            app.tr(ChromeKey::NoTags),
             x + 8.0,
             y + 18.0,
             12.5,
@@ -2880,9 +3148,16 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
 
     let searching = !app.query.trim().is_empty();
     let heading = if searching {
-        "Search results".to_string()
+        app.tr(ChromeKey::SearchResults).to_string()
     } else {
-        app.view.label(&app.store)
+        match &app.view {
+            View::All => app.tr(ChromeKey::AllNotes).to_string(),
+            View::Pinned => app.tr(ChromeKey::Pinned).to_string(),
+            View::Unfiled => app.tr(ChromeKey::Unfiled).to_string(),
+            View::Archived => app.tr(ChromeKey::Archived).to_string(),
+            View::Trash => app.tr(ChromeKey::Trash).to_string(),
+            View::Notebook(_) | View::Tag(_) => app.view.label(&app.store),
+        }
     };
     let ids = app.visible_ids();
     let heading = text.fit(&heading, 19.0, l.list.width() - 150.0);
@@ -2896,9 +3171,19 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
         true,
     );
     let count_label = format!(
-        "{} {}",
+        "{} {}  ·  {}",
         ids.len(),
-        if ids.len() == 1 { "note" } else { "notes" }
+        if ids.len() == 1 {
+            app.tr(ChromeKey::NoteSingular)
+        } else {
+            app.tr(ChromeKey::NotePlural)
+        },
+        match app.sort {
+            SortOrder::UpdatedDesc => app.tr(ChromeKey::SortUpdated),
+            SortOrder::CreatedDesc => app.tr(ChromeKey::SortCreated),
+            SortOrder::TitleAsc => app.tr(ChromeKey::SortTitle),
+            SortOrder::WordsDesc => app.tr(ChromeKey::SortWords),
+        }
     );
     text.draw(
         p,
@@ -2979,9 +3264,9 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
     app.list_scroll = app.list_scroll.min(ids.len().saturating_sub(1));
     if ids.is_empty() {
         let msg = if searching {
-            "No notes match that search."
+            app.tr(ChromeKey::NoSearchMatches)
         } else {
-            "Nothing here yet. Create a note to get started."
+            app.tr(ChromeKey::NothingHere)
         };
         for (i, line) in text
             .wrap_plain(msg, 13.0, l.list.width() - 48.0, 3)
@@ -3157,7 +3442,7 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
             Point::new(l.editor.center().x, l.editor.center().y - 60.0),
             26.0,
         );
-        let msg = "Select a note, or create a new one.";
+        let msg = app.tr(ChromeKey::SelectNote);
         let mw = text.width(msg, 15.0);
         text.draw(
             p,
@@ -3192,12 +3477,19 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
 
     // Action buttons.
     let actions: [(&str, Icon); 4] = [
-        (if note.pinned { "Unpin" } else { "Pin" }, Icon::Pin),
+        (
+            if note.pinned {
+                app.tr(ChromeKey::Unpin)
+            } else {
+                app.tr(ChromeKey::Pin)
+            },
+            Icon::Pin,
+        ),
         (
             if note.trashed || note.archived {
-                "Restore"
+                app.tr(ChromeKey::Restore)
             } else {
-                "Archive"
+                app.tr(ChromeKey::Archive)
             },
             if note.trashed || note.archived {
                 Icon::Restore
@@ -3207,15 +3499,15 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         ),
         (
             if note.trashed && app.confirm_purge == Some(note.id) {
-                "Confirm?"
+                app.tr(ChromeKey::ConfirmDelete)
             } else if note.trashed {
-                "Delete"
+                app.tr(ChromeKey::Delete)
             } else {
-                "Trash"
+                app.tr(ChromeKey::TrashAction)
             },
             Icon::Trash,
         ),
-        ("Export", Icon::Export),
+        (app.tr(ChromeKey::Export), Icon::Export),
     ];
     for (i, (label, ic)) in actions.iter().enumerate() {
         let r = editor_action_rect(i, l.editor);
@@ -3232,9 +3524,10 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         p.border(r, 8.0, 1.0, pal.border);
         let color = if danger { hex(0xdc2626) } else { pal.muted };
         icon(p, *ic, Point::new(r.x() + 17.0, r.center().y), 7.0, color);
+        let label = text.fit(label, 12.5, r.width() - 36.0);
         text.draw(
             p,
-            label,
+            &label,
             r.x() + 30.0,
             r.center().y + 4.5,
             12.5,
@@ -3245,9 +3538,11 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     // Meta line + tag chips.
     let now = now_unix();
     let mut meta = format!(
-        "Edited {}  ·  {} words",
+        "{} {}  ·  {} {}",
+        app.tr(ChromeKey::Edited),
         relative_date(now, note.updated_at),
-        note.word_count()
+        note.word_count(),
+        app.tr(ChromeKey::Words).to_lowercase()
     );
     if let Some(nb) = note.notebook_id.and_then(|id| app.store.notebook(id)) {
         meta = format!("{}  ·  {}", nb.name, meta);
@@ -3269,7 +3564,7 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         chip_x += chip(text, p, &label, chip_x, chip_y, pal) + 8.0;
     }
     if app.demo {
-        let label = "demo note";
+        let label = app.tr(ChromeKey::DemoNote);
         if chip_x + text.width(label, 11.5) + 18.0 <= x + content_w {
             chip_x += chip(text, p, label, chip_x, chip_y, pal) + 8.0;
         }
@@ -3279,7 +3574,7 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         let label = if app.focus == Focus::Tag {
             format!("#{}|", app.tag_input)
         } else {
-            "+ Tag".to_string()
+            app.tr(ChromeKey::AddTag).to_string()
         };
         let w = text.width(&label, 11.5) + 18.0;
         if chip_x + w <= x + content_w {
@@ -3442,9 +3737,14 @@ fn draw_panel_tabs(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal:
         return;
     }
     let labels = [
-        ("History", Panel::History, "panel:history"),
-        ("Links", Panel::Links, "panel:links"),
-        ("Library", Panel::Library, "panel:library"),
+        (app.tr(ChromeKey::History), Panel::History, "panel:history"),
+        (app.tr(ChromeKey::Links), Panel::Links, "panel:links"),
+        (app.tr(ChromeKey::Library), Panel::Library, "panel:library"),
+        (
+            app.tr(ChromeKey::Organize),
+            Panel::Organize,
+            "panel:organize",
+        ),
     ];
     let mut x = l.editor.right() - 28.0;
     for (label, panel, id) in labels.iter().rev() {
@@ -3572,9 +3872,10 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
     // to the editor underneath; buttons pushed later win.
     app.panel_rects.push((r, "panel:bg".into()));
     let title = match panel {
-        Panel::History => "Revision history",
-        Panel::Links => "Links and related notes",
-        Panel::Library => "Library and export",
+        Panel::History => app.tr(ChromeKey::RevisionHistory),
+        Panel::Links => app.tr(ChromeKey::LinksAndRelated),
+        Panel::Library => app.tr(ChromeKey::LibraryAndExport),
+        Panel::Organize => app.tr(ChromeKey::Organize),
     };
     text.draw_styled(p, title, r.x() + 18.0, r.y() + 30.0, 16.0, pal.ink, true);
     let close = Rect::new(r.right() - 80.0, r.y() + 12.0, 62.0, 28.0);
@@ -3583,7 +3884,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         text,
         p,
         close,
-        "Close",
+        app.tr(ChromeKey::Close),
         "panel:close".into(),
         pal,
         false,
@@ -3620,7 +3921,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 text,
                 p,
                 Rect::new(x, y, inner_w, 34.0),
-                "Snapshot now",
+                app.tr(ChromeKey::SnapshotNow),
                 "rev:snapshot".into(),
                 pal,
                 true,
@@ -3682,9 +3983,16 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 );
                 let bw = (inner_w - 24.0 - 16.0) / 3.0;
                 for (i, (label, action)) in [
-                    ("Restore", "restore"),
-                    ("Restore copy", "copy"),
-                    (if rev.pinned { "Unpin" } else { "Pin" }, "pin"),
+                    (app.tr(ChromeKey::Restore), "restore"),
+                    (app.tr(ChromeKey::RestoreCopy), "copy"),
+                    (
+                        if rev.pinned {
+                            app.tr(ChromeKey::Unpin)
+                        } else {
+                            app.tr(ChromeKey::Pin)
+                        },
+                        "pin",
+                    ),
                 ]
                 .iter()
                 .enumerate()
@@ -3718,7 +4026,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         }
         Panel::Links => {
             let Some(note_id) = note_id else { return };
-            panel_heading(text, p, x, y + 8.0, "Outgoing", pal);
+            panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::Outgoing), pal);
             y += 18.0;
             let outs = outgoing_links(&app.store, note_id);
             if outs.is_empty() {
@@ -3753,7 +4061,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 );
                 y += 56.0;
             }
-            panel_heading(text, p, x, y + 16.0, "Backlinks", pal);
+            panel_heading(text, p, x, y + 16.0, app.tr(ChromeKey::Backlinks), pal);
             y += 26.0;
             let backs = backlinks(&app.store, note_id);
             if backs.is_empty() {
@@ -3777,7 +4085,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 );
                 y += 56.0;
             }
-            panel_heading(text, p, x, y + 16.0, "Related", pal);
+            panel_heading(text, p, x, y + 16.0, app.tr(ChromeKey::Related), pal);
             y += 26.0;
             for rel in related_notes(&app.store, note_id, 2) {
                 let why = if rel.shared_tags.is_empty() {
@@ -3860,14 +4168,29 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 .fold((0, 0), |(d, t), (nd, nt)| (d + nd, t + nt));
             let audit = audit_attachments(&app.store);
             let rows = [
-                ("Notes (live)", format!("{}", live.len())),
-                ("Notebooks", format!("{}", app.store.notebooks.len())),
-                ("Tags", format!("{}", app.store.tag_counts().len())),
-                ("Words", format!("{words}")),
-                ("Checklist", format!("{done}/{total} done")),
-                ("Archived", format!("{}", app.store.count(&View::Archived))),
-                ("In Trash", format!("{}", app.store.count(&View::Trash))),
-                ("Revisions kept", format!("{}", app.store.revisions.len())),
+                (app.tr(ChromeKey::AllNotes), format!("{}", live.len())),
+                (
+                    app.tr(ChromeKey::Notebooks),
+                    format!("{}", app.store.notebooks.len()),
+                ),
+                (
+                    app.tr(ChromeKey::Tags),
+                    format!("{}", app.store.tag_counts().len()),
+                ),
+                (app.tr(ChromeKey::Words), format!("{words}")),
+                (app.tr(ChromeKey::Checklist), format!("{done}/{total}")),
+                (
+                    app.tr(ChromeKey::Archived),
+                    format!("{}", app.store.count(&View::Archived)),
+                ),
+                (
+                    app.tr(ChromeKey::Trash),
+                    format!("{}", app.store.count(&View::Trash)),
+                ),
+                (
+                    app.tr(ChromeKey::RevisionsKept),
+                    format!("{}", app.store.revisions.len()),
+                ),
             ];
             for (label, value) in rows {
                 text.draw(p, label, x, y + 14.0, 13.0, pal.muted);
@@ -3883,7 +4206,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 y += 24.0;
             }
             y += 2.0;
-            panel_heading(text, p, x, y + 8.0, "Attachments", pal);
+            panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::Attachments), pal);
             y += 20.0;
             for line in text.wrap_plain(&audit.summary(), 12.0, inner_w, 3) {
                 text.draw(p, &line, x, y + 14.0, 12.0, pal.muted);
@@ -3992,6 +4315,218 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 );
                 y += 42.0;
             }
+        }
+        Panel::Organize => {
+            // Sort order (pinned always first).
+            panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::SortBy), pal);
+            y += 18.0;
+            let half = (inner_w - 8.0) / 2.0;
+            for (i, order) in SortOrder::all().into_iter().enumerate() {
+                let label = match order {
+                    SortOrder::UpdatedDesc => app.tr(ChromeKey::SortUpdated),
+                    SortOrder::CreatedDesc => app.tr(ChromeKey::SortCreated),
+                    SortOrder::TitleAsc => app.tr(ChromeKey::SortTitle),
+                    SortOrder::WordsDesc => app.tr(ChromeKey::SortWords),
+                };
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(
+                        x + (i % 2) as f32 * (half + 8.0),
+                        y + (i / 2) as f32 * 40.0,
+                        half,
+                        34.0,
+                    ),
+                    label,
+                    format!("sort:{}", order.id()),
+                    pal,
+                    app.sort == order,
+                );
+            }
+            y += 88.0;
+            // Templates create ordinary notes in the viewed
+            // notebook (or Unfiled).
+            panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::NewFromTemplate), pal);
+            y += 18.0;
+            for (i, template) in NoteTemplate::all().into_iter().enumerate() {
+                let label = match template {
+                    NoteTemplate::Meeting => app.tr(ChromeKey::TemplateMeeting),
+                    NoteTemplate::DailyJournal => app.tr(ChromeKey::TemplateJournal),
+                    NoteTemplate::Project => app.tr(ChromeKey::TemplateProject),
+                    NoteTemplate::Reading => app.tr(ChromeKey::TemplateReading),
+                };
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(
+                        x + (i % 2) as f32 * (half + 8.0),
+                        y + (i / 2) as f32 * 40.0,
+                        half,
+                        34.0,
+                    ),
+                    label,
+                    format!("template:{}", template.id()),
+                    pal,
+                    false,
+                );
+            }
+            y += 88.0;
+            // Move the selected note.
+            panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::MoveToNotebook), pal);
+            y += 18.0;
+            let mut targets: Vec<(String, String)> = vec![(
+                app.tr(ChromeKey::Unfiled).to_string(),
+                "move:unfiled".into(),
+            )];
+            for nb in app.store.notebooks.iter().take(3) {
+                targets.push((nb.name.clone(), format!("move:{}", nb.id)));
+            }
+            for (i, (label, id)) in targets.iter().enumerate() {
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(
+                        x + (i % 2) as f32 * (half + 8.0),
+                        y + (i / 2) as f32 * 40.0,
+                        half,
+                        34.0,
+                    ),
+                    label,
+                    id.clone(),
+                    pal,
+                    false,
+                );
+            }
+            y += ((targets.len() + 1) / 2) as f32 * 40.0 + 8.0;
+            if app.store.notebooks.len() > 3 {
+                text.draw(
+                    p,
+                    &format!(
+                        "+{} notebooks: move via agent move_note",
+                        app.store.notebooks.len() - 3
+                    ),
+                    x,
+                    y,
+                    11.0,
+                    pal.faint,
+                );
+                y += 16.0;
+            }
+            // Tag management: busiest tags first.
+            panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::ManageTags), pal);
+            y += 18.0;
+            if app.focus == Focus::TagRename {
+                let field = Rect::new(x, y, inner_w, 32.0);
+                p.rounded_rect(field, 8.0, pal.field);
+                p.border(field, 8.0, 2.0, CRAB);
+                text.draw(
+                    p,
+                    &format!("#{}|", app.tag_input),
+                    x + 10.0,
+                    y + 21.0,
+                    12.5,
+                    pal.ink,
+                );
+                y += 40.0;
+            }
+            let mut tags = app.store.tag_counts();
+            tags.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            if tags.is_empty() {
+                text.draw(p, app.tr(ChromeKey::NoTags), x, y + 14.0, 12.0, pal.muted);
+                y += 24.0;
+            }
+            for (tag, count) in tags.iter().take(3) {
+                text.draw_styled(
+                    p,
+                    &text.fit(&format!("#{tag} ({count})"), 12.5, half - 8.0),
+                    x,
+                    y + 21.0,
+                    12.5,
+                    pal.ink,
+                    true,
+                );
+                let bw = (half - 8.0) / 2.0;
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x + half, y, bw, 32.0),
+                    app.tr(ChromeKey::Rename),
+                    format!("tag-rename:{tag}"),
+                    pal,
+                    false,
+                );
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x + half + bw + 8.0, y, bw, 32.0),
+                    if app.confirm_delete_tag.as_deref() == Some(tag.as_str()) {
+                        app.tr(ChromeKey::ConfirmDelete)
+                    } else {
+                        app.tr(ChromeKey::Delete)
+                    },
+                    format!("tag-delete:{tag}"),
+                    pal,
+                    app.confirm_delete_tag.as_deref() == Some(tag.as_str()),
+                );
+                y += 40.0;
+            }
+            // Delete the viewed / selected note's notebook.
+            let delete_target = match app.view {
+                View::Notebook(id) => Some(id),
+                _ => app
+                    .selected
+                    .and_then(|id| app.store.note(id))
+                    .and_then(|n| n.notebook_id),
+            };
+            if let Some(nb_id) = delete_target {
+                y += 4.0;
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, inner_w, 34.0),
+                    if app.confirm_delete_notebook == Some(nb_id) {
+                        app.tr(ChromeKey::ConfirmDelete)
+                    } else {
+                        app.tr(ChromeKey::DeleteNotebook)
+                    },
+                    format!("notebook-delete:{nb_id}"),
+                    pal,
+                    app.confirm_delete_notebook == Some(nb_id),
+                );
+                y += 44.0;
+            }
+            // Health summary from the same stats the agent sees.
+            let stats = app.store.stats();
+            let broken = broken_links(&app.store).len();
+            let orphans = orphan_notes(&app.store).len();
+            panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::LibraryHealth), pal);
+            y += 18.0;
+            let health = format!(
+                "{} live · {} {} · {} broken link(s) · {} orphan(s)",
+                stats.live,
+                stats.words,
+                app.tr(ChromeKey::Words).to_lowercase(),
+                broken,
+                orphans
+            );
+            text.draw(
+                p,
+                &text.fit(&health, 12.0, inner_w),
+                x,
+                y + 14.0,
+                12.0,
+                if broken == 0 {
+                    pal.muted
+                } else {
+                    hex(0xdc2626)
+                },
+            );
         }
     }
 }
@@ -4425,10 +4960,11 @@ Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 clicking away) rewrites inbound [[wiki links]] to the new title.
 Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|restore-links|
  library|export|export-notebook|import|sync|locale-fr|search|search-filters|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash|
-tag-view|unfiled|new-note
+tag-view|unfiled|new-note|organize|sort-title|template
 renders those states for screenshots.
-History / Links / Library chips open inspector panels
-(revision restore/copy/pin, link health, export all).
+History / Links / Library / Organize chips open inspector panels
+(revision restore/copy/pin, link health, export all, sort order,
+templates, move/tag/notebook management; Ctrl+O opens Organize).
 Keyboard: Tab/Shift+Tab move focus through every control,
 arrows move within view/note/theme/panel-tab groups,
 Enter/Space activates the focused control.
@@ -4699,6 +5235,9 @@ fn main() {
                         Key::Char(c) if primary && c.eq_ignore_ascii_case(&'e') => {
                             app.panel = Some(Panel::Library)
                         }
+                        Key::Char(c) if primary && c.eq_ignore_ascii_case(&'o') => {
+                            app.panel = Some(Panel::Organize)
+                        }
                         Key::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
                             app.focus = Focus::Search;
                             app.focus_control("search");
@@ -4744,6 +5283,9 @@ fn main() {
                                 app.confirm_field();
                             }
                             app.tag_input.clear();
+                            app.tag_rename = None;
+                            app.confirm_delete_tag = None;
+                            app.confirm_delete_notebook = None;
                             app.confirm_purge = None;
                             app.focus = Focus::None;
                         }
@@ -4759,7 +5301,14 @@ fn main() {
                         }
                         Key::Backspace => app.backspace(),
                         Key::Enter => {
-                            if matches!(app.focus, Focus::Tag | Focus::Notebook(_)) {
+                            if matches!(
+                                app.focus,
+                                Focus::Tag
+                                    | Focus::TagRename
+                                    | Focus::Notebook(_)
+                                    | Focus::ImportPath
+                                    | Focus::SyncPath
+                            ) {
                                 app.confirm_field();
                             } else if app.focus == Focus::Body {
                                 app.type_text("\n");
@@ -5453,5 +6002,114 @@ mod gui_wiring_tests {
         assert_eq!(app.selected, before);
         assert_eq!(app.status, status_before);
         assert_eq!(app.store.notes.len(), notes_before);
+    }
+
+    #[test]
+    fn organize_panel_sort_template_move_and_tag_flows() {
+        let mut app = demo_app();
+        app.panel_action("panel:organize");
+        assert_eq!(app.panel, Some(Panel::Organize));
+        // Sort by title: pinned Welcome first, rest alphabetical.
+        app.panel_action("sort:title");
+        assert_eq!(app.sort, SortOrder::TitleAsc);
+        let titles: Vec<String> = app
+            .visible_ids()
+            .iter()
+            .map(|id| app.store.note(*id).unwrap().title.clone())
+            .collect();
+        assert!(titles[0].contains("Welcome"), "pinned first: {titles:?}");
+        let mut rest = titles[1..].to_vec();
+        rest.sort_by_key(|t| t.to_lowercase());
+        assert_eq!(titles[1..], rest[..]);
+        // Template creates a real tagged note and selects it.
+        let before = app.store.notes.len();
+        app.panel_action("template:meeting");
+        assert_eq!(app.store.notes.len(), before + 1);
+        let created = app.store.note(app.selected.unwrap()).unwrap();
+        assert!(created.title.starts_with("Meeting "));
+        assert!(created.tags.contains(&"meeting".to_string()));
+        assert_eq!(app.panel, None);
+        // Move it to a notebook, then Unfiled.
+        let work = app
+            .store
+            .notebooks
+            .iter()
+            .find(|nb| nb.name == "Work")
+            .unwrap()
+            .id;
+        let created_id = created.id;
+        app.panel_action(&format!("move:{work}"));
+        assert_eq!(app.store.note(created_id).unwrap().notebook_id, Some(work));
+        app.panel_action("move:unfiled");
+        assert_eq!(app.store.note(created_id).unwrap().notebook_id, None);
+        // Tag rename through the typing flow.
+        app.panel_action("tag-rename:meeting");
+        assert_eq!(app.focus, Focus::TagRename);
+        app.tag_input = "standup".into();
+        app.confirm_field();
+        assert!(app
+            .store
+            .note(created_id)
+            .unwrap()
+            .tags
+            .contains(&"standup".to_string()));
+        assert_eq!(app.panel, Some(Panel::Organize));
+        // Tag delete needs the confirming second click.
+        app.panel_action("tag-delete:standup");
+        assert!(app
+            .store
+            .note(created_id)
+            .unwrap()
+            .tags
+            .contains(&"standup".to_string()));
+        app.panel_action("tag-delete:standup");
+        assert!(!app
+            .store
+            .note(created_id)
+            .unwrap()
+            .tags
+            .contains(&"standup".to_string()));
+        // Notebook delete unfiles, two-click.
+        app.view = View::Notebook(work);
+        let work_notes = app.store.notebook_note_count(work);
+        assert!(work_notes > 0);
+        app.panel_action(&format!("notebook-delete:{work}"));
+        assert!(app.store.notebook(work).is_some(), "first click only arms");
+        app.panel_action(&format!("notebook-delete:{work}"));
+        assert!(app.store.notebook(work).is_none());
+        assert_eq!(app.view, View::All);
+    }
+
+    #[test]
+    fn organize_panel_controls_publish_in_a11y_tree() {
+        let mut app = demo_app();
+        app.panel = Some(Panel::Organize);
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1440, 900);
+        draw(&mut app, &text, &mut fb, 1440.0, 900.0, 1.0);
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Notes", Rect::new(0.0, 0.0, 1440.0, 900.0));
+        assert!(
+            issues.iter().all(|i| i.severity != ui::Severity::Error),
+            "{issues:?}"
+        );
+        let node = node.expect("audited tree");
+        for id in [
+            "panel:organize",
+            "sort:title",
+            "template:meeting",
+            "move:unfiled",
+        ] {
+            let found = node
+                .find_by_action_id(id)
+                .unwrap_or_else(|| panic!("{id} in tree"));
+            assert!(!found.name.is_empty(), "{id} has an accessible name");
+        }
+        assert!(node
+            .find_by_action_id("sort:updated")
+            .unwrap()
+            .name
+            .contains("active"));
     }
 }

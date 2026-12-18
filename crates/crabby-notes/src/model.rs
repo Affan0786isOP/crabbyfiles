@@ -133,10 +133,13 @@ pub const MAX_REVISIONS_PER_NOTE: usize = 50;
 pub const REVISION_COALESCE_SECONDS: i64 = 120;
 
 /// A point-in-time copy of a note's content (title, body, notebook,
-/// tags), taken before an edit session or explicitly via
-/// [`Store::snapshot_revision`]. Pin/archive/trash state and
-/// attachments are lifecycle/metadata, not content, and are not
-/// versioned.
+/// tags and attachment records), taken before an edit session or
+/// explicitly via [`Store::snapshot_revision`]. Pin/archive/trash
+/// state is lifecycle, not content, and is not versioned.
+/// Attachment records keep their original ids inside a revision:
+/// the id names the file record, so restoring brings back the
+/// exact records that were snapshotted (files themselves live
+/// beside the store and are never copied by a snapshot).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteRevision {
     pub id: Id,
@@ -145,6 +148,8 @@ pub struct NoteRevision {
     pub body: String,
     pub notebook_id: Option<Id>,
     pub tags: Vec<String>,
+    /// Attachment metadata as it was at snapshot time.
+    pub attachments: Vec<Attachment>,
     pub saved_at: i64,
     /// User-given name ("Before the rewrite"); labelled revisions
     /// are the ones worth finding again in a long history.
@@ -172,6 +177,8 @@ impl NoteRevision {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RevisionDiff {
     pub title_changed: bool,
+    /// Attachment records differ (added, removed or replaced).
+    pub attachments_changed: bool,
     /// Lines present in the newer body but not the older, in order.
     pub added: Vec<String>,
     /// Lines present in the older body but not the newer, in order.
@@ -181,11 +188,22 @@ pub struct RevisionDiff {
 
 impl RevisionDiff {
     pub fn is_empty(&self) -> bool {
-        !self.title_changed && self.added.is_empty() && self.removed.is_empty()
+        !self.title_changed
+            && !self.attachments_changed
+            && self.added.is_empty()
+            && self.removed.is_empty()
     }
     /// `+3 -1 lines` style one-liner for a history list.
     pub fn summary(&self) -> String {
-        format!("+{} -{} lines", self.added.len(), self.removed.len())
+        if self.attachments_changed {
+            format!(
+                "+{} -{} lines, attachments changed",
+                self.added.len(),
+                self.removed.len()
+            )
+        } else {
+            format!("+{} -{} lines", self.added.len(), self.removed.len())
+        }
     }
 }
 
@@ -214,6 +232,7 @@ pub fn diff_bodies(old: &str, new: &str) -> RevisionDiff {
     let new_mid = &new_lines[prefix..new_lines.len() - suffix];
     let mut diff = RevisionDiff {
         title_changed: false,
+        attachments_changed: false,
         added: Vec::new(),
         removed: Vec::new(),
         unchanged: prefix + suffix,
@@ -309,6 +328,160 @@ impl View {
             View::Tag(tag) => note.tags.iter().any(|t| t == tag),
         }
     }
+}
+
+/// List ordering for a view. Pinned notes stay first in every
+/// order (that is what pinning means); the order decides the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortOrder {
+    #[default]
+    UpdatedDesc,
+    CreatedDesc,
+    TitleAsc,
+    WordsDesc,
+}
+
+impl SortOrder {
+    pub fn all() -> [SortOrder; 4] {
+        [
+            SortOrder::UpdatedDesc,
+            SortOrder::CreatedDesc,
+            SortOrder::TitleAsc,
+            SortOrder::WordsDesc,
+        ]
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            SortOrder::UpdatedDesc => "updated",
+            SortOrder::CreatedDesc => "created",
+            SortOrder::TitleAsc => "title",
+            SortOrder::WordsDesc => "words",
+        }
+    }
+    pub fn parse(s: &str) -> Option<SortOrder> {
+        SortOrder::all()
+            .into_iter()
+            .find(|o| o.id() == s.trim().to_ascii_lowercase())
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            SortOrder::UpdatedDesc => "Recently edited",
+            SortOrder::CreatedDesc => "Recently created",
+            SortOrder::TitleAsc => "Title A-Z",
+            SortOrder::WordsDesc => "Longest first",
+        }
+    }
+    pub fn next(self) -> SortOrder {
+        let all = SortOrder::all();
+        let i = all.iter().position(|o| *o == self).unwrap_or(0);
+        all[(i + 1) % all.len()]
+    }
+}
+
+/// Built-in note templates. Bodies are plain markdown with a
+/// `{date}` placeholder the caller fills with its date label;
+/// templates create ordinary notes (no template lock-in, tags
+/// are ordinary tags the user can remove).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteTemplate {
+    Meeting,
+    DailyJournal,
+    Project,
+    Reading,
+}
+
+impl NoteTemplate {
+    pub fn all() -> [NoteTemplate; 4] {
+        [
+            NoteTemplate::Meeting,
+            NoteTemplate::DailyJournal,
+            NoteTemplate::Project,
+            NoteTemplate::Reading,
+        ]
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            NoteTemplate::Meeting => "meeting",
+            NoteTemplate::DailyJournal => "daily-journal",
+            NoteTemplate::Project => "project",
+            NoteTemplate::Reading => "reading",
+        }
+    }
+    pub fn parse(s: &str) -> Option<NoteTemplate> {
+        NoteTemplate::all()
+            .into_iter()
+            .find(|t| t.id() == s.trim().to_ascii_lowercase())
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            NoteTemplate::Meeting => "Meeting notes",
+            NoteTemplate::DailyJournal => "Daily journal",
+            NoteTemplate::Project => "Project plan",
+            NoteTemplate::Reading => "Reading notes",
+        }
+    }
+    pub fn tag(self) -> &'static str {
+        match self {
+            NoteTemplate::Meeting => "meeting",
+            NoteTemplate::DailyJournal => "journal",
+            NoteTemplate::Project => "project",
+            NoteTemplate::Reading => "reading",
+        }
+    }
+    fn title_and_body(self, date_label: &str) -> (String, String) {
+        let d = if date_label.trim().is_empty() {
+            "today"
+        } else {
+            date_label.trim()
+        };
+        match self {
+            NoteTemplate::Meeting => (
+                format!("Meeting {d}"),
+                format!("# Meeting {d}\n\nAttendees:\n\n## Agenda\n\n- \n\n## Decisions\n\n- \n\n## Action items\n\n- [ ] \n"),
+            ),
+            NoteTemplate::DailyJournal => (
+                format!("Journal {d}"),
+                format!("# Journal {d}\n\n## Today\n\n- [ ] \n\n## Notes\n\n\n## Tomorrow\n\n- [ ] \n"),
+            ),
+            NoteTemplate::Project => (
+                "Project plan".into(),
+                format!("# Project plan\n\nStarted {d}.\n\n## Goal\n\n\n## Milestones\n\n- [ ] \n- [ ] \n\n## Risks\n\n- \n\n## Links\n\n- \n"),
+            ),
+            NoteTemplate::Reading => (
+                "Reading notes".into(),
+                format!("# Reading notes\n\nSource:\nRead {d}.\n\n## Summary\n\n\n## Quotes\n\n> \n\n## Follow-ups\n\n- [ ] \n"),
+            ),
+        }
+    }
+}
+
+/// Outcome of a store-wide tag rename/delete.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TagChangeReport {
+    /// Notes whose tag list changed.
+    pub notes_changed: usize,
+    /// Notes that already carried the new tag (rename merged).
+    pub merged: usize,
+}
+
+/// Aggregate library counts for the Library panel / agent health.
+/// Word and checklist totals count live+archived notes (trash is
+/// excluded: it is on its way out, not part of the library).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LibraryStats {
+    pub live: usize,
+    pub pinned: usize,
+    pub archived: usize,
+    pub trashed: usize,
+    pub unfiled: usize,
+    pub notebooks: usize,
+    pub tags: usize,
+    pub words: usize,
+    pub checklist_done: usize,
+    pub checklist_total: usize,
+    pub attachments: usize,
+    pub attachment_bytes: u64,
+    pub revisions: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -472,6 +645,7 @@ impl Store {
                 && latest.body == note.body
                 && latest.notebook_id == note.notebook_id
                 && latest.tags == note.tags
+                && latest.attachments == note.attachments
             {
                 return None;
             }
@@ -484,6 +658,7 @@ impl Store {
             body: note.body,
             notebook_id: note.notebook_id,
             tags: note.tags,
+            attachments: note.attachments,
             saved_at: now,
             label: None,
             pinned: false,
@@ -556,6 +731,7 @@ impl Store {
         note.title = revision.title;
         note.body = revision.body;
         note.tags = revision.tags;
+        note.attachments = revision.attachments;
         note.notebook_id = notebook_id;
         note.updated_at = now;
         true
@@ -571,6 +747,7 @@ impl Store {
         }
         let mut diff = diff_bodies(&revision.body, &note.body);
         diff.title_changed = revision.title != note.title;
+        diff.attachments_changed = revision.attachments != note.attachments;
         Some(diff)
     }
 
@@ -632,6 +809,17 @@ impl Store {
         let new_id = self.create_note(&title, &revision.body, revision.notebook_id, now);
         if let Some(note) = self.note_mut(new_id) {
             note.tags = revision.tags.clone();
+            // Fresh attachment ids: the restored copy must never
+            // share an attachment identity with the source note.
+            note.attachments = revision.attachments.clone();
+        }
+        let fresh: Vec<Id> = (0..revision.attachments.len())
+            .map(|_| self.alloc_id())
+            .collect();
+        if let Some(note) = self.note_mut(new_id) {
+            for (att, id) in note.attachments.iter_mut().zip(fresh) {
+                att.id = id;
+            }
         }
         Some(new_id)
     }
@@ -844,15 +1032,146 @@ impl Store {
         }
     }
 
+    /// Rename a tag on every note that carries it (live, archived
+    /// and trashed alike, so a restore cannot resurrect the old
+    /// spelling). Revision history is *not* rewritten: restoring
+    /// an old revision brings back the tag as it was then.
+    /// Renaming onto an existing tag merges (no duplicates).
+    pub fn rename_tag(&mut self, old: &str, new: &str, now: i64) -> TagChangeReport {
+        let old = normalize_tag(old);
+        let new = normalize_tag(new);
+        let mut report = TagChangeReport::default();
+        if old.is_empty() || new.is_empty() || old == new {
+            return report;
+        }
+        for note in &mut self.notes {
+            if !note.tags.contains(&old) {
+                continue;
+            }
+            if note.tags.contains(&new) {
+                report.merged += 1;
+            }
+            note.tags.retain(|t| t != &old);
+            if !note.tags.contains(&new) {
+                note.tags.push(new.clone());
+                note.tags.sort();
+            }
+            note.updated_at = now;
+            report.notes_changed += 1;
+        }
+        report
+    }
+
+    /// Remove a tag from every note. Notes themselves are kept;
+    /// revision history is untouched (see [`Store::rename_tag`]).
+    pub fn delete_tag(&mut self, tag: &str, now: i64) -> TagChangeReport {
+        let tag = normalize_tag(tag);
+        let mut report = TagChangeReport::default();
+        if tag.is_empty() {
+            return report;
+        }
+        for note in &mut self.notes {
+            let before = note.tags.len();
+            note.tags.retain(|t| t != &tag);
+            if note.tags.len() != before {
+                note.updated_at = now;
+                report.notes_changed += 1;
+            }
+        }
+        report
+    }
+
+    /// Ids of notes carrying `tag` (any lifecycle state); the
+    /// agent facade uses this to build an undo for delete_tag.
+    pub fn notes_with_tag(&self, tag: &str) -> Vec<Id> {
+        let tag = normalize_tag(tag);
+        self.notes
+            .iter()
+            .filter(|n| n.tags.contains(&tag))
+            .map(|n| n.id)
+            .collect()
+    }
+
+    /// Create a note from a built-in template in `notebook_id`
+    /// (invalid notebook ids file as Unfiled, like create_note).
+    pub fn create_from_template(
+        &mut self,
+        template: NoteTemplate,
+        notebook_id: Option<Id>,
+        date_label: &str,
+        now: i64,
+    ) -> Id {
+        let (title, body) = template.title_and_body(date_label);
+        let id = self.create_note(&title, &body, notebook_id, now);
+        self.add_tag(id, template.tag(), now);
+        id
+    }
+
+    pub fn stats(&self) -> LibraryStats {
+        let mut stats = LibraryStats {
+            notebooks: self.notebooks.len(),
+            tags: self.tag_counts().len(),
+            revisions: self.revisions.len(),
+            ..LibraryStats::default()
+        };
+        for note in &self.notes {
+            if note.trashed {
+                stats.trashed += 1;
+                continue;
+            }
+            if note.archived {
+                stats.archived += 1;
+            } else {
+                stats.live += 1;
+                if note.pinned {
+                    stats.pinned += 1;
+                }
+                if note.notebook_id.is_none() {
+                    stats.unfiled += 1;
+                }
+            }
+            stats.words += note.word_count();
+            let (done, total) = note.checklist_progress();
+            stats.checklist_done += done;
+            stats.checklist_total += total;
+            stats.attachments += note.attachments.len();
+            stats.attachment_bytes = stats
+                .attachment_bytes
+                .saturating_add(note.attachments.iter().map(|a| a.size_bytes).sum::<u64>());
+        }
+        stats
+    }
+
     /// Notes for a view, pinned first, then most recently updated
     /// (title breaks ties so ordering is stable).
     pub fn list(&self, view: &View) -> Vec<&Note> {
+        self.list_sorted(view, SortOrder::UpdatedDesc)
+    }
+
+    /// Notes for a view in `order` (pinned first in every order;
+    /// title/id break ties so ordering is always stable).
+    pub fn list_sorted(&self, view: &View, order: SortOrder) -> Vec<&Note> {
         let mut out: Vec<&Note> = self.notes.iter().filter(|n| view.includes(n)).collect();
+        // Word counts are computed once, not per comparison.
+        let words: std::collections::HashMap<Id, usize> = if order == SortOrder::WordsDesc {
+            out.iter().map(|n| (n.id, n.word_count())).collect()
+        } else {
+            Default::default()
+        };
         out.sort_by(|a, b| {
             b.pinned
                 .cmp(&a.pinned)
-                .then(b.updated_at.cmp(&a.updated_at))
+                .then(match order {
+                    SortOrder::UpdatedDesc => b.updated_at.cmp(&a.updated_at),
+                    SortOrder::CreatedDesc => b.created_at.cmp(&a.created_at),
+                    SortOrder::TitleAsc => a
+                        .display_title()
+                        .to_lowercase()
+                        .cmp(&b.display_title().to_lowercase()),
+                    SortOrder::WordsDesc => words[&b.id].cmp(&words[&a.id]),
+                })
                 .then(a.display_title().cmp(b.display_title()))
+                .then(a.id.cmp(&b.id))
         });
         out
     }
@@ -1228,5 +1547,120 @@ mod tests {
         assert_eq!(s.note(a).unwrap().body, current);
         // Wrong-note revision is rejected.
         assert!(s.restore_revision_as_new_note(restored, rev, 1).is_none());
+    }
+
+    #[test]
+    fn revision_snapshots_carry_attachment_records() {
+        let mut s = Store::new();
+        let a = s.create_note("With file", "body", None, 100);
+        let att = s
+            .add_attachment(a, "chart.png", 1234, None, "attachments/chart.png", 110)
+            .unwrap();
+        let rev = s.snapshot_labeled(a, "With chart", 120).unwrap();
+        assert_eq!(s.revision(rev).unwrap().attachments.len(), 1);
+        assert_eq!(s.revision(rev).unwrap().attachments[0].id, att);
+        // Removing the attachment is a content change: a new
+        // snapshot is minted and the diff flags attachments.
+        assert!(s.remove_attachment(a, att, 130));
+        let diff = s.diff_revision(a, rev).unwrap();
+        assert!(diff.attachments_changed);
+        assert!(!diff.is_empty());
+        assert!(diff.summary().contains("attachments changed"));
+        // Restore brings the exact record back (same id).
+        assert!(s.restore_revision(a, rev, 140));
+        assert_eq!(s.note(a).unwrap().attachments.len(), 1);
+        assert_eq!(s.note(a).unwrap().attachments[0].id, att);
+        // Restore-as-new gets fresh attachment ids.
+        let copy = s.restore_revision_as_new_note(a, rev, 150).unwrap();
+        assert_eq!(s.note(copy).unwrap().attachments.len(), 1);
+        assert_ne!(s.note(copy).unwrap().attachments[0].id, att);
+        // Identical content incl. attachments dedupes.
+        assert!(
+            s.snapshot_revision(a, 160).is_none() || {
+                // Pre-restore snapshot at 140 may differ; second call dedupes.
+                s.snapshot_revision(a, 161).is_none()
+            }
+        );
+    }
+
+    #[test]
+    fn sort_orders_keep_pinned_first_and_are_stable() {
+        let mut s = Store::new();
+        let a = s.create_note("banana", "one two three four", None, 100);
+        let b = s.create_note("Apple", "one", None, 300);
+        let c = s.create_note("cherry", "one two", None, 200);
+        s.set_body(a, "one two three four", 400);
+        fn ids(s: &Store, o: SortOrder) -> Vec<Id> {
+            s.list_sorted(&View::All, o).iter().map(|n| n.id).collect()
+        }
+        assert_eq!(ids(&s, SortOrder::UpdatedDesc), vec![a, b, c]);
+        assert_eq!(ids(&s, SortOrder::CreatedDesc), vec![b, c, a]);
+        assert_eq!(ids(&s, SortOrder::TitleAsc), vec![b, a, c]);
+        assert_eq!(ids(&s, SortOrder::WordsDesc), vec![a, c, b]);
+        s.set_pinned(c, true);
+        for order in SortOrder::all() {
+            assert_eq!(ids(&s, order)[0], c, "pinned first in {order:?}");
+            assert_eq!(SortOrder::parse(order.id()), Some(order));
+        }
+        assert_eq!(SortOrder::UpdatedDesc.next(), SortOrder::CreatedDesc);
+        assert_eq!(SortOrder::WordsDesc.next(), SortOrder::UpdatedDesc);
+        assert_eq!(s.list(&View::All)[0].id, c, "default list is UpdatedDesc");
+    }
+
+    #[test]
+    fn tag_rename_merges_and_delete_is_store_wide() {
+        let mut s = Store::new();
+        let a = s.create_note("A", "", None, 100);
+        let b = s.create_note("B", "", None, 100);
+        let c = s.create_note("C", "", None, 100);
+        s.add_tag(a, "wip", 100);
+        s.add_tag(b, "wip", 100);
+        s.add_tag(b, "done", 100);
+        s.add_tag(c, "wip", 100);
+        s.trash(c, 110);
+        let report = s.rename_tag("#WIP", "done", 200);
+        assert_eq!(report.notes_changed, 3, "trashed notes rename too");
+        assert_eq!(report.merged, 1);
+        assert_eq!(s.note(b).unwrap().tags, vec!["done".to_string()]);
+        assert_eq!(s.notes_with_tag("done").len(), 3);
+        // No-op renames change nothing.
+        assert_eq!(s.rename_tag("done", "done", 300).notes_changed, 0);
+        assert_eq!(s.rename_tag("", "x", 300).notes_changed, 0);
+        assert_eq!(s.delete_tag("done", 400).notes_changed, 3);
+        assert!(s.tag_counts().is_empty());
+        assert_eq!(s.delete_tag("done", 500).notes_changed, 0);
+    }
+
+    #[test]
+    fn templates_and_stats() {
+        let mut s = Store::new();
+        let nb = s.create_notebook("Work", 1);
+        for template in NoteTemplate::all() {
+            assert_eq!(NoteTemplate::parse(template.id()), Some(template));
+            let id = s.create_from_template(template, Some(nb), "2026-12-17", 100);
+            let note = s.note(id).unwrap();
+            assert_eq!(note.notebook_id, Some(nb));
+            assert!(note.tags.contains(&template.tag().to_string()));
+            assert!(
+                note.body.contains("2026-12-17"),
+                "{template:?} body dates itself"
+            );
+            assert!(
+                note.checklist_progress().1 > 0,
+                "{template:?} has a checklist"
+            );
+        }
+        let loose = s.create_note("Loose", "hello world", None, 100);
+        s.set_pinned(loose, true);
+        let gone = s.create_note("Gone", "trash words here", None, 100);
+        s.trash(gone, 110);
+        let stats = s.stats();
+        assert_eq!(stats.live, 5);
+        assert_eq!(stats.pinned, 1);
+        assert_eq!(stats.trashed, 1);
+        assert_eq!(stats.unfiled, 1);
+        assert_eq!(stats.notebooks, 1);
+        assert!(stats.words > 0);
+        assert!(stats.checklist_total >= 4);
     }
 }

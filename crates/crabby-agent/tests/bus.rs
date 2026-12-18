@@ -294,7 +294,7 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 426-action catalog stays host-side (registry.descriptors;
+    // 435-action catalog stays host-side (426 + 9 Notes Leap-2 organize verbs) (registry.descriptors;
     // +4 PDF Leap-2 verbs properties/list_links/follow_link/
     // goto_label (add_highlight was already counted as an extra),
     // 319 + 4 Text Editor whole-app verbs replace_all_regex/
@@ -312,8 +312,8 @@ fn suite_actions_and_registry_listing() {
     // +4 Backup Leap-1 verbs health/compare/gc_plan/retention_plan), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 426);
-    assert!(list.len() < 426);
+    assert_eq!(reg.descriptors().len(), 435);
+    assert!(list.len() < 435);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -337,7 +337,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (426): auth/login/lock control verbs
+    // Host-side catalog (435): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {
