@@ -340,3 +340,17 @@ and a join planner (safest, then video-first; display labels
 never leak the raw URI). Honest limits: library model only -
 no GUI join button, subscription fetcher or image loading;
 CSS colour table is a subset; LAST-MODIFIED kept as written.
+
+## PARTICIPANT components (2026-12-18)
+
+`src/participant.rs`: bounded RFC 9073 `PARTICIPANT` parse/write
+(UID required, PARTICIPANT-TYPE incl. unknown types preserved,
+CALENDAR-ADDRESS/EMAIL/NAME/DESCRIPTION/LOCATION/GEO/COLOR/
+IMAGE/CONTACT/URL/STATUS/timestamps/SEQUENCE, unknown properties
+verbatim, escaped + 75-octet-folded output) and a roster planner
+reconciling participants with classic `ATTENDEE` addresses into
+one de-duplicated list (matched / participant-only / attendee-only,
+duplicate UID/address warnings, contacts/sponsors marked as not
+expecting RSVP, display labels never leak raw calendar-address
+URIs). Honest limits: library/planner only, no GUI roster or
+invitation sending, no CalDAV server proof for RFC 9073.

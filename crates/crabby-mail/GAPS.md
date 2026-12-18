@@ -67,6 +67,11 @@ Known gaps / not proven:
   (discovery/reports/three-way planner/state) in
   `src/carddav.rs`, but no transport/auth/GUI surface or
   real-server proof yet.
+- DSN/MDN (2026-12-18): RFC 3464 delivery-status + RFC 3798
+  disposition parsing and a safe follow-up planner in
+  `src/dsn.rs` (delayed is never final, permanent failures are
+  never auto-resent, unmatched recipients flagged); no GUI
+  bounce/receipt surface or real-server DSN corpus proof yet.
 - Not yet released as a standalone download; .eml/mbox
   associations proposed only, nothing registered with any OS.
 

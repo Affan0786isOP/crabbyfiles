@@ -69,3 +69,5 @@ with the Crabby UI engine.
   and a safest/video-first join planner whose labels never
   leak the raw URI. No GUI join button, fetcher or image
   loading yet.
+
+PARTICIPANT: `crates/crabby-calendar/src/participant.rs` parses/writes RFC 9073 PARTICIPANT components (unknown types/properties preserved) and plans a de-duplicated roster against ATTENDEE lines. Library/planner only; GUI roster and CalDAV server proof owed.

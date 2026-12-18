@@ -111,6 +111,13 @@ pub use sieve::{
     VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
+pub mod dsn;
+pub use dsn::{
+    parse_delivery_status, parse_disposition_notification, plan_dsn_follow_up, DeliveryStatus,
+    DispositionKind, DispositionNotification, DsnAction, DsnError, DsnPlan, DsnRecipient,
+    DsnResult, EnhancedStatus, FollowUp as DsnFollowUp, RecipientPlan, StatusClass, MAX_DSN_BYTES,
+    MAX_DSN_FIELD_BYTES, MAX_DSN_RECIPIENTS,
+};
 pub mod carddav;
 pub use carddav::{
     addressbook_home_request, apply_remote_cards, card_content_hash, collection_list_request,

@@ -32,12 +32,17 @@ pub use availability::{
 pub mod caldav;
 pub mod calendar_meta;
 pub use calendar_meta::{
-    normalize_color, normalize_source, parse_calendar_meta, parse_document_meta,
-    plan_subscription, uri_host, write_calendar_meta, write_conference, CalendarImage,
-    CalendarMeta, Conference, ConferenceFeature, ConferenceSafety, DocumentMeta,
-    EventConferences, ImageDisplay, ImagePlan, MetaError, MetaResult, SubscriptionPlan,
-    MAX_CONFERENCES_PER_EVENT, MAX_INLINE_IMAGE_BYTES, MAX_META_BYTES, MAX_REFRESH_SECS,
-    MIN_REFRESH_SECS,
+    normalize_color, normalize_source, parse_calendar_meta, parse_document_meta, plan_subscription,
+    uri_host, write_calendar_meta, write_conference, CalendarImage, CalendarMeta, Conference,
+    ConferenceFeature, ConferenceSafety, DocumentMeta, EventConferences, ImageDisplay, ImagePlan,
+    MetaError, MetaResult, SubscriptionPlan, MAX_CONFERENCES_PER_EVENT, MAX_INLINE_IMAGE_BYTES,
+    MAX_META_BYTES, MAX_REFRESH_SECS, MIN_REFRESH_SECS,
+};
+pub mod participant;
+pub use participant::{
+    normalize_address, parse_participants, plan_roster, write_participant, Participant,
+    ParticipantError, ParticipantResult, ParticipantType, RosterEntry, RosterEntryKind, RosterPlan,
+    MAX_PARTICIPANTS_PER_EVENT, MAX_PARTICIPANT_BYTES, MAX_PARTICIPANT_FIELD_BYTES,
 };
 pub mod caldav_sync;
 pub mod conflict_planner;

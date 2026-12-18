@@ -438,3 +438,20 @@ book with duplicate-e-mail refusal preserved. Honest limits:
 no network transport/auth/GUI surface, no real-server proof,
 FNV-1a hash is change detection only, group-card semantics
 not modelled.
+
+## Delivery / disposition notifications (2026-12-18)
+
+`src/dsn.rs`: bounded RFC 3464 `message/delivery-status` parsing
+(reporting MTA, per-recipient Final/Original-Recipient, Action,
+RFC 3463 enhanced status with human labels, Diagnostic-Code,
+Remote-MTA, retry dates) and RFC 3798 MDN read-receipt parsing
+(action/sending mode, displayed/deleted/etc. plus modifiers).
+`plan_dsn_follow_up` reconciles a DSN against the addresses
+actually sent to: delivered needs nothing, delayed waits (never
+read as final failure), dead-address permanent failures suggest
+fix/remove, other permanent failures need review, and recipients
+outside the sent set are flagged unmatched (possible forged DSN).
+Nothing auto-resends, suppresses, or deletes; a displayed MDN is
+labelled as display evidence, never proof of reading. Honest
+limits: library/planner only, no GUI bounce surface yet, no
+real-server DSN corpus proof.

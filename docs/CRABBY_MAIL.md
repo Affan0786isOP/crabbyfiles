@@ -192,3 +192,5 @@ tokens live in the OS keychain; access tokens stay in memory.
   incremental absence is not deletion, both-sides edits
   conflict). Downloaded cards apply with duplicate-e-mail
   refusal. No transport/auth/GUI or real-server proof yet.
+
+DSN/MDN: `crates/crabby-mail/src/dsn.rs` parses RFC 3464 delivery-status and RFC 3798 disposition notifications (bounded) and plans follow-ups against the sent set; permanent failures are never auto-resent and delayed notices are never final. Library/planner only; GUI surface and real-server proof owed.
