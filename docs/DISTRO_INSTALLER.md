@@ -257,7 +257,14 @@ Light/Dark/Glass for partitions and Light for every step:
 ## Gates before a real install
 
 1. Privileged helper design (polkit-style split: GUI unprivileged,
-   helper executes a signed-off plan; no shell string building).
+   helper executes a signed-off plan; no shell string building):
+   design written in `docs/DISTRO_HELPER.md` (authorisation,
+   IPC surface, helper-side plan validation + target re-probing,
+   audit log) and the file-backed-image sandbox executor landed
+   (`sandbox.rs`, `--sandbox-image`; inert layout metadata into
+   a regular file only). The helper itself is **not implemented
+   or shipped**; this gate stays open until it exists and is
+   reviewed.
 2. Real disk probing replacing demo disks: read-only probe
    landed (`probe.rs`, `--probe-disks`/`--probe-requirements`:
    /proc/mounts + /sys/block classification with boot-medium/
