@@ -37,10 +37,10 @@ use std::path::Path;
 use crabby_core::archive::{list_zip, read_zip_entry, ArchiveError, ZipEntry};
 
 use crate::sheet::{
-    cf_icon_count, format_number, AutoFilter, Cell, CellAddr, CellFormat, CfKind, CfOp, CfRule,
-    CfStyle, CfTextOp, CfThreshold, CfThresholdKind, ColourFilter, ColumnFilter, CustomCriterion,
-    DvErrorStyle, DvKind, DvRule, DynamicFilter, DynamicFilterKind, FilterOp, NumFmt, Sheet,
-    TopFilter, CF_TIME_PERIODS,
+    cf_icon_count, format_number, recalc_workbook, AutoFilter, Cell, CellAddr, CellFormat, CfKind,
+    CfOp, CfRule, CfStyle, CfTextOp, CfThreshold, CfThresholdKind, ColourFilter, ColumnFilter,
+    CustomCriterion, DvErrorStyle, DvKind, DvRule, DynamicFilter, DynamicFilterKind, FilterOp,
+    NumFmt, Sheet, TopFilter, CF_TIME_PERIODS,
 };
 use crate::slides::{Deck, Layout, Shape, ShapeKind, Slide, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{
@@ -2115,8 +2115,9 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
             )),
         }
     }
+    // Cross-sheet formulas resolve against the whole workbook.
+    recalc_workbook(&mut sheets);
     for sheet in &mut sheets {
-        sheet.recalc();
         sheet.dirty = false;
     }
     let active = active.min(sheets.len() - 1);
@@ -3993,8 +3994,9 @@ fn import_odt(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<Do
 /// Convert an ODF `table:formula` (`of:=SUM([.A1:.A3])`,
 /// `oooc:=A1+B1`) to a Crabby formula, or `None` when it uses
 /// constructs the evaluator cannot run (external references,
-/// cross-sheet refs, array constants...). Callers then keep
-/// the cached cell value and warn.
+/// array constants...). Cross-sheet refs convert to
+/// `Sheet!A1` form (Leap-23). Callers keep the cached cell
+/// value and warn on `None`.
 fn odf_formula_to_crabby(formula: &str) -> Option<String> {
     // Strip the namespace prefix: of:, oooc:, m:, com.sun.star...
     let body = match formula.split_once(":=") {
@@ -4002,7 +4004,6 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
         None => formula.strip_prefix('=')?,
     };
     let mut out = String::new();
-    let mut sheet_qualifier = false;
     let chars: Vec<char> = body.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -4080,39 +4081,121 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
             }
             '{' | '}' => return None, // array constants
             c => {
-                // A '!' outside a string literal is a sheet
-                // qualifier we did not convert; the evaluator
-                // is single-sheet, so refuse rather than
-                // miscompute. (`"!"` as text is fine.)
-                if c == '!' {
-                    sheet_qualifier = true;
-                }
                 out.push(c);
                 i += 1;
             }
         }
     }
-    if sheet_qualifier {
-        return None;
-    }
     Some(out)
 }
 
-/// `[.A1:.A3]` inner text to `A1:A3`; cross-sheet refs refuse.
+/// `[.A1:.A3]` inner text to `A1:A3`; `[$Sheet1.$A$1]` to
+/// `Sheet1!$A$1`, `['My Sheet'.A1:.B2]` to `'My Sheet'!A1:B2`,
+/// and a 3-D `[$Sheet1.A1:$Sheet3.A1]` to `Sheet1:Sheet3!A1`
+/// (Leap-23). External refs (file URLs, `$$` sheet anchors
+/// naming another document) refuse.
 fn convert_odf_ref(inner: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    for part in inner.split(':') {
-        let part = part.trim();
-        // Same-sheet refs start with '.'; `$Sheet.$A$1` and
-        // `'Sheet'.A1` name another sheet.
-        let cell = part.strip_prefix('.')?;
-        if cell.is_empty() || !cell.chars().all(|c| c.is_ascii_alphanumeric() || c == '$') {
+    // Split a range on ':' outside quoted sheet names.
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                cur.push(c);
+                loop {
+                    let c = chars.next()?;
+                    cur.push(c);
+                    if c == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            cur.push(chars.next().unwrap());
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            ':' => parts.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    if parts.len() > 2 {
+        return None;
+    }
+    let parsed: Vec<(Option<String>, String)> = parts
+        .iter()
+        .map(|part| parse_odf_ref_part(part.trim()))
+        .collect::<Option<Vec<_>>>()?;
+    let quote = |name: &str| -> String {
+        let bare = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+            && !name.chars().next().unwrap().is_ascii_digit()
+            && CellAddr::parse(name).is_none();
+        if bare {
+            name.to_string()
+        } else {
+            format!("'{}'", name.replace('\'', "''"))
+        }
+    };
+    match parsed.as_slice() {
+        [(None, cell)] => Some(cell.clone()),
+        [(Some(sheet), cell)] => Some(format!("{}!{cell}", quote(sheet))),
+        [(None, a), (None, b)] => Some(format!("{a}:{b}")),
+        [(Some(sheet), a), (None, b)] => Some(format!("{}!{a}:{b}", quote(sheet))),
+        [(Some(s1), a), (Some(s2), b)] if s1.eq_ignore_ascii_case(s2) => {
+            Some(format!("{}!{a}:{b}", quote(s1)))
+        }
+        // Different sheets on the two ends: a 3-D range only
+        // when the rectangle matches; otherwise refuse rather
+        // than approximate.
+        [(Some(s1), a), (Some(s2), b)] if a == b => {
+            Some(format!("{}:{}!{a}", quote(s1), quote(s2)))
+        }
+        _ => None,
+    }
+}
+
+/// One ODF reference part: `.A1`, `$Sheet1.$A$1`,
+/// `'My Sheet'.A1`, `Sheet1.A1` -> (sheet, cell).
+fn parse_odf_ref_part(part: &str) -> Option<(Option<String>, String)> {
+    if part.contains("://") || part.starts_with("$$") {
+        return None; // external document reference
+    }
+    let (sheet, cell): (Option<String>, String) = if let Some(rest) = part.strip_prefix('.') {
+        (None, rest.to_string())
+    } else if let Some(rest) = part.strip_prefix('\'') {
+        // 'My Sheet'.A1 with '' escape
+        let mut name = String::new();
+        let mut chars = rest.chars().peekable();
+        loop {
+            match chars.next()? {
+                '\'' if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    name.push('\'');
+                }
+                '\'' => break,
+                c => name.push(c),
+            }
+        }
+        let rest: String = chars.collect();
+        let cell = rest.strip_prefix('.')?.to_string();
+        (Some(name), cell)
+    } else {
+        let (sheet, cell) = part.rsplit_once('.')?;
+        let sheet = sheet.strip_prefix('$').unwrap_or(sheet);
+        if sheet.is_empty() {
             return None;
         }
-        CellAddr::parse(cell)?;
-        parts.push(cell.to_string());
+        (Some(sheet.to_string()), cell.to_string())
+    };
+    if cell.is_empty() || !cell.chars().all(|c| c.is_ascii_alphanumeric() || c == '$') {
+        return None;
     }
-    Some(parts.join(":"))
+    CellAddr::parse(&cell)?;
+    Some((sheet, cell))
 }
 
 /// Map an ODF error display (`Err:502`, `#DIV/0!`) to a Crabby
@@ -4620,6 +4703,10 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
             message: "spreadsheet declares no tables".into(),
         });
     }
+    recalc_workbook(&mut sheets);
+    for sheet in &mut sheets {
+        sheet.dirty = false;
+    }
     Ok(sheets)
 }
 
@@ -4698,7 +4785,7 @@ fn ods_cell_input(
             }
             _ => {
                 w.push(
-                    "formulas using external/cross-sheet references imported as \
+                    "formulas using external or unsupported references imported as \
                      their cached values",
                 );
             }
@@ -5320,6 +5407,23 @@ mod tests {
             Some("CONCAT(\"COM.MICROSOFT.MAXIFS(\")")
         );
         assert_eq!(normalize_xlsx_formula("[Book1]Sheet1!A1"), None);
+        // Leap-23 cross-sheet refs pass through / convert.
+        assert_eq!(
+            normalize_xlsx_formula("SUM(Data!A1:A3)+'My Sheet'!B2").as_deref(),
+            Some("SUM(Data!A1:A3)+'My Sheet'!B2")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=SUM([$Data.$A$1:$Data.$A$3])").as_deref(),
+            Some("SUM(Data!$A$1:$A$3)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=['My Sheet'.A1]+[.B1]").as_deref(),
+            Some("'My Sheet'!A1+B1")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=SUM([$Jan.A1:$Feb.A1])").as_deref(),
+            Some("SUM(Jan:Feb!A1)")
+        );
         assert_eq!(
             normalize_xlsx_formula("_xlfn.XLOOKUP(A1,B1:B3,C1:C3)+_xlfn.SORT(A1:A3)"),
             None
@@ -5730,16 +5834,16 @@ mod tests {
             s.value(CellAddr::parse("B8").unwrap()),
             CellValue::Bool(true)
         );
-        // Cross-sheet formula keeps its cached value, with a warning.
+        // Leap-23: cross-sheet formula imports as a formula;
+        // the absent 'Other' sheet makes it an honest #REF!
+        // (adding a sheet named Other resolves it), rather
+        // than silently freezing the cached 9.
+        assert_eq!(s.input(CellAddr::parse("C8").unwrap()), "=Other!A1");
         assert_eq!(
             s.value(CellAddr::parse("C8").unwrap()),
-            CellValue::Number(9.0)
+            CellValue::Error("#REF!".into())
         );
-        assert!(
-            report.warnings.iter().any(|w| w.contains("cached")),
-            "{:?}",
-            report.warnings
-        );
+        let _ = &report;
     }
 
     #[test]

@@ -248,6 +248,12 @@ pub use retention::{
     MAX_POLICY_TEXT_BYTES, MAX_RETENTION_SNAPSHOTS,
 };
 pub mod service;
+pub mod signing;
+pub use signing::{
+    key_id as signing_key_id, load_public_key, load_signing_seed, parse_hex_32, sign_all_manifests,
+    sign_manifest, signature_path, verify_job_signatures, verify_manifest_signature,
+    ManifestSignature, SignatureReport, SignatureVerdict, MAX_TRUSTED_KEYS, SIGNATURE_NAME,
+};
 pub mod shared_store;
 pub mod timeline;
 pub mod verify_plan;
@@ -5561,6 +5567,24 @@ pub struct Args {
     /// `--orchestration-plan <jobs-file>`: print the wave plan
     /// for the jobs due now and exit; runs nothing.
     pub orchestration_plan: Option<String>,
+    /// `--sign-manifest <job-id>:<snapshot-id>` with
+    /// `--signing-key-file <seed-file>`: write the Ed25519
+    /// manifest.sig sidecar for one snapshot (Leap-23).
+    pub sign_manifest: Option<String>,
+    /// `--sign-all-manifests <job-id>` with
+    /// `--signing-key-file`: sign every snapshot of the job.
+    pub sign_all_manifests: Option<String>,
+    /// `--signing-key-file <path>`: 64-hex-char Ed25519 seed.
+    pub signing_key_file: Option<String>,
+    /// `--verify-signatures <job-id>`: verify manifest.sig
+    /// sidecars + parent chain; exit 1 on invalid/untrusted/
+    /// chain break (and on unsigned with --require-signed).
+    pub verify_signatures: Option<String>,
+    /// `--trusted-key <64-hex>` (repeatable) /
+    /// `--trusted-key-file <path>` (repeatable).
+    pub trusted_keys: Vec<String>,
+    pub trusted_key_files: Vec<String>,
+    pub require_signed: bool,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5775,6 +5799,37 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 }
                 a.restore_policy = Some(v);
             }
+            "--sign-manifest" => {
+                a.sign_manifest = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--sign-manifest needs <job-id>:<snapshot-id>".into())
+                })?);
+            }
+            "--sign-all-manifests" => {
+                a.sign_all_manifests = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--sign-all-manifests needs a job id".into())
+                })?);
+            }
+            "--signing-key-file" => {
+                a.signing_key_file = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--signing-key-file needs a seed file path".into())
+                })?);
+            }
+            "--verify-signatures" => {
+                a.verify_signatures = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--verify-signatures needs a job id".into())
+                })?);
+            }
+            "--trusted-key" => {
+                a.trusted_keys.push(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--trusted-key needs 64 hex characters".into())
+                })?);
+            }
+            "--trusted-key-file" => {
+                a.trusted_key_files.push(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--trusted-key-file needs a path".into())
+                })?);
+            }
+            "--require-signed" => a.require_signed = true,
             "--repair-plan" => {
                 a.repair_plan = Some(it.next().ok_or_else(|| {
                     BackupError::Invalid("--repair-plan needs <job-id>:<snapshot-id>".into())
@@ -6192,6 +6247,19 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    disk) plus a confirmation token
   --delete-job <id>:<token>
                    Delete exactly the job the plan token covers
+  --sign-manifest <job-id>:<snapshot-id> --signing-key-file <seed>
+  --sign-all-manifests <job-id> --signing-key-file <seed>
+                   Write Ed25519 manifest.sig sidecars (seed file:
+                   64 hex chars; keep it owner-only and outside
+                   the backup destination). Signing is explicit;
+                   backups do not auto-sign yet
+  --verify-signatures <job-id> [--trusted-key <64-hex>...]
+                   [--trusted-key-file <path>...] [--require-signed]
+                   Verify manifest signatures + parent digest
+                   chain. Exit 1 on invalid, untrusted, or chain
+                   break (unsigned too with --require-signed).
+                   With no trusted key a valid signature is
+                   reported untrusted, never trusted
   --verify-job <id>
                    Re-hash the job's latest snapshot; exit 1
                    when missing or unhealthy
