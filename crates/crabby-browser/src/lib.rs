@@ -92,6 +92,7 @@
 //! history behind its own grant).
 
 pub mod agent;
+pub mod anim_clock;
 pub mod autofill;
 pub mod css_anim;
 pub mod download_queue;
@@ -134,6 +135,10 @@ pub use agent::{
     ServiceWorkerView, SiteDataCleanupView, SiteDataUsageView, SiteDataWriteView,
     SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
 };
+pub use anim_clock::{
+    AnimEvent, AnimEventKind, AnimationRuntime, FRAME_MS as ANIM_FRAME_MS, MAX_ACTIVE_ANIMATIONS,
+    MAX_ACTIVE_TRANSITIONS, MAX_SNAPSHOT_ELEMENTS,
+};
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
     FieldKind, FillDecision, PlannedFill,
@@ -167,7 +172,7 @@ pub use engine::{
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
     fetch_binary_from, fetch_download, fetch_from, fetch_request, fetch_subresource,
     fetch_subresource_from, fetch_worker_script, host_address_space, image_url_for,
-    is_blocked_link, layout_document, layout_document_viewport,
+    is_blocked_link, layout_document, layout_document_animated, layout_document_viewport,
     layout_document_viewport_with_scroll, layout_document_with_state, open_net_state, parse_css,
     parse_html, parse_media_query_list, parse_tracks, pick_srcset, propagate_root_overflow,
     redirect_refusal, resolve_url, scrollbar_offset_for_thumb, scrollbar_thumb,
@@ -196,8 +201,9 @@ pub use import_export::{
     MAX_JSON_DEPTH, MAX_JSON_NODES,
 };
 pub use js::{
-    dispatch_page_event, run_document_scripts, run_document_scripts_with_runtime,
-    sw_drop_all_worker_realms, DispatchOutcome, PageRuntime, ScriptReport,
+    dispatch_page_event, dispatch_page_event_detailed, run_document_scripts,
+    run_document_scripts_with_runtime, sw_drop_all_worker_realms, DispatchOutcome,
+    EventDetailValue, PageRuntime, ScriptReport,
 };
 pub use library::{
     clean_display_text, clean_sha256, clean_validator, filename_from_url, history_day_label,

@@ -4671,7 +4671,8 @@ pub struct ComputedStyle {
     pub custom_properties: Vec<(String, Option<String>)>,
     /// Parsed `animation` specs (not inherited; empty = the
     /// initial `none`). Model + sampler in `crate::css_anim`;
-    /// the paint-loop clock that would drive them is owed.
+    /// the paint-loop clock driving them is
+    /// `crate::anim_clock` (Leap-21).
     pub animations: Vec<crate::css_anim::AnimationSpec>,
     /// Parsed `transition` specs (not inherited).
     pub transitions: Vec<crate::css_anim::TransitionSpec>,
@@ -6958,6 +6959,387 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
     style
 }
 
+// ------------------------------------------------------------------
+// Leap-21 animation clock hooks. `crate::anim_clock` owns the
+// retained runtime; these three functions are its only view
+// into cascade/layout internals: a computed-style walk for
+// tick reconciliation, the animatable value set snapshots
+// diff, and sampled-value application over a base style.
+
+/// Walk every rendered element's base computed style in
+/// document order: (child-index path, element, style, parent
+/// style). `display: none` subtrees are skipped whole -- no
+/// box, no animation, matching browsers -- so an element
+/// that becomes rendered registers its animations then.
+pub(crate) fn walk_computed_styles(
+    doc: &Document,
+    visit: &mut dyn FnMut(&[usize], &Element, &ComputedStyle, &ComputedStyle),
+) {
+    fn walk<'a>(
+        doc: &Document,
+        el: &'a Element,
+        path: &mut Vec<usize>,
+        el_path: &mut Vec<&'a Element>,
+        parent: &ComputedStyle,
+        visit: &mut dyn FnMut(&[usize], &Element, &ComputedStyle, &ComputedStyle),
+    ) {
+        el_path.push(el);
+        let style = computed_style(doc, el_path, parent);
+        if style.display != Display::None {
+            visit(path, el, &style, parent);
+            for (i, child) in el.children.iter().enumerate() {
+                if let Node::Element(child_el) = child {
+                    path.push(i);
+                    walk(doc, child_el, path, el_path, &style, visit);
+                    path.pop();
+                }
+            }
+        }
+        el_path.pop();
+    }
+    walk(
+        doc,
+        &doc.root,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &ComputedStyle::default(),
+        visit,
+    );
+}
+
+/// The animatable property set the clock models, read off a
+/// base computed style as interpolation-ready values. This is
+/// both the transition before/after-change snapshot and the
+/// keyframe endpoint-synthesis base. Properties the engine
+/// does not model (transform, letter-spacing, ...) are
+/// absent: their keyframes sample but never apply, and their
+/// transitions never trigger (labeled in GAPS.md).
+pub(crate) fn animatable_values(
+    style: &ComputedStyle,
+    parent: &ComputedStyle,
+) -> Vec<(String, crate::css_anim::AnimValue)> {
+    use crate::css_anim::AnimValue;
+    let px = |v: f32| AnimValue::Dimension(v as f64, "px".into());
+    let length_pct = |px_v: Option<f32>, pct: Option<f32>| match (px_v, pct) {
+        (Some(a), Some(b)) => AnimValue::Raw(format!("calc({b}% + {a}px)")),
+        (Some(a), None) => px(a),
+        (None, Some(b)) => AnimValue::Dimension(b as f64, "%".into()),
+        (None, None) => AnimValue::Raw("auto".into()),
+    };
+    let offset = |o: Option<Offset>| match o {
+        Some(Offset::Px(v)) => px(v),
+        Some(Offset::Pct(v)) => AnimValue::Dimension(v as f64, "%".into()),
+        Some(Offset::Calc { px: a, pct: b }) => AnimValue::Raw(format!("calc({b}% + {a}px)")),
+        None => AnimValue::Raw("auto".into()),
+    };
+    // Own opacity: the field is the inherited accumulation,
+    // so divide the parent's share back out.
+    let own_opacity = if parent.opacity > 0.0 {
+        (style.opacity / parent.opacity).clamp(0.0, 1.0)
+    } else {
+        style.opacity
+    };
+    let mut out: Vec<(String, AnimValue)> = vec![
+        ("opacity".into(), AnimValue::Number(own_opacity as f64)),
+        ("color".into(), AnimValue::Color(style.color)),
+        (
+            "background-color".into(),
+            AnimValue::Color(style.background.unwrap_or(CssColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            })),
+        ),
+        (
+            "border-color".into(),
+            AnimValue::Color(style.border_color.unwrap_or(style.color)),
+        ),
+        ("width".into(), length_pct(style.width, style.width_pct)),
+        ("height".into(), length_pct(style.height, style.height_pct)),
+        (
+            "min-width".into(),
+            style
+                .min_width
+                .map(px)
+                .unwrap_or(AnimValue::Raw("auto".into())),
+        ),
+        (
+            "min-height".into(),
+            style
+                .min_height
+                .map(px)
+                .unwrap_or(AnimValue::Raw("auto".into())),
+        ),
+        (
+            "max-width".into(),
+            style
+                .max_width
+                .map(px)
+                .unwrap_or(AnimValue::Raw("none".into())),
+        ),
+        ("font-size".into(), px(style.font_size)),
+        (
+            "line-height".into(),
+            AnimValue::Number(style.line_height as f64),
+        ),
+        ("border-width".into(), px(style.border_width)),
+        ("row-gap".into(), px(style.gap_row)),
+        ("column-gap".into(), px(style.gap_col)),
+        (
+            "flex-grow".into(),
+            AnimValue::Number(style.flex_grow as f64),
+        ),
+        (
+            "z-index".into(),
+            style
+                .z_index
+                .map(|z| AnimValue::Number(z as f64))
+                .unwrap_or(AnimValue::Raw("auto".into())),
+        ),
+        ("top".into(), offset(style.offsets[0])),
+        ("right".into(), offset(style.offsets[1])),
+        ("bottom".into(), offset(style.offsets[2])),
+        ("left".into(), offset(style.offsets[3])),
+    ];
+    for (i, name) in ["margin-top", "margin-right", "margin-bottom", "margin-left"]
+        .iter()
+        .enumerate()
+    {
+        out.push((name.to_string(), px(style.margin[i])));
+    }
+    for (i, name) in [
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+    ]
+    .iter()
+    .enumerate()
+    {
+        out.push((name.to_string(), px(style.padding[i])));
+    }
+    out
+}
+
+/// Layer sampled animation/transition values over a base
+/// computed style. Unknown/unmodeled properties are ignored
+/// (they sampled, they just have no box to move yet).
+/// Lengths accept px (and em/rem/% where the base semantics
+/// resolve them); other units are ignored rather than
+/// guessed.
+pub(crate) fn apply_animated_values(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    values: &[(String, crate::css_anim::AnimValue)],
+) {
+    use crate::css_anim::AnimValue;
+    fn as_px(value: &AnimValue, font_size: f32) -> Option<f32> {
+        match value {
+            AnimValue::Number(n) if *n == 0.0 => Some(0.0),
+            AnimValue::Dimension(n, unit) => match unit.as_str() {
+                "px" => Some(*n as f32),
+                "em" | "rem" => Some(*n as f32 * font_size),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn as_offset(value: &AnimValue, font_size: f32) -> Option<Option<Offset>> {
+        match value {
+            AnimValue::Raw(s) if s.trim() == "auto" => Some(None),
+            AnimValue::Dimension(n, unit) if unit == "%" => Some(Some(Offset::Pct(*n as f32))),
+            other => as_px(other, font_size).map(|v| Some(Offset::Px(v))),
+        }
+    }
+    for (property, value) in values {
+        match property.as_str() {
+            "opacity" => {
+                let own = match value {
+                    AnimValue::Number(n) => Some(*n as f32),
+                    AnimValue::Dimension(n, unit) if unit == "%" => Some(*n as f32 / 100.0),
+                    _ => None,
+                };
+                if let Some(own) = own.filter(|n| n.is_finite()) {
+                    style.opacity = parent.opacity * own.clamp(0.0, 1.0);
+                }
+            }
+            "color" => {
+                if let AnimValue::Color(c) = value {
+                    style.color = *c;
+                }
+            }
+            "background-color" | "background" => {
+                if let AnimValue::Color(c) = value {
+                    style.background = (c.a > 0).then_some(*c);
+                }
+            }
+            "border-color" => {
+                if let AnimValue::Color(c) = value {
+                    style.border_color = Some(*c);
+                }
+            }
+            "width" | "height" => {
+                let (px_field, pct_field) = if property == "width" {
+                    (&mut style.width, &mut style.width_pct)
+                } else {
+                    (&mut style.height, &mut style.height_pct)
+                };
+                match value {
+                    AnimValue::Raw(s) if s.trim() == "auto" => {
+                        *px_field = None;
+                        *pct_field = None;
+                    }
+                    AnimValue::Dimension(n, unit) if unit == "%" => {
+                        *px_field = None;
+                        *pct_field = Some((*n as f32).max(0.0));
+                    }
+                    other => {
+                        if let Some(v) = as_px(other, style.font_size) {
+                            *px_field = Some(v.max(0.0));
+                            *pct_field = None;
+                        }
+                    }
+                }
+            }
+            "min-width" | "min-height" | "max-width" => {
+                let field = match property.as_str() {
+                    "min-width" => &mut style.min_width,
+                    "min-height" => &mut style.min_height,
+                    _ => &mut style.max_width,
+                };
+                match value {
+                    AnimValue::Raw(s) if matches!(s.trim(), "auto" | "none") => {
+                        *field = None;
+                    }
+                    other => {
+                        if let Some(v) = as_px(other, style.font_size) {
+                            *field = Some(v.max(0.0));
+                        }
+                    }
+                }
+            }
+            "margin" | "padding" => {
+                if let Some(v) = as_px(value, style.font_size) {
+                    let v = if property == "padding" { v.max(0.0) } else { v };
+                    if property == "margin" {
+                        style.margin = [v; 4];
+                        style.margin_auto_lr = false;
+                    } else {
+                        style.padding = [v; 4];
+                    }
+                }
+            }
+            "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+                let i = ["margin-top", "margin-right", "margin-bottom", "margin-left"]
+                    .iter()
+                    .position(|n| n == property)
+                    .unwrap();
+                if let Some(v) = as_px(value, style.font_size) {
+                    style.margin[i] = v;
+                    if i == 1 || i == 3 {
+                        style.margin_auto_lr = false;
+                    }
+                }
+            }
+            "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+                let i = [
+                    "padding-top",
+                    "padding-right",
+                    "padding-bottom",
+                    "padding-left",
+                ]
+                .iter()
+                .position(|n| n == property)
+                .unwrap();
+                if let Some(v) = as_px(value, style.font_size) {
+                    style.padding[i] = v.max(0.0);
+                }
+            }
+            "top" | "right" | "bottom" | "left" => {
+                let i = ["top", "right", "bottom", "left"]
+                    .iter()
+                    .position(|n| n == property)
+                    .unwrap();
+                if let Some(offset) = as_offset(value, style.font_size) {
+                    style.offsets[i] = offset;
+                }
+            }
+            "font-size" => {
+                let size = match value {
+                    AnimValue::Dimension(n, unit) if unit == "%" => {
+                        Some(parent.font_size * *n as f32 / 100.0)
+                    }
+                    other => as_px(other, parent.font_size),
+                };
+                if let Some(size) = size.filter(|n| n.is_finite()) {
+                    style.font_size = size.clamp(1.0, 512.0);
+                }
+            }
+            "line-height" => match value {
+                AnimValue::Number(n) => {
+                    style.line_height = (*n as f32).clamp(0.1, 10.0);
+                }
+                other => {
+                    if let Some(v) = as_px(other, style.font_size) {
+                        if style.font_size > 0.0 {
+                            style.line_height = (v / style.font_size).clamp(0.1, 10.0);
+                        }
+                    }
+                }
+            },
+            "border-width"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width" => {
+                if let Some(v) = as_px(value, style.font_size) {
+                    style.border_width = v.max(0.0);
+                }
+            }
+            "gap" => {
+                if let Some(v) = as_px(value, style.font_size) {
+                    style.gap_row = v.max(0.0);
+                    style.gap_col = v.max(0.0);
+                }
+            }
+            "row-gap" => {
+                if let Some(v) = as_px(value, style.font_size) {
+                    style.gap_row = v.max(0.0);
+                }
+            }
+            "column-gap" => {
+                if let Some(v) = as_px(value, style.font_size) {
+                    style.gap_col = v.max(0.0);
+                }
+            }
+            "flex-grow" => {
+                if let AnimValue::Number(n) = value {
+                    style.flex_grow = (*n as f32).max(0.0);
+                }
+            }
+            "z-index" => match value {
+                AnimValue::Number(n) => style.z_index = Some(n.round() as i32),
+                AnimValue::Raw(s) if s.trim() == "auto" => style.z_index = None,
+                _ => {}
+            },
+            "visibility" => {
+                // This engine maps visibility:hidden to
+                // display:none in the cascade; the animated
+                // flip to hidden applies the same way. A flip
+                // back to visible relies on the base style
+                // being visible (the common keyframe pattern).
+                if let AnimValue::Raw(s) = value {
+                    if s.trim() == "hidden" {
+                        style.display = Display::None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Computed style + resolved text for an element's
 /// `::before`/`::after` generated box, when a matching rule
 /// sets a usable `content` (quoted strings and `attr()`
@@ -8074,6 +8456,11 @@ struct Ctx<'a> {
     /// computes to `visible` itself, whatever the cascade
     /// said, so it neither clips nor records a scroll box.
     overflow_override: HashMap<usize, (Overflow, Overflow)>,
+    /// Animation clock state for this frame (Leap-21):
+    /// retained runtime + frame time in monotonic ms. When
+    /// present, `style_for` layers sampled animation /
+    /// transition values over the base computed style.
+    anim: Option<(&'a crate::anim_clock::AnimationRuntime, f64)>,
     /// Border-box size of the block most recently finished by
     /// `layout_block_inner` (set after its children, so the
     /// caller that just laid a box out reads its own size).
@@ -8140,6 +8527,62 @@ pub fn layout_document_viewport_with_scroll(
     measure: Measure,
     form_state: &FormState,
     scroll_state: &ScrollState,
+) -> Layout {
+    layout_document_inner(
+        doc,
+        viewport_width,
+        viewport_height,
+        zoom,
+        measure,
+        form_state,
+        scroll_state,
+        None,
+    )
+}
+
+/// Like [`layout_document_viewport_with_scroll`], with the
+/// Leap-21 animation clock layered in: sampled CSS
+/// animation/transition values at `now_ms` (monotonic
+/// milliseconds on the runtime's page epoch) override the
+/// base computed style during layout and paint. The caller
+/// ticks the runtime at the same `now_ms` first (registering
+/// animations, triggering transitions, collecting events);
+/// layout itself stays a pure function of document + runtime
+/// state + frame time.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_document_animated(
+    doc: &Document,
+    viewport_width: f32,
+    viewport_height: f32,
+    zoom: f32,
+    measure: Measure,
+    form_state: &FormState,
+    scroll_state: &ScrollState,
+    runtime: &crate::anim_clock::AnimationRuntime,
+    now_ms: f64,
+) -> Layout {
+    layout_document_inner(
+        doc,
+        viewport_width,
+        viewport_height,
+        zoom,
+        measure,
+        form_state,
+        scroll_state,
+        Some((runtime, now_ms)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_document_inner(
+    doc: &Document,
+    viewport_width: f32,
+    viewport_height: f32,
+    zoom: f32,
+    measure: Measure,
+    form_state: &FormState,
+    scroll_state: &ScrollState,
+    anim: Option<(&crate::anim_clock::AnimationRuntime, f64)>,
 ) -> Layout {
     let zoom = zoom.clamp(0.25, 5.0);
     fn index_elements<'a>(
@@ -8397,6 +8840,7 @@ pub fn layout_document_viewport_with_scroll(
         viewport_h: height_vp,
         anchors: Vec::new(),
         overflow_override: HashMap::new(),
+        anim,
         last_block_box: (0.0, 0.0),
     };
     let body = doc.body();
@@ -8406,12 +8850,12 @@ pub fn layout_document_viewport_with_scroll(
     let html = doc.root.find_first("html");
     let (path, parent_style): (Vec<&Element>, ComputedStyle) = match html {
         Some(html) if !std::ptr::eq(html, body) => {
-            let html_style = computed_style(doc, &[html], &root_style);
+            let html_style = ctx.style_for(&[html], &root_style);
             (vec![html, body], html_style)
         }
         _ => (vec![body], root_style.clone()),
     };
-    let body_style = computed_style(doc, &path, &parent_style);
+    let body_style = ctx.style_for(&path, &parent_style);
     // Root overflow propagation (CSS Overflow 3 section
     // 3.3): html's values go to the viewport, unless html is
     // visible in both axes and a body child exists, in which
@@ -8637,6 +9081,26 @@ pub fn layout_document_viewport_with_scroll(
 }
 
 impl Ctx<'_> {
+    /// Base computed style for `path`, with Leap-21 sampled
+    /// animation/transition values layered over it when this
+    /// frame carries a clock. Element identity for the clock
+    /// is the child-index path (the JS/layout addressing).
+    fn style_for(&self, path: &[&Element], parent: &ComputedStyle) -> ComputedStyle {
+        let mut style = computed_style(self.doc, path, parent);
+        if let Some((runtime, now_ms)) = self.anim {
+            if let Some(el) = path.last() {
+                if let Some(index_path) = self.element_paths.get(&(*el as *const Element as usize))
+                {
+                    let overrides = runtime.overrides(self.doc, index_path, &style, parent, now_ms);
+                    if !overrides.is_empty() {
+                        apply_animated_values(&mut style, parent, &overrides);
+                    }
+                }
+            }
+        }
+        style
+    }
+
     /// Record a fragment target (`id`, or `<a name>`) at an
     /// unzoomed y. First in document order wins, as in browsers.
     fn record_anchor(&mut self, el: &Element, y: f32) {
@@ -8785,7 +9249,7 @@ impl Ctx<'_> {
             if path.is_empty() {
                 continue;
             }
-            let style = computed_style(self.doc, &path, &deferred.parent);
+            let style = self.style_for(&path, &deferred.parent);
             if style.display == Display::None {
                 continue;
             }
@@ -8990,7 +9454,7 @@ impl Ctx<'_> {
         forced_h: Option<f32>,
         forced_w: Option<f32>,
     ) -> f32 {
-        let mut style = computed_style(self.doc, path, parent);
+        let mut style = self.style_for(path, parent);
         if let Some((ox, oy)) = self
             .overflow_override
             .get(&(el as *const Element as usize))
@@ -9442,7 +9906,7 @@ impl Ctx<'_> {
                 Node::Element(child_el) => {
                     let mut child_path: Vec<&Element> = path.to_vec();
                     child_path.push(child_el);
-                    let child_style = computed_style(self.doc, &child_path, style);
+                    let child_style = self.style_for(&child_path, style);
                     if child_style.display == Display::None {
                         continue;
                     }
@@ -9916,7 +10380,7 @@ impl Ctx<'_> {
         parent: &ComputedStyle,
         avail: f32,
     ) -> f32 {
-        let style = computed_style(self.doc, path, parent);
+        let style = self.style_for(path, parent);
         if let Some(w) = style.used_width(avail) {
             // A px component carries its padding with it (the
             // pre-calc plain-length behavior); a pure
@@ -9979,7 +10443,7 @@ impl Ctx<'_> {
                 let mut child_path: Vec<&Element> = path.to_vec();
                 child_path.push(child_el);
                 matches!(
-                    computed_style(self.doc, &child_path, &style).display,
+                    self.style_for(&child_path, &style).display,
                     Display::Block | Display::Flex | Display::Grid
                 )
             }
@@ -10065,7 +10529,7 @@ impl Ctx<'_> {
                 Node::Element(child_el) => {
                     let mut child_path: Vec<&Element> = path.to_vec();
                     child_path.push(child_el);
-                    let child_style = computed_style(self.doc, &child_path, style);
+                    let child_style = self.style_for(&child_path, style);
                     if child_style.display == Display::None {
                         continue;
                     }
@@ -10532,7 +10996,7 @@ impl Ctx<'_> {
             };
             let mut child_path: Vec<&Element> = path.to_vec();
             child_path.push(child_el);
-            let child_style = computed_style(self.doc, &child_path, style);
+            let child_style = self.style_for(&child_path, style);
             if child_style.display == Display::None {
                 continue;
             }
@@ -11629,7 +12093,7 @@ impl Ctx<'_> {
         static_pos: (f32, f32),
         out: &mut Vec<InlineWord>,
     ) {
-        let style = computed_style(self.doc, path, parent);
+        let style = self.style_for(path, parent);
         if style.display == Display::None {
             return;
         }

@@ -384,8 +384,20 @@ offset, fixed boxes scroll with the document, percentage
 relative top/bottom against container width, no transforms;
 CSS `animation`/`transition` specs and `@keyframes` parse
 into computed style with a tested sampler core
-(`src/css_anim.rs`), but no paint-loop clock drives them
-yet, so pages do not visibly animate;
+(`src/css_anim.rs`), and the Leap-21 paint-loop clock
+(`src/anim_clock.rs`) drives them: the shell ticks a
+retained runtime before each page layout, sampled values
+(width/height/margin/padding/offsets/font-size/opacity/
+color/background/border/gap/flex-grow/z-index) reflow and
+repaint per frame at a 16ms cadence while anything is
+active, transitions trigger on computed-value changes
+(including spec reversing), and
+`animationstart`/`animationiteration`/`animationend`/
+`animationcancel` + `transitionrun`/`transitionstart`/
+`transitionend`/`transitioncancel` dispatch into the page
+realm with `animationName`/`propertyName`/`elapsedTime`
+(`--page cssanim` fixture; pin a frame for screenshot QA
+with `CRABBY_BROWSER_ANIM_MS`);
 dynamic pseudo-classes like `:hover` never match a static
 render; `::before`/`::after` generate string/`attr()` content
 in block and inline flow, counters/`url()` content is not

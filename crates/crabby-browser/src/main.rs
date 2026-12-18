@@ -19,7 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw]
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw]
 //!       [--width PX] [--height PX] (render size, default 1280x800)
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
@@ -686,6 +686,45 @@ struct LoadedPage {
     truncated: bool,
     /// Retained JS runtime for input-event dispatch.
     runtime: Option<PageRuntime>,
+    /// Leap-21 animation clock state for this page, ticked
+    /// before every page layout/paint.
+    anim: AnimationRuntime,
+    /// Page epoch the clock counts monotonic ms from (load).
+    anim_epoch: std::time::Instant,
+    /// Screenshot QA: `CRABBY_BROWSER_ANIM_MS` pins the clock
+    /// to a fixed frame time; seeded once at t=0 so
+    /// registration/start events fire before the pinned tick.
+    anim_seeded: bool,
+}
+
+impl LoadedPage {
+    fn new(
+        url: String,
+        doc: Document,
+        truncated: bool,
+        runtime: Option<PageRuntime>,
+    ) -> LoadedPage {
+        LoadedPage {
+            url,
+            doc,
+            truncated,
+            runtime,
+            anim: AnimationRuntime::new(),
+            anim_epoch: std::time::Instant::now(),
+            anim_seeded: false,
+        }
+    }
+
+    /// Current clock time in monotonic ms. The env override
+    /// exists for deterministic screenshot QA only.
+    fn anim_now_ms(&self) -> f64 {
+        if let Ok(pinned) = std::env::var("CRABBY_BROWSER_ANIM_MS") {
+            if let Ok(ms) = pinned.parse::<f64>() {
+                return ms.max(0.0);
+            }
+        }
+        self.anim_epoch.elapsed().as_secs_f64() * 1000.0
+    }
 }
 
 /// Bundled fixture rendered offline for screenshot QA (--page
@@ -719,6 +758,8 @@ const MAP_SET_DEMO_URL: &str = "https://example.com/map-set.html";
 const MEDIA_QUERIES_DEMO_HTML: &str = include_str!("../tests/fixtures/media-queries.html");
 const MEDIA_QUERIES_DEMO_URL: &str = "https://example.com/media-queries.html";
 const CSS_GENERATED_DEMO_HTML: &str = include_str!("../tests/fixtures/css-generated.html");
+const CSS_ANIM_DEMO_HTML: &str = include_str!("../tests/fixtures/css-anim.html");
+const CSS_ANIM_DEMO_URL: &str = "https://example.com/css-anim.html";
 const CSS_GENERATED_DEMO_URL: &str = "https://example.com/css-generated.html";
 const CSS_VARIABLES_DEMO_HTML: &str = include_str!("../tests/fixtures/css-variables.html");
 const CSS_VARIABLES_DEMO_URL: &str = "https://example.com/css-variables.html";
@@ -1299,12 +1340,12 @@ impl App {
                         resolve_url(&fetched.final_url, &target).or(Some(target));
                 }
                 let final_url = fetched.final_url.clone();
-                self.page = Some(LoadedPage {
-                    url: fetched.final_url,
+                self.page = Some(LoadedPage::new(
+                    fetched.final_url,
                     doc,
-                    truncated: fetched.body_truncated,
+                    fetched.body_truncated,
                     runtime,
-                });
+                ));
                 Some((final_url, title))
             }
             Err(e) => {
@@ -1469,6 +1510,13 @@ impl App {
 
     /// Generated content / opacity / text-transform fixture
     /// (--page cssgen).
+    /// CSS animations/transitions clock fixture (--page
+    /// cssanim). Pin a frame with CRABBY_BROWSER_ANIM_MS for
+    /// deterministic screenshot QA.
+    fn load_css_anim_demo_page(&mut self) {
+        self.load_fixture_page(CSS_ANIM_DEMO_HTML, CSS_ANIM_DEMO_URL);
+    }
+
     fn load_css_generated_demo_page(&mut self) {
         self.load_fixture_page(CSS_GENERATED_DEMO_HTML, CSS_GENERATED_DEMO_URL);
     }
@@ -1569,12 +1617,7 @@ impl App {
         self.script_dialogs.extend(report.alert_messages);
         doc.load_images();
         let title = doc.title.clone();
-        self.page = Some(LoadedPage {
-            url: url.to_string(),
-            doc,
-            truncated: false,
-            runtime: Some(runtime),
-        });
+        self.page = Some(LoadedPage::new(url.to_string(), doc, false, Some(runtime)));
         self.navigate_entry(NavEntry::new(url, title));
         self.session.active_mut().load_state = LoadState::Ready;
         self.status = "Demo fixture rendered by the engine slice (offline)".into();
@@ -1726,6 +1769,150 @@ impl App {
             self.status = format!("Script error: {first}");
         }
         outcome
+    }
+
+    /// Leap-21: tick the page animation clock at the current
+    /// frame time and dispatch due animation/transition
+    /// events into the page realm (handlers may mutate the
+    /// DOM, which the following layout then paints; a class
+    /// change from a handler starts its transition on the
+    /// next tick). Returns the frame time for layout.
+    fn tick_animations(&mut self) -> f64 {
+        // Only the visible page clocks; a backgrounded page
+        // freezes (its epoch keeps running, so on return the
+        // clock reconciles in one tick, events coalesced).
+        if self.page_for_current().is_none() {
+            return self.page.as_ref().map(|p| p.anim_now_ms()).unwrap_or(0.0);
+        }
+        let now_ms = self.page.as_ref().map(|p| p.anim_now_ms()).unwrap_or(0.0);
+        // Screenshot QA pins the clock: step in 50ms frames
+        // from load to the pinned time, dispatching each
+        // frame's events before the next tick, exactly as the
+        // live loop would -- so handler class changes start
+        // their transitions and mid-transition frames paint.
+        let pinned = std::env::var("CRABBY_BROWSER_ANIM_MS").is_ok();
+        let steps: Vec<f64> = if pinned {
+            let mut steps = Vec::new();
+            let mut t = 0.0;
+            while t < now_ms && steps.len() < 2000 {
+                steps.push(t);
+                t += 50.0;
+            }
+            steps.push(now_ms);
+            steps
+        } else {
+            vec![now_ms]
+        };
+        for step_ms in steps {
+            let events = {
+                let Some(page) = self.page.as_mut() else {
+                    return now_ms;
+                };
+                if pinned && page.anim_seeded && step_ms < now_ms {
+                    continue;
+                }
+                page.anim.tick(&page.doc, step_ms)
+            };
+            for event in events {
+                self.dispatch_anim_event(&event);
+            }
+        }
+        if pinned {
+            if let Some(page) = self.page.as_mut() {
+                page.anim_seeded = true;
+            }
+        }
+        if self.pending_script_navigation.is_some() {
+            self.follow_script_navigation();
+        }
+        now_ms
+    }
+
+    /// Dispatch one clock event into the page realm with the
+    /// AnimationEvent/TransitionEvent field shape.
+    fn dispatch_anim_event(&mut self, event: &AnimEvent) {
+        let detail = if event.kind.is_animation() {
+            vec![
+                (
+                    "animationName".to_string(),
+                    EventDetailValue::Str(event.name.clone()),
+                ),
+                (
+                    "elapsedTime".to_string(),
+                    EventDetailValue::Num(event.elapsed_ms / 1000.0),
+                ),
+                (
+                    "pseudoElement".to_string(),
+                    EventDetailValue::Str(String::new()),
+                ),
+            ]
+        } else {
+            vec![
+                (
+                    "propertyName".to_string(),
+                    EventDetailValue::Str(event.name.clone()),
+                ),
+                (
+                    "elapsedTime".to_string(),
+                    EventDetailValue::Num(event.elapsed_ms / 1000.0),
+                ),
+                (
+                    "pseudoElement".to_string(),
+                    EventDetailValue::Str(String::new()),
+                ),
+            ]
+        };
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let Some(runtime) = page.runtime.take() else {
+            return;
+        };
+        let (outcome, runtime) = dispatch_page_event_detailed(
+            &mut page.doc,
+            runtime,
+            Some(&event.path),
+            event.kind.event_type(),
+            None,
+            None,
+            &detail,
+        );
+        page.runtime = Some(runtime);
+        let page_url = page.url.clone();
+        self.script_dialogs.extend(outcome.alerts.iter().cloned());
+        if let Some(target) = &outcome.navigation {
+            self.pending_script_navigation =
+                resolve_url(&page_url, target).or_else(|| Some(target.clone()));
+        }
+        if let Some(first) = outcome.errors.first() {
+            self.status = format!("Script error: {first}");
+        }
+    }
+
+    /// Event-loop wake timeout: 16ms frame cadence while the
+    /// page clock has active-phase work, one wake at a long
+    /// delay's end, otherwise the idle 200ms poll.
+    fn animation_timeout(&self) -> Duration {
+        let Some(page) = self.page_for_current() else {
+            return Duration::from_millis(200);
+        };
+        let now_ms = page.anim_now_ms();
+        match page.anim.next_wakeup_ms(now_ms) {
+            Some(wake) => {
+                let wait = (wake - now_ms).clamp(1.0, 200.0);
+                Duration::from_millis(wait as u64)
+            }
+            None => Duration::from_millis(200),
+        }
+    }
+
+    /// A clock wake came due (timeout with no input event):
+    /// repaint so the next frame samples and dispatches.
+    fn animations_due(&self) -> bool {
+        let Some(page) = self.page_for_current() else {
+            return false;
+        };
+        page.anim.has_active(page.anim_now_ms())
     }
 
     fn dispatch_control(&mut self, control: &ControlHit, event: &str) -> DispatchOutcome {
@@ -6479,9 +6666,13 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         page.doc.set_media_env(viewport.0, viewport.1, dark);
         page.doc.set_media_resolution(zoom);
     }
+    // Leap-21: advance the animation clock and dispatch due
+    // events before layout, so this frame paints sampled
+    // values and handler mutations together.
+    let anim_now_ms = app.tick_animations();
     let (layout, webfonts) = {
         let page = app.page_for_current().unwrap();
-        let layout = layout_document_viewport_with_scroll(
+        let layout = layout_document_animated(
             &page.doc,
             canvas.width(),
             canvas.height(),
@@ -6492,6 +6683,8 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             },
             &app.form_state,
             &app.scroll_state,
+            &page.anim,
+            anim_now_ms,
         );
         (layout, page.doc.webfonts.clone())
     };
@@ -8633,7 +8826,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw] [--width PX] [--height PX]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw] [--width PX] [--height PX]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -8722,6 +8915,7 @@ fn apply_page(app: &mut App, page: &str) {
         "sw" => app.load_sw_demo_page(),
         "mediaqueries" => app.load_media_queries_demo_page(),
         "cssgen" => app.load_css_generated_demo_page(),
+        "cssanim" => app.load_css_anim_demo_page(),
         "a11y-focus" => {
             app.navigate_input(InternalPage::Start.url());
             app.a11y_focus_pending = true;
@@ -9198,7 +9392,7 @@ fn main() {
     let (mut w, mut h) = window.size();
     let mut dirty = true;
     loop {
-        match window.next_event(Duration::from_millis(200)) {
+        match window.next_event(app.animation_timeout()) {
             Some(Event::Close) => {
                 app.save_profile_on_exit();
                 break;
@@ -9665,6 +9859,13 @@ fn main() {
                         },
                         _ => dirty = false,
                     }
+                }
+            }
+            None => {
+                // Clock wake: an animation/transition frame is
+                // due even though no input arrived.
+                if app.animations_due() {
+                    dirty = true;
                 }
             }
             _ => {}

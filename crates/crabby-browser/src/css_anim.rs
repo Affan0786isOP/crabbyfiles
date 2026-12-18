@@ -34,11 +34,11 @@
 //!   with the spec reversing rules (reversing-adjusted start
 //!   value + shortened duration when reversing toward it).
 //!
-//! Honest limits: this is the model + sampler core. The paint
-//! loop does not yet drive a clock, so pages do not visibly
-//! animate today; wiring sampled values back into computed
-//! style per frame (and `animationstart`/`transitionend`
-//! events, Web Animations API) is owed with that clock.
+//! The paint-loop clock that drives this sampler into
+//! layout/paint per frame (with `animationstart`/
+//! `transitionend` events) landed in Leap-21 as
+//! `crate::anim_clock`. Honest limits: no Web Animations
+//! API yet.
 //! `@keyframes` inside conditional group rules (`@media` etc.)
 //! are collected unconditionally (labeled subset), and
 //! keyframe declarations keep raw values -- interpolation
@@ -1153,6 +1153,20 @@ pub fn parse_anim_value(text: &str) -> AnimValue {
 }
 
 impl AnimValue {
+    /// Serialize back to a CSS value string (the clock
+    /// runtime feeds base computed values through this for
+    /// keyframe endpoint synthesis).
+    pub fn to_css(&self) -> String {
+        match self {
+            AnimValue::Number(n) => format!("{n}"),
+            AnimValue::Dimension(n, unit) => format!("{n}{unit}"),
+            AnimValue::Color(c) => {
+                format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, c.a as f64 / 255.0)
+            }
+            AnimValue::Raw(s) => s.clone(),
+        }
+    }
+
     /// Interpolate toward `other` at eased progress `p`
     /// (may overshoot [0,1] with bouncing beziers).
     /// `reference_px` resolves `%` against `px` when given.
