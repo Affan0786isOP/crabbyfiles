@@ -44,8 +44,73 @@ if [ "$#" -ne 0 ]; then
 fi
 
 CMDLINE_FILE="${CRABBY_SMOKE_CMDLINE_FILE:-/proc/cmdline}"
-CMDLINE=" $(cat "$CMDLINE_FILE" 2>/dev/null) "
 SERIAL="${CRABBY_SMOKE_SERIAL:-/dev/ttyS0}"
+
+# Quote-aware cmdline tokenization, exact tokens only: a quoted
+# label such as label="x crabby.smoke=1 y" must not arm this root
+# service, and quoted persistence/boot=live tokens must not
+# satisfy or fail the probe gates. Words are reassembled while a
+# double quote is open; glob expansion is off; parsing stops at
+# 512 tokens / 16384 chars (the kernel cmdline is far smaller).
+# Conflicting duplicate probe keys fail closed via sentinels the
+# mode/token checks below reject.
+SMOKE_ON=0; SMOKE_OFF=0; BOOT_LIVE=0; PERSIST=0; NOPERSIST=0
+INSTALL_MODE=""; INSTALL_TOKEN=""; ROOT_UUID=""
+PROBE_MODE=""; PROBE_TOKEN=""
+set -f
+# shellcheck disable=SC2086
+set -- $(cat "$CMDLINE_FILE" 2>/dev/null)
+_tok=""; _inq=0; _count=0; _chars=0
+for _word in "$@" ""; do
+  if [ -n "$_word" ]; then
+    _chars=$((_chars + ${#_word} + 1))
+    [ "$_chars" -gt 16384 ] && break
+    if [ -n "$_tok" ]; then _tok="$_tok $_word"; else _tok=$_word; fi
+    _rest=$_word
+    while case "$_rest" in *'"'*) true ;; *) false ;; esac; do
+      _rest=${_rest#*'"'}; _inq=$((1 - _inq))
+    done
+    [ "$_inq" = 1 ] && continue
+  elif [ -z "$_tok" ]; then
+    break
+  fi
+  _count=$((_count + 1))
+  [ "$_count" -gt 512 ] && break
+  case "$_tok" in
+    crabby.smoke=1) SMOKE_ON=1 ;;
+    crabby.smoke=0) SMOKE_OFF=1 ;;
+    boot=live) BOOT_LIVE=1 ;;
+    persistence) PERSIST=1 ;;
+    nopersistence) NOPERSIST=1 ;;
+    crabby.installprobe=*)
+      _v=${_tok#crabby.installprobe=}
+      if [ -n "$INSTALL_MODE" ] && [ "$INSTALL_MODE" != "$_v" ]; then
+        INSTALL_MODE="conflict"
+      else INSTALL_MODE=$_v; fi ;;
+    crabby.installtoken=*)
+      _v=${_tok#crabby.installtoken=}
+      if [ -n "$INSTALL_TOKEN" ] && [ "$INSTALL_TOKEN" != "$_v" ]; then
+        INSTALL_TOKEN="!"
+      else INSTALL_TOKEN=$_v; fi ;;
+    root=UUID=*)
+      _v=${_tok#root=UUID=}
+      if [ -n "$ROOT_UUID" ] && [ "$ROOT_UUID" != "$_v" ]; then
+        ROOT_UUID="!"
+      else ROOT_UUID=$_v; fi ;;
+    crabby.persistprobe=*)
+      _v=${_tok#crabby.persistprobe=}
+      if [ -n "$PROBE_MODE" ] && [ "$PROBE_MODE" != "$_v" ]; then
+        PROBE_MODE="conflict"
+      else PROBE_MODE=$_v; fi ;;
+    crabby.persisttoken=*)
+      _v=${_tok#crabby.persisttoken=}
+      if [ -n "$PROBE_TOKEN" ] && [ "$PROBE_TOKEN" != "$_v" ]; then
+        PROBE_TOKEN="!"
+      else PROBE_TOKEN=$_v; fi ;;
+  esac
+  _tok=""
+done
+set --
 
 emit_and_poweroff() { # marker
   echo "$1"
@@ -58,22 +123,12 @@ emit_and_poweroff() { # marker
   exit 0
 }
 
-case "$CMDLINE" in
-  *" crabby.smoke=1 "*) ;;
-  *) echo "crabby-boot-smoke: crabby.smoke=1 not on cmdline; no-op"; exit 0 ;;
-esac
+if [ "$SMOKE_ON" != 1 ] || [ "$SMOKE_OFF" = 1 ]; then
+  echo "crabby-boot-smoke: crabby.smoke=1 not on cmdline; no-op"
+  exit 0
+fi
 
 # --- install probe mode ---
-INSTALL_MODE=""
-INSTALL_TOKEN=""
-ROOT_UUID=""
-for tok in $CMDLINE; do
-  case "$tok" in
-    crabby.installprobe=*) INSTALL_MODE="${tok#crabby.installprobe=}" ;;
-    crabby.installtoken=*) INSTALL_TOKEN="${tok#crabby.installtoken=}" ;;
-    root=UUID=*) ROOT_UUID="${tok#root=UUID=}" ;;
-  esac
-done
 
 if [ -n "$INSTALL_MODE" ]; then
   IROOT="${CRABBY_INSTALL_ROOT:-}"
@@ -87,12 +142,8 @@ if [ -n "$INSTALL_MODE" ]; then
     ''|*[!A-Za-z0-9-]*) IFAIL="$IFAIL bad-or-missing-root-uuid;" ;;
   esac
   # An installed boot is never a live boot.
-  case "$CMDLINE" in
-    *" boot=live "*) IFAIL="$IFAIL live-boot-param;" ;;
-  esac
-  case "$CMDLINE" in
-    *" persistence "*) IFAIL="$IFAIL persistence-param;" ;;
-  esac
+  [ "$BOOT_LIVE" = 1 ] && IFAIL="$IFAIL live-boot-param;"
+  [ "$PERSIST" = 1 ] && IFAIL="$IFAIL persistence-param;"
   # Root mount must be a real installed filesystem.
   ROOT_SRC=$(awk '$2 == "/" {print $1; exit}' "$MOUNTS_FILE" 2>/dev/null)
   ROOT_FS=$(awk '$2 == "/" {print $3; exit}' "$MOUNTS_FILE" 2>/dev/null)
@@ -124,14 +175,6 @@ if [ -n "$INSTALL_MODE" ]; then
 fi
 
 # --- persistence probe mode ---
-PROBE_MODE=""
-PROBE_TOKEN=""
-for tok in $CMDLINE; do
-  case "$tok" in
-    crabby.persistprobe=*) PROBE_MODE="${tok#crabby.persistprobe=}" ;;
-    crabby.persisttoken=*) PROBE_TOKEN="${tok#crabby.persisttoken=}" ;;
-  esac
-done
 
 if [ -n "$PROBE_MODE" ]; then
   PROBE_HOME="${CRABBY_PERSIST_HOME:-/home/crabby}"
@@ -145,12 +188,15 @@ if [ -n "$PROBE_MODE" ]; then
   case "$PROBE_TOKEN" in
     ''|*[!A-Za-z0-9-]*) PFAIL="$PFAIL bad-token;" ;;
   esac
-  case "$CMDLINE" in
-    *" persistence "*)
-      [ "$PROBE_MODE" = "absent" ] && PFAIL="$PFAIL persistence-param-on-absent-boot;" ;;
-    *)
-      [ "$PROBE_MODE" != "absent" ] && PFAIL="$PFAIL persistence-param-missing;" ;;
-  esac
+  # persistence + nopersistence together is ambiguous: it fails
+  # every mode (present for absent, missing for write/check).
+  if [ "$PERSIST" = 1 ] && [ "$NOPERSIST" = 0 ]; then
+    [ "$PROBE_MODE" = "absent" ] && PFAIL="$PFAIL persistence-param-on-absent-boot;"
+  elif [ "$PERSIST" = 0 ]; then
+    [ "$PROBE_MODE" != "absent" ] && PFAIL="$PFAIL persistence-param-missing;"
+  else
+    PFAIL="$PFAIL persistence-param-ambiguous;"
+  fi
   # Diagnosis for the serial log: what live-boot actually mounted.
   grep -i persistence /proc/mounts 2>/dev/null | sed 's/^/persist mount: /' || true
 
