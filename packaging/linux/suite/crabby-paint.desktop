@@ -9,5 +9,5 @@ Icon=crabby-paint
 Terminal=false
 Categories=AudioVideo;Graphics;
 Keywords=crabby;draw;drawing;art;brush;canvas;sketch;image;edit;
-MimeType=image/png;image/jpeg;image/gif;image/webp;image/bmp;
 StartupNotify=true
+MimeType=image/png;image/jpeg;image/gif;image/webp;image/bmp;
