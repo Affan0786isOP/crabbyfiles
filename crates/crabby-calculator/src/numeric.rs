@@ -1,7 +1,11 @@
 //! Exact and bounded numerics (Leap-4): interval arithmetic
 //! with directed-rounding bounds, exact rational arithmetic,
 //! complex arithmetic, small dense matrices, polynomial
-//! evaluation/fitting, and safeguarded root finding.
+//! evaluation/fitting, and safeguarded root finding. Leap-5 adds applied
+//! numerics: QR/Cholesky/symmetric-eigen factorisations,
+//! polynomial arithmetic and real-root isolation,
+//! interpolation, one-dimensional optimisation, and
+//! FFT-based convolution.
 //!
 //! Everything here is pure `std`, allocation-bounded, and
 //! hostile-input safe: non-finite values, overflow, singular
@@ -1492,6 +1496,1275 @@ pub fn trapezoid_integral(expr: &str, lo: f64, hi: f64, panels: usize) -> Option
     })
 }
 
+// ---------- Leap-5: applied numerics depth ----------
+//
+// Matrix factorisations (QR, Cholesky, symmetric eigen),
+// polynomial arithmetic and real-root isolation,
+// interpolation (Newton, barycentric, natural cubic spline),
+// one-dimensional optimisation (golden section, Brent), and
+// FFT-based convolution. Same contract as the rest of this
+// module: caps are explicit, non-finite / singular /
+// rank-deficient / oversized inputs return `None`, never a
+// panic or a silently wrong number.
+
+/// Largest interpolation dataset accepted.
+pub const MAX_INTERPOLATION_POINTS: usize = 1_000;
+/// Largest FFT length accepted (must be a power of two).
+pub const MAX_FFT_LEN: usize = 65_536;
+/// Largest naive DFT length accepted.
+pub const MAX_DFT_LEN: usize = 1_024;
+/// Iteration cap for optimisation searches.
+pub const MAX_OPTIMIZE_ITERATIONS: usize = 500;
+
+/// Least-squares result: solution, residual norm `||Ax-b||`,
+/// and the numerical rank that was verified full.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeastSquares {
+    pub x: Vec<f64>,
+    pub residual_norm: f64,
+    pub rank: usize,
+}
+
+/// Symmetric eigendecomposition: eigenvalues sorted
+/// descending, eigenvectors as the columns of `vectors`
+/// (orthonormal; sign normalised so each column's largest
+/// component is positive).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EigenDecomposition {
+    pub values: Vec<f64>,
+    pub vectors: Matrix,
+}
+
+impl Matrix {
+    pub fn sub(&self, other: &Matrix) -> Option<Matrix> {
+        if self.rows != other.rows || self.cols != other.cols {
+            return None;
+        }
+        let data: Vec<f64> = self
+            .data
+            .iter()
+            .zip(&other.data)
+            .map(|(a, b)| a - b)
+            .collect();
+        data.iter().all(|v| v.is_finite()).then_some(Matrix {
+            rows: self.rows,
+            cols: self.cols,
+            data,
+        })
+    }
+
+    pub fn scale(&self, factor: f64) -> Option<Matrix> {
+        if !factor.is_finite() {
+            return None;
+        }
+        let data: Vec<f64> = self.data.iter().map(|v| v * factor).collect();
+        data.iter().all(|v| v.is_finite()).then_some(Matrix {
+            rows: self.rows,
+            cols: self.cols,
+            data,
+        })
+    }
+
+    /// Frobenius norm, overflow-safe via `hypot` folding
+    /// (entries near 1e308 give a finite norm when the true
+    /// norm is representable, `None` only past that).
+    pub fn norm_frobenius(&self) -> Option<f64> {
+        let n = self.data.iter().copied().fold(0.0, f64::hypot);
+        n.is_finite().then_some(n)
+    }
+
+    /// Maximum absolute column sum.
+    pub fn norm_one(&self) -> Option<f64> {
+        let mut best = 0.0f64;
+        for c in 0..self.cols {
+            let s: f64 = (0..self.rows)
+                .map(|r| self.data[r * self.cols + c].abs())
+                .sum();
+            if !s.is_finite() {
+                return None;
+            }
+            best = best.max(s);
+        }
+        Some(best)
+    }
+
+    /// Maximum absolute row sum.
+    pub fn norm_inf(&self) -> Option<f64> {
+        let mut best = 0.0f64;
+        for r in 0..self.rows {
+            let s: f64 = (0..self.cols)
+                .map(|c| self.data[r * self.cols + c].abs())
+                .sum();
+            if !s.is_finite() {
+                return None;
+            }
+            best = best.max(s);
+        }
+        Some(best)
+    }
+
+    /// Symmetry within a relative tolerance (exact equality
+    /// is too strict for matrices built by arithmetic).
+    pub fn is_symmetric(&self) -> bool {
+        if self.rows != self.cols {
+            return false;
+        }
+        let scale = self.data.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let tol = scale * 1e-10;
+        (0..self.rows).all(|r| {
+            (r + 1..self.cols)
+                .all(|c| (self.data[r * self.cols + c] - self.data[c * self.cols + r]).abs() <= tol)
+        })
+    }
+
+    /// Cholesky factor `L` with `A = L L^T`. `None` unless
+    /// `A` is symmetric positive definite: a non-positive
+    /// pivot (indefinite or merely semidefinite input) fails
+    /// honestly instead of taking `sqrt` of a negative.
+    pub fn cholesky(&self) -> Option<Matrix> {
+        if self.rows != self.cols || !self.is_symmetric() {
+            return None;
+        }
+        let n = self.rows;
+        let scale = self.data.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if scale == 0.0 {
+            return None; // zero matrix is semidefinite, not PD
+        }
+        let tol = scale * f64::EPSILON * n as f64 * 4.0;
+        let mut l = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..=i {
+                let mut sum = self.data[i * n + j];
+                for k in 0..j {
+                    sum -= l[i * n + k] * l[j * n + k];
+                }
+                if i == j {
+                    if !sum.is_finite() || sum <= tol {
+                        return None;
+                    }
+                    l[i * n + i] = sum.sqrt();
+                } else {
+                    l[i * n + j] = sum / l[j * n + j];
+                    if !l[i * n + j].is_finite() {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(Matrix {
+            rows: n,
+            cols: n,
+            data: l,
+        })
+    }
+
+    /// Solve `A x = b` for symmetric positive definite `A`
+    /// via Cholesky forward/back substitution (about twice
+    /// as fast and more stable than general elimination when
+    /// it applies; `None` when it does not).
+    pub fn cholesky_solve(&self, b: &[f64]) -> Option<Vec<f64>> {
+        if b.len() != self.rows || b.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let l = self.cholesky()?;
+        let n = self.rows;
+        // Forward: L y = b.
+        let mut y = vec![0.0; n];
+        for i in 0..n {
+            let mut sum = b[i];
+            for k in 0..i {
+                sum -= l.data[i * n + k] * y[k];
+            }
+            y[i] = sum / l.data[i * n + i];
+            if !y[i].is_finite() {
+                return None;
+            }
+        }
+        // Back: L^T x = y.
+        let mut x = vec![0.0; n];
+        for i in (0..n).rev() {
+            let mut sum = y[i];
+            for k in i + 1..n {
+                sum -= l.data[k * n + i] * x[k];
+            }
+            x[i] = sum / l.data[i * n + i];
+            if !x[i].is_finite() {
+                return None;
+            }
+        }
+        Some(x)
+    }
+
+    /// Householder QR: `A = Q R` with `Q` orthogonal
+    /// (m x m) and `R` upper trapezoidal (m x n). Requires
+    /// `rows >= cols`; wide matrices are refused rather than
+    /// silently transposed into a different problem.
+    pub fn qr(&self) -> Option<(Matrix, Matrix)> {
+        let (m, n) = (self.rows, self.cols);
+        if m < n {
+            return None;
+        }
+        let mut r = self.data.clone();
+        let mut q = vec![0.0; m * m];
+        for i in 0..m {
+            q[i * m + i] = 1.0;
+        }
+        for k in 0..n {
+            // Reflector for the column segment R[k..m][k].
+            let norm = (k..m).map(|i| r[i * n + k]).fold(0.0, f64::hypot);
+            if norm == 0.0 {
+                continue; // already zero below the diagonal
+            }
+            let alpha = if r[k * n + k] >= 0.0 { -norm } else { norm };
+            let mut v: Vec<f64> = (k..m).map(|i| r[i * n + k]).collect();
+            v[0] -= alpha;
+            let vnorm = v.iter().copied().fold(0.0, f64::hypot);
+            if vnorm == 0.0 || !vnorm.is_finite() {
+                continue;
+            }
+            for x in &mut v {
+                *x /= vnorm;
+            }
+            // R[k..][k..] -= 2 v (v^T R[k..][k..])
+            for c in k..n {
+                let dot: f64 = (0..m - k).map(|i| v[i] * r[(k + i) * n + c]).sum();
+                for i in 0..m - k {
+                    r[(k + i) * n + c] -= 2.0 * v[i] * dot;
+                }
+            }
+            // Q[:, k..] -= 2 (Q[:, k..] v) v^T  (builds
+            // Q = H_0 H_1 ... so that A = Q R).
+            for row in 0..m {
+                let dot: f64 = (0..m - k).map(|i| q[row * m + k + i] * v[i]).sum();
+                for i in 0..m - k {
+                    q[row * m + k + i] -= 2.0 * dot * v[i];
+                }
+            }
+            // Exact zeros below the diagonal (rounding dust
+            // there would break triangular solves).
+            r[k * n + k] = alpha;
+            for i in k + 1..m {
+                r[i * n + k] = 0.0;
+            }
+        }
+        if r.iter().chain(&q).any(|v| !v.is_finite()) {
+            return None;
+        }
+        Some((
+            Matrix {
+                rows: m,
+                cols: m,
+                data: q,
+            },
+            Matrix {
+                rows: m,
+                cols: n,
+                data: r,
+            },
+        ))
+    }
+
+    /// Least-squares solution of `A x ~= b` (rows >= cols)
+    /// via Householder QR — no normal equations, so the
+    /// condition number is not squared. `None` when `A` is
+    /// rank-deficient within a relative pivot tolerance:
+    /// returning one arbitrary minimiser would hide that the
+    /// problem has infinitely many.
+    pub fn least_squares(&self, b: &[f64]) -> Option<LeastSquares> {
+        if b.len() != self.rows || b.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let (m, n) = (self.rows, self.cols);
+        let (q, r) = self.qr()?;
+        let diag_scale = (0..n).map(|i| r.data[i * n + i].abs()).fold(0.0, f64::max);
+        if diag_scale == 0.0 {
+            return None;
+        }
+        let tol = diag_scale * f64::EPSILON * m.max(n) as f64 * 8.0;
+        if (0..n).any(|i| r.data[i * n + i].abs() <= tol) {
+            return None; // rank deficient
+        }
+        // y = Q^T b, then back-substitute R[0..n] x = y[0..n].
+        let y: Vec<f64> = (0..m)
+            .map(|c| (0..m).map(|row| q.data[row * m + c] * b[row]).sum())
+            .collect();
+        if y.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let mut x = vec![0.0; n];
+        for i in (0..n).rev() {
+            let mut sum = y[i];
+            for c in i + 1..n {
+                sum -= r.data[i * n + c] * x[c];
+            }
+            x[i] = sum / r.data[i * n + i];
+            if !x[i].is_finite() {
+                return None;
+            }
+        }
+        let fitted = self.mul_vec(&x)?;
+        let residual_norm = fitted
+            .iter()
+            .zip(b)
+            .map(|(f, b)| f - b)
+            .fold(0.0, f64::hypot);
+        residual_norm.is_finite().then_some(LeastSquares {
+            x,
+            residual_norm,
+            rank: n,
+        })
+    }
+
+    /// Eigendecomposition of a symmetric matrix by cyclic
+    /// Jacobi rotations. `None` for non-square or
+    /// non-symmetric input, or if the sweeps fail to
+    /// converge (they do not for finite symmetric input at
+    /// these sizes, but the cap is honest).
+    pub fn symmetric_eigen(&self) -> Option<EigenDecomposition> {
+        if self.rows != self.cols || !self.is_symmetric() {
+            return None;
+        }
+        let n = self.rows;
+        // Symmetrise exactly: is_symmetric allowed a relative
+        // tolerance, and Jacobi assumes exact symmetry.
+        let mut a = self.data.clone();
+        for r in 0..n {
+            for c in r + 1..n {
+                let avg = (a[r * n + c] + a[c * n + r]) / 2.0;
+                a[r * n + c] = avg;
+                a[c * n + r] = avg;
+            }
+        }
+        let mut v = vec![0.0; n * n];
+        for i in 0..n {
+            v[i * n + i] = 1.0;
+        }
+        let scale = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        if scale == 0.0 {
+            return Some(EigenDecomposition {
+                values: vec![0.0; n],
+                vectors: Matrix {
+                    rows: n,
+                    cols: n,
+                    data: v,
+                },
+            });
+        }
+        let tol = scale * 1e-15;
+        let mut converged = false;
+        for _sweep in 0..100 {
+            let off: f64 = (0..n)
+                .flat_map(|r| (r + 1..n).map(move |c| (r, c)))
+                .map(|(r, c)| a[r * n + c])
+                .fold(0.0, f64::hypot);
+            if off <= tol {
+                converged = true;
+                break;
+            }
+            for p in 0..n {
+                for q in p + 1..n {
+                    let apq = a[p * n + q];
+                    if apq.abs() <= tol * 0.01 {
+                        continue;
+                    }
+                    // Stable Jacobi rotation (Golub & Van Loan).
+                    let tau = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
+                    let t = tau.signum() / (tau.abs() + (1.0 + tau * tau).sqrt());
+                    let c = 1.0 / (1.0 + t * t).sqrt();
+                    let s = t * c;
+                    for k in 0..n {
+                        let (akp, akq) = (a[k * n + p], a[k * n + q]);
+                        a[k * n + p] = c * akp - s * akq;
+                        a[k * n + q] = s * akp + c * akq;
+                    }
+                    for k in 0..n {
+                        let (apk, aqk) = (a[p * n + k], a[q * n + k]);
+                        a[p * n + k] = c * apk - s * aqk;
+                        a[q * n + k] = s * apk + c * aqk;
+                    }
+                    for k in 0..n {
+                        let (vkp, vkq) = (v[k * n + p], v[k * n + q]);
+                        v[k * n + p] = c * vkp - s * vkq;
+                        v[k * n + q] = s * vkp + c * vkq;
+                    }
+                }
+            }
+            if a.iter().chain(&v).any(|x| !x.is_finite()) {
+                return None;
+            }
+        }
+        if !converged {
+            // One last check: the final sweep may have landed it.
+            let off: f64 = (0..n)
+                .flat_map(|r| (r + 1..n).map(move |c| (r, c)))
+                .map(|(r, c)| a[r * n + c])
+                .fold(0.0, f64::hypot);
+            if off > scale * 1e-12 {
+                return None;
+            }
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&i, &j| {
+            a[j * n + j]
+                .partial_cmp(&a[i * n + i])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let values: Vec<f64> = order.iter().map(|&i| a[i * n + i]).collect();
+        let mut vectors = vec![0.0; n * n];
+        for (new_col, &old_col) in order.iter().enumerate() {
+            // Sign-normalise: largest component positive.
+            let pivot = (0..n)
+                .max_by(|&r1, &r2| {
+                    v[r1 * n + old_col]
+                        .abs()
+                        .partial_cmp(&v[r2 * n + old_col].abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap_or(0);
+            let sign = if v[pivot * n + old_col] < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            for r in 0..n {
+                vectors[r * n + new_col] = sign * v[r * n + old_col];
+            }
+        }
+        values
+            .iter()
+            .all(|x| x.is_finite())
+            .then_some(EigenDecomposition {
+                values,
+                vectors: Matrix {
+                    rows: n,
+                    cols: n,
+                    data: vectors,
+                },
+            })
+    }
+}
+
+// ---------- polynomial arithmetic & real roots ----------
+
+fn poly_trim(coeffs: &[f64]) -> Vec<f64> {
+    let mut end = coeffs.len();
+    while end > 1 && coeffs[end - 1] == 0.0 {
+        end -= 1;
+    }
+    coeffs[..end].to_vec()
+}
+
+/// Sum of two ascending-coefficient polynomials.
+pub fn poly_add(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
+    check_coeffs(a)?;
+    check_coeffs(b)?;
+    let mut out = vec![0.0; a.len().max(b.len())];
+    for (i, c) in a.iter().enumerate() {
+        out[i] += c;
+    }
+    for (i, c) in b.iter().enumerate() {
+        out[i] += c;
+    }
+    out.iter().all(|c| c.is_finite()).then(|| poly_trim(&out))
+}
+
+/// Product of two polynomials; `None` past the degree cap
+/// or on coefficient overflow.
+pub fn poly_mul(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
+    check_coeffs(a)?;
+    check_coeffs(b)?;
+    if a.len() + b.len() - 2 > MAX_POLY_DEGREE {
+        return None;
+    }
+    let mut out = vec![0.0; a.len() + b.len() - 1];
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            out[i + j] += x * y;
+            if !out[i + j].is_finite() {
+                return None;
+            }
+        }
+    }
+    Some(poly_trim(&out))
+}
+
+/// Polynomial long division: `(quotient, remainder)` with
+/// `a = quotient * b + remainder`, `deg remainder < deg b`.
+/// `None` when `b` is the zero polynomial.
+pub fn poly_divmod(a: &[f64], b: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+    check_coeffs(a)?;
+    check_coeffs(b)?;
+    let b = poly_trim(b);
+    if b.len() == 1 && b[0] == 0.0 {
+        return None;
+    }
+    let mut rem = poly_trim(a);
+    if rem.len() < b.len() {
+        return Some((vec![0.0], rem));
+    }
+    let mut quot = vec![0.0; rem.len() - b.len() + 1];
+    let lead = b[b.len() - 1];
+    while rem.len() >= b.len() && !(rem.len() == 1 && rem[0] == 0.0) {
+        let shift = rem.len() - b.len();
+        let factor = rem[rem.len() - 1] / lead;
+        if !factor.is_finite() {
+            return None;
+        }
+        quot[shift] = factor;
+        for i in 0..b.len() {
+            rem[shift + i] -= factor * b[i];
+        }
+        rem = poly_trim(&rem);
+        // Rounding dust in the eliminated leading term can
+        // keep the length from shrinking; force progress.
+        if rem.len() >= b.len() && rem[rem.len() - 1].abs() <= f64::EPSILON * lead.abs() {
+            rem.pop();
+            if rem.is_empty() {
+                rem = vec![0.0];
+            }
+        }
+    }
+    if quot.iter().chain(&rem).any(|c| !c.is_finite()) {
+        return None;
+    }
+    Some((poly_trim(&quot), poly_trim(&rem)))
+}
+
+/// Composition `outer(inner(x))`, degree-capped.
+pub fn poly_compose(outer: &[f64], inner: &[f64]) -> Option<Vec<f64>> {
+    check_coeffs(outer)?;
+    check_coeffs(inner)?;
+    let outer = poly_trim(outer);
+    let inner = poly_trim(inner);
+    if (outer.len() - 1) * (inner.len() - 1).max(1) > MAX_POLY_DEGREE && outer.len() > 1 {
+        return None;
+    }
+    // Horner in polynomial arithmetic.
+    let mut acc = vec![*outer.last()?];
+    for c in outer.iter().rev().skip(1) {
+        acc = poly_mul(&acc, &inner)?;
+        acc[0] += c;
+        if !acc[0].is_finite() {
+            return None;
+        }
+    }
+    Some(poly_trim(&acc))
+}
+
+fn poly_term_scale(coeffs: &[f64], x: f64) -> f64 {
+    let ax = x.abs().max(1.0);
+    coeffs
+        .iter()
+        .enumerate()
+        .map(|(i, c)| c.abs() * ax.powi(i as i32))
+        .sum()
+}
+
+fn poly_bisect(coeffs: &[f64], mut lo: f64, mut hi: f64, mut flo: f64) -> f64 {
+    for _ in 0..200 {
+        let mid = lo / 2.0 + hi / 2.0;
+        if mid == lo || mid == hi {
+            break;
+        }
+        let fm = match poly_eval(coeffs, mid) {
+            Some(v) => v,
+            None => break,
+        };
+        if fm == 0.0 {
+            return mid;
+        }
+        if (fm < 0.0) == (flo < 0.0) {
+            lo = mid;
+            flo = fm;
+        } else {
+            hi = mid;
+        }
+    }
+    lo / 2.0 + hi / 2.0
+}
+
+fn poly_roots_rec(coeffs: &[f64]) -> Vec<f64> {
+    let coeffs = poly_trim(coeffs);
+    match coeffs.len() {
+        0 | 1 => Vec::new(), // constant (zero poly: every x; report none)
+        2 => {
+            let r = -coeffs[0] / coeffs[1];
+            if r.is_finite() {
+                vec![r]
+            } else {
+                Vec::new()
+            }
+        }
+        3 => {
+            let (c, b, a) = (coeffs[0], coeffs[1], coeffs[2]);
+            let disc = b * b - 4.0 * a * c;
+            if disc < 0.0 {
+                // Tolerate rounding dust on a double root.
+                if disc >= -1e-12 * (b * b + (4.0 * a * c).abs()) {
+                    vec![-b / (2.0 * a)]
+                } else {
+                    Vec::new()
+                }
+            } else if disc == 0.0 {
+                vec![-b / (2.0 * a)]
+            } else {
+                // Cancellation-safe form.
+                let q = -0.5 * (b + b.signum() * disc.sqrt());
+                let mut roots = vec![q / a, c / q];
+                roots.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                roots
+            }
+        }
+        _ => {
+            // Roots of the derivative partition the line into
+            // monotonic segments; each segment holds at most
+            // one root, found by sign change / bisection.
+            // Tangential (even-multiplicity) roots sit exactly
+            // at critical points and are caught by value.
+            let deriv = match poly_derivative(&coeffs) {
+                Some(d) => d,
+                None => return Vec::new(),
+            };
+            let crits = poly_roots_rec(&deriv);
+            // Cauchy bound: every root has |x| <= bound.
+            let lead = coeffs[coeffs.len() - 1].abs();
+            let bound = 1.0
+                + coeffs[..coeffs.len() - 1]
+                    .iter()
+                    .map(|c| (c / lead).abs())
+                    .fold(0.0, f64::max);
+            if !bound.is_finite() {
+                return Vec::new();
+            }
+            let mut points = vec![-bound];
+            points.extend(crits.iter().copied().filter(|c| c.abs() < bound));
+            points.push(bound);
+            // Tangential roots at critical points first (see
+            // below): segment sign changes within rounding
+            // distance of one are the same root seen through
+            // an approximate critical point, not neighbours.
+            let mut tangential = Vec::new();
+            for &c in &crits {
+                if let Some(fc) = poly_eval(&coeffs, c) {
+                    if fc.abs() <= 1e-10 * poly_term_scale(&coeffs, c) {
+                        tangential.push(c);
+                    }
+                }
+            }
+            let mut roots = Vec::new();
+            for w in points.windows(2) {
+                let (lo, hi) = (w[0], w[1]);
+                let (flo, fhi) = match (poly_eval(&coeffs, lo), poly_eval(&coeffs, hi)) {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => continue,
+                };
+                if flo == 0.0 {
+                    roots.push(lo);
+                } else if (flo < 0.0) != (fhi < 0.0) && fhi != 0.0 {
+                    roots.push(poly_bisect(&coeffs, lo, hi, flo));
+                }
+            }
+            roots.retain(|r| {
+                !tangential
+                    .iter()
+                    .any(|c| (r - c).abs() <= 1e-6 * (1.0 + c.abs()))
+            });
+            roots.extend(tangential);
+            roots.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            roots.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs())));
+            roots
+        }
+    }
+}
+
+/// Distinct real roots of a polynomial (ascending
+/// coefficients), sorted ascending. Derivative-partition
+/// isolation: no grid, so narrow root pairs are not missed
+/// the way sampling misses them; even-multiplicity roots
+/// are reported once. `None` on hostile coefficients; a
+/// constant polynomial (including zero) has no isolated
+/// roots and returns an empty vec.
+pub fn poly_real_roots(coeffs: &[f64]) -> Option<Vec<f64>> {
+    check_coeffs(coeffs)?;
+    let trimmed = poly_trim(coeffs);
+    // Normalise by the largest coefficient so evaluation
+    // near the Cauchy bound cannot overflow spuriously.
+    let scale = trimmed.iter().fold(0.0f64, |m, c| m.max(c.abs()));
+    if scale == 0.0 {
+        return Some(Vec::new());
+    }
+    let normed: Vec<f64> = trimmed.iter().map(|c| c / scale).collect();
+    let roots = poly_roots_rec(&normed);
+    roots.iter().all(|r| r.is_finite()).then_some(roots)
+}
+
+// ---------- interpolation ----------
+
+fn check_nodes(xs: &[f64], ys: &[f64]) -> Option<()> {
+    if xs.len() != ys.len() || xs.len() < 2 || xs.len() > MAX_INTERPOLATION_POINTS {
+        return None;
+    }
+    if xs.iter().chain(ys).any(|v| !v.is_finite()) {
+        return None;
+    }
+    // Strictly increasing nodes: duplicates make divided
+    // differences divide by zero, and unsorted input is a
+    // caller bug we refuse to guess at.
+    xs.windows(2).all(|w| w[1] > w[0]).then_some(())
+}
+
+/// Newton divided-difference coefficients for the nodes.
+/// Evaluating with [`interpolate_newton`] extrapolates
+/// outside the node range (that is what the polynomial
+/// does); callers who must not extrapolate should range
+/// check, or use [`CubicSpline`], which refuses.
+pub fn newton_coefficients(xs: &[f64], ys: &[f64]) -> Option<Vec<f64>> {
+    check_nodes(xs, ys)?;
+    let mut coef = ys.to_vec();
+    for j in 1..xs.len() {
+        for i in (j..xs.len()).rev() {
+            coef[i] = (coef[i] - coef[i - 1]) / (xs[i] - xs[i - j]);
+            if !coef[i].is_finite() {
+                return None;
+            }
+        }
+    }
+    Some(coef)
+}
+
+pub fn interpolate_newton(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
+    if !x.is_finite() {
+        return None;
+    }
+    let coef = newton_coefficients(xs, ys)?;
+    let mut acc = *coef.last()?;
+    for i in (0..coef.len() - 1).rev() {
+        acc = acc * (x - xs[i]) + coef[i];
+        if !acc.is_finite() {
+            return None;
+        }
+    }
+    Some(acc)
+}
+
+/// Barycentric weights for Lagrange interpolation (the
+/// numerically stable form for arbitrary nodes).
+pub fn barycentric_weights(xs: &[f64]) -> Option<Vec<f64>> {
+    if xs.len() < 2 || xs.len() > MAX_INTERPOLATION_POINTS {
+        return None;
+    }
+    if xs.iter().any(|v| !v.is_finite()) || xs.windows(2).any(|w| w[1] <= w[0]) {
+        return None;
+    }
+    let mut weights = vec![1.0; xs.len()];
+    for i in 0..xs.len() {
+        let mut prod = 1.0;
+        for j in 0..xs.len() {
+            if i != j {
+                prod *= xs[i] - xs[j];
+                if prod == 0.0 || !prod.is_finite() {
+                    return None;
+                }
+            }
+        }
+        weights[i] = 1.0 / prod;
+        if !weights[i].is_finite() {
+            return None;
+        }
+    }
+    Some(weights)
+}
+
+pub fn interpolate_barycentric(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
+    if !x.is_finite() {
+        return None;
+    }
+    check_nodes(xs, ys)?;
+    // Exact node hit: return the value, do not divide by 0.
+    if let Some(i) = xs.iter().position(|&node| node == x) {
+        return Some(ys[i]);
+    }
+    let weights = barycentric_weights(xs)?;
+    let (mut num, mut den) = (0.0, 0.0);
+    for i in 0..xs.len() {
+        let term = weights[i] / (x - xs[i]);
+        num += term * ys[i];
+        den += term;
+    }
+    let value = num / den;
+    value.is_finite().then_some(value)
+}
+
+/// Natural cubic spline (zero second derivative at the
+/// ends). Unlike the polynomial interpolants it refuses to
+/// extrapolate: evaluation outside the node range is
+/// `None`, because a spline extension is invention.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CubicSpline {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    second: Vec<f64>,
+}
+
+impl CubicSpline {
+    pub fn new(xs: &[f64], ys: &[f64]) -> Option<CubicSpline> {
+        check_nodes(xs, ys)?;
+        let n = xs.len();
+        let h: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+        // Tridiagonal system for interior second derivatives,
+        // solved with the Thomas algorithm (diagonally
+        // dominant by construction, no pivoting needed).
+        let mut second = vec![0.0; n];
+        if n > 2 {
+            let m = n - 2;
+            let (mut a, mut b, mut c, mut d) =
+                (vec![0.0; m], vec![0.0; m], vec![0.0; m], vec![0.0; m]);
+            for i in 0..m {
+                a[i] = h[i];
+                b[i] = 2.0 * (h[i] + h[i + 1]);
+                c[i] = h[i + 1];
+                d[i] = 6.0 * ((ys[i + 2] - ys[i + 1]) / h[i + 1] - (ys[i + 1] - ys[i]) / h[i]);
+                if !d[i].is_finite() {
+                    return None;
+                }
+            }
+            for i in 1..m {
+                let factor = a[i] / b[i - 1];
+                b[i] -= factor * c[i - 1];
+                d[i] -= factor * d[i - 1];
+                if b[i] == 0.0 || !b[i].is_finite() || !d[i].is_finite() {
+                    return None;
+                }
+            }
+            let mut interior = vec![0.0; m];
+            for i in (0..m).rev() {
+                let next = if i + 1 < m { interior[i + 1] } else { 0.0 };
+                interior[i] = (d[i] - c[i] * next) / b[i];
+                if !interior[i].is_finite() {
+                    return None;
+                }
+            }
+            second[1..n - 1].copy_from_slice(&interior);
+        }
+        Some(CubicSpline {
+            xs: xs.to_vec(),
+            ys: ys.to_vec(),
+            second,
+        })
+    }
+
+    fn segment(&self, x: f64) -> Option<usize> {
+        if !x.is_finite() || x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
+            return None;
+        }
+        let idx = self.xs.partition_point(|&node| node <= x);
+        Some(idx.saturating_sub(1).min(self.xs.len() - 2))
+    }
+
+    pub fn eval(&self, x: f64) -> Option<f64> {
+        let i = self.segment(x)?;
+        let h = self.xs[i + 1] - self.xs[i];
+        let (a, b) = ((self.xs[i + 1] - x) / h, (x - self.xs[i]) / h);
+        let value = a * self.ys[i]
+            + b * self.ys[i + 1]
+            + ((a * a * a - a) * self.second[i] + (b * b * b - b) * self.second[i + 1]) * h * h
+                / 6.0;
+        value.is_finite().then_some(value)
+    }
+
+    pub fn derivative(&self, x: f64) -> Option<f64> {
+        let i = self.segment(x)?;
+        let h = self.xs[i + 1] - self.xs[i];
+        let (a, b) = ((self.xs[i + 1] - x) / h, (x - self.xs[i]) / h);
+        let value = (self.ys[i + 1] - self.ys[i]) / h
+            + ((3.0 * b * b - 1.0) * self.second[i + 1] - (3.0 * a * a - 1.0) * self.second[i]) * h
+                / 6.0;
+        value.is_finite().then_some(value)
+    }
+
+    /// Exact integral of the spline over `[lo, hi]`, which
+    /// must lie inside the node range.
+    pub fn integral(&self, lo: f64, hi: f64) -> Option<f64> {
+        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+            return None;
+        }
+        self.segment(lo)?;
+        self.segment(hi)?;
+        // Antiderivative within segment i at point x.
+        let anti = |i: usize, x: f64| -> f64 {
+            let h = self.xs[i + 1] - self.xs[i];
+            let (a, b) = ((self.xs[i + 1] - x) / h, (x - self.xs[i]) / h);
+            h * (self.ys[i] * (1.0 - a * a) / 2.0
+                + self.ys[i + 1] * b * b / 2.0
+                + h * h / 6.0
+                    * (self.second[i] * (a * a / 2.0 - a.powi(4) / 4.0)
+                        + self.second[i + 1] * (b.powi(4) / 4.0 - b * b / 2.0)))
+        };
+        let (first, last) = (self.segment(lo)?, self.segment(hi)?);
+        let mut total = 0.0;
+        for i in first..=last {
+            let seg_lo = if i == first { lo } else { self.xs[i] };
+            let seg_hi = if i == last { hi } else { self.xs[i + 1] };
+            total += anti(i, seg_hi) - anti(i, seg_lo);
+            if !total.is_finite() {
+                return None;
+            }
+        }
+        Some(total)
+    }
+}
+
+// ---------- one-dimensional optimisation ----------
+
+/// A located optimum with its value and iteration count.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Optimum {
+    pub x: f64,
+    pub fx: f64,
+    pub iterations: usize,
+}
+
+fn check_optimize(expr: &str, lo: f64, hi: f64, tol: f64) -> Option<()> {
+    if expr.is_empty()
+        || expr.len() > 4096
+        || !lo.is_finite()
+        || !hi.is_finite()
+        || lo >= hi
+        || !tol.is_finite()
+        || tol <= 0.0
+    {
+        return None;
+    }
+    Some(())
+}
+
+/// Reject an "optimum" that is really a pole: neighbours on
+/// both sides with opposite signs and magnitudes dwarfing
+/// the endpoint scale mean the search slid into a
+/// discontinuity (e.g. minimising `1/x` across 0), where
+/// reporting a huge finite value would be a lie.
+fn optimum_is_pole(expr: &str, x: f64, lo: f64, hi: f64) -> bool {
+    let endpoint_scale = [lo, hi]
+        .iter()
+        .filter_map(|&e| eval_expr(expr, e))
+        .map(|v| v.abs())
+        .fold(1.0f64, f64::max);
+    let h = 1e-6 * (1.0 + x.abs());
+    if x - h <= lo || x + h >= hi {
+        return false;
+    }
+    match (eval_expr(expr, x - h), eval_expr(expr, x + h)) {
+        (Some(left), Some(right)) => {
+            (left < 0.0) != (right < 0.0)
+                && left.abs() > 100.0 * endpoint_scale
+                && right.abs() > 100.0 * endpoint_scale
+        }
+        _ => true,
+    }
+}
+
+/// Golden-section minimisation of an expression in `x` on
+/// `[lo, hi]`. Assumes unimodality on the interval (with
+/// several local minima it finds one of them); endpoints
+/// are honoured, so a monotone function minimises at the
+/// correct end. `None` if evaluation fails anywhere probed.
+pub fn golden_minimize(expr: &str, lo: f64, hi: f64, tol: f64) -> Option<Optimum> {
+    check_optimize(expr, lo, hi, tol)?;
+    golden_minimize_sign(expr, lo, hi, tol, 1.0)
+}
+
+pub fn golden_maximize(expr: &str, lo: f64, hi: f64, tol: f64) -> Option<Optimum> {
+    check_optimize(expr, lo, hi, tol)?;
+    golden_minimize_sign(expr, lo, hi, tol, -1.0)
+}
+
+fn golden_minimize_sign(expr: &str, lo: f64, hi: f64, tol: f64, sign: f64) -> Option<Optimum> {
+    let f = |x: f64| eval_expr(expr, x).map(|v| sign * v);
+    let inv_phi = (5.0f64.sqrt() - 1.0) / 2.0;
+    let (mut a, mut b) = (lo, hi);
+    let mut c = b - inv_phi * (b - a);
+    let mut d = a + inv_phi * (b - a);
+    let (mut fc, mut fd) = (f(c)?, f(d)?);
+    // Track the best probed point too: on a discontinuous
+    // function the bracket can walk away from a pole it
+    // probed, and reporting a tame endpoint would hide it.
+    let mut probed = if fc <= fd { (c, fc) } else { (d, fd) };
+    let mut iterations = 0;
+    while (b - a) > tol.max(a.abs().max(b.abs()) * f64::EPSILON * 4.0)
+        && iterations < MAX_OPTIMIZE_ITERATIONS
+    {
+        iterations += 1;
+        if fc <= fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - inv_phi * (b - a);
+            fc = f(c)?;
+            if fc < probed.1 {
+                probed = (c, fc);
+            }
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + inv_phi * (b - a);
+            fd = f(d)?;
+            if fd < probed.1 {
+                probed = (d, fd);
+            }
+        }
+    }
+    // Compare the bracket midpoint against both endpoints so
+    // monotone functions report the true end, not near it.
+    let mid = a / 2.0 + b / 2.0;
+    let mut best = (mid, f(mid)?);
+    if probed.1 < best.1 {
+        best = probed;
+    }
+    for x in [lo, hi] {
+        let fx = f(x)?;
+        if fx < best.1 {
+            best = (x, fx);
+        }
+    }
+    if optimum_is_pole(expr, best.0, lo, hi) {
+        return None;
+    }
+    Some(Optimum {
+        x: best.0,
+        fx: sign * best.1,
+        iterations,
+    })
+}
+
+/// Brent minimisation: inverse parabolic interpolation with
+/// golden-section fallback, converging superlinearly on
+/// smooth functions while never leaving `[lo, hi]`. Same
+/// unimodality caveat as [`golden_minimize`].
+pub fn brent_minimize(expr: &str, lo: f64, hi: f64, tol: f64) -> Option<Optimum> {
+    check_optimize(expr, lo, hi, tol)?;
+    brent_minimize_sign(expr, lo, hi, tol, 1.0)
+}
+
+pub fn brent_maximize(expr: &str, lo: f64, hi: f64, tol: f64) -> Option<Optimum> {
+    check_optimize(expr, lo, hi, tol)?;
+    brent_minimize_sign(expr, lo, hi, tol, -1.0)
+}
+
+fn brent_minimize_sign(expr: &str, lo: f64, hi: f64, tol: f64, sign: f64) -> Option<Optimum> {
+    let f = |x: f64| eval_expr(expr, x).map(|v| sign * v);
+    let inv_phi2 = (3.0 - 5.0f64.sqrt()) / 2.0; // 1 - 1/phi
+    let (mut a, mut b) = (lo, hi);
+    let mut x = a + inv_phi2 * (b - a);
+    let (mut w, mut v) = (x, x);
+    let (mut fx, mut fw, mut fv) = (f(x)?, f(x)?, f(x)?);
+    let (mut d, mut e) = (0.0f64, 0.0f64);
+    let mut iterations = 0;
+    for _ in 0..MAX_OPTIMIZE_ITERATIONS {
+        iterations += 1;
+        let mid = a / 2.0 + b / 2.0;
+        let tol1 = tol.max(x.abs() * f64::EPSILON * 4.0);
+        if (x - mid).abs() <= 2.0 * tol1 - (b - a) / 2.0 {
+            break;
+        }
+        let mut parabolic = false;
+        if e.abs() > tol1 {
+            // Inverse parabolic step through (v,fv),(w,fw),(x,fx).
+            let r = (x - w) * (fx - fv);
+            let mut q = (x - v) * (fx - fw);
+            let mut p = (x - v) * q - (x - w) * r;
+            q = 2.0 * (q - r);
+            if q > 0.0 {
+                p = -p;
+            }
+            q = q.abs();
+            let etemp = e;
+            e = d;
+            if p.abs() < (0.5 * q * etemp).abs() && p > q * (a - x) && p < q * (b - x) && q != 0.0 {
+                d = p / q;
+                parabolic = true;
+                if (x + d - a) < 2.0 * tol1 || (b - x - d) < 2.0 * tol1 {
+                    d = if mid >= x { tol1 } else { -tol1 };
+                }
+            }
+        }
+        if !parabolic {
+            e = if x >= mid { a - x } else { b - x };
+            d = inv_phi2 * e;
+        }
+        let u = if d.abs() >= tol1 {
+            x + d
+        } else if d > 0.0 {
+            x + tol1
+        } else {
+            x - tol1
+        };
+        if u <= a.min(b) || u >= a.max(b) || !u.is_finite() {
+            break;
+        }
+        let fu = f(u)?;
+        if fu <= fx {
+            if u >= x {
+                a = x;
+            } else {
+                b = x;
+            }
+            v = w;
+            fv = fw;
+            w = x;
+            fw = fx;
+            x = u;
+            fx = fu;
+        } else {
+            if u < x {
+                a = u;
+            } else {
+                b = u;
+            }
+            if fu <= fw || w == x {
+                v = w;
+                fv = fw;
+                w = u;
+                fw = fu;
+            } else if fu <= fv || v == x || v == w {
+                v = u;
+                fv = fu;
+            }
+        }
+    }
+    let mut best = (x, fx);
+    for end in [lo, hi] {
+        let fe = f(end)?;
+        if fe < best.1 {
+            best = (end, fe);
+        }
+    }
+    if optimum_is_pole(expr, best.0, lo, hi) {
+        return None;
+    }
+    Some(Optimum {
+        x: best.0,
+        fx: sign * best.1,
+        iterations,
+    })
+}
+
+// ---------- FFT / convolution ----------
+
+fn check_complex_slice(values: &[Complex]) -> Option<()> {
+    values
+        .iter()
+        .all(|z| z.re.is_finite() && z.im.is_finite())
+        .then_some(())
+}
+
+/// Naive DFT for arbitrary lengths (capped); the reference
+/// the FFT is tested against, and the honest route for
+/// non-power-of-two lengths.
+pub fn dft(values: &[Complex], inverse: bool) -> Option<Vec<Complex>> {
+    if values.is_empty() || values.len() > MAX_DFT_LEN {
+        return None;
+    }
+    check_complex_slice(values)?;
+    let n = values.len();
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (j, z) in values.iter().enumerate() {
+            let angle = sign * std::f64::consts::TAU * (k * j) as f64 / n as f64;
+            let (c, s) = (angle.cos(), angle.sin());
+            re += z.re * c - z.im * s;
+            im += z.re * s + z.im * c;
+        }
+        if inverse {
+            re /= n as f64;
+            im /= n as f64;
+        }
+        out.push(Complex::new(re, im)?);
+    }
+    Some(out)
+}
+
+/// Iterative radix-2 FFT. Length must be a power of two up
+/// to [`MAX_FFT_LEN`]; anything else is `None` (use
+/// [`dft`], or zero-pad deliberately — padding changes bin
+/// spacing, so we do not do it silently).
+pub fn fft(values: &[Complex], inverse: bool) -> Option<Vec<Complex>> {
+    let n = values.len();
+    if n == 0 || n > MAX_FFT_LEN || !n.is_power_of_two() {
+        return None;
+    }
+    check_complex_slice(values)?;
+    let mut a = values.to_vec();
+    // Bit-reversal permutation.
+    let bits = n.trailing_zeros();
+    for i in 0..n {
+        let j = (i as u32).reverse_bits() >> (32 - bits);
+        let j = j as usize;
+        if j > i {
+            a.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut len = 2;
+    while len <= n {
+        let angle = sign * std::f64::consts::TAU / len as f64;
+        let wlen = Complex::new(angle.cos(), angle.sin())?;
+        for chunk in a.chunks_mut(len) {
+            let mut w = Complex::new(1.0, 0.0)?;
+            for i in 0..len / 2 {
+                let u = chunk[i];
+                let v = chunk[i + len / 2].mul(w)?;
+                chunk[i] = u.add(v)?;
+                chunk[i + len / 2] = u.sub(v)?;
+                w = w.mul(wlen)?;
+            }
+        }
+        len *= 2;
+    }
+    if inverse {
+        for z in &mut a {
+            z.re /= n as f64;
+            z.im /= n as f64;
+        }
+    }
+    check_complex_slice(&a)?;
+    Some(a)
+}
+
+/// Linear convolution of two real sequences via zero-padded
+/// FFT. `None` on empty/non-finite input or when the padded
+/// length would exceed [`MAX_FFT_LEN`].
+pub fn convolution(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    if a.iter().chain(b).any(|v| !v.is_finite()) {
+        return None;
+    }
+    let need = a.len().checked_add(b.len())?.checked_sub(1)?;
+    let n = need.next_power_of_two();
+    if n > MAX_FFT_LEN {
+        return None;
+    }
+    let pad = |seq: &[f64]| -> Vec<Complex> {
+        let mut v: Vec<Complex> = seq.iter().map(|&re| Complex { re, im: 0.0 }).collect();
+        v.resize(n, Complex { re: 0.0, im: 0.0 });
+        v
+    };
+    let fa = fft(&pad(a), false)?;
+    let fb = fft(&pad(b), false)?;
+    let product: Vec<Complex> = fa
+        .iter()
+        .zip(&fb)
+        .map(|(x, y)| x.mul(*y))
+        .collect::<Option<_>>()?;
+    let back = fft(&product, true)?;
+    let out: Vec<f64> = back[..need].iter().map(|z| z.re).collect();
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1874,5 +3147,329 @@ mod tests {
         assert!(simpson_integral("1/x", -1.0, 1.0, 100).is_none());
         assert!(trapezoid_integral("x", 1.0, 1.0, 10).is_none());
         assert!(trapezoid_integral("x", 0.0, f64::NAN, 10).is_none());
+    }
+
+    #[test]
+    fn matrix_norms_sub_scale_symmetry() {
+        let a = mat(&[&[1.0, 2.0], &[3.0, 4.0]]);
+        assert!((a.norm_frobenius().unwrap() - 30.0f64.sqrt()).abs() < 1e-12);
+        assert_eq!(a.norm_one(), Some(6.0));
+        assert_eq!(a.norm_inf(), Some(7.0));
+        assert!(!a.is_symmetric());
+        assert!(mat(&[&[2.0, 1.0], &[1.0, 2.0]]).is_symmetric());
+        assert_eq!(a.sub(&a).unwrap().norm_frobenius(), Some(0.0));
+        assert!(a.sub(&mat(&[&[1.0]])).is_none());
+        assert_eq!(a.scale(2.0).unwrap().get(1, 1), Some(8.0));
+        assert!(a.scale(f64::INFINITY).is_none());
+        assert!(a.scale(1e308).is_none()); // overflow refused
+                                           // Frobenius stays finite where sum-of-squares overflows.
+        let big = mat(&[&[1e308, 1e308]]);
+        assert!(big.norm_frobenius().unwrap().is_finite());
+    }
+
+    #[test]
+    fn cholesky_factor_and_solve() {
+        let a = mat(&[&[4.0, 2.0], &[2.0, 3.0]]);
+        let l = a.cholesky().unwrap();
+        let rebuilt = l.mul(&l.transpose()).unwrap();
+        for r in 0..2 {
+            for c in 0..2 {
+                assert!((rebuilt.get(r, c).unwrap() - a.get(r, c).unwrap()).abs() < 1e-12);
+            }
+        }
+        let x = a.cholesky_solve(&[6.0, 5.0]).unwrap();
+        assert!((x[0] - 1.0).abs() < 1e-12 && (x[1] - 1.0).abs() < 1e-12);
+        // Indefinite, semidefinite, asymmetric, zero: refused.
+        assert!(mat(&[&[1.0, 2.0], &[2.0, 1.0]]).cholesky().is_none());
+        assert!(mat(&[&[1.0, 1.0], &[1.0, 1.0]]).cholesky().is_none());
+        assert!(mat(&[&[4.0, 2.0], &[0.0, 3.0]]).cholesky().is_none());
+        assert!(mat(&[&[0.0]]).cholesky().is_none());
+        assert!(a.cholesky_solve(&[1.0]).is_none());
+        assert!(a.cholesky_solve(&[f64::NAN, 1.0]).is_none());
+    }
+
+    #[test]
+    fn qr_and_least_squares() {
+        let a = mat(&[&[1.0, 1.0], &[1.0, 2.0], &[1.0, 3.0], &[1.0, 4.0]]);
+        let (q, r) = a.qr().unwrap();
+        // Q orthonormal, R upper trapezoidal, A = Q R.
+        let qtq = q.transpose().mul(&q).unwrap();
+        for i in 0..4 {
+            for j in 0..4 {
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((qtq.get(i, j).unwrap() - want).abs() < 1e-12);
+            }
+        }
+        assert_eq!(r.get(2, 0), Some(0.0));
+        assert_eq!(r.get(3, 1), Some(0.0));
+        let qr_prod = q.mul(&r).unwrap();
+        for i in 0..4 {
+            for j in 0..2 {
+                assert!((qr_prod.get(i, j).unwrap() - a.get(i, j).unwrap()).abs() < 1e-12);
+            }
+        }
+        // Fit y = 1 + 2x exactly, then with noise.
+        let exact = a.least_squares(&[3.0, 5.0, 7.0, 9.0]).unwrap();
+        assert!((exact.x[0] - 1.0).abs() < 1e-12 && (exact.x[1] - 2.0).abs() < 1e-12);
+        assert!(exact.residual_norm < 1e-12);
+        assert_eq!(exact.rank, 2);
+        let noisy = a.least_squares(&[3.1, 4.9, 7.2, 8.8]).unwrap();
+        assert!(noisy.residual_norm > 0.0 && noisy.residual_norm < 0.5);
+        // Residual is orthogonal to the column space (normal eqs).
+        let fitted = a.mul_vec(&noisy.x).unwrap();
+        let resid: Vec<f64> = fitted
+            .iter()
+            .zip([3.1, 4.9, 7.2, 8.8])
+            .map(|(f, b)| b - f)
+            .collect();
+        assert!(resid.iter().sum::<f64>().abs() < 1e-9);
+        let weighted: f64 = resid
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i as f64 + 1.0) * r)
+            .sum();
+        assert!(weighted.abs() < 1e-9);
+        // Rank-deficient and wide matrices refused.
+        let deficient = mat(&[&[1.0, 2.0], &[2.0, 4.0], &[3.0, 6.0]]);
+        assert!(deficient.least_squares(&[1.0, 2.0, 3.0]).is_none());
+        assert!(mat(&[&[1.0, 2.0, 3.0]]).qr().is_none());
+        assert!(a.least_squares(&[1.0]).is_none());
+        assert!(a.least_squares(&[1.0, 2.0, 3.0, f64::INFINITY]).is_none());
+    }
+
+    #[test]
+    fn symmetric_eigen_jacobi() {
+        let a = mat(&[&[2.0, 1.0], &[1.0, 2.0]]);
+        let eig = a.symmetric_eigen().unwrap();
+        assert!((eig.values[0] - 3.0).abs() < 1e-12);
+        assert!((eig.values[1] - 1.0).abs() < 1e-12);
+        // A v = lambda v for each column; vectors orthonormal.
+        for col in 0..2 {
+            let vec: Vec<f64> = (0..2).map(|r| eig.vectors.get(r, col).unwrap()).collect();
+            let av = a.mul_vec(&vec).unwrap();
+            for r in 0..2 {
+                assert!((av[r] - eig.values[col] * vec[r]).abs() < 1e-12);
+            }
+            assert!((vec.iter().map(|v| v * v).sum::<f64>() - 1.0).abs() < 1e-12);
+        }
+        // 3x3 with known spectrum: diag-dominant tridiagonal
+        // 2,-1 has eigenvalues 2-2cos(k pi/4) = 2-sqrt2, 2, 2+sqrt2.
+        let t = mat(&[&[2.0, -1.0, 0.0], &[-1.0, 2.0, -1.0], &[0.0, -1.0, 2.0]]);
+        let eig = t.symmetric_eigen().unwrap();
+        let s = 2.0f64.sqrt();
+        assert!((eig.values[0] - (2.0 + s)).abs() < 1e-12);
+        assert!((eig.values[1] - 2.0).abs() < 1e-12);
+        assert!((eig.values[2] - (2.0 - s)).abs() < 1e-12);
+        // Trace = sum of eigenvalues; det = product.
+        assert!((eig.values.iter().sum::<f64>() - t.trace().unwrap()).abs() < 1e-12);
+        // Repeated eigenvalues and zero matrix.
+        let eig = Matrix::identity(3).unwrap().symmetric_eigen().unwrap();
+        assert!(eig.values.iter().all(|v| (v - 1.0).abs() < 1e-12));
+        let eig = mat(&[&[0.0, 0.0], &[0.0, 0.0]]).symmetric_eigen().unwrap();
+        assert_eq!(eig.values, vec![0.0, 0.0]);
+        // Non-symmetric refused.
+        assert!(mat(&[&[1.0, 2.0], &[0.0, 1.0]]).symmetric_eigen().is_none());
+        assert!(mat(&[&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]])
+            .symmetric_eigen()
+            .is_none());
+    }
+
+    #[test]
+    fn polynomial_arithmetic() {
+        // (1 + x)(1 - x) = 1 - x^2
+        assert_eq!(
+            poly_mul(&[1.0, 1.0], &[1.0, -1.0]).unwrap(),
+            vec![1.0, 0.0, -1.0]
+        );
+        assert_eq!(poly_add(&[1.0, 2.0], &[3.0]).unwrap(), vec![4.0, 2.0]);
+        // (x^2 - 1) / (x - 1) = x + 1 remainder 0
+        let (q, r) = poly_divmod(&[-1.0, 0.0, 1.0], &[-1.0, 1.0]).unwrap();
+        assert_eq!(q, vec![1.0, 1.0]);
+        assert_eq!(r, vec![0.0]);
+        // (x^2 + 1) / (x + 1) = x - 1 remainder 2
+        let (q, r) = poly_divmod(&[1.0, 0.0, 1.0], &[1.0, 1.0]).unwrap();
+        assert_eq!(q, vec![-1.0, 1.0]);
+        assert_eq!(r, vec![2.0]);
+        // Identity a = q b + r on a non-trivial case.
+        let a = [3.0, -2.0, 0.0, 5.0, 1.0];
+        let b = [1.0, 2.0, 1.0];
+        let (q, r) = poly_divmod(&a, &b).unwrap();
+        let rebuilt = poly_add(&poly_mul(&q, &b).unwrap(), &r).unwrap();
+        for (got, want) in rebuilt.iter().zip(a.iter()) {
+            assert!((got - want).abs() < 1e-9);
+        }
+        assert!(poly_divmod(&a, &[0.0]).is_none());
+        // Compose: (x^2) o (x + 1) = x^2 + 2x + 1
+        assert_eq!(
+            poly_compose(&[0.0, 0.0, 1.0], &[1.0, 1.0]).unwrap(),
+            vec![1.0, 2.0, 1.0]
+        );
+        assert!(poly_mul(&[f64::NAN], &[1.0]).is_none());
+        assert!(poly_mul(&vec![1.0; 40], &vec![1.0; 40]).is_none()); // degree cap
+    }
+
+    #[test]
+    fn polynomial_real_roots_isolation() {
+        // (x-1)(x-2)(x-3) = x^3 - 6x^2 + 11x - 6
+        let roots = poly_real_roots(&[-6.0, 11.0, -6.0, 1.0]).unwrap();
+        assert_eq!(roots.len(), 3);
+        for (got, want) in roots.iter().zip([1.0, 2.0, 3.0]) {
+            assert!((got - want).abs() < 1e-9, "{got} vs {want}");
+        }
+        // Double root reported once, plus a simple root:
+        // (x-1)^2 (x+2) = x^3 - 3x + 2... expand: (x^2-2x+1)(x+2)
+        // = x^3 + 0x^2 - 3x + 2
+        let roots = poly_real_roots(&[2.0, -3.0, 0.0, 1.0]).unwrap();
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        assert!((roots[0] + 2.0).abs() < 1e-9 && (roots[1] - 1.0).abs() < 1e-9);
+        // No real roots; near miss is not a root.
+        assert!(poly_real_roots(&[1.0, 0.0, 1.0]).unwrap().is_empty());
+        assert!(poly_real_roots(&[1e-6, 0.0, 1.0]).unwrap().is_empty());
+        // x^4 - 5x^2 + 4 = (x^2-1)(x^2-4): four roots.
+        let roots = poly_real_roots(&[4.0, 0.0, -5.0, 0.0, 1.0]).unwrap();
+        assert_eq!(roots.len(), 4);
+        for (got, want) in roots.iter().zip([-2.0, -1.0, 1.0, 2.0]) {
+            assert!((got - want).abs() < 1e-9);
+        }
+        // Large coefficients normalised away.
+        let roots = poly_real_roots(&[-6e200, 11e200, -6e200, 1e200]).unwrap();
+        assert_eq!(roots.len(), 3);
+        // Constant / zero / hostile.
+        assert!(poly_real_roots(&[5.0]).unwrap().is_empty());
+        assert!(poly_real_roots(&[0.0]).unwrap().is_empty());
+        assert!(poly_real_roots(&[f64::INFINITY, 1.0]).is_none());
+        assert!(poly_real_roots(&[]).is_none());
+        // Root residual check on a quintic with irrational roots.
+        let coeffs = [-1.0, -1.0, 0.0, 0.0, 0.0, 1.0]; // x^5 - x - 1
+        let roots = poly_real_roots(&coeffs).unwrap();
+        assert_eq!(roots.len(), 1);
+        assert!(poly_eval(&coeffs, roots[0]).unwrap().abs() < 1e-9);
+    }
+
+    #[test]
+    fn interpolation_newton_barycentric_spline() {
+        let xs = [0.0, 1.0, 2.0, 3.0];
+        let ys = [1.0, 3.0, 7.0, 13.0]; // x^2 + x + 1
+        for x in [0.5, 1.5, 2.25] {
+            let want = x * x + x + 1.0;
+            assert!((interpolate_newton(&xs, &ys, x).unwrap() - want).abs() < 1e-12);
+            assert!((interpolate_barycentric(&xs, &ys, x).unwrap() - want).abs() < 1e-12);
+        }
+        assert_eq!(interpolate_barycentric(&xs, &ys, 2.0), Some(7.0));
+        // Hostile nodes.
+        assert!(interpolate_newton(&[0.0, 0.0], &[1.0, 2.0], 0.5).is_none());
+        assert!(interpolate_newton(&[1.0, 0.0], &[1.0, 2.0], 0.5).is_none());
+        assert!(interpolate_newton(&xs, &[1.0], 0.5).is_none());
+        assert!(interpolate_barycentric(&xs, &ys, f64::NAN).is_none());
+
+        // Natural spline through sin samples: nodes exact,
+        // interior close, extrapolation refused.
+        let n = 17;
+        let xs: Vec<f64> = (0..n)
+            .map(|i| i as f64 * std::f64::consts::PI / 8.0)
+            .collect();
+        let ys: Vec<f64> = xs.iter().map(|x| x.sin()).collect();
+        let spline = CubicSpline::new(&xs, &ys).unwrap();
+        for (x, y) in xs.iter().zip(&ys) {
+            assert!((spline.eval(*x).unwrap() - y).abs() < 1e-12);
+        }
+        assert!((spline.eval(1.0).unwrap() - 1.0f64.sin()).abs() < 1e-4);
+        assert!((spline.derivative(0.0).unwrap() - 1.0).abs() < 0.05);
+        // Integral of sin over [0, 2pi] is 0; over [0, pi] is 2.
+        assert!(spline.integral(0.0, std::f64::consts::TAU).unwrap().abs() < 1e-3);
+        assert!((spline.integral(0.0, std::f64::consts::PI).unwrap() - 2.0).abs() < 1e-3);
+        assert!(spline.eval(-0.1).is_none());
+        assert!(spline.eval(7.0).is_none());
+        assert!(spline.integral(0.0, 7.0).is_none());
+        assert!(spline.integral(2.0, 1.0).is_none());
+        // Two-point spline is the straight line.
+        let line = CubicSpline::new(&[0.0, 2.0], &[1.0, 5.0]).unwrap();
+        assert_eq!(line.eval(1.0), Some(3.0));
+        assert_eq!(line.derivative(1.0), Some(2.0));
+        assert_eq!(line.integral(0.0, 2.0), Some(6.0));
+        assert!(CubicSpline::new(&[0.0, 0.0], &[1.0, 2.0]).is_none());
+    }
+
+    #[test]
+    fn optimisation_golden_and_brent() {
+        // (x-2)^2 + 1: minimum 1 at x=2.
+        for opt in [
+            golden_minimize("(x-2)^2 + 1", -5.0, 5.0, 1e-12).unwrap(),
+            brent_minimize("(x-2)^2 + 1", -5.0, 5.0, 1e-12).unwrap(),
+        ] {
+            assert!((opt.x - 2.0).abs() < 1e-6, "{opt:?}");
+            assert!((opt.fx - 1.0).abs() < 1e-9);
+        }
+        // Brent converges in far fewer iterations on smooth f.
+        let g = golden_minimize("cos(x)", 0.0, 6.0, 1e-12).unwrap();
+        let b = brent_minimize("cos(x)", 0.0, 6.0, 1e-12).unwrap();
+        assert!((g.x - std::f64::consts::PI).abs() < 1e-6);
+        assert!((b.x - std::f64::consts::PI).abs() < 1e-8);
+        assert!(
+            b.iterations < g.iterations,
+            "{} vs {}",
+            b.iterations,
+            g.iterations
+        );
+        // Maximise, and monotone endpoints.
+        let m = brent_maximize("-(x-1)^2", -3.0, 4.0, 1e-12).unwrap();
+        assert!((m.x - 1.0).abs() < 1e-6 && m.fx.abs() < 1e-9);
+        let m = golden_maximize("x", 0.0, 3.0, 1e-12).unwrap();
+        assert_eq!(m.x, 3.0);
+        let m = brent_minimize("x", 0.0, 3.0, 1e-12).unwrap();
+        assert_eq!(m.x, 0.0);
+        // Hostile.
+        assert!(golden_minimize("x", 1.0, 1.0, 1e-9).is_none());
+        assert!(brent_minimize("x", 0.0, 1.0, 0.0).is_none());
+        assert!(brent_minimize("1/x", -1.0, 1.0, 1e-9).is_none()); // pole, not a minimum
+        assert!(golden_minimize("1/x", -1.0, 1.0, 1e-9).is_none());
+        assert!(golden_minimize("", 0.0, 1.0, 1e-9).is_none());
+    }
+
+    #[test]
+    fn fft_dft_convolution() {
+        let z = |re: f64, im: f64| Complex { re, im };
+        // FFT agrees with naive DFT on a non-trivial signal.
+        let signal: Vec<Complex> = (0..16)
+            .map(|i| z((i as f64 * 0.7).sin(), (i as f64 * 1.3).cos() * 0.5))
+            .collect();
+        let fast = fft(&signal, false).unwrap();
+        let slow = dft(&signal, false).unwrap();
+        for (f, s) in fast.iter().zip(&slow) {
+            assert!((f.re - s.re).abs() < 1e-10 && (f.im - s.im).abs() < 1e-10);
+        }
+        // Round trip.
+        let back = fft(&fast, true).unwrap();
+        for (got, want) in back.iter().zip(&signal) {
+            assert!((got.re - want.re).abs() < 1e-12 && (got.im - want.im).abs() < 1e-12);
+        }
+        // Delta -> flat spectrum; constant -> single DC bin.
+        let delta = fft(&[z(1.0, 0.0), z(0.0, 0.0), z(0.0, 0.0), z(0.0, 0.0)], false).unwrap();
+        assert!(delta
+            .iter()
+            .all(|v| (v.re - 1.0).abs() < 1e-12 && v.im.abs() < 1e-12));
+        let dc = fft(&[z(1.0, 0.0); 4], false).unwrap();
+        assert!((dc[0].re - 4.0).abs() < 1e-12);
+        assert!(dc[1..].iter().all(|v| v.abs() < 1e-12));
+        // Hostile lengths / values.
+        assert!(fft(&[z(1.0, 0.0); 3], false).is_none());
+        assert!(fft(&[], false).is_none());
+        assert!(fft(&[z(f64::NAN, 0.0), z(0.0, 0.0)], false).is_none());
+        assert!(dft(&vec![z(0.0, 0.0); MAX_DFT_LEN + 1], false).is_none());
+        // Convolution: [1,2,3] * [1,1] = [1,3,5,3].
+        let conv = convolution(&[1.0, 2.0, 3.0], &[1.0, 1.0]).unwrap();
+        assert_eq!(conv.len(), 4);
+        for (got, want) in conv.iter().zip([1.0, 3.0, 5.0, 3.0]) {
+            assert!((got - want).abs() < 1e-9);
+        }
+        // Polynomial product via convolution agrees with poly_mul.
+        let conv = convolution(&[1.0, -2.0, 3.0], &[4.0, 5.0]).unwrap();
+        let poly = poly_mul(&[1.0, -2.0, 3.0], &[4.0, 5.0]).unwrap();
+        for (got, want) in conv.iter().zip(&poly) {
+            assert!((got - want).abs() < 1e-9);
+        }
+        assert!(convolution(&[], &[1.0]).is_none());
+        assert!(convolution(&[f64::INFINITY], &[1.0]).is_none());
+        assert!(convolution(&vec![1.0; 40_000], &vec![1.0; 40_000]).is_none());
     }
 }

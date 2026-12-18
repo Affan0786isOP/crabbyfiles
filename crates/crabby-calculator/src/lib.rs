@@ -16,7 +16,10 @@
 //! and bounded numerics (`numeric`): interval arithmetic
 //! with directed-rounding bounds, exact rationals, complex
 //! arithmetic, small matrices, polynomial regression and
-//! safeguarded root finding.
+//! safeguarded root finding. Leap-5 adds applied
+//! numerics: QR/Cholesky/symmetric-eigen factorisations,
+//! polynomial real-root isolation, interpolation,
+//! optimisation, and FFT convolution.
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -60,10 +63,13 @@ pub use graph::{
     MAX_TABLE_ROWS,
 };
 pub use numeric::{
-    bisect_root, illinois_root, newton_root_bracketed, poly_derivative, poly_eval, poly_integral,
-    polynomial_regression, simpson_integral, trapezoid_integral, Complex, Interval, Matrix,
-    PolyFit, Quadrature, Rational, RootResult, MAX_MATRIX_DIM, MAX_POLY_DEGREE,
-    MAX_REGRESSION_DEGREE,
+    barycentric_weights, bisect_root, brent_maximize, brent_minimize, convolution, dft, fft,
+    golden_maximize, golden_minimize, illinois_root, interpolate_barycentric, interpolate_newton,
+    newton_coefficients, newton_root_bracketed, poly_add, poly_compose, poly_derivative,
+    poly_divmod, poly_eval, poly_integral, poly_mul, poly_real_roots, polynomial_regression,
+    simpson_integral, trapezoid_integral, Complex, CubicSpline, EigenDecomposition, Interval,
+    LeastSquares, Matrix, Optimum, PolyFit, Quadrature, Rational, RootResult, MAX_FFT_LEN,
+    MAX_INTERPOLATION_POINTS, MAX_MATRIX_DIM, MAX_POLY_DEGREE, MAX_REGRESSION_DEGREE,
 };
 pub use persist::{
     deserialize_into, deserialize_with_graph_into, load_into, load_with_graph_into,

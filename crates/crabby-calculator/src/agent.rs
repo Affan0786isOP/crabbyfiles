@@ -673,6 +673,155 @@ impl AgentApi {
         result
     }
 
+    fn parse_matrix_text(text: &str) -> Result<crate::numeric::Matrix, String> {
+        if text.len() > 64 * 1024 {
+            return Err("input too long".into());
+        }
+        let rows: Vec<Vec<f64>> = text
+            .split(';')
+            .map(|r| parse_dataset(r.trim()))
+            .collect::<Result<_, _>>()?;
+        let refs: Vec<&[f64]> = rows.iter().map(|r| r.as_slice()).collect();
+        crate::numeric::Matrix::from_rows(&refs)
+            .ok_or_else(|| "invalid matrix (ragged, non-finite, or over 32x32)".to_string())
+    }
+
+    /// Eigenvalues of a symmetric matrix typed as
+    /// `';'`-separated rows, e.g. `"2,1; 1,2"` -> `[3, 1]`.
+    /// Non-symmetric input errors honestly.
+    pub fn eigenvalues(&mut self, text: &str, now: i64) -> Result<Vec<f64>, String> {
+        self.read_gate("eigenvalues", now)?;
+        let result = Self::parse_matrix_text(text).and_then(|m| {
+            m.symmetric_eigen()
+                .map(|e| e.values)
+                .ok_or_else(|| "matrix is not symmetric".to_string())
+        });
+        self.log(
+            now,
+            "eigenvalues",
+            match &result {
+                Ok(v) => format!("eigenvalues {v:?}"),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Least-squares solution of an overdetermined system in
+    /// the `matrix_solve` format (`';'` rows, rhs after
+    /// `'|'`). Rank-deficient systems error instead of
+    /// returning one arbitrary minimiser.
+    pub fn least_squares(
+        &mut self,
+        text: &str,
+        now: i64,
+    ) -> Result<crate::numeric::LeastSquares, String> {
+        self.read_gate("least_squares", now)?;
+        let result = (|| {
+            let (matrix_part, rhs_part) = text.split_once('|').ok_or_else(|| {
+                "least_squares needs rows ';'-separated and rhs after '|'".to_string()
+            })?;
+            let matrix = Self::parse_matrix_text(matrix_part)?;
+            let rhs = parse_dataset(rhs_part.trim())?;
+            matrix
+                .least_squares(&rhs)
+                .ok_or_else(|| "system is rank-deficient or ill-conditioned".to_string())
+        })();
+        self.log(
+            now,
+            "least_squares",
+            match &result {
+                Ok(ls) => format!("solution {:?} residual {}", ls.x, ls.residual_norm),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Brent minimisation of an expression in `x` on
+    /// `[lo, hi]`; a pole inside the interval errors rather
+    /// than reporting a huge finite "minimum".
+    pub fn minimize(
+        &mut self,
+        expr: &str,
+        lo: f64,
+        hi: f64,
+        now: i64,
+    ) -> Result<crate::numeric::Optimum, String> {
+        self.read_gate("minimize", now)?;
+        if expr.len() > MAX_EXPRESSION_BYTES || recursion_depth(expr) > MAX_EXPRESSION_DEPTH {
+            self.log(
+                now,
+                "minimize",
+                "expression too large/deep".into(),
+                false,
+                "no state changed",
+            );
+            return Err("expression too large or too deeply nested".into());
+        }
+        let result = crate::numeric::brent_minimize(expr, lo, hi, 1e-12)
+            .ok_or_else(|| "minimisation failed (bad interval or evaluation failed)".to_string());
+        self.log(
+            now,
+            "minimize",
+            match &result {
+                Ok(o) => format!("{expr} minimum {} at x = {}", o.fx, o.x),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Natural-cubic-spline interpolation: xs and ys as
+    /// typed datasets, evaluated at `x`. Extrapolation
+    /// outside the node range errors.
+    pub fn interpolate(
+        &mut self,
+        xs_text: &str,
+        ys_text: &str,
+        x: f64,
+        now: i64,
+    ) -> Result<f64, String> {
+        self.read_gate("interpolate", now)?;
+        if xs_text.len() > 64 * 1024 || ys_text.len() > 64 * 1024 {
+            self.log(
+                now,
+                "interpolate",
+                "refused: input too long".into(),
+                false,
+                "no state changed",
+            );
+            return Err("input too long".into());
+        }
+        let result = (|| {
+            let xs = parse_dataset(xs_text)?;
+            let ys = parse_dataset(ys_text)?;
+            crate::numeric::CubicSpline::new(&xs, &ys)
+                .and_then(|s| s.eval(x))
+                .ok_or_else(|| {
+                    "interpolate undefined (nodes not strictly increasing, or x outside range)"
+                        .to_string()
+                })
+        })();
+        self.log(
+            now,
+            "interpolate",
+            match &result {
+                Ok(v) => format!("spline at {x} = {v}"),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -918,6 +1067,50 @@ impl AgentApi {
             ActionInfo::new(
                 "root_bracket",
                 "Safeguarded root of an expression in x on a bracket",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "eigenvalues",
+                "Eigenvalues of a symmetric matrix (';' rows)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "least_squares",
+                "Least-squares solution (';' rows, rhs after '|')",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "minimize",
+                "Brent minimum of an expression in x on an interval",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "interpolate",
+                "Natural cubic spline interpolation at a point",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -1462,5 +1655,35 @@ mod tests {
         assert!(denied.matrix_solve("1 | 1", 1).is_err());
         assert!(denied.poly_fit("1,2", "1,2", 1, 1).is_err());
         assert!(denied.root_bracket("x", -1.0, 1.0, 1).is_err());
+    }
+
+    #[test]
+    fn leap5_applied_numeric_actions() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        let values = api.eigenvalues("2,1; 1,2", 1).unwrap();
+        assert!((values[0] - 3.0).abs() < 1e-12 && (values[1] - 1.0).abs() < 1e-12);
+        assert!(api.eigenvalues("1,2; 0,1", 2).is_err()); // not symmetric
+        assert!(api.eigenvalues(&"1,".repeat(40_000), 3).is_err());
+        let ls = api.least_squares("1,1; 1,2; 1,3 | 3,5,7", 4).unwrap();
+        assert!((ls.x[0] - 1.0).abs() < 1e-12 && (ls.x[1] - 2.0).abs() < 1e-12);
+        assert!(ls.residual_norm < 1e-12);
+        assert!(api.least_squares("1,2; 2,4; 3,6 | 1,2,3", 5).is_err());
+        let opt = api.minimize("(x-2)^2 + 1", -5.0, 5.0, 6).unwrap();
+        assert!((opt.x - 2.0).abs() < 1e-6 && (opt.fx - 1.0).abs() < 1e-9);
+        assert!(api.minimize("1/x", -1.0, 1.0, 7).is_err()); // pole
+        assert!(api.minimize(&"x+".repeat(3000), 0.0, 1.0, 8).is_err());
+        let v = api.interpolate("0,1,2", "0,1,4", 1.5, 9).unwrap();
+        assert!((v - 2.25).abs() < 0.2, "{v}");
+        assert!(api.interpolate("0,1,2", "0,1,4", 3.0, 10).is_err()); // no extrapolation
+        assert!(api.interpolate("0,0,2", "0,1,4", 1.0, 11).is_err());
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for want in ["eigenvalues", "least_squares", "minimize", "interpolate"] {
+            assert!(names.contains(&want), "{want} in {names:?}");
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.eigenvalues("1", 1).is_err());
+        assert!(denied.least_squares("1 | 1", 1).is_err());
+        assert!(denied.minimize("x^2", -1.0, 1.0, 1).is_err());
+        assert!(denied.interpolate("0,1", "0,1", 0.5, 1).is_err());
     }
 }

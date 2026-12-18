@@ -261,11 +261,24 @@ right; click an entry to reuse its result.
   selection/range clamp to loadable values. BOM, CRLF, blank
   lines, any record order and pre-graph stores still load; a
   future store version is refused by name.
+- `numeric` — exact/bounded numerics (Leap-4/5): interval
+  arithmetic, exact rationals, complex arithmetic, matrices
+  (solve/inverse/rank/condition, QR, Cholesky, least squares
+  with rank refusal, symmetric Jacobi eigenvalues),
+  polynomial arithmetic and derivative-isolation real roots
+  (double roots once, near misses not reported),
+  interpolation (Newton, barycentric, natural cubic spline
+  that refuses to extrapolate), golden/Brent optimisation
+  (a pole inside the interval is an error, not a huge
+  finite "minimum"), and FFT/DFT/convolution with explicit
+  length caps.
 - `agent` — semantic facade: `evaluate` / `convert` /
   `convert_typed` / `stats` / `graph_roots` /
   `graph_integrate` / `date_diff` / `programmer` / `factor`
   (prime factorisation) / `anova` (`;`-separated groups) /
-  `quadratic` /
+  `quadratic` / `rational` / `matrix_solve` / `poly_fit` /
+  `root_bracket` / `eigenvalues` / `least_squares` /
+  `minimize` / `interpolate` /
   `history` / `memory` / `health` (counts/caps/flags,
   no content) reads, `clear_history` / `set_memory`
   control behind permissions + confirmation, bounded audit
