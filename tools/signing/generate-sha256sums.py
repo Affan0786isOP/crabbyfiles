@@ -25,9 +25,14 @@ symlinks (hash the real published file, not a link target that
 may differ), whitespace in asset names (verify-release.sh and
 awk-style parsers cannot represent them), listing the sums file
 in itself, and overwriting an existing sums file without
---force. Writes are atomic (temp file in the same directory +
-rename). --check additionally rejects malformed, duplicate,
-missing, extra, or mismatched lines.
+--force. The output destination is guarded like the other
+packaging generators: control/doubled-slash/dot spellings, a
+system-directory output, any symlinked component of the output
+path, and a symlinked/non-regular existing sums file all refuse
+before any directory is created or file written. Writes are
+atomic (temp file in the same directory + rename). --check
+additionally rejects malformed, duplicate, missing, extra, or
+mismatched lines.
 
 A matching SHA256SUMS.txt proves a download is the file that was
 published; it is not code signing and does not make an unsigned
@@ -38,6 +43,7 @@ import hashlib
 import os
 import pathlib
 import re
+import stat
 import sys
 import tempfile
 
@@ -144,6 +150,83 @@ def check(out_path, assets):
     return problems
 
 
+SYSTEM_OUT_PREFIXES = (
+    "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot",
+    "/proc", "/sys", "/dev", "/root", "/opt", "/System", "/Library",
+    "/private/etc",
+)
+
+
+def check_out_destination(raw_out, out_path):
+    """Refuse an output sums file that would be written through a
+    symlink or into a system directory. Returns a problem string
+    or None.
+
+    The parent directory is created with mkdir(parents=True) and
+    the sums file written into it, so a symlinked component of
+    the output path (or a system-path --out) would create
+    directories and write the file in the link target / system
+    tree. Checked before any directory is created or file
+    written; --check is read-only and not guarded.
+    """
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_out):
+        return f"--out {raw_out!r} contains control characters"
+    parts = raw_out.split("/")
+    if "" in parts[1:-1] or "." in parts or ".." in parts:
+        return (
+            f"--out {raw_out!r} has doubled-slash or dot "
+            "components; spell the output file plainly"
+        )
+    absolute = (out_path if out_path.is_absolute()
+                else pathlib.Path.cwd() / out_path)
+    spelled_parent = str(absolute.parent)
+    if spelled_parent in ("/", "/home", "/var") or any(
+        spelled_parent == prefix
+        or spelled_parent.startswith(prefix + "/")
+        for prefix in SYSTEM_OUT_PREFIXES
+    ):
+        return f"--out {raw_out!r} is inside a system directory"
+    # Walk every existing component of the destination directory.
+    current = pathlib.Path(absolute.anchor)
+    for part in absolute.parent.parts[1:]:
+        current = current / part
+        try:
+            mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            return (f"cannot stat output path component "
+                    f"{current}: {exc}")
+        if stat.S_ISLNK(mode):
+            # macOS ships /tmp and /var as links into /private;
+            # those two, pointing at their canonical targets, are
+            # the OS itself, not a planted redirect.
+            if str(current) in ("/tmp", "/var") and os.readlink(
+                current
+            ) in ("private/tmp", "private/var", "/private/tmp",
+                  "/private/var"):
+                continue
+            return (
+                f"output path component {current} is a symlink; "
+                "refusing to write the sums file through it"
+            )
+        if not stat.S_ISDIR(mode):
+            return (f"output path component {current} is not a "
+                    "directory")
+    try:
+        mode = os.lstat(absolute).st_mode
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"cannot stat sums file destination {absolute}: {exc}"
+    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+        return (
+            f"sums file destination {absolute} exists and is not "
+            "a regular file; refusing to write through it"
+        )
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      allow_abbrev=False)
@@ -153,7 +236,7 @@ def main(argv=None):
                         default=None,
                         help="hash every regular file in this "
                              "directory (non-recursive)")
-    parser.add_argument("--out", action=_Once, type=pathlib.Path,
+    parser.add_argument("--out", action=_Once, type=str,
                         default=None,
                         help="sums file to write/check (default: "
                              "<dir>/SHA256SUMS.txt, else "
@@ -167,8 +250,14 @@ def main(argv=None):
     if args.check and args.force:
         parser.error("--check and --force conflict "
                      "(check verifies, force overwrites)")
-    out = args.out or ((args.dir / "SHA256SUMS.txt") if args.dir
-                       else pathlib.Path("SHA256SUMS.txt"))
+    out = (pathlib.Path(args.out) if args.out else
+           (args.dir / "SHA256SUMS.txt") if args.dir
+           else pathlib.Path("SHA256SUMS.txt"))
+    # Spelling checks apply to an explicit --out; a derived
+    # destination is checked by its absolute path so a plainly
+    # spelled relative --dir (../dist) still generates.
+    raw_out = args.out or str(
+        out if out.is_absolute() else pathlib.Path.cwd() / out)
     try:
         assets = collect(args.inputs, args.dir, out)
     except ValueError as exc:
@@ -185,6 +274,10 @@ def main(argv=None):
         print(f"generate-sha256sums: {out} matches "
               f"{len(assets)} asset(s)")
         return 0
+    problem = check_out_destination(raw_out, out)
+    if problem:
+        print(f"generate-sha256sums: {problem}", file=sys.stderr)
+        return 2
     if out.exists() and not args.force:
         print(f"generate-sha256sums: {out} exists; pass --force "
               f"to regenerate it from the current assets",
