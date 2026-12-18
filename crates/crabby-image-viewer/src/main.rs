@@ -47,6 +47,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crabby_image_viewer::agent::{AgentApi, AgentPermissions};
+use crabby_image_viewer::analysis::{analyze, sharpness_label, ImageAnalysis};
 use crabby_image_viewer::anim::{decode_animation, AnimFrame, AnimKind, Animation, Player};
 use crabby_image_viewer::edit::{
     auto_enhance, write_export_new, AspectPreset, CropRect, EditHistory, EditStack, ExportFormat,
@@ -55,6 +56,8 @@ use crabby_image_viewer::edit::{
 use crabby_image_viewer::filters::{apply_filter, render_export_with_quality, Filter, Resample};
 use crabby_image_viewer::i18n::{strings, Locale};
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
+use crabby_image_viewer::metadata::xmp_metadata;
+use crabby_image_viewer::prefs::{default_prefs_path, ViewerPrefs};
 use crabby_image_viewer::recents::{default_recents_path, Recents};
 use crabby_image_viewer::safeio;
 use crabby_image_viewer::slideshow::{
@@ -257,6 +260,14 @@ struct App {
     edit_open: bool,
     albums_open: bool,
     compare_before: bool,
+    /// A/B compare: pinned photo index (C pins/unpins) and its
+    /// decoded image, shown side by side with the current photo.
+    compare_pin: Option<usize>,
+    compare_image: Option<(usize, Image)>,
+    /// Cached aggregate analysis for the current image.
+    analysis_cache: Option<(usize, u32, u32, ImageAnalysis)>,
+    /// Viewer prefs file; None in tests/demo until main loads it.
+    prefs_path: Option<PathBuf>,
     history: EditHistory,
     /// Spatial filter applied after the edit stack (preview +
     /// export share it via `filters::render_export`).
@@ -362,6 +373,10 @@ impl App {
             edit_open: false,
             albums_open: false,
             compare_before: false,
+            compare_pin: None,
+            compare_image: None,
+            analysis_cache: None,
+            prefs_path: None,
             history: EditHistory::default(),
             filter: Filter::None,
             export_format: ExportFormat::Png,
@@ -412,6 +427,8 @@ impl App {
     }
 
     fn open_paths(&mut self, paths: Vec<PathBuf>, index: usize) {
+        self.compare_pin = None;
+        self.compare_image = None;
         self.items = paths
             .into_iter()
             .map(|p| Item {
@@ -478,6 +495,8 @@ impl App {
     }
 
     fn open_demo(&mut self) {
+        self.compare_pin = None;
+        self.compare_image = None;
         let names = [
             "dusk-coast.jpg",
             "alpine-noon.jpg",
@@ -534,6 +553,7 @@ impl App {
         self.sidecar_written = None;
         self.preview_cache = None;
         self.compare_before = false;
+        self.analysis_cache = None;
         self.transform = ViewTransform::default();
         self.fit_mode = true;
         self.fit_pending = true;
@@ -552,6 +572,8 @@ impl App {
                 ("Focal length".into(), "35 mm".into()),
                 ("Taken".into(), "2026:12:15 16:29:22".into()),
                 ("GPS".into(), "40.625900, -75.370500".into()),
+                ("Title".into(), "Demo photo".into()),
+                ("Keywords".into(), "demo, coast".into()),
             ];
             self.image = Some(img);
             return;
@@ -623,6 +645,13 @@ impl App {
             }
         }
         head.extend(self.fields.drain(..));
+        // XMP (title/keywords/rating) after EXIF; labels that
+        // EXIF already provided win.
+        for (label, value) in xmp_metadata(&data).fields() {
+            if !head.iter().any(|(l, _)| *l == label) {
+                head.push((label, value));
+            }
+        }
         self.fields = head;
         // Animated GIF/WebP: play every composited frame with
         // its authored delay and loop count (P pauses/replays).
@@ -658,7 +687,7 @@ impl App {
             }
             Err(e) => {
                 self.error = Some(format!(
-                "Could not decode {} ({e}). Supported: PNG, JPEG, GIF, WebP, BMP, PPM/PGM, TIFF.",
+                "Could not decode {} ({e}). Supported: PNG, JPEG, GIF, WebP, BMP, PPM/PGM/PAM/PFM, TIFF, QOI, TGA, SVG, ICO, farbfeld.",
                 item.name
             ))
             }
@@ -758,6 +787,117 @@ impl App {
             self.tiff_page + 1,
             self.tiff_pages
         );
+    }
+
+    /// Decode item `i` at full size for compare (page 0, EXIF
+    /// orientation honoured, edits not applied: compare shows
+    /// the photos themselves).
+    fn load_item_image(&self, i: usize) -> Option<Image> {
+        let item = self.items.get(i)?;
+        if let Some(seed) = item.demo {
+            return Some(synthetic_photo(seed, 1600, 1067));
+        }
+        let data = safeio::read_bounded(item.path.as_ref()?, safeio::MAX_IMAGE_BYTES, "image file")
+            .ok()?;
+        let img = decode_still(&data).ok()?;
+        Some(match parse_orientation(&data) {
+            Some(o) if o != 1 => apply_orientation(img, o),
+            _ => img,
+        })
+    }
+
+    /// C key: pin the current photo for A/B compare, or unpin
+    /// when pressed on the pinned photo. Navigate after pinning
+    /// and the canvas splits pinned | current.
+    fn toggle_compare_pin(&mut self) {
+        if self.items.len() < 2 {
+            self.status = "Compare needs at least two photos".into();
+            return;
+        }
+        if self.compare_pin == Some(self.index) {
+            self.compare_pin = None;
+            self.compare_image = None;
+            self.status = "Compare off".into();
+            return;
+        }
+        match self.load_item_image(self.index) {
+            Some(img) => {
+                let name = self.current().map(|i| i.name.clone()).unwrap_or_default();
+                self.compare_pin = Some(self.index);
+                self.compare_image = Some((self.index, img));
+                self.status = format!(
+                    "Pinned {name} for compare \u{b7} navigate to another photo \u{b7} C on the pinned photo unpins"
+                );
+            }
+            None => {
+                self.status = "Could not decode this photo for compare".into();
+            }
+        }
+    }
+
+    fn compare_active(&self) -> bool {
+        matches!(self.compare_pin, Some(pin) if pin != self.index)
+            && self.compare_image.is_some()
+            && !self.grid
+            && !self.albums_open
+            && !self.edit_open
+    }
+
+    /// Aggregate analysis of the current image, cached per
+    /// (index, dimensions) so Info redraws stay cheap.
+    fn current_analysis(&mut self) -> Option<ImageAnalysis> {
+        let img = self.image.clone()?;
+        if let Some((index, w, h, cached)) = &self.analysis_cache {
+            if *index == self.index && *w == img.width && *h == img.height {
+                return Some(cached.clone());
+            }
+        }
+        let analysis = analyze(&img);
+        self.analysis_cache = Some((self.index, img.width, img.height, analysis.clone()));
+        Some(analysis)
+    }
+
+    /// Apply persisted prefs (theme only when the caller says
+    /// no explicit flag/env chose one).
+    fn apply_prefs(&mut self, prefs: &ViewerPrefs, apply_theme: bool) {
+        if apply_theme {
+            if let Some(theme) = &prefs.theme {
+                let kind = match theme.as_str() {
+                    "light" => ThemeKind::Light,
+                    "dark" => ThemeKind::Dark,
+                    _ => ThemeKind::Glass,
+                };
+                self.theme = self.a11y.theme(kind);
+            }
+        }
+        self.sort = prefs.sort;
+        self.export_format = prefs.export_format;
+        self.export_jpeg_quality = prefs.export_jpeg_quality;
+        self.export_max_dim = prefs.export_max_dim;
+        self.resample = prefs.resample;
+        self.info = prefs.info_open;
+    }
+
+    fn persist_prefs(&self) {
+        if let Some(path) = &self.prefs_path {
+            let prefs = ViewerPrefs {
+                theme: Some(
+                    match self.theme.kind {
+                        ThemeKind::Light => "light",
+                        ThemeKind::Dark => "dark",
+                        ThemeKind::Glass => "glass",
+                    }
+                    .to_string(),
+                ),
+                sort: self.sort,
+                export_format: self.export_format,
+                export_jpeg_quality: self.export_jpeg_quality,
+                export_max_dim: self.export_max_dim,
+                resample: self.resample,
+                info_open: self.info,
+            };
+            let _ = prefs.save(path);
+        }
     }
 
     fn thumb(&mut self, i: usize) -> Option<&Image> {
@@ -902,6 +1042,7 @@ impl App {
                 if self.info {
                     self.edit_open = false;
                 }
+                self.persist_prefs();
             }
             Action::Slideshow => self.toggle_slideshow(),
             Action::Theme => {
@@ -911,6 +1052,7 @@ impl App {
                     ThemeKind::Light => ThemeKind::Glass,
                 };
                 self.theme = self.a11y.theme(next);
+                self.persist_prefs();
             }
         }
     }
@@ -1666,18 +1808,18 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                     .checked(app.edit_open)
                     .access_key('e')
                     .shortcut("E"),
-                Action::Prev => HitMeta::button("Previous photo")
+                Action::Prev => HitMeta::button(strings(app.locale).previous)
                     .disabled(app.items.len() < 2)
                     .shortcut("Left"),
-                Action::Next => HitMeta::button("Next photo")
+                Action::Next => HitMeta::button(strings(app.locale).next)
                     .disabled(app.items.len() < 2)
                     .shortcut("Right"),
-                Action::ZoomOut => HitMeta::button("Zoom out")
+                Action::ZoomOut => HitMeta::button(strings(app.locale).zoom_out)
                     .disabled(app.image.is_none())
                     .shortcut("-"),
                 Action::ZoomLabel => HitMeta::button(format!("Zoom {label}, fit to window"))
                     .disabled(app.image.is_none()),
-                Action::ZoomIn => HitMeta::button("Zoom in")
+                Action::ZoomIn => HitMeta::button(strings(app.locale).zoom_in)
                     .disabled(app.image.is_none())
                     .shortcut("+"),
                 Action::Fit => HitMeta::button("Fit to window")
@@ -1685,9 +1827,11 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                     .checked(app.fit_mode)
                     .disabled(app.image.is_none())
                     .shortcut("0"),
-                Action::Actual => HitMeta::button("Actual size, 1 to 1")
-                    .disabled(app.image.is_none())
-                    .shortcut("1"),
+                Action::Actual => {
+                    HitMeta::button(format!("{}, 1 to 1", strings(app.locale).actual_size))
+                        .disabled(app.image.is_none())
+                        .shortcut("1")
+                }
                 Action::Rotate => HitMeta::button("Rotate")
                     .disabled(app.image.is_none())
                     .access_key('r')
@@ -1827,11 +1971,35 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                 app.items.len()
             )
         };
+        let label = if app.compare_active() {
+            let pin_name = app
+                .compare_pin
+                .and_then(|pin| app.items.get(pin))
+                .map(|i| i.name.clone())
+                .unwrap_or_default();
+            format!(
+                "Comparing pinned {pin_name} with current {name}, {} of {}. Press C on the pinned photo to stop comparing",
+                app.index + 1,
+                app.items.len()
+            )
+        } else {
+            label
+        };
         app.hits.push_semantic(
             vp,
             "photo-canvas",
             HitMeta::button(label).role(ui::Role::Image),
         );
+        if app.compare_pin.is_some() {
+            app.hits.push_semantic(
+                Rect::new(vp.x() + 14.0, vp.y() + 14.0, 150.0, 30.0),
+                "compare-exit",
+                HitMeta::button(format!("{}: stop comparing", strings(app.locale).compare))
+                    .role(ui::Role::ToggleButton)
+                    .checked(true)
+                    .shortcut("C"),
+            );
+        }
         for (i, r) in filmstrip_rects(app, w - right_w(app), h) {
             app.hits.push_semantic(
                 r,
@@ -1868,17 +2036,17 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
         app.hits.push_semantic(
             Rect::new(
                 layout.panel.x() + 16.0,
-                layout.panel.y() + 60.0,
+                layout.panel.y() + 58.0,
                 layout.panel.width() - 32.0,
-                66.0,
+                56.0,
             ),
             "edit-histogram",
             HitMeta::button(hist_label).role(ui::Role::Image),
         );
         let stack = app.history.current();
         let sliders = stack.adj.sliders();
-        for i in 0..10 {
-            let value = if i < 9 {
+        for i in 0..12 {
+            let value = if i < 11 {
                 sliders[i].1
             } else {
                 stack.straighten_deg
@@ -1959,7 +2127,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
         app.hits.push_semantic(
             layout.favorite,
             "curation-favorite",
-            HitMeta::button("Favorite")
+            HitMeta::button(strings(app.locale).favorite)
                 .role(ui::Role::ToggleButton)
                 .checked(favorite)
                 .disabled(no_photo)
@@ -2050,7 +2218,7 @@ fn apply_focus_id(app: &mut App, id: &str) {
     app.tag_focus = id == "tag-field";
     if let Some(n) = id.strip_prefix("edit-slider:") {
         if let Ok(i) = n.parse::<usize>() {
-            app.edit_focus = i.min(9);
+            app.edit_focus = i.min(11);
         }
     }
 }
@@ -2123,6 +2291,11 @@ fn activate_id(app: &mut App, id: &str, vp: Rect) {
         }
         "album-new" => album_control_click(app, AlbumCtl::NewAlbum),
         "album-clear" => album_control_click(app, AlbumCtl::Clear),
+        "compare-exit" => {
+            app.compare_pin = None;
+            app.compare_image = None;
+            app.status = "Compare off".into();
+        }
         "curation-favorite" => app.toggle_favorite(),
         "tag-field" => apply_focus_id(app, id),
         "tag-add" => app.add_current_tag(),
@@ -2163,7 +2336,7 @@ fn activate_id(app: &mut App, id: &str, vp: Rect) {
                 }
             } else if let Some(n) = id.strip_prefix("edit-slider:") {
                 if let Ok(i) = n.parse::<usize>() {
-                    app.edit_focus = i.min(9);
+                    app.edit_focus = i.min(11);
                     app.status = format!(
                         "{} slider (Left/Right arrows adjust)",
                         edit_slider_label(app.edit_focus)
@@ -2235,8 +2408,8 @@ fn poll_a11y_commands(app: &mut App) -> bool {
                 if let Some(n) = action_id.strip_prefix("edit-slider:") {
                     if let Ok(i) = n.parse::<usize>() {
                         let start = app.history.current();
-                        edit_slider_value(app, i.min(9), value as f32);
-                        app.history.commit_from(edit_slider_label(i.min(9)), start);
+                        edit_slider_value(app, i.min(11), value as f32);
+                        app.history.commit_from(edit_slider_label(i.min(11)), start);
                         app.persist_edit_sidecar();
                     }
                 }
@@ -2448,7 +2621,7 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
         p.border(card, 14.0, 1.0, Color::WHITE.with_alpha(50));
         text.centered(
             p,
-            "Could not open this image",
+            strings(app.locale).could_not_open,
             Rect::new(card.x(), card.y() + 18.0, card.width(), 30.0),
             18.0,
             Color::WHITE,
@@ -2511,13 +2684,69 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
                 );
             }
             let label = if app.compare_before {
-                "BEFORE"
+                strings(app.locale).before
             } else {
-                "AFTER"
+                strings(app.locale).after
             };
             let pill = Rect::new(rect.x() + 12.0, rect.y() + 12.0, 74.0, 26.0);
             p2.rounded_rect(pill, 13.0, Color::BLACK.with_alpha(205));
             text.centered(&mut p2, label, pill, 12.0, Color::WHITE);
+        }
+        return;
+    }
+    if app.compare_active() {
+        // A/B compare: pinned photo left, current right, each
+        // fit into its half with a name pill. Zoom/pan apply to
+        // the single-photo view again once unpinned.
+        let (pin, pinned_img) = app.compare_image.clone().unwrap();
+        let current_img = app.image.clone();
+        let half = vp.width() / 2.0;
+        let left = Rect::new(vp.x(), vp.y(), half, vp.height());
+        let right = Rect::new(vp.x() + half, vp.y(), half, vp.height());
+        drop(p_owned);
+        for (area, img) in [(left, Some(pinned_img)), (right, current_img)] {
+            if let Some(img) = img {
+                let inset = area.inset(18.0, 18.0, 18.0, 44.0);
+                let fit = fit_scale(inset, img.width, img.height, Rotation::Deg0);
+                let (dw, dh) = (img.width as f32 * fit, img.height as f32 * fit);
+                let rect = Rect::new(
+                    inset.center().x - dw / 2.0,
+                    inset.center().y - dh / 2.0,
+                    dw,
+                    dh,
+                );
+                blit_fit(fb, &img, rect, scale, false);
+            }
+        }
+        let mut p2 = Painter::new(fb);
+        p2.set_scale(scale);
+        p2.line(
+            Point::new(vp.x() + half, vp.y() + 10.0),
+            Point::new(vp.x() + half, vp.bottom() - 10.0),
+            1.5,
+            ACCENT.with_alpha(200),
+        );
+        let t = strings(app.locale);
+        let pin_name = app
+            .items
+            .get(pin)
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+        let cur_name = app.current().map(|i| i.name.clone()).unwrap_or_default();
+        for (area, label) in [
+            (left, format!("{} · {pin_name}", t.pinned)),
+            (right, format!("{} · {cur_name}", t.current)),
+        ] {
+            let label = text.fit(&label, 12.5, area.width() - 48.0);
+            let pill_w = text.width(&label, 12.5) + 28.0;
+            let pill = Rect::new(
+                area.center().x - pill_w / 2.0,
+                area.bottom() - 38.0,
+                pill_w,
+                26.0,
+            );
+            p2.rounded_rect(pill, 13.0, Color::BLACK.with_alpha(205));
+            text.centered(&mut p2, &label, pill, 12.5, Color::WHITE);
         }
         return;
     }
@@ -2554,7 +2783,7 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
     let p = &mut p_owned;
     if !app.chrome {
         // Immersive hint pill.
-        let hint = "F or Esc to show controls";
+        let hint = strings(app.locale).show_controls;
         let hw = text.width(hint, 12.0) + 24.0;
         let pill = Rect::new(vp.right() - hw - 14.0, vp.bottom() - 40.0, hw, 28.0);
         p.rounded_rect(pill, 14.0, Color::BLACK.with_alpha(150));
@@ -2617,7 +2846,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect) {
     let sub = Rect::new(vp.x(), c.y + 16.0, vp.width(), 26.0);
     text.centered(
         p,
-        "Drop photos or a folder here, paste an image (Ctrl+V),",
+        strings(app.locale).drop_hint,
         sub,
         15.0,
         Color::WHITE.with_alpha(190),
@@ -2625,7 +2854,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect) {
     let sub2 = Rect::new(vp.x(), c.y + 42.0, vp.width(), 26.0);
     text.centered(
         p,
-        "or open one from CrabbyFiles. The whole folder becomes the gallery.",
+        strings(app.locale).drop_hint2,
         sub2,
         15.0,
         Color::WHITE.with_alpha(190),
@@ -2998,7 +3227,10 @@ fn album_control_click(app: &mut App, ctl: AlbumCtl) {
                 None => "All tags".into(),
             };
         }
-        AlbumCtl::Sort => app.cycle_sort(),
+        AlbumCtl::Sort => {
+            app.cycle_sort();
+            app.persist_prefs();
+        }
         AlbumCtl::Results => app.open_search_results(),
         AlbumCtl::NewAlbum => app.new_album(),
         AlbumCtl::Clear => {
@@ -3014,7 +3246,7 @@ fn album_control_click(app: &mut App, ctl: AlbumCtl) {
 /// Drawn star (never a glyph/emoji), filled or muted.
 fn draw_star(p: &mut Painter, center: Point, r: f32, color: Color) {
     let mut pts = Vec::with_capacity(10);
-    for i in 0..10 {
+    for i in 0..12 {
         let rad = if i % 2 == 0 { r } else { r * 0.45 };
         let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 10.0;
         pts.push(Point::new(
@@ -3211,14 +3443,14 @@ fn edit_layout(w: f32, h: f32) -> EditLayout {
     let top = top_h();
     EditLayout {
         panel: Rect::new(w - edit_w(), top, edit_w(), h - status_h() - top),
-        sliders_top: top + grown(136.0, ui_scale(), 0.5),
+        sliders_top: top + grown(124.0, ui_scale(), 0.5),
         // Density-token row height, clamped so filters + export
         // options still fit the panel at large densities.
-        slider_row_h: crabby_suite_ui::density_metrics().row_h.clamp(24.0, 27.0),
+        slider_row_h: crabby_suite_ui::density_metrics().row_h.clamp(21.0, 23.0),
     }
 }
 
-/// Slider rows: 0..9 adjustments, 9 = straighten.
+/// Slider rows: 0..11 adjustments, 11 = straighten.
 fn edit_slider_track(layout: &EditLayout, i: usize) -> Rect {
     Rect::new(
         layout.panel.x() + 108.0,
@@ -3269,13 +3501,14 @@ enum EditBtn {
 fn edit_buttons(app: &App, layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> {
     let x = layout.panel.x() + 16.0;
     let inner = layout.panel.width() - 32.0;
-    let y = layout.sliders_top + 10.0 * layout.slider_row_h + 8.0;
+    let y = layout.sliders_top + 12.0 * layout.slider_row_h + 8.0;
     let mut out = Vec::new();
+    let t = strings(app.locale);
     let row1 = [
-        (EditBtn::Undo, "Undo"),
-        (EditBtn::Redo, "Redo"),
-        (EditBtn::Auto, "Auto"),
-        (EditBtn::Reset, "Reset"),
+        (EditBtn::Undo, t.undo),
+        (EditBtn::Redo, t.redo),
+        (EditBtn::Auto, t.auto),
+        (EditBtn::Reset, t.reset),
     ];
     for (i, (btn, label)) in row1.iter().enumerate() {
         out.push((
@@ -3305,7 +3538,7 @@ fn edit_buttons(app: &App, layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> 
         (EditBtn::FlipH, "Flip H"),
         (EditBtn::FlipV, "Flip V"),
         (EditBtn::RotateEdit, "Rotate"),
-        (EditBtn::Compare, "Before"),
+        (EditBtn::Compare, t.before),
     ];
     for (i, (btn, label)) in row3.iter().enumerate() {
         out.push((
@@ -3406,10 +3639,17 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         theme.border,
     );
     let x = panel.x() + 16.0;
-    text.draw(p, "Edit", x, panel.y() + 32.0, 20.0, theme.text);
+    text.draw(
+        p,
+        strings(app.locale).edit,
+        x,
+        panel.y() + 32.0,
+        20.0,
+        theme.text,
+    );
     let stack = app.history.current();
     let state = if stack.is_identity() && app.filter.is_none() {
-        "Original · no edits".to_string()
+        strings(app.locale).original_no_edits.to_string()
     } else {
         format!(
             "{} edit step{} · non-destructive",
@@ -3424,7 +3664,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     text.draw(p, &state, x, panel.y() + 54.0, 12.0, theme.text_muted);
 
     // Histogram of the edited preview.
-    let hist_rect = Rect::new(x, panel.y() + 60.0, panel.width() - 32.0, 66.0);
+    let hist_rect = Rect::new(x, panel.y() + 58.0, panel.width() - 32.0, 56.0);
     p.rounded_rect(hist_rect, 10.0, Color::rgb(0x14, 0x16, 0x1c));
     if let Some(preview) = app.edited_preview() {
         let hist = Histogram::compute(&preview);
@@ -3477,8 +3717,8 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
 
     // Sliders.
     let sliders = stack.adj.sliders();
-    for i in 0..10 {
-        let (label, value, min, max) = if i < 9 {
+    for i in 0..12 {
+        let (label, value, min, max) = if i < 11 {
             sliders[i]
         } else {
             ("Straighten", stack.straighten_deg, -15.0, 15.0)
@@ -3541,7 +3781,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         );
         let shown = if i == 0 {
             format!("{value:+.2}")
-        } else if i == 9 {
+        } else if i == 11 {
             format!("{value:+.1}°")
         } else {
             format!("{:+.0}", value * 100.0)
@@ -3559,9 +3799,9 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     // Filter heading above the chips.
     text.draw(
         p,
-        &format!("Filter · {}", app.filter.label()),
+        &format!("{} · {}", strings(app.locale).filter, app.filter.label()),
         x,
-        layout.sliders_top + 10.0 * layout.slider_row_h + 8.0 + 122.0,
+        layout.sliders_top + 12.0 * layout.slider_row_h + 8.0 + 122.0,
         12.0,
         theme.text_muted,
     );
@@ -3833,7 +4073,7 @@ fn curation_click(app: &mut App, pt: Point, w: f32, h: f32) -> bool {
     true
 }
 
-fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+fn draw_info(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = app.theme;
     let top = if app.chrome { top_h() } else { 0.0 };
     let bottom = if app.chrome { h - status_h() } else { h };
@@ -3857,7 +4097,7 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let f = grown(1.0, ui_scale(), 0.5);
     text.draw(
         p,
-        "Info",
+        strings(app.locale).info,
         panel.x() + 18.0,
         top + 34.0 * f,
         19.0,
@@ -3876,15 +4116,15 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let mut rows: Vec<(String, String)> = Vec::new();
     if let Some(img) = &app.image {
         rows.push((
-            "Dimensions".into(),
+            strings(app.locale).dimensions.into(),
             format!("{} × {} px", img.width, img.height),
         ));
         let mp = img.width as f64 * img.height as f64 / 1_000_000.0;
-        rows.push(("Megapixels".into(), format!("{mp:.1} MP")));
+        rows.push((strings(app.locale).megapixels.into(), format!("{mp:.1} MP")));
     }
     if let Some(player) = &app.anim {
         rows.push((
-            "Animation".into(),
+            strings(app.locale).animation.into(),
             format!(
                 "{} \u{b7} {} frames \u{b7} {:.1} s",
                 player.anim.kind.label(),
@@ -3893,7 +4133,7 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             ),
         ));
         rows.push((
-            "Frame".into(),
+            strings(app.locale).frame.into(),
             format!(
                 "{} / {} \u{b7} {}",
                 player.frame + 1,
@@ -3902,11 +4142,33 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             ),
         ));
     }
+    // Aggregate analysis (palette/sharpness/exposure) — the
+    // same summary the agent analyze verb returns.
+    let analysis = app.current_analysis();
+    if let Some(a) = &analysis {
+        rows.push((
+            strings(app.locale).sharpness.into(),
+            format!(
+                "{} ({:.0}%)",
+                sharpness_label(a.sharpness),
+                a.sharpness * 100.0
+            ),
+        ));
+        rows.push((
+            strings(app.locale).palette.into(),
+            a.palette
+                .iter()
+                .take(4)
+                .map(|c| c.hex())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ));
+    }
     rows.extend(app.fields.iter().cloned());
     if rows.is_empty() {
         text.draw(
             p,
-            "No EXIF metadata in this image.",
+            strings(app.locale).no_exif,
             panel.x() + 18.0,
             top + 96.0 * f,
             13.0,
@@ -3934,6 +4196,20 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             theme.border.with_alpha(90),
         );
     }
+    // Palette swatch strip above the curation card.
+    if let Some(a) = &analysis {
+        if !a.palette.is_empty() {
+            let sw_y = bottom - grown(178.0, ui_scale(), 0.45) - 34.0;
+            if sw_y > y {
+                let sw_w = (panel.width() - 36.0) / a.palette.len() as f32;
+                for (i, c) in a.palette.iter().enumerate() {
+                    let r = Rect::new(panel.x() + 18.0 + i as f32 * sw_w, sw_y, sw_w - 4.0, 14.0);
+                    p.rounded_rect(r, 4.0, Color::rgb(c.r, c.g, c.b));
+                    p.border(r, 4.0, 1.0, theme.border.with_alpha(120));
+                }
+            }
+        }
+    }
     draw_curation(app, text, p, panel, bottom);
 }
 
@@ -3950,7 +4226,7 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.rounded_rect_gradient(bar, 0.0, top, bottom);
     p.fill_rect(Rect::new(0.0, bar.y(), w, 1.0), suite::CRAB.with_alpha(160));
     let left = if app.items.is_empty() {
-        "No image open".to_string()
+        strings(app.locale).no_image.to_string()
     } else {
         let dims = app
             .image
@@ -4133,7 +4409,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
 fn edit_slider_value(app: &mut App, index: usize, frac: f32) {
     let mut stack = app.history.current();
-    if index < 9 {
+    if index < 11 {
         let (_, _, min, max) = stack.adj.sliders()[index];
         stack
             .adj
@@ -4156,16 +4432,18 @@ fn edit_slider_label(index: usize) -> &'static str {
         6 => "Temperature",
         7 => "Tint",
         8 => "Vignette",
+        9 => "Blacks",
+        10 => "Whites",
         _ => "Straighten",
     }
 }
 
 /// Keyboard slider adjustment (Tab focuses, arrows nudge).
 fn edit_slider_nudge(app: &mut App, dir: f32) {
-    let i = app.edit_focus.min(9);
+    let i = app.edit_focus.min(11);
     let stack = app.history.current();
     let sliders = stack.adj.sliders();
-    let (value, min, max) = if i < 9 {
+    let (value, min, max) = if i < 11 {
         let (_, v, lo, hi) = sliders[i];
         (v, lo, hi)
     } else {
@@ -4182,10 +4460,10 @@ fn edit_slider_nudge(app: &mut App, dir: f32) {
 /// Reset the focused slider to its neutral value (Home in the
 /// Edit panel), as one undoable commit.
 fn edit_slider_reset(app: &mut App) {
-    let i = app.edit_focus.min(9);
+    let i = app.edit_focus.min(11);
     let start = app.history.current();
     let mut next = start;
-    if i < 9 {
+    if i < 11 {
         next.adj.set_slider(i, 0.0);
     } else {
         next.straighten_deg = 0.0;
@@ -4248,7 +4526,7 @@ fn edit_cycle_aspect(app: &mut App) {
 
 fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
     let layout = edit_layout(w, h);
-    for i in 0..10 {
+    for i in 0..12 {
         let track = edit_slider_track(&layout, i);
         let hit = Rect::new(
             track.x() - 6.0,
@@ -4344,6 +4622,7 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
             }
             EditBtn::Format => {
                 app.export_format = app.export_format.next();
+                app.persist_prefs();
                 app.status = if app.export_format == ExportFormat::Jpeg {
                     format!(
                         "Export format JPG quality {} (PNG/JPG/PPM/BMP; alpha flattened on white)",
@@ -4409,6 +4688,7 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
             }
         }
         app.persist_edit_sidecar();
+        app.persist_prefs();
         return;
     }
 }
@@ -4464,7 +4744,7 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
             _ if app.edit_open => {
                 // No registry stop moved (shouldn't happen with
                 // the panel open): keep the legacy slider cycle.
-                app.edit_focus = (app.edit_focus + 1) % 10;
+                app.edit_focus = (app.edit_focus + 1) % 12;
             }
             _ => {}
         }
@@ -4612,8 +4892,8 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
         {
             match key {
                 Key::Up | Key::Down => {
-                    let delta = if key == Key::Up { 9 } else { 1 };
-                    app.edit_focus = (app.edit_focus + delta) % 10;
+                    let delta = if key == Key::Up { 11 } else { 1 };
+                    app.edit_focus = (app.edit_focus + delta) % 12;
                     let id = format!("edit-slider:{}", app.edit_focus);
                     if !app.a11y.focus(&id) {
                         app.pending_focus = Some(id);
@@ -4674,7 +4954,11 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
     }
     match key {
         Key::Escape => {
-            if app.slideshow {
+            if app.compare_active() {
+                app.compare_pin = None;
+                app.compare_image = None;
+                app.status = "Compare off".into();
+            } else if app.slideshow {
                 app.stop_slideshow();
             } else if app.edit_open {
                 app.edit_open = false;
@@ -4726,6 +5010,15 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
             'e' => app.do_action(Action::Edit, vp),
             'i' => app.do_action(Action::Info, vp),
             'v' => app.toggle_favorite(),
+            'c' if !app.edit_open => app.toggle_compare_pin(),
+            ';' | '\'' if app.anim.is_some() => {
+                if let Some(player) = &mut app.anim {
+                    player.step_frame(if c == ';' { -1 } else { 1 });
+                    app.image = Some(player.current_image().clone());
+                    app.anim_last_tick = Instant::now();
+                    app.status = format!("{} \u{b7} ;/' step frames", player.chip_label());
+                }
+            }
             'p' => {
                 if let Some(player) = &mut app.anim {
                     player.toggle_play();
@@ -4836,6 +5129,7 @@ struct Args {
     demo: bool,
     locale: Option<Locale>,
     theme: ThemeKind,
+    theme_explicit: bool,
     render: Option<PathBuf>,
     view: String,
     size: (u32, u32),
@@ -4849,6 +5143,7 @@ fn parse_args() -> Args {
     let mut args = Args {
         demo: std::env::var("CRABBY_IMAGE_DEMO").is_ok(),
         locale: None,
+        theme_explicit: std::env::var("CRABBY_IMAGE_THEME").is_ok(),
         theme: match std::env::var("CRABBY_IMAGE_THEME").as_deref() {
             Ok("light") => ThemeKind::Light,
             Ok("dark") => ThemeKind::Dark,
@@ -4868,6 +5163,7 @@ fn parse_args() -> Args {
             "--demo" => args.demo = true,
             "--locale" => args.locale = it.next().and_then(|v| Locale::parse(&v)),
             "--theme" => {
+                args.theme_explicit = true;
                 args.theme = match it.next().as_deref() {
                     Some("light") => ThemeKind::Light,
                     Some("dark") => ThemeKind::Dark,
@@ -4888,7 +5184,7 @@ fn parse_args() -> Args {
             "--recent" => args.recent = true,
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll/+/- zoom, drag pan, double-click fit/100%, arrows pan when zoomed (navigate when fit),\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow play/pause, Esc stop,\n,/. slideshow interval, L loop, S shuffle, P pause/replay animation,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll/+/- zoom, drag pan, double-click fit/100%, arrows pan when zoomed (navigate when fit),\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow play/pause, Esc stop,\nC pin/unpin A/B compare, ,/. slideshow interval, L loop, S shuffle, P pause/replay animation, ;/' step animation frames,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -5101,6 +5397,22 @@ fn apply_render_state(app: &mut App, state: &str) {
                 app.info = true;
             }
         }
+        "compare" => {
+            // Real A/B compare: pin photo 1, show current (3rd
+            // demo photo) beside it through the C-key path.
+            let keep = app.index;
+            app.index = 0;
+            app.load_current();
+            app.toggle_compare_pin();
+            app.index = keep;
+            app.load_current();
+            app.status =
+                "Compare \u{b7} pinned left, current right \u{b7} C unpins \u{b7} Esc exits".into();
+        }
+        "analysis" => {
+            app.info = true;
+            app.status = "Analysis \u{b7} palette, sharpness and XMP title/keywords in Info".into();
+        }
         "exif" | "info" => app.info = true,
         "color" => {
             // Colour-managed demo: labelled synthetic photo with
@@ -5303,6 +5615,15 @@ fn main() {
                 if let Some(anim) = decode_animation(&data) {
                     println!("Animation: {}", anim.summary());
                 }
+                let xmp = xmp_metadata(&data);
+                for (label, value) in xmp.fields() {
+                    println!("{label}: {value}");
+                }
+                if let Ok(img) = decode_still(&data) {
+                    let a = analyze(&img);
+                    println!("Analysis: {}", a.summary());
+                    println!("Hashes: dhash {:016x} ahash {:016x}", a.dhash, a.ahash);
+                }
                 let fields = parse_exif_fields(&data);
                 if fields.is_empty() {
                     println!("No EXIF metadata.");
@@ -5376,6 +5697,14 @@ fn main() {
         if joined {
             app.rebuild_library();
         }
+    }
+    if let Some(path) = default_prefs_path() {
+        let prefs = ViewerPrefs::load(&path);
+        app.apply_prefs(&prefs, !args.theme_explicit && args.render.is_none());
+        if args.render.is_some() {
+            app.info = false;
+        }
+        app.prefs_path = Some(path);
     }
     if let Some(path) = default_settings_path() {
         app.load_slideshow_settings(path);
@@ -5531,7 +5860,7 @@ fn main() {
             }) => {
                 if app.edit_open && (x as f32) >= w as f32 - edit_w() {
                     let layout = edit_layout(w as f32, h as f32);
-                    for i in 0..10 {
+                    for i in 0..12 {
                         let track = edit_slider_track(&layout, i);
                         let hit = Rect::new(
                             track.x() - 6.0,
@@ -5888,7 +6217,7 @@ mod gui_wiring_tests {
         assert_eq!(app.index, index);
         key(&mut app, Key::Up, false, area);
         key(&mut app, Key::Up, false, area);
-        assert_eq!(app.edit_focus, 9, "focus wraps to Straighten");
+        assert_eq!(app.edit_focus, 11, "focus wraps to Straighten");
         // PageUp coarse-nudges straighten by 5 steps (0.2 of range).
         key(&mut app, Key::PageUp, false, area);
         assert!(app.history.current().straighten_deg > 5.0);
@@ -6576,5 +6905,69 @@ mod gui_wiring_tests {
         });
         poll_a11y_commands(&mut app);
         assert!(app.history.current().adj.exposure_ev > 0.0);
+    }
+    #[test]
+    fn compare_pin_flow_and_escape() {
+        let mut app = demo_app();
+        let vp = viewport(&app, 1280.0, 800.0);
+        assert!(!app.compare_active());
+        key(&mut app, Key::Char('c'), false, vp);
+        assert_eq!(app.compare_pin, Some(app.index));
+        assert!(!app.compare_active(), "pinned == current is not split yet");
+        app.step(1);
+        assert!(app.compare_active());
+        sync_a11y(&mut app, 1280.0, 800.0);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "compare-exit"));
+        // Escape exits compare before other surfaces.
+        key(&mut app, Key::Escape, false, vp);
+        assert_eq!(app.compare_pin, None);
+        // C on the pinned photo unpins.
+        key(&mut app, Key::Char('c'), false, vp);
+        assert!(app.compare_pin.is_some());
+        key(&mut app, Key::Char('c'), false, vp);
+        assert_eq!(app.compare_pin, None);
+    }
+
+    #[test]
+    fn prefs_apply_and_analysis_cache() {
+        let mut app = demo_app();
+        let prefs = ViewerPrefs {
+            theme: Some("dark".into()),
+            sort: PhotoSort::Rating,
+            export_format: ExportFormat::Jpeg,
+            export_jpeg_quality: 75,
+            export_max_dim: 1024,
+            resample: Resample::AreaAverage,
+            info_open: true,
+        };
+        app.apply_prefs(&prefs, true);
+        assert_eq!(app.theme.kind, ThemeKind::Dark);
+        assert_eq!(app.sort, PhotoSort::Rating);
+        assert_eq!(app.export_format, ExportFormat::Jpeg);
+        assert!(app.info);
+        let a = app.current_analysis().unwrap();
+        assert_eq!(a.orientation, "landscape");
+        assert!(!a.palette.is_empty());
+        assert!(app.analysis_cache.is_some());
+        // Render states for the new surfaces drive real paths.
+        let mut app = demo_app();
+        apply_render_state(&mut app, "compare");
+        assert!(app.compare_active());
+        let mut app = demo_app();
+        apply_render_state(&mut app, "analysis");
+        assert!(app.info);
+    }
+
+    #[test]
+    fn anim_frame_step_keys() {
+        let mut app = demo_app();
+        apply_render_state(&mut app, "anim");
+        let vp = viewport(&app, 1280.0, 800.0);
+        assert_eq!(app.anim.as_ref().unwrap().frame, 1);
+        key(&mut app, Key::Char('\''), false, vp);
+        assert_eq!(app.anim.as_ref().unwrap().frame, 2);
+        assert!(!app.anim.as_ref().unwrap().playing);
+        key(&mut app, Key::Char(';'), false, vp);
+        assert_eq!(app.anim.as_ref().unwrap().frame, 1);
     }
 }

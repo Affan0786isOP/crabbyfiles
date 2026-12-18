@@ -37,6 +37,17 @@ pub enum Conversion {
     NotConverted,
 }
 
+impl Conversion {
+    /// Stable machine-readable label for agent/API consumers.
+    pub fn label(self) -> &'static str {
+        match self {
+            Conversion::SrgbPassthrough => "srgb-passthrough",
+            Conversion::ConvertedToSrgb => "converted-to-srgb",
+            Conversion::NotConverted => "not-converted",
+        }
+    }
+}
+
 impl ColorInfo {
     pub fn summary(&self) -> String {
         let what = match self.conversion {

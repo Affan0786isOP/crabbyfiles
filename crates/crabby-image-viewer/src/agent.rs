@@ -26,17 +26,23 @@
 //! authorizes copying the image's path text; the host owns
 //! the clipboard history it lands in (image bytes are never
 //! copied). Rotation is view-only and never writes the file.
-//! Opening a gallery scans the filesystem, so it always
+//! `health`/`search_images` are plain metadata reads;
+//! `read_metadata` (XMP) and `analyze_image` (aggregate
+//! palette/sharpness/hashes, never pixels) share the EXIF
+//! grant and audit trail. Opening a gallery scans the
+//! filesystem, so it always
 //! confirms. There is no delete/trash, wallpaper or share
 //! verb, and no pixel/OCR read: the facade does not expose
 //! image contents.
 //!
 //! Library facade only, not a network service or MCP endpoint.
 
+use crate::analysis::{analyze, ImageAnalysis};
 use crate::color::{color_info, ColorInfo};
 use crate::edit::EditStack;
 use crate::exif::{format_name, parse_exif_fields, Fields};
 use crate::gallery::{scan_gallery, Gallery};
+use crate::metadata::{xmp_metadata, XmpMetadata};
 use crate::safeio;
 use crate::view::{Rotation, ViewTransform, MAX_SCALE, MIN_SCALE};
 use std::io::Read;
@@ -144,6 +150,45 @@ pub struct EditOutcome {
     pub applied_sidecar: Option<String>,
 }
 
+/// Counts/flags-only health snapshot (no names, paths or
+/// pixels), following the suite `*.health` pattern.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HealthReport {
+    pub total: usize,
+    pub index: usize,
+    pub has_current: bool,
+    pub scale: f32,
+    pub rotation_degrees: u16,
+    pub fit_mode: bool,
+    pub slideshow: bool,
+    pub audit_entries: usize,
+    pub can_read: bool,
+    pub can_read_exif: bool,
+    pub can_read_location: bool,
+    pub can_control: bool,
+    pub require_confirmation: bool,
+    pub consistent: bool,
+}
+
+/// XMP metadata report for one image. Sensitive like EXIF
+/// (titles/keywords/creator are personal), audited by name and
+/// field count only; GPS is never read through this path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetadataReport {
+    pub name: String,
+    pub format: &'static str,
+    pub metadata: XmpMetadata,
+}
+
+/// Aggregate analysis report: palette/sharpness/hashes, never
+/// pixels. Content-derived, so it shares the EXIF grant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalysisReport {
+    pub name: String,
+    pub format: &'static str,
+    pub analysis: ImageAnalysis,
+}
+
 pub struct AgentApi {
     pub gallery: Gallery,
     pub transform: ViewTransform,
@@ -174,6 +219,11 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        // Bounded audit: oldest entries drop past the cap so a
+        // long-lived host cannot grow without limit.
+        if self.audit.len() >= 1024 {
+            self.audit.drain(..256);
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -221,6 +271,158 @@ impl AgentApi {
             .enumerate()
             .map(|(i, p)| self.summary(i, p))
             .collect())
+    }
+
+    /// Counts/flags-only health; needs `can_read`.
+    pub fn health(&self) -> Result<HealthReport, String> {
+        self.read_gate()?;
+        let total = self.gallery.len();
+        Ok(HealthReport {
+            total,
+            index: self.gallery.index,
+            has_current: self.gallery.current().is_some(),
+            scale: self.transform.scale,
+            rotation_degrees: match self.transform.rotation {
+                Rotation::Deg0 => 0,
+                Rotation::Deg90 => 90,
+                Rotation::Deg180 => 180,
+                Rotation::Deg270 => 270,
+            },
+            fit_mode: self.fit_mode,
+            slideshow: self.slideshow,
+            audit_entries: self.audit.len(),
+            can_read: self.permissions.can_read,
+            can_read_exif: self.permissions.can_read_exif,
+            can_read_location: self.permissions.can_read_location,
+            can_control: self.permissions.can_control,
+            require_confirmation: self.permissions.require_confirmation,
+            consistent: total == 0 || self.gallery.index < total,
+        })
+    }
+
+    /// Search gallery metadata by whitespace tokens (name, path,
+    /// extension; case-insensitive, all tokens must match).
+    /// Read-only, bounded to [`MAX_RESULTS`].
+    pub fn search_images(&self, query: &str, limit: usize) -> Result<Vec<ImageSummary>, String> {
+        self.read_gate()?;
+        if query.chars().count() > 256 {
+            return Err("search query too long (256 chars max)".into());
+        }
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        let limit = limit.clamp(1, MAX_RESULTS);
+        let mut out = Vec::new();
+        for (i, path) in self.gallery.paths.iter().enumerate() {
+            let summary = self.summary(i, path);
+            let haystack = format!(
+                "{} {} {}",
+                summary.name.to_ascii_lowercase(),
+                summary.path.to_ascii_lowercase(),
+                summary.extension
+            );
+            if tokens.iter().all(|t| haystack.contains(t.as_str())) {
+                out.push(summary);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn sensitive_path(
+        &mut self,
+        action: &str,
+        index: Option<usize>,
+        now: i64,
+    ) -> Result<(usize, std::path::PathBuf, String), String> {
+        let index = index.unwrap_or(self.gallery.index);
+        if !self.permissions.can_read_exif {
+            self.log(
+                now,
+                action,
+                format!("refused {action} of image {index}: no EXIF permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: content metadata needs the EXIF grant".into());
+        }
+        let Some(path) = self.gallery.paths.get(index).cloned() else {
+            self.log(
+                now,
+                action,
+                format!("no image {index}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no image with index {index}"));
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok((index, path, name))
+    }
+
+    /// XMP title/description/keywords/rating for one image.
+    /// Sensitive: `can_read_exif`, audited name + field count.
+    pub fn read_metadata(
+        &mut self,
+        index: Option<usize>,
+        now: i64,
+    ) -> Result<MetadataReport, String> {
+        let (_, path, name) = self.sensitive_path("read_metadata", index, now)?;
+        let mut prefix = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|f| f.take(MAX_EXIF_PREFIX_BYTES).read_to_end(&mut prefix))
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let metadata = xmp_metadata(&prefix);
+        self.log(
+            now,
+            "read_metadata",
+            format!(
+                "read XMP of {name:?} ({} fields, {} keywords)",
+                metadata.fields().len(),
+                metadata.keywords.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(MetadataReport {
+            name,
+            format: format_name(&prefix),
+            metadata,
+        })
+    }
+
+    /// Aggregate palette/sharpness/hash analysis for one image.
+    /// Sensitive: `can_read_exif`, audited name only; the result
+    /// carries statistics, never pixels.
+    pub fn analyze_image(
+        &mut self,
+        index: Option<usize>,
+        now: i64,
+    ) -> Result<AnalysisReport, String> {
+        let (_, path, name) = self.sensitive_path("analyze_image", index, now)?;
+        let data = safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file")
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let format = format_name(&data);
+        let img = crate::decode_still(&data).map_err(|e| format!("cannot decode {name}: {e}"))?;
+        let analysis = analyze(&img);
+        self.log(
+            now,
+            "analyze_image",
+            format!("analysed {name:?} ({}x{})", analysis.width, analysis.height),
+            true,
+            "read-only",
+        );
+        Ok(AnalysisReport {
+            name,
+            format,
+            analysis,
+        })
     }
 
     pub fn view_state(&self) -> Result<ViewState, String> {
@@ -396,7 +598,7 @@ impl AgentApi {
                 "Read EXIF fields (audited; GPS needs location grant)",
                 p.can_read_exif,
                 false,
-                exif_reason,
+                exif_reason.clone(),
             ),
             info(
                 "read_color_profile",
@@ -404,6 +606,34 @@ impl AgentApi {
                 p.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            info(
+                "health",
+                "Counts/flags-only viewer health (no names or pixels)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "search_images",
+                "Search gallery metadata by name/path/extension tokens",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "read_metadata",
+                "Read XMP title/keywords/rating (audited; needs EXIF grant)",
+                p.can_read_exif,
+                false,
+                exif_reason.clone(),
+            ),
+            info(
+                "analyze_image",
+                "Aggregate palette/sharpness/hash analysis (audited; needs EXIF grant, never pixels)",
+                p.can_read_exif,
+                false,
+                exif_reason.clone(),
             ),
             info(
                 "next_image",
@@ -1366,5 +1596,72 @@ mod tests {
             photo.display().to_string()
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn health_search_metadata_analyze() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-viewer-agent-leap2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two real PNGs via the export encoder + XMP JPEG-ish file.
+        let img = crate::synthetic_photo(1, 64, 48);
+        let png = crate::edit::ExportFormat::Png.encode(&img);
+        std::fs::write(dir.join("coast-dusk.png"), &png).unwrap();
+        std::fs::write(dir.join("alpine.png"), &png).unwrap();
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let packet = "<dc:title><rdf:Alt><rdf:li>Harbour</rdf:li></rdf:Alt></dc:title>";
+        let payload = [
+            b"http://ns.adobe.com/xap/1.0/\0".as_slice(),
+            packet.as_bytes(),
+        ]
+        .concat();
+        jpeg.extend(((payload.len() + 2) as u16).to_be_bytes());
+        jpeg.extend(&payload);
+        jpeg.extend([0xFF, 0xD9]);
+        std::fs::write(dir.join("harbour.jpg"), &jpeg).unwrap();
+
+        let gallery = Gallery::new(
+            vec![
+                dir.join("coast-dusk.png"),
+                dir.join("alpine.png"),
+                dir.join("harbour.jpg"),
+            ],
+            0,
+        );
+        let mut api = AgentApi::new(
+            gallery,
+            AgentPermissions {
+                can_read: true,
+                can_read_exif: false,
+                can_read_location: false,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        let health = api.health().unwrap();
+        assert_eq!(health.total, 3);
+        assert!(health.has_current && health.consistent);
+        assert!(!health.can_read_exif);
+        assert_eq!(api.search_images("coast png", 10).unwrap().len(), 1);
+        assert_eq!(api.search_images("png", 10).unwrap().len(), 2);
+        assert_eq!(api.search_images("", 2).unwrap().len(), 2);
+        assert!(api.search_images(&"x".repeat(300), 10).is_err());
+        // Sensitive verbs refuse without the EXIF grant, audited.
+        assert!(api.read_metadata(Some(2), 1).is_err());
+        assert!(api.analyze_image(Some(0), 2).is_err());
+        assert!(api.audit().iter().any(|e| !e.ok));
+        api.permissions.can_read_exif = true;
+        let meta = api.read_metadata(Some(2), 3).unwrap();
+        assert_eq!(meta.metadata.title.as_deref(), Some("Harbour"));
+        let report = api.analyze_image(Some(0), 4).unwrap();
+        assert_eq!((report.analysis.width, report.analysis.height), (64, 48));
+        assert!(!report.analysis.palette.is_empty());
+        // Audit details never carry the XMP title value.
+        assert!(api.audit().iter().all(|e| !e.detail.contains("Harbour")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in ["health", "search_images", "read_metadata", "analyze_image"] {
+            assert!(names.contains(&verb), "missing {verb}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
