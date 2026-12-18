@@ -112,6 +112,14 @@ pub use sieve::{
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
 pub mod conversation;
+pub mod deferral;
+pub use deferral::{
+    expand_recurring, is_quiet, plan_deferral, Adjustment, AdjustmentKind, CrossKindPolicy,
+    DeferError, DeferKind, DeferPolicy, DeferPreset, DeferPriority, DeferRecurrence, DeferResult,
+    DeferState, DeferralEntry, DeferralQueue, DrainedDeferral, EnqueueOutcome, GapPolicy,
+    OffsetTransition, OverlapPolicy, PlannedDeferral, QueueConflict, QuietPolicy, QuietWindow,
+    ResolvedWall, WallResolutionKind, WallTime, ZoneClock,
+};
 pub mod filter_rules;
 pub use filter_rules::{
     glob_matches, message_headers, message_size_bytes, ApplyOptions, ApplyReport,

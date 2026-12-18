@@ -22,6 +22,13 @@
 pub mod agent;
 pub mod caldav;
 pub mod caldav_sync;
+pub mod conflict_planner;
+pub use conflict_planner::{
+    apply_resolution, audit_conflicts, day_loads, planner_events_from_store, suggest_resolutions,
+    CalendarLoad, ConflictAudit, ConflictCluster, ConflictPlannerConfig, ConflictSeverity, DayLoad,
+    OverlapPair, PlannerEvent, ResolutionKind, ResolutionSuggestion, MAX_ALTERNATIVES,
+    MAX_PLANNER_EVENTS,
+};
 pub mod datetime;
 pub mod demo;
 pub mod exceptions;

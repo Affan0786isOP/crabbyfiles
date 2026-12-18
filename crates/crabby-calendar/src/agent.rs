@@ -41,6 +41,10 @@
 //! Library facade only, not a network service or
 //! MCP endpoint; see README.
 
+use crate::conflict_planner::{
+    audit_conflicts, day_loads, planner_events_from_store, suggest_resolutions, ConflictAudit,
+    ConflictPlannerConfig, DayLoad, ResolutionSuggestion,
+};
 use crate::datetime::DateTime;
 use crate::ics::{parse_ics, write_ics, write_invitation_ics};
 use crate::journal::{search_journal, sorted_journal, JournalEntry, JournalStatus};
@@ -1167,6 +1171,158 @@ impl AgentApi {
         Ok(self.holds.holds().to_vec())
     }
 
+    /// Cross-calendar conflict audit (Leap-11) over the store's
+    /// occurrences in `[from, to)`: overlap pairs/clusters,
+    /// double-booked minutes, outside-working-hours events,
+    /// per-calendar load. Read-only and audited; titles are
+    /// not returned (ids and times only), so no details grant
+    /// is needed. Window capped like other reads.
+    pub fn audit_conflicts(
+        &mut self,
+        from: DateTime,
+        to: DateTime,
+        config: &ConflictPlannerConfig,
+        now: i64,
+    ) -> Result<ConflictAudit, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "audit_conflicts",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if to <= from || from.seconds_until(to) > MAX_WINDOW_DAYS * 86_400 {
+            let e = format!("window must be positive and at most {MAX_WINDOW_DAYS} days");
+            self.log(
+                now,
+                "audit_conflicts",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let events = planner_events_from_store(&self.store, from, to);
+        let audit = audit_conflicts(&events, config);
+        self.log(
+            now,
+            "audit_conflicts",
+            audit.summary(),
+            true,
+            "read-only audit",
+        );
+        Ok(audit)
+    }
+
+    /// Per-working-day free/busy load (Leap-11) in `[from, to)`.
+    /// Read-only; counts only, no titles.
+    pub fn calendar_day_loads(
+        &mut self,
+        from: DateTime,
+        to: DateTime,
+        config: &ConflictPlannerConfig,
+        now: i64,
+    ) -> Result<Vec<DayLoad>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "calendar_day_loads",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if to <= from || from.seconds_until(to) > MAX_WINDOW_DAYS * 86_400 {
+            let e = format!("window must be positive and at most {MAX_WINDOW_DAYS} days");
+            self.log(
+                now,
+                "calendar_day_loads",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let events = planner_events_from_store(&self.store, from, to);
+        let loads = day_loads(&events, from, to, config);
+        self.log(
+            now,
+            "calendar_day_loads",
+            format!("{} working day(s) summarised", loads.len()),
+            true,
+            "read-only summary",
+        );
+        Ok(loads)
+    }
+
+    /// Ranked resolutions (Leap-11) for one conflicted
+    /// occurrence: move / shrink / decline-tentative plans,
+    /// scored and explained. Planning only — applying a move
+    /// is `update_event`, so nothing changes here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn suggest_conflict_resolutions(
+        &mut self,
+        event_id: &str,
+        occurrence_start: DateTime,
+        from: DateTime,
+        to: DateTime,
+        not_before: DateTime,
+        config: &ConflictPlannerConfig,
+        now: i64,
+    ) -> Result<Vec<ResolutionSuggestion>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "suggest_conflict_resolutions",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if to <= from || from.seconds_until(to) > MAX_WINDOW_DAYS * 86_400 {
+            let e = format!("window must be positive and at most {MAX_WINDOW_DAYS} days");
+            self.log(
+                now,
+                "suggest_conflict_resolutions",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let events = planner_events_from_store(&self.store, from, to);
+        match suggest_resolutions(&events, event_id, occurrence_start, not_before, config) {
+            Ok(suggestions) => {
+                self.log(
+                    now,
+                    "suggest_conflict_resolutions",
+                    format!(
+                        "{} suggestion(s) for {event_id} at {occurrence_start}; nothing moved",
+                        suggestions.len()
+                    ),
+                    true,
+                    "read-only planning",
+                );
+                Ok(suggestions)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "suggest_conflict_resolutions",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1265,6 +1421,27 @@ impl AgentApi {
             info(
                 "parse_freebusy",
                 "Parse VFREEBUSY text strictly and summarise components (stateless, nothing imported)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "audit_conflicts",
+                "Audit own calendars for double-booking: overlap pairs/clusters, double-booked minutes, outside-working-hours, per-calendar load (ids/times only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "calendar_day_loads",
+                "Per-working-day free/busy load: busy/free minutes, longest free block, fragmentation, utilization",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "suggest_conflict_resolutions",
+                "Ranked move/shrink/decline plans for one conflicted occurrence; planning only, applying is update_event",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -2035,7 +2212,7 @@ mod tests {
         assert!(find("health").allowed && !find("health").requires_confirmation);
         assert!(find("upcoming_reminders").allowed);
         assert!(!find("create_calendar").allowed && find("create_calendar").requires_confirmation);
-        assert_eq!(actions.len(), 22); // +Leap-9 scheduling verbs
+        assert_eq!(actions.len(), 25); // +Leap-9 scheduling, +Leap-11 conflict planner
     }
 
     #[test]
@@ -2537,6 +2714,83 @@ mod tests {
             "list_tentative_holds",
             "place_tentative_hold",
             "release_tentative_hold",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from actions"
+            );
+        }
+    }
+
+    #[test]
+    fn conflict_planner_verbs_audit_suggest_loads() {
+        let mut store = CalendarStore::default();
+        store
+            .calendars
+            .push(Calendar::new("work", "Work", "#2563EB"));
+        store
+            .calendars
+            .push(Calendar::new("home", "Home", "#16A34A"));
+        store.events.push(Event::new(
+            "a",
+            "work",
+            "Standup",
+            at(2026, 12, 21, 9, 0),
+            at(2026, 12, 21, 10, 0),
+        ));
+        store.events.push(Event::new(
+            "b",
+            "home",
+            "Dentist",
+            at(2026, 12, 21, 9, 30),
+            at(2026, 12, 21, 10, 30),
+        ));
+        let mut api = AgentApi::new(store, AgentPermissions::default());
+        let now = 1_797_595_200;
+        let config = ConflictPlannerConfig::default();
+        let audit = api
+            .audit_conflicts(at(2026, 12, 21, 0, 0), at(2026, 12, 28, 0, 0), &config, now)
+            .unwrap();
+        assert_eq!(audit.pairs.len(), 1);
+        assert_eq!(audit.double_booked_minutes, 30);
+        let loads = api
+            .calendar_day_loads(at(2026, 12, 21, 0, 0), at(2026, 12, 28, 0, 0), &config, now)
+            .unwrap();
+        assert_eq!(loads.len(), 5);
+        assert_eq!(loads[0].busy_minutes, 90);
+        let suggestions = api
+            .suggest_conflict_resolutions(
+                "b",
+                at(2026, 12, 21, 9, 30),
+                at(2026, 12, 21, 0, 0),
+                at(2026, 12, 28, 0, 0),
+                at(2026, 12, 21, 8, 0),
+                &config,
+                now,
+            )
+            .unwrap();
+        assert!(!suggestions.is_empty());
+        // Planning moved nothing in the store.
+        let b = api.store.events.iter().find(|e| e.id == "b").unwrap();
+        assert_eq!(b.start, at(2026, 12, 21, 9, 30));
+        // Inverted window and no-read grant refuse.
+        assert!(api
+            .audit_conflicts(at(2026, 12, 28, 0, 0), at(2026, 12, 21, 0, 0), &config, now)
+            .is_err());
+        let mut denied = AgentApi::new(
+            CalendarStore::default(),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied
+            .audit_conflicts(at(2026, 12, 21, 0, 0), at(2026, 12, 28, 0, 0), &config, now)
+            .is_err());
+        for name in [
+            "audit_conflicts",
+            "calendar_day_loads",
+            "suggest_conflict_resolutions",
         ] {
             assert!(
                 api.actions().iter().any(|a| a.name == name && a.allowed),

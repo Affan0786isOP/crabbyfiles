@@ -31,6 +31,10 @@
 //! see README.
 
 use crate::authentication::SenderAuthentication;
+use crate::deferral::{
+    plan_deferral, DeferKind, DeferPolicy, DeferPreset, DeferralEntry, DeferralQueue,
+    PlannedDeferral, ZoneClock,
+};
 use crate::filter_rules::{
     ApplyOptions, ApplyReport, FilterEvaluation, FilterRuleSet, RuleDiagnostic,
 };
@@ -989,6 +993,166 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Plan a snooze / send-later deferral (Leap-11): preset
+    /// through quiet-hours/workday policy in a caller-supplied
+    /// zone table, with every adjustment reported. Read-only
+    /// and audited; nothing is queued, woken, or sent.
+    pub fn plan_deferral(
+        &mut self,
+        kind: DeferKind,
+        preset: DeferPreset,
+        clock: &ZoneClock,
+        policy: &DeferPolicy,
+        now: i64,
+    ) -> Result<PlannedDeferral, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "plan_deferral",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        match plan_deferral(kind, preset, now, clock, policy) {
+            Ok(plan) => {
+                self.log(now, "plan_deferral", plan.summary(), true, "read-only plan");
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "plan_deferral",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Plan and record a deferral (Leap-11) in the store's
+    /// existing snooze / scheduled-send queue, so the GUI
+    /// drains it on its normal tick. The target must exist (a
+    /// message for snooze, a draft for send-later); a scheduled
+    /// send is still a draft, never shown as sent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_deferral(
+        &mut self,
+        kind: DeferKind,
+        target_id: &str,
+        preset: DeferPreset,
+        clock: &ZoneClock,
+        policy: &DeferPolicy,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<PlannedDeferral, String> {
+        self.gate("schedule_deferral", confirmed, now)?;
+        let exists = match kind {
+            DeferKind::Snooze => self.store.message(target_id).is_some(),
+            DeferKind::SendLater => self.store.drafts.iter().any(|d| d.id == target_id),
+        };
+        if !exists {
+            let what = match kind {
+                DeferKind::Snooze => "message",
+                DeferKind::SendLater => "draft",
+            };
+            let e = format!("no {what} with id {target_id}");
+            self.log(
+                now,
+                "schedule_deferral",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let plan = match plan_deferral(kind, preset, now, clock, policy) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.log(
+                    now,
+                    "schedule_deferral",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e.to_string());
+            }
+        };
+        let recorded = match kind {
+            DeferKind::Snooze => {
+                self.store.snoozed.snooze(target_id, plan.due_unix);
+                true
+            }
+            DeferKind::SendLater => {
+                self.store
+                    .scheduled_sends
+                    .schedule(target_id, plan.due_unix, now)
+            }
+        };
+        if !recorded {
+            let e = "scheduled-send queue refused the planned instant".to_string();
+            self.log(
+                now,
+                "schedule_deferral",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        self.log(
+            now,
+            "schedule_deferral",
+            format!("{} for {target_id}: {}", kind.label(), plan.summary()),
+            true,
+            "cancel_deferral undoes this",
+        );
+        Ok(plan)
+    }
+
+    /// Cancel a recorded snooze / scheduled send (Leap-11).
+    pub fn cancel_deferral(
+        &mut self,
+        kind: DeferKind,
+        target_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate("cancel_deferral", confirmed, now)?;
+        let cancelled = match kind {
+            DeferKind::Snooze => self.store.snoozed.unsnooze(target_id),
+            DeferKind::SendLater => self.store.scheduled_sends.cancel(target_id),
+        };
+        self.log(
+            now,
+            "cancel_deferral",
+            format!(
+                "{} for {target_id}: {}",
+                kind.label(),
+                if cancelled {
+                    "cancelled"
+                } else {
+                    "nothing pending"
+                }
+            ),
+            cancelled,
+            "schedule_deferral re-creates it",
+        );
+        Ok(cancelled)
+    }
+
+    /// Both deferral queues as one ordered list (Leap-11):
+    /// due, then priority, then insertion. Read-only.
+    pub fn list_deferrals(&self) -> Result<Vec<DeferralEntry>, String> {
+        self.read_gate()?;
+        let queue = DeferralQueue::from_existing(&self.store.snoozed, &self.store.scheduled_sends);
+        Ok(queue.pending().into_iter().cloned().collect())
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1223,6 +1387,34 @@ impl AgentApi {
                 p.can_send,
                 true,
                 send_reason,
+            ),
+            info(
+                "plan_deferral",
+                "Plan a snooze/send-later due instant (DST gap/overlap, quiet hours, workdays) with adjustments; nothing queued",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "list_deferrals",
+                "List snoozed messages and scheduled sends as one ordered queue",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "schedule_deferral",
+                "Plan and record a snooze or scheduled send in the store queues (draft stays a draft, never sent)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "cancel_deferral",
+                "Cancel a recorded snooze or scheduled send",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
             ),
             info(
                 "send_message",
@@ -2441,5 +2633,97 @@ mod tests {
             .find(|a| a.name == "filter_rules_apply")
             .unwrap();
         assert!(apply_info.allowed && apply_info.requires_confirmation);
+    }
+
+    #[test]
+    fn deferral_verbs_plan_schedule_cancel() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_body: false,
+            can_control: true,
+            can_send: false,
+            require_confirmation: true,
+        };
+        let (mut api, _account, inbox) = demo_api(perms);
+        // Fri 2026-12-18 12:00 UTC.
+        let now = 1_797_595_200;
+        let clock = ZoneClock::fixed(0).unwrap();
+        let policy = DeferPolicy::workday();
+        let plan = api
+            .plan_deferral(
+                DeferKind::Snooze,
+                DeferPreset::TomorrowAt {
+                    secs_of_day: 8 * 3_600,
+                },
+                &clock,
+                &policy,
+                now,
+            )
+            .unwrap();
+        // Saturday rolls to Monday 08:00; plan alone queues nothing.
+        assert_eq!(plan.due_wall.civil(), (2026, 12, 21));
+        assert!(api.list_deferrals().unwrap().is_empty());
+        let id = api.list_messages(&inbox).unwrap()[0].id.clone();
+        // Confirmation gate, then a real recorded snooze.
+        assert!(api
+            .schedule_deferral(
+                DeferKind::Snooze,
+                &id,
+                DeferPreset::TomorrowAt {
+                    secs_of_day: 8 * 3_600
+                },
+                &clock,
+                &policy,
+                false,
+                now,
+            )
+            .is_err());
+        api.schedule_deferral(
+            DeferKind::Snooze,
+            &id,
+            DeferPreset::TomorrowAt {
+                secs_of_day: 8 * 3_600,
+            },
+            &clock,
+            &policy,
+            true,
+            now,
+        )
+        .unwrap();
+        assert!(api.store.is_snoozed(&id, now));
+        let listed = api.list_deferrals().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].target_id, id);
+        // Unknown draft target refuses; cancel works once.
+        assert!(api
+            .schedule_deferral(
+                DeferKind::SendLater,
+                "no-such-draft",
+                DeferPreset::TomorrowAt {
+                    secs_of_day: 8 * 3_600
+                },
+                &clock,
+                &policy,
+                true,
+                now,
+            )
+            .is_err());
+        assert!(api
+            .cancel_deferral(DeferKind::Snooze, &id, true, now)
+            .unwrap());
+        assert!(!api
+            .cancel_deferral(DeferKind::Snooze, &id, true, now)
+            .unwrap());
+        for name in [
+            "plan_deferral",
+            "list_deferrals",
+            "schedule_deferral",
+            "cancel_deferral",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
     }
 }
