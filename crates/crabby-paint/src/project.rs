@@ -14,7 +14,7 @@
 //! colour, family + content strings, and the cropped glyph
 //! raster so the project displays identically without the
 //! font installed); per layer then an adjustment tag byte
-//! (0 = pixel layer, 1..=6 = adjustment kind) plus its two
+//! (0 = pixel layer, 1..=10 = adjustment kind) plus its two
 //! f32 parameters; then a u64 FNV-1a checksum of all before
 //! it. Format v1 files (no text objects) and v2 files (no
 //! adjustment layers) still decode; v3 files need a build
@@ -124,6 +124,12 @@ fn adjustment_to_tag(adjustment: Option<Adjustment>) -> (u8, f32, f32) {
         }) => (4, brightness, contrast),
         Some(Adjustment::Saturation { scale }) => (5, scale, 0.0),
         Some(Adjustment::HueShift { degrees }) => (6, degrees, 0.0),
+        Some(Adjustment::Levels { black, white }) => (7, black, white),
+        Some(Adjustment::Gamma { gamma }) => (8, gamma, 0.0),
+        // Level counts ride in the f32 parameter slot: exact
+        // for every value in 2..=255 / 0..=255.
+        Some(Adjustment::Posterize { levels }) => (9, levels as f32, 0.0),
+        Some(Adjustment::Threshold { level }) => (10, level as f32, 0.0),
     }
 }
 
@@ -139,6 +145,28 @@ fn adjustment_from_tag(tag: u8, p1: f32, p2: f32) -> Result<Option<Adjustment>, 
         }),
         5 => Some(Adjustment::Saturation { scale: p1 }),
         6 => Some(Adjustment::HueShift { degrees: p1 }),
+        7 => Some(Adjustment::Levels {
+            black: p1,
+            white: p2,
+        }),
+        8 => Some(Adjustment::Gamma { gamma: p1 }),
+        // Non-finite counts fall back via sanitized() clamps
+        // only after a finite cast; guard NaN/inf here so a
+        // crafted file cannot smuggle them into the cast.
+        9 => Some(Adjustment::Posterize {
+            levels: if p1.is_finite() {
+                p1.round().clamp(0.0, 1_000_000.0) as u32
+            } else {
+                2
+            },
+        }),
+        10 => Some(Adjustment::Threshold {
+            level: if p1.is_finite() {
+                p1.round().clamp(0.0, 1_000_000.0) as u32
+            } else {
+                128
+            },
+        }),
         other => {
             return Err(format!(
                 "project adjustment kind {other} is not understood by this build"
@@ -898,6 +926,13 @@ mod tests {
             Adjustment::Grayscale,
             Adjustment::Sepia,
             Adjustment::Saturation { scale: 1.25 },
+            Adjustment::Levels {
+                black: 0.1,
+                white: 0.9,
+            },
+            Adjustment::Gamma { gamma: 1.8 },
+            Adjustment::Posterize { levels: 4 },
+            Adjustment::Threshold { level: 100 },
         ] {
             let (tag, p1, p2) = adjustment_to_tag(Some(adjustment));
             assert_eq!(adjustment_from_tag(tag, p1, p2).unwrap(), Some(adjustment));

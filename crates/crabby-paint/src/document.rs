@@ -30,13 +30,18 @@
 //! exist in the GUI and do not affect retained text objects.
 //! Honest limits: an adjustment layer's blend mode is ignored (the
 //! adjusted composite is lerped in by opacity x mask), it holds no
-//! pixels or text of its own, blur/sharpen stay destructive-only
+//! pixels or text of its own, blur/sharpen/emboss/edge/pixelate
+//! and auto-levels (which reads the whole image's histogram)
+//! stay destructive-only
 //! (neighbourhood filters, not per-pixel adjustments), and document
 //! flip/rotate reposition text objects
 //! but keep glyphs upright/readable rather than mirroring/rotating
 //! them; brush/eraser paint the layer beneath text objects.
 
-use crate::canvas::{blend_over, hsv_to_argb, lerp_color, rgb_to_hsv, Canvas, SelectionTransform};
+use crate::canvas::{
+    blend_over, hsv_to_argb, lerp_color, rgb_to_hsv, sanitize_gamma, sanitize_levels,
+    sanitize_posterize_levels, Canvas, SelectionTransform,
+};
 
 /// How a layer combines with the composite beneath it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +230,28 @@ pub enum Adjustment {
     HueShift {
         degrees: f32,
     },
+    /// Levels stretch: input `black`..=`white` (0..=1) maps
+    /// to 0..=1 per channel, matching
+    /// `Canvas::adjust_levels`.
+    Levels {
+        black: f32,
+        white: f32,
+    },
+    /// Gamma correction (`v^(1/gamma)`, 0.1..=10; above 1
+    /// brightens midtones), matching `Canvas::adjust_gamma`.
+    Gamma {
+        gamma: f32,
+    },
+    /// Quantize each channel to `levels` values (2..=255),
+    /// matching `Canvas::posterize`.
+    Posterize {
+        levels: u32,
+    },
+    /// Luma at/above `level` (0..=255) to white, below to
+    /// black, matching `Canvas::threshold`.
+    Threshold {
+        level: u32,
+    },
 }
 
 impl Adjustment {
@@ -236,6 +263,10 @@ impl Adjustment {
             Adjustment::BrightnessContrast { .. } => "Brightness/Contrast",
             Adjustment::Saturation { .. } => "Saturation",
             Adjustment::HueShift { .. } => "Hue Shift",
+            Adjustment::Levels { .. } => "Levels",
+            Adjustment::Gamma { .. } => "Gamma",
+            Adjustment::Posterize { .. } => "Posterize",
+            Adjustment::Threshold { .. } => "Threshold",
         }
     }
 
@@ -256,6 +287,19 @@ impl Adjustment {
             },
             Adjustment::HueShift { degrees } => Adjustment::HueShift {
                 degrees: finite(degrees, 0.0).rem_euclid(360.0),
+            },
+            Adjustment::Levels { black, white } => {
+                let (black, white) = sanitize_levels(finite(black, 0.0), finite(white, 1.0));
+                Adjustment::Levels { black, white }
+            }
+            Adjustment::Gamma { gamma } => Adjustment::Gamma {
+                gamma: sanitize_gamma(finite(gamma, 1.0)),
+            },
+            Adjustment::Posterize { levels } => Adjustment::Posterize {
+                levels: sanitize_posterize_levels(levels),
+            },
+            Adjustment::Threshold { level } => Adjustment::Threshold {
+                level: level.min(255),
             },
             other => other,
         }
@@ -313,6 +357,27 @@ impl Adjustment {
             Adjustment::HueShift { degrees } => {
                 let (hue, sat, val) = rgb_to_hsv(r as u32, g as u32, b as u32);
                 alpha | (hsv_to_argb(hue + degrees, sat, val) & 0x00ff_ffff)
+            }
+            Adjustment::Levels { black, white } => {
+                let adj = |v: f32| {
+                    (((v / 255.0 - black) / (white - black)).clamp(0.0, 1.0) * 255.0).round()
+                };
+                pack(adj(r), adj(g), adj(b))
+            }
+            Adjustment::Gamma { gamma } => {
+                let inv = 1.0 / gamma;
+                let adj = |v: f32| (v / 255.0).powf(inv) * 255.0;
+                pack(adj(r), adj(g), adj(b))
+            }
+            Adjustment::Posterize { levels } => {
+                let step = 255.0 / (levels - 1) as f32;
+                let adj = |v: f32| (v / step).round() * step;
+                pack(adj(r), adj(g), adj(b))
+            }
+            Adjustment::Threshold { level } => {
+                let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).round();
+                let v = if lum >= level as f32 { 255.0 } else { 0.0 };
+                pack(v, v, v)
             }
         }
     }
@@ -2572,7 +2637,7 @@ mod tests {
             0xff2a_9d8f,
         ];
         let base = Canvas::from_pixels(3, 2, pixels).unwrap();
-        let cases: [(Adjustment, fn(&mut Canvas)); 6] = [
+        let cases: [(Adjustment, fn(&mut Canvas)); 10] = [
             (Adjustment::Invert, |c| c.invert()),
             (Adjustment::Grayscale, |c| c.grayscale()),
             (Adjustment::Sepia, |c| c.sepia()),
@@ -2589,6 +2654,16 @@ mod tests {
             (Adjustment::Saturation { scale: 0.0 }, |c| {
                 c.adjust_saturation(0.0)
             }),
+            (
+                Adjustment::Levels {
+                    black: 0.1,
+                    white: 0.9,
+                },
+                |c| c.adjust_levels(0.1, 0.9),
+            ),
+            (Adjustment::Gamma { gamma: 1.8 }, |c| c.adjust_gamma(1.8)),
+            (Adjustment::Posterize { levels: 4 }, |c| c.posterize(4)),
+            (Adjustment::Threshold { level: 100 }, |c| c.threshold(100)),
         ];
         for (adjustment, destructive) in cases {
             let mut via_layer = base.clone();

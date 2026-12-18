@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use crate::canvas::{encode_bmp, Canvas, History};
+use crate::canvas::{encode_bmp, Canvas, Histogram, History};
 use crate::png::encode_png_rgba;
 
 /// Audit trail bound: refusal spam must not grow memory
@@ -249,6 +249,17 @@ impl AgentApi {
             .ok_or_else(|| format!("({x}, {y}) is outside the canvas"))
     }
 
+    /// Tone histogram of the canvas (read-gated like `pick`;
+    /// bin counts reveal the image's tonal distribution, so
+    /// it needs the same full-disclosure grant).
+    pub fn histogram(&self) -> Result<Histogram, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        Ok(self.canvas.histogram())
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -285,6 +296,13 @@ impl AgentApi {
                 name: "health",
                 description:
                     "Canvas/history/audit counts and permission flags (no pixels or paths)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "histogram",
+                description: "Per-channel/luma tone histogram bin counts",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason,
@@ -348,7 +366,7 @@ impl AgentApi {
             ActionInfo {
                 name: "apply_filter",
                 description:
-                    "invert / grayscale / sepia / blur / sharpen / flip / rotate (undoable)",
+                    "invert / grayscale / sepia / blur / sharpen / emboss / edge-detect / pixelate / posterize / threshold / auto-levels / flip / rotate (undoable)",
                 allowed: self.permissions.can_control,
                 requires_confirmation: control_confirmation,
                 reason: control_reason,
@@ -605,6 +623,12 @@ impl AgentApi {
                 | "flip-vertical"
                 | "rotate-90"
                 | "rotate-90-ccw"
+                | "emboss"
+                | "edge-detect"
+                | "pixelate"
+                | "posterize"
+                | "threshold"
+                | "auto-levels"
         ) {
             let shown = sanitize(name, 64);
             self.log(
@@ -626,6 +650,18 @@ impl AgentApi {
             "flip-horizontal" => self.canvas.flip_horizontal(),
             "flip-vertical" => self.canvas.flip_vertical(),
             "rotate-90-ccw" => self.canvas.rotate_90_ccw(),
+            "emboss" => self.canvas.emboss(),
+            "edge-detect" => self.canvas.edge_detect(),
+            // Fixed presets: the verb takes a name only, so
+            // the parameters are part of the documented
+            // meaning (8px tiles, 4 posterize levels, luma
+            // threshold 128, 0.1% tail clip for auto-levels).
+            "pixelate" => self.canvas.pixelate(8),
+            "posterize" => self.canvas.posterize(4),
+            "threshold" => self.canvas.threshold(128),
+            "auto-levels" => {
+                self.canvas.auto_levels(0.001);
+            }
             _ => self.canvas.rotate_90_cw(),
         }
         self.log(
@@ -824,7 +860,7 @@ mod tests {
         };
         let mut api = AgentApi::new(demo_artwork(), perms);
         assert!(api.apply_filter("invert", false, 200).is_err());
-        assert!(api.apply_filter("posterize", true, 201).is_err());
+        assert!(api.apply_filter("watercolour", true, 201).is_err());
         api.apply_filter("invert", true, 202).unwrap();
         assert!(api.info().unwrap().can_undo);
         // Under the target dir, not the system temp dir: the
@@ -1055,5 +1091,54 @@ mod tests {
         let err = api.export(Path::new(&long_path), true, 2).unwrap_err();
         assert!(err.contains("too long"), "{err}");
         assert!(api.audit().iter().all(|e| !e.ok));
+    }
+
+    #[test]
+    fn histogram_read_gate_and_new_filters() {
+        // Read-only grant can read the histogram, not filter.
+        let mut api = AgentApi::new(
+            Canvas::from_pixels(2, 1, vec![0xff40_4040, 0xff80_8080]).unwrap(),
+            AgentPermissions {
+                can_read: true,
+                can_control: false,
+                require_confirmation: false,
+            },
+        );
+        let hist = api.histogram().unwrap();
+        assert_eq!(hist.counted, 2);
+        assert_eq!(hist.luma_range(), Some((0x40, 0x80)));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "histogram" && a.allowed));
+        assert!(api.apply_filter("posterize", true, 1).is_err());
+        // No read grant: histogram refused, action says so.
+        let api = AgentApi::new(
+            Canvas::new(1, 1, 0xff00_0000),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: false,
+            },
+        );
+        assert!(api.histogram().is_err());
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "histogram" && !a.allowed));
+        // New filter names apply (undoably) with confirmation.
+        for name in [
+            "emboss",
+            "edge-detect",
+            "pixelate",
+            "posterize",
+            "threshold",
+            "auto-levels",
+        ] {
+            let mut api = control_api();
+            api.apply_filter(name, true, 7).unwrap();
+            assert!(api.info().unwrap().can_undo, "{name} undoable");
+            assert_eq!(api.audit().last().unwrap().detail, name);
+        }
     }
 }
