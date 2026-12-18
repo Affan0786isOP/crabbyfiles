@@ -30,6 +30,10 @@
 
 use std::path::PathBuf;
 
+use crate::session_restore::{
+    assess_session_health, plan_session_restore, RestoreEnvironment, SavedSession, SessionHealth,
+    SessionRestorePlan, SessionRestorePolicy,
+};
 use crate::workspace_layouts::{
     plan_restore, CurrentWindow, Hotkey, ImportOptions, LayoutStore, MonitorProfile, Placement,
     RestoreOptions, RestorePlan,
@@ -450,6 +454,14 @@ impl AgentApi {
             "Plan clearing/forgetting local Start search history (steps only, deletes nothing, exposes no history contents)",
         ));
         v.last_mut().unwrap().name = "plan_start_history_forget";
+        v.push(read(
+            "Assess a saved login session snapshot (age, crash-loop apps, duplicates; counts only)",
+        ));
+        v.last_mut().unwrap().name = "assess_session_health";
+        v.push(control(
+            "Plan restoring the previous login session in paced waves (host executes; crash-loop apps quarantined)",
+        ));
+        v.last_mut().unwrap().name = "plan_session_restore";
         v
     }
 
@@ -1201,6 +1213,46 @@ impl AgentApi {
         Ok(plan)
     }
 
+    // ----- session restore (Leap-13) -----
+
+    /// Health of a caller-supplied saved-session snapshot.
+    /// Read-only; returns counts/notes, never window titles.
+    pub fn assess_session_health(
+        &self,
+        session: &SavedSession,
+        policy: &SessionRestorePolicy,
+        now: i64,
+    ) -> Result<SessionHealth, String> {
+        self.read_gate("session health")?;
+        Ok(assess_session_health(session, policy, now))
+    }
+
+    /// Plan restoring the previous login session; the HOST
+    /// executes the waves (launches/placements) and reports
+    /// outcomes. The facade launches/moves nothing. Control
+    /// + confirmation because the plan is one step from
+    /// relaunching the user's whole desktop. Audit detail is
+    /// the plan summary only (no titles).
+    pub fn plan_session_restore(
+        &mut self,
+        session: &SavedSession,
+        env: &RestoreEnvironment,
+        policy: &SessionRestorePolicy,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SessionRestorePlan, String> {
+        self.gate("plan_session_restore", confirmed, now)?;
+        let plan = plan_session_restore(session, env, policy);
+        self.log(
+            now,
+            "plan_session_restore",
+            plan.summary(),
+            true,
+            "host has not executed the plan yet",
+        );
+        Ok(plan)
+    }
+
     // ----- settings bundle migration (Leap-11) -----
 
     /// Export a v2 bundle. `pages` empty = all pages. Sensitive
@@ -1683,6 +1735,58 @@ mod tests {
             },
         ];
         AgentApi::new(NotificationCenter::default(), clipboard, apps, perms)
+    }
+
+    #[test]
+    fn session_restore_verbs_are_gated() {
+        use crate::session_restore::{MonitorInfo, SavedWindow};
+        use crate::workspace_layouts::RelativeGeo;
+        let now = 1_700_000_000;
+        let mut session = SavedSession::new(now - 60, true);
+        session.windows.push(SavedWindow::new(
+            "editor",
+            0,
+            RelativeGeo::new(0, 0, 500, 500),
+        ));
+        let env = RestoreEnvironment {
+            monitors: vec![MonitorInfo::new(
+                "DP-1",
+                crabby_wm::model::Geo::new(0, 0, 1920, 1080),
+                true,
+                1000,
+            )],
+            workspace_count: 4,
+            installed_apps: ["editor".to_string()].into_iter().collect(),
+            running_apps: Default::default(),
+            now,
+        };
+        let policy = SessionRestorePolicy::default();
+        // Read-only default: health readable, plan refused.
+        let mut api = demo(AgentPermissions::default());
+        assert!(api.assess_session_health(&session, &policy, now).is_ok());
+        assert!(api
+            .plan_session_restore(&session, &env, &policy, true, now)
+            .is_err());
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "plan_session_restore" && !a.allowed));
+        // Control + confirmation: plan succeeds and audits.
+        let mut api = demo(AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        });
+        assert!(api
+            .plan_session_restore(&session, &env, &policy, false, now)
+            .is_err());
+        let plan = api
+            .plan_session_restore(&session, &env, &policy, true, now)
+            .unwrap();
+        assert_eq!(plan.launches(), 1);
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "plan_session_restore" && e.ok));
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub mod calc;
 pub mod explain;
 pub mod federation;
 pub mod file_search;
+pub mod index_maintenance;
 pub mod installed_apps;
 pub mod model;
 pub mod overlay;
@@ -36,7 +37,7 @@ pub mod providers;
 
 pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,
-    FederationView, ForgetPlanView, ResultView,
+    FederationView, ForgetPlanView, IndexMaintenanceView, ResultView, RootPlanView,
 };
 pub use explain::{
     explain_query, facet_counts, group_results, page_results, suggest_corrections,
@@ -51,6 +52,11 @@ pub use federation::{
 pub use file_search::{
     overlay_index_options, FileSearchHit, IndexOpenReport, IndexSource, IndexedFilesProvider,
     SavedSearch, SavedSearchError, SavedSearchStore,
+};
+pub use index_maintenance::{
+    assess_index_health, exclusion_for, pattern_matches, plan_index_maintenance, HealthGrade,
+    IndexHealth, MaintenanceConditions, MaintenancePlan, MaintenancePolicy, RootAction, RootKind,
+    RootPlan, RootState,
 };
 pub use installed_apps::{
     default_app_dirs, exec_program_name, parse_desktop_entry, parse_info_plist,

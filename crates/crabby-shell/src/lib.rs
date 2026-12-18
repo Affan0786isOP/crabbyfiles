@@ -15,6 +15,7 @@ pub mod quick;
 pub mod quick_settings_model;
 pub mod search_overlay_model;
 pub mod services;
+pub mod session_restore;
 pub mod settings;
 pub mod settings_accessibility;
 pub mod settings_accounts;
@@ -56,6 +57,12 @@ pub use suite::{
 };
 pub mod workspace_layouts;
 pub mod workspaces;
+
+pub use session_restore::{
+    assess_session_health, plan_session_restore, LaunchWave, MonitorInfo, RestoreEnvironment,
+    SavedSession, SavedWindow, SessionHealth, SessionRestorePlan, SessionRestorePolicy,
+    SessionStep, SessionVerdict,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopApp {
