@@ -1,0 +1,757 @@
+//! Session recording: asciicast v2 export, import, and replay
+//! planning.
+//!
+//! The plain-text transcript export answers "what did the
+//! screen say"; a recording answers "what happened, when" —
+//! for sharing a repro, reviewing an agent's terminal work, or
+//! replaying a session. This module records timestamped output
+//! / input / resize / marker events and serializes them as
+//! [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/)
+//! (one JSON header line, then `[time, code, data]` lines), and
+//! parses such files back with hostile-input discipline.
+//!
+//! Safety rules, because a recording is an export of a live
+//! shell session:
+//!
+//! - Input events are **omitted by default** and can be
+//!   redacted to a fixed placeholder; recording raw keystrokes
+//!   would capture passwords typed at prompts. Only an explicit
+//!   host opt-in records input verbatim.
+//! - OSC 52 clipboard sequences are scrubbed from recorded
+//!   output (the payload is clipboard content, not screen
+//!   content), as are OSC 8 hyperlink targets' query strings
+//!   are left alone but the sequence itself is screen-relevant
+//!   and kept.
+//! - Events and total bytes are capped; past the cap recording
+//!   stops and says so (`truncated`) instead of growing without
+//!   bound or silently dropping the middle.
+//! - Header fields (title, command) are sanitized and capped;
+//!   environment is limited to `TERM` unless the host adds
+//!   entries explicitly — a full environment dump leaks paths
+//!   and tokens.
+
+/// Events kept in one recording.
+pub const MAX_EVENTS: usize = 200_000;
+/// Total recorded event-data bytes kept.
+pub const MAX_RECORDING_BYTES: usize = 16 * 1024 * 1024;
+/// Bytes accepted by [`parse_asciicast`].
+pub const MAX_CAST_BYTES: usize = 32 * 1024 * 1024;
+/// Characters kept in header title/command.
+pub const MAX_HEADER_CHARS: usize = 256;
+/// Placeholder substituted for redacted input events.
+pub const REDACTED_INPUT: &str = "[input redacted]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputPolicy {
+    /// Do not record input events at all (default).
+    Omit,
+    /// Record that input happened, never what it was.
+    Redact,
+    /// Record keystrokes verbatim. Host opt-in only: this
+    /// captures passwords typed at prompts.
+    Record,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Output,
+    Input,
+    Resize,
+    Marker,
+}
+
+impl EventKind {
+    pub fn code(self) -> char {
+        match self {
+            EventKind::Output => 'o',
+            EventKind::Input => 'i',
+            EventKind::Resize => 'r',
+            EventKind::Marker => 'm',
+        }
+    }
+    fn from_code(c: char) -> Option<EventKind> {
+        Some(match c {
+            'o' => EventKind::Output,
+            'i' => EventKind::Input,
+            'r' => EventKind::Resize,
+            'm' => EventKind::Marker,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CastEvent {
+    /// Milliseconds since recording start.
+    pub time_ms: u64,
+    pub kind: EventKind,
+    pub data: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CastHeader {
+    pub width: u32,
+    pub height: u32,
+    /// Unix seconds, when known.
+    pub timestamp: Option<i64>,
+    pub title: String,
+    pub command: String,
+    /// `(key, value)` pairs; hosts should keep this to TERM.
+    pub env: Vec<(String, String)>,
+}
+
+impl CastHeader {
+    pub fn new(width: u32, height: u32) -> CastHeader {
+        CastHeader {
+            width: width.clamp(1, 1000),
+            height: height.clamp(1, 1000),
+            timestamp: None,
+            title: String::new(),
+            command: String::new(),
+            env: vec![("TERM".into(), "xterm-256color".into())],
+        }
+    }
+}
+
+fn sanitize_header(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_HEADER_CHARS)
+        .collect()
+}
+
+/// Remove OSC 52 sequences (clipboard set/query) from output
+/// being recorded. Handles both ST (`ESC \`) and BEL
+/// terminators; an unterminated OSC 52 at end of chunk is
+/// dropped from its start. Other OSC sequences pass through.
+pub fn scrub_osc52(output: &str) -> String {
+    let bytes = output.as_bytes();
+    let mut out = String::with_capacity(output.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b
+            && bytes.get(i + 1) == Some(&b']')
+            && bytes.get(i + 2) == Some(&b'5')
+            && bytes.get(i + 3) == Some(&b'2')
+            && bytes.get(i + 4) == Some(&b';')
+        {
+            // Skip to terminator: BEL, or ESC \.
+            let mut j = i + 5;
+            let mut terminated = false;
+            while j < bytes.len() {
+                if bytes[j] == 0x07 {
+                    j += 1;
+                    terminated = true;
+                    break;
+                }
+                if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
+                    j += 2;
+                    terminated = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !terminated {
+                break; // drop the unterminated tail
+            }
+            i = j;
+            continue;
+        }
+        // Copy one char (input is &str, so boundaries are safe
+        // if we advance by char length).
+        let ch_len = output[i..].chars().next().map_or(1, |c| c.len_utf8());
+        out.push_str(&output[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// A bounded in-memory recorder. Times are caller-supplied
+/// monotonic milliseconds; the recorder stores offsets from
+/// its start time and clamps non-monotonic stamps to the last
+/// event's time so the cast stays ordered.
+#[derive(Clone, Debug)]
+pub struct Recorder {
+    header: CastHeader,
+    input_policy: InputPolicy,
+    started_ms: u64,
+    events: Vec<CastEvent>,
+    data_bytes: usize,
+    last_time_ms: u64,
+    pub truncated: bool,
+    pub dropped_events: usize,
+}
+
+impl Recorder {
+    pub fn new(header: CastHeader, input_policy: InputPolicy, started_ms: u64) -> Recorder {
+        Recorder {
+            header,
+            input_policy,
+            started_ms,
+            events: Vec::new(),
+            data_bytes: 0,
+            last_time_ms: 0,
+            truncated: false,
+            dropped_events: 0,
+        }
+    }
+
+    pub fn events(&self) -> &[CastEvent] {
+        &self.events
+    }
+    pub fn header(&self) -> &CastHeader {
+        &self.header
+    }
+
+    fn push(&mut self, now_ms: u64, kind: EventKind, data: String) -> bool {
+        if self.events.len() >= MAX_EVENTS
+            || self.data_bytes.saturating_add(data.len()) > MAX_RECORDING_BYTES
+        {
+            self.truncated = true;
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            return false;
+        }
+        let offset = now_ms
+            .saturating_sub(self.started_ms)
+            .max(self.last_time_ms);
+        self.last_time_ms = offset;
+        self.data_bytes += data.len();
+        self.events.push(CastEvent {
+            time_ms: offset,
+            kind,
+            data,
+        });
+        true
+    }
+
+    /// Record program output. OSC 52 is scrubbed; empty output
+    /// is not an event.
+    pub fn record_output(&mut self, now_ms: u64, output: &str) -> bool {
+        if output.is_empty() {
+            return false;
+        }
+        let scrubbed = scrub_osc52(output);
+        if scrubbed.is_empty() {
+            return false;
+        }
+        self.push(now_ms, EventKind::Output, scrubbed)
+    }
+
+    /// Record user input per the input policy.
+    pub fn record_input(&mut self, now_ms: u64, input: &str) -> bool {
+        if input.is_empty() {
+            return false;
+        }
+        match self.input_policy {
+            InputPolicy::Omit => false,
+            InputPolicy::Redact => self.push(now_ms, EventKind::Input, REDACTED_INPUT.into()),
+            InputPolicy::Record => self.push(now_ms, EventKind::Input, input.to_string()),
+        }
+    }
+
+    /// Record a resize as asciicast `r` data (`"colsxrows"`).
+    pub fn record_resize(&mut self, now_ms: u64, cols: u32, rows: u32) -> bool {
+        let cols = cols.clamp(1, 1000);
+        let rows = rows.clamp(1, 1000);
+        self.push(now_ms, EventKind::Resize, format!("{cols}x{rows}"))
+    }
+
+    /// Record a named marker (asciicast `m`), e.g. a command
+    /// boundary from shell integration.
+    pub fn record_marker(&mut self, now_ms: u64, label: &str) -> bool {
+        self.push(now_ms, EventKind::Marker, sanitize_header(label))
+    }
+
+    /// Serialize as asciicast v2 (JSON lines).
+    pub fn export_asciicast(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&header_json(&self.header));
+        out.push('\n');
+        for event in &self.events {
+            out.push_str(&event_json(event));
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn summary(&self) -> CastSummary {
+        summarize(&self.events)
+    }
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn header_json(header: &CastHeader) -> String {
+    let mut out = format!(
+        "{{\"version\":2,\"width\":{},\"height\":{}",
+        header.width, header.height
+    );
+    if let Some(ts) = header.timestamp {
+        out.push_str(&format!(",\"timestamp\":{ts}"));
+    }
+    let title = sanitize_header(&header.title);
+    if !title.is_empty() {
+        out.push_str(&format!(",\"title\":\"{}\"", json_escape(&title)));
+    }
+    let command = sanitize_header(&header.command);
+    if !command.is_empty() {
+        out.push_str(&format!(",\"command\":\"{}\"", json_escape(&command)));
+    }
+    if !header.env.is_empty() {
+        out.push_str(",\"env\":{");
+        for (i, (k, v)) in header.env.iter().take(16).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "\"{}\":\"{}\"",
+                json_escape(&sanitize_header(k)),
+                json_escape(&sanitize_header(v))
+            ));
+        }
+        out.push('}');
+    }
+    out.push('}');
+    out
+}
+
+fn event_json(event: &CastEvent) -> String {
+    // Seconds with millisecond precision, asciicast style.
+    format!(
+        "[{}.{:03},\"{}\",\"{}\"]",
+        event.time_ms / 1000,
+        event.time_ms % 1000,
+        event.kind.code(),
+        json_escape(&event.data)
+    )
+}
+
+/// Aggregate facts about a cast, for a replay UI / review.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CastSummary {
+    pub duration_ms: u64,
+    pub output_events: usize,
+    pub input_events: usize,
+    pub resize_events: usize,
+    pub markers: usize,
+    pub output_bytes: usize,
+    /// Longest gap between consecutive events (idle time).
+    pub longest_idle_ms: u64,
+}
+
+pub fn summarize(events: &[CastEvent]) -> CastSummary {
+    let mut s = CastSummary::default();
+    let mut prev: Option<u64> = None;
+    for e in events {
+        s.duration_ms = s.duration_ms.max(e.time_ms);
+        if let Some(p) = prev {
+            s.longest_idle_ms = s.longest_idle_ms.max(e.time_ms.saturating_sub(p));
+        }
+        prev = Some(e.time_ms);
+        match e.kind {
+            EventKind::Output => {
+                s.output_events += 1;
+                s.output_bytes = s.output_bytes.saturating_add(e.data.len());
+            }
+            EventKind::Input => s.input_events += 1,
+            EventKind::Resize => s.resize_events += 1,
+            EventKind::Marker => s.markers += 1,
+        }
+    }
+    s
+}
+
+/// Produce a replay timeline with idle gaps compressed to at
+/// most `max_idle_ms` (asciinema's `--idle-time-limit`).
+/// Event order and data are unchanged; times only move earlier.
+pub fn compress_idle(events: &[CastEvent], max_idle_ms: u64) -> Vec<CastEvent> {
+    let mut out = Vec::with_capacity(events.len());
+    let mut shift: u64 = 0;
+    let mut prev_original: Option<u64> = None;
+    for e in events {
+        if let Some(prev) = prev_original {
+            let gap = e.time_ms.saturating_sub(prev);
+            if gap > max_idle_ms {
+                shift = shift.saturating_add(gap - max_idle_ms);
+            }
+        }
+        prev_original = Some(e.time_ms);
+        out.push(CastEvent {
+            time_ms: e.time_ms.saturating_sub(shift),
+            kind: e.kind,
+            data: e.data.clone(),
+        });
+    }
+    out
+}
+
+/// A parsed asciicast.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedCast {
+    pub header: CastHeader,
+    pub events: Vec<CastEvent>,
+    /// Event lines with unknown codes, skipped.
+    pub skipped_events: usize,
+}
+
+/// Parse asciicast v2 text. Hostile-input discipline: total
+/// size and event count capped, header must claim version 2
+/// with sane geometry, event times must be finite and are
+/// clamped to non-decreasing, string escapes (including
+/// `\uXXXX` surrogate pairs) are decoded, and any malformed
+/// line is an error rather than a silent partial cast.
+pub fn parse_asciicast(text: &str) -> Result<ParsedCast, String> {
+    if text.len() > MAX_CAST_BYTES {
+        return Err("cast exceeds size cap".into());
+    }
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header_line = lines.next().ok_or("empty cast")?;
+    let header = parse_header(header_line)?;
+    let mut events = Vec::new();
+    let mut skipped = 0usize;
+    let mut last_ms = 0u64;
+    for line in lines {
+        if events.len() >= MAX_EVENTS {
+            return Err("cast exceeds event cap".into());
+        }
+        let (time_ms, code, data) = parse_event_line(line)?;
+        match EventKind::from_code(code) {
+            Some(kind) => {
+                let time_ms = time_ms.max(last_ms);
+                last_ms = time_ms;
+                events.push(CastEvent {
+                    time_ms,
+                    kind,
+                    data,
+                });
+            }
+            None => skipped += 1,
+        }
+    }
+    Ok(ParsedCast {
+        header,
+        events,
+        skipped_events: skipped,
+    })
+}
+
+fn parse_header(line: &str) -> Result<CastHeader, String> {
+    let line = line.trim();
+    if !line.starts_with('{') || !line.ends_with('}') {
+        return Err("header is not a JSON object".into());
+    }
+    let version = json_number(line, "version").ok_or("header missing version")?;
+    if version != 2.0 {
+        return Err(format!("unsupported asciicast version {version}"));
+    }
+    let width = json_number(line, "width").ok_or("header missing width")?;
+    let height = json_number(line, "height").ok_or("header missing height")?;
+    if !(1.0..=1000.0).contains(&width) || !(1.0..=1000.0).contains(&height) {
+        return Err("header geometry out of range".into());
+    }
+    let mut header = CastHeader::new(width as u32, height as u32);
+    header.timestamp = json_number(line, "timestamp").map(|t| t as i64);
+    header.title = json_string(line, "title").unwrap_or_default();
+    header.command = json_string(line, "command").unwrap_or_default();
+    header.title = sanitize_header(&header.title);
+    header.command = sanitize_header(&header.command);
+    // Env is intentionally not imported: replay does not need
+    // the recorder's environment, and echoing it back into a
+    // UI invites leaking whatever the file contains.
+    header.env.clear();
+    Ok(header)
+}
+
+/// Find `"key": <number>` in a flat-ish JSON object line.
+fn json_number(line: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\"");
+    let at = line.find(&needle)? + needle.len();
+    let rest = line[at..].trim_start().strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
+        .unwrap_or(rest.len());
+    let value: f64 = rest[..end].parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn json_string(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let at = line.find(&needle)? + needle.len();
+    let rest = line[at..].trim_start().strip_prefix(':')?.trim_start();
+    let (value, _) = parse_json_string(rest)?;
+    Some(value)
+}
+
+/// Parse a JSON string at the start of `input`; returns the
+/// decoded string and bytes consumed (including quotes).
+fn parse_json_string(input: &str) -> Option<(String, usize)> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                let esc = *bytes.get(i + 1)?;
+                i += 2;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{08}'),
+                    b'f' => out.push('\u{0c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let cp = parse_hex4(bytes.get(i..i + 4)?)?;
+                        i += 4;
+                        if (0xD800..0xDC00).contains(&cp) {
+                            // High surrogate: expect \uDC00–\uDFFF.
+                            if bytes.get(i) == Some(&b'\\') && bytes.get(i + 1) == Some(&b'u') {
+                                let lo = parse_hex4(bytes.get(i + 2..i + 6)?)?;
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    i += 6;
+                                    let c = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                    out.push(char::from_u32(c)?);
+                                    continue;
+                                }
+                            }
+                            return None; // lone surrogate
+                        }
+                        out.push(char::from_u32(cp)?);
+                    }
+                    _ => return None,
+                }
+            }
+            b if b < 0x20 => return None, // raw control in string
+            _ => {
+                let ch = input[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        if out.len() > MAX_RECORDING_BYTES {
+            return None;
+        }
+    }
+    None // unterminated
+}
+
+fn parse_hex4(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() != 4 {
+        return None;
+    }
+    let mut value = 0u32;
+    for &b in bytes {
+        value = value * 16 + (b as char).to_digit(16)?;
+    }
+    Some(value)
+}
+
+/// Parse `[time, "code", "data"]`.
+fn parse_event_line(line: &str) -> Result<(u64, char, String), String> {
+    let line = line.trim();
+    let rest = line
+        .strip_prefix('[')
+        .ok_or("event line is not an array")?
+        .trim_start();
+    let comma = rest.find(',').ok_or("event missing time")?;
+    let secs: f64 = rest[..comma]
+        .trim()
+        .parse()
+        .map_err(|_| "event time is not a number")?;
+    if !secs.is_finite() || secs < 0.0 || secs > 86_400.0 * 7.0 {
+        return Err("event time out of range".into());
+    }
+    let time_ms = (secs * 1000.0).round() as u64;
+    let rest = rest[comma + 1..].trim_start();
+    let (code, used) = parse_json_string(rest).ok_or("event code is not a string")?;
+    let mut code_chars = code.chars();
+    let code = match (code_chars.next(), code_chars.next()) {
+        (Some(c), None) => c,
+        _ => return Err("event code must be one character".into()),
+    };
+    let rest = rest[used..]
+        .trim_start()
+        .strip_prefix(',')
+        .ok_or("event missing data")?
+        .trim_start();
+    let (data, used) = parse_json_string(rest).ok_or("event data is not a string")?;
+    let tail = rest[used..].trim();
+    if tail != "]" {
+        return Err("event line has trailing content".into());
+    }
+    Ok((time_ms, code, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recorder(policy: InputPolicy) -> Recorder {
+        let mut header = CastHeader::new(80, 24);
+        header.title = "demo".into();
+        header.timestamp = Some(1_700_000_000);
+        Recorder::new(header, policy, 10_000)
+    }
+
+    #[test]
+    fn export_parse_roundtrip() {
+        let mut rec = recorder(InputPolicy::Redact);
+        rec.record_output(10_000, "$ ls\r\n");
+        rec.record_input(10_500, "secret-password");
+        rec.record_output(11_250, "file.txt\r\n\u{1b}[31mred\u{1b}[0m 🦀\n");
+        rec.record_resize(12_000, 120, 40);
+        rec.record_marker(12_100, "command: ls");
+        let cast = rec.export_asciicast();
+        assert!(cast.starts_with("{\"version\":2,\"width\":80,\"height\":24"));
+        assert!(!cast.contains("secret-password"));
+        let parsed = parse_asciicast(&cast).unwrap();
+        assert_eq!(parsed.header.title, "demo");
+        assert_eq!(parsed.header.timestamp, Some(1_700_000_000));
+        assert_eq!(parsed.events.len(), 5);
+        assert_eq!(parsed.events[0].time_ms, 0);
+        assert_eq!(parsed.events[2].time_ms, 1250);
+        assert_eq!(
+            parsed.events[2].data,
+            "file.txt\r\n\u{1b}[31mred\u{1b}[0m 🦀\n"
+        );
+        assert_eq!(parsed.events[3].data, "120x40");
+        assert_eq!(parsed.skipped_events, 0);
+    }
+
+    #[test]
+    fn input_policies() {
+        let mut omit = recorder(InputPolicy::Omit);
+        assert!(!omit.record_input(10_000, "ls\n"));
+        assert!(omit.events().is_empty());
+        let mut redact = recorder(InputPolicy::Redact);
+        assert!(redact.record_input(10_000, "hunter2"));
+        assert_eq!(redact.events()[0].data, REDACTED_INPUT);
+        let mut record = recorder(InputPolicy::Record);
+        assert!(record.record_input(10_000, "ls\n"));
+        assert_eq!(record.events()[0].data, "ls\n");
+    }
+
+    #[test]
+    fn osc52_scrubbed_from_output() {
+        assert_eq!(
+            scrub_osc52("before\u{1b}]52;c;aGVsbG8=\u{1b}\\after"),
+            "beforeafter"
+        );
+        assert_eq!(scrub_osc52("a\u{1b}]52;p;?\u{07}b"), "ab");
+        // Unterminated tail dropped, other OSC kept.
+        assert_eq!(scrub_osc52("keep\u{1b}]52;c;partial"), "keep");
+        assert_eq!(
+            scrub_osc52("\u{1b}]8;;https://example.com\u{1b}\\link"),
+            "\u{1b}]8;;https://example.com\u{1b}\\link"
+        );
+        assert_eq!(scrub_osc52("héllo 🦀"), "héllo 🦀");
+        let mut rec = recorder(InputPolicy::Omit);
+        assert!(!rec.record_output(10_000, "\u{1b}]52;c;aGk=\u{07}"));
+        assert!(rec.events().is_empty());
+    }
+
+    #[test]
+    fn caps_and_monotonic_time() {
+        let mut rec = recorder(InputPolicy::Omit);
+        rec.record_output(11_000, "a");
+        rec.record_output(10_500, "b"); // clock skew clamps
+        assert_eq!(rec.events()[1].time_ms, 1000);
+        let big = "x".repeat(MAX_RECORDING_BYTES + 1);
+        assert!(!rec.record_output(12_000, &big));
+        assert!(rec.truncated);
+        assert_eq!(rec.dropped_events, 1);
+    }
+
+    #[test]
+    fn summary_and_idle_compression() {
+        let events = vec![
+            CastEvent {
+                time_ms: 0,
+                kind: EventKind::Output,
+                data: "ab".into(),
+            },
+            CastEvent {
+                time_ms: 100,
+                kind: EventKind::Input,
+                data: "x".into(),
+            },
+            CastEvent {
+                time_ms: 10_100,
+                kind: EventKind::Output,
+                data: "cd".into(),
+            },
+            CastEvent {
+                time_ms: 10_200,
+                kind: EventKind::Marker,
+                data: "m".into(),
+            },
+        ];
+        let s = summarize(&events);
+        assert_eq!(s.duration_ms, 10_200);
+        assert_eq!(s.output_bytes, 4);
+        assert_eq!(s.longest_idle_ms, 10_000);
+        let compressed = compress_idle(&events, 500);
+        let times: Vec<u64> = compressed.iter().map(|e| e.time_ms).collect();
+        assert_eq!(times, vec![0, 100, 600, 700]);
+        // No-op when gaps already fit.
+        assert_eq!(compress_idle(&events, 60_000), events);
+    }
+
+    #[test]
+    fn parse_rejects_hostile_casts() {
+        assert!(parse_asciicast("").is_err());
+        assert!(parse_asciicast("{\"version\":1,\"width\":80,\"height\":24}").is_err());
+        assert!(parse_asciicast("{\"version\":2,\"width\":0,\"height\":24}").is_err());
+        assert!(parse_asciicast("{\"version\":2,\"width\":80}").is_err());
+        let head = "{\"version\":2,\"width\":80,\"height\":24}\n";
+        assert!(parse_asciicast(&format!("{head}[\"x\",\"o\",\"hi\"]")).is_err());
+        assert!(parse_asciicast(&format!("{head}[-1,\"o\",\"hi\"]")).is_err());
+        assert!(parse_asciicast(&format!("{head}[0,\"oo\",\"hi\"]")).is_err());
+        assert!(parse_asciicast(&format!("{head}[0,\"o\",\"unterminated]")).is_err());
+        assert!(parse_asciicast(&format!("{head}[0,\"o\",\"hi\"] extra")).is_err());
+        assert!(parse_asciicast(&format!("{head}[0,\"o\",\"bad\\q\"]")).is_err());
+        assert!(parse_asciicast(&format!("{head}[0,\"o\",\"lone\\ud800\"]")).is_err());
+        // Unknown codes are skipped and counted, not fatal.
+        let parsed =
+            parse_asciicast(&format!("{head}[0,\"x\",\"future\"]\n[1.5,\"o\",\"hi\"]")).unwrap();
+        assert_eq!(parsed.skipped_events, 1);
+        assert_eq!(parsed.events[0].time_ms, 1500);
+        // Out-of-order times clamp to non-decreasing.
+        let parsed = parse_asciicast(&format!("{head}[2,\"o\",\"a\"]\n[1,\"o\",\"b\"]")).unwrap();
+        assert_eq!(parsed.events[1].time_ms, 2000);
+    }
+
+    #[test]
+    fn parse_decodes_escapes_and_surrogates() {
+        let head = "{\"version\":2,\"width\":80,\"height\":24,\"title\":\"a\\u00e9\"}\n";
+        let parsed = parse_asciicast(&format!(
+            "{head}[0.25,\"o\",\"\\u001b[31m\\ud83e\\udd80\\n\"]"
+        ))
+        .unwrap();
+        assert_eq!(parsed.header.title, "aé");
+        assert_eq!(parsed.events[0].data, "\u{1b}[31m🦀\n");
+        assert_eq!(parsed.events[0].time_ms, 250);
+    }
+}
