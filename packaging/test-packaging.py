@@ -1025,6 +1025,9 @@ def test_portable_zips(rows, tmp):
     shutil.copytree(ROOT / "packaging/windows", fix / "packaging/windows",
                     ignore=shutil.ignore_patterns("msix", "store-listing",
                                                   "winget"))
+    (fix / "packaging/linux").mkdir(parents=True)
+    shutil.copy(ROOT / "packaging/linux/package-zip.sh",
+                fix / "packaging/linux/package-zip.sh")
     shutil.copy(ROOT / "packaging/suite-apps.tsv",
                 fix / "packaging/suite-apps.tsv")
     (fix / "crates/app").mkdir(parents=True)
@@ -1137,6 +1140,70 @@ def test_portable_zips(rows, tmp):
               "macos zip: fifo doc refusal left stage intact")
         doc.unlink()
         shutil.copy(ROOT / "packaging/macos/INSTALL-MACOS.md", doc)
+        shutil.rmtree(fix / "dist")
+
+    # Linux zip: core binary + LICENSE + README (the
+    # crabbyfiles-linux-x86_64.zip release asset), exec bit
+    # inside the zip, printed SHA line matches, stage cleaned.
+    linux = str(fix / "packaging/linux/package-zip.sh")
+    proc = run(["sh", linux, str(bins / "crabbyfiles"), "x86_64"])
+    zpath = fix / "dist/crabbyfiles-linux-x86_64.zip"
+    check(proc.returncode == 0 and zpath.is_file(),
+          f"linux zip: core zip written ({proc.stderr})")
+    if zpath.is_file():
+        entries = zip_entries(zpath)
+        exe = entries.get("crabbyfiles")
+        check(exe is not None
+              and (exe.external_attr >> 16) & 0o111,
+              "linux zip: binary staged executable")
+        check(set(entries) == {"crabbyfiles", "LICENSE", "README.md"},
+              "linux zip: exactly binary + LICENSE + README staged")
+        check(sha_line_ok(proc, zpath),
+              "linux zip: printed SHA-256 line matches the zip")
+        check(not (fix / "dist/crabbyfiles-linux-x86_64").exists(),
+              "linux zip: stage dir removed after zipping")
+    for args, label, rc in ((["--bogus"], "unknown option", 2),
+                        (["--help", "x"], "--help with other args", 2),
+                        ([str(bins / "crabbyfiles"), "ppc64"],
+                         "unsupported arch", 1),
+                        ([str(bins / "no-such-binary"), "x86_64"],
+                         "missing binary", 1)):
+        proc = run(["sh", linux, *args])
+        check(proc.returncode == rc,
+              f"linux zip: {label} refused rc{rc}")
+    # Symlinked dist/ and fifo staged doc refuse before the
+    # stage rm -rf, victims intact (macOS twins above).
+    zip_victim = tmp / "linux-zip-victim"
+    (zip_victim / "crabbyfiles-linux-x86_64").mkdir(parents=True)
+    (zip_victim / "crabbyfiles-linux-x86_64/keep.txt").write_text("keep\n")
+    shutil.rmtree(fix / "dist", ignore_errors=True)
+    (fix / "dist").symlink_to(zip_victim, target_is_directory=True)
+    proc = run(["sh", linux, str(bins / "crabbyfiles"), "x86_64"])
+    check(proc.returncode == 2
+          and (zip_victim / "crabbyfiles-linux-x86_64/keep.txt")
+          .read_text() == "keep\n",
+          "linux zip: symlinked dist refused rc2, victim intact")
+    (fix / "dist").unlink()
+    if hasattr(os, "mkfifo"):
+        stage_keep = fix / "dist/crabbyfiles-linux-x86_64"
+        stage_keep.mkdir(parents=True)
+        (stage_keep / "keep.txt").write_text("keep\n")
+        readme = fix / "README.md"
+        readme.unlink()
+        os.mkfifo(readme)
+        try:
+            proc = subprocess.run(
+                ["sh", linux, str(bins / "crabbyfiles"), "x86_64"],
+                capture_output=True, text=True, timeout=30)
+            check(proc.returncode == 1
+                  and "not a regular file" in proc.stderr,
+                  f"linux zip: fifo README.md refused ({proc.stderr})")
+        except subprocess.TimeoutExpired:
+            check(False, "linux zip: fifo README.md hung")
+        check((stage_keep / "keep.txt").read_text() == "keep\n",
+              "linux zip: fifo doc refusal left stage intact")
+        readme.unlink()
+        shutil.copy(ROOT / "README.md", readme)
         shutil.rmtree(fix / "dist")
 
     # Windows zip (cross script, SKIP_BUILD): exe + DLL side by
