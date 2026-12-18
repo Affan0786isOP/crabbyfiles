@@ -36,6 +36,14 @@
 //! an unconfigured account still shows the labeled demo
 //! mailbox, never a fake "connected". HTML-only bodies render as
 //! safe extracted text (no scripts, images, or link following).
+//!
+//! Real-server proof is still owed and is not claimed here:
+//! the IMAP/SMTP/WKD/keyserver paths are exercised against
+//! scripted transports and local fixtures, not against a
+//! live provider account. Until a real account sync, send,
+//! and key lookup are run end to end, treat server behaviour
+//! (provider quirks, OAuth consent, rate limits) as
+//! unverified, however green the unit tests are.
 
 pub mod protocol;
 pub use protocol::{
@@ -182,8 +190,9 @@ pub use quota::{
 };
 pub mod itip_queue;
 pub use itip_queue::{
-    parse_itip_handoff, queue_itip_reply, serialize_itip_handoff, ItipQueueOutcome,
-    ItipQueueRequest, ItipQueueState, ITIP_HANDOFF_VERSION, MAX_ITIP_HANDOFF_BYTES,
+    handoff_counts, handoff_file_name, parse_itip_handoff, queue_itip_reply, scan_handoff_inbox,
+    serialize_itip_handoff, HandoffEntry, ItipQueueOutcome, ItipQueueRequest, ItipQueueState,
+    ITIP_HANDOFF_VERSION, MAX_HANDOFF_INBOX, MAX_ITIP_HANDOFF_BYTES,
 };
 pub mod openpgp;
 pub mod pgp_surface;
@@ -200,17 +209,19 @@ pub use openpgp::{
     Signature as PgpSignature, Subkey, UserId,
 };
 pub use pgp_surface::{
-    build_compose_pgp_mime, build_inner_mime_part, build_key_get_request,
-    encryption_recommendation, fetch_key_lookup, fetch_key_lookup_chain, harvest_message,
-    harvest_message_fingerprint, harvest_store, harvest_store_watermarked, import_fetched_key,
-    key_rows, parse_key_http_response, parse_key_https_url, parse_keyserver_index, plan_key_lookup,
-    plan_key_lookup_chain, resolve_key_redirect, resolve_recipient_keys, wkd_url, zbase32_encode,
-    AutocryptPeer, AutocryptPeers, AutocryptPreference, ComposePgpMode, EncryptionRecommendation,
-    HarvestAction, HarvestOutcome, HarvestWatermark, HttpsKeyFetchTransport, KeyAction,
-    KeyFetchResponse, KeyFetchTransport, KeyFormMode, KeyFormState, KeyLookupAttempt,
-    KeyLookupFetchReport, KeyLookupPlan, KeyManager, KeyPager, KeyRow, KeyserverIndexEntry,
-    LookupSource, MAX_AUTOCRYPT_PEERS, MAX_HARVEST_WATERMARK, MAX_KEY_FETCH_BYTES,
-    MAX_KEY_FETCH_REDIRECTS,
+    build_compose_pgp_mime, build_inner_mime_part, build_key_get_request, effective_trust,
+    encryption_recommendation, fetch_key_lookup, fetch_key_lookup_chain, fingerprint_chunks,
+    harvest_message, harvest_message_fingerprint, harvest_store, harvest_store_watermarked,
+    import_fetched_key, key_rows, key_rows_with_trust, normalize_fingerprint_input,
+    parse_key_http_response, parse_key_https_url, parse_keyserver_index, plan_key_lookup,
+    plan_key_lookup_chain, recipient_trust_warnings, resolve_key_redirect, resolve_recipient_keys,
+    wkd_url, zbase32_encode, AutocryptPeer, AutocryptPeers, AutocryptPreference, ComposePgpMode,
+    EffectiveTrust, EncryptionRecommendation, HarvestAction, HarvestOutcome, HarvestWatermark,
+    HttpsKeyFetchTransport, KeyAction, KeyFetchResponse, KeyFetchTransport, KeyFormMode,
+    KeyFormState, KeyLookupAttempt, KeyLookupFetchReport, KeyLookupPlan, KeyManager, KeyPager,
+    KeyRow, KeyserverIndexEntry, LookupSource, TrustRecord, TrustRecords, VerificationMethod,
+    VerifyCeremony, MAX_AUTOCRYPT_PEERS, MAX_HARVEST_WATERMARK, MAX_KEY_FETCH_BYTES,
+    MAX_KEY_FETCH_REDIRECTS, MAX_TRUST_RECORDS,
 };
 pub mod safety;
 pub use safety::{
@@ -5925,6 +5936,10 @@ pub enum ViewChoice {
     /// OpenPGP key-management dialog (Leap-16; render/demo
     /// seeds demo keys in memory, nothing contacted).
     Keys,
+    /// Scheduling replies dialog (Leap-18 Calendar handoff
+    /// inbox; render/demo seeds pending handoffs in memory,
+    /// nothing contacted or queued).
+    Handoff,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5999,9 +6014,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "invite" => ViewChoice::Invite,
                     "pgp" => ViewChoice::Pgp,
                     "keys" => ViewChoice::Keys,
+                    "handoff" => ViewChoice::Handoff,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff)"
                     ))
                     }
                 };
@@ -6033,9 +6049,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "invite" => ViewChoice::Invite,
                     "pgp" => ViewChoice::Pgp,
                     "keys" => ViewChoice::Keys,
+                    "handoff" => ViewChoice::Handoff,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff)"
                     ))
                     }
                 };
@@ -6050,7 +6067,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
-                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff]
                    [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;

@@ -49,6 +49,22 @@
 //!   of re-importing the whole store, dialog paging
 //!   ([`KeyPager`]), and the generate/import/lookup form
 //!   model ([`KeyFormState`]) behind the key dialog.
+//! - **Leap-18 trust/verification UX.** Verifying a peer key
+//!   is no longer a one-click trust upgrade: [`KeyAction::Verify`]
+//!   opens a [`VerifyCeremony`] that requires the user to type
+//!   or paste the fingerprint they checked out of band, pick
+//!   how they checked it ([`VerificationMethod`]), and
+//!   explicitly acknowledge the check. Only an exact
+//!   full-fingerprint match marks the key verified, and the
+//!   ceremony records provenance in [`TrustRecords`]
+//!   (when/how, plus a user-ID/email snapshot) persisted next
+//!   to the keyring. Revoked, expired, self-signature-invalid
+//!   and own keys cannot be verified; a verified key that
+//!   later expires, is revoked, or gains new user IDs is
+//!   reported as stale by [`effective_trust`] instead of
+//!   silently keeping a clean "verified" badge. Harvest,
+//!   import and WKD/keyserver fetch still never create a
+//!   trust record.
 
 use crate::openpgp::{
     build_encrypted_mime, build_signed_mime, export_public_key, fingerprint_grouped, generate_key,
@@ -611,6 +627,56 @@ pub fn resolve_recipient_keys<'a>(
     Ok(out)
 }
 
+/// Leap-18: warnings owed before encrypting to recipients
+/// whose keys are not fully verified. Encryption still
+/// proceeds when the user explicitly toggled it (Autocrypt
+/// opportunistic encryption is a real mode), but never
+/// silently: compose surfaces these lines so "encrypted"
+/// is not mistaken for "encrypted to a verified key".
+pub fn recipient_trust_warnings(
+    keyring: &Keyring,
+    entries: &[String],
+    records: &TrustRecords,
+    now_unix: u32,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for entry in entries {
+        for addr in entry.split(',') {
+            let addr = addr.trim().trim_matches(|c| c == '<' || c == '>');
+            let Some(email) = addr
+                .rsplit('<')
+                .next()
+                .map(|e| e.trim().trim_end_matches('>').to_ascii_lowercase())
+                .filter(|e| e.contains('@'))
+            else {
+                continue;
+            };
+            if warnings.iter().any(|w: &String| w.contains(&email)) {
+                continue;
+            }
+            match keyring
+                .by_email(&email)
+                .into_iter()
+                .find(|k| k.status(now_unix).can_encrypt)
+            {
+                None => warnings.push(format!(
+                    "No usable OpenPGP key for {email}; encryption will refuse to queue."
+                )),
+                Some(key) => {
+                    let eff = effective_trust(key, records, now_unix);
+                    if !eff.fully_verified && !key.has_secret() {
+                        warnings.push(format!(
+                            "Key for {email} is {}: {}. Encrypting to it does not prove the recipient's identity.",
+                            eff.label, eff.detail
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    warnings
+}
+
 // ------------------------------------------------------------ key manager model
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -628,11 +694,28 @@ pub struct KeyRow {
     pub has_secret: bool,
     pub expires_unix: Option<u32>,
     pub created_unix: u32,
+    /// Leap-18 health flags the verify ceremony gates on.
+    pub revoked: bool,
+    pub expired: bool,
+    pub self_sig_valid: bool,
+    /// Leap-18 effective-trust detail line (provenance or
+    /// staleness warning); empty when nothing extra is owed.
+    pub trust_detail: String,
 }
 
 /// View-model rows for the key-management dialog, own keys
 /// first, then by user ID.
 pub fn key_rows(keyring: &Keyring, now_unix: u32) -> Vec<KeyRow> {
+    key_rows_with_trust(keyring, now_unix, &TrustRecords::default())
+}
+
+/// Leap-18: [`key_rows`] with verification provenance folded
+/// into each row's trust label/detail.
+pub fn key_rows_with_trust(
+    keyring: &Keyring,
+    now_unix: u32,
+    records: &TrustRecords,
+) -> Vec<KeyRow> {
     let mut rows: Vec<KeyRow> = keyring
         .keys
         .iter()
@@ -667,13 +750,17 @@ pub fn key_rows(keyring: &Keyring, now_unix: u32) -> Vec<KeyRow> {
                     .unwrap_or_else(|| "(no user ID)".into()),
                 emails: key.emails(),
                 trust: key.trust,
-                trust_label: key.trust.label(),
+                trust_label: effective_trust(key, records, now_unix).label,
                 status_label: flags.join(", "),
                 can_sign: status.can_sign,
                 can_encrypt: status.can_encrypt,
                 has_secret: key.has_secret(),
                 expires_unix: status.expires_unix,
                 created_unix: key.primary.created,
+                revoked: status.revoked,
+                expired: status.expired,
+                self_sig_valid: status.self_sig_valid,
+                trust_detail: effective_trust(key, records, now_unix).detail,
             }
         })
         .collect();
@@ -718,6 +805,13 @@ pub struct KeyManager {
     /// Leap-17 own Autocrypt prefer-encrypt=mutual opt-in.
     /// Off by default; only the dialog toggle flips it.
     pub own_prefer_encrypt: bool,
+    /// Leap-18 verification provenance, persisted by the
+    /// host next to the keyring (`pgp-trust-records.txt`).
+    pub trust_records: TrustRecords,
+    /// Leap-18 open verification ceremony, if any. While
+    /// open, the dialog panel is the ceremony, not the
+    /// selected-key detail.
+    pub verify: Option<VerifyCeremony>,
 }
 
 impl KeyManager {
@@ -726,7 +820,14 @@ impl KeyManager {
     }
     pub fn select(&mut self, index: usize, row_count: usize) {
         if row_count > 0 {
-            self.selected = index.min(row_count - 1);
+            let next = index.min(row_count - 1);
+            if next != self.selected {
+                // A ceremony is bound to one key; moving the
+                // selection abandons it rather than letting a
+                // typed fingerprint verify the wrong key.
+                self.verify = None;
+            }
+            self.selected = next;
             self.confirm_remove = false;
             self.pager.ensure_visible(self.selected, row_count);
         }
@@ -742,7 +843,7 @@ impl KeyManager {
     /// Apply an action to the selected key. Returns true when
     /// the keyring changed and must be persisted.
     pub fn apply(&mut self, action: KeyAction, keyring: &mut Keyring, now_unix: u32) -> bool {
-        let rows = key_rows(keyring, now_unix);
+        let rows = key_rows_with_trust(keyring, now_unix, &self.trust_records);
         let Some(row) = rows.get(self.selected.min(rows.len().saturating_sub(1))) else {
             self.notice = "Keyring is empty. Generate or import a key first.".into();
             return false;
@@ -750,18 +851,24 @@ impl KeyManager {
         let fingerprint = row.fingerprint.clone();
         match action {
             KeyAction::Verify => {
-                if row.has_secret {
-                    self.notice = "Own key: trust is implied by holding the secret.".into();
-                    return false;
+                // Leap-18: Verify opens the ceremony; it never
+                // marks trust by itself. Confirmation happens
+                // in `confirm_verify` after an exact typed
+                // fingerprint match + method + acknowledgement.
+                match VerifyCeremony::open(row) {
+                    Ok(ceremony) => {
+                        self.notice = format!(
+                            "Verify {}: type or paste the fingerprint you checked out of band, choose how you checked it, then confirm. Nothing is trusted yet.",
+                            row.user_id
+                        );
+                        self.verify = Some(ceremony);
+                    }
+                    Err(reason) => {
+                        self.verify = None;
+                        self.notice = reason;
+                    }
                 }
-                if let Some(key) = keyring.by_fingerprint_mut(&fingerprint) {
-                    key.trust = KeyTrust::Verified;
-                }
-                self.notice = format!(
-                    "Marked verified: {}. Only do this after checking the fingerprint out of band.",
-                    row.fingerprint_grouped
-                );
-                true
+                false
             }
             KeyAction::Unverify => {
                 if row.has_secret {
@@ -771,7 +878,9 @@ impl KeyManager {
                 if let Some(key) = keyring.by_fingerprint_mut(&fingerprint) {
                     key.trust = KeyTrust::Unknown;
                 }
-                self.notice = "Marked unverified.".into();
+                self.trust_records.remove(&fingerprint);
+                self.verify = None;
+                self.notice = "Marked unverified; verification record removed.".into();
                 true
             }
             KeyAction::ArmRemove => {
@@ -790,7 +899,11 @@ impl KeyManager {
                     return self.apply(KeyAction::ArmRemove, keyring, now_unix);
                 }
                 self.confirm_remove = false;
+                self.verify = None;
                 let removed = keyring.remove(&fingerprint);
+                if removed {
+                    self.trust_records.remove(&fingerprint);
+                }
                 if self.selected > 0 {
                     self.selected -= 1;
                 }
@@ -814,6 +927,549 @@ impl KeyManager {
                 false
             }
         }
+    }
+
+    /// Leap-18: complete the open verification ceremony.
+    /// Returns true when the keyring (and trust records)
+    /// changed and must be persisted. Every failure leaves
+    /// trust untouched and says exactly what is missing.
+    pub fn confirm_verify(&mut self, keyring: &mut Keyring, now_unix: u32) -> bool {
+        let Some(ceremony) = self.verify.clone() else {
+            self.notice =
+                "No verification is in progress. Select a peer key and click Verify first.".into();
+            return false;
+        };
+        let rows = key_rows_with_trust(keyring, now_unix, &self.trust_records);
+        let Some(row) = rows.iter().find(|r| r.fingerprint == ceremony.fingerprint) else {
+            self.verify = None;
+            self.notice = "That key is no longer in the keyring; verification cancelled.".into();
+            return false;
+        };
+        if let Err(reason) = ceremony.check(row) {
+            self.notice = reason;
+            return false;
+        }
+        if let Some(key) = keyring.by_fingerprint_mut(&ceremony.fingerprint) {
+            key.trust = KeyTrust::Verified;
+        }
+        self.trust_records.upsert(TrustRecord {
+            fingerprint: ceremony.fingerprint.clone(),
+            verified_unix: now_unix as i64,
+            method: ceremony.method,
+            user_id: row.user_id.clone(),
+            emails: row.emails.clone(),
+        });
+        self.verify = None;
+        self.notice = format!(
+            "Verified {} ({}) by {} fingerprint check. Recorded; unverify removes the record.",
+            row.user_id,
+            row.fingerprint_grouped,
+            ceremony.method.label()
+        );
+        true
+    }
+
+    /// Leap-18: abandon the open ceremony; trust unchanged.
+    pub fn cancel_verify(&mut self) {
+        if self.verify.take().is_some() {
+            self.notice = "Verification cancelled; trust unchanged.".into();
+        }
+    }
+}
+
+// ------------------------------------------------------------ trust / verification (Leap-18)
+
+/// How the user checked a fingerprint out of band. Recorded
+/// with the verification so a later reader knows what
+/// "verified" actually rested on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerificationMethod {
+    #[default]
+    InPerson,
+    VoiceCall,
+    VideoCall,
+    OfficialWebsite,
+    BusinessCard,
+    OtherOutOfBand,
+}
+
+impl VerificationMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            VerificationMethod::InPerson => "in person",
+            VerificationMethod::VoiceCall => "voice call",
+            VerificationMethod::VideoCall => "video call",
+            VerificationMethod::OfficialWebsite => "official website",
+            VerificationMethod::BusinessCard => "business card",
+            VerificationMethod::OtherOutOfBand => "other out-of-band channel",
+        }
+    }
+    pub fn store_label(self) -> &'static str {
+        match self {
+            VerificationMethod::InPerson => "in-person",
+            VerificationMethod::VoiceCall => "voice-call",
+            VerificationMethod::VideoCall => "video-call",
+            VerificationMethod::OfficialWebsite => "official-website",
+            VerificationMethod::BusinessCard => "business-card",
+            VerificationMethod::OtherOutOfBand => "other",
+        }
+    }
+    pub fn from_label(s: &str) -> Option<VerificationMethod> {
+        Some(match s {
+            "in-person" => VerificationMethod::InPerson,
+            "voice-call" => VerificationMethod::VoiceCall,
+            "video-call" => VerificationMethod::VideoCall,
+            "official-website" => VerificationMethod::OfficialWebsite,
+            "business-card" => VerificationMethod::BusinessCard,
+            "other" => VerificationMethod::OtherOutOfBand,
+            _ => return None,
+        })
+    }
+    pub fn cycle(self) -> VerificationMethod {
+        match self {
+            VerificationMethod::InPerson => VerificationMethod::VoiceCall,
+            VerificationMethod::VoiceCall => VerificationMethod::VideoCall,
+            VerificationMethod::VideoCall => VerificationMethod::OfficialWebsite,
+            VerificationMethod::OfficialWebsite => VerificationMethod::BusinessCard,
+            VerificationMethod::BusinessCard => VerificationMethod::OtherOutOfBand,
+            VerificationMethod::OtherOutOfBand => VerificationMethod::InPerson,
+        }
+    }
+}
+
+/// Provenance of one verification: when, how, and what the
+/// key claimed at the time (so later user-ID changes are
+/// visible as staleness, not silently absorbed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustRecord {
+    pub fingerprint: String,
+    pub verified_unix: i64,
+    pub method: VerificationMethod,
+    pub user_id: String,
+    pub emails: Vec<String>,
+}
+
+/// Most verification records kept.
+pub const MAX_TRUST_RECORDS: usize = 4_096;
+
+fn escape_record_field(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
+fn unescape_record_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('n') => out.push('\n'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// All verification records, persisted as text next to the
+/// keyring. A record alone never grants trust: the keyring's
+/// `KeyTrust::Verified` must also be set, and
+/// [`effective_trust`] cross-checks both against key health.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrustRecords {
+    pub records: Vec<TrustRecord>,
+}
+
+impl TrustRecords {
+    pub fn get(&self, fingerprint: &str) -> Option<&TrustRecord> {
+        let want = fingerprint.trim().to_ascii_uppercase();
+        self.records.iter().find(|r| r.fingerprint == want)
+    }
+    pub fn upsert(&mut self, record: TrustRecord) {
+        if let Some(existing) = self
+            .records
+            .iter_mut()
+            .find(|r| r.fingerprint == record.fingerprint)
+        {
+            *existing = record;
+        } else if self.records.len() < MAX_TRUST_RECORDS {
+            self.records.push(record);
+        }
+    }
+    pub fn remove(&mut self, fingerprint: &str) -> bool {
+        let want = fingerprint.trim().to_ascii_uppercase();
+        let before = self.records.len();
+        self.records.retain(|r| r.fingerprint != want);
+        self.records.len() != before
+    }
+    /// Drop records whose key left the keyring, so a stale
+    /// file cannot resurrect provenance for a re-imported
+    /// key the user never re-verified in this keyring.
+    pub fn prune_to_keyring(&mut self, keyring: &Keyring) -> usize {
+        let before = self.records.len();
+        self.records
+            .retain(|r| keyring.by_fingerprint(&r.fingerprint).is_some());
+        before - self.records.len()
+    }
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# crabby-mail pgp trust records v1\n");
+        for r in &self.records {
+            out.push_str(&format!(
+                "record\t{}\t{}\t{}\t{}\t{}\n",
+                r.fingerprint,
+                r.verified_unix,
+                r.method.store_label(),
+                escape_record_field(&r.user_id),
+                escape_record_field(&r.emails.join(",")),
+            ));
+        }
+        out
+    }
+    pub fn deserialize(text: &str) -> TrustRecords {
+        let mut records = TrustRecords::default();
+        for line in text.lines().take(MAX_TRUST_RECORDS + 1) {
+            let mut parts = line.split('\t');
+            if parts.next() != Some("record") {
+                continue;
+            }
+            let (Some(fpr), Some(unix), Some(method), Some(uid), Some(emails)) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) else {
+                continue;
+            };
+            let Some(fingerprint) = normalize_fingerprint_input(fpr) else {
+                continue;
+            };
+            let (Ok(verified_unix), Some(method)) =
+                (unix.parse::<i64>(), VerificationMethod::from_label(method))
+            else {
+                continue;
+            };
+            if verified_unix < 0 {
+                continue;
+            }
+            let emails = unescape_record_field(emails)
+                .split(',')
+                .map(|e| e.trim().to_ascii_lowercase())
+                .filter(|e| e.contains('@'))
+                .take(16)
+                .collect();
+            records.upsert(TrustRecord {
+                fingerprint,
+                verified_unix,
+                method,
+                user_id: unescape_record_field(uid),
+                emails,
+            });
+        }
+        records
+    }
+}
+
+/// Normalize a typed/pasted fingerprint: spaces, dashes,
+/// colons and a `0x` prefix are presentation, not identity.
+/// Returns the uppercase hex only for a full-length
+/// fingerprint (40 hex = v4, 64 hex = v6); a key ID or a
+/// partial fingerprint is never enough to verify.
+pub fn normalize_fingerprint_input(input: &str) -> Option<String> {
+    let mut cleaned: String = input
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | ':' | '\t' | '\r' | '\n'))
+        .collect();
+    if cleaned.len() > 2 && cleaned[..2].eq_ignore_ascii_case("0x") {
+        cleaned = cleaned[2..].to_string();
+    }
+    let cleaned = cleaned.to_ascii_uppercase();
+    if matches!(cleaned.len(), 40 | 64) && cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+/// Grouped (4-hex) chunks of a fingerprint, for the
+/// chunk-by-chunk comparison display.
+pub fn fingerprint_chunks(fingerprint: &str) -> Vec<String> {
+    fingerprint
+        .as_bytes()
+        .chunks(4)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect()
+}
+
+/// The verification ceremony state: bound to one key, holds
+/// the typed fingerprint, the chosen method, and the
+/// explicit acknowledgement. Confirmation is possible only
+/// when all three line up (`check`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyCeremony {
+    pub fingerprint: String,
+    pub user_id: String,
+    pub typed: String,
+    pub method: VerificationMethod,
+    pub acknowledged: bool,
+}
+
+impl VerifyCeremony {
+    /// Open a ceremony for a row, refusing keys that must
+    /// not be verified at all.
+    pub fn open(row: &KeyRow) -> Result<VerifyCeremony, String> {
+        if row.has_secret {
+            return Err(
+                "Own key: trust is implied by holding the secret; no verification needed.".into(),
+            );
+        }
+        if row.revoked || row.trust == KeyTrust::Revoked {
+            return Err(format!(
+                "{} is revoked and cannot be verified. Remove it or import its replacement, then verify that key.",
+                row.user_id
+            ));
+        }
+        if row.expired {
+            return Err(format!(
+                "{} is expired and cannot be verified. Ask the owner for a current key, then verify that key.",
+                row.user_id
+            ));
+        }
+        if !row.self_sig_valid {
+            return Err(format!(
+                "{} has no valid self-signature, so its user IDs are not bound to the key. It cannot be verified; re-import a clean copy first.",
+                row.user_id
+            ));
+        }
+        if row.emails.is_empty() {
+            return Err(format!(
+                "{} carries no email user ID, so there is no address to bind trust to. It cannot be verified for mail.",
+                row.user_id
+            ));
+        }
+        Ok(VerifyCeremony {
+            fingerprint: row.fingerprint.clone(),
+            user_id: row.user_id.clone(),
+            typed: String::new(),
+            method: VerificationMethod::InPerson,
+            acknowledged: false,
+        })
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        for c in text.chars() {
+            if self.typed.len() < 128 && !c.is_control() {
+                self.typed.push(c);
+            }
+        }
+    }
+    pub fn backspace(&mut self) {
+        self.typed.pop();
+    }
+    pub fn cycle_method(&mut self) {
+        self.method = self.method.cycle();
+    }
+    pub fn toggle_acknowledged(&mut self) {
+        self.acknowledged = !self.acknowledged;
+    }
+
+    /// Per-chunk match state for display: `Some(true)` exact
+    /// chunk, `Some(false)` typed but different, `None` not
+    /// typed yet. Lets the user see *where* a pasted
+    /// fingerprint diverges instead of a bare mismatch.
+    pub fn chunk_states(&self) -> Vec<Option<bool>> {
+        let want = fingerprint_chunks(&self.fingerprint);
+        let typed_clean: String = self
+            .typed
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '-' | ':' | '\t'))
+            .collect::<String>()
+            .to_ascii_uppercase();
+        let typed_clean = typed_clean
+            .strip_prefix("0X")
+            .unwrap_or(&typed_clean)
+            .to_string();
+        want.iter()
+            .enumerate()
+            .map(|(i, chunk)| {
+                let start = i * 4;
+                if typed_clean.len() <= start {
+                    None
+                } else if typed_clean.len() < start + 4 {
+                    // Partial chunk: matches so far or not.
+                    Some(chunk.starts_with(&typed_clean[start..]))
+                } else {
+                    Some(&typed_clean[start..start + 4] == chunk.as_str())
+                }
+            })
+            .collect()
+    }
+
+    /// Live one-line guidance for the dialog.
+    pub fn guidance(&self) -> String {
+        if self.typed.trim().is_empty() {
+            return "Type or paste the full fingerprint from the out-of-band source. A key ID (last 16 hex) is not enough.".into();
+        }
+        match normalize_fingerprint_input(&self.typed) {
+            None => {
+                let hex_len = self
+                    .typed
+                    .chars()
+                    .filter(|c| c.is_ascii_hexdigit())
+                    .count();
+                format!(
+                    "Not a full fingerprint yet ({hex_len} hex digits; need {}). Keep typing, or check for a truncated paste.",
+                    self.fingerprint.len()
+                )
+            }
+            Some(typed) if typed != self.fingerprint => {
+                let first_bad = self
+                    .chunk_states()
+                    .iter()
+                    .position(|s| *s == Some(false))
+                    .map(|i| i + 1)
+                    .unwrap_or(1);
+                format!(
+                    "Fingerprint does not match (first difference in group {first_bad}). Do not verify: this may be a different key."
+                )
+            }
+            Some(_) if !self.acknowledged => {
+                "Fingerprint matches exactly. Confirm how you checked it, tick the acknowledgement, then Verify.".into()
+            }
+            Some(_) => "Fingerprint matches and the check is acknowledged. Verify records this provenance.".into(),
+        }
+    }
+
+    /// The confirmation gate. Re-checks key health at
+    /// confirm time (the key may have expired or been
+    /// revoked while the dialog sat open).
+    pub fn check(&self, row: &KeyRow) -> Result<(), String> {
+        if row.fingerprint != self.fingerprint {
+            return Err("Verification is bound to a different key; cancelled for safety.".into());
+        }
+        // Re-run the open gates against current health.
+        VerifyCeremony::open(row)?;
+        match normalize_fingerprint_input(&self.typed) {
+            None => Err(
+                "Type the full fingerprint you checked out of band first; a key ID or partial fingerprint cannot verify a key."
+                    .into(),
+            ),
+            Some(typed) if typed != self.fingerprint => Err(format!(
+                "Typed fingerprint does not match {}. Nothing was verified.",
+                row.fingerprint_grouped
+            )),
+            Some(_) if !self.acknowledged => Err(
+                "Tick the acknowledgement that you compared this fingerprint out of band, then confirm."
+                    .into(),
+            ),
+            Some(_) => Ok(()),
+        }
+    }
+}
+
+/// Effective trust for display: the stored trust crossed
+/// with provenance and current key health.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveTrust {
+    pub label: &'static str,
+    pub detail: String,
+    /// True only for a verified, healthy key with a record
+    /// that still matches its user IDs.
+    pub fully_verified: bool,
+}
+
+pub fn effective_trust(key: &PgpKey, records: &TrustRecords, now_unix: u32) -> EffectiveTrust {
+    let status = key.status(now_unix);
+    if key.has_secret() {
+        return EffectiveTrust {
+            label: "own key",
+            detail: "Secret held locally; protect it with its passphrase.".into(),
+            fully_verified: false,
+        };
+    }
+    if status.revoked || key.trust == KeyTrust::Revoked {
+        return EffectiveTrust {
+            label: "revoked",
+            detail: "Revoked key: do not encrypt to it or trust its signatures.".into(),
+            fully_verified: false,
+        };
+    }
+    if key.trust != KeyTrust::Verified {
+        return EffectiveTrust {
+            label: "unverified",
+            detail: if status.expired {
+                "Unverified and expired.".into()
+            } else {
+                "Not verified: check the fingerprint out of band before trusting it.".into()
+            },
+            fully_verified: false,
+        };
+    }
+    let Some(record) = records.get(&key.fingerprint_hex()) else {
+        return EffectiveTrust {
+            label: "verified (no record)",
+            detail: "Marked verified before provenance recording; re-verify to record how it was checked.".into(),
+            fully_verified: false,
+        };
+    };
+    if status.expired {
+        return EffectiveTrust {
+            label: "verified, expired",
+            detail: format!(
+                "Verified by {} check, but the key has since expired. Ask for a current key.",
+                record.method.label()
+            ),
+            fully_verified: false,
+        };
+    }
+    if !status.self_sig_valid {
+        return EffectiveTrust {
+            label: "verified, check key",
+            detail: "Verified earlier, but the key no longer has a valid self-signature. Re-import and re-verify.".into(),
+            fully_verified: false,
+        };
+    }
+    let current_emails: Vec<String> = key
+        .emails()
+        .iter()
+        .map(|e| e.to_ascii_lowercase())
+        .collect();
+    let new_emails: Vec<&String> = current_emails
+        .iter()
+        .filter(|e| !record.emails.contains(e))
+        .collect();
+    if !new_emails.is_empty() {
+        return EffectiveTrust {
+            label: "verified, new user ID",
+            detail: format!(
+                "Verified by {} check for {}, but the key now also claims {}. Re-verify before trusting the new address.",
+                record.method.label(),
+                record.emails.join(", "),
+                new_emails
+                    .iter()
+                    .map(|e| e.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            fully_verified: false,
+        };
+    }
+    EffectiveTrust {
+        label: "verified",
+        detail: format!(
+            "Verified by {} fingerprint check (unix {}).",
+            record.method.label(),
+            record.verified_unix
+        ),
+        fully_verified: true,
     }
 }
 
@@ -2355,14 +3011,69 @@ mod tests {
         let exported = mgr.exported_public_key.clone().unwrap();
         assert!(exported.contains("PUBLIC KEY"));
         assert!(!exported.contains("PRIVATE KEY"));
-        // Peer verify/unverify round trip.
+        // Leap-18: Verify opens the ceremony and marks
+        // nothing; only an exact typed fingerprint + method
+        // + acknowledgement confirms.
         mgr.select(1, 2);
-        assert!(mgr.apply(KeyAction::Verify, &mut ring, NOW));
+        assert!(!mgr.apply(KeyAction::Verify, &mut ring, NOW));
+        assert!(mgr.verify.is_some());
+        assert_eq!(
+            ring.by_email("peer@example.com")[0].trust,
+            KeyTrust::Unknown,
+            "one click must not verify"
+        );
+        assert!(
+            !mgr.confirm_verify(&mut ring, NOW),
+            "empty typed fingerprint"
+        );
+        let fpr = ring.by_email("peer@example.com")[0].fingerprint_hex();
+        mgr.verify.as_mut().unwrap().push_text(&fpr[16..]);
+        assert!(
+            !mgr.confirm_verify(&mut ring, NOW),
+            "key ID alone is not enough"
+        );
+        mgr.verify.as_mut().unwrap().typed.clear();
+        // Wrong full fingerprint (flip last digit).
+        let mut wrong = fpr.clone();
+        wrong.replace_range(39..40, if fpr.ends_with('0') { "1" } else { "0" });
+        mgr.verify.as_mut().unwrap().push_text(&wrong);
+        mgr.verify.as_mut().unwrap().acknowledged = true;
+        assert!(!mgr.confirm_verify(&mut ring, NOW));
+        assert!(mgr.notice.contains("does not match"), "{}", mgr.notice);
+        // Exact grouped fingerprint, but acknowledgement off.
+        mgr.verify.as_mut().unwrap().typed.clear();
+        mgr.verify.as_mut().unwrap().acknowledged = false;
+        let grouped =
+            fingerprint_grouped(&ring.by_email("peer@example.com")[0].primary.fingerprint);
+        mgr.verify
+            .as_mut()
+            .unwrap()
+            .push_text(&grouped.to_ascii_lowercase());
+        assert!(!mgr.confirm_verify(&mut ring, NOW));
+        assert!(mgr.notice.contains("acknowledgement"), "{}", mgr.notice);
+        mgr.verify.as_mut().unwrap().cycle_method();
+        mgr.verify.as_mut().unwrap().toggle_acknowledged();
+        assert!(mgr.confirm_verify(&mut ring, NOW), "{}", mgr.notice);
+        assert!(mgr.verify.is_none());
         assert_eq!(
             ring.by_email("peer@example.com")[0].trust,
             KeyTrust::Verified
         );
+        let record = mgr.trust_records.get(&fpr).expect("provenance recorded");
+        assert_eq!(record.method, VerificationMethod::VoiceCall);
+        assert_eq!(record.emails, vec!["peer@example.com".to_string()]);
+        let rows = key_rows_with_trust(&ring, NOW, &mgr.trust_records);
+        assert_eq!(rows[1].trust_label, "verified");
+        assert!(
+            rows[1].trust_detail.contains("voice call"),
+            "{}",
+            rows[1].trust_detail
+        );
         assert!(mgr.apply(KeyAction::Unverify, &mut ring, NOW));
+        assert!(
+            mgr.trust_records.get(&fpr).is_none(),
+            "unverify drops the record"
+        );
         assert_eq!(
             ring.by_email("peer@example.com")[0].trust,
             KeyTrust::Unknown
@@ -2793,5 +3504,157 @@ mod tests {
         assert!(!form.lookup_confirmed);
         assert!(form.lookup_armed_url.is_none());
         assert!(form.confirm_lookup().is_err());
+    }
+
+    #[test]
+    fn verify_ceremony_gates_and_guidance() {
+        // Normalization: presentation is not identity, length is.
+        assert_eq!(
+            normalize_fingerprint_input("0123 4567-89ab:cdef 0123 4567 89ab cdef 0123 4567"),
+            Some("0123456789ABCDEF0123456789ABCDEF01234567".into())
+        );
+        assert!(
+            normalize_fingerprint_input("89ABCDEF01234567").is_none(),
+            "key ID refused"
+        );
+        assert!(normalize_fingerprint_input("zzzz456789abcdef0123456789abcdef01234567").is_none());
+        assert!(normalize_fingerprint_input("").is_none());
+        assert_eq!(fingerprint_chunks("0123456789ABCDEF").len(), 4);
+
+        let peer = generate_key("Peer", "peer@example.com", NOW - 100, 0).unwrap();
+        let mut ring = Keyring::new();
+        ring.import(export_public_key(&peer).as_bytes()).unwrap();
+        let row = key_rows(&ring, NOW).remove(0);
+        let mut ceremony = VerifyCeremony::open(&row).unwrap();
+        assert!(ceremony.guidance().contains("key ID"));
+        ceremony.push_text(&row.fingerprint[..20]);
+        assert!(
+            ceremony.guidance().contains("20 hex digits"),
+            "{}",
+            ceremony.guidance()
+        );
+        assert_eq!(ceremony.chunk_states()[0], Some(true));
+        assert_eq!(ceremony.chunk_states()[9], None);
+        ceremony.typed.clear();
+        let mut wrong = row.fingerprint.clone();
+        wrong.replace_range(
+            0..1,
+            if row.fingerprint.starts_with('0') {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        ceremony.push_text(&wrong);
+        assert!(
+            ceremony.guidance().contains("group 1"),
+            "{}",
+            ceremony.guidance()
+        );
+        assert_eq!(ceremony.chunk_states()[0], Some(false));
+        // Method cycling covers every label round-trip.
+        let mut m = VerificationMethod::InPerson;
+        for _ in 0..6 {
+            assert_eq!(VerificationMethod::from_label(m.store_label()), Some(m));
+            assert!(!m.label().is_empty());
+            m = m.cycle();
+        }
+        assert_eq!(m, VerificationMethod::InPerson);
+        // Revoked / expired / own rows refuse to open.
+        let mut bad = row.clone();
+        bad.revoked = true;
+        assert!(VerifyCeremony::open(&bad).unwrap_err().contains("revoked"));
+        let mut bad = row.clone();
+        bad.expired = true;
+        assert!(VerifyCeremony::open(&bad).unwrap_err().contains("expired"));
+        let mut bad = row.clone();
+        bad.self_sig_valid = false;
+        assert!(VerifyCeremony::open(&bad)
+            .unwrap_err()
+            .contains("self-signature"));
+        let mut bad = row.clone();
+        bad.has_secret = true;
+        assert!(VerifyCeremony::open(&bad).unwrap_err().contains("Own key"));
+        let mut bad = row.clone();
+        bad.emails.clear();
+        assert!(VerifyCeremony::open(&bad).unwrap_err().contains("no email"));
+    }
+
+    #[test]
+    fn trust_records_round_trip_and_staleness() {
+        let peer = generate_key("Peer", "peer@example.com", NOW - 100, 0).unwrap();
+        let mut ring = Keyring::new();
+        ring.import(export_public_key(&peer).as_bytes()).unwrap();
+        let fpr = ring.keys[0].fingerprint_hex();
+        // Unverified + no record.
+        let eff = effective_trust(&ring.keys[0], &TrustRecords::default(), NOW);
+        assert_eq!(eff.label, "unverified");
+        assert!(!eff.fully_verified);
+        // Verified flag without provenance is labelled as such.
+        ring.keys[0].trust = KeyTrust::Verified;
+        let eff = effective_trust(&ring.keys[0], &TrustRecords::default(), NOW);
+        assert_eq!(eff.label, "verified (no record)");
+        // With a matching record: fully verified, round-trips.
+        let mut records = TrustRecords::default();
+        records.upsert(TrustRecord {
+            fingerprint: fpr.clone(),
+            verified_unix: NOW as i64,
+            method: VerificationMethod::OfficialWebsite,
+            user_id: "Peer <peer@example.com>\todd".into(),
+            emails: vec!["peer@example.com".into()],
+        });
+        let back = TrustRecords::deserialize(&records.serialize());
+        assert_eq!(back, records);
+        let eff = effective_trust(&ring.keys[0], &back, NOW);
+        assert_eq!(eff.label, "verified");
+        assert!(eff.fully_verified);
+        // Garbage lines never mint records.
+        let junk =
+            TrustRecords::deserialize("record\tXYZ\t1\tin-person\tA\ta@example.com\nhello\n");
+        assert!(junk.records.is_empty());
+        // A record for a different email set = new user ID staleness.
+        let mut stale = records.clone();
+        stale.records[0].emails = vec!["old@example.com".into()];
+        let eff = effective_trust(&ring.keys[0], &stale, NOW);
+        assert_eq!(eff.label, "verified, new user ID");
+        assert!(eff.detail.contains("peer@example.com"), "{}", eff.detail);
+        // Prune drops records whose key left the ring.
+        let mut orphan = records.clone();
+        assert_eq!(orphan.prune_to_keyring(&Keyring::new()), 1);
+        assert!(orphan.records.is_empty());
+        // Selection change abandons an open ceremony.
+        let mut mgr = KeyManager::new();
+        let row = key_rows(&ring, NOW).remove(0);
+        mgr.verify = Some(VerifyCeremony::open(&row).unwrap());
+        mgr.select(0, 2);
+        assert!(mgr.verify.is_some(), "same selection keeps ceremony");
+        mgr.selected = 0;
+        mgr.select(1, 2);
+        assert!(mgr.verify.is_none(), "moving selection abandons ceremony");
+        mgr.cancel_verify();
+    }
+
+    #[test]
+    fn recipient_trust_warnings_name_unverified_keys() {
+        let peer = generate_key("Peer", "peer@example.com", NOW - 100, 0).unwrap();
+        let mut ring = Keyring::new();
+        ring.import(export_public_key(&peer).as_bytes()).unwrap();
+        let entries = vec!["Peer <peer@example.com>".into(), "ghost@example.com".into()];
+        let warnings = recipient_trust_warnings(&ring, &entries, &TrustRecords::default(), NOW);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("unverified"), "{}", warnings[0]);
+        assert!(warnings[1].contains("No usable"), "{}", warnings[1]);
+        // Fully verified: no warning owed.
+        ring.keys[0].trust = KeyTrust::Verified;
+        let mut records = TrustRecords::default();
+        records.upsert(TrustRecord {
+            fingerprint: ring.keys[0].fingerprint_hex(),
+            verified_unix: NOW as i64,
+            method: VerificationMethod::InPerson,
+            user_id: "Peer <peer@example.com>".into(),
+            emails: vec!["peer@example.com".into()],
+        });
+        let warnings = recipient_trust_warnings(&ring, &["peer@example.com".into()], &records, NOW);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }

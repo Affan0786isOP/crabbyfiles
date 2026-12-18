@@ -14,6 +14,16 @@
 //! Outbox and is sent only when the SMTP server accepts it,
 //! exactly like composed mail. Nothing auto-queues on
 //! import, in either app.
+//!
+//! Leap-18: the single `itip-reply.handoff` file (where a
+//! second Calendar reply silently overwrote the first, and
+//! the only Mail surface was a button inside the OpenPGP key
+//! dialog) becomes a handoff *inbox*: Calendar writes one
+//! deterministically named file per reply/invitation into a
+//! shared `itip-handoff/` directory, and Mail's Scheduling
+//! replies dialog lists, reviews and queues them one by one
+//! ([`scan_handoff_inbox`]). The legacy single file is still
+//! read, so older Calendar builds keep working.
 
 use crate::protocol::{OutgoingMessage, QueuedMessage};
 use crate::{Address, MailStore};
@@ -395,6 +405,133 @@ pub fn parse_itip_handoff(text: &str) -> Result<ItipQueueRequest, String> {
     Ok(request)
 }
 
+// ------------------------------------------------------------ handoff inbox (Leap-18)
+
+/// Most pending handoff files Mail will list at once.
+pub const MAX_HANDOFF_INBOX: usize = 64;
+
+/// Deterministic inbox file name for a request. Calendar
+/// mirrors this naming, so writing the same reply twice
+/// lands on the same file (dedupe) while a different reply
+/// for the same event gets its own file instead of
+/// overwriting the pending one.
+pub fn handoff_file_name(request: &ItipQueueRequest) -> String {
+    format!("{}.handoff", request.queue_id())
+}
+
+/// One pending handoff as Mail's Scheduling replies dialog
+/// shows it. `request` is `None` only for unreadable files,
+/// which stay listed (with the error) instead of vanishing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffEntry {
+    pub file_name: String,
+    pub request: Option<ItipQueueRequest>,
+    /// Why this entry cannot be queued right now, if so:
+    /// parse failure, validation failure, or duplicate.
+    pub problem: Option<String>,
+    /// True when an identical reply is already in the
+    /// Outbox queue (queueing again would double-send).
+    pub already_queued: bool,
+}
+
+impl HandoffEntry {
+    pub fn queueable(&self) -> bool {
+        self.request.is_some() && self.problem.is_none() && !self.already_queued
+    }
+    /// One-line review summary for the dialog list.
+    pub fn summary(&self) -> String {
+        match &self.request {
+            Some(req) => format!(
+                "{} for event {} to {} - {}",
+                req.method.to_ascii_uppercase(),
+                req.uid,
+                req.to,
+                req.subject
+            ),
+            None => format!("Unreadable handoff {}", self.file_name),
+        }
+    }
+    /// Detail lines for the review panel: exactly what
+    /// queueing would do, and what it would not.
+    pub fn review_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.summary()];
+        if let Some(req) = &self.request {
+            lines.push(format!("Calendar note: {}", req.gate));
+            lines.push(
+                "Queueing puts this in the Outbox; it is sent only when the SMTP server accepts it."
+                    .into(),
+            );
+        }
+        if self.already_queued {
+            lines.push("Already in the Outbox queue; it will not be sent twice.".into());
+        }
+        if let Some(problem) = &self.problem {
+            lines.push(format!("Cannot queue: {problem}"));
+        }
+        lines
+    }
+}
+
+/// Classify the pending handoff files (name, contents) for
+/// the dialog: parse, validate against the sending
+/// account, drop exact duplicates (same queue id, first
+/// file wins), and mark replies already in the Outbox.
+/// Sorted by file name so the list is stable across scans.
+/// Pure: the host reads the directory, this decides.
+pub fn scan_handoff_inbox(
+    files: Vec<(String, String)>,
+    from_email: &str,
+    queued_ids: &[String],
+) -> Vec<HandoffEntry> {
+    let mut files = files;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.truncate(MAX_HANDOFF_INBOX);
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for (file_name, text) in files {
+        match parse_itip_handoff(&text) {
+            Ok(request) => {
+                let queue_id = request.queue_id();
+                if seen.contains(&queue_id) {
+                    out.push(HandoffEntry {
+                        file_name,
+                        problem: Some(
+                            "duplicate of another pending handoff; queue that one instead".into(),
+                        ),
+                        already_queued: false,
+                        request: Some(request),
+                    });
+                    continue;
+                }
+                seen.push(queue_id.clone());
+                let already_queued = queued_ids.contains(&queue_id);
+                let problem = request.validate(from_email).err();
+                out.push(HandoffEntry {
+                    file_name,
+                    request: Some(request),
+                    problem,
+                    already_queued,
+                });
+            }
+            Err(e) => out.push(HandoffEntry {
+                file_name,
+                request: None,
+                problem: Some(e),
+                already_queued: false,
+            }),
+        }
+    }
+    out
+}
+
+/// Counts for the sidebar/status surface: (queueable,
+/// blocked-or-invalid, already queued).
+pub fn handoff_counts(entries: &[HandoffEntry]) -> (usize, usize, usize) {
+    let queueable = entries.iter().filter(|e| e.queueable()).count();
+    let queued = entries.iter().filter(|e| e.already_queued).count();
+    (queueable, entries.len() - queueable - queued, queued)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,5 +672,57 @@ mod tests {
         let mut req = request();
         req.subject = "Re: x\r\nBcc: victim@example.com".into();
         assert!(req.validate("me@example.com").is_err());
+    }
+
+    #[test]
+    fn handoff_inbox_scan_classifies_and_dedupes() {
+        let req = request();
+        let good = serialize_itip_handoff(&req);
+        let mut other = request();
+        other.uid = "evt-2".into();
+        other.ics = other.ics.replace("evt-1", "evt-2");
+        other.imip_body = other.imip_body.replace("evt-1", "evt-2");
+        let files = vec![
+            ("b.handoff".into(), serialize_itip_handoff(&other)),
+            ("a.handoff".into(), good.clone()),
+            ("c.handoff".into(), good.clone()),
+            ("d.handoff".into(), "not a handoff".into()),
+        ];
+        let entries = scan_handoff_inbox(files, "me@example.com", &[]);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].file_name, "a.handoff", "stable sort");
+        assert!(entries[0].queueable());
+        assert!(entries[1].queueable(), "second event not overwritten");
+        assert!(!entries[2].queueable());
+        assert!(entries[2].problem.as_deref().unwrap().contains("duplicate"));
+        assert!(entries[3].request.is_none());
+        assert!(entries[3].summary().contains("Unreadable"));
+        assert_eq!(handoff_counts(&entries), (2, 2, 0));
+        // Already-queued marking + review honesty.
+        let entries = scan_handoff_inbox(
+            vec![("a.handoff".into(), good)],
+            "me@example.com",
+            &[req.queue_id()],
+        );
+        assert!(entries[0].already_queued && !entries[0].queueable());
+        assert_eq!(handoff_counts(&entries), (0, 0, 1));
+        assert!(entries[0]
+            .review_lines()
+            .iter()
+            .any(|l| l.contains("SMTP server accepts")));
+        // Self-addressed replies are blocked with a reason.
+        let entries = scan_handoff_inbox(
+            vec![("a.handoff".into(), serialize_itip_handoff(&req))],
+            "organizer@example.com",
+            &[],
+        );
+        assert!(!entries[0].queueable());
+        assert!(entries[0].problem.as_deref().unwrap().contains("ourselves"));
+        // Deterministic naming: same request, same file.
+        assert_eq!(
+            handoff_file_name(&req),
+            format!("{}.handoff", req.queue_id())
+        );
+        assert_ne!(handoff_file_name(&req), handoff_file_name(&other));
     }
 }
