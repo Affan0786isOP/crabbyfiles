@@ -85,7 +85,15 @@ source was used.
   auto-lock policy decisions, accessibility settings. All
   state machines take `now` for deterministic tests.
 - `agent` — read-only semantic facade with action catalogue
-  and audited refusals; there is no unlock action.
+  and bounded, audited refusals; there is no unlock action.
+  Read verbs: snapshot, accessibility tree, diagnostics.
+  Mutating verbs are refused deny-by-default, confirmed or not.
+- `shell` — accessibility/focus-order tree (notification
+  count only, media state only, network kind only, credential
+  node never reveals entry length), display-text sanitisation
+  and validation diagnostics. Prefs parsing is fail-safe:
+  corrupt values keep safe defaults instead of disabling
+  auto-lock, and idle inhibitors are capped and expiring.
 - `time` — civil date/time conversion, fixed-offset
   formatting, offset discovery, countdown formatting.
 - `png` — dependency-free PNG writer for screenshot QA.

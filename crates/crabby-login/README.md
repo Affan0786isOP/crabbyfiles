@@ -95,7 +95,16 @@ on Unix, else UTC — and the window labels which source was used.
 - `discover` — `/etc/passwd` parsing/filtering and XDG
   session-directory discovery (pure parsers, unit-tested).
 - `agent` — read-only semantic facade with action catalogue
-  and audited refusals; there is no login action.
+  and bounded, audited refusals; there is no login action.
+  Read verbs: snapshot, accessibility tree, diagnostics.
+  Mutating verbs are refused deny-by-default, confirmed or not.
+- `shell` — accessibility/focus-order tree (credential node
+  never reveals entry length), display-text sanitisation for
+  hostile readout labels (control/bidi/zero-width stripped,
+  length capped) and validation diagnostics. Discovery and
+  prefs parsing are bounded and fail-safe: symlinked/huge
+  session files are skipped, duplicate keys are first-wins,
+  and power confirmations expire after 30 s.
 - `time` — civil date/time conversion, fixed-offset
   formatting, offset discovery, countdown formatting.
 - `png` — dependency-free PNG writer for screenshot QA.

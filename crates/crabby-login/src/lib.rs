@@ -21,6 +21,7 @@ pub mod agent;
 pub mod discover;
 pub mod model;
 pub mod persist;
+pub mod shell;
 pub use crabby_auth::time;
 pub use crabby_suite_ui::png;
 
@@ -34,10 +35,14 @@ pub use model::{
     AuthOutcome, CredentialEntry, CredentialKind, DemoAuthenticator, DesktopSession, EntryFeedback,
     GreeterController, GreeterPhase, KeyboardLayout, LocaleOption, LocalePicker, LockoutPolicy,
     LockoutState, LoginAuthenticator, LoginUser, PowerAction, PowerMenu, PowerPhase, SessionKind,
-    SubmitResult, UnavailableAuthenticator, KEYBOARDS, LOCALES,
+    SubmitResult, UnavailableAuthenticator, KEYBOARDS, LOCALES, POWER_CONFIRM_TIMEOUT_SECS,
 };
 pub use persist::GreeterPrefs;
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use shell::{
+    accessibility_tree, diagnose, initial_focus, is_clean_label, is_healthy, next_focus,
+    sanitize_display_text, AccessNode, AccessRole, Diagnostic, DiagnosticSeverity, MAX_LABEL_CHARS,
+};
 pub use time::{
     civil_from_unix, discover_offset_min, format_countdown, format_date_long, format_time, Civil,
     OffsetSource,

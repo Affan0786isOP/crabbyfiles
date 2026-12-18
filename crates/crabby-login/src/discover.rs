@@ -15,9 +15,56 @@
 //! discovery finds nothing, callers fall back to the labelled
 //! sample data in `model` and say so in the window.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::model::{DesktopSession, LoginUser, SessionKind};
+use crate::shell::sanitize_display_text;
+
+/// Bounds for hostile or corrupt readout files: a greeter must
+/// never allocate unbounded memory or render unbounded lists
+/// because a file on disk says so.
+pub const MAX_PASSWD_BYTES: u64 = 1024 * 1024;
+pub const MAX_PASSWD_USERS: usize = 512;
+pub const MAX_DESKTOP_BYTES: u64 = 64 * 1024;
+pub const MAX_SESSIONS: usize = 128;
+const MAX_LINE_CHARS: usize = 4096;
+
+fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Portable login-name shape: 1..=32 chars, starts alphanumeric
+/// or `_`, then alphanumerics / `.` / `_` / `-`. Anything else
+/// (spaces, controls, leading `-`, path separators) is not a
+/// username a greeter should offer.
+fn is_valid_username(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric() || c == '_')
+            .unwrap_or(false)
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Session ids come from file stems; keep them to the same
+/// safe shape so an id can never be a path fragment.
+fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id != "."
+        && id != ".."
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+}
 
 /// Human uid range, matching the usual `UID_MIN`/`UID_MAX`
 /// defaults in `/etc/login.defs` (1000..60000). `nobody` (65534)
@@ -26,11 +73,37 @@ pub const UID_MIN: u32 = 1000;
 pub const UID_MAX: u32 = 60000;
 
 fn is_login_shell(shell: &str) -> bool {
-    let base = shell.rsplit('/').next().unwrap_or(shell);
-    !matches!(
-        base,
-        "nologin" | "false" | "sync" | "halt" | "shutdown" | ""
-    ) && shell.starts_with('/')
+    // Absolute path, no whitespace/controls/arguments, no `.` or
+    // `..` components, and the basename is a plausible shell
+    // name — `/bin/bash -c evil` and `/bin/false/evil` are not
+    // login shells.
+    if !shell.starts_with('/') || shell.len() > 256 {
+        return false;
+    }
+    if shell.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let mut components = shell.split('/').skip(1).peekable();
+    if components.peek().is_none() {
+        return false;
+    }
+    let mut base = "";
+    for component in components {
+        if component.is_empty() || component == "." || component == ".." {
+            return false;
+        }
+        // A deny-name anywhere in the path (`/bin/false/evil`)
+        // is not a login shell either.
+        if matches!(
+            component,
+            "nologin" | "false" | "sync" | "halt" | "shutdown"
+        ) {
+            return false;
+        }
+        base = component;
+    }
+    base.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
 }
 
 /// Parse `/etc/passwd` content into greeter-visible users.
@@ -40,12 +113,17 @@ fn is_login_shell(shell: &str) -> bool {
 pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
     let mut users = Vec::new();
     for line in content.lines() {
+        if users.len() >= MAX_PASSWD_USERS {
+            break;
+        }
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') || line.chars().count() > MAX_LINE_CHARS {
             continue;
         }
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() < 7 {
+        // Exactly seven fields: an extra colon means the shell
+        // field is not where this parser thinks it is.
+        if f.len() != 7 {
             continue;
         }
         let username = f[0].trim();
@@ -53,15 +131,20 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
             continue;
         };
         let shell = f[6].trim();
-        if username.is_empty() || !(UID_MIN..UID_MAX).contains(&uid) || !is_login_shell(shell) {
+        if !is_valid_username(username)
+            || !(UID_MIN..UID_MAX).contains(&uid)
+            || !is_login_shell(shell)
+        {
             continue;
         }
         if users.iter().any(|u: &LoginUser| u.username == username) {
             continue;
         }
-        let gecos_name = f[4].split(',').next().unwrap_or("").trim();
+        // GECOS is display text other people can influence:
+        // sanitise and cap it before it reaches the window.
+        let gecos_name = sanitize_display_text(f[4].split(',').next().unwrap_or(""), 64);
         let display = if gecos_name.is_empty() {
-            username
+            username.to_string()
         } else {
             gecos_name
         };
@@ -83,7 +166,7 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
 pub fn discover_users() -> (Vec<LoginUser>, String) {
     #[cfg(unix)]
     {
-        match std::fs::read_to_string("/etc/passwd") {
+        match read_bounded(Path::new("/etc/passwd"), MAX_PASSWD_BYTES) {
             Ok(content) => {
                 let users = parse_passwd(&content);
                 let label = format!("/etc/passwd: {} login user(s) after filtering", users.len());
@@ -107,9 +190,15 @@ pub fn parse_desktop_session(
     kind: SessionKind,
     source: &str,
 ) -> Option<DesktopSession> {
+    if !is_valid_session_id(id) {
+        return None;
+    }
     let mut in_entry = false;
     let (mut name, mut exec) = (None::<String>, String::new());
     for raw in content.lines() {
+        if raw.chars().count() > MAX_LINE_CHARS {
+            continue;
+        }
         let line = raw.trim();
         if line.starts_with('[') {
             in_entry = line == "[Desktop Entry]";
@@ -123,10 +212,21 @@ pub fn parse_desktop_session(
         };
         let (key, value) = (key.trim(), value.trim());
         match key {
-            "Name" => name = Some(value.to_string()),
-            "Exec" => exec = value.to_string(),
+            // First value wins: a later duplicate key must not
+            // override the name/exec the file first declared.
+            "Name" if name.is_none() => name = Some(sanitize_display_text(value, 80)),
+            "Exec" if exec.is_empty() => {
+                // Model text only, never executed; still reject
+                // control characters and cap the length.
+                if value.chars().any(|c| c.is_control()) {
+                    return None;
+                }
+                exec = value.chars().take(512).collect();
+            }
             "Type" if value != "Application" => return None,
-            "NoDisplay" | "Hidden" if value.eq_ignore_ascii_case("true") => return None,
+            // Fail safe: anything but an explicit `false` hides
+            // the session (`true`, `1`, garbage alike).
+            "NoDisplay" | "Hidden" if !value.eq_ignore_ascii_case("false") => return None,
             _ => {}
         }
     }
@@ -168,14 +268,27 @@ pub fn discover_sessions_in(dirs: &[(PathBuf, SessionKind)]) -> Vec<DesktopSessi
             .filter(|p| p.extension().map(|e| e == "desktop").unwrap_or(false))
             .collect();
         paths.sort();
+        paths.truncate(MAX_SESSIONS * 2);
         for path in paths {
+            if sessions.len() >= MAX_SESSIONS {
+                break;
+            }
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
             if sessions.iter().any(|s| s.id == id) {
                 continue;
             }
-            let Ok(content) = std::fs::read_to_string(&path) else {
+            // Regular files only, no symlinks, bounded size: a
+            // planted link or huge file in a session directory
+            // must not redirect or exhaust the greeter.
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_DESKTOP_BYTES {
+                continue;
+            }
+            let Ok(content) = read_bounded(&path, MAX_DESKTOP_BYTES) else {
                 continue;
             };
             if let Some(session) =
@@ -296,6 +409,78 @@ roshan:x:1000:1000:Duplicate:/home/roshan:/bin/bash
             "first dir wins on duplicate id"
         );
         assert_eq!(sessions[1].kind, SessionKind::X11);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+
+    #[test]
+    fn passwd_rejects_hostile_rows() {
+        let content = "\
+good:x:1000:1000:Good User:/home/good:/bin/bash
+bad name:x:1001:1001:Bad:/home/bad:/bin/bash
+-evil:x:1002:1002:Evil:/home/evil:/bin/bash
+args:x:1003:1003:Args:/home/args:/bin/bash -c id
+trick:x:1004:1004:Trick:/home/trick:/bin/false/evil
+extra:x:1005:1005:Extra:field:/home/extra:/bin/bash
+spoof:x:1006:1006:Evil\u{202e}Name:/home/spoof:/bin/zsh
+";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(names, ["good", "spoof"]);
+        assert_eq!(users[1].display_name, "EvilName", "bidi override stripped");
+    }
+
+    #[test]
+    fn desktop_session_first_wins_and_fail_safe_hiding() {
+        let dup = "[Desktop Entry]\nName=Real\nName=Spoofed\nExec=real\nExec=evil\n";
+        let s = parse_desktop_session("real", dup, SessionKind::Wayland, "/x").unwrap();
+        assert_eq!(s.name, "Real");
+        assert_eq!(s.exec, "real");
+        for hidden in ["true", "True", "1", "yes", "garbage"] {
+            let text = format!("[Desktop Entry]\nName=X\nHidden={hidden}\n");
+            assert!(
+                parse_desktop_session("x", &text, SessionKind::X11, "/x").is_none(),
+                "Hidden={hidden} must hide"
+            );
+        }
+        let shown = "[Desktop Entry]\nName=X\nHidden=false\nNoDisplay=false\n";
+        assert!(parse_desktop_session("x", shown, SessionKind::X11, "/x").is_some());
+        // Hostile ids and control-laden exec are refused.
+        assert!(parse_desktop_session("../x", shown, SessionKind::X11, "/x").is_none());
+        let ctrl = "[Desktop Entry]\nName=X\nExec=run\u{1b}[31m\n";
+        assert!(parse_desktop_session("x", ctrl, SessionKind::X11, "/x").is_none());
+        // Bidi-spoofed names are sanitised.
+        let spoof = "[Desktop Entry]\nName=Evil\u{202e}Shell\nExec=x\n";
+        assert_eq!(
+            parse_desktop_session("x", spoof, SessionKind::X11, "/x")
+                .unwrap()
+                .name,
+            "EvilShell"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_discovery_skips_symlinks_and_huge_files() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-login-hostile-{}", std::process::id()));
+        let dir = base.join("wayland-sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("real.desktop"),
+            "[Desktop Entry]\nName=Real\nExec=real\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(dir.join("real.desktop"), dir.join("link.desktop")).unwrap();
+        let huge = format!("[Desktop Entry]\nName=Huge\nExec={}\n", "x".repeat(70_000));
+        std::fs::write(dir.join("huge.desktop"), huge).unwrap();
+        let sessions = discover_sessions_in(&[(dir, SessionKind::Wayland)]);
+        let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Real"]);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

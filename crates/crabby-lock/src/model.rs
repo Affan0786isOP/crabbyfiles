@@ -86,6 +86,9 @@ pub fn preview_notification(
     n: &LockNotification,
     privacy: NotificationPrivacy,
 ) -> NotificationPreview {
+    // Every rendered field is sanitised and capped: app/title/
+    // body are attacker-influenced strings on a lock screen.
+    let clean = |s: &str, max: usize| crate::shell::sanitize_display_text(s, max);
     match privacy {
         NotificationPrivacy::HideAll => NotificationPreview {
             id: n.id,
@@ -96,19 +99,26 @@ pub fn preview_notification(
         },
         NotificationPrivacy::HideBody => NotificationPreview {
             id: n.id,
-            app: Some(n.app.clone()),
-            title: Some(n.title.clone()),
+            app: Some(clean(&n.app, 64)),
+            // A sensitive title can itself carry the secret
+            // ("Your code is 123456"), so it is hidden too
+            // unless the user opted into ShowAll.
+            title: if n.sensitive {
+                None
+            } else {
+                Some(clean(&n.title, 120))
+            },
             body: None,
             at_unix: n.at_unix,
         },
         NotificationPrivacy::ShowAll => NotificationPreview {
             id: n.id,
-            app: Some(n.app.clone()),
-            title: Some(n.title.clone()),
+            app: Some(clean(&n.app, 64)),
+            title: Some(clean(&n.title, 120)),
             body: if n.sensitive {
                 None
             } else {
-                Some(n.body.clone())
+                Some(clean(&n.body, 240))
             },
             at_unix: n.at_unix,
         },
@@ -117,7 +127,7 @@ pub fn preview_notification(
 
 /// `now`, `5 min ago`, `2 h ago`, `3 d ago`.
 pub fn relative_age(at_unix: i64, now_unix: i64) -> String {
-    let secs = (now_unix - at_unix).max(0);
+    let secs = now_unix.saturating_sub(at_unix).max(0);
     if secs < 60 {
         "now".into()
     } else if secs < 3600 {
@@ -159,6 +169,9 @@ impl MediaSession {
     pub fn toggle(&mut self) {
         self.state = match self.state {
             PlaybackState::Playing => PlaybackState::Paused,
+            // Nothing to play: a stopped/empty session stays
+            // stopped instead of claiming to play silence.
+            PlaybackState::Stopped if self.duration_secs <= 0 => PlaybackState::Stopped,
             _ => PlaybackState::Playing,
         };
     }
@@ -185,8 +198,8 @@ impl MediaSession {
         if self.state != PlaybackState::Playing || elapsed_secs <= 0 {
             return;
         }
-        self.position_secs += elapsed_secs;
-        if self.position_secs >= self.duration_secs {
+        self.position_secs = self.position_secs.saturating_add(elapsed_secs);
+        if self.duration_secs <= 0 || self.position_secs >= self.duration_secs {
             self.position_secs = self.duration_secs.max(0);
             self.state = PlaybackState::Paused;
         }
@@ -239,7 +252,9 @@ impl BatteryStatus {
         Self {
             percent: percent.clamp(0, 100) as u8,
             state,
-            minutes_remaining,
+            // Negative or absurd estimates are clamped, never
+            // rendered as "-90 min left".
+            minutes_remaining: minutes_remaining.map(|m| m.clamp(0, 7 * 24 * 60)),
         }
     }
     pub fn is_low(&self) -> bool {
@@ -248,24 +263,25 @@ impl BatteryStatus {
     pub fn label(&self) -> String {
         match self.state {
             BatteryState::NoBattery => "AC power".into(),
-            BatteryState::Full => format!("Battery {}% · full", self.percent),
+            BatteryState::Full => format!("Battery {}% · full", self.percent.min(100)),
             BatteryState::Charging => match self.minutes_remaining {
                 Some(m) => format!(
                     "Battery {}% · charging, {} to full",
-                    self.percent,
+                    self.percent.min(100),
                     fmt_mins(m)
                 ),
-                None => format!("Battery {}% · charging", self.percent),
+                None => format!("Battery {}% · charging", self.percent.min(100)),
             },
             BatteryState::Discharging => match self.minutes_remaining {
-                Some(m) => format!("Battery {}% · {} left", self.percent, fmt_mins(m)),
-                None => format!("Battery {}%", self.percent),
+                Some(m) => format!("Battery {}% · {} left", self.percent.min(100), fmt_mins(m)),
+                None => format!("Battery {}%", self.percent.min(100)),
             },
         }
     }
 }
 
 fn fmt_mins(m: i64) -> String {
+    let m = m.clamp(0, 7 * 24 * 60);
     if m >= 60 {
         format!("{} h {:02} min", m / 60, m % 60)
     } else {
@@ -293,10 +309,23 @@ pub struct NetworkStatus {
 }
 
 impl NetworkStatus {
+    /// Signal bars clamped to the 0..=4 model range.
+    pub fn bars(&self) -> u8 {
+        self.signal_bars.min(4)
+    }
     pub fn label(&self) -> String {
         let base = match self.kind {
             NetworkKind::Wifi => match &self.ssid {
-                Some(ssid) => format!("Wi-Fi · {ssid}"),
+                // SSIDs are broadcast by strangers: sanitise and
+                // cap before they reach the lock screen.
+                Some(ssid) => {
+                    let clean = crate::shell::sanitize_display_text(ssid, 32);
+                    if clean.is_empty() {
+                        "Wi-Fi".into()
+                    } else {
+                        format!("Wi-Fi · {clean}")
+                    }
+                }
                 None => "Wi-Fi".into(),
             },
             NetworkKind::Ethernet => "Ethernet".into(),
@@ -324,10 +353,19 @@ pub enum LockPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitResult {
     AcceptedDemo,
-    Rejected { failures: u32, lockout_secs: i64 },
+    Rejected {
+        failures: u32,
+        lockout_secs: i64,
+    },
     BackendUnavailable,
-    LockedOut { remaining_secs: i64 },
+    LockedOut {
+        remaining_secs: i64,
+    },
     EntryTooShort,
+    NoUserSelected,
+    /// Demo flow already unlocked; submitting again is refused
+    /// rather than re-running the authenticator.
+    AlreadyUnlockedDemo,
 }
 
 // ---------- entry feedback (wrong attempt / caps / shake) ----------
@@ -464,15 +502,22 @@ impl LockController {
         }
         EntryFeedback::WrongEntry {
             failures: state.consecutive_failures,
-            attempts_before_lockout: (self.policy.free_attempts + 1)
+            attempts_before_lockout: self
+                .policy
+                .free_attempts
+                .saturating_add(1)
                 .saturating_sub(state.consecutive_failures),
         }
     }
 
     pub fn submit(&mut self, auth: &mut dyn Authenticator, now_unix: i64) -> SubmitResult {
         let Some(user_id) = self.current_user().map(|u| u.id.clone()) else {
-            return SubmitResult::BackendUnavailable;
+            return SubmitResult::NoUserSelected;
         };
+        if self.phase == LockPhase::UnlockedDemo {
+            self.entry.clear();
+            return SubmitResult::AlreadyUnlockedDemo;
+        }
         let remaining = self.lockout_state(&user_id).remaining_secs(now_unix);
         if remaining > 0 {
             // Refused before verification: does not extend lockout
@@ -576,9 +621,29 @@ impl AutoLockPolicy {
     pub fn idle_label(&self) -> String {
         match self.idle_minutes {
             None => "Never".into(),
+            Some(0) => "Immediately".into(),
             Some(1) => "1 minute".into(),
-            Some(m) if m % 60 == 0 => format!("{} hour{}", m / 60, if m == 60 { "" } else { "s" }),
-            Some(m) => format!("{m} minutes"),
+            Some(m) if m < 60 => format!("{m} minutes"),
+            Some(m) if m % 60 == 0 => {
+                format!("{} hour{}", m / 60, if m == 60 { "" } else { "s" })
+            }
+            Some(m) => format!(
+                "{} hour{} {} minute{}",
+                m / 60,
+                if m / 60 == 1 { "" } else { "s" },
+                m % 60,
+                if m % 60 == 1 { "" } else { "s" }
+            ),
+        }
+    }
+    /// Policy with every field clamped to its safe range, for
+    /// values that arrived from a file or another process:
+    /// idle 1..=480 minutes (or never), grace 0..=300 s.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            idle_minutes: self.idle_minutes.map(|m| m.clamp(1, 480)),
+            grace_secs: self.grace_secs.clamp(0, 300),
+            ..*self
         }
     }
     /// Step through the preset idle timeouts (settings UI).
@@ -593,30 +658,40 @@ impl AutoLockPolicy {
             Some(60),
             None,
         ];
-        let pos = PRESETS
-            .iter()
-            .position(|p| *p == self.idle_minutes)
-            .unwrap_or(2);
-        let next = if forward {
-            (pos + 1) % PRESETS.len()
+        // A custom (non-preset) value steps to the nearest
+        // preset in the chosen direction instead of resetting
+        // to the 5-minute default.
+        let rank = |p: Option<u32>| p.map(i64::from).unwrap_or(i64::MAX);
+        let current = rank(self.idle_minutes);
+        self.idle_minutes = if forward {
+            PRESETS
+                .iter()
+                .copied()
+                .find(|p| rank(*p) > current)
+                .unwrap_or(PRESETS[0])
         } else {
-            (pos + PRESETS.len() - 1) % PRESETS.len()
+            PRESETS
+                .iter()
+                .copied()
+                .rev()
+                .find(|p| rank(*p) < current)
+                .unwrap_or(PRESETS[PRESETS.len() - 1])
         };
-        self.idle_minutes = PRESETS[next];
     }
     pub fn cycle_grace(&mut self) {
         const PRESETS: [i64; 4] = [0, 5, 30, 60];
-        let pos = PRESETS
+        self.grace_secs = PRESETS
             .iter()
-            .position(|p| *p == self.grace_secs)
-            .unwrap_or(0);
-        self.grace_secs = PRESETS[(pos + 1) % PRESETS.len()];
+            .copied()
+            .find(|p| *p > self.grace_secs)
+            .unwrap_or(PRESETS[0]);
     }
     pub fn grace_label(&self) -> String {
-        if self.grace_secs == 0 {
+        let grace = self.grace_secs.clamp(0, 300);
+        if grace == 0 {
             "Immediately".into()
         } else {
-            format!("After {} s grace", self.grace_secs)
+            format!("After {grace} s grace")
         }
     }
 }
@@ -646,7 +721,10 @@ pub fn should_lock(
         LockTrigger::LidClose => policy.lock_on_lid_close,
         LockTrigger::IdleTimeout => match policy.idle_minutes {
             None => false,
-            Some(mins) => idle_secs >= mins as i64 * 60 && since_wake_secs > policy.grace_secs,
+            Some(mins) => {
+                idle_secs >= i64::from(mins) * 60
+                    && since_wake_secs > policy.grace_secs.clamp(0, 300)
+            }
         },
     }
 }
@@ -1053,5 +1131,132 @@ mod feedback_controller_tests {
         assert!(matches!(c.feedback(1_004), EntryFeedback::LockedOut { .. }));
         assert!(c.select_user(1));
         assert_eq!(c.feedback(1_004), EntryFeedback::Ready);
+    }
+}
+
+#[cfg(test)]
+mod shell_depth_tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_title_hidden_until_show_all() {
+        let n = LockNotification {
+            id: 1,
+            app: "Messages".into(),
+            title: "Your code is 123456".into(),
+            body: "123456".into(),
+            at_unix: 0,
+            sensitive: true,
+        };
+        let p = preview_notification(&n, NotificationPrivacy::HideBody);
+        assert_eq!(p.title, None, "sensitive title can carry the secret");
+        assert_eq!(p.body, None);
+        let p = preview_notification(&n, NotificationPrivacy::ShowAll);
+        assert!(p.title.is_some());
+        assert_eq!(p.body, None, "sensitive body never shows");
+        // Hostile strings are sanitised and capped.
+        let hostile = LockNotification {
+            title: format!("Evil\u{202e}{}", "x".repeat(300)),
+            sensitive: false,
+            ..n.clone()
+        };
+        let p = preview_notification(&hostile, NotificationPrivacy::HideBody);
+        let title = p.title.unwrap();
+        assert!(title.chars().count() <= 120 && !title.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn overflow_and_range_hardening() {
+        assert_eq!(
+            relative_age(i64::MIN, i64::MAX),
+            format!("{} d ago", i64::MAX / 86_400)
+        );
+        assert_eq!(relative_age(100, 50), "now", "future timestamps clamp");
+        let mut m = MediaSession {
+            title: "Song".into(),
+            artist: String::new(),
+            album: String::new(),
+            state: PlaybackState::Playing,
+            position_secs: i64::MAX - 1,
+            duration_secs: i64::MAX,
+            volume: 50,
+            can_next: false,
+            can_previous: false,
+        };
+        m.tick(100);
+        assert_eq!(m.state, PlaybackState::Paused);
+        assert_eq!(m.position_secs, i64::MAX);
+        // Stopped empty session does not claim to play.
+        m.state = PlaybackState::Stopped;
+        m.duration_secs = 0;
+        m.toggle();
+        assert_eq!(m.state, PlaybackState::Stopped);
+        // Battery/network clamps.
+        let b = BatteryStatus::new(50, BatteryState::Discharging, Some(-90));
+        assert_eq!(b.minutes_remaining, Some(0));
+        assert!(b.label().contains("0 min left"));
+        let net = NetworkStatus {
+            kind: NetworkKind::Wifi,
+            ssid: Some("Evil\u{202e}Net".into()),
+            signal_bars: 9,
+            vpn_active: false,
+        };
+        assert_eq!(net.bars(), 4);
+        assert_eq!(net.label(), "Wi-Fi · EvilNet");
+    }
+
+    #[test]
+    fn policy_sanitized_and_nearest_preset_cycling() {
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(0),
+            grace_secs: 9999,
+            ..AutoLockPolicy::default()
+        }
+        .sanitized();
+        assert_eq!(policy.idle_minutes, Some(1));
+        assert_eq!(policy.grace_secs, 300);
+        // Custom values step to the nearest preset, not default.
+        let mut p = AutoLockPolicy {
+            idle_minutes: Some(7),
+            grace_secs: 10,
+            ..AutoLockPolicy::default()
+        };
+        p.cycle_idle(true);
+        assert_eq!(p.idle_minutes, Some(10));
+        p.cycle_idle(false);
+        assert_eq!(p.idle_minutes, Some(5));
+        p.idle_minutes = Some(7);
+        p.cycle_idle(false);
+        assert_eq!(p.idle_minutes, Some(5));
+        p.cycle_grace();
+        assert_eq!(p.grace_secs, 30);
+        assert_eq!(
+            AutoLockPolicy {
+                idle_minutes: Some(90),
+                ..AutoLockPolicy::default()
+            }
+            .idle_label(),
+            "1 hour 30 minutes"
+        );
+    }
+
+    #[test]
+    fn submit_after_demo_unlock_and_no_user() {
+        let users = vec![UserAccount::new("a", "A", "signed in", true)];
+        let mut c = LockController::new(users, CredentialKind::Pin);
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        for d in "1234".chars() {
+            c.entry.push(d);
+        }
+        assert_eq!(c.submit(&mut demo, 1_000), SubmitResult::AcceptedDemo);
+        for d in "1234".chars() {
+            c.entry.push(d);
+        }
+        assert_eq!(
+            c.submit(&mut demo, 1_001),
+            SubmitResult::AlreadyUnlockedDemo
+        );
+        let mut empty = LockController::new(vec![], CredentialKind::Pin);
+        assert_eq!(empty.submit(&mut demo, 1_000), SubmitResult::NoUserSelected);
     }
 }

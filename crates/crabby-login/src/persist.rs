@@ -12,7 +12,73 @@
 //! stale or forged file cannot select a nonexistent user or
 //! session (it falls back to defaults and says so).
 
+use std::io::{Read, Write};
 use std::path::Path;
+
+/// Prefs files are tiny; anything larger is corrupt or forged
+/// and parses as defaults instead of being read unbounded.
+pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
+const MAX_VALUE_CHARS: usize = 128;
+
+pub(crate) fn read_bounded(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_PREFS_BYTES).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Write via a fresh, exclusively-created temp file in the same
+/// directory, then rename. A pre-planted symlink at a
+/// predictable temp path is never followed or truncated.
+pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "prefs".into());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp{}", std::process::id()));
+    // Only ever remove the temp file if we created it: a
+    // pre-existing file/symlink at that path is not ours.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let write_result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// A remembered value is only kept when it is a plausible
+/// identifier: non-empty, bounded, no control characters.
+fn clean_value(raw: &str) -> Option<String> {
+    let value = unesc(raw);
+    if value.is_empty()
+        || value.chars().count() > MAX_VALUE_CHARS
+        || value.chars().any(|c| c.is_control())
+    {
+        None
+    } else {
+        Some(value)
+    }
+}
 
 use crate::model::{
     AccessibilitySettings, DesktopSession, LocalePicker, LoginUser, KEYBOARDS, LOCALES,
@@ -75,32 +141,50 @@ impl GreeterPrefs {
     }
 
     /// Tolerant parse: foreign header = defaults, garbled
-    /// lines skipped.
+    /// lines skipped. First value wins per key (an appended
+    /// forged line cannot override), values are bounded and
+    /// control-free, and the a11y row must be strict 0/1 flags
+    /// or the defaults are kept whole.
     pub fn deserialize(text: &str) -> GreeterPrefs {
         let mut prefs = GreeterPrefs::default();
+        if text.len() as u64 > MAX_PREFS_BYTES {
+            return prefs;
+        }
         let mut lines = text.lines();
         match lines.next() {
             Some("crabby-greeter\t1") => {}
             _ => return prefs,
         }
-        for line in lines {
+        let mut seen_a11y = false;
+        for line in lines.take(64) {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.first().copied() {
-                Some("user") if parts.len() == 2 => prefs.last_user = Some(unesc(parts[1])),
-                Some("session") if parts.len() == 2 => prefs.last_session = Some(unesc(parts[1])),
-                Some("locale") if parts.len() == 2 => prefs.locale_code = Some(unesc(parts[1])),
-                Some("keyboard") if parts.len() == 2 => prefs.keyboard_code = Some(unesc(parts[1])),
-                Some("a11y") if parts.len() == 8 => {
-                    let b = |i: usize| parts[i] == "1";
-                    prefs.accessibility = AccessibilitySettings {
-                        large_text: b(1),
-                        high_contrast: b(2),
-                        reduce_motion: b(3),
-                        announcements: b(4),
-                        screen_reader: b(5),
-                        on_screen_keyboard: b(6),
-                        magnifier: b(7),
-                    };
+                Some("user") if parts.len() == 2 && prefs.last_user.is_none() => {
+                    prefs.last_user = clean_value(parts[1])
+                }
+                Some("session") if parts.len() == 2 && prefs.last_session.is_none() => {
+                    prefs.last_session = clean_value(parts[1])
+                }
+                Some("locale") if parts.len() == 2 && prefs.locale_code.is_none() => {
+                    prefs.locale_code = clean_value(parts[1])
+                }
+                Some("keyboard") if parts.len() == 2 && prefs.keyboard_code.is_none() => {
+                    prefs.keyboard_code = clean_value(parts[1])
+                }
+                Some("a11y") if parts.len() == 8 && !seen_a11y => {
+                    seen_a11y = true;
+                    if parts[1..].iter().all(|p| matches!(*p, "0" | "1")) {
+                        let b = |i: usize| parts[i] == "1";
+                        prefs.accessibility = AccessibilitySettings {
+                            large_text: b(1),
+                            high_contrast: b(2),
+                            reduce_motion: b(3),
+                            announcements: b(4),
+                            screen_reader: b(5),
+                            on_screen_keyboard: b(6),
+                            magnifier: b(7),
+                        };
+                    }
                 }
                 _ => continue,
             }
@@ -109,16 +193,11 @@ impl GreeterPrefs {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.serialize())?;
-        std::fs::rename(&tmp, path)
+        save_atomic(path, &self.serialize())
     }
 
     pub fn load_from(path: &Path) -> GreeterPrefs {
-        std::fs::read_to_string(path)
+        read_bounded(path)
             .map(|t| GreeterPrefs::deserialize(&t))
             .unwrap_or_default()
     }
@@ -173,8 +252,14 @@ impl GreeterPrefs {
     /// session backend after real authentication; the preview
     /// never calls this on its own).
     pub fn record_sign_in(&mut self, user: &str, session: &str, picker: LocalePicker) {
-        self.last_user = Some(user.to_string());
-        self.last_session = Some(session.to_string());
+        // Only plausible identifiers are remembered; a bogus
+        // value leaves the previous choice untouched.
+        if let Some(user) = clean_value(&esc(user)) {
+            self.last_user = Some(user);
+        }
+        if let Some(session) = clean_value(&esc(session)) {
+            self.last_session = Some(session);
+        }
         self.locale_code = Some(picker.locale().code.to_string());
         self.keyboard_code = Some(picker.keyboard().code.to_string());
     }
@@ -214,5 +299,52 @@ mod tests {
         assert!(prefs.remembered_session_missing(&sessions));
         assert_eq!(prefs.locale_picker(), LocalePicker::default());
         assert_eq!(GreeterPrefs::deserialize("junk"), GreeterPrefs::default());
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+
+    #[test]
+    fn forged_prefs_first_wins_and_values_are_bounded() {
+        let prefs = GreeterPrefs::deserialize(
+            "crabby-greeter\t1\nuser\troshan\nuser\tghost\nsession\tbad%0Aname\nlocale\tde_DE.UTF-8\n",
+        );
+        assert_eq!(prefs.last_user.as_deref(), Some("roshan"));
+        assert_eq!(prefs.last_session, None, "control chars rejected");
+        assert_eq!(prefs.locale_code.as_deref(), Some("de_DE.UTF-8"));
+        let long = format!("crabby-greeter\t1\nuser\t{}\n", "x".repeat(500));
+        assert_eq!(GreeterPrefs::deserialize(&long).last_user, None);
+        // Garbage a11y flags keep defaults whole (announcements on).
+        let prefs =
+            GreeterPrefs::deserialize("crabby-greeter\t1\na11y\t1\t1\t1\tgarbage\t1\t1\t1\n");
+        assert_eq!(prefs.accessibility, AccessibilitySettings::default());
+        // Oversized input parses as defaults.
+        let huge = format!("crabby-greeter\t1\nuser\troshan\n{}", "x".repeat(70_000));
+        assert_eq!(GreeterPrefs::deserialize(&huge), GreeterPrefs::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_never_follows_planted_temp_symlink() {
+        let base = std::env::temp_dir().join(format!("crabby-login-prefs-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+        let path = base.join("prefs.txt");
+        // Plant symlinks at both the old predictable temp name
+        // and the new pid-suffixed one.
+        let _ = std::os::unix::fs::symlink(&victim, base.join("prefs.tmp"));
+        let planted = base.join(format!(".prefs.txt.tmp{}", std::process::id()));
+        let _ = std::os::unix::fs::symlink(&victim, &planted);
+        let prefs = GreeterPrefs::default();
+        // create_new refuses the planted temp path outright.
+        assert!(prefs.save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        std::fs::remove_file(&planted).unwrap();
+        prefs.save_to(&path).unwrap();
+        assert_eq!(GreeterPrefs::load_from(&path), prefs);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

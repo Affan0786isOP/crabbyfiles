@@ -314,6 +314,10 @@ impl App {
                 "Enter at least {} characters first.",
                 self.controller.entry.kind.min_len()
             ),
+            SubmitResult::NoUserSelected => "No user selected.".into(),
+            SubmitResult::AlreadyUnlockedDemo => {
+                "Already unlocked (demo). This preview does not lock your session.".into()
+            }
         };
     }
 

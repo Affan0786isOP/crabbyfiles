@@ -19,6 +19,11 @@
 use crate::model::{
     AccessibilitySettings, GreeterController, GreeterPhase, LocalePicker, PowerMenu, PowerPhase,
 };
+use crate::shell::{self, AccessNode, Diagnostic};
+
+/// Bound so refusal-spam cannot grow the audit trail without
+/// limit. Oldest entries drop first and the drop is counted.
+pub const MAX_AUDIT_ENTRIES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AgentPermissions {
@@ -75,6 +80,7 @@ pub struct LoginSnapshot {
 pub struct AgentApi {
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    audit_dropped: usize,
 }
 
 impl AgentApi {
@@ -82,16 +88,28 @@ impl AgentApi {
         Self {
             permissions,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+            self.audit_dropped = self.audit_dropped.saturating_add(1);
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
-            action: action.to_string(),
+            // Action names are caller-controlled: cap them so a
+            // refused attempt cannot bloat the audit entry.
+            action: shell::sanitize_display_text(action, 64),
             detail,
             ok,
         });
+    }
+
+    /// Audit entries dropped because the trail hit its bound.
+    pub fn audit_dropped(&self) -> usize {
+        self.audit_dropped
     }
 
     pub fn snapshot(
@@ -110,8 +128,12 @@ impl AgentApi {
             awaiting_sign_in: controller.phase == GreeterPhase::Greeter,
             user_count: controller.users.len(),
             session_count: controller.sessions.len(),
-            selected_user: controller.current_user().map(|u| u.display_name.clone()),
-            selected_session: controller.current_session().map(|s| s.name.clone()),
+            selected_user: controller
+                .current_user()
+                .map(|u| shell::sanitize_display_text(&u.display_name, shell::MAX_LABEL_CHARS)),
+            selected_session: controller
+                .current_session()
+                .map(|s| shell::sanitize_display_text(&s.name, shell::MAX_LABEL_CHARS)),
             selected_session_kind: controller.current_session().map(|s| s.kind.label()),
             locale_code: locale.locale().code,
             keyboard_code: locale.keyboard().code,
@@ -138,6 +160,18 @@ impl AgentApi {
             ActionInfo {
                 name: "login_snapshot",
                 description: "Read greeter state, counts and selection (privacy-filtered)",
+                allowed: self.permissions.can_read,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "accessibility_tree",
+                description: "Read the greeter accessibility/focus-order tree",
+                allowed: self.permissions.can_read,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "diagnostics",
+                description: "Read greeter validation diagnostics",
                 allowed: self.permissions.can_read,
                 reason: read_reason,
             },
@@ -208,6 +242,73 @@ impl AgentApi {
         Err("refused: the agent API cannot trigger power actions".into())
     }
 
+    /// Read-gated accessibility/focus-order tree. Same
+    /// privacy rules as the snapshot: no usernames, uids,
+    /// shells, exec lines or entry length.
+    pub fn accessibility_tree(
+        &self,
+        controller: &GreeterController,
+        locale: &LocalePicker,
+        a11y: &AccessibilitySettings,
+        power: &PowerMenu,
+        now_unix: i64,
+    ) -> Result<Vec<AccessNode>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read greeter state".into());
+        }
+        Ok(shell::accessibility_tree(
+            controller, locale, a11y, power, now_unix,
+        ))
+    }
+
+    /// Read-gated validation diagnostics (stable codes, no
+    /// account identifiers in messages).
+    pub fn diagnostics(
+        &self,
+        controller: &GreeterController,
+        locale: &LocalePicker,
+        power: &PowerMenu,
+        now_unix: i64,
+    ) -> Result<Vec<Diagnostic>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read greeter state".into());
+        }
+        Ok(shell::diagnose(controller, locale, power, now_unix))
+    }
+
+    /// Deny-by-default dispatch for mutating verbs: every
+    /// catalogue mutation — and every unknown verb — is refused
+    /// and audited, with or without `confirmed`. Confirmation
+    /// can never authorise signing in, switching, settings or
+    /// power from this API; those need the person at the
+    /// keyboard. Read verbs are not mutations and are refused
+    /// here too, pointing at their dedicated methods.
+    pub fn attempt_action(
+        &mut self,
+        action: &str,
+        confirmed: bool,
+        now_unix: i64,
+    ) -> Result<(), String> {
+        let known_read = matches!(
+            action,
+            "login_snapshot" | "accessibility_tree" | "diagnostics"
+        );
+        let detail = if known_read {
+            format!("refused: {action} is a read verb; use its dedicated method")
+        } else if confirmed {
+            format!(
+                "refused: {action} is never allowed for agents, confirmation does not change that"
+            )
+        } else {
+            format!("refused: {action} is never allowed for agents")
+        };
+        self.log(now_unix, action, detail, false);
+        Err(format!(
+            "refused: the agent API cannot perform {action}",
+            action = shell::sanitize_display_text(action, 64)
+        ))
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -253,7 +354,10 @@ mod tests {
         let actions = api.actions();
         assert!(actions
             .iter()
-            .filter(|a| a.name != "login_snapshot")
+            .filter(|a| !matches!(
+                a.name,
+                "login_snapshot" | "accessibility_tree" | "diagnostics"
+            ))
             .all(|a| !a.allowed));
         assert!(api.attempt_login(1_000).is_err());
         assert!(api.attempt_power(1_001).is_err());
@@ -286,5 +390,74 @@ mod tests {
                 1_000,
             )
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod shell_depth_tests {
+    use super::*;
+    use crate::model::{sample_sessions, sample_users};
+
+    #[test]
+    fn read_verbs_gated_and_mutations_always_refused() {
+        let controller =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        let mut api = AgentApi::new(AgentPermissions::default());
+        let tree = api
+            .accessibility_tree(
+                &controller,
+                &LocalePicker::default(),
+                &AccessibilitySettings::default(),
+                &PowerMenu::default(),
+                1_000,
+            )
+            .unwrap();
+        assert!(tree.iter().any(|n| n.id == "credential"));
+        assert!(api
+            .diagnostics(
+                &controller,
+                &LocalePicker::default(),
+                &PowerMenu::default(),
+                1_000
+            )
+            .is_ok());
+        // Confirmation never authorises a mutation.
+        for action in ["login", "power_action", "switch_user", "nonsense-verb"] {
+            assert!(api.attempt_action(action, true, 1_000).is_err(), "{action}");
+            assert!(
+                api.attempt_action(action, false, 1_000).is_err(),
+                "{action}"
+            );
+        }
+        assert!(api.attempt_action("login_snapshot", true, 1_000).is_err());
+        // Read permission off: tree and diagnostics refuse too.
+        let blind = AgentApi::new(AgentPermissions { can_read: false });
+        assert!(blind
+            .accessibility_tree(
+                &controller,
+                &LocalePicker::default(),
+                &AccessibilitySettings::default(),
+                &PowerMenu::default(),
+                1_000
+            )
+            .is_err());
+        assert!(blind
+            .diagnostics(
+                &controller,
+                &LocalePicker::default(),
+                &PowerMenu::default(),
+                1_000
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn audit_trail_is_bounded_and_counted() {
+        let mut api = AgentApi::new(AgentPermissions::default());
+        for i in 0..(MAX_AUDIT_ENTRIES + 10) {
+            let _ = api.attempt_login(i as i64);
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.audit_dropped(), 10);
     }
 }

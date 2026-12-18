@@ -174,6 +174,7 @@ impl App {
             power: PowerMenu {
                 phase: PowerPhase::Idle,
                 other_sessions: 1,
+                confirm_deadline_unix: None,
             },
             reject_demo: false,
             caps_lock: false,
@@ -303,6 +304,9 @@ impl App {
                 self.controller.entry.kind.min_len()
             ),
             SubmitResult::NoUserSelected => "No user selected.".into(),
+            SubmitResult::AlreadySignedInDemo => {
+                "Already signed in (demo). Preview only: does not log you in.".into()
+            }
         };
     }
 
