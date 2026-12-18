@@ -44,6 +44,60 @@ if [ "${#MEMORY}" -gt 6 ] || [ "$MEMORY" -lt 256 ] || [ "$MEMORY" -gt 65536 ]; t
   echo "FAIL: QEMU_MEMORY_MB out of range 256..65536: $MEMORY" >&2; exit 2
 fi
 
+# The serial log reaches qemu as `-serial file:$LOG`, which
+# truncates and writes it; a comma in the path would be parsed as
+# chardev options. Refuse anything that is not a plain log file
+# spelled exactly: no comma/control chars, no dot or doubled-slash
+# spellings, no system path, no symlinked log or parent component
+# (the write must never land through a link), and an existing log
+# must be a regular file (overwritten -- intended). Checked before
+# ISO/tool checks so a bad log never starts a boot.
+case "$LOG" in
+  ''|-*|.|..|*/.|*/..|./*|../*|*/./*|*/../*|*//*)
+    echo "FAIL: unsafe serial log path: '$LOG'" >&2; exit 2 ;;
+esac
+if printf '%s' "$LOG" | LC_ALL=C grep -q '[[:cntrl:],]'; then
+  echo "FAIL: serial log path must not contain commas or control characters: '$LOG'" >&2
+  exit 2
+fi
+case "$LOG" in
+  /*) LOG_ABS="$LOG" ;;
+  *) LOG_ABS="$PWD/$LOG" ;;
+esac
+case "$LOG_ABS" in
+  /bin/*|/boot/*|/dev/*|/etc/*|/lib/*|/lib64/*|/proc/*|/root/*|\
+  /sbin/*|/sys/*|/usr/*|/var/*)
+    echo "FAIL: refusing system path as serial log: $LOG" >&2; exit 2 ;;
+esac
+LOG_DIR=${LOG%/*}
+[ "$LOG_DIR" = "$LOG" ] && LOG_DIR=.
+# Walk the spelled parent components: none may be a symlink.
+case "$LOG_DIR" in
+  /*) LOG_PREFIX="" ;;
+  *) LOG_PREFIX="." ;;
+esac
+LOG_REST=${LOG_DIR#/}
+while [ -n "$LOG_REST" ]; do
+  case "$LOG_REST" in
+    */*) LOG_PART=${LOG_REST%%/*}; LOG_REST=${LOG_REST#*/} ;;
+    *) LOG_PART=$LOG_REST; LOG_REST="" ;;
+  esac
+  [ "$LOG_PART" = "." ] && continue
+  LOG_PREFIX="$LOG_PREFIX/$LOG_PART"
+  if [ -L "$LOG_PREFIX" ]; then
+    echo "FAIL: refusing symlinked serial log directory component: $LOG_PREFIX" >&2
+    exit 2
+  fi
+done
+[ -d "$LOG_DIR" ] || {
+  echo "FAIL: serial log directory not found: $LOG_DIR" >&2; exit 2; }
+if [ -L "$LOG" ]; then
+  echo "FAIL: refusing symlinked serial log: $LOG" >&2; exit 2
+fi
+if [ -e "$LOG" ] && [ ! -f "$LOG" ]; then
+  echo "FAIL: serial log exists and is not a regular file: $LOG" >&2; exit 2
+fi
+
 [ -f "$ISO" ] || { echo "FAIL: ISO not found: $ISO" >&2; exit 1; }
 command -v qemu-system-x86_64 >/dev/null || {
   echo "FAIL: qemu-system-x86_64 not installed" >&2; exit 1; }
