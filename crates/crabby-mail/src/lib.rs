@@ -137,6 +137,15 @@ pub use retention::{
     MAX_POLICY_TEXT_CHARS, MAX_RETENTION_AGE_DAYS, MAX_RETENTION_BUCKETS, MAX_RETENTION_ITEMS,
     MAX_RETENTION_MESSAGES, MAX_RETENTION_POLICIES, MAX_RETENTION_SUBJECT_CHARS,
 };
+pub mod outbox_planner;
+pub use outbox_planner::{
+    backoff_delay_secs, classify_smtp_reply, parse_enhanced_status, plan_outbox,
+    plan_recipient_retry, snapshots_from_queue, DrainDecision, FailureClass, OutboxEntrySnapshot,
+    OutboxError, OutboxPlan, OutboxPolicy, OutboxResult, PlannedDrainEntry, RecipientOutcome,
+    RecipientRetryPlan, RetryVerdict, SendPriority, MAX_BACKOFF_SECS, MAX_DRAIN_BATCH,
+    MAX_OUTBOX_AGE_SECS, MAX_OUTBOX_ATTEMPTS, MAX_OUTBOX_ID_BYTES, MAX_OUTBOX_MESSAGE_BYTES,
+    MAX_OUTBOX_PLAN_ENTRIES, MAX_OUTBOX_RECIPIENTS,
+};
 pub mod search_index;
 pub mod threading;
 pub use conversation::{

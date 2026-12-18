@@ -61,6 +61,11 @@ pub use scheduling::{
     MAX_CANDIDATES_EVALUATED, MAX_FREEBUSY_BYTES, MAX_FREEBUSY_COMPONENTS, MAX_FREEBUSY_PERIODS,
     MAX_HOLDS, MAX_SCHEDULING_WINDOW_DAYS, MAX_SLOTS_RETURNED,
 };
+pub mod series_split;
+pub use series_split::{
+    plan_series_split, split_series, SeriesSplit, SeriesSplitPlan, SplitError, SplitResult,
+    MAX_SPLIT_COUNTED_OCCURRENCES, MAX_SPLIT_ID_BYTES, MAX_SPLIT_MIGRATED,
+};
 pub mod sharing;
 pub use sharing::{
     apply_rsvp, attendees_of, build_rsvp_reply, find_conflicts, parse_attendee_line, redact_event,
