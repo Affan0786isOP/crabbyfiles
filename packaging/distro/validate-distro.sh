@@ -253,6 +253,22 @@ for _id, bin_, name, _group, cats, comment, nodisp, generic, mime, kw, args, _pk
     # crabby-shell is hidden in the ISO (it is the session).
     assert (kv.get("NoDisplay") == "true") == (nodisp == "true" or bin_ == "crabby-shell"), bin_
     assert kv.get("MimeType", "") == mime, bin_
+    # Per-app icon parity with linux/install.sh: suite SVG (with the
+    # asset-name mapping) staged under the binary name and named in
+    # Icon=, else the shared crabbyfiles icon.
+    asset = {"crabby-devmgr": "crabby-device-manager",
+             "crabby-diskmgr": "crabby-disk-management",
+             "crabby-eventviewer": "crabby-event-viewer",
+             "crabby-wm": "crabby-window-management"}.get(bin_, bin_)
+    root = pathlib.Path(sys.argv[1]).resolve().parents[1]
+    if (root / "assets/icons/suite" / f"{asset}.svg").is_file():
+        assert kv["Icon"] == bin_, (bin_, kv.get("Icon"))
+        staged = (inc / "usr/share/icons/hicolor/scalable/apps"
+                  / f"{bin_}.svg")
+        assert staged.read_bytes() == (
+            root / "assets/icons/suite" / f"{asset}.svg").read_bytes(), bin_
+    else:
+        assert kv["Icon"] == "crabbyfiles", (bin_, kv.get("Icon"))
 skel = (inc / "etc/skel/.config/mimeapps.list").read_text()
 mirror = (inc / "usr/share/applications/mimeapps.list").read_text()
 assert skel == mirror, "system mimeapps.list must mirror skel"
