@@ -5,7 +5,7 @@
 //! parsing and normalization, history, bookmarks (including
 //! Netscape HTML import/export), downloads list state machine,
 //! find-in-page, reader-mode extraction, privacy settings and
-//! clear-data, address suggestions -- and now fetching plus
+//! clear-data, tab groups, address suggestions -- and now fetching plus
 //! rendering simple pages: `file://`, `data:text/html|plain`,
 //! `http://`, and `https://` over the foundation TLS 1.3 client,
 //! with an own HTML tokenizer/DOM, basic CSS cascade and box /
@@ -77,7 +77,7 @@ pub mod webfonts;
 
 pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
-    AuditEntry as AgentAuditEntry, BrowserHealth, TabView, MAX_AUDIT_ENTRIES,
+    AuditEntry as AgentAuditEntry, BrowserHealth, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
 };
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
@@ -136,8 +136,9 @@ pub use print::{
 pub use profile::{profile_dir, Profile, PROFILE_ENV, PROFILE_FILE};
 pub use reading_list::{ReadingItem, ReadingList, ReadingSort};
 pub use session::{
-    host_key, LoadState, NavEntry, Session, SiteZoom, Tab, MAX_RECENTLY_CLOSED, MAX_TABS,
-    MAX_TAB_STACK, ZOOM_LADDER,
+    host_key, sanitize_group_name, GroupColor, LoadState, NavEntry, Session, SiteZoom, StripItem,
+    Tab, TabGroup, MAX_GROUPS, MAX_GROUP_NAME_CHARS, MAX_RECENTLY_CLOSED, MAX_TABS, MAX_TAB_STACK,
+    ZOOM_LADDER,
 };
 pub use storage::{
     clear_web_storage, open_web_storage, origin_for_url, storage_counts,

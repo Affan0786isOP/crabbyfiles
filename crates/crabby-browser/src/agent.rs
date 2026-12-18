@@ -37,7 +37,7 @@
 
 use crate::library::{Bookmark, Bookmarks, Download, Downloads, History, HistoryEntry};
 use crate::reading_list::{ReadingItem, ReadingList};
-use crate::session::{LoadState, NavEntry, Session};
+use crate::session::{GroupColor, LoadState, NavEntry, Session};
 use crate::tools::{
     apply_clear, suggestions_with_reading, ClearReport, ClearSelection, DataStores,
     PrivacySettings, Suggestion,
@@ -86,6 +86,8 @@ pub fn redact_url_for_audit(url: &str) -> String {
 pub struct BrowserHealth {
     pub tabs: usize,
     pub pinned_tabs: usize,
+    pub tab_groups: usize,
+    pub grouped_tabs: usize,
     pub active_index: usize,
     pub recently_closed: usize,
     pub bookmarks: usize,
@@ -160,6 +162,20 @@ pub struct TabView {
     pub pinned: bool,
     pub active: bool,
     pub load_state: &'static str,
+    /// Tab group membership (Leap-8); name is the group's
+    /// display label (color name when unnamed).
+    pub group_id: Option<u64>,
+    pub group_name: Option<String>,
+}
+
+/// What an agent sees of a tab group (Leap-8).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabGroupView {
+    pub id: u64,
+    pub name: String,
+    pub color: &'static str,
+    pub collapsed: bool,
+    pub member_indices: Vec<usize>,
 }
 
 pub struct AgentApi {
@@ -232,6 +248,13 @@ impl AgentApi {
         Ok(BrowserHealth {
             tabs: self.session.tabs().len(),
             pinned_tabs: self.session.tabs().iter().filter(|t| t.pinned).count(),
+            tab_groups: self.session.groups().len(),
+            grouped_tabs: self
+                .session
+                .tabs()
+                .iter()
+                .filter(|t| t.group_id.is_some())
+                .count(),
             active_index: self.session.active_index(),
             recently_closed: self.session.recently_closed().len(),
             bookmarks: self.bookmarks.len(),
@@ -279,7 +302,34 @@ impl AgentApi {
                 LoadState::NoEngine => "no_engine",
                 LoadState::Blocked => "blocked",
             },
+            group_id: tab.group_id,
+            group_name: tab
+                .group_id
+                .and_then(|id| self.session.group(id))
+                .map(|g| g.label()),
         }
+    }
+
+    fn group_view(&self, id: u64) -> Option<TabGroupView> {
+        let g = self.session.group(id)?;
+        Some(TabGroupView {
+            id: g.id,
+            name: g.name.clone(),
+            color: g.color.name(),
+            collapsed: g.collapsed,
+            member_indices: self.session.group_members(id),
+        })
+    }
+
+    /// Tab groups with member indices (Leap-8, read grant).
+    pub fn list_tab_groups(&self) -> Result<Vec<TabGroupView>, String> {
+        self.read_gate()?;
+        Ok(self
+            .session
+            .groups()
+            .iter()
+            .filter_map(|g| self.group_view(g.id))
+            .collect())
     }
 
     pub fn list_tabs(&self) -> Result<Vec<TabView>, String> {
@@ -582,6 +632,76 @@ impl AgentApi {
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),
+            ),
+            info(
+                "list_tab_groups",
+                "List tab groups with member tab indices",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "create_tab_group",
+                "Create a named/colored tab group from tab indices (pinned tabs skipped)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "rename_tab_group",
+                "Rename a tab group by id (empty name shows its color)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "set_tab_group_color",
+                "Set a tab group's color by id (grey/blue/red/yellow/green/pink/purple/cyan)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "toggle_tab_group_collapsed",
+                "Collapse or expand a tab group in the strip by id",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "add_tab_to_group",
+                "Add a tab to an existing tab group",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "remove_tab_from_group",
+                "Remove a tab from its group (tab stays open)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "ungroup_tabs",
+                "Dissolve a tab group, keeping its tabs open",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "group_tabs_by_site",
+                "Group ungrouped tabs by host (hosts with 2+ tabs)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "close_tab_group",
+                "Close every tab in a group (restorable from recently closed)",
+                p.can_control,
+                true,
+                destructive_reason.clone(),
             ),
             info(
                 "restore_closed_tab",
@@ -994,6 +1114,293 @@ impl AgentApi {
                 );
                 Err(format!("no tab at index {index}"))
             }
+        }
+    }
+
+    // ---- tab groups (Leap-8) ----
+    // Group names are user text: audit details carry ids,
+    // counts and colors, never the name itself.
+
+    pub fn create_tab_group(
+        &mut self,
+        indices: &[usize],
+        name: &str,
+        color: Option<&str>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TabGroupView, String> {
+        self.gate("create_tab_group", confirmed, now)?;
+        let color = match color {
+            Some(c) => match GroupColor::from_name(c) {
+                Some(c) => c,
+                None => {
+                    self.log(
+                        now,
+                        "create_tab_group",
+                        "refused: unknown color".into(),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(format!("unknown group color: {c}"));
+                }
+            },
+            None => self.session.next_group_color(),
+        };
+        match self.session.create_group(indices, name, color) {
+            Some(id) => {
+                let view = self.group_view(id).expect("just created");
+                self.log(
+                    now,
+                    "create_tab_group",
+                    format!(
+                        "group {id} ({}) with {} tab(s), name {} chars",
+                        view.color,
+                        view.member_indices.len(),
+                        view.name.chars().count()
+                    ),
+                    true,
+                    "ungroup_tabs to undo",
+                );
+                Ok(view)
+            }
+            None => {
+                self.log(
+                    now,
+                    "create_tab_group",
+                    "refused: no eligible tabs or group cap reached".into(),
+                    false,
+                    "no state changed",
+                );
+                Err("no eligible tabs (pinned/missing) or group cap reached".into())
+            }
+        }
+    }
+
+    pub fn rename_tab_group(
+        &mut self,
+        id: u64,
+        name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TabGroupView, String> {
+        self.gate("rename_tab_group", confirmed, now)?;
+        if self.session.rename_group(id, name) {
+            self.log(
+                now,
+                "rename_tab_group",
+                format!("group {id} renamed ({} chars)", name.chars().count()),
+                true,
+                "rename again to undo",
+            );
+            Ok(self.group_view(id).expect("renamed group exists"))
+        } else {
+            self.log(
+                now,
+                "rename_tab_group",
+                format!("no group {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no tab group {id}"))
+        }
+    }
+
+    pub fn set_tab_group_color(
+        &mut self,
+        id: u64,
+        color: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TabGroupView, String> {
+        self.gate("set_tab_group_color", confirmed, now)?;
+        let Some(color) = GroupColor::from_name(color) else {
+            self.log(
+                now,
+                "set_tab_group_color",
+                "refused: unknown color".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!("unknown group color: {color}"));
+        };
+        if self.session.set_group_color(id, color) {
+            self.log(
+                now,
+                "set_tab_group_color",
+                format!("group {id} color {}", color.name()),
+                true,
+                "set another color to undo",
+            );
+            Ok(self.group_view(id).expect("recolored group exists"))
+        } else {
+            self.log(
+                now,
+                "set_tab_group_color",
+                format!("no group {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no tab group {id}"))
+        }
+    }
+
+    pub fn toggle_tab_group_collapsed(
+        &mut self,
+        id: u64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TabGroupView, String> {
+        self.gate("toggle_tab_group_collapsed", confirmed, now)?;
+        match self.session.toggle_group_collapsed(id) {
+            Some(collapsed) => {
+                self.log(
+                    now,
+                    "toggle_tab_group_collapsed",
+                    format!("group {id} collapsed={collapsed}"),
+                    true,
+                    "toggle again to undo",
+                );
+                Ok(self.group_view(id).expect("toggled group exists"))
+            }
+            None => {
+                self.log(
+                    now,
+                    "toggle_tab_group_collapsed",
+                    format!("no group {id}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no tab group {id}"))
+            }
+        }
+    }
+
+    pub fn add_tab_to_group(
+        &mut self,
+        index: usize,
+        group_id: u64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TabGroupView, String> {
+        self.gate("add_tab_to_group", confirmed, now)?;
+        if self.session.add_tab_to_group(index, group_id) {
+            self.log(
+                now,
+                "add_tab_to_group",
+                format!("tab {index} added to group {group_id}"),
+                true,
+                "remove_tab_from_group to undo",
+            );
+            Ok(self.group_view(group_id).expect("group exists"))
+        } else {
+            self.log(
+                now,
+                "add_tab_to_group",
+                format!("refused: tab {index} pinned/missing or no group {group_id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!(
+                "cannot add tab {index} to group {group_id} (pinned/missing tab or group)"
+            ))
+        }
+    }
+
+    pub fn remove_tab_from_group(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TabView, String> {
+        self.gate("remove_tab_from_group", confirmed, now)?;
+        match self.session.remove_tab_from_group(index) {
+            Some(left) => {
+                self.log(
+                    now,
+                    "remove_tab_from_group",
+                    format!("tab {index} left group {left}"),
+                    true,
+                    "add_tab_to_group to undo",
+                );
+                Ok(self.tab_view(index))
+            }
+            None => {
+                self.log(
+                    now,
+                    "remove_tab_from_group",
+                    format!("tab {index} is not grouped"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("tab {index} is not in a group"))
+            }
+        }
+    }
+
+    pub fn ungroup_tabs(&mut self, id: u64, confirmed: bool, now: i64) -> Result<usize, String> {
+        self.gate("ungroup_tabs", confirmed, now)?;
+        let freed = self.session.ungroup(id);
+        if freed > 0 {
+            self.log(
+                now,
+                "ungroup_tabs",
+                format!("group {id} dissolved, {freed} tab(s) kept open"),
+                true,
+                "create_tab_group to undo",
+            );
+            Ok(freed)
+        } else {
+            self.log(
+                now,
+                "ungroup_tabs",
+                format!("no group {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no tab group {id}"))
+        }
+    }
+
+    pub fn group_tabs_by_site(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<TabGroupView>, String> {
+        self.gate("group_tabs_by_site", confirmed, now)?;
+        let created = self.session.group_tabs_by_site();
+        self.log(
+            now,
+            "group_tabs_by_site",
+            format!("{created} group(s) created by host"),
+            true,
+            "ungroup_tabs to undo each",
+        );
+        self.list_tab_groups()
+    }
+
+    /// Closing a whole group is destructive: confirmation is
+    /// always required, like erasure.
+    pub fn close_tab_group(&mut self, id: u64, confirmed: bool, now: i64) -> Result<usize, String> {
+        self.gate_destructive("close_tab_group", confirmed, now)?;
+        let closed = self.session.close_group(id);
+        if closed > 0 {
+            self.log(
+                now,
+                "close_tab_group",
+                format!("group {id} closed, {closed} tab(s) restorable"),
+                true,
+                "restore_closed_tab to undo (one tab at a time)",
+            );
+            Ok(closed)
+        } else {
+            self.log(
+                now,
+                "close_tab_group",
+                format!("no group {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no tab group {id}"))
         }
     }
 
@@ -2118,5 +2525,124 @@ mod tests {
             let action = api.actions().into_iter().find(|a| a.name == verb).unwrap();
             assert!(action.requires_confirmation, "{verb}");
         }
+    }
+
+    #[test]
+    fn leap8_tab_group_verbs_gating_audit_and_views() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_history: false,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = demo_api(perms);
+        let now = 1_700_000_200;
+        api.open_tab("example.org", true, now).unwrap();
+        api.open_tab("rust-lang.org", true, now).unwrap();
+        // Confirmation gate + unknown color refusal.
+        assert!(api
+            .create_tab_group(&[0, 1], "Work", None, false, now)
+            .is_err());
+        assert!(api
+            .create_tab_group(&[0, 1], "Work", Some("orange"), true, now)
+            .is_err());
+        let group = api
+            .create_tab_group(&[0, 1], "Secret project", Some("purple"), true, now)
+            .unwrap();
+        assert_eq!(group.color, "purple");
+        assert_eq!(group.member_indices.len(), 2);
+        // TabView carries membership; health counts groups.
+        let tabs = api.list_tabs().unwrap();
+        assert_eq!(tabs[0].group_id, Some(group.id));
+        assert_eq!(tabs[0].group_name.as_deref(), Some("Secret project"));
+        let health = api.health().unwrap();
+        assert_eq!(health.tab_groups, 1);
+        assert_eq!(health.grouped_tabs, 2);
+        assert_eq!(api.list_tab_groups().unwrap().len(), 1);
+        // Audit never carries the group name.
+        assert!(api.audit().iter().all(|e| !e.detail.contains("Secret")));
+        // Rename/recolor/collapse/add/remove.
+        assert_eq!(
+            api.rename_tab_group(group.id, "Renamed", true, now)
+                .unwrap()
+                .name,
+            "Renamed"
+        );
+        assert_eq!(
+            api.set_tab_group_color(group.id, "cyan", true, now)
+                .unwrap()
+                .color,
+            "cyan"
+        );
+        assert!(api
+            .set_tab_group_color(group.id, "plaid", true, now)
+            .is_err());
+        assert!(
+            api.toggle_tab_group_collapsed(group.id, true, now)
+                .unwrap()
+                .collapsed
+        );
+        let third = api.list_tabs().unwrap().len() - 1;
+        assert_eq!(
+            api.add_tab_to_group(third, group.id, true, now)
+                .unwrap()
+                .member_indices
+                .len(),
+            3
+        );
+        assert!(api
+            .remove_tab_from_group(third, true, now)
+            .unwrap()
+            .group_id
+            .is_none());
+        assert!(api.remove_tab_from_group(third, true, now).is_err());
+        assert!(api.rename_tab_group(9999, "x", true, now).is_err());
+        // Actions advertise the verbs with honest gating.
+        let actions = api.actions();
+        for name in [
+            "list_tab_groups",
+            "create_tab_group",
+            "close_tab_group",
+            "group_tabs_by_site",
+        ] {
+            assert!(actions.iter().any(|a| a.name == name), "{name}");
+        }
+        let close = actions
+            .iter()
+            .find(|a| a.name == "close_tab_group")
+            .unwrap();
+        assert!(close.requires_confirmation);
+        // Ungroup keeps tabs; close_group needs confirmation.
+        assert_eq!(api.ungroup_tabs(group.id, true, now).unwrap(), 2);
+        assert!(api.list_tab_groups().unwrap().is_empty());
+        let g2 = api.create_tab_group(&[0], "Temp", None, true, now).unwrap();
+        assert!(api.close_tab_group(g2.id, false, now).is_err());
+        assert_eq!(api.close_tab_group(g2.id, true, now).unwrap(), 1);
+    }
+
+    #[test]
+    fn leap8_group_by_site_verb_and_read_gate() {
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_history: false,
+            can_control: true,
+            require_confirmation: false,
+        });
+        let now = 1_700_000_200;
+        api.open_tab("example.com/a", true, now).unwrap();
+        api.open_tab("example.com/b", true, now).unwrap();
+        let groups = api.group_tabs_by_site(true, now).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "example.com");
+        assert_eq!(groups[0].member_indices.len(), 2);
+        // Read-only grant cannot create, and list is read-gated.
+        let mut ro = demo_api(AgentPermissions::default());
+        assert!(ro.create_tab_group(&[0], "x", None, true, now).is_err());
+        assert!(ro.list_tab_groups().is_ok());
+        let blind = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(blind.list_tab_groups().is_err());
     }
 }
