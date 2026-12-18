@@ -245,6 +245,9 @@ impl SearchCorpus {
 
 /// Registry settings rows for every category (pure model rows;
 /// core rows need a host snapshot and are the host's to add).
+/// Dispatched ext rows here intentionally show model defaults:
+/// this corpus is labels/links only, no host data. Hosts that
+/// display values must use `category_rows_with_snapshot`.
 pub fn builtin_settings_rows() -> Vec<(Category, Row)> {
     let mut out = Vec::new();
     for cat in Category::ALL {
