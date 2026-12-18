@@ -19,9 +19,12 @@ use crabby_compat::prefix::{
 };
 use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
+use crabby_compat::vm::VmState;
 use crabby_compat::vm::{build_vm_plan, detect_qemu, HostCaps, SeamlessVmSpec};
 use crabby_compat::vmimage::{
-    inspect_image, parse_qemu_snapshot_list, reconcile_internal_snapshots, validate_backing_chain,
+    execute_image_plan, inspect_image, parse_qemu_snapshot_list, plan_clone_image,
+    plan_resize_image, plan_snapshot_create, plan_snapshot_delete, plan_snapshot_revert,
+    reconcile_internal_snapshots, validate_backing_chain, ImagePlan, Snapshot, SnapshotKind,
     VmImageRegistry,
 };
 use std::path::PathBuf;
@@ -31,7 +34,7 @@ use std::time::Duration;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -126,6 +129,187 @@ fn print_prefix_plan(result: Result<PrefixPlan, Vec<String>>) -> ExitCode {
             for e in &errors {
                 eprintln!("refused: {e}");
             }
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `image snapshot-create|snapshot-revert|snapshot-delete|clone|resize`:
+/// build the qemu-img plan from the registry file, print it, and
+/// execute only on explicit `--execute`. The CLI has no VM-state
+/// source, so the caller must assert `--state stopped` (or
+/// `failed`); anything else is refused in-plan, because qemu-img
+/// on a live image can corrupt it. On exit 0, snapshot-create /
+/// snapshot-delete also update the registry file.
+fn image_op(args: &[String], roots: &ProbeRoots) -> ExitCode {
+    let op = args[1].as_str();
+    let mut positional: Vec<&str> = Vec::new();
+    let mut execute_flag = false;
+    let mut state = VmState::Starting;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--execute" => execute_flag = true,
+            "--state" => {
+                let Some(value) = args.get(i + 1) else {
+                    return usage();
+                };
+                state = match value.as_str() {
+                    "stopped" => VmState::Stopped,
+                    "failed" => VmState::Failed,
+                    "starting" => VmState::Starting,
+                    "running" => VmState::RunningWindowed,
+                    "seamless" => VmState::SeamlessReady,
+                    "stopping" => VmState::Stopping,
+                    _ => return usage(),
+                };
+                i += 1;
+            }
+            flag if flag.starts_with("--") => return usage(),
+            value => positional.push(value),
+        }
+        i += 1;
+    }
+    let (Some(reg_file), rest) = (positional.first(), &positional[1.min(positional.len())..])
+    else {
+        return usage();
+    };
+    let reg_text = match std::fs::read_to_string(reg_file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("cannot read registry {reg_file}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let (mut registry, skipped) = VmImageRegistry::parse(&reg_text);
+    if skipped > 0 {
+        println!("warning: {skipped} registry line(s) skipped as invalid");
+    }
+    let tools = probe_tools(&roots.path_dirs);
+    let Some(qemu_img) = tools.qemu_img.path.as_ref() else {
+        eprintln!("{}", tools.qemu_img.describe());
+        return ExitCode::from(1);
+    };
+    let qemu_img = qemu_img.to_string_lossy().into_owned();
+    // Registry write-back action, applied only after exit 0.
+    enum WriteBack {
+        None,
+        AddSnapshot(Snapshot),
+        RemoveSnapshot(String),
+    }
+    let mut write_back = WriteBack::None;
+    let plan: Result<ImagePlan, Vec<String>> = match (op, rest) {
+        ("snapshot-create", [image_id, name]) => {
+            let Some(image) = registry.image(image_id).cloned() else {
+                eprintln!("image {image_id:?} is not registered");
+                return ExitCode::from(1);
+            };
+            let snap = Snapshot {
+                id: format!("qemu-{image_id}-{name}"),
+                image_id: image_id.to_string(),
+                name: name.to_string(),
+                parent: None,
+                kind: SnapshotKind::Internal,
+                overlay_path: None,
+                created_unix: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+                description: "created via crabby-compat image snapshot-create".into(),
+            };
+            let plan = plan_snapshot_create(&image, &snap, state, &qemu_img);
+            if plan.is_ok() {
+                write_back = WriteBack::AddSnapshot(snap);
+            }
+            plan
+        }
+        ("snapshot-revert", [snapshot_id]) => {
+            plan_snapshot_revert(&registry, snapshot_id, state, &qemu_img)
+        }
+        ("snapshot-delete", [snapshot_id]) => {
+            let plan = plan_snapshot_delete(&registry, snapshot_id, state, &qemu_img);
+            if plan.is_ok() {
+                write_back = WriteBack::RemoveSnapshot(snapshot_id.to_string());
+            }
+            plan
+        }
+        ("clone", [image_id, dest]) => {
+            let Some(image) = registry.image(image_id).cloned() else {
+                eprintln!("image {image_id:?} is not registered");
+                return ExitCode::from(1);
+            };
+            plan_clone_image(&image, &PathBuf::from(dest), state, &qemu_img)
+        }
+        ("resize", [image_id, gib]) => {
+            let Some(image) = registry.image(image_id).cloned() else {
+                eprintln!("image {image_id:?} is not registered");
+                return ExitCode::from(1);
+            };
+            let Ok(gib) = gib.parse::<u32>() else {
+                return usage();
+            };
+            plan_resize_image(&image, gib, state, &qemu_img)
+        }
+        _ => return usage(),
+    };
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(errors) => {
+            for e in &errors {
+                eprintln!("refused: {e}");
+            }
+            if state != VmState::Stopped && state != VmState::Failed {
+                eprintln!("hint: assert the VM is stopped with --state stopped");
+            }
+            return ExitCode::from(1);
+        }
+    };
+    for step in &plan.steps {
+        println!("step: {step}");
+    }
+    for w in &plan.warnings {
+        println!("warning: {w}");
+    }
+    let mode = if execute_flag {
+        ExecMode::Execute
+    } else {
+        ExecMode::DryRun
+    };
+    match execute_image_plan(&plan, mode) {
+        Ok(outcome) => {
+            print_outcome(&outcome);
+            let code = outcome_exit_code(&outcome);
+            if execute_flag && code == ExitCode::SUCCESS {
+                let changed = match write_back {
+                    WriteBack::None => false,
+                    WriteBack::AddSnapshot(snap) => match registry.add_snapshot(snap) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!("warning: snapshot created but registry not updated: {e}");
+                            false
+                        }
+                    },
+                    WriteBack::RemoveSnapshot(id) => match registry.remove_snapshot(&id) {
+                        Ok(_) => true,
+                        Err(e) => {
+                            eprintln!("warning: snapshot deleted but registry not updated: {e}");
+                            false
+                        }
+                    },
+                };
+                if changed {
+                    match std::fs::write(reg_file, registry.to_text()) {
+                        Ok(()) => println!("registry updated: {reg_file}"),
+                        Err(e) => eprintln!("warning: cannot write registry: {e}"),
+                    }
+                }
+            } else if !execute_flag {
+                println!("dry run: nothing executed (pass --execute to run qemu-img)");
+            }
+            code
+        }
+        Err(e) => {
+            eprintln!("{e}");
             ExitCode::from(1)
         }
     }
@@ -776,6 +960,16 @@ fn main() -> ExitCode {
                     ExitCode::from(1)
                 }
             }
+        }
+        Some("image")
+            if matches!(
+                args.get(1).map(String::as_str),
+                Some(
+                    "snapshot-create" | "snapshot-revert" | "snapshot-delete" | "clone" | "resize"
+                )
+            ) =>
+        {
+            image_op(&args, &roots)
         }
         Some("image") => {
             if args.get(1).map(String::as_str) != Some("inspect") {
