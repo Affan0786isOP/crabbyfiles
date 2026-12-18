@@ -263,6 +263,82 @@ impl SelectionTransform {
     }
 }
 
+/// Normalize a levels black/white pair: both clamp to
+/// 0..=1 and white stays at least one 8-bit step above
+/// black, so the stretch never divides by ~zero. Shared by
+/// `Canvas::adjust_levels` and the adjustment layer so the
+/// destructive and non-destructive paths agree exactly.
+/// Callers refuse non-finite input before this.
+pub(crate) fn sanitize_levels(black: f32, white: f32) -> (f32, f32) {
+    let black = black.clamp(0.0, 254.0 / 255.0);
+    let white = white.clamp(black + 1.0 / 255.0, 1.0);
+    (black, white)
+}
+
+/// Gamma clamp shared by canvas/adjustment paths.
+pub(crate) fn sanitize_gamma(gamma: f32) -> f32 {
+    gamma.clamp(0.1, 10.0)
+}
+
+/// Posterize level-count clamp shared by canvas/adjustment.
+pub(crate) fn sanitize_posterize_levels(levels: u32) -> u32 {
+    levels.clamp(2, 255)
+}
+
+/// Tone histogram of a canvas: per-channel and Rec.709 luma
+/// bin counts over pixels with alpha > 0. `counted` is the
+/// number of such pixels (each bin array sums to it);
+/// `transparent` counts the fully transparent remainder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Histogram {
+    pub red: [u32; 256],
+    pub green: [u32; 256],
+    pub blue: [u32; 256],
+    pub luma: [u32; 256],
+    pub counted: u64,
+    pub transparent: u64,
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self {
+            red: [0; 256],
+            green: [0; 256],
+            blue: [0; 256],
+            luma: [0; 256],
+            counted: 0,
+            transparent: 0,
+        }
+    }
+}
+
+impl Histogram {
+    /// Lowest/highest luma bin with any counted pixel, or
+    /// `None` when nothing was counted.
+    pub fn luma_range(&self) -> Option<(u8, u8)> {
+        if self.counted == 0 {
+            return None;
+        }
+        let lo = self.luma.iter().position(|&c| c > 0)? as u8;
+        let hi = 255 - self.luma.iter().rev().position(|&c| c > 0)? as u8;
+        Some((lo, hi))
+    }
+
+    /// Mean luma of counted pixels (0.0 when none).
+    pub fn mean_luma(&self) -> f32 {
+        if self.counted == 0 {
+            return 0.0;
+        }
+        let sum: u64 = self
+            .luma
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| i as u64 * c as u64)
+            .sum();
+        sum as f32 / self.counted as f32
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Canvas {
     pub width: u32,
@@ -1526,6 +1602,293 @@ impl Canvas {
             }
         }
     }
+    /// Levels stretch: input `black`..=`white` (0..=1) maps to
+    /// 0..=1 per channel, alpha preserved. Parameters are
+    /// normalized by [`sanitize_levels`] (the same rule the
+    /// adjustment layer uses, so both paths agree exactly);
+    /// non-finite parameters are refused outright.
+    pub fn adjust_levels(&mut self, black: f32, white: f32) {
+        if !black.is_finite() || !white.is_finite() {
+            return;
+        }
+        let (black, white) = sanitize_levels(black, white);
+        for px in &mut self.pixels {
+            let mut out = *px & 0xff00_0000;
+            for shift in [16u32, 8, 0] {
+                let v = ((*px >> shift) & 0xff) as f32 / 255.0;
+                let v = ((v - black) / (white - black)).clamp(0.0, 1.0);
+                out |= ((v * 255.0).round() as u32) << shift;
+            }
+            *px = out;
+        }
+    }
+
+    /// Gamma correction: `v^(1/gamma)` per channel, alpha
+    /// preserved. Gamma above 1 brightens midtones, below 1
+    /// darkens them; clamped to 0.1..=10, non-finite refused.
+    pub fn adjust_gamma(&mut self, gamma: f32) {
+        if !gamma.is_finite() {
+            return;
+        }
+        let inv = 1.0 / sanitize_gamma(gamma);
+        for px in &mut self.pixels {
+            let mut out = *px & 0xff00_0000;
+            for shift in [16u32, 8, 0] {
+                let v = ((*px >> shift) & 0xff) as f32 / 255.0;
+                out |= ((v.powf(inv) * 255.0).round() as u32) << shift;
+            }
+            *px = out;
+        }
+    }
+
+    /// Posterize: quantize each channel to `levels` evenly
+    /// spaced values (2..=255; 2 is a per-channel threshold at
+    /// mid-grey, 255 is nearly identity). Alpha preserved.
+    pub fn posterize(&mut self, levels: u32) {
+        let levels = sanitize_posterize_levels(levels);
+        let step = 255.0 / (levels - 1) as f32;
+        for px in &mut self.pixels {
+            let mut out = *px & 0xff00_0000;
+            for shift in [16u32, 8, 0] {
+                let v = ((*px >> shift) & 0xff) as f32;
+                out |= (((v / step).round() * step).round() as u32) << shift;
+            }
+            *px = out;
+        }
+    }
+
+    /// Threshold: Rec.709 luma at or above `level` (0..=255)
+    /// becomes white, below becomes black; alpha preserved.
+    pub fn threshold(&mut self, level: u32) {
+        let level = level.min(255) as f32;
+        for px in &mut self.pixels {
+            let (r, g, b) = (
+                ((*px >> 16) & 0xff) as f32,
+                ((*px >> 8) & 0xff) as f32,
+                (*px & 0xff) as f32,
+            );
+            let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).round();
+            let v = if lum >= level { 255u32 } else { 0 };
+            *px = (*px & 0xff00_0000) | (v << 16) | (v << 8) | v;
+        }
+    }
+
+    /// Per-channel and luma histograms over pixels with
+    /// alpha > 0 (fully transparent pixels are counted
+    /// separately, never by their stored RGB, which is
+    /// meaningless). Partial-alpha pixels count once at their
+    /// stored colour — this is a tone readout, not a
+    /// premultiplied composite statistic.
+    pub fn histogram(&self) -> Histogram {
+        let mut hist = Histogram::default();
+        for &px in &self.pixels {
+            if px >> 24 == 0 {
+                hist.transparent += 1;
+                continue;
+            }
+            let (r, g, b) = (
+                ((px >> 16) & 0xff) as usize,
+                ((px >> 8) & 0xff) as usize,
+                (px & 0xff) as usize,
+            );
+            hist.red[r] += 1;
+            hist.green[g] += 1;
+            hist.blue[b] += 1;
+            let lum = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32).round() as usize;
+            hist.luma[lum.min(255)] += 1;
+            hist.counted += 1;
+        }
+        hist
+    }
+
+    /// Auto levels: stretch the luma range actually present
+    /// (clipping `clip_fraction` of counted pixels from each
+    /// tail, 0..=0.25) to full range, applying the same
+    /// stretch to every channel so hue shifts stay small.
+    /// Returns the `(black, white)` luma points used, or
+    /// `None` — changing nothing — when there is nothing to
+    /// stretch (no visible pixels, a flat image, or a
+    /// non-finite clip). An already-full-range image returns
+    /// `Some((0, 255))` and is left pixel-identical.
+    pub fn auto_levels(&mut self, clip_fraction: f32) -> Option<(u8, u8)> {
+        if !clip_fraction.is_finite() {
+            return None;
+        }
+        let clip = clip_fraction.clamp(0.0, 0.25);
+        let hist = self.histogram();
+        if hist.counted == 0 {
+            return None;
+        }
+        let tail = (hist.counted as f64 * clip as f64).floor() as u64;
+        let mut acc = 0u64;
+        let mut lo = 0usize;
+        while lo < 255 && acc + hist.luma[lo] as u64 <= tail {
+            acc += hist.luma[lo] as u64;
+            lo += 1;
+        }
+        let mut acc = 0u64;
+        let mut hi = 255usize;
+        while hi > 0 && acc + hist.luma[hi] as u64 <= tail {
+            acc += hist.luma[hi] as u64;
+            hi -= 1;
+        }
+        if hi <= lo {
+            return None;
+        }
+        self.adjust_levels(lo as f32 / 255.0, hi as f32 / 255.0);
+        Some((lo as u8, hi as u8))
+    }
+
+    /// Emboss: 3x3 directional relief kernel over luma,
+    /// centred on mid-grey. Computed on premultiplied luma
+    /// normalized by the centre alpha (like `sharpen`), so
+    /// stored RGB in transparent pixels cannot emboss opaque
+    /// neighbours; alpha is preserved and fully transparent
+    /// pixels stay transparent black. Destructive-only: it is
+    /// a neighbourhood effect with no adjustment-layer form.
+    pub fn emboss(&mut self) {
+        self.luma_kernel([[-2, -1, 0], [-1, 0, 1], [0, 1, 2]], 128.0);
+    }
+
+    /// Edge detect: Sobel gradient magnitude over luma as a
+    /// grayscale image (flat areas go black, edges brighten).
+    /// Same premultiplied/alpha rules as [`Canvas::emboss`];
+    /// destructive-only.
+    pub fn edge_detect(&mut self) {
+        let (w, h) = (self.width as i32, self.height as i32);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let src = self.pixels.clone();
+        let premul_luma = |x: i32, y: i32| -> i32 {
+            let px = src[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+            let a = (px >> 24) & 0xff;
+            let lum = 0.2126 * ((px >> 16) & 0xff) as f32
+                + 0.7152 * ((px >> 8) & 0xff) as f32
+                + 0.0722 * (px & 0xff) as f32;
+            (lum * a as f32).round() as i32
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let c = src[(y * w + x) as usize];
+                let a = (c >> 24) & 0xff;
+                if a == 0 {
+                    self.pixels[(y * w + x) as usize] = 0;
+                    continue;
+                }
+                let gx = -premul_luma(x - 1, y - 1)
+                    - 2 * premul_luma(x - 1, y)
+                    - premul_luma(x - 1, y + 1)
+                    + premul_luma(x + 1, y - 1)
+                    + 2 * premul_luma(x + 1, y)
+                    + premul_luma(x + 1, y + 1);
+                let gy = -premul_luma(x - 1, y - 1)
+                    - 2 * premul_luma(x, y - 1)
+                    - premul_luma(x + 1, y - 1)
+                    + premul_luma(x - 1, y + 1)
+                    + 2 * premul_luma(x, y + 1)
+                    + premul_luma(x + 1, y + 1);
+                // Unpremultiply by centre alpha; Sobel sums
+                // reach 4*255 at a hard edge, so /4 keeps a
+                // full black-to-white step at 255.
+                let mag = ((gx as f32).hypot(gy as f32) / (4.0 * a as f32)).clamp(0.0, 255.0);
+                let v = mag.round() as u32;
+                self.pixels[(y * w + x) as usize] = (c & 0xff00_0000) | (v << 16) | (v << 8) | v;
+            }
+        }
+    }
+
+    /// Shared 3x3 luma convolution for `emboss`: output is
+    /// `bias + kernel . premultiplied-luma / centre-alpha` as
+    /// grayscale, alpha preserved, transparent stays black.
+    fn luma_kernel(&mut self, kernel: [[i32; 3]; 3], bias: f32) {
+        let (w, h) = (self.width as i32, self.height as i32);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let src = self.pixels.clone();
+        let premul_luma = |x: i32, y: i32| -> i32 {
+            let px = src[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+            let a = (px >> 24) & 0xff;
+            let lum = 0.2126 * ((px >> 16) & 0xff) as f32
+                + 0.7152 * ((px >> 8) & 0xff) as f32
+                + 0.0722 * (px & 0xff) as f32;
+            (lum * a as f32).round() as i32
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let c = src[(y * w + x) as usize];
+                let a = (c >> 24) & 0xff;
+                if a == 0 {
+                    self.pixels[(y * w + x) as usize] = 0;
+                    continue;
+                }
+                let mut sum = 0i32;
+                for (dy, row) in kernel.iter().enumerate() {
+                    for (dx, &k) in row.iter().enumerate() {
+                        if k != 0 {
+                            sum += k * premul_luma(x + dx as i32 - 1, y + dy as i32 - 1);
+                        }
+                    }
+                }
+                let v = (bias + sum as f32 / a as f32).clamp(0.0, 255.0).round() as u32;
+                self.pixels[(y * w + x) as usize] = (c & 0xff00_0000) | (v << 16) | (v << 8) | v;
+            }
+        }
+    }
+
+    /// Pixelate: replace each `block`x`block` tile (clamped
+    /// to 2..=256; edge tiles are smaller) with its
+    /// premultiplied average colour, like `blur`'s averaging,
+    /// so transparent pixels' stored RGB cannot tint a tile.
+    /// A fully transparent tile stays transparent black.
+    /// Destructive-only neighbourhood effect.
+    pub fn pixelate(&mut self, block: u32) {
+        let block = block.clamp(2, 256);
+        let (w, h) = (self.width, self.height);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let src = self.pixels.clone();
+        let mut ty = 0;
+        while ty < h {
+            let y1 = (ty + block).min(h);
+            let mut tx = 0;
+            while tx < w {
+                let x1 = (tx + block).min(w);
+                // [sum a, sum r*a, sum g*a, sum b*a, count]
+                let mut sums = [0u64; 5];
+                for y in ty..y1 {
+                    for x in tx..x1 {
+                        let px = src[(y * w + x) as usize];
+                        let a = ((px >> 24) & 0xff) as u64;
+                        sums[0] += a;
+                        for (i, shift) in [16u32, 8, 0].iter().enumerate() {
+                            sums[i + 1] += ((px >> shift) & 0xff) as u64 * a;
+                        }
+                        sums[4] += 1;
+                    }
+                }
+                let fill = if sums[0] == 0 {
+                    0
+                } else {
+                    let a = ((sums[0] + sums[4] / 2) / sums[4]).min(255);
+                    let chan = |v: u64| ((v + sums[0] / 2) / sums[0]).min(255);
+                    ((a as u32) << 24)
+                        | ((chan(sums[1]) as u32) << 16)
+                        | ((chan(sums[2]) as u32) << 8)
+                        | (chan(sums[3]) as u32)
+                };
+                for y in ty..y1 {
+                    for x in tx..x1 {
+                        self.pixels[(y * w + x) as usize] = fill;
+                    }
+                }
+                tx = x1;
+            }
+            ty = y1;
+        }
+    }
 }
 
 /// Bounded undo/redo over whole-canvas snapshots. The byte cap
@@ -2590,5 +2953,139 @@ mod tests {
         // Colour math sanitises NaN.
         assert_eq!(lerp_color(BLACK, WHITE, f32::NAN), BLACK);
         assert_eq!(hsv_to_argb(f32::NAN, f32::NAN, f32::NAN), BLACK);
+    }
+
+    #[test]
+    fn levels_gamma_posterize_threshold_math_and_refusals() {
+        // Levels: 0.25..0.75 stretch, ends clamp, alpha kept.
+        let mut c = Canvas::from_pixels(
+            4,
+            1,
+            vec![0xff40_4040, 0x8080_8080, 0xffc0_c0c0, 0xffff_ffff],
+        )
+        .unwrap();
+        c.adjust_levels(0.25, 0.75);
+        assert_eq!(c.pixels[0], 0xff01_0101);
+        assert_eq!(c.pixels[1], 0x8081_8181);
+        assert_eq!(c.pixels[2], 0xffff_ffff);
+        assert_eq!(c.pixels[3], 0xffff_ffff);
+        // Inverted/equal points normalize instead of dividing
+        // by zero; non-finite refuses outright.
+        let mut c = Canvas::new(1, 1, 0xff80_8080);
+        c.adjust_levels(f32::NAN, 1.0);
+        assert_eq!(c.pixels[0], 0xff80_8080);
+        c.adjust_levels(0.9, 0.1);
+        assert_eq!(c.pixels[0] & 0xff, 0, "white clamped above black");
+        // Gamma: 1.0 identity, >1 brightens midtones, <1 darkens.
+        let mut c = Canvas::new(1, 1, 0xff40_4040);
+        c.adjust_gamma(1.0);
+        assert_eq!(c.pixels[0], 0xff40_4040);
+        c.adjust_gamma(2.2);
+        assert!(c.pixels[0] & 0xff > 0x40, "gamma 2.2 brightens");
+        let mut c = Canvas::new(1, 1, 0xff40_4040);
+        c.adjust_gamma(0.5);
+        assert!(c.pixels[0] & 0xff < 0x40, "gamma 0.5 darkens");
+        c.adjust_gamma(f32::INFINITY);
+        let after = c.pixels[0];
+        c.adjust_gamma(f32::NAN);
+        assert_eq!(c.pixels[0], after);
+        // Posterize 4: channels snap to 0/85/170/255.
+        let mut c =
+            Canvas::from_pixels(3, 1, vec![0xff10_7f_c8, 0xff00_80_ff, 0x802a_2a_2a]).unwrap();
+        c.posterize(4);
+        assert_eq!(c.pixels[0], 0xff00_55_aa);
+        assert_eq!(c.pixels[1], 0xff00_aa_ff);
+        assert_eq!(c.pixels[2], 0x8000_0000);
+        // Out-of-range counts clamp (0 -> 2 levels).
+        let mut c = Canvas::new(1, 1, 0xffc8_c8_c8);
+        c.posterize(0);
+        assert_eq!(c.pixels[0], 0xffff_ffff);
+        // Threshold by luma, alpha preserved.
+        let mut c = Canvas::from_pixels(3, 1, vec![0xff00_0000, 0x80ff_ffff, 0xff80_8080]).unwrap();
+        c.threshold(128);
+        assert_eq!(c.pixels, vec![0xff00_0000, 0x80ff_ffff, 0xffff_ffff]);
+        let mut c = Canvas::new(1, 1, 0xff80_8080);
+        c.threshold(129);
+        assert_eq!(c.pixels[0], 0xff00_0000);
+    }
+
+    #[test]
+    fn histogram_counts_visible_pixels_and_auto_levels_stretches() {
+        let c = Canvas::from_pixels(
+            4,
+            1,
+            vec![0x00ff_0000, 0xff40_4040, 0xff80_8080, 0xff40_4040],
+        )
+        .unwrap();
+        let hist = c.histogram();
+        assert_eq!(hist.counted, 3);
+        assert_eq!(hist.transparent, 1);
+        assert_eq!(hist.luma[0x40], 2);
+        assert_eq!(hist.red[0x80], 1);
+        assert_eq!(hist.luma.iter().sum::<u32>(), 3);
+        assert_eq!(hist.luma_range(), Some((0x40, 0x80)));
+        assert!((hist.mean_luma() - (0x40 as f32 * 2.0 + 0x80 as f32) / 3.0).abs() < 0.01);
+        // Empty histogram is honest.
+        let hist = Canvas::new(2, 2, 0).histogram();
+        assert_eq!(hist.luma_range(), None);
+        assert_eq!(hist.mean_luma(), 0.0);
+        // Auto levels stretches the present range to full.
+        let mut c = Canvas::from_pixels(2, 1, vec![0xff40_4040, 0xff80_8080]).unwrap();
+        assert_eq!(c.auto_levels(0.0), Some((0x40, 0x80)));
+        assert_eq!(c.pixels, vec![0xff00_0000, 0xffff_ffff]);
+        // Flat / transparent / non-finite: None, no change.
+        let mut flat = Canvas::new(2, 2, 0xff40_4040);
+        assert_eq!(flat.auto_levels(0.0), None);
+        assert!(flat.pixels.iter().all(|p| *p == 0xff40_4040));
+        let mut clear = Canvas::new(2, 2, 0x00ff_0000);
+        assert_eq!(clear.auto_levels(0.0), None);
+        assert_eq!(flat.auto_levels(f32::NAN), None);
+        // Tail clip ignores a lone outlier pixel.
+        let mut pixels = vec![0xff40_4040; 50];
+        pixels.extend([0xff80_8080; 49]);
+        pixels.push(0xffff_ffff);
+        let mut c = Canvas::from_pixels(10, 10, pixels).unwrap();
+        assert_eq!(c.auto_levels(0.05), Some((0x40, 0x80)));
+    }
+
+    #[test]
+    fn emboss_edge_and_pixelate_effects_and_alpha_rules() {
+        // Flat opaque embosses to mid-grey; transparent stays 0
+        // and its stored RGB cannot leak into neighbours.
+        let mut c = Canvas::new(3, 3, 0xff80_8080);
+        c.emboss();
+        assert!(c.pixels.iter().all(|p| *p == 0xff80_8080));
+        let mut c = Canvas::from_pixels(3, 1, vec![0x00ff_0000, WHITE, WHITE]).unwrap();
+        c.emboss();
+        assert_eq!(c.pixels[0], 0);
+        let px = c.pixels[1];
+        assert_eq!((px >> 16) & 0xff, px & 0xff, "grayscale, no red bleed");
+        // Edge detect: flat is black, a hard step lights up.
+        let mut c = Canvas::new(3, 3, WHITE);
+        c.edge_detect();
+        assert!(c.pixels.iter().all(|p| *p == 0xff00_0000));
+        let mut c = Canvas::from_pixels(3, 1, vec![0xff00_0000, 0xff00_0000, 0xffff_ffff]).unwrap();
+        c.edge_detect();
+        assert_eq!(c.pixels[0], 0xff00_0000);
+        assert!(
+            c.pixels[1] & 0xff > 200,
+            "step edge bright: {:08x}",
+            c.pixels[1]
+        );
+        let mut c = Canvas::new(2, 2, 0x00ff_0000);
+        c.edge_detect();
+        assert!(c.pixels.iter().all(|p| *p == 0));
+        // Pixelate averages tiles premultiplied; edge tiles
+        // shrink; block clamps instead of panicking.
+        let mut c = Canvas::from_pixels(3, 1, vec![0xff00_0000, 0xffff_ffff, 0xff00_00ff]).unwrap();
+        c.pixelate(2);
+        assert_eq!(c.pixels[0], 0xff80_8080);
+        assert_eq!(c.pixels[1], 0xff80_8080);
+        assert_eq!(c.pixels[2], 0xff00_00ff, "partial tile is itself");
+        let mut c = Canvas::from_pixels(2, 1, vec![0x00ff_0000, WHITE]).unwrap();
+        c.pixelate(0);
+        assert_eq!(c.pixels[0], c.pixels[1]);
+        assert!(c.pixels[0] >> 24 < 255, "alpha averaged");
+        assert_eq!(c.pixels[0] & 0xff, 255, "no transparent-red tint");
     }
 }

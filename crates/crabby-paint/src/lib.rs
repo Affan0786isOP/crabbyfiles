@@ -5,8 +5,11 @@
 //! mask and fully-enclosed text objects with the pixels),
 //! destructive adjustments plus non-destructive adjustment
 //! layers (invert/grayscale/sepia/brightness-contrast/
-//! saturation/hue-shift over the composite beneath, gated by
-//! visibility/opacity/mask),
+//! saturation/hue-shift/levels/gamma/posterize/threshold
+//! over the composite beneath, gated by
+//! visibility/opacity/mask), a tone histogram with
+//! auto-levels, and destructive emboss/edge-detect/pixelate
+//! neighbourhood effects,
 //! bounded undo history, PNG/BMP export,
 //! engine-decoder image import, and a semantic agent API
 //! with permissions and audit.
@@ -36,7 +39,8 @@
 //! brush/eraser paint beneath text objects and destructive
 //! adjustments do not affect them (adjustment layers above a
 //! text layer do adjust its flattened glyphs, non-destructively),
-//! blur/sharpen are destructive-only, an adjustment layer's blend
+//! blur/sharpen/emboss/edge-detect/pixelate and
+//! histogram-driven auto-levels are destructive-only, an adjustment layer's blend
 //! mode is ignored, PNG
 //! export uses the shared suite-ui encoder (filtered,
 //! compressed), and the agent API is a library facade, not a
@@ -55,7 +59,7 @@ pub use crabby_suite_ui::png;
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasHealth, CanvasInfo};
 pub use canvas::{
     blend_over, decode_to_canvas, demo_artwork, encode_bmp, harmonies, hsv_to_argb, lerp_color,
-    rgb_to_hsv, Canvas, History, SelectionTransform, MAX_CANVAS_DIM,
+    rgb_to_hsv, Canvas, Histogram, History, SelectionTransform, MAX_CANVAS_DIM,
 };
 pub use document::{
     blend_layer_pixel, Adjustment, BlendMode, DocHistory, Document, Layer, Selection,

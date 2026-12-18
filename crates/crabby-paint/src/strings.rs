@@ -388,6 +388,10 @@ const STRINGS: &[(&str, &str, &str, &str, &str)] = &[
     ("flip_h", "Flip H", "Voltear H", "Miroir H", "Spiegeln H"),
     ("flip_v", "Flip V", "Voltear V", "Miroir V", "Spiegeln V"),
     ("rotate", "Rotate", "Girar", "Pivoter", "Drehen"),
+    ("posterize", "Poster", "Poster", "Postér.", "Poster"),
+    ("threshold", "Thresh", "Umbral", "Seuil", "Schwelle"),
+    ("auto_levels", "AutoLv", "AutoNiv", "AutoNiv", "AutoTon"),
+    ("emboss", "Emboss", "Relieve", "Relief", "Prägen"),
     // ---- image panel (resize / rename / canvas line)
     ("canvas", "Canvas", "Lienzo", "Toile", "Leinwand"),
     (

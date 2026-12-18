@@ -33,7 +33,8 @@
 //! active layer, refused rather than clipped at the
 //! canvas edge), non-destructive adjustment layers (Adjust
 //! panel "As layer" toggle: invert/gray/sepia/bright/
-//! contrast/saturate/hue as a layer over the composite
+//! contrast/saturate/hue/posterize/threshold as a layer
+//! over the composite
 //! beneath, gated by visibility/opacity/mask, retuned by
 //! clicking another kind while it is active, baked by
 //! merge-down), spray,
@@ -52,8 +53,9 @@
 //! empty, brush/eraser paint beneath text objects and
 //! destructive adjustments do not affect them (an adjustment
 //! layer above text does adjust its glyphs in the composite;
-//! merge-down bakes text into pixels), blur/sharpen are
-//! destructive-only and an adjustment layer's blend mode is
+//! merge-down bakes text into pixels), blur/sharpen/emboss
+//! and histogram auto-levels are destructive-only
+//! (edge-detect/pixelate are agent/library-only for now), and an adjustment layer's blend mode is
 //! ignored (opacity/mask gate the effect), PNG/BMP
 //! export flattens layers via the shared suite-ui encoder,
 //! mouse pressure is 1.0 (no stylus pressure from platform).
@@ -2582,7 +2584,7 @@ impl App {
             "adjust-as-layer" => {
                 self.adjust_as_layer = !self.adjust_as_layer;
                 self.status = if self.adjust_as_layer {
-                    "Adjust as layer: Invert/Gray/Sepia/Bright/Contrast/Saturate/Hue add a non-destructive adjustment layer (or retune the active one)."
+                    "Adjust as layer: Invert/Gray/Sepia/Bright/Contrast/Saturate/Hue/Poster/Thresh add a non-destructive adjustment layer (or retune the active one). Blur/Sharpen/Emboss/AutoLv are destructive-only."
                         .into()
                 } else {
                     "Adjust destructive: buttons rewrite the active layer's pixels (undoable)."
@@ -2628,6 +2630,18 @@ impl App {
                     Adjustment::HueShift { degrees: 30.0 }.apply_to_canvas(c)
                 },
             ),
+            "posterize" => self.adjust_or_layer(
+                Adjustment::Posterize { levels: 4 },
+                "Posterized to 4 levels per channel",
+                |c| c.posterize(4),
+            ),
+            "threshold" => self.adjust_or_layer(
+                Adjustment::Threshold { level: 128 },
+                "Thresholded at luma 128",
+                |c| c.threshold(128),
+            ),
+            "emboss" => self.neighbourhood_filter("Emboss", |c| c.emboss()),
+            "auto-levels" => self.auto_levels(),
             "swap-colors" => {
                 std::mem::swap(&mut self.color, &mut self.color2);
                 self.status = "Primary and secondary colours swapped.".into();
@@ -2808,7 +2822,7 @@ impl App {
         }
     }
 
-    /// Blur/sharpen are neighbourhood filters, not per-pixel
+    /// Blur/sharpen/emboss are neighbourhood filters, not per-pixel
     /// adjustments, so they have no adjustment-layer form.
     fn neighbourhood_filter(&mut self, name: &str, f: impl FnOnce(&mut Canvas)) {
         if self.adjust_as_layer {
@@ -2818,6 +2832,57 @@ impl App {
             return;
         }
         self.filter(&format!("{name} applied"), f);
+    }
+
+    /// Auto levels reads the active layer's whole histogram,
+    /// so it is destructive-only (no adjustment-layer form:
+    /// the stretch depends on the pixels beneath, which an
+    /// adjustment layer must not bake in). A flat, empty or
+    /// already-full-range layer is reported honestly and
+    /// pushes no undo step.
+    fn auto_levels(&mut self) {
+        if self.adjust_as_layer {
+            self.status =
+                "Auto levels is destructive-only (it reads the layer histogram). Turn As layer off to apply it to the active layer."
+                    .into();
+            return;
+        }
+        if self.doc.active_layer().is_adjustment() {
+            self.status =
+                "Adjustment layers have no pixels to rewrite. Use Adjust with As layer on to retune the effect."
+                    .into();
+            return;
+        }
+        match self.doc.active_canvas().histogram().luma_range() {
+            None => {
+                self.status = "Auto levels: the active layer has no visible pixels.".into();
+            }
+            Some((lo, hi)) if lo >= hi => {
+                self.status = format!(
+                    "Auto levels: the active layer is a flat luma {lo}; nothing to stretch."
+                );
+            }
+            Some((0, 255)) => {
+                self.status =
+                    "Auto levels: the active layer already spans the full luma range.".into();
+            }
+            Some(_) => {
+                self.dirty = true;
+                self.history.push(&self.doc);
+                // Clip 0: the pre-check above read the full
+                // luma range, so the stretch must use that
+                // same range (a tail clip could collapse a
+                // lone outlier and strand a phantom undo).
+                let used = self.doc.active_canvas_mut().auto_levels(0.0);
+                self.refresh();
+                self.status = match used {
+                    Some((lo, hi)) => format!(
+                        "Auto levels stretched luma {lo}..{hi} to full range on active layer (undoable)."
+                    ),
+                    None => "Auto levels: nothing to stretch.".into(),
+                };
+            }
+        }
     }
 
     fn doc_filter(&mut self, done: &str, f: impl FnOnce(&mut Document)) {
@@ -6376,7 +6441,7 @@ fn draw_palette(
 
     // Adjustments (active layer, or adjustment layers with
     // the As layer toggle) + whole-document transforms.
-    if cy + 112.0 < y + h {
+    if cy + 128.0 < y + h {
         chrome::heading(
             text,
             p,
@@ -6432,7 +6497,7 @@ fn draw_palette(
         );
         cy += 24.0;
         // Sepia is the same word in all four locales.
-        let actions: [(&str, &str); 12] = [
+        let actions: [(&str, &str); 16] = [
             (tr("invert"), "invert"),
             (tr("gray"), "gray"),
             ("Sepia", "sepia"),
@@ -6445,6 +6510,10 @@ fn draw_palette(
             (tr("flip_v"), "flip-v"),
             (tr("rotate"), "rotate"),
             (tr("sel_clear"), "clear"),
+            (tr("posterize"), "posterize"),
+            (tr("threshold"), "threshold"),
+            (tr("auto_levels"), "auto-levels"),
+            (tr("emboss"), "emboss"),
         ];
         for (i, (label, id)) in actions.iter().enumerate() {
             let col = i % 4;
@@ -6452,9 +6521,9 @@ fn draw_palette(
             let cell_w = (w - 32.0 - 18.0) / 4.0;
             let r = Rect::new(
                 x + 16.0 + col as f32 * (cell_w + 6.0),
-                cy + row as f32 * 31.0,
+                cy + row as f32 * 27.0,
                 cell_w,
-                29.0,
+                25.0,
             );
             small_button(text, p, r, label, Btn::Ghost, pal, r.contains(app.hover));
             app.hits.push_semantic(
@@ -9261,5 +9330,47 @@ mod gui_wiring_tests {
         // Directory refused.
         assert!(read_open_file(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tone_effects_panel_flow_and_refusals() {
+        let mut app = App::new(ThemeKind::Light, true);
+        // Posterize/Threshold honour As layer like the older
+        // adjustments; Emboss/AutoLv refuse in that mode.
+        app.activate("adjust-as-layer");
+        let layers_before = app.doc.layers.len();
+        app.activate("posterize");
+        assert_eq!(app.doc.layers.len(), layers_before + 1);
+        assert_eq!(app.doc.active_layer().name, "Posterize adjustment");
+        app.activate("threshold");
+        assert_eq!(app.doc.layers.len(), layers_before + 1);
+        assert_eq!(app.doc.active_layer().name, "Threshold adjustment");
+        app.activate("emboss");
+        assert!(app.status.contains("destructive-only"), "{}", app.status);
+        app.activate("auto-levels");
+        assert!(app.status.contains("destructive-only"), "{}", app.status);
+        assert_eq!(app.doc.layers.len(), layers_before + 1);
+        // Destructive mode on a pixel layer: emboss and
+        // posterize rewrite pixels, auto-levels reports the
+        // stretch (or honestly declines a flat/full layer).
+        app.activate("adjust-as-layer");
+        app.doc.active = 0;
+        let before = app.doc.active_canvas().pixels.clone();
+        app.activate("posterize");
+        assert!(app.status.contains("Posterized"), "{}", app.status);
+        assert_ne!(app.doc.active_canvas().pixels, before);
+        app.activate("emboss");
+        assert!(app.status.contains("Emboss applied"), "{}", app.status);
+        // Flat layer: auto-levels declines, no undo step.
+        app.doc.active_canvas_mut().clear(0xff40_4040);
+        let undo_before = app.history.undo_depth();
+        app.activate("auto-levels");
+        assert!(app.status.contains("flat"), "{}", app.status);
+        assert_eq!(app.history.undo_depth(), undo_before);
+        // Narrow-range layer stretches and says the range.
+        app.doc.active_canvas_mut().clear(0xff40_4040);
+        app.doc.active_canvas_mut().set(0, 0, 0xff80_8080);
+        app.activate("auto-levels");
+        assert!(app.status.contains("64..128"), "{}", app.status);
     }
 }
