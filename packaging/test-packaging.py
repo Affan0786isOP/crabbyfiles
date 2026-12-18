@@ -944,6 +944,27 @@ def test_portable_zips(rows, tmp):
                 ".github/scripts/windows-smoke.ps1"):
         check("[CmdletBinding()]" in (ROOT / rel).read_text(),
               f"{rel} is [CmdletBinding()] (unknown params error)")
+    # windows-smoke.ps1: params validated before any mkdir, temp
+    # base picked before Join-Path (the old RUNNER_TEMP->TEMP
+    # fallback was dead code: Join-Path throws on the unset var
+    # first), and the PE subsystem assert is a bounded header read
+    # with MZ/PE signature checks, not a whole-file read that
+    # throws on truncation or passes on a random file.
+    smoke = (ROOT / ".github/scripts/windows-smoke.ps1").read_text()
+    for needle in ("must not be empty", "-Exe not found",
+                   "neither RUNNER_TEMP nor TEMP is set",
+                   "Join-Path $tempBase", "$head[0] -eq 0x4D",
+                   "$head[$eLfanew] -eq 0x50",
+                   "($eLfanew + 24 + 70) -le $read"):
+        check(needle in smoke, f"windows-smoke.ps1 contains {needle!r}")
+    check("ReadAllBytes" not in smoke,
+          "windows-smoke.ps1 does not read the whole exe")
+    check(smoke.index("must not be empty")
+          < smoke.index("New-Item -ItemType Directory -Force $OutDir"),
+          "windows-smoke.ps1 validates params before mkdir")
+    check(smoke.index("$tempBase = $env:RUNNER_TEMP")
+          < smoke.index("Join-Path $tempBase"),
+          "windows-smoke.ps1 picks temp base before Join-Path")
 
 
 def test_workflow_wiring():

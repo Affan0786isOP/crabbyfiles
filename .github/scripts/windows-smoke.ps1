@@ -9,6 +9,12 @@ param(
   [string]$OutDir = "smoke-out"
 )
 $ErrorActionPreference = "Stop"
+# Validate before creating anything: empty/whitespace -Exe or -OutDir
+# used to fail obscurely inside New-Item/Resolve-Path after side effects.
+foreach ($pair in @(@("-Exe", $Exe), @("-OutDir", $OutDir))) {
+  if ([string]::IsNullOrWhiteSpace($pair[1])) { throw "$($pair[0]) must not be empty" }
+}
+if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "-Exe not found: $Exe" }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $log = Join-Path $OutDir "windows-smoke.log"
 function Log($m) { $line = "[{0}] {1}" -f (Get-Date -Format "HH:mm:ss"), $m; Write-Host $line; Add-Content $log $line }
@@ -18,14 +24,34 @@ function Check($name, $ok, $detail) {
 }
 
 # --- PE subsystem (2 = GUI, 3 = console) ---
-$bytes = [IO.File]::ReadAllBytes((Resolve-Path $Exe))
-$eLfanew = [BitConverter]::ToInt32($bytes, 0x3c)
-$subsystem = [BitConverter]::ToUInt16($bytes, $eLfanew + 24 + 68)
-Check "gui-subsystem" ($subsystem -eq 2) "subsystem=$subsystem (2=GUI)"
+# Bounded header read with signature/bounds checks: the old whole-file
+# read threw on truncated files and could read a "subsystem" out of any
+# random file that happened to have the right bytes at the offset.
+$subsystem = $null
+$fs = [IO.File]::OpenRead((Resolve-Path $Exe))
+try {
+  $head = New-Object byte[] 4096
+  $read = $fs.Read($head, 0, $head.Length)
+  if ($read -ge 0x40 -and $head[0] -eq 0x4D -and $head[1] -eq 0x5A) {
+    $eLfanew = [BitConverter]::ToInt32($head, 0x3c)
+    # PE signature (4) + COFF header (20) + optional header up to the
+    # subsystem field at +68 must all lie inside what was read.
+    if ($eLfanew -ge 0x40 -and ($eLfanew + 24 + 70) -le $read -and
+        $head[$eLfanew] -eq 0x50 -and $head[$eLfanew + 1] -eq 0x45 -and
+        $head[$eLfanew + 2] -eq 0 -and $head[$eLfanew + 3] -eq 0) {
+      $subsystem = [BitConverter]::ToUInt16($head, $eLfanew + 24 + 68)
+    }
+  }
+} finally { $fs.Dispose() }
+Check "gui-subsystem" ($subsystem -eq 2) "subsystem=$subsystem (2=GUI, blank=not a PE)"
 
 # --- Isolated profile + fixture folders (folders only: any row click is safe) ---
-$root = Join-Path $env:RUNNER_TEMP "crabby-smoke"
-if (-not $env:RUNNER_TEMP) { $root = Join-Path $env:TEMP "crabby-smoke" }
+# Pick the temp base first: Join-Path $env:RUNNER_TEMP throws when the
+# variable is unset, so the old fallback line below it never ran.
+$tempBase = $env:RUNNER_TEMP
+if ([string]::IsNullOrWhiteSpace($tempBase)) { $tempBase = $env:TEMP }
+if ([string]::IsNullOrWhiteSpace($tempBase)) { throw "neither RUNNER_TEMP nor TEMP is set" }
+$root = Join-Path $tempBase "crabby-smoke"
 $fixture = Join-Path $root "Fixture"
 New-Item -ItemType Directory -Force (Join-Path $fixture "AlphaFolder") | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $fixture "BetaFolder") | Out-Null
