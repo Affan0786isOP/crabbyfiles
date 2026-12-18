@@ -81,16 +81,43 @@ REQUIRED = [
 ]
 
 
-def read(root, rel):
+MAX_READ = 1024 * 1024
+
+
+def read(root, rel, problems=None):
+    """Bounded UTF-8 read; None when missing/unreadable.
+
+    Unreadable (oversized, non-UTF-8, IO error) is a listed
+    problem, never a traceback and never silently treated as
+    an empty surface that could pass.
+    """
     path = root / rel
-    return path.read_text() if path.is_file() else None
+    if not path.is_file():
+        return None
+    try:
+        with path.open("rb") as fh:
+            data = fh.read(MAX_READ + 1)
+    except OSError as exc:
+        if problems is not None:
+            problems.append(f"{rel}: unreadable ({exc.strerror or exc})")
+        return None
+    if len(data) > MAX_READ:
+        if problems is not None:
+            problems.append(f"{rel}: over {MAX_READ} bytes, refusing")
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        if problems is not None:
+            problems.append(f"{rel}: not valid UTF-8")
+        return None
 
 
-def current_surfaces(root):
+def current_surfaces(root, problems=None):
     """(name, text) for every prose surface that must be current."""
     surfaces = []
     for rel in ("docs/DISTRO.md", "docs/DISTRO_INSTALLER.md"):
-        text = read(root, rel)
+        text = read(root, rel, problems)
         if text is None:
             surfaces.append((rel, None))
             continue
@@ -99,8 +126,8 @@ def current_surfaces(root):
                          "\n".join(blocks) if blocks else None))
     for rel in ("packaging/distro/README.md",
                 "packaging/distro/PERSISTENCE.md"):
-        surfaces.append((rel, read(root, rel)))
-    build = read(root, "packaging/distro/build-iso.sh")
+        surfaces.append((rel, read(root, rel, problems)))
+    build = read(root, "packaging/distro/build-iso.sh", problems)
     header = None
     if build is not None:
         header = "\n".join(l for l in build.splitlines()
@@ -116,19 +143,20 @@ def check(root):
         problems.append(msg)
 
     # --- ground truth from the tree ---
-    catalog = read(root, "packaging/suite-apps.tsv")
+    catalog = read(root, "packaging/suite-apps.tsv", problems)
     if catalog is None:
-        return ["packaging/suite-apps.tsv missing"]
+        return problems or ["packaging/suite-apps.tsv missing"]
     binaries = sum(1 for line in catalog.splitlines()
                    if line.strip() and not line.startswith("#")
                    and not line.startswith("id\t"))
     installer_tests = 0
     src = root / "crates/crabby-installer/src"
     if src.is_dir():
-        for rs in src.glob("*.rs"):
-            installer_tests += rs.read_text().count("#[test]")
+        for rs in sorted(src.glob("*.rs")):
+            text = read(root, rs.relative_to(root).as_posix(), problems)
+            installer_tests += (text or "").count("#[test]")
 
-    surfaces = current_surfaces(root)
+    surfaces = current_surfaces(root, problems)
     for name, text in surfaces:
         if text is None:
             fail(f"{name}: missing file or current-state block")
@@ -151,7 +179,7 @@ def check(root):
 
     # Installer test count claim (whole doc: its Tests section
     # is current-state prose even outside the block).
-    installer_doc = read(root, "docs/DISTRO_INSTALLER.md") or ""
+    installer_doc = read(root, "docs/DISTRO_INSTALLER.md", problems) or ""
     claims = re.findall(r"cargo test -p crabby-installer` — (\d+) tests",
                         installer_doc)
     if not claims:
@@ -161,7 +189,7 @@ def check(root):
              f"tests, source has {installer_tests} #[test]")
 
     for rel, needles in REQUIRED:
-        text = read(root, rel)
+        text = read(root, rel, problems)
         if text is None:
             fail(f"{rel}: missing")
             continue
@@ -172,13 +200,13 @@ def check(root):
 
     # --- claims backed by files / mechanism strings ---
     hook = read(root, "packaging/distro/live-build/config/hooks/normal/"
-                      "0910-crabby-boot-menu.hook.binary") or ""
+                      "0910-crabby-boot-menu.hook.binary", problems) or ""
     if "persistence persistence-encryption=luks" not in hook:
         fail("boot-menu hook no longer derives the LUKS persistent entry "
              "the docs describe")
     probe = read(root, "packaging/distro/live-build/config/includes.chroot"
-                       "/usr/local/bin/crabby-boot-smoke") or ""
-    harness = read(root, "packaging/distro/qemu-persistence-test.sh")
+                       "/usr/local/bin/crabby-boot-smoke", problems) or ""
+    harness = read(root, "packaging/distro/qemu-persistence-test.sh", problems)
     if harness is None:
         fail("packaging/distro/qemu-persistence-test.sh missing "
              "(docs name it as the persistence QEMU harness)")
@@ -195,10 +223,10 @@ def check(root):
                 "packaging/distro/fixtures/boot-menu/grub.cfg",
                 "packaging/distro/fixtures/boot-menu/isolinux-live.cfg",
                 "packaging/distro/check-persistence.py"):
-        if read(root, rel) is None:
+        if read(root, rel, problems) is None:
             fail(f"{rel} missing (docs/validator reference it)")
     fixture = read(root, "packaging/distro/fixtures/persistence/"
-                         "persistence.conf")
+                         "persistence.conf", problems)
     if fixture is not None and fixture != "/home/crabby union\n":
         fail("persistence fixture conf is not exactly the home-only line")
 
@@ -212,7 +240,7 @@ def check(root):
             fail(f"{draft.relative_to(root)}: stale workflow draft; "
                  f"the landed workflow is the only copy")
 
-    workflow = read(root, ".github/workflows/distro-iso.yml") or ""
+    workflow = read(root, ".github/workflows/distro-iso.yml", problems) or ""
     if "workflow_dispatch" not in workflow:
         fail("distro-iso.yml is no longer manual-dispatch (docs say it is)")
     if "qemu-boot-test.sh" not in workflow:
@@ -223,7 +251,7 @@ def check(root):
              "run_persistence dispatch input the docs promise")
 
     packages = read(root, "packaging/distro/live-build/config/"
-                          "package-lists/crabby.list.chroot") or ""
+                          "package-lists/crabby.list.chroot", problems) or ""
     pkg_lines = {l.strip() for l in packages.splitlines()
                  if l.strip() and not l.startswith("#")}
     if "live-boot" not in pkg_lines:
@@ -232,14 +260,14 @@ def check(root):
         if banned in pkg_lines:
             fail(f"package list ships {banned} (docs say it does not)")
 
-    build = read(root, "packaging/distro/build-iso.sh") or ""
+    build = read(root, "packaging/distro/build-iso.sh", problems) or ""
     bootappend = re.search(r'--bootappend-live "([^"]*)"', build)
     if bootappend and ("persistence" in bootappend.group(1)
                        or "crabby.smoke" in bootappend.group(1)):
         fail("default bootappend carries persistence/smoke "
              "(docs promise opt-in only)")
 
-    return problems
+    return list(dict.fromkeys(problems))
 
 
 SELF_TEST_FILES = [
@@ -292,6 +320,11 @@ def self_test(root):
         assert any("stale claim" in p for p in caught), \
             f"self-test missed a stale claim: {caught}"
 
+        readme.write_bytes(b"\xff\xfe not utf-8\n")
+        caught = check(tree)
+        assert any("not valid UTF-8" in p for p in caught), \
+            f"self-test missed non-UTF-8 surface: {caught}"
+
         readme.write_text(original)
         draft = tree / "packaging/distro/ci-distro-iso.yml.draft"
         draft.write_text("name: stale draft\n")
@@ -299,16 +332,41 @@ def self_test(root):
         assert any("stale workflow draft" in p for p in caught), \
             f"self-test missed a workflow draft: {caught}"
     print("doc-drift self-test: clean tree passes, wrong count, "
-          "stale claim and workflow draft all caught")
+          "stale claim, non-UTF-8 surface and workflow draft caught")
     return 0
 
 
 def main():
     args = sys.argv[1:]
     root = pathlib.Path(__file__).resolve().parents[2]
-    if "--root" in args:
-        root = pathlib.Path(args[args.index("--root") + 1])
-    if "--self-test" in args:
+    self_test_flag = False
+    seen_root = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--root":
+            if seen_root or i + 1 >= len(args) \
+                    or args[i + 1].startswith("--"):
+                print("usage: check-doc-drift.py [--root DIR] "
+                      "[--self-test]", file=sys.stderr)
+                return 2
+            seen_root = True
+            root = pathlib.Path(args[i + 1])
+            i += 2
+        elif arg == "--self-test":
+            if self_test_flag:
+                print("usage: check-doc-drift.py [--root DIR] "
+                      "[--self-test]", file=sys.stderr)
+                return 2
+            self_test_flag = True
+            i += 1
+        else:
+            print(f"check-doc-drift.py: unknown argument {arg!r}",
+                  file=sys.stderr)
+            print("usage: check-doc-drift.py [--root DIR] "
+                  "[--self-test]", file=sys.stderr)
+            return 2
+    if self_test_flag:
         return self_test(root)
     problems = check(root)
     for problem in problems:

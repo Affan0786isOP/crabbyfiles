@@ -23,6 +23,11 @@ use crate::model::{
     CountdownTimer, FocusGoalProgress, FocusPlanEntry, FocusSession, LapInsights, Stopwatch,
     TimerState, WORLD_CITIES,
 };
+use crate::planner::{
+    alarm_dst_impacts, bedtimes_for_wake, daylight_year, dst_year_summary, offset_timeline,
+    pace_plan, parse_time_expression, timer_finish_timeline, AlarmDstDay, DaylightYear,
+    DstYearSummary, OffsetSegment, PacePlan, ParsedWhen, SleepOption, TimerFinish,
+};
 use crate::solar::{daylight_summary, sun_times};
 use crate::time::civil_from_unix;
 
@@ -525,6 +530,112 @@ impl AgentApi {
         })
     }
 
+    fn city_by_name(&self, name: &str) -> Option<&'static crate::model::WorldCity> {
+        WORLD_CITIES.iter().find(|c| c.name == name)
+    }
+
+    /// Parse a natural "when" expression (`tomorrow 7am`,
+    /// `in 2 hours`, `next friday 18:00`) at this facade's
+    /// fixed offset. Fixed-offset only; DST gap/fold handling
+    /// for a city alarm is `alarm_dst_impacts`.
+    pub fn parse_when(&self, text: &str, now_unix: i64) -> Result<ParsedWhen, String> {
+        self.read_gate()?;
+        parse_time_expression(text, now_unix, self.offset_min)
+    }
+
+    /// Sleep-cycle bedtime options for waking at `wake_unix`
+    /// (planning heuristic, not medical advice).
+    pub fn sleep_options(
+        &self,
+        wake_unix: i64,
+        cycle_min: i64,
+        fall_asleep_min: i64,
+        count: u32,
+    ) -> Result<Vec<SleepOption>, String> {
+        self.read_gate()?;
+        bedtimes_for_wake(wake_unix, cycle_min, fall_asleep_min, count)
+    }
+
+    /// Whole-year daylight analytics for a named city;
+    /// `None` for an unknown city or out-of-range year.
+    pub fn daylight_year(
+        &self,
+        city_name: &str,
+        year: i64,
+    ) -> Result<Option<DaylightYear>, String> {
+        self.read_gate()?;
+        Ok(self
+            .city_by_name(city_name)
+            .and_then(|city| daylight_year(city, year)))
+    }
+
+    /// One UTC year of DST for a named city; `None` for an
+    /// unknown city or out-of-range year.
+    pub fn dst_year(&self, city_name: &str, year: i64) -> Result<Option<DstYearSummary>, String> {
+        self.read_gate()?;
+        Ok(self
+            .city_by_name(city_name)
+            .and_then(|city| dst_year_summary(city, year)))
+    }
+
+    /// Contiguous UTC-offset segments for a named city over
+    /// `[from_unix, to_unix)`; `None` for an unknown city.
+    pub fn offset_timeline(
+        &self,
+        city_name: &str,
+        from_unix: i64,
+        to_unix: i64,
+    ) -> Result<Option<Vec<OffsetSegment>>, String> {
+        self.read_gate()?;
+        Ok(self
+            .city_by_name(city_name)
+            .map(|city| offset_timeline(city, from_unix, to_unix)))
+    }
+
+    /// Dates in `year` where a daily `hour:minute` alarm in a
+    /// named city falls in a DST gap or fold; `None` for an
+    /// unknown city.
+    pub fn alarm_dst_impacts(
+        &self,
+        city_name: &str,
+        hour: u32,
+        minute: u32,
+        year: i64,
+    ) -> Result<Option<Vec<AlarmDstDay>>, String> {
+        self.read_gate()?;
+        Ok(self
+            .city_by_name(city_name)
+            .map(|city| alarm_dst_impacts(city, hour, minute, year)))
+    }
+
+    /// Every timer-cycle finish in the next `horizon_secs`
+    /// (whole-second boundary, like the timer controls),
+    /// soonest first; non-running timers are labelled as
+    /// projections in each entry.
+    pub fn timer_timeline(
+        &self,
+        now_unix: i64,
+        horizon_secs: i64,
+    ) -> Result<Vec<TimerFinish>, String> {
+        self.read_gate()?;
+        Ok(timer_finish_timeline(
+            &self.timers,
+            now_unix.saturating_mul(1000),
+            horizon_secs.saturating_mul(1000),
+        ))
+    }
+
+    /// Even-split pace plan for the stopwatch's recorded laps
+    /// against a target total over `total_laps` laps.
+    pub fn pace_plan(
+        &self,
+        target_total_ms: i64,
+        total_laps: usize,
+    ) -> Result<Option<PacePlan>, String> {
+        self.read_gate()?;
+        Ok(pace_plan(&self.stopwatch, target_total_ms, total_laps))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -616,6 +727,38 @@ impl AgentApi {
             read(
                 "offset_difference",
                 "How far ahead/behind one city is versus another",
+            ),
+            read(
+                "parse_when",
+                "Parse a natural time expression (tomorrow 7am, in 2 hours) at the clock offset",
+            ),
+            read(
+                "sleep_options",
+                "Sleep-cycle bedtime options for a wake time (planning heuristic)",
+            ),
+            read(
+                "daylight_year",
+                "Whole-year daylight analytics for a city (longest/shortest day, sunrise extremes)",
+            ),
+            read(
+                "dst_year",
+                "One year of DST for a city (transitions, time in DST, offset range)",
+            ),
+            read(
+                "offset_timeline",
+                "Contiguous UTC-offset segments for a city over a window",
+            ),
+            read(
+                "alarm_dst_impacts",
+                "Dates where a daily alarm time falls in a DST gap or fold in a city",
+            ),
+            read(
+                "timer_timeline",
+                "Every timer-cycle finish in a horizon, soonest first",
+            ),
+            read(
+                "pace_plan",
+                "Stopwatch pace plan against a target total and lap count",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -1444,6 +1587,14 @@ mod tests {
             "meeting_overlap",
             "conversion_table",
             "offset_difference",
+            "parse_when",
+            "sleep_options",
+            "daylight_year",
+            "dst_year",
+            "offset_timeline",
+            "alarm_dst_impacts",
+            "timer_timeline",
+            "pace_plan",
             "extend_timer",
             "set_timer_cycles",
             "skip_focus",
@@ -1476,6 +1627,14 @@ mod tests {
                     "meeting_overlap",
                     "conversion_table",
                     "offset_difference",
+                    "parse_when",
+                    "sleep_options",
+                    "daylight_year",
+                    "dst_year",
+                    "offset_timeline",
+                    "alarm_dst_impacts",
+                    "timer_timeline",
+                    "pace_plan",
                 ]
                 .contains(&a.name)
             {
@@ -1856,5 +2015,77 @@ mod leap3_tests {
         assert!(denied
             .offset_difference("London", "Tokyo", DEMO_NOW)
             .is_err());
+    }
+
+    #[test]
+    fn leap4_planning_reads() {
+        let api = api();
+        // api() offset is UTC-5; DEMO_NOW is a December
+        // afternoon there, so tomorrow 7am is ahead.
+        let when = api.parse_when("tomorrow 7am", DEMO_NOW).unwrap();
+        assert!(when.unix > DEMO_NOW);
+        assert!(api.parse_when("blah", DEMO_NOW).is_err());
+        let options = api.sleep_options(when.unix, 90, 15, 6).unwrap();
+        assert_eq!(options.len(), 6);
+        assert!(options[5].recommended);
+        let year = api.daylight_year("London", 2026).unwrap().unwrap();
+        assert_eq!(year.longest_date.month, 6);
+        assert!(api.daylight_year("Atlantis", 2026).unwrap().is_none());
+        let dst = api.dst_year("New York", 2026).unwrap().unwrap();
+        assert_eq!(dst.transitions.len(), 2);
+        let segments = api
+            .offset_timeline("New York", DEMO_NOW, DEMO_NOW + 200 * 86_400)
+            .unwrap()
+            .unwrap();
+        assert!(!segments.is_empty());
+        let impacts = api
+            .alarm_dst_impacts("New York", 2, 30, 2026)
+            .unwrap()
+            .unwrap();
+        assert_eq!(impacts.len(), 1); // spring gap only; the US fold hour is 01:xx
+        assert!(api
+            .alarm_dst_impacts("Atlantis", 2, 30, 2026)
+            .unwrap()
+            .is_none());
+        // api() has no timers / laps.
+        assert!(api.timer_timeline(DEMO_NOW, 3600).unwrap().is_empty());
+        let plan = api.pace_plan(600_000, 10).unwrap().unwrap();
+        assert_eq!(plan.splits.len(), 10);
+        for name in [
+            "parse_when",
+            "sleep_options",
+            "daylight_year",
+            "dst_year",
+            "offset_timeline",
+            "alarm_dst_impacts",
+            "timer_timeline",
+            "pace_plan",
+        ] {
+            let action = api.actions().into_iter().find(|a| a.name == name).unwrap();
+            assert!(action.allowed && !action.requires_confirmation, "{name}");
+        }
+    }
+
+    #[test]
+    fn leap4_reads_are_gated() {
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                ..Default::default()
+            },
+        );
+        assert!(denied.parse_when("tomorrow", DEMO_NOW).is_err());
+        assert!(denied.sleep_options(DEMO_NOW, 90, 15, 6).is_err());
+        assert!(denied.daylight_year("London", 2026).is_err());
+        assert!(denied.dst_year("London", 2026).is_err());
+        assert!(denied
+            .offset_timeline("London", DEMO_NOW, DEMO_NOW + 86_400)
+            .is_err());
+        assert!(denied.alarm_dst_impacts("London", 1, 30, 2026).is_err());
+        assert!(denied.timer_timeline(DEMO_NOW, 3600).is_err());
+        assert!(denied.pace_plan(600_000, 10).is_err());
     }
 }

@@ -13,8 +13,12 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 MANIFEST="$ROOT/packaging/suite-apps.tsv"
-BIN_DIR="${1:?usage: stage-suite.sh <release-bin-dir> <includes.chroot-dir>}"
-INC="${2:?usage: stage-suite.sh <release-bin-dir> <includes.chroot-dir>}"
+if [ $# -ne 2 ]; then
+  echo "usage: stage-suite.sh <release-bin-dir> <includes.chroot-dir>" >&2; exit 2
+fi
+BIN_DIR="$1"
+INC="$2"
+[ -d "$BIN_DIR" ] || { echo "FAIL: release bin dir not found: $BIN_DIR" >&2; exit 1; }
 
 mkdir -p "$INC/usr/local/bin" "$INC/usr/share/applications" \
          "$INC/usr/share/icons/hicolor/256x256/apps" \

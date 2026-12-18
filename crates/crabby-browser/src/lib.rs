@@ -5,7 +5,7 @@
 //! parsing and normalization, history, bookmarks (including
 //! Netscape HTML import/export), downloads list state machine,
 //! find-in-page, reader-mode extraction, privacy settings and
-//! clear-data, tab groups, address suggestions -- and now fetching plus
+//! clear-data, tab groups, address suggestions, site permissions -- and now fetching plus
 //! rendering simple pages: `file://`, `data:text/html|plain`,
 //! `http://`, and `https://` over the foundation TLS 1.3 client,
 //! with an own HTML tokenizer/DOM, basic CSS cascade and box /
@@ -62,6 +62,7 @@ pub mod js;
 pub mod library;
 pub mod netstate;
 pub mod omnibox;
+pub mod permissions;
 pub mod pickers;
 pub mod print;
 pub mod profile;
@@ -77,7 +78,8 @@ pub mod webfonts;
 
 pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
-    AuditEntry as AgentAuditEntry, BrowserHealth, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
+    AuditEntry as AgentAuditEntry, BrowserHealth, SitePermissionView, TabGroupView, TabView,
+    MAX_AUDIT_ENTRIES,
 };
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
@@ -124,6 +126,11 @@ pub use library::{
 };
 pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
 pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
+pub use permissions::{
+    is_secure_origin, origin_key, Decision, DecisionSource, DefaultRow, EffectiveDecision,
+    PermissionEntry, PermissionKind, PermissionPrompt, SitePermissions, SiteRow, Verdict,
+    MAX_PERMISSION_ENTRIES, MAX_TTL_SECS,
+};
 pub use pickers::{
     accept_matches, dropdown_scroll, first_enabled, list_dir, mime_for_ext, next_enabled,
     normalize_hex, picker_start_dir, FileEntry as PickerFileEntry, COLOR_PALETTE, MAX_UPLOAD_BYTES,
