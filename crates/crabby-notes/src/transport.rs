@@ -38,7 +38,7 @@ use crate::persist::{place_attachment_dest, read_attachment_source, safe_attachm
 use crate::sync::{
     apply_merge_plan, build_manifest, mint_sync_id, note_content_hash, parse_manifest, plan_merge,
     serialize_manifest, valid_device_id, valid_sync_id, ApplyReport, MergeAction, SyncError,
-    SyncManifest,
+    SyncManifest, MAX_MANIFEST_RECORDS,
 };
 
 type Result<T> = std::result::Result<T, SyncError>;
@@ -229,6 +229,13 @@ pub fn parse_state(text: &str) -> Result<SyncState> {
     if base_text.is_some() {
         return Err(err("unterminated base manifest in sync state"));
     }
+    // The serializer always writes a device record; a sidecar
+    // without one is truncated/corrupt, not a fresh device.
+    // Loading it as empty would silently reset known ids and
+    // the merge base (resurrected deletes, conflict copies).
+    if state.device_id.is_empty() {
+        return Err(err("missing device record in sync state"));
+    }
     Ok(state)
 }
 
@@ -262,7 +269,21 @@ pub fn load_state(store_path: &Path, default_device: &str) -> Result<SyncState> 
 
 pub fn save_state(store_path: &Path, state: &SyncState) -> Result<()> {
     let path = state_path_for(store_path);
-    write_atomic(&path, serialize_state(state).as_bytes())
+    // Never write a sidecar the loader would refuse (invalid
+    // or overlong device id from the environment, too many
+    // known ids, an oversized base manifest): that bricks
+    // every future sync until the user deletes the file by
+    // hand. Round-trip through the parser and the size cap
+    // before touching the existing file.
+    let text = serialize_state(state);
+    if text.len() as u64 > MAX_STATE_BYTES {
+        return Err(err(format!(
+            "sync state exceeds {MAX_STATE_BYTES} bytes; refusing to save an unloadable sidecar"
+        )));
+    }
+    parse_state(&text)
+        .map_err(|e| err(format!("refusing to save unloadable sync state: {}", e.0)))?;
+    write_atomic(&path, text.as_bytes())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -301,8 +322,16 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(err(format!("write {}: {e}", tmp.display())));
                 }
-                return std::fs::rename(&tmp, path)
-                    .map_err(|e| err(format!("rename {}: {e}", path.display())));
+                std::fs::rename(&tmp, path)
+                    .map_err(|e| err(format!("rename {}: {e}", path.display())))?;
+                // Fsync the parent so the rename itself is
+                // durable, as save_store does; a crash must not
+                // resurrect the previous manifest/state.
+                #[cfg(unix)]
+                if let Ok(f) = std::fs::File::open(&dir) {
+                    let _ = f.sync_all();
+                }
+                return Ok(());
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
             Err(e) => return Err(err(format!("create {}: {e}", tmp.display()))),
@@ -403,16 +432,41 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
         reminder: None,
     };
     let mut notebook = None;
+    // Singleton records must appear exactly once: the
+    // serializer writes one of each, so a missing or duplicate
+    // title/notebook/flags/times record is a corrupt or crafted
+    // blob, not a note with defaulted fields. (Reminder stays
+    // optional for older blobs; tags/attachments repeat.)
+    let (mut seen_title, mut seen_notebook, mut seen_flags, mut seen_times) =
+        (false, false, false, false);
+    let flag = |v: &str| -> Result<bool> {
+        match v {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err(err("bad blob flag")),
+        }
+    };
     for line in lines {
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
             ["title", v] => {
+                if seen_title {
+                    return Err(err("duplicate blob title"));
+                }
+                seen_title = true;
                 if v.len() > MAX_FIELD_BYTES {
                     return Err(err("blob title over cap"));
                 }
                 note.title = unesc(v)?;
             }
             ["notebook", v] => {
+                if seen_notebook {
+                    return Err(err("duplicate blob notebook"));
+                }
+                seen_notebook = true;
+                if v.len() > MAX_FIELD_BYTES {
+                    return Err(err("blob notebook over cap"));
+                }
                 let v = unesc(v)?;
                 notebook = if v.is_empty() { None } else { Some(v) };
             }
@@ -423,11 +477,19 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
                 note.tags.push(unesc(v)?);
             }
             ["flags", p, a, t] => {
-                note.pinned = *p == "1";
-                note.archived = *a == "1";
-                note.trashed = *t == "1";
+                if seen_flags {
+                    return Err(err("duplicate blob flags"));
+                }
+                seen_flags = true;
+                note.pinned = flag(p)?;
+                note.archived = flag(a)?;
+                note.trashed = flag(t)?;
             }
             ["times", c, u] => {
+                if seen_times {
+                    return Err(err("duplicate blob times"));
+                }
+                seen_times = true;
                 note.created_at = c.parse().map_err(|_| err("bad blob created_at"))?;
                 note.updated_at = u.parse().map_err(|_| err("bad blob updated_at"))?;
             }
@@ -444,7 +506,7 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
                 }
                 note.reminder = Some(crate::model::Reminder {
                     at,
-                    done: *done == "1",
+                    done: flag(done)?,
                 });
             }
             ["attachment", name, mime, size, sha, rel] => {
@@ -454,6 +516,12 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
                 {
                     return Err(err("blob attachments over cap"));
                 }
+                // Attachment record validity (path/mime/hash/
+                // size) is enforced by validate_remote_note at
+                // apply time, which strips unsafe records and
+                // reports the file missing while the note still
+                // pulls; rejecting the whole blob here would
+                // lose the note over one bad record.
                 let sha = unesc(sha)?;
                 note.attachments.push(Attachment {
                     id: 0,
@@ -466,6 +534,9 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
             }
             _ => return Err(err(format!("malformed blob line: {line:?}"))),
         }
+    }
+    if !(seen_title && seen_notebook && seen_flags && seen_times) {
+        return Err(err("blob missing singleton record"));
     }
     note.tags.sort();
     note.tags.dedup();
@@ -489,6 +560,11 @@ pub fn publish_folder(
     attach_base: Option<&Path>,
 ) -> Result<(SyncManifest, Vec<String>)> {
     let manifest = build_manifest(store, device_id, known_ids, previous, now);
+    if manifest.records.len() > MAX_MANIFEST_RECORDS {
+        return Err(err(format!(
+            "manifest would exceed the {MAX_MANIFEST_RECORDS}-record cap — refusing to publish an unloadable manifest"
+        )));
+    }
     std::fs::create_dir_all(dir.join("blobs"))
         .map_err(|e| err(format!("create {}: {e}", dir.display())))?;
     let mut missing = Vec::new();
@@ -568,8 +644,26 @@ pub fn sync_with_folder(
     attach_base: Option<&Path>,
     conflict_date: &str,
 ) -> Result<FolderSyncReport> {
-    if state.device_id.trim().is_empty() {
-        return Err(err("sync device id is empty"));
+    // Preflight before mutating or publishing anything: an
+    // invalid device id (e.g. overlong CRABBY_NOTES_DEVICE) or
+    // a library past the sidecar/manifest caps would otherwise
+    // apply locally, publish, and only then fail to persist a
+    // loadable sync state.
+    if !valid_device_id(&state.device_id) {
+        return Err(err(
+            "sync device id is empty, overlong, or contains controls — refusing",
+        ));
+    }
+    if store.notes.len() > MAX_KNOWN_IDS || state.known_ids.len() > MAX_KNOWN_IDS {
+        return Err(err(format!(
+            "library exceeds the {MAX_KNOWN_IDS}-note sync-state cap — refusing before applying anything"
+        )));
+    }
+    let base_records = state.base.as_ref().map_or(0, |b| b.records.len());
+    if store.notes.len() + base_records > MAX_MANIFEST_RECORDS {
+        return Err(err(format!(
+            "library plus tombstones exceeds the {MAX_MANIFEST_RECORDS}-record manifest cap — refusing before applying anything"
+        )));
     }
     // Mint stable ids for notes never synced before planning,
     // so local manifest ids match what apply/publish record.
@@ -1112,5 +1206,74 @@ mod tests {
             note_content_hash(&back, None),
             note_content_hash(&note, None)
         );
+    }
+
+    #[test]
+    fn blob_singletons_and_attachment_records_are_strict() {
+        let mut store = Store::new();
+        let id = store.create_note("T", "body", None, 100);
+        store
+            .add_attachment(id, "a.png", 3, None, "attachments/a.png", 100)
+            .unwrap();
+        let good = serialize_blob(store.note(id).unwrap(), None);
+        assert!(parse_blob(&good).is_ok());
+        // Missing / duplicate singleton records are corruption,
+        // not defaulted fields.
+        let no_times: String = good
+            .lines()
+            .filter(|l| !l.starts_with("times\t"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n\nbody";
+        assert!(parse_blob(&no_times).is_err(), "missing times");
+        let dup_title = good.replacen("title\tT\n", "title\tT\ntitle\tU\n", 1);
+        assert!(parse_blob(&dup_title).is_err(), "duplicate title");
+        let bad_flag = good.replacen("flags\t0\t0\t0", "flags\tyes\t0\t0", 1);
+        assert!(parse_blob(&bad_flag).is_err(), "non-0/1 flag");
+        // Hostile attachment records still parse here; they are
+        // stripped at apply time (validate_remote_note) so the
+        // note pulls and the file reports missing — see
+        // hostile_attachment_path_never_escapes_roots.
+        let hostile = good.replace("attachments/a.png", "../escape.png");
+        assert!(parse_blob(&hostile).is_ok());
+    }
+
+    #[test]
+    fn sync_state_requires_device_and_save_never_writes_unloadable() {
+        // Truncated sidecar (header only) is corrupt, not fresh.
+        assert!(parse_state(&format!("{STATE_HEADER}\n")).is_err());
+        let dir = temp_dir("state-save");
+        let store_path = dir.join("store.txt");
+        let good = SyncState {
+            device_id: "laptop".into(),
+            ..Default::default()
+        };
+        save_state(&store_path, &good).unwrap();
+        let before = std::fs::read(state_path_for(&store_path)).unwrap();
+        // Overlong device id (e.g. from the environment) must
+        // refuse before touching the good sidecar.
+        let bad = SyncState {
+            device_id: "x".repeat(300),
+            ..Default::default()
+        };
+        assert!(save_state(&store_path, &bad).is_err());
+        assert_eq!(std::fs::read(state_path_for(&store_path)).unwrap(), before);
+        assert_eq!(load_state(&store_path, "other").unwrap(), good);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_refuses_invalid_device_before_publishing() {
+        let dir = temp_dir("bad-device");
+        let mut store = Store::new();
+        store.create_note("T", "body", None, 100);
+        let mut state = SyncState {
+            device_id: "x".repeat(300),
+            ..Default::default()
+        };
+        assert!(sync_with_folder(&mut store, &mut state, &dir, 100, None, "2026-12-18").is_err());
+        assert!(!dir.join("manifest.txt").exists(), "nothing published");
+        assert!(state.known_ids.is_empty(), "nothing minted/applied");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

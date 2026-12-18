@@ -12,6 +12,13 @@
 /// Maximum undo snapshots kept per buffer.
 pub const MAX_UNDO: usize = 100;
 
+/// Maximum total bytes of undo+redo snapshots per buffer.
+/// Snapshots are whole-buffer, so the count cap alone lets a
+/// near-cap (16 MiB) note body pin ~1.6 GiB across 100
+/// snapshots; the byte budget drops the oldest steps first.
+/// One snapshot is always kept, however large the buffer.
+pub const MAX_UNDO_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditorBuffer {
     text: String,
@@ -72,9 +79,7 @@ impl EditorBuffer {
     fn snapshot(&mut self, coalesce: bool) {
         if !(coalesce && self.coalescing) {
             self.undo.push((self.text.clone(), self.cursor));
-            if self.undo.len() > MAX_UNDO {
-                self.undo.remove(0);
-            }
+            trim_history(&mut self.undo);
         }
         self.redo.clear();
         self.coalescing = coalesce;
@@ -227,6 +232,7 @@ impl EditorBuffer {
         };
         self.redo
             .push((std::mem::replace(&mut self.text, text), self.cursor));
+        trim_history(&mut self.redo);
         self.cursor = cursor.min(self.text.len());
         self.coalescing = false;
         true
@@ -238,6 +244,7 @@ impl EditorBuffer {
         };
         self.undo
             .push((std::mem::replace(&mut self.text, text), self.cursor));
+        trim_history(&mut self.undo);
         self.cursor = cursor.min(self.text.len());
         self.coalescing = false;
         true
@@ -249,6 +256,16 @@ impl EditorBuffer {
 
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+}
+
+/// Drop oldest snapshots until the count and byte budgets
+/// hold; always keep the newest snapshot.
+fn trim_history(history: &mut Vec<(String, usize)>) {
+    let mut bytes: usize = history.iter().map(|(t, _)| t.len()).sum();
+    while history.len() > 1 && (history.len() > MAX_UNDO || bytes > MAX_UNDO_BYTES) {
+        bytes -= history[0].0.len();
+        history.remove(0);
     }
 }
 
@@ -352,5 +369,26 @@ mod tests {
         assert_eq!(b.cursor(), 0);
         assert!(!b.can_undo());
         assert!(!b.undo());
+    }
+
+    #[test]
+    fn undo_history_is_byte_budgeted_for_large_buffers() {
+        // 1 MiB buffer, many non-coalescing edits: retained
+        // snapshots must stay within the byte budget instead
+        // of 100 whole-buffer copies.
+        let mut buf = EditorBuffer::new("x".repeat(1024 * 1024));
+        for _ in 0..40 {
+            buf.insert("\n");
+        }
+        let retained: usize = buf.undo.iter().map(|(t, _)| t.len()).sum();
+        assert!(retained <= MAX_UNDO_BYTES, "retained {retained}");
+        assert!(buf.can_undo());
+        assert!(buf.undo());
+        assert!(buf.redo());
+        // A single snapshot larger than the budget is kept.
+        let mut big = EditorBuffer::new("y".repeat(MAX_UNDO_BYTES + 1));
+        big.insert("\n");
+        assert!(big.can_undo());
+        assert!(big.undo());
     }
 }
