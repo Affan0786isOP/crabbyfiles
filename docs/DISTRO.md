@@ -44,7 +44,10 @@ markers, workflow, package list).
   channel, no secure lock/greeter (login/lock/WM are NoDisplay
   previews), per-app suite icons where an SVG exists (shared
   icon fallback), GRUB theme rendering on
-  real UEFI firmware unverified.
+  real UEFI firmware unverified, snapshot rollback only staged
+  (`crabby-snapshot-setup` writes the snapper root config on an
+  installed btrfs root; `/.snapshots` subvolume conversion and
+  real snapshot/rollback proof still owed).
 <!-- current-state:end -->
 
 ## Why a spin
@@ -97,8 +100,17 @@ session desktop; Openbox remains only the WM.)
 - `includes.chroot/` — suite binaries + generated `.desktop`
   entries, skel `mimeapps.list` defaults, Crabby xsessions
   entry, Openbox autostart launching Crabby Shell and the
-  first-boot hook, boot-smoke/persistence-setup wrappers,
-  branding (hostname `crabby`, os-release overlay hook).
+  first-boot hook, boot-smoke/persistence-setup/snapshot-setup/
+  update wrappers, branding (hostname `crabby`, os-release
+  overlay hook). `crabby-snapshot-setup` (`--status`/`--plan`/
+  `--apply`) stages the snapper `root` config and `/.snapshots`
+  on an installed btrfs root with snapper present, refusing
+  (writing nothing) a live session, a non-btrfs root, absent
+  snapper, an existing config, or symlinked paths; timeshift
+  is reported only, since configuring it needs a backup-device
+  choice. Staging is fixture-tested; converting `/.snapshots`
+  to a real btrfs subvolume and proving snapshot/rollback on a
+  real installed system are still owed.
 - Boot: BIOS + UEFI (live-build default), live user `crabby`
   autologin; isolinux splash + GRUB theme wired by the guarded
   0910 hook, which also derives the opt-in persistent entry
@@ -150,7 +162,11 @@ of this exact profile has not been observed yet.
   dry-run only; the Debian base update channel is wired with a
   gated plan/download/apply flow plus read-only status/rollback-plan
   and a guarded apply journal (`crabby-update`), but there is
-  no Crabby suite update channel inside the image yet.
+  no Crabby suite update channel inside the image yet, and
+  update rollback is staged only (`crabby-snapshot-setup`
+  snapper config on btrfs; subvolume conversion and real
+  snapshot/rollback proof owed, timeshift device choice not
+  automated).
 - X11 session only; Wayland session waits on real-compositor proof.
 - Signing: ISO checksums published; Secure Boot shim signing is Debian's
   (inherited), our binary inside is unsigned like other downloads.
