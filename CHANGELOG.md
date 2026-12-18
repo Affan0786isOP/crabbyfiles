@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Task Manager Leap-3 (2026-12-18)
+- **History tab**: persisted app usage history — per-name
+  credited CPU seconds/share, peak CPU/RSS/instances, I/O
+  totals from per-pid deltas (partial marked), system
+  CPU/memory series; recording only while the app runs
+  (toggle persists, two-step clear), names only (never
+  command lines), bounded store with gap accounting (pauses
+  never interpolated, 60s credit cap), foreign-file refusal.
+  `--history` / `--export-history` CLI (never overwrites),
+  Export also writes history CSV, En/Fr/De/Es labels,
+  keyboard/a11y rows, History Light/Dark/Glass screenshots
+  (sample data labelled). Agent `task_manager.usage_history`
+  + `history_series` read-only bus verbs (+2 catalog,
+  469 to **471**); no agent clear/toggle verb.
+
 ### Glint Leap-6 distro (2026-12-17 night)
 - **Installer probing + wizard wiring** (PR #286, merged
   `54649cd`): read-only disk/requirements probing

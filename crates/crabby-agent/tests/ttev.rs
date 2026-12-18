@@ -57,11 +57,11 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         )
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
-    // Full catalog is 482 host-side; bus.actions under `*`
+    // Full catalog is 484 host-side; bus.actions under `*`
     // lists every granted (available) action and hides the
     // unavailable honest stubs.
-    assert_eq!(reg.descriptors().len(), 482);
-    assert!(list.len() < 482);
+    assert_eq!(reg.descriptors().len(), 484);
+    assert!(list.len() < 484);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -82,6 +82,8 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         "image_viewer.rename_image",
         "image_viewer.read_exif",
         "task_manager.set_priority",
+        "task_manager.usage_history",
+        "task_manager.history_series",
         "image_viewer.edit_image",
         "image_viewer.copy_to_clipboard",
     ] {

@@ -51,6 +51,22 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
   assessed instead of reporting a clean bill. Pause and the
   1s/2s/5s auto-refresh interval are on every tab and persist
   too (manual F5 still samples once while paused).
+- **History** — recorded app usage over time (the App
+  history surface): per-name credited CPU seconds and share,
+  peak CPU/RSS, peak instance count, storage I/O totals from
+  per-pid counter deltas (marked partial when counters were
+  unreadable), plus a system CPU/memory series. Recording
+  runs only while the app is open (toggle persists; clear is
+  two-step), stores process names only — never command lines
+  — in `task-history.conf` beside the prefs file
+  (`CRABBY_TM_HISTORY` overrides, empty disables), bounded to
+  512 apps / 3600 points with smallest consumers pruned and
+  counted. Long pauses/sleep count as recording gaps and
+  credit at most 60s per sample; gaps are never interpolated.
+  A corrupt/foreign history file is refused and never
+  overwritten (recording continues in memory only). Search,
+  Up/Down selection, and activating a recorded app again
+  jumps to its live process rows.
 - **Resource Monitor** — network down/up and disk read/write rates
   with 60-sample history graphs, per-interface and per-disk rows
   (rate, busy %, cumulative kernel totals, error/drop counts).
@@ -102,6 +118,8 @@ cargo run -p crabby-task-manager -- --theme dark  # light | dark | glass
 cargo run -p crabby-task-manager -- --once        # text table, then exit
 cargo run -p crabby-task-manager -- --health      # findings; exit 0/1/2 = ok/findings/cannot-assess
 cargo run -p crabby-task-manager -- --export-insights findings.csv  # never overwrites
+cargo run -p crabby-task-manager -- --history     # recorded app usage, top 25
+cargo run -p crabby-task-manager -- --export-history history.csv  # never overwrites
 cargo run -p crabby-task-manager -- --render out.png  # headless screenshot
 ```
 
@@ -185,6 +203,9 @@ DEFLATE) is in the crate — no image dependencies.
   with reasons, `Option` rates (unmeasured is `None`, not zero),
   history ring buffers. The Windows FFI + pure parsers live in
   the platform crate (`platform::system_io`).
+- `src/history.rs` — usage-history recording: per-name
+  CPU/RSS/I/O aggregation with gap accounting, bounded
+  persistence (atomic, foreign-file refusal), CSV export.
 - `src/insights.rs` — health findings, state census,
   per-name/per-user rollups, cycle-safe subtree rollup and
   ancestor chain, findings CSV. Pure snapshot analysis.
@@ -204,10 +225,13 @@ every call and an exact pid+name match against the latest
 snapshot (re-sampled first on a live facade); PID 0/1,
 kernel threads and the task manager itself are refused.
 `health` (threshold findings), `process_tree` (subtree
-rollup + ancestors) and `resource_summary` (network/disk
-rates, unmeasured = null) are read-only bus verbs, as is
+rollup + ancestors), `resource_summary` (network/disk
+rates, unmeasured = null), `usage_history` (recorded
+per-app usage, names only) and `history_series` (recorded
+system series, gaps counted) are read-only bus verbs, as is
 `list_startup_apps` (Exec lines still need the cmdline
-grant). Suspend/resume and priority set/step are separate
+grant). There is no agent verb to clear history or toggle
+recording — that stays a human action in the History tab. Suspend/resume and priority set/step are separate
 default-off grants (`can_suspend`/`can_priority`; `can_kill`
 implies both, never the converse), each confirmation-gated
 with exact pid+name and ancestor refusal. No

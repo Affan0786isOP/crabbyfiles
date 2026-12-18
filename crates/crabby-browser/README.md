@@ -22,8 +22,13 @@ Real today:
   localhost/IPs, default-port stripping, dot-segment resolution,
   userinfo dropped), search fallback (DuckDuckGo/Google/Bing),
   `crabby://` internal pages, `javascript:` refused, HTTPS-only
-  upgrade, bookmark/reading-list/history suggestions model
-  (merged dedupe, unread reading items ranked). Absolute local
+  upgrade, and a suggestions dropdown (Leap-7,
+  `src/omnibox.rs`): bookmark/reading-list/history rows merged
+  and deduped (unread reading items ranked), source badges,
+  search-engine fallback row, Down/Up cycling through the
+  typed text, Esc dismissal, click/Enter acceptance and
+  ghost-text host completion. Local stores only -- no
+  autocomplete request ever leaves the device. Absolute local
   paths become `file://`; user-typed `data:text/html` /
   `data:text/plain` are allowed, page links to `data:` are not.
 - History (dedupe, visit counts, token-AND search, prune,
@@ -335,7 +340,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/library.rs` -- history, bookmarks, downloads.
 - `src/profile.rs` -- atomic profile persistence (see above).
 - `src/tools.rs` -- find-in-page, reader extraction + prefs,
-  privacy, clear-data, suggestions.
+  privacy, clear-data, suggestions ranking.
+- `src/omnibox.rs` -- suggestions dropdown state machine
+  (highlight cycle, dismissal, acceptance, inline completion).
 - `src/print.rs` -- print settings, pagination, PDF writer.
 - PNG encoding for `--render` comes from `crabby-suite-ui`.
 - `src/main.rs` -- GUI shell on the engine crates.
@@ -476,3 +483,8 @@ transport layer.
   URL. Catalog wiring for the Leap-6 verbs is owed in
   `crabby-agent`, as is a shell tags/notes editor UI over
   the backend.
+  Leap-7 adds the agent `suggestions` read verb: bookmarks +
+  reading list behind the read grant, history rows and visit
+  counts only with the history grant, always audited without
+  recording the query or returned URLs. Catalog wiring for
+  it (with the Leap-5/6 verbs) is owed in `crabby-agent`.

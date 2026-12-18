@@ -27,6 +27,7 @@
 //! Windows via the platform layer (`platform::process_control`).
 
 pub mod agent;
+pub mod history;
 pub mod insights;
 pub mod resource;
 pub mod startup;
@@ -63,6 +64,12 @@ pub use resource::{
     RingBuffer,
 };
 
+pub use history::{
+    app_usage_label, export_history_csv, history_path_from_env, load_history, sample_history,
+    save_history, AppUsage, SystemPoint, UsageHistory, GAP_SECS, MAX_CREDIT_SECS, MAX_HISTORY_APPS,
+    MAX_HISTORY_BYTES, MAX_HISTORY_POINTS,
+};
+
 pub use insights::{
     ancestor_chain, evaluate_health, export_findings_csv, rollup_by_name, rollup_by_user,
     state_counts, subtree_summary, AlertThresholds, Finding, HealthReport, Rollup, Severity,
@@ -71,8 +78,8 @@ pub use insights::{
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    PriorityChange, PriorityStep, ProcessSummary, ProcessTreeSummary, ResourceSummary,
-    StartupSummary, SystemSummary,
+    HistorySummary, PriorityChange, PriorityStep, ProcessSummary, ProcessTreeSummary,
+    ResourceSummary, StartupSummary, SystemSummary,
 };
 
 pub use startup::{
@@ -1749,6 +1756,7 @@ pub enum TabChoice {
     Resource,
     Startup,
     Insights,
+    History,
 }
 impl TabChoice {
     pub fn label(self) -> &'static str {
@@ -1758,6 +1766,7 @@ impl TabChoice {
             Self::Resource => "Resource Monitor",
             Self::Startup => "Startup",
             Self::Insights => "Insights",
+            Self::History => "History",
         }
     }
     /// Stable machine-readable name, as persisted in the
@@ -1770,6 +1779,7 @@ impl TabChoice {
             Self::Resource => "resource",
             Self::Startup => "startup",
             Self::Insights => "insights",
+            Self::History => "history",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1779,6 +1789,7 @@ impl TabChoice {
             "resource" | "resources" | "monitor" => Some(Self::Resource),
             "startup" | "autostart" => Some(Self::Startup),
             "insights" | "health" => Some(Self::Insights),
+            "history" | "usage" | "app-history" => Some(Self::History),
             _ => None,
         }
     }
@@ -1788,7 +1799,8 @@ impl TabChoice {
             Self::Performance => Self::Resource,
             Self::Resource => Self::Startup,
             Self::Startup => Self::Insights,
-            Self::Insights => Self::Processes,
+            Self::Insights => Self::History,
+            Self::History => Self::Processes,
         }
     }
 }
@@ -1806,6 +1818,10 @@ pub struct Args {
     /// `--health`: print the health report and exit (0 = no
     /// warning/critical finding, 1 = findings, 2 = cannot assess).
     pub health: bool,
+    /// `--history`: print recorded usage history and exit.
+    pub history: bool,
+    /// `--export-history <path>`: usage CSV, never overwrites.
+    pub export_history: Option<String>,
     pub tab: TabChoice,
 }
 
@@ -1816,6 +1832,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--help" | "-h" => a.help = true,
             "--once" => a.once = true,
             "--health" => a.health = true,
+            "--history" => a.history = true,
+            "--export-history" => {
+                a.export_history = Some(it.next().ok_or("--export-history needs a path")?);
+            }
             "--export-insights" => {
                 a.export_insights = Some(it.next().ok_or("--export-insights needs a path")?);
             }
@@ -1828,7 +1848,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--tab" => {
                 let v = it
                     .next()
-                    .ok_or("--tab needs processes|performance|resource|startup|insights")?;
+                    .ok_or("--tab needs processes|performance|resource|startup|insights|history")?;
                 a.tab = TabChoice::parse(&v).ok_or(format!("unknown tab {v:?}"))?;
             }
             "--theme" => {
@@ -1908,6 +1928,9 @@ pub struct TreePrefs {
     pub refresh_secs: Option<u64>,
     /// Persisted paused state; `None` = running, no line.
     pub paused: Option<bool>,
+    /// Persisted usage-history recording toggle; `None` =
+    /// recording on (the default), no line.
+    pub history_enabled: Option<bool>,
     /// `key=value` lines this build does not recognise (a
     /// newer version's settings, a hand-added note), kept
     /// verbatim so saving never silently deletes them.
@@ -2018,6 +2041,11 @@ pub fn parse_tree_prefs(text: &str) -> TreePrefs {
             ("paused", v) => match v.to_ascii_lowercase().as_str() {
                 "true" | "1" | "yes" | "on" => prefs.paused = Some(true),
                 "false" | "0" | "no" | "off" => prefs.paused = Some(false),
+                _ => {}
+            },
+            ("history_enabled", v) => match v.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => prefs.history_enabled = Some(true),
+                "false" | "0" | "no" | "off" => prefs.history_enabled = Some(false),
                 _ => {}
             },
             ("collapsed", name)
@@ -2140,6 +2168,13 @@ pub fn serialize_tree_prefs(prefs: &TreePrefs) -> String {
             "paused=true\n"
         } else {
             "paused=false\n"
+        });
+    }
+    if let Some(enabled) = prefs.history_enabled {
+        out.push_str(if enabled {
+            "history_enabled=true\n"
+        } else {
+            "history_enabled=false\n"
         });
     }
     for name in &prefs.collapsed_names {
@@ -2922,6 +2957,63 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
             "Prozesszustände",
             "Estados de procesos",
         ),
+        ("history", "History", "Historique", "Verlauf", "Historial"),
+        (
+            "usage_history",
+            "App usage history",
+            "Historique d'utilisation",
+            "App-Nutzungsverlauf",
+            "Historial de uso",
+        ),
+        (
+            "search_history",
+            "Search recorded apps",
+            "Rechercher des apps",
+            "Apps suchen",
+            "Buscar aplicaciones",
+        ),
+        (
+            "recording",
+            "Recording",
+            "Enregistrement",
+            "Aufzeichnung",
+            "Grabando",
+        ),
+        (
+            "record_off",
+            "Recording off",
+            "Enregistrement arrêté",
+            "Aufzeichnung aus",
+            "Grabación desactivada",
+        ),
+        (
+            "clear_history",
+            "Clear history",
+            "Effacer l'historique",
+            "Verlauf löschen",
+            "Borrar historial",
+        ),
+        (
+            "confirm_clear_history",
+            "Confirm clear?",
+            "Confirmer l'effacement ?",
+            "Löschen bestätigen?",
+            "¿Confirmar borrado?",
+        ),
+        (
+            "top_consumers",
+            "Top consumers",
+            "Plus gros consommateurs",
+            "Größte Verbraucher",
+            "Mayores consumidores",
+        ),
+        (
+            "no_history",
+            "No usage recorded yet",
+            "Aucune utilisation enregistrée",
+            "Noch keine Nutzung aufgezeichnet",
+            "Aún no hay uso registrado",
+        ),
     ];
     for (k, en, fr, de, es) in TABLE {
         if *k == key {
@@ -2939,7 +3031,7 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
 pub const HELP: &str = "\
 Crabby Task Manager — CPU, memory and processes on the Crabby UI engine
 
-Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once]\n                           [--tab processes|performance|resource|startup|insights]
+Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once]\n                           [--tab processes|performance|resource|startup|insights|history]
 
   --theme <name>   Start in Light, Dark or Glass (default: glass;
                    env CRABBY_TM_THEME works too)
@@ -2958,7 +3050,7 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
                    =startup renders the Startup tab with sample
                    entries and =startup-empty a supported scan with
                    no entries, labelled as sample data in the status line)
-  --once           Print a one-shot process + resource table and exit\n  --health         Print the health report (findings at default thresholds)\n                   and exit: 0 = no warning/critical finding,\n                   1 = findings present, 2 = sampler cannot assess\n  --export-insights <path>  Write findings CSV (never overwrites)\n  --tab <name>     Start on Processes, Performance, Resource Monitor,\n                   Startup or Insights\n                   (F6 cycles tabs in the window)
+  --once           Print a one-shot process + resource table and exit\n  --health         Print the health report (findings at default thresholds)\n                   and exit: 0 = no warning/critical finding,\n                   1 = findings present, 2 = sampler cannot assess\n  --export-insights <path>  Write findings CSV (never overwrites)\n  --history        Print recorded app usage history and exit\n  --export-history <path>  Write usage-history CSV (never overwrites)\n  --tab <name>     Start on Processes, Performance, Resource Monitor,\n                   Startup, Insights or History\n                   (F6 cycles tabs in the window)
   --help           This text
 
 Tree view (on/off and collapsed subtrees, by process name) is

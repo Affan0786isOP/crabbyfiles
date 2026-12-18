@@ -3072,5 +3072,5 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 482; // 479 + 3 Viewer Leap-3 tools verbs
+    const CATALOG_PIN: usize = 484; // 482 + 2 Task Manager Leap-3 history verbs
 }
