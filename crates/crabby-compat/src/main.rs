@@ -36,7 +36,9 @@ use crabby_compat::prefix::{
 };
 use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::{apply_store, profile_templates, ProfileStore};
-use crabby_compat::qmp::{parse_message, parse_outbound, QmpCommand, QmpMessage, QmpSession, PasswordProtocol};
+use crabby_compat::qmp::{
+    parse_message, parse_outbound, PasswordProtocol, QmpCommand, QmpMessage, QmpSession,
+};
 use crabby_compat::qmp_transport::qmp_exec_unix;
 use crabby_compat::spice::{plan_spice, SpiceDisplay, SpiceListen, SpiceRequest};
 use crabby_compat::vfio::{
@@ -158,11 +160,25 @@ fn parse_vm_share_options(
 /// silently launching without them would be a lie. Reads are
 /// capped at 1 MiB and non-UTF-8 is refused; corrupt lines are
 /// counted and reported, matching the store parser.
-fn apply_profile_store_flag(
-    store_path: &std::path::Path,
-    program: &std::path::Path,
-    req: &mut LaunchRequest,
-) -> Result<(), String> {
+fn load_profile_store_flag(store_path: &std::path::Path) -> Result<(ProfileStore, usize), String> {
+    // Regular-file gate before open: a FIFO/device store would
+    // block in read_capped, and a symlinked store is not followed
+    // (same guard as the profile store file loader, #394).
+    match std::fs::symlink_metadata(store_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to read profile store {} through a symlink",
+                store_path.display()
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!(
+                "profile store {} exists and is not a file",
+                store_path.display()
+            ));
+        }
+        _ => {}
+    }
     let bytes = match read_capped(store_path, 1024 * 1024) {
         Ok(Some(b)) => b,
         Ok(None) => {
@@ -180,7 +196,15 @@ fn apply_profile_store_flag(
     };
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("profile store {} is not valid UTF-8", store_path.display()))?;
-    let (store, skipped) = ProfileStore::parse(&text);
+    Ok(ProfileStore::parse(&text))
+}
+
+fn apply_profile_store_flag(
+    store_path: &std::path::Path,
+    program: &std::path::Path,
+    req: &mut LaunchRequest,
+) -> Result<(), String> {
+    let (store, skipped) = load_profile_store_flag(store_path)?;
     if skipped > 0 {
         println!("  warning: {skipped} corrupt profile-store line(s) skipped");
     }
@@ -1308,12 +1332,22 @@ fn main() -> ExitCode {
             for r in &decision.reasons {
                 println!("  {r}");
             }
-            if profile_store.is_some() && decision.route != Route::WineOrProton {
-                println!(
-                    "  warning: --profile-store settings apply to Wine/Proton launches only; \
-                     not applied on the {} route",
-                    decision.route.label()
-                );
+            if let Some(store_path) = &profile_store {
+                if decision.route != Route::WineOrProton {
+                    // Fail closed consistently (Remy, #397): an
+                    // explicitly named store that cannot be read
+                    // is an error even when this route would not
+                    // apply it, never a silent warning-only path.
+                    if let Err(e) = load_profile_store_flag(store_path) {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                    println!(
+                        "  warning: --profile-store settings apply to Wine/Proton launches only; \
+                         not applied on the {} route",
+                        decision.route.label()
+                    );
+                }
             }
             let cwd = program.parent().map(|p| p.to_path_buf());
             let cmd = match decision.route {
