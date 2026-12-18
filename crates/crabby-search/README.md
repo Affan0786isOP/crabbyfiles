@@ -69,6 +69,11 @@ audit, and undo — not a network endpoint.
   incremental/full refresh, ranked operator/content search,
   fuzzy fallback) plus saved searches (named queries, atomic
   line-format persistence).
+- `explain` — Search Leap-3: query explanation (scope/terms/
+  phrases/exclusions/operators), category grouping + facet
+  counts, bounded result pagination, and typo-correction
+  suggestions drawn only from candidate titles. Model only;
+  overlay/agent wiring is owed (no UI surface changed).
 - `calc` — arithmetic evaluator (`+ - * / % ^`, parens,
   percent, `pi`/`e`, sqrt/abs/round/floor/ceil/ln/log10/trig).
 - `agent` — semantic facade: query/execute/undo behind
