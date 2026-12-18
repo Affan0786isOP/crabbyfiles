@@ -73,15 +73,33 @@ impl Prefs {
     }
 
     pub fn path() -> Option<PathBuf> {
-        if let Ok(p) = std::env::var("CRABBY_RECOVERY_PREFS") {
-            if !p.is_empty() {
-                return Some(PathBuf::from(p));
-            }
+        Self::resolve_path(
+            std::env::var_os("CRABBY_RECOVERY_PREFS"),
+            std::env::var_os("XDG_STATE_HOME"),
+            std::env::var_os("HOME"),
+        )
+    }
+
+    /// Absolute paths only: a relative override or HOME would
+    /// resolve under the session cwd, so prefs would be read
+    /// from and written to whatever directory the app happened
+    /// to launch in.
+    fn resolve_path(
+        env_prefs: Option<std::ffi::OsString>,
+        xdg_state: Option<std::ffi::OsString>,
+        home: Option<std::ffi::OsString>,
+    ) -> Option<PathBuf> {
+        if let Some(p) = env_prefs.map(PathBuf::from).filter(|p| p.is_absolute()) {
+            return Some(p);
         }
-        let base = std::env::var_os("XDG_STATE_HOME")
+        let base = xdg_state
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+            .or_else(|| {
+                home.map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .map(|h| h.join(".local/state"))
+            })?;
         Some(base.join("crabby-recovery").join("prefs.txt"))
     }
 
@@ -107,12 +125,27 @@ impl Prefs {
     /// Best-effort save; failure is reported, never fatal.
     /// Atomic: unique create_new temp (0600 on Unix) + fsync +
     /// rename, so a symlink at the prefs path is replaced, never
-    /// followed, and a crash cannot leave a torn file.
+    /// followed, and a crash cannot leave a torn file. A
+    /// symlinked or non-directory component of the parent path
+    /// refuses before anything is created: rename would
+    /// otherwise land the prefs inside the link target.
     pub fn save(&self) -> Result<(), String> {
-        use std::io::Write;
         let path = Self::path().ok_or("no state directory available")?;
+        self.save_to(&path)
+    }
+
+    fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
+        use std::io::Write;
+        if !path.is_absolute() {
+            return Err("prefs path is not absolute".to_string());
+        }
         let parent = path.parent().ok_or("prefs path has no parent")?;
+        check_parent_components(parent)?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        // Re-check after creation: a component swapped for a
+        // symlink between the preflight and mkdir must not
+        // redirect the temp+rename either.
+        check_parent_components(parent)?;
         let mut attempt = 0u32;
         let (tmp, mut file) = loop {
             let cand = parent.join(format!(".prefs.txt.tmp-{}-{attempt}", std::process::id()));
@@ -136,13 +169,55 @@ impl Prefs {
                 .map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
             drop(file);
-            std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+            std::fs::rename(&tmp, path).map_err(|e| e.to_string())
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
         result
     }
+}
+
+/// Every existing component of `parent` must be a plain
+/// directory. macOS's own /tmp, /var and /etc links to their
+/// canonical /private targets are exempt so state under a
+/// runner temp dir keeps working.
+fn check_parent_components(parent: &std::path::Path) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp.as_os_str());
+        let Ok(md) = std::fs::symlink_metadata(&cur) else {
+            continue; // not created yet; create_dir_all makes it
+        };
+        if md.file_type().is_symlink() {
+            if is_macos_canonical_link(&cur) {
+                continue;
+            }
+            return Err(format!(
+                "prefs directory component is a symlink: {}",
+                cur.display()
+            ));
+        }
+        if !md.is_dir() {
+            return Err(format!(
+                "prefs directory component is not a directory: {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_macos_canonical_link(path: &std::path::Path) -> bool {
+    let Ok(target) = std::fs::read_link(path) else {
+        return false;
+    };
+    matches!(
+        (path.to_str(), target.to_str()),
+        (Some("/tmp"), Some("private/tmp"))
+            | (Some("/var"), Some("private/var"))
+            | (Some("/etc"), Some("private/etc"))
+    )
 }
 
 #[cfg(test)]
@@ -161,5 +236,68 @@ mod tests {
         assert_eq!(q.theme, ThemeChoice::Dark);
         assert_eq!(q.section, Section::Points);
         assert_eq!(q.locale, Locale::De);
+    }
+
+    #[test]
+    fn resolve_path_absolute_only() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        // Relative override and relative HOME are ignored, never
+        // resolved under the session cwd.
+        assert_eq!(
+            Prefs::resolve_path(os("rel/prefs.txt"), None, os("relhome")),
+            None
+        );
+        assert_eq!(
+            Prefs::resolve_path(os("/abs/prefs.txt"), None, None),
+            Some(PathBuf::from("/abs/prefs.txt"))
+        );
+        assert_eq!(
+            Prefs::resolve_path(None, os("relstate"), os("/home/u")),
+            Some(PathBuf::from(
+                "/home/u/.local/state/crabby-recovery/prefs.txt"
+            ))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_refuses_symlinked_parent_dir() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-recovery-prefs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "keep").unwrap();
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::os::unix::fs::symlink(&victim, state.join("crabby-recovery")).unwrap();
+        let p = Prefs::default();
+        let err = p
+            .save_to(&state.join("crabby-recovery").join("prefs.txt"))
+            .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        // Nothing written through the link.
+        assert!(!victim.join("prefs.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        // A plain parent saves fine, and a symlinked prefs file
+        // itself is replaced, never followed.
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::os::unix::fs::symlink(victim.join("keep.txt"), plain.join("prefs.txt")).unwrap();
+        p.save_to(&plain.join("prefs.txt")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            Prefs::parse(&std::fs::read_to_string(plain.join("prefs.txt")).unwrap()),
+            p
+        );
+        // Relative destination refuses outright.
+        assert!(p.save_to(std::path::Path::new("rel/prefs.txt")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
