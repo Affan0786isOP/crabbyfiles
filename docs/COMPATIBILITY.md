@@ -10,8 +10,8 @@ profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 tools | run <program> [--execute] | vm-run [name] [--execute] |
 gaming import <settings.txt> [--program <exe>] |
-guest-agent check <capture.bin>`.
-qmp plan <command> [tag] [vmstate] | qmp check <transcript.txt>`.
+ guest-agent check <capture.bin> | qmp plan <command> [tag]
+  [vmstate] | qmp check <transcript.txt>`.
 `run`/`vm-run` are dry-run by default; only `--execute` spawns.
 
 ## What is real
