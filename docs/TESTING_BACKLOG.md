@@ -849,3 +849,14 @@ app, the testing still owed before the app can be called done.
       behaviour cross-checked in LibreOffice
 - [ ] Function-chip inspector lists the new Sheets functions
       (UI wiring) + Light/Dark/Glass trio if chrome changes
+
+## Chief Leap-2 apps (2026-12-17 evening)
+- [x] Targeted suites at landing: Mail 170, Calendar 169,
+      Backup 118, Store 97, Office leap2 3; PDF 220 + bus 9
+      by author; fmt check clean after `ab401d95`
+- [ ] Bus wiring for new health verbs (mail/backup/store)
+      in crabby-agent catalog batch; gallery index recount
+      for PDF trios; screenshot trios for Mail/Backup/Store
+      i18n expansions
+- [ ] Real-server IMAP/SMTP + CalDAV interop; real
+      Windows/macOS path-case semantics for Backup restore

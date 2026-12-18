@@ -20,6 +20,21 @@ version (currently 0.2.0, pre-release; packaging prep on
   lands direct-to-main, nobody waits for CI.
 - **fmt batch** (`ab401d95`): `cargo fmt` over the 19
   Leap-2/3 shell/settings/shared files; fmt check clean.
+- **Mail Leap-2** (`13f9a7cb`): MIME/RFC 2231 hostile-input
+  bounds, IMAP/SMTP wire hardening, rules/search/draft
+  depth, agent health, i18n 69 to 105 keys (170 tests).
+- **Calendar Leap-2** (`04dc0ffd`): bounded recurrence
+  expansion, ICS nesting/caps/strict values, export
+  injection hardening, agent bounds (169 tests).
+- **Backup Leap-2** (`9fd02476`): case/reserved path
+  safety, retention/job bounds, compare saturation, agent
+  health_all, i18n 161 to 181 keys (118 tests).
+- **Store Leap-2** (`704d11c4`): dependency/conflict
+  resolver planner, batch preflight, agent health,
+  manifest caps, i18n 59 to 95 keys (97 tests).
+- **PDF Leap-2** (#275 merged): page labels, named
+  destinations, links, document properties, reading state;
+  agent catalog 414 to 418 (220 + 9 tests by author).
 
 ### Mail Leap-1 (2026-12-17)
 - **Manifest/listing**: hand-written long description (owner
