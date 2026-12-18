@@ -419,7 +419,7 @@ fn seam_unchanged(last: Option<SeamStamp>, current: Option<SeamStamp>, now: Syst
 /// is an error (skipped and counted by the caller), never
 /// announced as text. A file list is never inferred from
 /// seam bytes — it is indistinguishable from text.
-fn classify_clipboard_payload(data: &[u8]) -> Result<ClipboardFormat, String> {
+pub(crate) fn classify_clipboard_payload(data: &[u8]) -> Result<ClipboardFormat, String> {
     const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     if data.starts_with(PNG_SIGNATURE) {
         check_clipboard_payload(ClipboardFormat::Png, data)?;
