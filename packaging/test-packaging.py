@@ -154,6 +154,26 @@ def test_checker(rows, tmp):
         proc = run([sys.executable, script, "--root", str(tmp / "nope")])
         check(proc.returncode == 1 and "Traceback" not in proc.stderr,
               f"{script} missing --root tree is clean rc1")
+    # Abbreviated long flags must not bypass strict-arg checks
+    # (argparse allow_abbrev=False everywhere): --ro is not --root.
+    for script in ("packaging/macos/check-macos.py",
+                   "packaging/nix/check-nix.py",
+                   "packaging/windows/validate-iss.py",
+                   "packaging/windows/winget/check-winget.py",
+                   "examples/check-examples.py",
+                   "android/check-android.py"):
+        proc = run([sys.executable, script, "--ro", "."])
+        check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+              f"{script} refuses abbreviated --ro rc2")
+    proc = run([sys.executable, "packaging/windows/validate-iss.py",
+                "--is", "x.iss"])
+    check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+          "validate-iss.py refuses abbreviated --is rc2")
+    proc = run([sys.executable, "packaging/distro/qemu-serial-driver.py",
+                "--log", str(tmp / "serial.log"), "--timeou", "5",
+                "--expect", "y", "--", "true"])
+    check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+          "qemu-serial-driver.py refuses abbreviated --timeou rc2")
     proc = run([sys.executable, "packaging/check-workspace.py"])
     check(proc.returncode == 0,
           f"workspace metadata pin passes ({proc.stdout.strip()})")

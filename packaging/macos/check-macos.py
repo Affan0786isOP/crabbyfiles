@@ -50,7 +50,7 @@ def load_plist(path):
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--root", default=None)
     args = parser.parse_args()
     root = (pathlib.Path(args.root) if args.root
