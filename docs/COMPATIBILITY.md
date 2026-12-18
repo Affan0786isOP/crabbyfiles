@@ -330,13 +330,23 @@ refuse to launch, and `assoc decide` stays decision-only.
   existing socket refused, socket-ready wait, kill + socket
   cleanup after QEMU exits; dry-run spawns nothing). Evidence
   is a fake-`virtiofsd` fixture; no real virtiofsd/QEMU run or
-  Linux-guest mount is proven yet. GPU passthrough is
-  planning only (`vfio.rs`, CLI `vfio groups|plan`): IOMMU
+  Linux-guest mount is proven yet. GPU passthrough
+  (`vfio.rs`, CLI `vfio groups|plan|prepare|restore`): IOMMU
   groups are probed from sysfs, whole-group and boot-VGA rules
   are enforced, and the plan carries `vfio-pci` QEMU fragments
-  plus prepare/restore steps — but nothing unbinds a host
-  driver or writes sysfs, and no real passthrough run is
-  verified.
+  plus prepare/restore steps. Prepare/restore execute only on
+  explicit `--execute` through a shape-re-validating executor
+  (exact `modprobe vfio-pci` via a probed absolute binary; only
+  the three prepare/restore sysfs write shapes, contents pinned
+  to the device in the path, symlinked targets refused, every
+  step preflighted before anything runs). Prepare first
+  persists the original-driver record to a 0600 `--state` file
+  (existing record never clobbered), attempts rollback on
+  failure, and restore rebinds from that record — a fresh probe
+  after prepare would only see `vfio-pci`. Dry-run by default.
+  Evidence is fixture sysfs trees plus a fake `modprobe`; no
+  real host driver has been unbound and no real passthrough
+  run is verified.
   Looking Glass (`looking_glass.rs`, CLI `looking-glass plan`):
   IVSHMEM shared-memory sizing from resolution (1920x1080 ->
   32 MiB, 2560x1440 -> 64, 3840x2160 -> 128), the QEMU
