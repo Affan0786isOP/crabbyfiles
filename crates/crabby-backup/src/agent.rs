@@ -30,12 +30,17 @@
 use std::path::{Path, PathBuf};
 
 use crate::coverage::{plan_coverage, CoveragePlan, CoveragePoint, CoveragePolicy, LocationClass};
-use crate::daemon::{load_daemon_state, DAEMON_GRACE_SECS};
+use crate::daemon::{
+    load_daemon_state, plan_due_orchestration, run_due_jobs_orchestrated, OrchestratedTickReport,
+    DAEMON_GRACE_SECS,
+};
 use crate::diffplan::{
     diff_snapshots_detailed, dry_run_restore, RestoreDryRun, SnapshotDiffDetail,
 };
 use crate::drill::{drill_points_for_job, plan_drill, DrillPlan, DrillPolicy, DrillVerdict};
 use crate::integrity::{execute_repair, plan_repair, verify_chain, RepairPlan, RepairReport};
+use crate::orchestration::{OrchestrationPlan, OrchestrationPolicy};
+use crate::planning::CatchUpPolicy;
 use crate::planning::{assess_job, last_success_from_history, plan_gfs_retention, GfsPolicy};
 use crate::retention::{plan_prune, PrunePlan, PrunePolicy, SnapshotMeta};
 use crate::verify_plan::{
@@ -549,6 +554,72 @@ impl AgentApi {
             "no state changed",
         );
         Ok(out)
+    }
+
+    /// Orchestration wave plan for jobs due now (Leap-22):
+    /// dependencies, exclusive groups, budgets, deferrals
+    /// with reasons. Read-only; audited; runs nothing. Bus
+    /// registration is chief-batch shared work.
+    pub fn orchestration_plan(
+        &mut self,
+        orch: &OrchestrationPolicy,
+        now: i64,
+    ) -> Result<OrchestrationPlan, String> {
+        self.read_gate("orchestration_plan", now)?;
+        let (plan, _, _) = plan_due_orchestration(
+            &self.jobs,
+            now.max(0) as u64,
+            CatchUpPolicy::RunOnceNow,
+            orch,
+        );
+        self.log(
+            now,
+            "orchestration_plan",
+            format!(
+                "{} job(s) in {} wave(s), {} deferred, {} blocker(s), fingerprint {}",
+                plan.planned_count(),
+                plan.waves.len(),
+                plan.deferred.len(),
+                plan.blockers.len(),
+                plan.fingerprint()
+            ),
+            true,
+            "plan only; nothing ran",
+        );
+        Ok(plan)
+    }
+
+    /// Execute one orchestrated tick (Leap-22): due jobs run
+    /// in wave order, wave jobs concurrently, dependents of
+    /// a failed job defer under the policy. Control +
+    /// confirmation; audited. Retention is never run.
+    pub fn run_orchestrated_tick(
+        &mut self,
+        orch: &OrchestrationPolicy,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<OrchestratedTickReport, String> {
+        self.gate("run_orchestrated_tick", confirmed, now)?;
+        let tick = run_due_jobs_orchestrated(
+            &self.jobs,
+            now.max(0) as u64,
+            CatchUpPolicy::RunOnceNow,
+            orch,
+        );
+        self.log(
+            now,
+            "run_orchestrated_tick",
+            format!(
+                "{} ran, {} failed, {} deferred (fingerprint {})",
+                tick.ran(),
+                tick.failed(),
+                tick.deferred(),
+                tick.plan.fingerprint()
+            ),
+            tick.failed() == 0,
+            "snapshots are additive; retention/GC are separate plan-first verbs",
+        );
+        Ok(tick)
     }
 
     /// OS service install plan (Leap-19): generated unit /
@@ -2157,6 +2228,20 @@ impl AgentApi {
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            mk(
+                "orchestration_plan",
+                "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "run_orchestrated_tick",
+                "Execute one orchestrated tick: due jobs in dependency waves, wave jobs concurrently",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
             ),
             mk(
                 "compare",

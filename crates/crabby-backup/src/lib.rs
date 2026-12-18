@@ -223,8 +223,9 @@ pub use compare::{
 };
 pub use daemon::{
     backoff_secs, daemon_state_path, default_jobs_path, load_daemon_state, load_jobs_file,
-    parse_jobs_file, run_daemon_loop, run_due_jobs, save_jobs_file, serialize_jobs_file,
-    DaemonJobState, DaemonLoopConfig, DaemonLoopReport, JobOutcome, JobTickReport,
+    parse_jobs_file, plan_due_orchestration, run_daemon_loop, run_due_jobs,
+    run_due_jobs_orchestrated, save_jobs_file, serialize_jobs_file, DaemonJobState,
+    DaemonLoopConfig, DaemonLoopReport, JobOutcome, JobTickReport, OrchestratedTickReport,
     BASE_BACKOFF_SECS, DAEMON_STATE_NAME, MAX_BACKOFF_SECS,
 };
 pub mod integrity;
@@ -235,9 +236,9 @@ pub use lock::{
     JOB_LOCK_NAME, LEGACY_DAEMON_LOCK_NAME,
 };
 pub use orchestration::{
-    plan_orchestration, simulate_outcomes, DeferredJob, FailurePolicy, JobNode, OrchestrationPlan,
-    OrchestrationPolicy, OutcomeSimulation, PlannedJob, SimulatedOutcome, Wave, MAX_AGING_BONUS,
-    MAX_ORCHESTRATION_EDGES, MAX_ORCHESTRATION_JOBS,
+    plan_orchestration, simulate_outcomes, DeferredJob, FailurePolicy, JobNode, JobOrchestration,
+    OrchestrationPlan, OrchestrationPolicy, OutcomeSimulation, PlannedJob, SimulatedOutcome, Wave,
+    MAX_AGING_BONUS, MAX_ORCHESTRATION_EDGES, MAX_ORCHESTRATION_JOBS,
 };
 pub mod planning;
 pub mod retention;
@@ -602,6 +603,10 @@ pub struct BackupJob {
     /// directories, `/` patterns match source-relative paths,
     /// trailing `/` is directories-only, `!` re-includes.
     pub excludes: Vec<String>,
+    /// Multi-job orchestration settings (Leap-22): priority,
+    /// dependencies, exclusive group, resource estimates.
+    /// Default = no dependencies, unit resources.
+    pub orchestration: orchestration::JobOrchestration,
 }
 
 impl BackupJob {
@@ -616,6 +621,7 @@ impl BackupJob {
             retention: Retention::default(),
             enabled: true,
             excludes: vec!["*.tmp".into(), ".DS_Store".into()],
+            orchestration: orchestration::JobOrchestration::default(),
         }
     }
 
@@ -675,6 +681,9 @@ impl BackupJob {
             return invalid("job has no destination");
         }
         self.schedule.validate()?;
+        self.orchestration
+            .validate(&self.id)
+            .map_err(|e| BackupError::Invalid(format!("job {:?}: {e}", self.id)))?;
         // A malformed exclude pattern is a job error, reported by
         // pattern text, never a pattern that silently matches
         // nothing while the job backs up what it meant to skip.
@@ -5532,6 +5541,26 @@ pub struct Args {
     /// execute exactly the reviewed GC plan under every
     /// job's lock.
     pub shared_gc_execute: Option<String>,
+    /// `--daemon-orchestrated`: daemon-once/loop ticks execute
+    /// the orchestration wave plan (Leap-22) instead of
+    /// jobs-file order: dependencies first, wave jobs in
+    /// parallel, exclusive groups never sharing a wave.
+    pub daemon_orchestrated: bool,
+    /// `--orch-parallel <n>` / `--orch-cpu <n>` /
+    /// `--orch-io <n>`: wave budgets (defaults 2/4/2).
+    pub orch_parallel: Option<usize>,
+    pub orch_cpu: Option<u32>,
+    pub orch_io: Option<u32>,
+    /// `--orch-byte-budget <bytes>` / `--orch-window-secs <n>`:
+    /// defer work that would exceed them, with named reasons.
+    pub orch_byte_budget: Option<u64>,
+    pub orch_window_secs: Option<u64>,
+    /// `--orch-run-dependents`: dependents run even when a
+    /// dependency failed (default: skipped transitively).
+    pub orch_run_dependents: bool,
+    /// `--orchestration-plan <jobs-file>`: print the wave plan
+    /// for the jobs due now and exit; runs nothing.
+    pub orchestration_plan: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5837,6 +5866,54 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     BackupError::Invalid("--daemon-stop-file needs a path".into())
                 })?);
             }
+            "--daemon-orchestrated" => a.daemon_orchestrated = true,
+            "--orch-run-dependents" => a.orch_run_dependents = true,
+            "--orch-parallel" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid("--orch-parallel needs a number".into()))?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| BackupError::Invalid(format!("bad --orch-parallel {v:?}")))?;
+                if n == 0 || n > 64 {
+                    return invalid("--orch-parallel must be 1..=64");
+                }
+                a.orch_parallel = Some(n);
+            }
+            "--orch-cpu" | "--orch-io" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid(format!("{arg} needs a number")))?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| BackupError::Invalid(format!("bad {arg} {v:?}")))?;
+                if n == 0 || n > 1024 {
+                    return invalid(format!("{arg} must be 1..=1024"));
+                }
+                if arg == "--orch-cpu" {
+                    a.orch_cpu = Some(n);
+                } else {
+                    a.orch_io = Some(n);
+                }
+            }
+            "--orch-byte-budget" | "--orch-window-secs" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid(format!("{arg} needs a number")))?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| BackupError::Invalid(format!("bad {arg} {v:?}")))?;
+                if arg == "--orch-byte-budget" {
+                    a.orch_byte_budget = Some(n);
+                } else {
+                    a.orch_window_secs = Some(n);
+                }
+            }
+            "--orchestration-plan" => {
+                a.orchestration_plan = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--orchestration-plan needs a jobs file".into())
+                })?);
+            }
             "--shared-store-plan"
             | "--shared-store-execute"
             | "--shared-job"
@@ -6047,6 +6124,22 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    Run every due job from the jobs file once and
                    exit (for OS scheduler / shell service ticks;
                    retention is never run implicitly)
+  --orchestration-plan <jobs-file>
+                   Print the wave plan for jobs due now
+                   (dependencies, exclusive groups, budgets,
+                   deferrals with reasons) and exit; runs
+                   nothing. Jobs-file keys: priority, depends,
+                   exclusive-group, cpu-units, io-units,
+                   est-bytes, est-secs
+  --daemon-orchestrated
+                   With --daemon-once/--daemon-loop: execute
+                   the wave plan (dependencies first, wave
+                   jobs in parallel) instead of jobs-file
+                   order. Budgets: --orch-parallel/--orch-cpu/
+                   --orch-io (2/4/2), --orch-byte-budget,
+                   --orch-window-secs defer with reasons;
+                   --orch-run-dependents runs dependents of
+                   failed jobs (default: deferred)
   --skip-missed    With --daemon-once/--daemon-loop: overdue
                    jobs wait for their next occurrence instead
                    of catching up

@@ -39,7 +39,8 @@ use crabby_core::archive::{list_zip, read_zip_entry, ArchiveError, ZipEntry};
 use crate::sheet::{
     cf_icon_count, format_number, AutoFilter, Cell, CellAddr, CellFormat, CfKind, CfOp, CfRule,
     CfStyle, CfTextOp, CfThreshold, CfThresholdKind, ColourFilter, ColumnFilter, CustomCriterion,
-    DynamicFilter, DynamicFilterKind, FilterOp, NumFmt, Sheet, TopFilter, CF_TIME_PERIODS,
+    DvErrorStyle, DvKind, DvRule, DynamicFilter, DynamicFilterKind, FilterOp, NumFmt, Sheet,
+    TopFilter, CF_TIME_PERIODS,
 };
 use crate::slides::{Deck, Layout, Shape, ShapeKind, Slide, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{
@@ -2168,7 +2169,6 @@ fn xlsx_sheet(
     total_cells: &mut usize,
 ) -> Result<Sheet> {
     for (local, label) in [
-        ("dataValidations", "data validation not imported"),
         ("hyperlinks", "cell hyperlinks not imported (values kept)"),
         ("drawing", "drawings/charts on sheets not imported"),
         (
@@ -2759,6 +2759,158 @@ fn xlsx_sheet(
         if dropped {
             unsupported
                 .push("conditional formatting rules past the model caps were skipped".into());
+        }
+        for warning in unsupported {
+            w.push(warning);
+        }
+    }
+
+    // Data validation (Leap-22): whole/decimal/date/time/
+    // textLength/list/custom rules with error/prompt text.
+    // OOXML showDropDown is inverted (1 = hide); flip it.
+    // Cross-sheet list sources and `any` rules are reported,
+    // not approximated.
+    if let Some(validations) = root.child("dataValidations") {
+        let mut unsupported: Vec<String> = Vec::new();
+        for el in validations.children_named("dataValidation") {
+            let Some(sqref) = el.attr("sqref") else {
+                continue;
+            };
+            let ranges: Vec<(CellAddr, CellAddr)> = sqref
+                .split_whitespace()
+                .filter_map(|part| {
+                    let (a, b) = match part.split_once(':') {
+                        Some((a, b)) => (CellAddr::parse(a)?, CellAddr::parse(b)?),
+                        None => {
+                            let a = CellAddr::parse(part)?;
+                            (a, a)
+                        }
+                    };
+                    Some((
+                        CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+                        CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+                    ))
+                })
+                .collect();
+            if ranges.is_empty() {
+                unsupported.push("data validation with an unreadable range".into());
+                continue;
+            }
+            let formula = |name: &str| -> Option<String> {
+                el.child(name).map(|f| {
+                    let text = f.text_all();
+                    let text = text.trim().trim_start_matches('=');
+                    normalize_xlsx_formula(text).unwrap_or_else(|| text.to_string())
+                })
+            };
+            let formula1 = formula("formula1").unwrap_or_default();
+            let formula2 = formula("formula2");
+            let op = el
+                .attr("operator")
+                .and_then(CfOp::from_token)
+                .unwrap_or(CfOp::Between);
+            let kind = match el.attr("type").unwrap_or("none") {
+                "whole" => Some(DvKind::Whole {
+                    op,
+                    formula1,
+                    formula2,
+                }),
+                "decimal" => Some(DvKind::Decimal {
+                    op,
+                    formula1,
+                    formula2,
+                }),
+                "date" => Some(DvKind::Date {
+                    op,
+                    formula1,
+                    formula2,
+                }),
+                "time" => Some(DvKind::Time {
+                    op,
+                    formula1,
+                    formula2,
+                }),
+                "textLength" => Some(DvKind::TextLength {
+                    op,
+                    formula1,
+                    formula2,
+                }),
+                "custom" => Some(DvKind::Custom { formula: formula1 }),
+                "list" => {
+                    let f = formula1.trim();
+                    if let Some(quoted) = f.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+                        let items: Vec<String> = quoted
+                            .split(',')
+                            .map(|i| i.trim().to_string())
+                            .filter(|i| !i.is_empty())
+                            .collect();
+                        (!items.is_empty()).then_some(DvKind::List { items })
+                    } else {
+                        // Range source, optionally sheet-qualified.
+                        let range_part = match f.rsplit_once('!') {
+                            Some((sheet_part, rest)) => {
+                                let sheet_name = sheet_part.trim_matches('\'').replace("''", "'");
+                                if sheet_name == sheet.name {
+                                    Some(rest)
+                                } else {
+                                    unsupported.push(format!(
+                                        "data validation list source on sheet {sheet_name:?} not imported (cross-sheet lists are not modelled)"
+                                    ));
+                                    None
+                                }
+                            }
+                            None => Some(f),
+                        };
+                        range_part.and_then(|rest| {
+                            let (a, b) = match rest.split_once(':') {
+                                Some((a, b)) => (CellAddr::parse(a)?, CellAddr::parse(b)?),
+                                None => {
+                                    let a = CellAddr::parse(rest)?;
+                                    (a, a)
+                                }
+                            };
+                            Some(DvKind::ListRange {
+                                lo: CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+                                hi: CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+                            })
+                        })
+                    }
+                }
+                "none" => None,
+                other => {
+                    unsupported.push(format!("data validation type {other:?} not imported"));
+                    None
+                }
+            };
+            let Some(kind) = kind else { continue };
+            let flag = |name: &str, default: bool| match el.attr(name) {
+                Some("1") | Some("true") => true,
+                Some("0") | Some("false") => false,
+                _ => default,
+            };
+            for (lo, hi) in &ranges {
+                let rule = DvRule {
+                    lo: *lo,
+                    hi: *hi,
+                    kind: kind.clone(),
+                    allow_blank: flag("allowBlank", false),
+                    show_dropdown: !flag("showDropDown", false),
+                    error_style: el
+                        .attr("errorStyle")
+                        .and_then(DvErrorStyle::from_token)
+                        .unwrap_or_default(),
+                    show_error: flag("showErrorMessage", true),
+                    error_title: el.attr("errorTitle").unwrap_or_default().to_string(),
+                    error_message: el.attr("error").unwrap_or_default().to_string(),
+                    show_prompt: flag("showInputMessage", false),
+                    prompt_title: el.attr("promptTitle").unwrap_or_default().to_string(),
+                    prompt_message: el.attr("prompt").unwrap_or_default().to_string(),
+                };
+                if !sheet.add_dv_rule_quiet(rule) {
+                    unsupported
+                        .push("a data validation rule past the model caps was skipped".into());
+                }
+            }
         }
         for warning in unsupported {
             w.push(warning);

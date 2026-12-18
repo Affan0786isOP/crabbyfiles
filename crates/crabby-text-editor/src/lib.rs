@@ -29,6 +29,7 @@ pub mod diff;
 pub mod editorconfig;
 pub mod emmet;
 pub mod encoding;
+pub mod encoding_audit;
 pub mod folding;
 pub mod fuzzy;
 pub mod grapheme;
@@ -40,6 +41,7 @@ pub mod multicursor;
 pub mod outline;
 pub mod patch;
 pub mod piecetable;
+pub mod prose;
 pub mod quickfix;
 pub mod references;
 pub mod save;
@@ -49,6 +51,8 @@ pub mod snippets;
 pub mod sorting;
 pub mod spell;
 pub mod strings;
+pub mod structured;
+pub mod table;
 pub mod textobjects;
 pub mod transforms;
 pub mod unicode_audit;
@@ -78,7 +82,16 @@ pub use editorconfig::{
     resolve_editorconfig, EcIndentStyle, EditorConfig, EditorConfigSection, ResolvedSettings,
 };
 pub use encoding::{Decoded, Encoding, LineEnding};
-pub use folding::{compute_folds, FoldKind, FoldRange, FoldState};
+pub use encoding_audit::{
+    audit_bytes, audit_single_byte, audit_text, audit_utf8, census_line_endings,
+    check_representable, cp1252_byte_to_char, cp1252_char_to_byte, detect_bom, latin1_byte_to_char,
+    plan_utf16, BomKind, EncodingAudit, Endian, LikelyEncoding, LineEndingCensus, LineEndingPlan,
+    Representability, SingleByte, SingleByteAudit, TextEncodingAudit, Utf16Plan, Utf8Audit,
+};
+pub use folding::{
+    compute_folds, fold_path_at, fold_report, next_fold_start, prev_fold_start, FoldKind,
+    FoldRange, FoldReport, FoldState,
+};
 pub use fuzzy::{fuzzy_match, fuzzy_rank, FuzzyMatch};
 pub use guides::{
     bracket_pairs, indent_guides, whitespace_marks, BracketKind, BracketMark, LineGuides, MarkKind,
@@ -100,10 +113,25 @@ pub use patch::{
     PatchHunk, PatchLine, PatchLineKind, PatchStats,
 };
 pub use piecetable::{PieceTable, TableStats, UndoNodeInfo, UndoTree};
+pub use prose::{
+    apply_style_fixes, lint_style, raggedness, reflow_text, split_sentences, wrap_balanced,
+    wrap_greedy, wrap_words, StyleFinding, StyleOptions, StyleReport, StyleRule, WrapMode,
+    WrapOutcome,
+};
 pub use snippets::{Snippet, TabStop, TabStopSession};
 pub use sorting::{compare_lines, natural_cmp, SortMode};
 pub use spell::{
     check_text, find_repeated_words, Dictionary, Misspelling, RepeatedWord, SpellReport,
+    UserDictionary, WordlistReport,
+};
+pub use structured::{
+    audit_yaml, check_structured, check_xml, format_json, minify_json, parse_json,
+    sniff_structured, validate_json, DiagKind, Diagnostic, JsonValue,
+    Severity as StructuredSeverity, StructuredKind, StructuredReport, StructuredStats,
+};
+pub use table::{
+    detect_delimiter, parse_cell_number, parse_table, Alignment, ColumnStats, Table, TableDiagKind,
+    TableDiagnostic, TableReport,
 };
 pub use unicode_audit::{
     are_confusable, audit_unicode, skeleton as confusable_skeleton, strip_dangerous, Finding,

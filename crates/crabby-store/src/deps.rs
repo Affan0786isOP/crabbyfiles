@@ -27,13 +27,18 @@
 //! whose own requirements cannot be met is dropped, never a
 //! blocker for the apps that merely recommended it.
 //!
-//! Honest limits: no uninstall/replacement planning (a conflict
-//! with an installed app blocks, it never proposes removing the
-//! installed app). Bounds are hard: an over-large relation
-//! graph is refused with a blocker instead of being walked
-//! unbounded.
+//! Leap-22 adds uninstall planning ([`plan_uninstall`]): the
+//! mirror image of resolution. Removing an app that installed
+//! dependents require is blocked (or cascades, only when the
+//! caller opts in), orphaned dependencies are named and only
+//! removed on opt-in, and the removal order is dependents
+//! first. Replacement planning still does not exist: a
+//! conflict with an installed app blocks, it never proposes
+//! removing the installed app. Bounds are hard: an over-large
+//! relation graph is refused with a blocker instead of being
+//! walked unbounded.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::preflight::{assess_space, SpaceRequirement, SpaceVerdict};
 use crate::version_range::{
@@ -898,6 +903,328 @@ pub fn resolve_install_full(
     }
 }
 
+// ------------------------------------------------------- uninstall (Leap-22)
+
+/// Caller choices for [`plan_uninstall`]. Both default off:
+/// the safe plan removes exactly what was requested and
+/// blocks when that would break an installed dependent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UninstallPolicy {
+    /// Also remove installed apps that (transitively) require
+    /// a requested app, instead of blocking.
+    pub cascade_dependents: bool,
+    /// Also remove dependencies of the removal set that no
+    /// remaining installed app requires (orphans), instead of
+    /// only naming them in `kept_orphans`. An orphan may have
+    /// been installed deliberately, hence opt-in.
+    pub remove_orphans: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UninstallReason {
+    Requested,
+    /// Installed dependent pulled in by cascade; names the
+    /// removed app it requires (the first found, sorted).
+    DependentOf(String),
+    /// Dependency of the removal set that nothing remaining
+    /// requires; names a removed app that required it.
+    OrphanedBy(String),
+}
+
+impl UninstallReason {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Requested => "requested".into(),
+            Self::DependentOf(id) => format!("depends on removed {id}"),
+            Self::OrphanedBy(id) => format!("orphaned by removal of {id}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedUninstall {
+    pub app_id: String,
+    pub version: Version,
+    pub reason: UninstallReason,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UninstallPlan {
+    /// Removal order: dependents before the apps they
+    /// require, deterministic (alphabetical tie-break).
+    pub ordered: Vec<PlannedUninstall>,
+    pub blockers: Vec<String>,
+    /// Recommended/optional relations a remaining app holds
+    /// on a removed app: removal proceeds, the loss is named.
+    pub warnings: Vec<String>,
+    /// Orphaned dependencies kept because `remove_orphans`
+    /// was off (sorted).
+    pub kept_orphans: Vec<String>,
+}
+
+impl UninstallPlan {
+    pub fn can_proceed(&self) -> bool {
+        self.blockers.is_empty() && !self.ordered.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        if !self.blockers.is_empty() {
+            return format!(
+                "cannot uninstall: {} blocker(s); first: {}",
+                self.blockers.len(),
+                self.blockers[0]
+            );
+        }
+        format!(
+            "{} app(s) to remove in order, {} warning(s), {} orphan(s) kept",
+            self.ordered.len(),
+            self.warnings.len(),
+            self.kept_orphans.len()
+        )
+    }
+    pub fn report_text(&self) -> String {
+        let mut out = String::new();
+        for app in &self.ordered {
+            out.push_str(&format!(
+                "remove: {} v{} ({})\n",
+                app.app_id,
+                app.version,
+                app.reason.label()
+            ));
+        }
+        for orphan in &self.kept_orphans {
+            out.push_str(&format!(
+                "kept orphan: {orphan} (nothing remaining requires it; remove explicitly or opt in)\n"
+            ));
+        }
+        for warning in &self.warnings {
+            out.push_str(&format!("warning: {warning}\n"));
+        }
+        for blocker in &self.blockers {
+            out.push_str(&format!("blocked: {blocker}\n"));
+        }
+        out.push_str(&format!("uninstall plan: {}\n", self.summary()));
+        out
+    }
+}
+
+/// Plan removing `requested` from the installed set under the
+/// declared relations (signed merged with caller, as for
+/// resolution; ranged `Required` counts as a requirement,
+/// `Recommended`/`Optional` only warn). Pure: removes
+/// nothing. A requested app that is not installed, a
+/// duplicate request, an over-large graph, a dependency
+/// cycle inside the removal set, and (without cascade) any
+/// installed dependent of a removed app are blockers.
+pub fn plan_uninstall(
+    requested: &[String],
+    installed: &[(String, Version)],
+    relations: &[AppRelations],
+    ranged: &[RangedRelation],
+    policy: &UninstallPolicy,
+) -> UninstallPlan {
+    let mut plan = UninstallPlan::default();
+    if requested.is_empty() {
+        plan.blockers.push("no apps requested for removal".into());
+        return plan;
+    }
+    if requested.len() > MAX_RESOLVE_APPS || installed.len() > MAX_RESOLVE_APPS {
+        plan.blockers.push(format!(
+            "over the {MAX_RESOLVE_APPS}-app cap ({} requested, {} installed)",
+            requested.len(),
+            installed.len()
+        ));
+        return plan;
+    }
+    let edges: usize = relations.iter().map(|r| r.depends_on.len()).sum::<usize>() + ranged.len();
+    if relations.len() > MAX_RELATIONS || edges > MAX_RELATIONS {
+        plan.blockers.push(format!(
+            "relation graph over the {MAX_RELATIONS} cap ({edges} edges)"
+        ));
+        return plan;
+    }
+    let installed_map: BTreeMap<&str, &Version> =
+        installed.iter().map(|(id, v)| (id.as_str(), v)).collect();
+    if installed_map.len() != installed.len() {
+        plan.blockers
+            .push("installed set lists an app twice".into());
+        return plan;
+    }
+    // Required edges among installed apps: app -> requirements.
+    let mut requires: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut soft: Vec<(String, String, RelationKind)> = Vec::new();
+    for row in relations {
+        if !installed_map.contains_key(row.app_id.as_str()) {
+            continue;
+        }
+        for dep in &row.depends_on {
+            if installed_map.contains_key(dep.app_id.as_str()) {
+                requires
+                    .entry(row.app_id.clone())
+                    .or_default()
+                    .insert(dep.app_id.clone());
+            }
+        }
+    }
+    for rel in ranged {
+        if !installed_map.contains_key(rel.app_id.as_str())
+            || !installed_map.contains_key(rel.dependency.as_str())
+        {
+            continue;
+        }
+        if rel.kind == RelationKind::Required {
+            requires
+                .entry(rel.app_id.clone())
+                .or_default()
+                .insert(rel.dependency.clone());
+        } else {
+            soft.push((rel.app_id.clone(), rel.dependency.clone(), rel.kind));
+        }
+    }
+    // Reverse edges: app -> installed dependents.
+    let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (app, deps) in &requires {
+        for dep in deps {
+            dependents
+                .entry(dep.clone())
+                .or_default()
+                .insert(app.clone());
+        }
+    }
+
+    let mut removal: BTreeMap<String, UninstallReason> = BTreeMap::new();
+    for id in requested {
+        if removal.contains_key(id) {
+            plan.blockers.push(format!("{id} requested twice"));
+        } else if !installed_map.contains_key(id.as_str()) {
+            plan.blockers.push(format!("{id} is not installed"));
+        } else {
+            removal.insert(id.clone(), UninstallReason::Requested);
+        }
+    }
+    if !plan.blockers.is_empty() {
+        return plan;
+    }
+
+    // Dependents closure over the requested set.
+    let mut frontier: Vec<String> = removal.keys().cloned().collect();
+    let mut dependent_of: BTreeMap<String, String> = BTreeMap::new();
+    while let Some(id) = frontier.pop() {
+        if let Some(deps) = dependents.get(&id) {
+            for dependent in deps {
+                if !removal.contains_key(dependent) && !dependent_of.contains_key(dependent) {
+                    dependent_of.insert(dependent.clone(), id.clone());
+                    frontier.push(dependent.clone());
+                }
+            }
+        }
+    }
+    if !dependent_of.is_empty() {
+        if policy.cascade_dependents {
+            for (dependent, of) in &dependent_of {
+                removal.insert(dependent.clone(), UninstallReason::DependentOf(of.clone()));
+            }
+        } else {
+            for (dependent, of) in &dependent_of {
+                plan.blockers.push(format!(
+                    "installed {dependent} requires {of}; remove {dependent} too or opt in to cascade"
+                ));
+            }
+            return plan;
+        }
+    }
+
+    // Orphans: requirements of the removal set that no
+    // remaining installed app requires. Iterated, because
+    // removing an orphan can orphan its own requirements.
+    loop {
+        let mut orphans: BTreeMap<String, String> = BTreeMap::new();
+        for removed in removal.keys() {
+            if let Some(deps) = requires.get(removed) {
+                for dep in deps {
+                    if removal.contains_key(dep) {
+                        continue;
+                    }
+                    let still_needed = dependents
+                        .get(dep)
+                        .is_some_and(|ds| ds.iter().any(|d| !removal.contains_key(d)));
+                    if !still_needed {
+                        orphans
+                            .entry(dep.clone())
+                            .or_insert_with(|| removed.clone());
+                    }
+                }
+            }
+        }
+        if orphans.is_empty() {
+            break;
+        }
+        if policy.remove_orphans {
+            for (orphan, by) in orphans {
+                removal.insert(orphan, UninstallReason::OrphanedBy(by));
+            }
+        } else {
+            plan.kept_orphans = orphans.keys().cloned().collect();
+            break;
+        }
+    }
+
+    // Soft relations from remaining apps onto removed apps.
+    for (app, dep, kind) in &soft {
+        if !removal.contains_key(app) && removal.contains_key(dep) {
+            plan.warnings.push(format!(
+                "{app} {} {dep}, which is being removed",
+                match kind {
+                    RelationKind::Recommended => "recommends",
+                    RelationKind::Optional => "optionally uses",
+                    RelationKind::Required => "requires",
+                }
+            ));
+        }
+    }
+    plan.warnings.sort();
+    plan.warnings.dedup();
+
+    // Removal order: dependents first. Kahn over the removal
+    // set with alphabetical tie-break; a cycle blocks.
+    let mut ordered: Vec<PlannedUninstall> = Vec::new();
+    let mut placed: BTreeSet<String> = BTreeSet::new();
+    while placed.len() < removal.len() {
+        let next = removal
+            .keys()
+            .filter(|id| !placed.contains(*id))
+            .find(|id| {
+                // Ready when every dependent inside the removal
+                // set is already placed.
+                dependents.get(*id).is_none_or(|ds| {
+                    ds.iter()
+                        .filter(|d| removal.contains_key(*d))
+                        .all(|d| placed.contains(d))
+                })
+            })
+            .cloned();
+        let Some(id) = next else {
+            let stuck: Vec<&str> = removal
+                .keys()
+                .filter(|id| !placed.contains(*id))
+                .map(String::as_str)
+                .collect();
+            plan.blockers.push(format!(
+                "dependency cycle among installed apps: {}",
+                stuck.join(", ")
+            ));
+            return plan;
+        };
+        placed.insert(id.clone());
+        ordered.push(PlannedUninstall {
+            version: installed_map[id.as_str()].clone(),
+            reason: removal[&id].clone(),
+            app_id: id,
+        });
+    }
+    plan.ordered = ordered;
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1284,5 +1611,146 @@ mod tests {
         let merged = merge_ranged_relations(&signed, &caller);
         assert_eq!(merged.len(), 2);
         assert!(merged.contains(&signed[0]));
+    }
+
+    fn inst(ids: &[&str]) -> Vec<(String, Version)> {
+        ids.iter()
+            .map(|id| (id.to_string(), Version::parse("1.0.0").unwrap()))
+            .collect()
+    }
+    fn urel(app: &str, deps: &[&str]) -> AppRelations {
+        AppRelations {
+            app_id: app.into(),
+            depends_on: deps
+                .iter()
+                .map(|d| Dependency {
+                    app_id: d.to_string(),
+                    min_version: None,
+                })
+                .collect(),
+            conflicts_with: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn uninstall_blocks_on_dependents_and_cascades_in_order() {
+        // app -> lib -> runtime; tool -> lib
+        let installed = inst(&["app", "lib", "runtime", "tool"]);
+        let relations = vec![
+            urel("app", &["lib"]),
+            urel("lib", &["runtime"]),
+            urel("tool", &["lib"]),
+        ];
+        let plan = plan_uninstall(
+            &["lib".into()],
+            &installed,
+            &relations,
+            &[],
+            &UninstallPolicy::default(),
+        );
+        assert!(!plan.can_proceed());
+        assert_eq!(plan.blockers.len(), 2, "{:?}", plan.blockers);
+        // Cascade: dependents first, lib last; runtime orphan kept.
+        let policy = UninstallPolicy {
+            cascade_dependents: true,
+            remove_orphans: false,
+        };
+        let plan = plan_uninstall(&["lib".into()], &installed, &relations, &[], &policy);
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        let ids: Vec<&str> = plan.ordered.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(ids, vec!["app", "tool", "lib"]);
+        assert_eq!(plan.kept_orphans, vec!["runtime"]);
+        // Orphan removal iterates: runtime goes too, after lib.
+        let policy = UninstallPolicy {
+            cascade_dependents: true,
+            remove_orphans: true,
+        };
+        let plan = plan_uninstall(&["lib".into()], &installed, &relations, &[], &policy);
+        let ids: Vec<&str> = plan.ordered.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(ids, vec!["app", "tool", "lib", "runtime"]);
+        assert!(matches!(
+            plan.ordered[3].reason,
+            UninstallReason::OrphanedBy(ref by) if by == "lib"
+        ));
+    }
+
+    #[test]
+    fn uninstall_orphan_kept_when_still_needed_and_soft_relations_warn() {
+        let installed = inst(&["app", "lib", "other", "fan"]);
+        let relations = vec![urel("app", &["lib"]), urel("other", &["lib"])];
+        let ranged = vec![
+            RangedRelation {
+                app_id: "fan".into(),
+                dependency: "app".into(),
+                kind: RelationKind::Recommended,
+                range: "*".into(),
+            },
+            RangedRelation {
+                app_id: "other".into(),
+                dependency: "app".into(),
+                kind: RelationKind::Required,
+                range: "*".into(),
+            },
+        ];
+        // other requires app (ranged required): blocks.
+        let plan = plan_uninstall(
+            &["app".into()],
+            &installed,
+            &relations,
+            &ranged,
+            &UninstallPolicy::default(),
+        );
+        assert!(!plan.can_proceed(), "{:?}", plan.blockers);
+        // Cascade removes other too; lib still needed by nobody
+        // after app+other go, so it orphans; fan warns.
+        let policy = UninstallPolicy {
+            cascade_dependents: true,
+            remove_orphans: false,
+        };
+        let plan = plan_uninstall(&["app".into()], &installed, &relations, &ranged, &policy);
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        assert_eq!(plan.kept_orphans, vec!["lib"]);
+        assert_eq!(plan.warnings.len(), 1);
+        assert!(
+            plan.warnings[0].contains("fan recommends app"),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn uninstall_refusals() {
+        let installed = inst(&["a", "b"]);
+        let relations = vec![urel("a", &["b"]), urel("b", &["a"])];
+        // Cycle inside removal set blocks.
+        let plan = plan_uninstall(
+            &["a".into(), "b".into()],
+            &installed,
+            &relations,
+            &[],
+            &UninstallPolicy::default(),
+        );
+        assert!(!plan.can_proceed());
+        assert!(plan.blockers[0].contains("cycle"), "{:?}", plan.blockers);
+        // Not installed / duplicate / empty.
+        assert!(!plan_uninstall(
+            &["ghost".into()],
+            &installed,
+            &[],
+            &[],
+            &UninstallPolicy::default()
+        )
+        .can_proceed());
+        assert!(!plan_uninstall(
+            &["a".into(), "a".into()],
+            &installed,
+            &[],
+            &[],
+            &UninstallPolicy::default()
+        )
+        .can_proceed());
+        assert!(
+            !plan_uninstall(&[], &installed, &[], &[], &UninstallPolicy::default()).can_proceed()
+        );
     }
 }

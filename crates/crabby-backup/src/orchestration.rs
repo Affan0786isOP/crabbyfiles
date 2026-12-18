@@ -69,6 +69,89 @@ pub struct JobNode {
     pub enabled: bool,
 }
 
+/// Per-job orchestration settings persisted in the jobs file
+/// (Leap-22). The planner's [`JobNode`] is built from this plus
+/// live due/enabled state at tick time; estimates are the
+/// operator's (0 = unknown, treated as the smallest unit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobOrchestration {
+    pub priority: i32,
+    pub depends_on: Vec<String>,
+    pub exclusive_group: Option<String>,
+    pub cpu_units: u32,
+    pub io_units: u32,
+    pub est_bytes: u64,
+    pub est_secs: u64,
+}
+
+impl Default for JobOrchestration {
+    fn default() -> Self {
+        Self {
+            priority: 0,
+            depends_on: Vec::new(),
+            exclusive_group: None,
+            cpu_units: 1,
+            io_units: 1,
+            est_bytes: 0,
+            est_secs: 0,
+        }
+    }
+}
+
+impl JobOrchestration {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    /// Shape checks (no filesystem): bounded, slug-shaped ids,
+    /// no duplicate/self dependency (self needs the job id).
+    pub fn validate(&self, job_id: &str) -> Result<(), String> {
+        if self.depends_on.len() > 64 {
+            return Err("more than 64 orchestration dependencies".into());
+        }
+        let mut seen = BTreeSet::new();
+        for dep in &self.depends_on {
+            if !id_ok(dep) {
+                return Err(format!("bad dependency job id {dep:?}"));
+            }
+            if dep == job_id {
+                return Err(format!("{job_id} depends on itself"));
+            }
+            if !seen.insert(dep.as_str()) {
+                return Err(format!("dependency {dep} listed twice"));
+            }
+        }
+        if let Some(group) = &self.exclusive_group {
+            if !id_ok(group) {
+                return Err(format!("bad exclusive group {group:?}"));
+            }
+        }
+        if self.cpu_units == 0 || self.cpu_units > 1024 {
+            return Err("cpu_units must be 1..=1024".into());
+        }
+        if self.io_units == 0 || self.io_units > 1024 {
+            return Err("io_units must be 1..=1024".into());
+        }
+        if !(-10_000..=10_000).contains(&self.priority) {
+            return Err("priority must be -10000..=10000".into());
+        }
+        Ok(())
+    }
+    pub fn node(&self, job_id: &str, enabled: bool, due_unix: Option<u64>) -> JobNode {
+        JobNode {
+            job_id: job_id.to_string(),
+            priority: self.priority,
+            est_bytes: self.est_bytes,
+            est_secs: self.est_secs,
+            cpu_units: self.cpu_units,
+            io_units: self.io_units,
+            depends_on: self.depends_on.clone(),
+            exclusive_group: self.exclusive_group.clone(),
+            due_unix,
+            enabled,
+        }
+    }
+}
+
 impl JobNode {
     pub fn new(job_id: impl Into<String>) -> Self {
         Self {

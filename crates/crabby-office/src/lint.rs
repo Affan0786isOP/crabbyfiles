@@ -834,6 +834,54 @@ pub fn lint_sheets(sheets: &[Sheet], policy: &LintPolicy) -> Result<LintReport, 
                 );
             }
         }
+        // Data validation (Leap-22): cells breaking a rule
+        // (circled in the grid) and list rules whose source
+        // range is entirely blank (nothing can ever pass).
+        if !sheet.dv_rules.is_empty() {
+            let (invalid, total) = sheet.dv_invalid_cells(5);
+            if total > 0 {
+                finding(
+                    &mut out,
+                    LintKind::FormulaErrorCell,
+                    LintSeverity::Warning,
+                    format!("sheet {:?}", sheet.name),
+                    format!(
+                        "{total} cell(s) break data validation, first at {}",
+                        invalid
+                            .iter()
+                            .map(|a| a.name())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
+            }
+            for rule in &sheet.dv_rules {
+                if let crate::sheet::DvKind::ListRange { lo, hi } = &rule.kind {
+                    let any = (lo.row..=hi.row).any(|row| {
+                        (lo.col..=hi.col).any(|col| {
+                            !matches!(
+                                sheet.value(crate::sheet::CellAddr::new(col, row)),
+                                CellValue::Empty
+                            )
+                        })
+                    });
+                    if !any {
+                        finding(
+                            &mut out,
+                            LintKind::EmptySheet,
+                            LintSeverity::Warning,
+                            format!("sheet {:?} {}", sheet.name, rule.reference()),
+                            format!(
+                                "validation rule {} lists from {}:{} which is entirely blank; no value can pass",
+                                rule.label(),
+                                lo.name(),
+                                hi.name()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         if errors > 0 {
             finding(
                 &mut out,

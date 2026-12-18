@@ -72,9 +72,9 @@ pub use pivot::{
 };
 pub use sheet::{
     unix_to_excel_serial, valid_defined_name, AutoFilter, CellAddr, CellFormat, CellValue, CfKind,
-    CfOp, CfRule, CfStyle, CfTextOp, ColumnFilter, CustomCriterion, DynamicFilter,
-    DynamicFilterKind, FilterOp, NamedRange, ReanchorReport, Sheet, SheetClipboard,
-    MAX_CF_RANGE_CELLS, MAX_CF_RULES,
+    CfOp, CfRule, CfStyle, CfTextOp, ColumnFilter, CustomCriterion, DvErrorStyle, DvKind, DvRule,
+    DvViolation, DynamicFilter, DynamicFilterKind, FilterOp, NamedRange, ReanchorReport, Sheet,
+    SheetClipboard, MAX_CF_RANGE_CELLS, MAX_CF_RULES, MAX_DV_LIST_ITEMS, MAX_DV_RULES,
 };
 pub use slides::{Deck, Shape, ShapeKind, Slide, SlideTiming};
 pub use writer::{Block, Document, DocumentStats, Paragraph, Run};
