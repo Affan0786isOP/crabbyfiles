@@ -22,7 +22,7 @@ use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::{
     classify_failure, load_store_file, save_store_file, LearningConsent,
 };
-use crabby_compat::lifecycle::observed_state;
+use crabby_compat::lifecycle::{load_ledger_file, observed_state, save_ledger_file};
 use crabby_compat::looking_glass::{
     client_present_in, plan_looking_glass, prepare_shm_file, LookingGlassRequest,
 };
@@ -135,7 +135,7 @@ fn parse_vm_share_options(
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]   (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"    );
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat classify <exit-code> <stderr text...>"    );
     ExitCode::from(2)
 }
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
@@ -2405,6 +2405,199 @@ fn main() -> ExitCode {
                                     ExitCode::from(1)
                                 }
                             }
+                        }
+                        _ => usage(),
+                    };
+                }
+                Some("lifecycle") => {
+                    let (Some(sub), Some(file)) = (args.get(2).map(String::as_str), args.get(3))
+                    else {
+                        return usage();
+                    };
+                    let file = PathBuf::from(file);
+                    let (mut ledger, skipped, existed) = match load_ledger_file(&file) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("refused: {e}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    if skipped > 0 {
+                        eprintln!("warning: {skipped} corrupt ledger line(s) skipped");
+                    }
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    return match sub {
+                        "list" => {
+                            if args.len() > 4 {
+                                return usage();
+                            }
+                            if !existed {
+                                println!("no ledger file yet ({}); 0 entries", file.display());
+                                return ExitCode::SUCCESS;
+                            }
+                            for e in ledger.entries() {
+                                println!(
+                                    "{}  {}  {}",
+                                    e.prefix_id,
+                                    e.state.label(),
+                                    e.updated_unix
+                                );
+                            }
+                            println!("{} entr(ies)", ledger.entries().len());
+                            ExitCode::SUCCESS
+                        }
+                        "register" => {
+                            let Some(id) = args.get(4) else {
+                                return usage();
+                            };
+                            if args.len() > 5 || id.starts_with("--") {
+                                return usage();
+                            }
+                            match ledger.register(id, now) {
+                                Ok(()) => match save_ledger_file(&file, &ledger) {
+                                    Ok(()) => {
+                                        println!("recorded {id} as planned (not initialized)");
+                                        ExitCode::SUCCESS
+                                    }
+                                    Err(e) => {
+                                        eprintln!("refused: {e}");
+                                        ExitCode::from(1)
+                                    }
+                                },
+                                Err(e) => {
+                                    eprintln!("refused: {e}");
+                                    ExitCode::from(1)
+                                }
+                            }
+                        }
+                        "remove" => {
+                            let Some(id) = args.get(4) else {
+                                return usage();
+                            };
+                            if args.len() > 5 {
+                                return usage();
+                            }
+                            match ledger.remove(id) {
+                                Some(e) => {
+                                    match save_ledger_file(&file, &ledger) {
+                                        Ok(()) => {
+                                            println!("forgot lifecycle record for {} (directory untouched)", e.prefix_id);
+                                            ExitCode::SUCCESS
+                                        }
+                                        Err(e) => {
+                                            eprintln!("refused: {e}");
+                                            ExitCode::from(1)
+                                        }
+                                    }
+                                }
+                                None => {
+                                    eprintln!("refused: no lifecycle recorded for {id:?}");
+                                    ExitCode::from(1)
+                                }
+                            }
+                        }
+                        "reconcile" | "adopt" => {
+                            let Some(reg_file) = args.get(4) else {
+                                return usage();
+                            };
+                            let only = args.get(5);
+                            if args.len() > 6 || (sub == "reconcile" && only.is_some()) {
+                                return usage();
+                            }
+                            let (registry, rskipped, rexisted) =
+                                match load_registry_file(&PathBuf::from(reg_file)) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        eprintln!("refused: {e}");
+                                        return ExitCode::from(1);
+                                    }
+                                };
+                            if rskipped > 0 {
+                                eprintln!("warning: {rskipped} corrupt registry line(s) skipped");
+                            }
+                            if !rexisted {
+                                eprintln!("refused: registry {reg_file} does not exist");
+                                return ExitCode::from(1);
+                            }
+                            if let Some(id) = only {
+                                if registry.prefixes().iter().all(|p| &p.id != id) {
+                                    eprintln!("refused: prefix id {id:?} is not registered");
+                                    return ExitCode::from(1);
+                                }
+                            }
+                            let mut drifted = 0usize;
+                            for p in registry.prefixes() {
+                                if let Some(id) = only {
+                                    if &p.id != id {
+                                        continue;
+                                    }
+                                }
+                                let inspection = inspect_prefix(&p.path);
+                                if sub == "reconcile" {
+                                    let report = match ledger.get(&p.id) {
+                                        Some(e) => e.reconcile(&inspection),
+                                        None => crabby_compat::lifecycle::ReconcileReport {
+                                            recorded: crabby_compat::lifecycle::LifecycleState::Planned,
+                                            observed: observed_state(&inspection.health),
+                                            drift: Some("no lifecycle recorded for this prefix; state is unproven".into()),
+                                        },
+                                    };
+                                    match &report.drift {
+                                        Some(d) => {
+                                            drifted += 1;
+                                            println!(
+                                                "{}  recorded {}  observed {}  drift: {d}",
+                                                p.id,
+                                                report.recorded.label(),
+                                                report.observed.label()
+                                            );
+                                        }
+                                        None => {
+                                            println!("{}  {}  ok", p.id, report.recorded.label())
+                                        }
+                                    }
+                                } else {
+                                    let unrecorded = ledger.get(&p.id).is_none();
+                                    if unrecorded {
+                                        let _ = ledger.register(&p.id, now);
+                                    }
+                                    let entry = ledger.get_mut(&p.id).unwrap();
+                                    let report = entry.adopt_observed(&inspection, now);
+                                    match &report.drift {
+                                        Some(d) => {
+                                            drifted += 1;
+                                            println!(
+                                                "{}  {} -> {}  adopted: {d}",
+                                                p.id,
+                                                report.recorded.label(),
+                                                report.observed.label()
+                                            );
+                                        }
+                                        None if unrecorded => {
+                                            drifted += 1;
+                                            println!(
+                                                "{}  unrecorded -> {}  adopted",
+                                                p.id,
+                                                report.observed.label()
+                                            );
+                                        }
+                                        None => {
+                                            println!("{}  {}  ok", p.id, report.recorded.label())
+                                        }
+                                    }
+                                }
+                            }
+                            if sub == "adopt" {
+                                if let Err(e) = save_ledger_file(&file, &ledger) {
+                                    eprintln!("refused: {e}");
+                                    return ExitCode::from(1);
+                                }
+                            }
+                            println!("{drifted} drifted");
+                            ExitCode::SUCCESS
                         }
                         _ => usage(),
                     };
