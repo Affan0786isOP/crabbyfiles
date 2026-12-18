@@ -27,8 +27,20 @@ if [ "$#" -gt 1 ]; then
 fi
 case "${1:---status}" in
   --status)
-    if [ ! -r "$SOURCES" ]; then
+    # Regular file only, bounded read: a fifo sources path would
+    # block awk forever, and an oversized file must refuse rather
+    # than parse a truncated prefix as configured (a later unsigned
+    # stanza cut off by the cap must not disappear).
+    if [ ! -f "$SOURCES" ] || [ ! -r "$SOURCES" ]; then
       echo "debian base channel: NOT configured ($SOURCES unreadable)"
+      echo "crabby suite channel: none (no signing key/hosting yet; Roshan-gated)"
+      echo "updates are user-initiated; nothing was downloaded or applied"
+      exit 3
+    fi
+    SOURCES_BYTES=$(wc -c < "$SOURCES" 2>/dev/null | tr -d ' \t') || SOURCES_BYTES=0
+    case "$SOURCES_BYTES" in ''|*[!0-9]*) SOURCES_BYTES=0 ;; esac
+    if [ "$SOURCES_BYTES" -gt 262144 ]; then
+      echo "debian base channel: NOT configured ($SOURCES oversized: $SOURCES_BYTES bytes, cap 262144)"
       echo "crabby suite channel: none (no signing key/hosting yet; Roshan-gated)"
       echo "updates are user-initiated; nothing was downloaded or applied"
       exit 3
@@ -40,7 +52,7 @@ case "${1:---status}" in
     # field marks the stanza malformed instead of last-one-wins.
     # Signed-By counts only with a non-empty value: the bare field
     # name must not satisfy the check by itself.
-    STANZAS=$(awk '
+    STANZAS=$(head -c 262144 "$SOURCES" 2>/dev/null | awk '
       function flush() {
         # Booleans evaluated here, after continuations appended:
         # "Enabled:" + continuation " no" is disabled, as apt
@@ -99,7 +111,7 @@ case "${1:---status}" in
         setfield(name, value)
       }
       END { flush() }
-    ' "$SOURCES")
+    ')
     MISSING=""
     for suite in trixie trixie-updates trixie-security; do
       FOUND=0

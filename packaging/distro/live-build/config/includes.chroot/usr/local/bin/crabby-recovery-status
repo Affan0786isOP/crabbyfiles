@@ -39,7 +39,10 @@ if [ -n "$BIN" ] && [ -x "$BIN" ]; then
 fi
 
 # --- shell fallback (mirrors crates/crabby-recovery boot_mode) ---
-if [ ! -r "$CMDLINE_FILE" ]; then
+# Regular file only (/proc/cmdline stats regular): a fifo cmdline
+# path would block the head below forever. Non-regular reports
+# unknown, same as unreadable and as the Rust reader refuses it.
+if [ ! -f "$CMDLINE_FILE" ] || [ ! -r "$CMDLINE_FILE" ]; then
   if [ "$MODE_OUT" = "json" ]; then
     echo '{"mode":"unknown","live":false,"persistence":false,"smoke":false,"findings":["boot mode unknown: cannot read cmdline file"],"plan":[],"refusals":["restore/reset execution: disabled in this build"]}'
   else

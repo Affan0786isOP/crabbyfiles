@@ -1377,6 +1377,24 @@ printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie\nComponen
 CRABBY_APT_SOURCES="$UC_TMP/ws-sep.sources" sh "$UPDATE_CHECK" --status \
   | grep -q 'debian base channel: configured' \
   || err "crabby-update-check --status rejected whitespace-separated stanzas"
+# A fifo sources path must refuse, never hang awk; an oversized
+# sources file must refuse rather than parse a truncated prefix
+# (a later unsigned stanza past the cap must not disappear).
+mkfifo "$UC_TMP/fifo.sources"
+set +e
+timeout 10 env CRABBY_APT_SOURCES="$UC_TMP/fifo.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update-check fifo sources rc=$rc, want 3 (no hang)"
+{ printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n#'
+  head -c 300000 /dev/zero | tr '\0' 'x'
+  printf '\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie\nComponents: main\n'
+} > "$UC_TMP/oversized.sources"
+set +e
+timeout 10 env CRABBY_APT_SOURCES="$UC_TMP/oversized.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update-check oversized sources rc=$rc, want 3"
 rm -rf "$UC_TMP"
 echo "update channel: Debian trixie+updates+security wired, Crabby channel honestly absent, apply refused"
 
@@ -1419,6 +1437,10 @@ CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$REC_TMP/cmdline" sh "$REC_STATUS" --j
 set +e
 CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$REC_TMP/missing" sh "$REC_STATUS" --status >/dev/null 2>&1
 [ "$?" = "3" ] || err "recovery-status unreadable cmdline must exit 3 (unknown)"
+# A fifo cmdline path must report unknown, never hang the fallback.
+mkfifo "$REC_TMP/cmdline.fifo"
+timeout 10 env CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$REC_TMP/cmdline.fifo" sh "$REC_STATUS" --status >/dev/null 2>&1
+[ "$?" = "3" ] || err "recovery-status fifo cmdline must exit 3 (unknown, no hang)"
 CRABBY_RECOVERY_BIN= sh "$REC_STATUS" --restore >/dev/null 2>&1
 [ "$?" = "2" ] || err "recovery-status accepted --restore (must refuse)"
 set -e
