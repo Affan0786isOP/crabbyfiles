@@ -8,10 +8,12 @@
 //! Looking Glass host service running inside the guest. This
 //! module sizes and validates that setup and emits the pieces as
 //! data. [`prepare_shm_file`] creates the shared file itself,
-//! guarded (exact size, 0660, existing path/symlink refused);
-//! nothing loads the kvmfr module, installs anything in the
-//! guest, or spawns the client, and no real Looking Glass run
-//! is verified.
+//! guarded (exact size, 0660, existing path/symlink refused),
+//! and [`plan_client_spawn`]/[`spawn_client`] spawn the host
+//! client guarded (preflighted shm/config/binary, filtered
+//! env, timeout, capped capture); nothing loads the kvmfr
+//! module or installs anything in the guest, and no real
+//! Looking Glass run is verified.
 
 use crate::vm::GuestOs;
 use std::path::{Path, PathBuf};
@@ -451,6 +453,355 @@ pub fn client_present_in(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientSpawnPlan {
+    /// argv[0] is the resolved absolute client binary path.
+    pub argv: Vec<String>,
+    /// Environment set explicitly for the client. Display/session
+    /// variables are passed through at spawn time from an
+    /// allowlist; loader-injection variables never are.
+    pub env: Vec<(String, String)>,
+    pub client_ini_path: PathBuf,
+    pub shm_path: PathBuf,
+    pub shm_size_bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Preflight a client spawn against live state, spawning
+/// nothing: the request must plan cleanly, `client_dir` must be
+/// an explicit absolute `.../looking-glass` directory (the
+/// client reads `$XDG_CONFIG_HOME/looking-glass/client.ini`, so
+/// the spawn pins `XDG_CONFIG_HOME` to its parent — never an
+/// implicit real home), `client.ini` there must hold exactly
+/// the planned contents (a differing config is the user's own;
+/// refused, not silently used), the shm file must exist as a
+/// regular non-symlink file of exactly the planned size (a
+/// missing or wrong-size file means the VM side is not set up
+/// as planned), and the client binary must resolve to an
+/// executable file — an explicit absolute path in
+/// `req.client_binary`, or a bare name probed in `path_dirs`.
+pub fn plan_client_spawn(
+    req: &LookingGlassRequest,
+    client_dir: &Path,
+    path_dirs: &[PathBuf],
+) -> Result<ClientSpawnPlan, Vec<String>> {
+    let plan = plan_looking_glass(req)?;
+    let mut errors = Vec::new();
+    if !client_dir.is_absolute() {
+        errors.push(format!(
+            "client dir {} is not absolute",
+            client_dir.display()
+        ));
+    }
+    if client_dir.file_name().is_none_or(|n| n != "looking-glass") {
+        errors.push(format!(
+            "client dir {} must end in looking-glass (the client reads \
+             $XDG_CONFIG_HOME/looking-glass/client.ini)",
+            client_dir.display()
+        ));
+    }
+    if client_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        errors.push(format!(
+            "client dir {} is a symlink; refusing to spawn against it",
+            client_dir.display()
+        ));
+    }
+    if !client_dir.is_dir() {
+        errors.push(format!(
+            "client dir {} does not exist; write the config first",
+            client_dir.display()
+        ));
+    }
+    let client_ini_path = client_dir.join("client.ini");
+    match std::fs::symlink_metadata(&client_ini_path) {
+        Ok(meta) if meta.file_type().is_symlink() => errors.push(format!(
+            "client.ini {} is a symlink; refusing to spawn against it",
+            client_ini_path.display()
+        )),
+        Ok(meta) if !meta.is_file() => errors.push(format!(
+            "client.ini {} exists and is not a regular file",
+            client_ini_path.display()
+        )),
+        // Size gate before reading: a multi-GB ini is refused by
+        // length alone, never read fully (Remy, #395).
+        Ok(meta) if meta.len() != plan.client_ini.len() as u64 => errors.push(format!(
+            "client.ini {} differs from the planned config; refusing to spawn \
+             against a config this plan did not write (reconcile it yourself)",
+            client_ini_path.display()
+        )),
+        Ok(_) => match std::fs::read_to_string(&client_ini_path) {
+            Ok(existing) if existing == plan.client_ini => {}
+            Ok(_) => errors.push(format!(
+                "client.ini {} differs from the planned config; refusing to spawn \
+                 against a config this plan did not write (reconcile it yourself)",
+                client_ini_path.display()
+            )),
+            Err(e) => errors.push(format!("cannot read {}: {e}", client_ini_path.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => errors.push(format!(
+            "client.ini {} is missing; run write-config first",
+            client_ini_path.display()
+        )),
+        Err(e) => errors.push(format!("cannot inspect {}: {e}", client_ini_path.display())),
+    }
+    let shm_size_bytes = u64::from(plan.shm_size_mib) * 1024 * 1024;
+    match std::fs::symlink_metadata(&req.shm_path) {
+        Ok(meta) if meta.file_type().is_symlink() => errors.push(format!(
+            "shm path {} is a symlink; refusing to spawn against it",
+            req.shm_path.display()
+        )),
+        Ok(meta) if !meta.is_file() => errors.push(format!(
+            "shm path {} exists and is not a regular file",
+            req.shm_path.display()
+        )),
+        Ok(meta) if meta.len() != shm_size_bytes => errors.push(format!(
+            "shm file {} is {} bytes, plan needs {shm_size_bytes}; the VM side \
+             is not set up as planned (prepare it, or fix the resolution)",
+            req.shm_path.display(),
+            meta.len()
+        )),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => errors.push(format!(
+            "shm file {} is missing; prepare it (and start the VM) first",
+            req.shm_path.display()
+        )),
+        Err(e) => errors.push(format!(
+            "cannot inspect shm path {}: {e}",
+            req.shm_path.display()
+        )),
+    }
+    let binary = if req.client_binary.contains('/') {
+        let candidate = PathBuf::from(&req.client_binary);
+        if candidate.is_absolute() && is_executable_file(&candidate) {
+            Some(candidate)
+        } else {
+            errors.push(format!(
+                "client binary {} is not an absolute executable file",
+                req.client_binary
+            ));
+            None
+        }
+    } else {
+        match client_present_in(&req.client_binary, path_dirs) {
+            Some(found) => Some(found),
+            None => {
+                errors.push(format!(
+                    "client binary {} not found executable on the probed PATH dirs",
+                    req.client_binary
+                ));
+                None
+            }
+        }
+    };
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let binary = binary.expect("binary resolved when no errors");
+    let config_home = client_dir
+        .parent()
+        .expect("looking-glass dir has a parent")
+        .to_path_buf();
+    Ok(ClientSpawnPlan {
+        argv: vec![binary.display().to_string()],
+        env: vec![("XDG_CONFIG_HOME".into(), config_home.display().to_string())],
+        client_ini_path,
+        shm_path: req.shm_path.clone(),
+        shm_size_bytes,
+        warnings: plan.warnings,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientOutcome {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+}
+
+/// Session variables the client legitimately needs to reach the
+/// display. Everything else is cleared, so `LD_*`/`DYLD_*`
+/// loader injection and unrelated secrets in the parent
+/// environment never reach the client.
+const CLIENT_ENV_PASSTHROUGH: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XAUTHORITY",
+    "HOME",
+    "PATH",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "LANG",
+    "LC_ALL",
+];
+
+const CLIENT_CAPTURE_CAP: usize = 64 * 1024;
+
+/// Spawn the client from a preflighted plan. The plan shape is
+/// re-validated (exactly one argv entry, allowlisted env keys)
+/// and live state is re-checked at spawn (binary still
+/// executable, shm still the planned regular file, client.ini
+/// still a regular non-symlink file; its contents are the
+/// caller's preflight and are not re-read here). Output is captured up to a cap with
+/// truncation flagged; on timeout the direct child is killed.
+/// This proves spawn plumbing only — no guest host service or
+/// real frame flow is verified.
+pub fn spawn_client(
+    plan: &ClientSpawnPlan,
+    timeout: std::time::Duration,
+) -> Result<ClientOutcome, Vec<String>> {
+    // Re-validate the plan shape: fields are pub, so a
+    // hand-built plan must not panic on empty argv, smuggle
+    // extra arguments, or inject loader variables past the
+    // env allowlist (Remy, #395). Only the exact shape
+    // plan_client_spawn emits may spawn.
+    if plan.argv.len() != 1 {
+        return Err(vec![format!(
+            "client spawn plan argv must hold exactly the binary, got {} entries",
+            plan.argv.len()
+        )]);
+    }
+    for (key, _) in &plan.env {
+        if key != "XDG_CONFIG_HOME" && !CLIENT_ENV_PASSTHROUGH.contains(&key.as_str()) {
+            return Err(vec![format!(
+                "client spawn plan env key {key:?} is not allowlisted; refusing to spawn"
+            )]);
+        }
+    }
+    match std::fs::symlink_metadata(&plan.client_ini_path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        _ => {
+            return Err(vec![format!(
+                "client.ini {} changed since preflight; refusing to spawn",
+                plan.client_ini_path.display()
+            )])
+        }
+    }
+    let binary = PathBuf::from(&plan.argv[0]);
+    if !is_executable_file(&binary) {
+        return Err(vec![format!(
+            "client binary {} is no longer an executable file",
+            binary.display()
+        )]);
+    }
+    match std::fs::symlink_metadata(&plan.shm_path) {
+        Ok(meta)
+            if meta.is_file()
+                && !meta.file_type().is_symlink()
+                && meta.len() == plan.shm_size_bytes => {}
+        _ => {
+            return Err(vec![format!(
+                "shm file {} changed since preflight; refusing to spawn",
+                plan.shm_path.display()
+            )])
+        }
+    }
+    let mut command = std::process::Command::new(&binary);
+    command
+        .args(&plan.argv[1..])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for key in CLIENT_ENV_PASSTHROUGH {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    for (key, value) in &plan.env {
+        command.env(key, value);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| vec![format!("cannot spawn {}: {e}", binary.display())])?;
+    // Readers report over a channel so a grandchild holding the
+    // pipe open after the client exits (or is killed) cannot
+    // hang the spawn; late output past the grace wait is dropped.
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, String, bool)>();
+    if let Some(pipe) = child.stdout.take() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let (text, truncated) = read_capped(pipe);
+            let _ = tx.send((true, text, truncated));
+        });
+    }
+    if let Some(pipe) = child.stderr.take() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let (text, truncated) = read_capped(pipe);
+            let _ = tx.send((false, text, truncated));
+        });
+    }
+    drop(tx);
+    let deadline = std::time::Instant::now() + timeout;
+    let (exit_code, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status.code(), false),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let status = child.wait().ok();
+                    break (status.and_then(|s| s.code()), true);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(vec![format!("cannot wait for client: {e}")]),
+        }
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
+    let grace = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    for _ in 0..2 {
+        let wait = grace.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(wait) {
+            Ok((true, text, truncated)) => {
+                stdout = text;
+                stdout_truncated = truncated;
+            }
+            Ok((false, text, truncated)) => {
+                stderr = text;
+                stderr_truncated = truncated;
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(ClientOutcome {
+        exit_code,
+        timed_out,
+        stdout,
+        stderr,
+        truncated: stdout_truncated || stderr_truncated,
+    })
+}
+
+fn read_capped<R: std::io::Read>(mut pipe: R) -> (String, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < CLIENT_CAPTURE_CAP {
+                    let take = (CLIENT_CAPTURE_CAP - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                    truncated |= take < n;
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (String::from_utf8_lossy(&kept).into_owned(), truncated)
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -681,6 +1032,89 @@ mod tests {
                 Some(plain)
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_spawn_preflight_and_fake_client() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-lg-client-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let client_dir = dir.join("config").join("looking-glass");
+        let tmpfiles_dir = dir.join("tmpfiles");
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&client_dir).unwrap();
+        std::fs::create_dir_all(&tmpfiles_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake = bin_dir.join("looking-glass-client");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho \"config=$XDG_CONFIG_HOME\"\necho \"ld=${LD_PRELOAD:-unset}\"\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let req = LookingGlassRequest {
+            shm_path: dir.join("looking-glass-shm"),
+            ..LookingGlassRequest::default()
+        };
+        // Nothing set up yet: missing ini + missing shm, both named.
+        let errors = plan_client_spawn(&req, &client_dir, &[bin_dir.clone()]).unwrap_err();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        write_looking_glass_config(&req, "crabby", &client_dir, &tmpfiles_dir).unwrap();
+        // Ini present, shm still missing.
+        let errors = plan_client_spawn(&req, &client_dir, &[bin_dir.clone()]).unwrap_err();
+        assert!(errors[0].contains("shm file"), "{errors:?}");
+        prepare_shm_file(&req).unwrap();
+        // Binary absent from probed dirs.
+        let errors = plan_client_spawn(&req, &client_dir, &[]).unwrap_err();
+        assert!(errors[0].contains("not found"), "{errors:?}");
+        // Wrong client dir shape.
+        let errors = plan_client_spawn(&req, &dir.join("config"), &[bin_dir.clone()]).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("must end in")),
+            "{errors:?}"
+        );
+        let plan = plan_client_spawn(&req, &client_dir, &[bin_dir.clone()]).unwrap();
+        assert_eq!(plan.argv, vec![fake.display().to_string()]);
+        assert_eq!(
+            plan.env,
+            vec![(
+                "XDG_CONFIG_HOME".to_string(),
+                dir.join("config").display().to_string()
+            )]
+        );
+        let outcome = spawn_client(&plan, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(!outcome.timed_out);
+        assert!(
+            outcome
+                .stdout
+                .contains(&format!("config={}", dir.join("config").display())),
+            "{}",
+            outcome.stdout
+        );
+        assert!(outcome.stdout.contains("ld=unset"), "{}", outcome.stdout);
+        // Hand-built hostile plans are refused, never panicked on.
+        let mut hostile = plan.clone();
+        hostile.argv.clear();
+        assert!(spawn_client(&hostile, std::time::Duration::from_secs(1)).is_err());
+        hostile.argv = vec![plan.argv[0].clone(), "--evil".into()];
+        assert!(spawn_client(&hostile, std::time::Duration::from_secs(1)).is_err());
+        hostile.argv = plan.argv.clone();
+        hostile
+            .env
+            .push(("LD_PRELOAD".into(), "/tmp/evil.so".into()));
+        let errors = spawn_client(&hostile, std::time::Duration::from_secs(1)).unwrap_err();
+        assert!(errors[0].contains("not allowlisted"), "{errors:?}");
+        // Differing ini is refused at preflight.
+        std::fs::write(client_dir.join("client.ini"), "[app]\nshmFile=/mine\n").unwrap();
+        let errors = plan_client_spawn(&req, &client_dir, &[bin_dir.clone()]).unwrap_err();
+        assert!(errors[0].contains("differs"), "{errors:?}");
+        // Timeout kills a hanging client.
+        std::fs::write(&fake, "#!/bin/sh\nsleep 30\n").unwrap();
+        let outcome = spawn_client(&plan, std::time::Duration::from_millis(200)).unwrap();
+        assert!(outcome.timed_out);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
