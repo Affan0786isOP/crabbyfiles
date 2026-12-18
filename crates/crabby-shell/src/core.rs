@@ -1224,6 +1224,13 @@ pub const CHROME_KEYS: &[&str] = &[
     "clear_all",
     "empty_desktop",
     "type_to_search",
+    "recent",
+    "no_recent_apps",
+    "shortcuts",
+    "shortcut_conflict",
+    "did_you_mean",
+    "back",
+    "forward",
 ];
 
 const EN: &[(&str, &str)] = &[
@@ -1257,6 +1264,13 @@ const EN: &[(&str, &str)] = &[
     ("clear_all", "Clear all"),
     ("empty_desktop", "Your desktop is empty"),
     ("type_to_search", "Type to search"),
+    ("recent", "Recent"),
+    ("no_recent_apps", "Apps you open will appear here"),
+    ("shortcuts", "Keyboard shortcuts"),
+    ("shortcut_conflict", "Shortcut already in use"),
+    ("did_you_mean", "Did you mean"),
+    ("back", "Back"),
+    ("forward", "Forward"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1296,6 +1310,16 @@ const FR: &[(&str, &str)] = &[
     ("clear_all", "Tout effacer"),
     ("empty_desktop", "Votre bureau est vide"),
     ("type_to_search", "Tapez pour rechercher"),
+    ("recent", "Récents"),
+    (
+        "no_recent_apps",
+        "Les applications ouvertes apparaîtront ici",
+    ),
+    ("shortcuts", "Raccourcis clavier"),
+    ("shortcut_conflict", "Raccourci déjà utilisé"),
+    ("did_you_mean", "Vouliez-vous dire"),
+    ("back", "Retour"),
+    ("forward", "Suivant"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -1335,6 +1359,16 @@ const ES: &[(&str, &str)] = &[
     ("clear_all", "Borrar todo"),
     ("empty_desktop", "Tu escritorio está vacío"),
     ("type_to_search", "Escribe para buscar"),
+    ("recent", "Recientes"),
+    (
+        "no_recent_apps",
+        "Las aplicaciones que abras aparecerán aquí",
+    ),
+    ("shortcuts", "Atajos de teclado"),
+    ("shortcut_conflict", "Atajo ya en uso"),
+    ("did_you_mean", "Quisiste decir"),
+    ("back", "Atrás"),
+    ("forward", "Adelante"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -1374,6 +1408,13 @@ const DE: &[(&str, &str)] = &[
     ("clear_all", "Alle löschen"),
     ("empty_desktop", "Ihr Desktop ist leer"),
     ("type_to_search", "Zum Suchen tippen"),
+    ("recent", "Zuletzt verwendet"),
+    ("no_recent_apps", "Geöffnete Apps erscheinen hier"),
+    ("shortcuts", "Tastaturkürzel"),
+    ("shortcut_conflict", "Kürzel bereits verwendet"),
+    ("did_you_mean", "Meinten Sie"),
+    ("back", "Zurück"),
+    ("forward", "Vorwärts"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -1407,6 +1448,13 @@ const AR: &[(&str, &str)] = &[
     ("clear_all", "مسح الكل"),
     ("empty_desktop", "سطح المكتب فارغ"),
     ("type_to_search", "اكتب للبحث"),
+    ("recent", "الأخيرة"),
+    ("no_recent_apps", "ستظهر التطبيقات التي تفتحها هنا"),
+    ("shortcuts", "اختصارات لوحة المفاتيح"),
+    ("shortcut_conflict", "الاختصار مستخدم بالفعل"),
+    ("did_you_mean", "هل تقصد"),
+    ("back", "رجوع"),
+    ("forward", "تقدم"),
 ];
 
 // ---------- shell accessibility tree ----------
@@ -1577,6 +1625,580 @@ pub fn shell_a11y_tree(
         );
     }
     root
+}
+
+// ---------- launch history (Start Recommended frecency) ----------
+
+/// Bounded launch history keyed by exec string (stable across
+/// renames/locales, unlike the display name the shell used to
+/// keep session-only). Start's Recommended pane ranks by
+/// frecency: launch count weighted by how recent the last
+/// launch was, so an app used daily last month does not outrank
+/// the one opened an hour ago forever, and a one-off launch
+/// yesterday does not outrank a daily driver.
+pub const MAX_LAUNCH_HISTORY: usize = 64;
+pub const MAX_LAUNCH_COUNT: u32 = 100_000;
+pub const LAUNCH_HISTORY_HEADER: &str = "crabby-launch-history\t1";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchRecord {
+    pub exec: String,
+    pub count: u32,
+    pub last_unix: i64,
+}
+
+impl LaunchRecord {
+    /// Deterministic frecency score at `now` (unix seconds).
+    /// Clock skew (last launch in the future) counts as "just
+    /// now" rather than exploding the score.
+    pub fn score(&self, now: i64) -> u64 {
+        let age = now.saturating_sub(self.last_unix).max(0);
+        let weight: u64 = if age <= 3_600 {
+            100
+        } else if age <= 86_400 {
+            70
+        } else if age <= 7 * 86_400 {
+            40
+        } else if age <= 30 * 86_400 {
+            20
+        } else {
+            8
+        };
+        // Diminishing returns past ~50 launches: count is
+        // compressed so recency still matters for heavy apps.
+        let count = self.count.min(MAX_LAUNCH_COUNT) as u64;
+        let compressed = count.min(50) + (count.saturating_sub(50) / 10).min(50);
+        compressed * weight
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchHistory {
+    records: Vec<LaunchRecord>,
+}
+
+impl LaunchHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+    pub fn records(&self) -> &[LaunchRecord] {
+        &self.records
+    }
+    pub fn get(&self, exec: &str) -> Option<&LaunchRecord> {
+        self.records.iter().find(|r| r.exec == exec)
+    }
+
+    /// Record one launch. Returns false for an unusable exec
+    /// string (empty/control/over-long) so callers never persist
+    /// junk. When full, the lowest-frecency record (never the
+    /// one just launched) is evicted.
+    pub fn record(&mut self, exec: &str, now: i64) -> bool {
+        let exec = exec.trim();
+        if !field_ok(exec) || exec.chars().any(|c| c.is_control()) || now < 0 {
+            return false;
+        }
+        if let Some(r) = self.records.iter_mut().find(|r| r.exec == exec) {
+            r.count = r.count.saturating_add(1).min(MAX_LAUNCH_COUNT);
+            r.last_unix = r.last_unix.max(now);
+            return true;
+        }
+        if self.records.len() >= MAX_LAUNCH_HISTORY {
+            let victim = self
+                .records
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| (r.score(now), r.last_unix))
+                .map(|(i, _)| i);
+            if let Some(i) = victim {
+                self.records.remove(i);
+            }
+        }
+        self.records.push(LaunchRecord {
+            exec: exec.to_string(),
+            count: 1,
+            last_unix: now,
+        });
+        true
+    }
+
+    /// Records ranked for Recommended: frecency desc, then most
+    /// recent, then exec for a stable order. `exclude` drops
+    /// already-pinned execs so Recommended never repeats Pinned.
+    pub fn ranked(&self, now: i64, limit: usize, exclude: &[&str]) -> Vec<&LaunchRecord> {
+        let mut out: Vec<&LaunchRecord> = self
+            .records
+            .iter()
+            .filter(|r| !exclude.contains(&r.exec.as_str()))
+            .collect();
+        out.sort_by(|a, b| {
+            b.score(now)
+                .cmp(&a.score(now))
+                .then(b.last_unix.cmp(&a.last_unix))
+                .then(a.exec.cmp(&b.exec))
+        });
+        out.truncate(limit);
+        out
+    }
+
+    pub fn forget(&mut self, exec: &str) -> bool {
+        let before = self.records.len();
+        self.records.retain(|r| r.exec != exec);
+        self.records.len() != before
+    }
+    pub fn clear(&mut self) {
+        self.records.clear();
+    }
+    /// Drop records whose exec is no longer installed; returns
+    /// how many were pruned. An empty installed list prunes
+    /// nothing (discovery failure must not wipe history).
+    pub fn prune(&mut self, installed_execs: &[&str]) -> usize {
+        if installed_execs.is_empty() {
+            return 0;
+        }
+        let before = self.records.len();
+        self.records
+            .retain(|r| installed_execs.contains(&r.exec.as_str()));
+        before - self.records.len()
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::from(LAUNCH_HISTORY_HEADER);
+        out.push('\n');
+        for r in &self.records {
+            out.push_str(&format!(
+                "{}\t{}\t{}\n",
+                escape_field(&r.exec),
+                r.count,
+                r.last_unix
+            ));
+        }
+        out
+    }
+
+    /// Tolerant, bounded parse (same rules as the other shell
+    /// persistence): header required, garbled/duplicate/extra-
+    /// column lines skipped, counts and timestamps range-checked
+    /// so a planted file cannot resurrect absurd frecency.
+    pub fn deserialize(text: &str) -> LaunchHistory {
+        let mut history = LaunchHistory::new();
+        let mut lines = text.lines();
+        match lines.next() {
+            Some(h) if h == LAUNCH_HISTORY_HEADER => {}
+            _ => return history,
+        }
+        for line in lines.take(MAX_LAUNCH_HISTORY * 4) {
+            if history.records.len() >= MAX_LAUNCH_HISTORY {
+                break;
+            }
+            let mut parts = line.split('\t');
+            let (Some(exec), Some(count), Some(last), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let exec = unescape_field(exec);
+            let (Ok(count), Ok(last)) = (count.parse::<u32>(), last.parse::<i64>()) else {
+                continue;
+            };
+            // 2100-01-01 cap: beyond that is corruption, not a launch.
+            if !field_ok(&exec)
+                || exec.chars().any(|c| c.is_control())
+                || count == 0
+                || count > MAX_LAUNCH_COUNT
+                || !(0..=4_102_444_800).contains(&last)
+                || history.get(&exec).is_some()
+            {
+                continue;
+            }
+            history.records.push(LaunchRecord {
+                exec,
+                count,
+                last_unix: last,
+            });
+        }
+        history
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        write_persisted_atomic(path, &self.serialize())
+    }
+    pub fn load_from(path: &Path) -> LaunchHistory {
+        LaunchHistory::deserialize(&read_persisted_bounded(path))
+    }
+}
+
+pub fn launch_history_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("launch-history.tsv")
+}
+
+// ---------- shell keyboard shortcuts ----------
+
+/// One normalized key chord: modifiers plus a lowercase key name
+/// ("tab", "left", "f5", "e", "1", "super"). Parsing accepts the
+/// spellings settings UIs and config files actually produce
+/// (Control/Win/Cmd/Meta, Esc, PgUp, Del) and canonicalizes, so
+/// conflict detection compares meaning, not spelling.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Chord {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub super_key: bool,
+    pub key: String,
+}
+
+impl Chord {
+    pub fn new(ctrl: bool, alt: bool, shift: bool, super_key: bool, key: &str) -> Option<Chord> {
+        let key = normalize_key_name(key)?;
+        Some(Chord {
+            ctrl,
+            alt,
+            shift,
+            super_key,
+            key,
+        })
+    }
+    pub fn parse(text: &str) -> Option<Chord> {
+        let (mut ctrl, mut alt, mut shift, mut super_key) = (false, false, false, false);
+        let mut key: Option<String> = None;
+        for part in text.split('+') {
+            let part = part.trim().to_ascii_lowercase();
+            match part.as_str() {
+                "" => return None,
+                "ctrl" | "control" => ctrl = true,
+                "alt" | "option" => alt = true,
+                "shift" => shift = true,
+                "super" | "win" | "windows" | "cmd" | "command" | "meta" => {
+                    // "Super" alone is the Start key itself; as a
+                    // modifier it needs a following key part.
+                    if key.is_some() {
+                        return None;
+                    }
+                    super_key = true;
+                }
+                other => {
+                    if key.is_some() {
+                        return None;
+                    }
+                    key = Some(normalize_key_name(other)?);
+                }
+            }
+        }
+        match key {
+            Some(key) => Some(Chord {
+                ctrl,
+                alt,
+                shift,
+                super_key,
+                key,
+            }),
+            // Bare Super (Start) key.
+            None if super_key && !ctrl && !alt && !shift => Some(Chord {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                super_key: false,
+                key: "super".to_string(),
+            }),
+            None => None,
+        }
+    }
+    pub fn has_modifier(&self) -> bool {
+        self.ctrl || self.alt || self.shift || self.super_key
+    }
+    /// Chords the OS/session owns; the shell must never claim
+    /// them (secure-attention, lock, plain Escape cancel).
+    pub fn is_reserved(&self) -> bool {
+        (self.key == "escape" && !self.has_modifier())
+            || (self.ctrl && self.alt && self.key == "delete")
+            || (self.super_key && self.key == "l" && !self.ctrl && !self.alt && !self.shift)
+    }
+    /// A shell-global chord needs a modifier, except function
+    /// keys and the bare Super key; otherwise it would swallow
+    /// ordinary typing in apps.
+    pub fn is_bindable(&self) -> bool {
+        !self.is_reserved()
+            && (self.has_modifier()
+                || self.key == "super"
+                || (self.key.starts_with('f')
+                    && self.key[1..]
+                        .parse::<u32>()
+                        .is_ok_and(|n| (1..=24).contains(&n))))
+    }
+    /// Canonical display: "Ctrl+Alt+Left", "Alt+Shift+Tab", "F5".
+    pub fn display(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl".into());
+        }
+        if self.alt {
+            parts.push("Alt".into());
+        }
+        if self.shift {
+            parts.push("Shift".into());
+        }
+        if self.super_key {
+            parts.push("Super".into());
+        }
+        parts.push(display_key_name(&self.key));
+        parts.join("+")
+    }
+}
+
+fn normalize_key_name(raw: &str) -> Option<String> {
+    let k = raw.trim().to_ascii_lowercase();
+    let k = match k.as_str() {
+        "esc" => "escape",
+        "del" => "delete",
+        "pgup" | "page_up" => "pageup",
+        "pgdn" | "pgdown" | "page_down" => "pagedown",
+        "return" => "enter",
+        "spacebar" => "space",
+        "arrowleft" => "left",
+        "arrowright" => "right",
+        "arrowup" => "up",
+        "arrowdown" => "down",
+        other => other,
+    };
+    let ok = !k.is_empty()
+        && k.chars().count() <= 16
+        && k.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then(|| k.to_string())
+}
+
+fn display_key_name(key: &str) -> String {
+    match key {
+        "super" => "Super".into(),
+        "escape" => "Esc".into(),
+        "pageup" => "PageUp".into(),
+        "pagedown" => "PageDown".into(),
+        k if k.len() == 1 => k.to_ascii_uppercase(),
+        k if k.starts_with('f') && k[1..].chars().all(|c| c.is_ascii_digit()) => {
+            k.to_ascii_uppercase()
+        }
+        k => {
+            let mut chars = k.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// Shell actions a chord can trigger. Only actions the shell
+/// actually implements get defaults; the rest exist so Settings
+/// can list/rebind them as they land, never as fake bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShellAction {
+    ToggleStart,
+    AltTab,
+    AltTabReverse,
+    WorkspacePrev,
+    WorkspaceNext,
+    Workspace(u8),
+    RefreshDesktop,
+}
+
+impl ShellAction {
+    pub fn id(self) -> String {
+        match self {
+            ShellAction::ToggleStart => "toggle-start".into(),
+            ShellAction::AltTab => "alt-tab".into(),
+            ShellAction::AltTabReverse => "alt-tab-reverse".into(),
+            ShellAction::WorkspacePrev => "workspace-prev".into(),
+            ShellAction::WorkspaceNext => "workspace-next".into(),
+            ShellAction::Workspace(n) => format!("workspace-{n}"),
+            ShellAction::RefreshDesktop => "refresh-desktop".into(),
+        }
+    }
+    pub fn from_id(id: &str) -> Option<ShellAction> {
+        match id {
+            "toggle-start" => Some(ShellAction::ToggleStart),
+            "alt-tab" => Some(ShellAction::AltTab),
+            "alt-tab-reverse" => Some(ShellAction::AltTabReverse),
+            "workspace-prev" => Some(ShellAction::WorkspacePrev),
+            "workspace-next" => Some(ShellAction::WorkspaceNext),
+            "refresh-desktop" => Some(ShellAction::RefreshDesktop),
+            other => other
+                .strip_prefix("workspace-")
+                .and_then(|n| n.parse::<u8>().ok())
+                .filter(|n| (1..=9).contains(n))
+                .map(ShellAction::Workspace),
+        }
+    }
+}
+
+pub const MAX_SHORTCUT_BINDINGS: usize = 128;
+pub const SHORTCUTS_HEADER: &str = "crabby-shortcuts\t1";
+
+/// Chord -> action map with conflict detection and validated
+/// rebinding. Defaults mirror the shell's real key handling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutRegistry {
+    bindings: Vec<(Chord, ShellAction)>,
+}
+
+impl Default for ShortcutRegistry {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+impl ShortcutRegistry {
+    pub fn defaults() -> ShortcutRegistry {
+        let mut bindings = vec![
+            (Chord::parse("Alt+Tab").unwrap(), ShellAction::AltTab),
+            (
+                Chord::parse("Alt+Shift+Tab").unwrap(),
+                ShellAction::AltTabReverse,
+            ),
+            (
+                Chord::parse("Ctrl+Alt+Left").unwrap(),
+                ShellAction::WorkspacePrev,
+            ),
+            (
+                Chord::parse("Ctrl+Alt+Right").unwrap(),
+                ShellAction::WorkspaceNext,
+            ),
+            (Chord::parse("F5").unwrap(), ShellAction::RefreshDesktop),
+        ];
+        for n in 1..=9u8 {
+            bindings.push((
+                Chord::parse(&format!("Ctrl+Alt+{n}")).unwrap(),
+                ShellAction::Workspace(n),
+            ));
+        }
+        ShortcutRegistry { bindings }
+    }
+    pub fn bindings(&self) -> &[(Chord, ShellAction)] {
+        &self.bindings
+    }
+    pub fn action_for(&self, chord: &Chord) -> Option<ShellAction> {
+        self.bindings
+            .iter()
+            .find(|(c, _)| c == chord)
+            .map(|(_, a)| *a)
+    }
+    pub fn chord_for(&self, action: ShellAction) -> Option<&Chord> {
+        self.bindings
+            .iter()
+            .find(|(_, a)| *a == action)
+            .map(|(c, _)| c)
+    }
+    /// Chords claimed by more than one action (empty when the
+    /// registry was built through `rebind`; possible only from a
+    /// hand-edited file, which deserialize already de-dupes).
+    pub fn conflicts(&self) -> Vec<(Chord, Vec<ShellAction>)> {
+        let mut out: Vec<(Chord, Vec<ShellAction>)> = Vec::new();
+        for (chord, action) in &self.bindings {
+            match out.iter_mut().find(|(c, _)| c == chord) {
+                Some((_, actions)) => {
+                    if !actions.contains(action) {
+                        actions.push(*action);
+                    }
+                }
+                None => out.push((chord.clone(), vec![*action])),
+            }
+        }
+        out.retain(|(_, actions)| actions.len() > 1);
+        out
+    }
+    /// Rebind one action, refusing reserved/unbindable chords
+    /// and chords another action already owns. On refusal the
+    /// registry is unchanged and the error names the owner.
+    pub fn rebind(&mut self, action: ShellAction, chord: Chord) -> Result<(), String> {
+        if chord.is_reserved() {
+            return Err(format!("{} is reserved by the system", chord.display()));
+        }
+        if !chord.is_bindable() {
+            return Err(format!(
+                "{} needs a modifier (Ctrl, Alt, Shift or Super)",
+                chord.display()
+            ));
+        }
+        if let Some(owner) = self.action_for(&chord) {
+            if owner != action {
+                return Err(format!(
+                    "{} is already used by {}",
+                    chord.display(),
+                    owner.id()
+                ));
+            }
+            return Ok(());
+        }
+        self.bindings.retain(|(_, a)| *a != action);
+        if self.bindings.len() >= MAX_SHORTCUT_BINDINGS {
+            return Err("too many shortcut bindings".into());
+        }
+        self.bindings.push((chord, action));
+        Ok(())
+    }
+    pub fn unbind(&mut self, action: ShellAction) -> bool {
+        let before = self.bindings.len();
+        self.bindings.retain(|(_, a)| *a != action);
+        self.bindings.len() != before
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::from(SHORTCUTS_HEADER);
+        out.push('\n');
+        for (chord, action) in &self.bindings {
+            out.push_str(&format!("{}\t{}\n", action.id(), chord.display()));
+        }
+        out
+    }
+    /// Tolerant bounded parse over the defaults: a valid file
+    /// replaces defaults wholesale (so unbinding sticks), but a
+    /// missing/garbled header falls back to defaults rather than
+    /// leaving the shell with no shortcuts at all. Unknown
+    /// actions, unbindable/reserved chords and duplicates
+    /// (first wins per chord and per action) are skipped.
+    pub fn deserialize(text: &str) -> ShortcutRegistry {
+        let mut lines = text.lines();
+        match lines.next() {
+            Some(h) if h == SHORTCUTS_HEADER => {}
+            _ => return ShortcutRegistry::defaults(),
+        }
+        let mut bindings: Vec<(Chord, ShellAction)> = Vec::new();
+        for line in lines.take(MAX_SHORTCUT_BINDINGS * 4) {
+            if bindings.len() >= MAX_SHORTCUT_BINDINGS {
+                break;
+            }
+            let mut parts = line.split('\t');
+            let (Some(action), Some(chord), None) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let (Some(action), Some(chord)) =
+                (ShellAction::from_id(action.trim()), Chord::parse(chord))
+            else {
+                continue;
+            };
+            if !chord.is_bindable() || bindings.iter().any(|(c, a)| *c == chord || *a == action) {
+                continue;
+            }
+            bindings.push((chord, action));
+        }
+        ShortcutRegistry { bindings }
+    }
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        write_persisted_atomic(path, &self.serialize())
+    }
+    pub fn load_from(path: &Path) -> ShortcutRegistry {
+        ShortcutRegistry::deserialize(&read_persisted_bounded(path))
+    }
+}
+
+pub fn shortcuts_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("shortcuts.tsv")
 }
 
 #[cfg(test)]
@@ -1969,5 +2591,166 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod leap3_tests {
+    use super::*;
+
+    #[test]
+    fn leap3_launch_history_frecency_and_bounds() {
+        let now = 1_800_000_000;
+        let mut h = LaunchHistory::new();
+        // Daily driver six weeks ago vs one-off an hour ago vs
+        // regular this week: frecency orders regular > daily >
+        // one-off (count compressed, recency weighted).
+        for _ in 0..30 {
+            h.record("daily", now - 40 * 86_400);
+        }
+        h.record("oneoff", now - 3_600);
+        for _ in 0..5 {
+            h.record("regular", now - 86_400);
+        }
+        let ranked: Vec<&str> = h
+            .ranked(now, 6, &[])
+            .iter()
+            .map(|r| r.exec.as_str())
+            .collect();
+        assert_eq!(ranked, ["regular", "daily", "oneoff"]);
+        // Pinned execs are excluded from Recommended.
+        let ranked: Vec<&str> = h
+            .ranked(now, 6, &["regular"])
+            .iter()
+            .map(|r| r.exec.as_str())
+            .collect();
+        assert_eq!(ranked, ["daily", "oneoff"]);
+        // Junk execs refused; future timestamps do not explode.
+        assert!(!h.record("  ", now));
+        assert!(!h.record("bad\texec", now));
+        assert!(!h.record("ok", -1));
+        h.record("skewed", now + 999_999);
+        assert!(h.get("skewed").unwrap().score(now) <= 100);
+        // Cap evicts lowest frecency, never the just-launched.
+        let mut full = LaunchHistory::new();
+        for i in 0..MAX_LAUNCH_HISTORY {
+            full.record(&format!("app{i}"), now - 40 * 86_400);
+        }
+        full.record("brand-new", now);
+        assert_eq!(full.len(), MAX_LAUNCH_HISTORY);
+        assert!(full.get("brand-new").is_some());
+        // Prune: empty installed list is a no-op, real list prunes.
+        assert_eq!(h.prune(&[]), 0);
+        assert_eq!(h.prune(&["daily", "regular", "oneoff", "skewed"]), 0);
+        assert!(h.forget("skewed"));
+        assert_eq!(h.prune(&["daily"]), 2);
+    }
+
+    #[test]
+    fn leap3_launch_history_persistence_is_bounded() {
+        let text = format!(
+            "{LAUNCH_HISTORY_HEADER}\n\
+             files\t12\t1700000000\n\
+             files\t99\t1700000001\n\
+             zero\t0\t1700000000\n\
+             huge\t999999999\t1700000000\n\
+             future\t1\t99999999999\n\
+             extra\t1\t1700000000\tnope\n\
+             bad%09exec\t1\t1700000000\n"
+        );
+        let h = LaunchHistory::deserialize(&text);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h.get("files").unwrap().count, 12);
+        assert!(LaunchHistory::deserialize("garbage").is_empty());
+        // Round-trip, including an exec needing escapes.
+        let mut h = LaunchHistory::new();
+        h.record("my app --flag=100%", 1_700_000_000);
+        let back = LaunchHistory::deserialize(&h.serialize());
+        assert_eq!(back.get("my app --flag=100%").unwrap().count, 1);
+    }
+
+    #[test]
+    fn leap3_shortcut_chords_parse_conflict_and_rebind() {
+        // Spelling variants canonicalize to the same chord.
+        assert_eq!(
+            Chord::parse("control+option+ArrowLeft"),
+            Chord::parse("Ctrl+Alt+Left")
+        );
+        assert_eq!(Chord::parse("Win+E").unwrap().display(), "Super+E");
+        assert_eq!(Chord::parse("Super").unwrap().key, "super");
+        assert!(Chord::parse("Ctrl+").is_none());
+        assert!(Chord::parse("Ctrl+Alt").is_none());
+        assert!(Chord::parse("a+b").is_none());
+
+        let mut reg = ShortcutRegistry::defaults();
+        assert!(reg.conflicts().is_empty());
+        assert_eq!(
+            reg.action_for(&Chord::parse("Ctrl+Alt+3").unwrap()),
+            Some(ShellAction::Workspace(3))
+        );
+        // Reserved and unmodified chords are refused, unchanged.
+        assert!(reg
+            .rebind(
+                ShellAction::ToggleStart,
+                Chord::parse("Ctrl+Alt+Delete").unwrap()
+            )
+            .is_err());
+        assert!(reg
+            .rebind(ShellAction::ToggleStart, Chord::parse("e").unwrap())
+            .is_err());
+        assert!(reg
+            .rebind(ShellAction::ToggleStart, Chord::parse("Escape").unwrap())
+            .is_err());
+        // Conflict names the owner; free chord rebinds and the
+        // old chord is released.
+        let err = reg
+            .rebind(ShellAction::ToggleStart, Chord::parse("Alt+Tab").unwrap())
+            .unwrap_err();
+        assert!(err.contains("alt-tab"), "{err}");
+        reg.rebind(
+            ShellAction::WorkspacePrev,
+            Chord::parse("Super+Left").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            reg.action_for(&Chord::parse("Ctrl+Alt+Left").unwrap()),
+            None
+        );
+        assert_eq!(
+            reg.chord_for(ShellAction::WorkspacePrev).unwrap().display(),
+            "Super+Left"
+        );
+        // Persistence: unbind sticks, garbled file -> defaults,
+        // planted reserved/duplicate rows are skipped.
+        assert!(reg.unbind(ShellAction::RefreshDesktop));
+        let back = ShortcutRegistry::deserialize(&reg.serialize());
+        assert_eq!(back, reg);
+        assert_eq!(
+            ShortcutRegistry::deserialize("nope"),
+            ShortcutRegistry::defaults()
+        );
+        let planted = format!(
+            "{SHORTCUTS_HEADER}\n\
+             toggle-start\tCtrl+Alt+Delete\n\
+             alt-tab\tAlt+Tab\n\
+             workspace-prev\tAlt+Tab\n\
+             bogus-action\tCtrl+Q\n"
+        );
+        let reg = ShortcutRegistry::deserialize(&planted);
+        assert_eq!(reg.bindings().len(), 1);
+        assert_eq!(
+            reg.action_for(&Chord::parse("Alt+Tab").unwrap()),
+            Some(ShellAction::AltTab)
+        );
+    }
+
+    #[test]
+    fn leap3_chrome_keys_cover_new_surfaces() {
+        for key in ["recent", "shortcuts", "did_you_mean", "back", "forward"] {
+            assert!(CHROME_KEYS.contains(&key), "{key}");
+            for locale in ShellLocale::ALL {
+                assert_ne!(locale.t(key), "?", "{key} missing in {}", locale.tag());
+            }
+        }
     }
 }
