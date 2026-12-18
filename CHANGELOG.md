@@ -7,6 +7,67 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Leap-13 planners + agent catalog wiring (2026-12-18)
+- **Explorer organize-by-rules planner**: dry-run move plan
+  from caller-supplied rules (extension/name/size/date
+  conditions, destination and rename templates, collision
+  policies block/skip/rename-suffix, execution order with
+  vacating/temp-staging analysis, folder creation, rule
+  issue/shadow reporting); read-only, nothing moved,
+  sensitive/denied/hidden excluded and counted (core 651
+  tests).
+- **Browser download-queue planner**: concurrency/per-host
+  caps, priority aging, bandwidth/disk budgets, retry
+  backoff, stall restart, and duplicate/executable holds
+  as counts, slots, and budgets only (URLs and file names
+  never returned, nothing started; browser 419 tests).
+- **Mail retention/storage + calendar transition
+  planners**: ordered retention policies (scope/age/
+  automated/size gates, archive/trash/review) with
+  protections that win over the deciding policy,
+  shadow/tie/danger diagnostics, quota-ranked dry run
+  (reclaim only after a user expunge), and a storage
+  report (age buckets, folder/domain/largest); travel/prep
+  legs between consecutive events with location
+  classification, caller route overrides, honest unknown
+  locations, leave-by/slack/severity, ranked proposals,
+  and buffer collision checks (mail+calendar 549 tests;
+  planner-only, no sending, sync, geocoding, or write-back).
+- **Backup coverage, office compare/merge, store
+  rollout-wave planners**: restore-coverage RPO/RTO,
+  historical gap breaches, verified-age, and
+  location-class redundancy (facade points honestly
+  unverified/location-unknown); Writer compare
+  (added/removed/modified/formatting-only, word diffs,
+  similarity) and three-way merge plan (manual policy,
+  conflicts reported, never applied); fleet rollout-wave
+  advance/hold/halt/rollback advice plus beta-to-stable
+  promotion gate over caller-supplied aggregates (signed
+  manifest/publisher pipeline stays the enforcement point;
+  backup 186, office 126, store 140 tests).
+- **Shell session-restore + search index-maintenance
+  planners**: saved-session health (age, crash-loop
+  quarantine, duplicates) and paced restore waves with
+  monitor/workspace reconciliation (host executes, facade
+  launches/moves nothing); index staleness/health scoring,
+  incremental vs full-rebuild, privacy-exclusion purge
+  first, battery/disk/budget deferrals over caller-supplied
+  root statistics (walks and deletes nothing; shell 599 +
+  search 99 tests, with 1 pre-existing
+  packaging-registry failure on the base).
+- **Agent catalog**: all 14 Leap-13 facade verbs wired
+  into the bus (631 to **645**; the shell/search four were
+  auto-counted in descriptors since the 631 pin with
+  placeholder mutates/schema and no dispatch, now wired
+  for real). Thirteen are read-only planners;
+  `shell.plan_session_restore` is control+confirmation in
+  the facade (host executes the waves). Sensitive
+  classification for mail retention/storage, calendar
+  transitions, backup coverage, office compare/merge,
+  shell session verbs, and search index maintenance, so
+  `readonly` excludes them; session window titles are
+  withheld at the bus.
+
 ### Leap-12 planners + agent catalog wiring (2026-12-18)
 - **Explorer duplicate-detection planner**: metadata-only
   size/name pre-grouping, hash-tier escalation schedule,

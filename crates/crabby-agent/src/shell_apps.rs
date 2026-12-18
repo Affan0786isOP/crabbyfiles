@@ -111,6 +111,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "export_settings_bundle"
                 | "plan_settings_import"
                 | "plan_profile_migration"
+                // Leap-13 session snapshot verbs name the
+                // user's apps (crash-loop / restore waves),
+                // same inventory class as workspace layouts.
+                // Window titles are withheld at the bus.
+                | "assess_session_health"
+                | "plan_session_restore"
         ) | ("notifications", "list" | "search")
             | ("wm", "list_windows")
             // search.query returns file names/paths and (when
@@ -118,7 +124,14 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             // personal metadata, never a readonly freebie. The
             // verb is `query`; a stale `search` entry here left
             // it readable under the readonly grant.
-            | ("search", "query" | "facets" | "query_grouped" | "federation_plan")
+            // Leap-13 index maintenance echoes caller root
+            // labels (paths/names); assess_index_health is
+            // counts/notes only and stays a plain read.
+            | (
+                "search",
+                "query" | "facets" | "query_grouped" | "federation_plan"
+                    | "plan_index_maintenance"
+            )
             | (
                 "eventviewer",
                 "load" | "query" | "export" | "describe" | "apply_view" | "list_views"
@@ -242,6 +255,249 @@ fn facade_desc(
 
 fn strings(items: &[String]) -> Json {
     Json::Arr(items.iter().map(Json::s).collect())
+}
+
+fn strs_arg(args: &Json, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Json::as_arr)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Json::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Leap-13 saved-session snapshot from bus args: caller/host
+/// supplied (the adapter holds no live session snapshot, so
+/// none supplied = an empty snapshot saved now, never an
+/// invented desktop).
+fn saved_session_arg(args: &Json, now: i64) -> Result<crabby_shell::SavedSession, BusError> {
+    use crabby_shell::workspace_layouts::{LayoutWindowState, RelativeGeo};
+    let mut session = crabby_shell::SavedSession::new(
+        args.get("saved_at").and_then(Json::as_i64).unwrap_or(now),
+        opt_bool(args, "clean_shutdown", true),
+    );
+    session.active_workspace = opt_u64(args, "active_workspace").unwrap_or(0) as usize;
+    session.mru_apps = strs_arg(args, "mru_apps");
+    if let Some(Json::Arr(rows)) = args.get("windows") {
+        for row in rows {
+            let app_id =
+                row.get("app_id")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "each windows row needs a string app_id".into(),
+                    })?;
+            let geometry = RelativeGeo::new(
+                opt_u64(row, "x_milli").unwrap_or(0) as u32,
+                opt_u64(row, "y_milli").unwrap_or(0) as u32,
+                opt_u64(row, "w_milli").unwrap_or(1000) as u32,
+                opt_u64(row, "h_milli").unwrap_or(1000) as u32,
+            );
+            let mut window = crabby_shell::SavedWindow::new(
+                app_id,
+                opt_u64(row, "workspace").unwrap_or(0) as usize,
+                geometry,
+            );
+            window.title = opt_str(row, "title").unwrap_or("").to_string();
+            window.monitor_name = opt_str(row, "monitor_name").unwrap_or("").to_string();
+            if let Some(n) = opt_u64(row, "scale_milli") {
+                window.scale_milli = n as u32;
+            }
+            window.state = match opt_str(row, "state").unwrap_or("normal") {
+                "normal" => LayoutWindowState::Normal,
+                "minimized" => LayoutWindowState::Minimized,
+                "maximized" => LayoutWindowState::Maximized,
+                "fullscreen" => LayoutWindowState::Fullscreen,
+                other => {
+                    return Err(BusError::InvalidInput {
+                        reason: format!(
+                            "unknown window state {other:?} \
+                             (normal|minimized|maximized|fullscreen)"
+                        ),
+                    })
+                }
+            };
+            window.sticky = opt_bool(row, "sticky", false);
+            if let Some(n) = opt_u64(row, "focus_rank") {
+                window.focus_rank = n.min(u64::from(u32::MAX)) as u32;
+            }
+            window.depends_on = strs_arg(row, "depends_on");
+            window.crash_count = opt_u64(row, "crash_count").unwrap_or(0) as u32;
+            window.last_crash_at = row.get("last_crash_at").and_then(Json::as_i64);
+            session.windows.push(window);
+        }
+    }
+    Ok(session)
+}
+
+fn session_policy_arg(args: &Json) -> crabby_shell::SessionRestorePolicy {
+    let mut policy = crabby_shell::SessionRestorePolicy::default();
+    if let Some(n) = args.get("max_age_secs").and_then(Json::as_i64) {
+        policy.max_age_secs = n;
+    }
+    if let Some(n) = opt_u64(args, "stagger_ms") {
+        policy.stagger_ms = n.min(u64::from(u32::MAX)) as u32;
+    }
+    if let Some(n) = opt_u64(args, "max_parallel_launches") {
+        policy.max_parallel_launches = n as usize;
+    }
+    if let Some(n) = opt_u64(args, "crash_loop_threshold") {
+        policy.crash_loop_threshold = n.min(u64::from(u32::MAX)) as u32;
+    }
+    if let Some(n) = args.get("crash_loop_window_secs").and_then(Json::as_i64) {
+        policy.crash_loop_window_secs = n;
+    }
+    if let Some(v) = args.get("restore_minimized").and_then(Json::as_bool) {
+        policy.restore_minimized = v;
+    }
+    if let Some(v) = args.get("restore_focus").and_then(Json::as_bool) {
+        policy.restore_focus = v;
+    }
+    policy
+}
+
+/// One planned session step as JSON; window titles withheld.
+fn session_step_json(step: &crabby_shell::SessionStep) -> Json {
+    use crabby_shell::SessionStep;
+    match step {
+        SessionStep::Launch {
+            app_id,
+            workspace,
+            monitor_index,
+            target,
+            state,
+            sticky,
+            monitor_fallback,
+            scale_changed,
+            ..
+        }
+        | SessionStep::PlaceExisting {
+            app_id,
+            workspace,
+            monitor_index,
+            target,
+            state,
+            sticky,
+            monitor_fallback,
+            scale_changed,
+            ..
+        } => Json::obj(vec![
+            (
+                "kind",
+                Json::s(match step {
+                    SessionStep::Launch { .. } => "launch",
+                    _ => "place_existing",
+                }),
+            ),
+            ("app_id", Json::s(app_id)),
+            ("workspace", Json::Num(*workspace as f64)),
+            ("monitor_index", Json::Num(*monitor_index as f64)),
+            (
+                "target",
+                Json::obj(vec![
+                    ("x", Json::Num(target.x as f64)),
+                    ("y", Json::Num(target.y as f64)),
+                    ("w", Json::Num(target.w as f64)),
+                    ("h", Json::Num(target.h as f64)),
+                ]),
+            ),
+            ("state", Json::s(state.label())),
+            ("sticky", Json::Bool(*sticky)),
+            ("monitor_fallback", Json::Bool(*monitor_fallback)),
+            ("scale_changed", Json::Bool(*scale_changed)),
+        ]),
+        SessionStep::Skip { app_id, reason } => Json::obj(vec![
+            ("kind", Json::s("skip")),
+            ("app_id", Json::s(app_id)),
+            ("reason", Json::s(reason)),
+        ]),
+    }
+}
+
+/// Leap-13 index root statistics from bus args (caller/host
+/// supplied; the facade walks no filesystem).
+fn index_roots_arg(args: &Json) -> Result<Vec<crabby_search::RootState>, BusError> {
+    let mut roots = Vec::new();
+    if let Some(Json::Arr(rows)) = args.get("roots") {
+        for row in rows {
+            let label =
+                row.get("label")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "each roots row needs a string label".into(),
+                    })?;
+            let kind = match opt_str(row, "kind").unwrap_or("documents") {
+                "documents" => crabby_search::RootKind::Documents,
+                "apps" => crabby_search::RootKind::Apps,
+                "catalog" => crabby_search::RootKind::Catalog,
+                "removable" => crabby_search::RootKind::Removable,
+                "other" => crabby_search::RootKind::Other,
+                other => {
+                    return Err(BusError::InvalidInput {
+                        reason: format!(
+                            "unknown root kind {other:?} \
+                             (documents|apps|catalog|removable|other)"
+                        ),
+                    })
+                }
+            };
+            let mut root = crabby_search::RootState::new(label, kind);
+            root.indexed_files = opt_u64(row, "indexed_files").unwrap_or(0);
+            root.changed_files = opt_u64(row, "changed_files").unwrap_or(0);
+            root.error_files = opt_u64(row, "error_files").unwrap_or(0);
+            root.excluded_indexed_files = opt_u64(row, "excluded_indexed_files").unwrap_or(0);
+            root.last_indexed_at = row.get("last_indexed_at").and_then(Json::as_i64);
+            if let Some(n) = opt_u64(row, "schema_version") {
+                root.schema_version = n.min(u64::from(u32::MAX)) as u32;
+            }
+            root.recent_query_hits = opt_u64(row, "recent_query_hits").unwrap_or(0);
+            root.available = opt_bool(row, "available", true);
+            roots.push(root);
+        }
+    }
+    Ok(roots)
+}
+
+fn index_policy_arg(args: &Json) -> crabby_search::MaintenancePolicy {
+    let mut policy = crabby_search::MaintenancePolicy::default();
+    if let Some(n) = args.get("stale_after_secs").and_then(Json::as_i64) {
+        policy.stale_after_secs = n;
+    }
+    if let Some(n) = opt_u64(args, "current_schema_version") {
+        policy.current_schema_version = n.min(u64::from(u32::MAX)) as u32;
+    }
+    if let Some(n) = opt_u64(args, "rebuild_error_permille") {
+        policy.rebuild_error_permille = n.min(u64::from(u32::MAX)) as u32;
+    }
+    if let Some(n) = opt_u64(args, "rebuild_churn_permille") {
+        policy.rebuild_churn_permille = n.min(u64::from(u32::MAX)) as u32;
+    }
+    if let Some(n) = opt_u64(args, "max_files_per_run") {
+        policy.max_files_per_run = n;
+    }
+    if let Some(n) = opt_u64(args, "max_estimated_ms_per_run") {
+        policy.max_estimated_ms_per_run = n;
+    }
+    if let Some(n) = opt_u64(args, "estimated_files_per_sec") {
+        policy.estimated_files_per_sec = n;
+    }
+    if let Some(v) = args.get("defer_on_battery").and_then(Json::as_bool) {
+        policy.defer_on_battery = v;
+    }
+    if let Some(v) = args
+        .get("defer_rebuild_when_active")
+        .and_then(Json::as_bool)
+    {
+        policy.defer_rebuild_when_active = v;
+    }
+    if let Some(n) = opt_u64(args, "min_free_disk_permille_of_index") {
+        policy.min_free_disk_permille_of_index = n.min(u64::from(u32::MAX)) as u32;
+    }
+    policy.exclusion_patterns = strs_arg(args, "exclusion_patterns");
+    policy
 }
 
 // ---------------------------------------------------------------- shell
@@ -690,6 +946,51 @@ impl SemanticApp for ShellApp {
                         false,
                         schema(&[("scope", "string", false), ("value", "string", false)]),
                     ),
+                    // Leap-13 session snapshot planners over a
+                    // caller/host-supplied snapshot (none = empty
+                    // snapshot saved now): health is a read; the
+                    // restore plan is control+confirmation in
+                    // the facade (host executes the waves), so
+                    // mutates=true here even though the facade
+                    // itself launches/moves nothing.
+                    "assess_session_health" => (
+                        false,
+                        schema(&[
+                            ("saved_at", "integer", false),
+                            ("clean_shutdown", "boolean", false),
+                            ("active_workspace", "integer", false),
+                            ("windows", "array", false),
+                            ("mru_apps", "array", false),
+                            ("max_age_secs", "integer", false),
+                            ("stagger_ms", "integer", false),
+                            ("max_parallel_launches", "integer", false),
+                            ("crash_loop_threshold", "integer", false),
+                            ("crash_loop_window_secs", "integer", false),
+                            ("restore_minimized", "boolean", false),
+                            ("restore_focus", "boolean", false),
+                        ]),
+                    ),
+                    "plan_session_restore" => (
+                        true,
+                        schema(&[
+                            ("saved_at", "integer", false),
+                            ("clean_shutdown", "boolean", false),
+                            ("active_workspace", "integer", false),
+                            ("windows", "array", false),
+                            ("mru_apps", "array", false),
+                            ("max_age_secs", "integer", false),
+                            ("stagger_ms", "integer", false),
+                            ("max_parallel_launches", "integer", false),
+                            ("crash_loop_threshold", "integer", false),
+                            ("crash_loop_window_secs", "integer", false),
+                            ("restore_minimized", "boolean", false),
+                            ("restore_focus", "boolean", false),
+                            ("monitors", "array", false),
+                            ("workspace_count", "integer", false),
+                            ("installed_apps", "array", false),
+                            ("running_apps", "array", false),
+                        ]),
+                    ),
                     _ => (true, schema(&[])),
                 };
                 facade_desc(
@@ -1048,6 +1349,133 @@ impl SemanticApp for ShellApp {
                         ),
                     ),
                 ]))
+            }
+            "assess_session_health" => {
+                let session = saved_session_arg(args, now)?;
+                let policy = session_policy_arg(args);
+                let health = self
+                    .api
+                    .assess_session_health(&session, &policy, now)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("score", Json::Num(health.score as f64)),
+                    ("age_secs", Json::Num(health.age_secs as f64)),
+                    ("stale", Json::Bool(health.stale)),
+                    ("future_dated", Json::Bool(health.future_dated)),
+                    ("crash_loop_apps", strings(&health.crash_loop_apps)),
+                    (
+                        "duplicate_windows",
+                        Json::Num(health.duplicate_windows as f64),
+                    ),
+                    ("notes", strings(&health.notes)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only session-health assessment over the caller-supplied snapshot (none supplied = empty snapshot saved now); counts and app ids only, no window titles",
+                        ),
+                    ),
+                ]))
+            }
+            "plan_session_restore" => {
+                let session = saved_session_arg(args, now)?;
+                let policy = session_policy_arg(args);
+                let mut monitors = Vec::new();
+                if let Some(Json::Arr(rows)) = args.get("monitors") {
+                    for row in rows {
+                        monitors.push(crabby_shell::MonitorInfo::new(
+                            opt_str(row, "name").unwrap_or(""),
+                            crabby_wm::model::Geo::new(
+                                row.get("x").and_then(Json::as_i64).unwrap_or(0) as i32,
+                                row.get("y").and_then(Json::as_i64).unwrap_or(0) as i32,
+                                opt_u64(row, "w").unwrap_or(1920) as i32,
+                                opt_u64(row, "h").unwrap_or(1080) as i32,
+                            ),
+                            opt_bool(row, "primary", monitors.is_empty()),
+                            opt_u64(row, "scale_milli").unwrap_or(1000) as u32,
+                        ));
+                    }
+                }
+                if monitors.is_empty() {
+                    // No topology supplied: one primary monitor
+                    // with a nominal work area, named as such in
+                    // the note; never a guessed real layout.
+                    monitors.push(crabby_shell::MonitorInfo::new(
+                        "",
+                        crabby_wm::model::Geo::new(0, 0, 1920, 1080),
+                        true,
+                        1000,
+                    ));
+                }
+                let env = crabby_shell::RestoreEnvironment {
+                    monitors,
+                    workspace_count: opt_u64(args, "workspace_count").unwrap_or(1) as usize,
+                    installed_apps: strs_arg(args, "installed_apps").into_iter().collect(),
+                    running_apps: strs_arg(args, "running_apps").into_iter().collect(),
+                    now,
+                };
+                let plan = self
+                    .api
+                    .plan_session_restore(&session, &env, &policy, confirmed, now)
+                    .map_err(err)?;
+                // Control+confirmation plan: the facade
+                // launches/moves nothing, the host executes.
+                mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(plan.summary())),
+                        ("verdict", Json::s(plan.verdict.label())),
+                        ("launches", Json::Num(plan.launches() as f64)),
+                        ("placements", Json::Num(plan.placements() as f64)),
+                        (
+                            "total_stagger_ms",
+                            Json::Num(plan.total_stagger_ms() as f64),
+                        ),
+                        (
+                            "waves",
+                            Json::Arr(
+                                plan.waves
+                                    .iter()
+                                    .map(|wave| {
+                                        Json::obj(vec![
+                                            ("delay_ms", Json::Num(wave.delay_ms as f64)),
+                                            (
+                                                "steps",
+                                                Json::Arr(
+                                                    wave.steps
+                                                        .iter()
+                                                        .map(session_step_json)
+                                                        .collect(),
+                                                ),
+                                            ),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "skips",
+                            Json::Arr(plan.skips.iter().map(session_step_json).collect()),
+                        ),
+                        ("warnings", strings(&plan.warnings)),
+                        (
+                            "active_workspace",
+                            Json::Num(plan.active_workspace as f64),
+                        ),
+                        (
+                            "focus_app",
+                            plan.focus_app.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        ("mru_apps", strings(&plan.mru_apps)),
+                        ("session_age_secs", Json::Num(plan.session_age_secs as f64)),
+                        ("clean_shutdown", Json::Bool(plan.clean_shutdown)),
+                        (
+                            "note",
+                            Json::s(
+                                "session-restore plan only over the caller-supplied snapshot/environment (none supplied = empty snapshot, one nominal primary monitor, no installed apps assumed); the facade launches and moves nothing, the host executes the waves, window titles withheld",
+                            ),
+                        ),
+                    ]),
+                    "plan only; host has not executed the restore waves, nothing launched or moved",
+                )
             }
             "privacy_overview" => {
                 let kinds = self.api.privacy_overview(now).map_err(err)?;
@@ -2566,6 +2994,48 @@ impl SemanticApp for SearchApp {
                         false,
                         schema(&[("scope", "string", false), ("value", "string", false)]),
                     ),
+                    // Leap-13 index maintenance/health planners
+                    // over caller-supplied root statistics:
+                    // read-only (maintenance sensitive: root
+                    // labels echoed; health counts only).
+                    "plan_index_maintenance" => (
+                        false,
+                        schema(&[
+                            ("roots", "array", false),
+                            ("stale_after_secs", "integer", false),
+                            ("current_schema_version", "integer", false),
+                            ("rebuild_error_permille", "integer", false),
+                            ("rebuild_churn_permille", "integer", false),
+                            ("max_files_per_run", "integer", false),
+                            ("max_estimated_ms_per_run", "integer", false),
+                            ("estimated_files_per_sec", "integer", false),
+                            ("defer_on_battery", "boolean", false),
+                            ("defer_rebuild_when_active", "boolean", false),
+                            ("min_free_disk_permille_of_index", "integer", false),
+                            ("exclusion_patterns", "array", false),
+                            ("on_battery", "boolean", false),
+                            ("user_active", "boolean", false),
+                            ("disk_free_bytes", "integer", false),
+                            ("index_bytes", "integer", false),
+                        ]),
+                    ),
+                    "assess_index_health" => (
+                        false,
+                        schema(&[
+                            ("roots", "array", false),
+                            ("stale_after_secs", "integer", false),
+                            ("current_schema_version", "integer", false),
+                            ("rebuild_error_permille", "integer", false),
+                            ("rebuild_churn_permille", "integer", false),
+                            ("max_files_per_run", "integer", false),
+                            ("max_estimated_ms_per_run", "integer", false),
+                            ("estimated_files_per_sec", "integer", false),
+                            ("defer_on_battery", "boolean", false),
+                            ("defer_rebuild_when_active", "boolean", false),
+                            ("min_free_disk_permille_of_index", "integer", false),
+                            ("exclusion_patterns", "array", false),
+                        ]),
+                    ),
                     _ => (true, schema(&[])),
                 };
                 facade_desc(
@@ -2903,6 +3373,88 @@ impl SemanticApp for SearchApp {
                         "note",
                         Json::s(
                             "read-only forget plan; steps and entry count only, deletes nothing, no history contents exposed",
+                        ),
+                    ),
+                ]))
+            }
+            "plan_index_maintenance" => {
+                let roots = index_roots_arg(args)?;
+                let policy = index_policy_arg(args);
+                let conditions = crabby_search::MaintenanceConditions {
+                    now,
+                    on_battery: opt_bool(args, "on_battery", false),
+                    user_active: opt_bool(args, "user_active", false),
+                    disk_free_bytes: opt_u64(args, "disk_free_bytes").unwrap_or(u64::MAX),
+                    index_bytes: opt_u64(args, "index_bytes").unwrap_or(0),
+                };
+                let v = self
+                    .api
+                    .plan_index_maintenance(&roots, &conditions, &policy, now)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    (
+                        "roots",
+                        Json::Arr(
+                            v.roots
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("label", Json::s(&r.label)),
+                                        ("kind", Json::s(&r.kind)),
+                                        ("action", Json::s(&r.action)),
+                                        ("priority", Json::Num(r.priority as f64)),
+                                        (
+                                            "estimated_files",
+                                            Json::Num(r.estimated_files as f64),
+                                        ),
+                                        (
+                                            "estimated_ms",
+                                            Json::Num(r.estimated_ms as f64),
+                                        ),
+                                        ("reason", Json::s(&r.reason)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("health_score", Json::Num(v.health_score as f64)),
+                    ("health_grade", Json::s(&v.health_grade)),
+                    ("health_notes", strings(&v.health_notes)),
+                    ("warnings", strings(&v.warnings)),
+                    ("planned_files", Json::Num(v.planned_files as f64)),
+                    (
+                        "planned_estimated_ms",
+                        Json::Num(v.planned_estimated_ms as f64),
+                    ),
+                    (
+                        "next_run_at",
+                        v.next_run_at
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only index-maintenance plan over caller-supplied root statistics (none supplied = no roots); walks no filesystem, opens no index, deletes nothing - a planned privacy purge is a host step, not an executed one",
+                        ),
+                    ),
+                ]))
+            }
+            "assess_index_health" => {
+                let roots = index_roots_arg(args)?;
+                let policy = index_policy_arg(args);
+                let (score, grade, notes) = self
+                    .api
+                    .assess_index_health(&roots, &policy, now)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("score", Json::Num(score as f64)),
+                    ("grade", Json::s(&grade)),
+                    ("notes", strings(&notes)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only index health over caller-supplied root statistics (none supplied = no roots); counts and notes only",
                         ),
                     ),
                 ]))

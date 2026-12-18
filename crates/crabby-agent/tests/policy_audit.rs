@@ -576,8 +576,10 @@ fn facade_audit_reports_surface_gaps() {
     // executing verbs are confirmation-gated and plan-bound).
     // media.bookmark stores a sensitive position.
     // mail.run_vacation_trigger queues auto-replies and its
-    // report names the recipients. All are excluded from
-    // `readonly`.
+    // report names the recipients. shell.plan_session_restore
+    // (Leap-13) is control+confirmation one step from
+    // relaunching the desktop and names the user's apps.
+    // All are excluded from `readonly`.
     assert_eq!(
         audit.sensitive_mutating,
         vec![
@@ -587,6 +589,7 @@ fn facade_audit_reports_surface_gaps() {
             "backup.plan_restore",
             "backup.plan_bundle_import",
             "shell.request_screenshot",
+            "shell.plan_session_restore",
             "eventviewer.load",
             "eventviewer.apply_view"
         ]

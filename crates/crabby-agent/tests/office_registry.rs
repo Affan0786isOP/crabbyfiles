@@ -30,7 +30,7 @@ fn office_verbs_registered_and_deny_by_default() {
         .into_iter()
         .filter(|(d, _, _)| d.app == "office")
         .collect();
-    assert_eq!(office.len(), 12); // +history_plan (Leap-11)
+    assert_eq!(office.len(), 14); // +writer_compare_plan/writer_merge_plan (Leap-13)
     assert_eq!(
         office.iter().filter(|(d, _, _)| d.mutates).count(),
         5,
@@ -42,8 +42,8 @@ fn office_verbs_registered_and_deny_by_default() {
         .all(|(d, _, _)| d.requires_confirmation));
     assert_eq!(
         office.iter().filter(|(d, _, _)| d.sensitive).count(),
-        7,
-        "seven content reads are sensitive, excluded from readonly"
+        9,
+        "nine content reads are sensitive, excluded from readonly"
     );
 
     let err = reg
