@@ -9,9 +9,13 @@
 //! embedded pane's fixed-shell spawn is not.
 
 pub mod agent;
+pub mod bookmarks;
+pub mod color_scheme;
 pub mod i18n;
+pub mod keybindings;
 pub mod links;
 pub mod panes;
+pub mod paste_guard;
 pub mod persistence;
 pub mod profile_import;
 pub mod profiles;
@@ -24,7 +28,7 @@ pub mod tabs;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    HealthInfo, ProfileInfo, TabSummary,
+    HealthInfo, ProfileInfo, SearchHit, TabSummary,
 };
 
 #[allow(dead_code)] // embedded-pane surface we do not all use
