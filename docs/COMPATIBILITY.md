@@ -1,19 +1,30 @@
 # Compatibility: Proton/Wine detection, seamless VM, failure learning
 
 Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
-`crabby-compat detect | plan <program> | open <program> |
+`crabby-compat detect | plan <program> |
+open <program> [--execute] [--prefix DIR] [--timeout-secs N] |
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 [--win32] | prefix plan-delete <dir> |
 prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
 image inspect <disk> | media inspect <install.iso> |
-profile templates | vm-plan [name] | classify <code> <stderr...> |
+profile templates | vm-plan [name] [--guest windows|linux]
+[--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
-tools | run <program> [--execute] | vm-run [name] [--execute] |
+tools | run <program> [--execute] |
+vm-run [name] [--execute] [--guest windows|linux]
+[--share-virtiofs tag=/abs/path[:ro]]... |
 gaming import <settings.txt> [--program <exe>] |
- guest-agent check <capture.bin> | qmp plan <command> [tag]
-  [vmstate] | qmp check <transcript.txt> |
-qmp exec <socket> <command> [tag] [vmstate] [--execute]`.
-`run`/`vm-run` are dry-run by default; only `--execute` spawns.
+ guest-agent check <capture.bin> | guest-agent serve <socket> |
+  guest-agent channel-plan | qmp plan <command> [tag] [vmstate] |
+  qmp check <transcript.txt> |
+  qmp exec <socket> <command> [tag] [vmstate] [--execute] |
+  learn show|consent|record-failure|record-success|recommend|
+  forget|exclude|include|prune <store>`.
+`run`/`vm-run`/`open` are dry-run by default; only `--execute`
+spawns. `open --execute` (the `.desktop` association target)
+launches only on a Launch decision, through the same guarded
+plan/execute path as `run`; AskUser/SeamlessVm/Reject decisions
+refuse to launch, and `assoc decide` stays decision-only.
 
 ## What is real
 
@@ -48,6 +59,13 @@ qmp exec <socket> <command> [tag] [vmstate] [--execute]`.
   avoided while an alternative exists. Kernel anti-cheat history
   produces a seamless-VM/native-Windows suggestion, because
   Proton/Wine cannot load a Windows kernel driver by design.
+  The store is reachable from the CLI (`learn ... <store.txt>`):
+  recording is opt-in (`learn consent <store> on`; a missing
+  store records nothing and `record-*` exits 1 saying so),
+  per-program exclusion, forget/prune erasure, and `recommend`
+  ranking detected runtimes from the recorded history. Saves are
+  atomic (temp file + rename), owner-only (0600), refuse a
+  symlinked target, and reads are capped at 1 MiB.
 - **Seamless VM subset**: spec validation against host caps
   (KVM, RAM, CPUs, QEMU presence), a QEMU dry-run argv (q35,
   KVM or honest TCG downgrade with warning, QXL + SPICE display,
@@ -193,8 +211,12 @@ qmp exec <socket> <command> [tag] [vmstate] [--execute]`.
   dry-run unless `--execute`): the hello-ack is pinned to the
   offered caps/version, outbound messages are held to the
   negotiated caps and the advertised clipboard ceiling, and
-  inbound host messages are validated over a Unix socket that
-  must already exist (never created). The virtio-serial wiring
+  inbound host messages are validated (including a 1 MiB
+  guest-side inbound clipboard ceiling) over a Unix socket
+  that must already exist (never created); the collection
+  wait is a total deadline and a mid-frame timeout is an
+  error, not a clean end. The session validator is portable;
+  the socket transport is Unix-only with a non-Unix stub. The virtio-serial wiring
   is planned (`virtio_serial.rs`, CLI
   `guest-agent channel-plan`): chardev Unix-socket +
   virtio-serial-pci + virtserialport
@@ -220,9 +242,15 @@ qmp exec <socket> <command> [tag] [vmstate] [--execute]`.
   and emitted as data — nothing spawns QEMU or opens a socket,
   and no real SPICE session is verified. Non-loopback binds are
   refused by construction.
-- virtiofs shared folders are planned (daemon argv + device),
-  not executed: nothing spawns virtiofsd or QEMU here, and a
-  real Linux-guest mount is unproven. GPU passthrough is
+- virtiofs shared folders have a guarded daemon supervisor
+  (`daemon.rs`): `vm-plan`/`vm-run --guest linux
+  --share-virtiofs tag=/abs/path[:ro]` plan the daemon argv +
+  device, and `vm-run --execute` spawns each `virtiofsd`
+  (exact argv shape re-validated, detected binary pinned,
+  existing socket refused, socket-ready wait, kill + socket
+  cleanup after QEMU exits; dry-run spawns nothing). Evidence
+  is a fake-`virtiofsd` fixture; no real virtiofsd/QEMU run or
+  Linux-guest mount is proven yet. GPU passthrough is
   planning only (`vfio.rs`, CLI `vfio groups|plan`): IOMMU
   groups are probed from sysfs, whole-group and boot-VGA rules
   are enforced, and the plan carries `vfio-pci` QEMU fragments
@@ -254,7 +282,9 @@ qmp exec <socket> <command> [tag] [vmstate] [--execute]`.
   `system_powerdown` is an ACPI request the guest may ignore,
   and `quit` is a hard stop.
 - Failure learning is counts, not a model, and only as good as
-  the recorded history. Signatures are stored locally only.
+  the recorded history. Signatures are stored locally only, in a
+  caller-supplied store file; nothing records until consent is
+  switched on, and the shell UI does not call the `learn` CLI yet.
 - Settings gaming profiles are importable (`gaming.rs`): the
   compat-relevant lines of the GamingSettings text form
   (`compat=`/`game=`/`default_compat_profile_id=`) are parsed and

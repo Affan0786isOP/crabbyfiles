@@ -27,6 +27,7 @@
 //!   the machine.
 
 pub mod association;
+pub mod daemon;
 pub mod detection;
 pub mod exec;
 pub mod gaming;
@@ -53,6 +54,7 @@ pub mod vmimage;
 pub use association::{
     decide_open, install_association, parse_lnk_target, AssociationTable, Handler, OpenDecision,
 };
+pub use daemon::{parse_daemon_argv, DaemonSpec, DaemonSupervisor};
 pub use detection::{
     classify_windows_binary, detect_runtimes, parse_version_key, BinaryKind, PeArch, ProbeRoots,
     RuntimeInstall, RuntimeKind, RuntimeSource,
@@ -72,15 +74,17 @@ pub use guest_agent::{
     decode_frame, decode_stream, encode_message, AgentMessage, AgentSession, ClipboardFormat,
     SessionState, MAX_STREAM_MESSAGES,
 };
-pub use guest_agent_client::{run_client, ClientReport, ClientSession, MAX_RECEIVED_MESSAGES};
+pub use guest_agent_client::{
+    run_client, ClientReport, ClientSession, MAX_INBOUND_CLIPBOARD_BYTES, MAX_RECEIVED_MESSAGES,
+};
 pub use guest_transport::{serve_session, TransportReport, DEFAULT_MAX_MESSAGES};
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
     RuntimeChoice,
 };
 pub use learning::{
-    classify_failure, FailureKind, FailureRecord, FailureStore, LearningConsent, Recommendation,
-    Suggestion,
+    classify_failure, load_store_file, program_key, save_store_file, FailureKind, FailureRecord,
+    FailureStore, LearningConsent, Recommendation, Suggestion, MAX_STORE_BYTES,
 };
 pub use lifecycle::{
     observed_state, LifecycleLedger, LifecycleState, PrefixLifecycle, ReconcileReport,

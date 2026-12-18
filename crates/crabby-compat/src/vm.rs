@@ -360,7 +360,8 @@ pub struct VmPlan {
     pub argv: Vec<String>,
     /// Daemon argv lines that must be running before QEMU starts
     /// (one `virtiofsd` per virtiofs shared folder; empty for
-    /// 9p-only specs). Planned, never spawned by Crabby here.
+    /// 9p-only specs). Spawned only by the guarded supervisor in
+    /// [`crate::daemon`] on an explicit execute.
     pub daemons: Vec<Vec<String>>,
     /// Ordered bring-up steps, including the guest-side ones a
     /// host-only plan cannot do for the user.
@@ -508,8 +509,8 @@ pub fn build_vm_plan(
                 folder.tag, folder.tag
             )),
             SharedFolderBackend::Virtiofs => steps.push(format!(
-                "Shared folder {:?} via virtiofs: start its virtiofsd daemon \
-                 (see plan daemons) before QEMU, then mount in the Linux \
+                "Shared folder {:?} via virtiofs: vm-run --execute starts its \
+                 virtiofsd daemon before QEMU; mount in the Linux \
                  guest: mount -t virtiofs {} /mnt/{}",
                 folder.tag, folder.tag, folder.tag
             )),

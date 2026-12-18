@@ -3808,6 +3808,7 @@ fn main() {
         || args.delete_job_plan.is_some()
         || args.delete_job.is_some()
         || args.verify_job.is_some()
+        || args.timeline.is_some()
     {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
@@ -3927,6 +3928,40 @@ fn main() {
                     }
                     Err(e) => fail(e),
                 },
+            }
+            return;
+        }
+        if let Some(id) = &args.timeline {
+            // Leap-7 timeline CLI surface: the cross-snapshot
+            // queries (Leap-4/5/6) over the job's real manifests.
+            // Read-only; the GUI surface is still owed.
+            let jobs = match load_jobs_file(path) {
+                Ok(jobs) => jobs,
+                Err(e) => fail(e),
+            };
+            let Some(job) = jobs.iter().find(|j| &j.id == id) else {
+                eprintln!("crabby-backup: no job with id {id:?} in {}", path.display());
+                std::process::exit(2);
+            };
+            let manifests: Vec<_> = list_snapshots(job)
+                .into_iter()
+                .map(|s| s.manifest)
+                .collect();
+            if manifests.is_empty() {
+                eprintln!("crabby-backup: job {id:?} has no snapshots yet");
+                std::process::exit(1);
+            }
+            let timeline = match Timeline::new(manifests) {
+                Ok(t) => t,
+                Err(e) => fail(e),
+            };
+            for line in timeline.report_lines(&TimelineReportOptions {
+                file: args.timeline_file.clone(),
+                at_unix: args.timeline_at,
+                quota_bytes: args.timeline_quota,
+                limit: args.timeline_limit.unwrap_or(20),
+            }) {
+                println!("{line}");
             }
             return;
         }

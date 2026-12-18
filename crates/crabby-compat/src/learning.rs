@@ -16,6 +16,11 @@
 use crate::detection::{RuntimeInstall, RuntimeKind};
 
 pub const MAX_RECORDS: usize = 512;
+
+/// Cap on a store file read from disk: 512 records with bounded
+/// signatures fit far below this; anything larger is not a store
+/// this code wrote and is refused rather than parsed.
+pub const MAX_STORE_BYTES: u64 = 1024 * 1024;
 /// Same-kind failures on one runtime before it is avoided.
 pub const AVOID_AFTER: u32 = 2;
 
@@ -698,6 +703,92 @@ impl FailureStore {
     pub fn records(&self) -> &[FailureRecord] {
         &self.records
     }
+
+    /// Number of (program, runtime) success-count entries.
+    pub fn success_entries(&self) -> usize {
+        self.successes.len()
+    }
+}
+
+/// Load a store file. A missing file is a fresh store (consent
+/// off) with `existed == false`, so callers can say so honestly;
+/// an oversized or non-UTF-8 file is an error, never a partial
+/// parse. Returns the store, corrupt lines skipped, and whether
+/// the file existed.
+pub fn load_store_file(path: &std::path::Path) -> std::io::Result<(FailureStore, usize, bool)> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((FailureStore::new(), 0, false));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_STORE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "failure-learning store exceeds size cap; refusing to parse",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "failure-learning store is not UTF-8",
+        )
+    })?;
+    let (store, skipped) = FailureStore::parse(&text);
+    Ok((store, skipped, true))
+}
+
+/// Save a store file atomically: write a temp file in the same
+/// directory, then rename over the target, so a crash mid-write
+/// cannot truncate the only copy of the history. A symlinked
+/// target is refused (writing through it could clobber an
+/// unrelated file), and the result is owner-only (0600) on Unix
+/// because it records which programs the user runs.
+pub fn save_store_file(path: &std::path::Path, store: &FailureStore) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write failure-learning store through a symlink",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "failure-learning store path exists and is not a file",
+            ));
+        }
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "store".to_string());
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(store.to_text().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
 }
 
 #[cfg(test)]
@@ -945,5 +1036,57 @@ mod tests {
         assert!(store.records().is_empty());
         // Erasing does not change consent.
         assert_eq!(store.consent(), LearningConsent::On);
+    }
+
+    #[test]
+    fn store_file_round_trip_and_refusals() {
+        let dir = std::env::temp_dir().join(format!("crabby-learn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.txt");
+        // Missing file: fresh store, consent off, existed=false.
+        let (store, skipped, existed) = load_store_file(&path).unwrap();
+        assert!(!existed && skipped == 0);
+        assert_eq!(store.consent(), LearningConsent::Off);
+        // Save + reload preserves consent, exclusion, history.
+        let mut store = FailureStore::with_consent(LearningConsent::On);
+        store.exclude_program(Path::new("/games/Work.exe"));
+        store.record_failure(
+            Path::new("/games/Game.exe"),
+            "wine:wine",
+            Some(1),
+            "Library A.dll not found",
+            100,
+        );
+        store.record_success(Path::new("/games/Game.exe"), "proton:P");
+        save_store_file(&path, &store).unwrap();
+        let (loaded, skipped, existed) = load_store_file(&path).unwrap();
+        assert!(existed && skipped == 0);
+        assert_eq!(loaded.consent(), LearningConsent::On);
+        assert!(loaded.is_excluded(Path::new("work.exe")));
+        assert_eq!(loaded.records().len(), 1);
+        assert_eq!(loaded.success_entries(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Oversized file refused, not partially parsed.
+        std::fs::write(&path, vec![b'x'; (MAX_STORE_BYTES + 1) as usize]).unwrap();
+        assert!(load_store_file(&path).is_err());
+        // Symlinked target refused on save; target untouched.
+        #[cfg(unix)]
+        {
+            let real = dir.join("real.txt");
+            std::fs::write(&real, "keep me").unwrap();
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(save_store_file(&link, &store).is_err());
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "keep me");
+        }
+        // Directory target refused.
+        assert!(save_store_file(&dir, &store).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

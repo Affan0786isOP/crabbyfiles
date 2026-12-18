@@ -4166,10 +4166,16 @@ Usage:
                [--now <epoch>] [--utc-offset-minutes <n>]
                [--metered] [--on-battery] [--battery-pct <0-100>]
                [--charging] [--user-active] [--free-disk-bytes <n>]
+               [--probe-host]
                [--throughput-bps <n>]
                (Leap-5: when accepted updates should run under
                the scheduling policy + stated device conditions;
-               plan only, downloads and installs nothing)
+               plan only, downloads and installs nothing;
+               --probe-host seeds conditions from real sysfs
+               battery/AC/link facts, explicit flags override)
+  crabby-store --host-conditions
+               (Leap-7: print probed host device conditions
+               with observed sources and named unknowns)
   crabby-store --resolve-install --request <app-id> ...
                [--depends <app>:<dependency>[@<min-version>] ...]
                [--conflicts <app>:<other-app> ...]
@@ -4702,6 +4708,12 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--host-conditions") {
+            for line in probe_real_host_conditions().lines() {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--plan-updates") {
             // Leap-5 wiring of the Leap-4 scheduling planner:
             // policy (file or default notify-only) + caller-
@@ -4751,12 +4763,23 @@ fn run_cli(args: &[String]) -> Option<i32> {
             if battery.is_some_and(|b| !(0..=100).contains(&b)) {
                 return Err("--battery-pct must be 0..=100".into());
             }
+            // Leap-7: --probe-host seeds from real sysfs facts;
+            // explicit condition flags always override the probe.
+            let probed = if has("--probe-host") {
+                let probe = probe_real_host_conditions();
+                for line in probe.lines() {
+                    println!("{line}");
+                }
+                probe.conditions
+            } else {
+                DeviceConditions::default()
+            };
             let conditions = DeviceConditions {
-                metered_connection: has("--metered"),
-                on_battery: has("--on-battery"),
-                battery_percent: battery.map(|b| b as u8),
-                charging: has("--charging"),
-                user_active: has("--user-active"),
+                metered_connection: has("--metered") || probed.metered_connection,
+                on_battery: has("--on-battery") || probed.on_battery,
+                battery_percent: battery.map(|b| b as u8).or(probed.battery_percent),
+                charging: has("--charging") || probed.charging,
+                user_active: has("--user-active") || probed.user_active,
                 free_disk_bytes: parse_num("--free-disk-bytes")?
                     .map(|n| u64::try_from(n).map_err(|_| "--free-disk-bytes must be >= 0"))
                     .transpose()?,
@@ -5302,6 +5325,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--history",
         "--plan-updates",
         "--resolve-install",
+        "--host-conditions",
     ]
     .iter()
     .any(|f| has(f));
