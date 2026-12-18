@@ -69,6 +69,9 @@
 //! - [`preview`]: preview-handler dispatch (image/PDF/audio/video/
 //!   archive/Office/table/structured/text/binary), EXIF/ID3/FLAC/PDF
 //!   metadata, text + hex preview
+//! - [`properties`]: Explorer Properties service (general-tab
+//!   snapshots + selection aggregates, attributes editor with undo,
+//!   embedded-metadata editors ID3v2/FLAC/PNG/JPEG + privacy strip)
 //! - [`watch`]: inotify filesystem watcher (Linux)
 //! - [`watch_coalesce`]: debounced watch-event coalescing into
 //!   semantic changes, Explorer/index refresh planning, and the
@@ -116,6 +119,7 @@ pub mod ops;
 pub mod password_prompt;
 pub mod permissions;
 pub mod preview;
+pub mod properties;
 pub mod qr;
 pub mod rar;
 pub mod rename;
@@ -245,6 +249,16 @@ pub use permissions::{
     aggregate_modes, apply_bit_masks, apply_mode_batch, apply_uniform_mode, parse_octal_mode,
     set_unix_mode, symbolic_mode, unix_mode, validate_mode, BatchChmodItem, BatchChmodReport,
     BitState, ChmodChange, ModeAggregate, PermissionsError, PermissionsResult, MODE_MASK,
+};
+pub use properties::{
+    apply_attribute_edits, batch_edit_tags, edit_tags, format_properties_text,
+    format_selection_text, properties_for, properties_for_with_options, read_tags,
+    read_tags_from_bytes, selection_properties, strip_metadata, undo_attribute_edits,
+    validate_tag_value, AttributeEdit, AttributeItemReport, AttributeReport, AttributeUndo,
+    BatchTagReport, FileProperties, FolderTotals, PropertiesError, PropertiesOptions,
+    PropertiesResult, SelectionProperties, StripOptions, StripReport, TagEdit, TagEditOptions,
+    TagEditReport, TagField, TagFormat, TagSet, DEFAULT_FOLDER_SCAN_LIMIT, MAX_TAG_EDIT_BYTES,
+    MAX_TAG_VALUE_CHARS,
 };
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
 pub use rar::{
