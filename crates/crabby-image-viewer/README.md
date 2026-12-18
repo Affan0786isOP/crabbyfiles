@@ -77,6 +77,35 @@ unit-tested (`anim`, `gallery`, `view`, `exif`, `edit`, `filters`,
 cargo run -p crabby-image-viewer -- [photo-or-folder ...]
 ```
 
+## Hardening (Leap-4 shared/security)
+
+Capped reads are race-safe: `O_NONBLOCK` + fstat regular-file
+re-check, so a FIFO/device swapped into a photo/sidecar path
+can neither block nor be materialised; sidecars in untrusted
+photo folders (`.crabbyedit`, `.crabby-library`,
+`.crabby-duplicates`) are read `O_NOFOLLOW` and written
+atomically 0600 with planted symlinks refused, while
+user-chosen photo/prefs paths still follow symlinks. Saves
+refuse contents past the load cap, so prefs/library/edit
+sidecars can never persist unloadable. Aggregate budgets bound
+whole actions, not just files: duplicate scans (4 GiB input /
+2 Gpx decoded, skipped photos reported), batch export (4 GiB
+written), contact sheets (64 Mpx), animation retention
+(10k frames / 128 Mpx), TIFF samples (pixels x spp) and tile
+geometry, EXIF/XMP field sizes, library sidecar apply
+(indexed, tag/album caps matching the round-trip), and agent
+search tokens/audit detail length. Exports are new-files-only
+0600 into a verified-real `crabby-export` directory.
+
+Honest limits: decoder pixel caps still allow a single
+100 Mpx still (400 MB ARGB) and GIF/WebP frames are allocated
+by the render decoders before the viewer's retention cap
+applies; budgets are generous usability bounds, not a sandbox
+— a confirmed batch export can still write 4 GiB. Parent
+directories of sidecars/exports are the folder the user
+opened; only the final component is symlink-checked. No
+network, share or wallpaper surface exists to harden.
+
 ## Agent API
 
 `src/agent.rs` is a semantic agent facade (suite pattern:
