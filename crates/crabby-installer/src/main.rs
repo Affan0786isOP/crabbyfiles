@@ -32,8 +32,9 @@ use crabby_suite_ui::chrome;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrome::{Btn, Hits, Pal, PillTone, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, HitMeta, Hits, Pal, PillTone, Text, CRAB, STATUS_H, TITLE_H};
 use crabby_installer::firstboot::{FirstBootState, FirstBootStep, ThemeChoice, ACCENTS};
+use crabby_installer::focus::{FocusControl, FocusKey, FocusKind, FocusModel, FocusOutcome};
 use crabby_installer::helper_client::default_helper_path;
 use crabby_installer::model::{
     derive_username, password_strength, InstallerState, PartitionMode, RootFs, Step, KEYBOARDS,
@@ -47,7 +48,7 @@ use crabby_installer::wizard_run::{
 };
 use crabby_installer::{encode_png_argb, UpdateChannel};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
@@ -65,7 +66,31 @@ struct App {
     hits: Hits,
     hover: Point,
     status: String,
-    focus: Option<String>,
+    /// Keyboard focus over the same action ids the renderer
+    /// registers as click regions (focus.rs). Synced from the
+    /// hit registry every frame, so mouse and keyboard cannot
+    /// drift; text entry goes to its focused field.
+    focus: FocusModel,
+    /// (mode, step index) the focus model was last synced for;
+    /// a change is a step change and resets entry focus.
+    focus_step: Option<(GuiMode, usize)>,
+    /// Programmatic focus request from an action (sealing a
+    /// plan focuses the typed-confirmation field, a passphrase
+    /// refusal focuses the passphrase field), applied at the
+    /// next frame sync.
+    pending_focus: Option<String>,
+    /// Announce the focused control in the status line after
+    /// the next sync (state in the announcement is then
+    /// current), optionally prefixed with a step/result line.
+    pending_announce: bool,
+    announce_prefix: Option<String>,
+    /// Focus ring is shown for keyboard modality only, so
+    /// mouse users and screenshots see no ring until Tab.
+    keyboard_modality: bool,
+    /// Space activation also yields a Text(" ") event on
+    /// X11/Wayland; swallow that one so it cannot leak into
+    /// a field the activation just focused.
+    suppress_space_text: bool,
     /// Sealed wizard run rendered by the Install step
     /// (wizard_run bridge); None until Summary seals a plan.
     wizard: Option<WizardRun>,
@@ -87,7 +112,13 @@ impl App {
             hits: Hits::default(),
             hover: Point::new(-10.0, -10.0),
             status: "Prototype: helper-gated, no disk writes".into(),
-            focus: None,
+            focus: FocusModel::new(),
+            focus_step: None,
+            pending_focus: None,
+            pending_announce: false,
+            announce_prefix: None,
+            keyboard_modality: false,
+            suppress_space_text: false,
             wizard: None,
             typed_device: String::new(),
             passphrase: PassphraseEntry::new(),
@@ -116,10 +147,211 @@ impl App {
     }
 
     fn click(&mut self, pt: Point) {
-        let Some(id) = self.hits.hit(pt).map(|s| s.to_string()) else {
+        // Topmost registered region wins, as Hits::hit does;
+        // the metadata says whether it is disabled/refused.
+        let found = self
+            .hits
+            .entries()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .find(|(r, _, _)| r.contains(pt))
+            .map(|(_, id, meta)| (id.to_string(), meta.clone()));
+        let Some((id, meta)) = found else {
             return;
         };
+        self.keyboard_modality = false;
+        if meta.disabled {
+            // Clicking a refused/disabled target explains
+            // itself in the status line and changes nothing.
+            self.status = self.disabled_reason(&id, &meta.label);
+            return;
+        }
+        // Focus follows the pointer, so a following Tab
+        // continues from the clicked control.
+        self.focus.focus(&id);
         self.activate(&id);
+    }
+
+    /// Why a disabled/refused control cannot be used, for the
+    /// status line. Never contains a secret value.
+    fn disabled_reason(&self, id: &str, label: &str) -> String {
+        if let Some(v) = id.strip_prefix("disk:") {
+            if let Some(disk) = v
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| self.state.disks.get(i))
+            {
+                if let Some(refusal) = &disk.refusal {
+                    return format!("{} refused: {refusal}", disk.device);
+                }
+            }
+        }
+        match id {
+            "nav:next" | "nav:install" => {
+                let errors = self.state.step_errors(self.state.step);
+                if errors.is_empty() {
+                    format!("{label} is unavailable")
+                } else {
+                    errors.join("; ")
+                }
+            }
+            "run:execute" => self.passphrase.status().message().to_string(),
+            "fb:telemetry-locked" => "Telemetry is locked off; Crabby collects none".into(),
+            _ => format!("{label} is unavailable"),
+        }
+    }
+
+    /// Sync the focus model from this frame's registered hit
+    /// regions. A step change resets entry focus (pending
+    /// request, else first enabled content control); within a
+    /// step, focus survives by id and moves deterministically
+    /// if its control became disabled or disappeared.
+    fn sync_focus(&mut self) {
+        let step = match self.mode {
+            GuiMode::Installer => self.state.step.index(),
+            GuiMode::FirstBoot => self.fb.step.index(),
+        };
+        let key = (self.mode, step);
+        let controls = focus_controls(&self.hits);
+        if self.focus_step != Some(key) {
+            let entry = self.pending_focus.take().or_else(|| {
+                controls
+                    .iter()
+                    .find(|c| c.enabled && !c.id.starts_with("theme:"))
+                    .map(|c| c.id.clone())
+            });
+            self.focus.reset(controls, entry.as_deref());
+            self.focus_step = Some(key);
+        } else {
+            self.focus.sync(controls);
+            if let Some(id) = self.pending_focus.take() {
+                self.focus.focus(&id);
+            }
+        }
+        if self.pending_announce {
+            self.pending_announce = false;
+            let prefix = self.announce_prefix.take();
+            if let Some(announcement) = self.focus.announcement() {
+                self.status = match prefix {
+                    Some(p) if !p.is_empty() => format!("{p}. {announcement}"),
+                    _ => announcement,
+                };
+            } else if let Some(p) = prefix {
+                self.status = p;
+            }
+        }
+    }
+
+    /// Activate through the exact handler a click uses, then
+    /// announce the result/focus after the next frame sync.
+    fn activate_keyboard(&mut self, id: &str) {
+        let before = self.status.clone();
+        self.activate(id);
+        self.pending_announce = true;
+        self.announce_prefix = if self.status != before {
+            Some(self.status.clone())
+        } else {
+            None
+        };
+    }
+
+    fn focus_key(&mut self, key: FocusKey) {
+        self.keyboard_modality = true;
+        match self.focus.handle_key(key) {
+            FocusOutcome::Focused(id) => {
+                self.pending_announce = true;
+                self.announce_prefix = None;
+                // Native radio groups select on arrow/Home/End;
+                // Tab alone only moves focus.
+                let select = matches!(
+                    key,
+                    FocusKey::Up
+                        | FocusKey::Down
+                        | FocusKey::Left
+                        | FocusKey::Right
+                        | FocusKey::Home
+                        | FocusKey::End
+                ) && self
+                    .focus
+                    .focused()
+                    .map(|c| c.kind == FocusKind::Radio)
+                    .unwrap_or(false);
+                if select {
+                    let before = self.status.clone();
+                    self.activate(&id);
+                    if self.status != before {
+                        self.announce_prefix = Some(self.status.clone());
+                    }
+                }
+            }
+            FocusOutcome::Activate(id) => self.activate_keyboard(&id),
+            FocusOutcome::Unhandled => {}
+        }
+    }
+
+    /// One key press. Tab/Shift+Tab cycle the step's enabled
+    /// controls, arrows move within radio/list groups,
+    /// Enter/Space activate the focused control through the
+    /// click handler. In a text field, Space types (via the
+    /// Text event) and Enter moves to the next control, so a
+    /// secret field never submits. With no focus, Enter keeps
+    /// its legacy meaning (advance) and Escape goes back.
+    fn handle_key(&mut self, key: PKey, mods: Modifiers) {
+        if mods.ctrl || mods.alt || mods.meta {
+            return;
+        }
+        let in_text = self.focus.text_entry_id().is_some();
+        match key {
+            PKey::Tab => self.focus_key(if mods.shift {
+                FocusKey::ShiftTab
+            } else {
+                FocusKey::Tab
+            }),
+            PKey::Up => self.focus_key(FocusKey::Up),
+            PKey::Down => self.focus_key(FocusKey::Down),
+            PKey::Left => self.focus_key(FocusKey::Left),
+            PKey::Right => self.focus_key(FocusKey::Right),
+            PKey::Home => self.focus_key(FocusKey::Home),
+            PKey::End => self.focus_key(FocusKey::End),
+            PKey::Enter => {
+                if in_text {
+                    self.focus_key(FocusKey::Tab);
+                } else {
+                    match self.focus.handle_key(FocusKey::Enter) {
+                        FocusOutcome::Activate(id) => {
+                            self.keyboard_modality = true;
+                            self.activate_keyboard(&id);
+                        }
+                        _ => match self.mode {
+                            GuiMode::Installer => {
+                                if self.state.step == Step::Summary {
+                                    self.activate("nav:install");
+                                } else {
+                                    self.activate("nav:next");
+                                }
+                            }
+                            GuiMode::FirstBoot => self.activate("fb:next"),
+                        },
+                    }
+                }
+            }
+            PKey::Space => {
+                if in_text {
+                    // The paired Text(" ") event types the space.
+                } else if let FocusOutcome::Activate(id) = self.focus.handle_key(FocusKey::Space) {
+                    self.keyboard_modality = true;
+                    self.suppress_space_text = true;
+                    self.activate_keyboard(&id);
+                }
+            }
+            PKey::Backspace => self.backspace(),
+            PKey::Escape => match self.mode {
+                GuiMode::Installer => self.activate("nav:back"),
+                GuiMode::FirstBoot => self.activate("fb:back"),
+            },
+            _ => {}
+        }
     }
 
     fn activate(&mut self, id: &str) {
@@ -151,7 +383,7 @@ impl App {
                         self.wizard = Some(run);
                         self.typed_device.clear();
                         self.passphrase.clear();
-                        self.focus = Some("typed_device".into());
+                        self.pending_focus = Some("field:typed_device".into());
                         self.state.step = Step::Install;
                         self.status = "Plan sealed; confirm the target device".into();
                     }
@@ -164,7 +396,17 @@ impl App {
                     let digest = run.manifest().digest_hex.clone();
                     match run.confirm(&self.typed_device.clone(), &digest) {
                         Ok(()) => {
-                            self.focus = None;
+                            // Land on the next thing the user
+                            // must do: passphrase entry when the
+                            // plan encrypts, else Validate.
+                            self.pending_focus = Some(
+                                if run.secret_required() {
+                                    "field:luks_passphrase"
+                                } else {
+                                    "run:validate"
+                                }
+                                .into(),
+                            );
                             self.status = "Confirmation bound to the sealed plan".into();
                         }
                         Err(refusals) => {
@@ -190,7 +432,7 @@ impl App {
                             Ok(secret) => Some(secret),
                             Err(message) => {
                                 self.status = message.into();
-                                self.focus = Some("luks_passphrase".into());
+                                self.pending_focus = Some("field:luks_passphrase".into());
                                 return;
                             }
                         }
@@ -234,7 +476,6 @@ impl App {
                 self.wizard = None;
                 self.typed_device.clear();
                 self.passphrase.clear();
-                self.focus = None;
                 self.state.step = Step::Summary;
                 self.status = "Step: Summary".into();
                 return;
@@ -249,7 +490,19 @@ impl App {
         } else if let Some(v) = id.strip_prefix("kb:") {
             s.keyboard = v.parse().unwrap_or(0);
         } else if let Some(v) = id.strip_prefix("disk:") {
-            s.disk = v.parse().unwrap_or(0);
+            let idx = v.parse().unwrap_or(0);
+            // Refused targets are listed with their reason and
+            // cannot be selected — by mouse, keyboard, or a
+            // direct activation.
+            if let Some(refusal) = s
+                .disks
+                .get(idx)
+                .and_then(|d| d.refusal.as_ref().map(|r| (d.device.clone(), r.clone())))
+            {
+                self.status = format!("{} refused: {}", refusal.0, refusal.1);
+                return;
+            }
+            s.disk = idx;
             s.manual_root = None;
             s.manual_esp = None;
         } else if let Some(v) = id.strip_prefix("mode:") {
@@ -262,8 +515,9 @@ impl App {
             s.manual_root = v.parse().ok();
         } else if let Some(v) = id.strip_prefix("manual-esp:") {
             s.manual_esp = v.parse().ok();
-        } else if let Some(v) = id.strip_prefix("field:") {
-            self.focus = Some(v.to_string());
+        } else if id.starts_with("field:") {
+            self.focus.focus(id);
+            self.pending_focus = Some(id.to_string());
             return;
         } else {
             match id {
@@ -307,12 +561,12 @@ impl App {
                     }
                 }
                 "nav:back" => {
-                    s.back();
-                    self.focus = None;
+                    if s.back() {
+                        self.status = format!("Step: {}", s.step.title());
+                    }
                 }
                 "nav:next" => match s.advance() {
                     Ok(()) => {
-                        self.focus = None;
                         self.status = format!("Step: {}", s.step.title());
                     }
                     Err(errors) => {
@@ -328,15 +582,14 @@ impl App {
                 _ => {}
             }
         }
-        if self.state.step == Step::Users && self.focus.is_none() {
-            // no-op: fields focus on click
-        }
     }
 
     fn activate_firstboot(&mut self, id: &str) {
         match id {
             "fb:back" => {
-                self.fb.back();
+                if self.fb.back() {
+                    self.status = format!("First-boot: {}", self.fb.step.title());
+                }
             }
             "fb:next" => {
                 self.fb.advance();
@@ -373,8 +626,25 @@ impl App {
         }
     }
 
+    /// The text-entry field name typing goes to
+    /// (`full_name`, `luks_passphrase`, ...), from the
+    /// keyboard focus model. Typing with a button/radio/toggle
+    /// focused goes nowhere.
+    fn focused_field(&self) -> Option<String> {
+        self.focus
+            .text_entry_id()
+            .and_then(|id| id.strip_prefix("field:"))
+            .map(|s| s.to_string())
+    }
+
     fn text_input(&mut self, s: &str) {
-        let Some(focus) = self.focus.clone() else {
+        if self.suppress_space_text {
+            self.suppress_space_text = false;
+            if s == " " {
+                return;
+            }
+        }
+        let Some(focus) = self.focused_field() else {
             return;
         };
         if focus == "typed_device" {
@@ -421,7 +691,7 @@ impl App {
     }
 
     fn backspace(&mut self) {
-        let Some(focus) = self.focus.clone() else {
+        let Some(focus) = self.focused_field() else {
             return;
         };
         if focus == "typed_device" {
@@ -467,6 +737,69 @@ impl App {
 
 // ---------- drawing helpers ----------
 
+/// Secret-entry field ids: announced by label only, never by
+/// value or length.
+fn is_secret_field_id(id: &str) -> bool {
+    matches!(
+        id,
+        "field:password"
+            | "field:password_confirm"
+            | "field:luks_passphrase"
+            | "field:luks_confirm"
+    )
+}
+
+/// The focus order for this frame, derived from the exact
+/// hit regions the renderer just registered (same ids, same
+/// order, same disabled state) so keyboard and mouse cannot
+/// drift. Labels/roles/groups come from the semantic
+/// metadata each control registered with.
+fn focus_controls(hits: &Hits) -> Vec<FocusControl> {
+    hits.entries()
+        .map(|(_, id, meta)| {
+            let kind = match meta.role {
+                ui::Role::RadioButton => FocusKind::Radio,
+                ui::Role::CheckBox | ui::Role::ToggleButton => FocusKind::Toggle,
+                ui::Role::TextField if is_secret_field_id(id) => FocusKind::SecretField,
+                ui::Role::TextField => FocusKind::TextField,
+                _ => FocusKind::Button,
+            };
+            let mut control = FocusControl::new(id, meta.label.clone(), kind)
+                .enabled(!meta.disabled)
+                .checked(meta.checked || meta.selected);
+            if let Some(group) = &meta.group {
+                control = control.group(group.clone());
+            }
+            control
+        })
+        .collect()
+}
+
+/// Double teal ring around the keyboard-focused control:
+/// distinct from the orange selected border in Light, Dark
+/// and Glass (palette `info`), drawn outside the control so
+/// layout never shifts.
+fn draw_focus_ring(app: &App, p: &mut Painter, pal: &Pal) {
+    if !app.keyboard_modality {
+        return;
+    }
+    let Some(id) = app.focus.focused_id() else {
+        return;
+    };
+    let Some((r, _, _)) = app.hits.entries().find(|(_, hid, _)| *hid == id) else {
+        return;
+    };
+    let outer = Rect::new(r.x() - 3.0, r.y() - 3.0, r.width() + 6.0, r.height() + 6.0);
+    p.border(outer, 12.0, 2.4, pal.info);
+    let halo = Rect::new(
+        r.x() - 6.0,
+        r.y() - 6.0,
+        r.width() + 12.0,
+        r.height() + 12.0,
+    );
+    p.border(halo, 14.0, 1.2, pal.info.with_alpha(110));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn row(
     text: &Text,
@@ -479,10 +812,13 @@ fn row(
     hover: Point,
     hits: &mut Hits,
     id: &str,
+    group: &str,
+    role: ui::Role,
+    disabled: bool,
 ) {
-    let fill = if selected {
+    let fill = if selected && !disabled {
         pal.card_sel
-    } else if r.contains(hover) {
+    } else if !disabled && r.contains(hover) {
         pal.chip
     } else {
         pal.surface1
@@ -491,14 +827,27 @@ fn row(
     p.border(
         r,
         10.0,
-        if selected { 1.6 } else { 1.0 },
-        if selected { CRAB } else { pal.border },
+        if selected && !disabled { 1.6 } else { 1.0 },
+        if selected && !disabled {
+            CRAB
+        } else {
+            pal.border
+        },
     );
     // Radio dot.
     let c = Point::new(r.x() + 20.0, r.center().y);
-    p.circle_border(c, 8.0, 1.6, if selected { CRAB } else { pal.faint });
+    p.circle_border(
+        c,
+        8.0,
+        1.6,
+        if selected && !disabled {
+            CRAB
+        } else {
+            pal.faint
+        },
+    );
     if selected {
-        p.circle(c, 4.0, CRAB);
+        p.circle(c, 4.0, if disabled { pal.faint } else { CRAB });
     }
     text.draw_bold(
         p,
@@ -506,7 +855,7 @@ fn row(
         r.x() + 40.0,
         r.center().y + 5.0,
         13.5,
-        pal.ink,
+        if disabled { pal.faint } else { pal.ink },
     );
     if !detail.is_empty() {
         text.draw_right(
@@ -515,11 +864,25 @@ fn row(
             r.right() - 14.0,
             r.center().y + 4.0,
             12.0,
-            pal.muted,
+            if disabled { pal.faint } else { pal.muted },
             false,
         );
     }
-    hits.push(r, id.to_string());
+    let meta_label = if detail.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label} ({detail})")
+    };
+    hits.push_semantic(
+        r,
+        id.to_string(),
+        HitMeta::button(meta_label)
+            .role(role)
+            .selected(selected)
+            .checked(selected)
+            .disabled(disabled)
+            .group(group),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -533,14 +896,28 @@ fn toggle(
     pal: &Pal,
     hits: &mut Hits,
     id: &str,
+    disabled: bool,
 ) -> f32 {
     let w = text.width(label, 12.5) + 58.0;
     let r = Rect::new(x, y, w, 36.0);
-    p.rounded_rect(r, 10.0, if on { pal.card_sel } else { pal.surface1 });
-    p.border(r, 10.0, 1.0, if on { CRAB } else { pal.border });
+    p.rounded_rect(
+        r,
+        10.0,
+        if on && !disabled {
+            pal.card_sel
+        } else {
+            pal.surface1
+        },
+    );
+    p.border(
+        r,
+        10.0,
+        1.0,
+        if on && !disabled { CRAB } else { pal.border },
+    );
     // Switch pill.
     let pill = Rect::new(x + 10.0, y + 9.0, 34.0, 18.0);
-    p.rounded_rect(pill, 9.0, if on { CRAB } else { pal.chip });
+    p.rounded_rect(pill, 9.0, if on && !disabled { CRAB } else { pal.chip });
     p.circle(
         Point::new(
             if on {
@@ -553,8 +930,22 @@ fn toggle(
         7.0,
         Color::WHITE,
     );
-    text.draw(p, label, x + 52.0, y + 23.0, 12.5, pal.ink);
-    hits.push(r, id.to_string());
+    text.draw(
+        p,
+        label,
+        x + 52.0,
+        y + 23.0,
+        12.5,
+        if disabled { pal.faint } else { pal.ink },
+    );
+    hits.push_semantic(
+        r,
+        id.to_string(),
+        HitMeta::button(label)
+            .role(ui::Role::CheckBox)
+            .checked(on)
+            .disabled(disabled),
+    );
     w
 }
 
@@ -585,7 +976,7 @@ fn field(
         value.to_string()
     };
     let shown = if shown.is_empty() {
-        "Click and type".to_string()
+        "Click or Tab here and type".to_string()
     } else {
         shown
     };
@@ -597,7 +988,11 @@ fn field(
         14.0,
         if value.is_empty() { pal.faint } else { pal.ink },
     );
-    hits.push(r, format!("field:{id}"));
+    hits.push_semantic(
+        r,
+        format!("field:{id}"),
+        HitMeta::button(label).role(ui::Role::TextField),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -748,7 +1143,8 @@ fn footer(
             r.contains(app.hover),
             14.0,
         );
-        app.hits.push(r, back_id.to_string());
+        app.hits
+            .push_semantic(r, back_id.to_string(), HitMeta::button("Back"));
     }
     let r = Rect::new(card.right() - 28.0 - 190.0, y, 190.0, 44.0);
     chrome::button(
@@ -765,9 +1161,11 @@ fn footer(
         r.contains(app.hover),
         14.0,
     );
-    if next_enabled {
-        app.hits.push(r, next_id.to_string());
-    }
+    app.hits.push_semantic(
+        r,
+        next_id.to_string(),
+        HitMeta::button(next_label).disabled(!next_enabled),
+    );
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
@@ -810,6 +1208,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         GuiMode::Installer => draw_installer(app, text, &mut p, side, card, &pal, glass),
         GuiMode::FirstBoot => draw_firstboot(app, text, &mut p, side, card, &pal, glass),
     }
+    app.sync_focus();
+    draw_focus_ring(app, &mut p, &pal);
 
     chrome::draw_statusbar(
         text,
@@ -885,6 +1285,9 @@ fn draw_installer(
                     app.hover,
                     &mut app.hits,
                     &format!("lang:{i}"),
+                    "Language",
+                    ui::Role::RadioButton,
+                    false,
                 );
             }
             let rx = x + col_w + 24.0;
@@ -963,6 +1366,9 @@ fn draw_installer(
                     app.hover,
                     &mut app.hits,
                     &format!("tz:{i}"),
+                    "Time zone",
+                    ui::Role::RadioButton,
+                    false,
                 );
             }
             // Generated-config preview (dry-run plan text).
@@ -1018,6 +1424,9 @@ fn draw_installer(
                     app.hover,
                     &mut app.hits,
                     &format!("kb:{i}"),
+                    "Keyboard layout",
+                    ui::Role::RadioButton,
+                    false,
                 );
             }
             let fy = y + KEYBOARDS.len() as f32 * 50.0 + 26.0;
@@ -1028,7 +1437,7 @@ fn draw_installer(
                 "Type here to test your keyboard",
                 &app.state.keyboard_test.clone(),
                 false,
-                app.focus.as_deref() == Some("kb_test"),
+                app.focus.is_focused("field:kb_test"),
                 pal,
                 &mut app.hits,
                 "kb_test",
@@ -1090,7 +1499,7 @@ fn draw_installer(
                     label,
                     value,
                     *masked,
-                    app.focus.as_deref() == Some(*id),
+                    app.focus.is_focused(&format!("field:{id}")),
                     pal,
                     &mut app.hits,
                     id,
@@ -1134,6 +1543,7 @@ fn draw_installer(
                 pal,
                 &mut app.hits,
                 "toggle:admin",
+                false,
             );
             toggle(
                 text,
@@ -1145,6 +1555,7 @@ fn draw_installer(
                 pal,
                 &mut app.hits,
                 "toggle:autologin",
+                false,
             );
             draw_errors(app, text, p, x, ty + 58.0, cw, pal);
         }
@@ -1273,6 +1684,7 @@ fn draw_installer(
                     pal,
                     &mut app.hits,
                     "toggle:ack",
+                    false,
                 );
             }
         }
@@ -1362,7 +1774,7 @@ fn draw_installer(
                         "Type the target device to confirm",
                         &app.typed_device.clone(),
                         false,
-                        app.focus.as_deref() == Some("typed_device"),
+                        app.focus.is_focused("field:typed_device"),
                         pal,
                         &mut app.hits,
                         "typed_device",
@@ -1380,7 +1792,7 @@ fn draw_installer(
                         "LUKS passphrase",
                         &masked(pv.passphrase_chars),
                         false,
-                        app.focus.as_deref() == Some("luks_passphrase"),
+                        app.focus.is_focused("field:luks_passphrase"),
                         pal,
                         &mut app.hits,
                         "luks_passphrase",
@@ -1392,7 +1804,7 @@ fn draw_installer(
                         "Confirm passphrase",
                         &masked(pv.confirm_chars),
                         false,
-                        app.focus.as_deref() == Some("luks_confirm"),
+                        app.focus.is_focused("field:luks_confirm"),
                         pal,
                         &mut app.hits,
                         "luks_confirm",
@@ -1408,36 +1820,50 @@ fn draw_installer(
                     jy += 90.0;
                 }
                 // Action row: primary, secondary, cancel.
+                // Execute is disabled (Tab skips it, click
+                // explains) until the LUKS passphrase entry is
+                // ready, so the one-shot run is never burned
+                // on a secret refusal.
                 let mut bx = x;
                 let by = jy + 16.0;
                 if let Some((id, label)) = view.primary_action {
+                    let blocked = id == "run:execute" && view.execute_blocked.is_some();
                     let r = Rect::new(bx, by, 230.0, 44.0);
                     chrome::button(
                         text,
                         p,
                         r,
                         label,
-                        Btn::Accent,
+                        if blocked { Btn::Disabled } else { Btn::Accent },
                         pal,
                         r.contains(app.hover),
                         14.0,
                     );
-                    app.hits.push(r, id.to_string());
+                    app.hits.push_semantic(
+                        r,
+                        id.to_string(),
+                        HitMeta::button(label).disabled(blocked),
+                    );
                     bx += 244.0;
                 }
                 if let Some((id, label)) = view.secondary_action {
+                    let blocked = id == "run:execute" && view.execute_blocked.is_some();
                     let r = Rect::new(bx, by, 160.0, 44.0);
                     chrome::button(
                         text,
                         p,
                         r,
                         label,
-                        Btn::Normal,
+                        if blocked { Btn::Disabled } else { Btn::Normal },
                         pal,
                         r.contains(app.hover),
                         14.0,
                     );
-                    app.hits.push(r, id.to_string());
+                    app.hits.push_semantic(
+                        r,
+                        id.to_string(),
+                        HitMeta::button(label).disabled(blocked),
+                    );
                     bx += 174.0;
                 }
                 if view.cancel_available {
@@ -1452,7 +1878,21 @@ fn draw_installer(
                         r.contains(app.hover),
                         14.0,
                     );
-                    app.hits.push(r, "run:cancel".to_string());
+                    app.hits.push_semantic(
+                        r,
+                        "run:cancel".to_string(),
+                        HitMeta::button("Cancel run"),
+                    );
+                }
+                if let Some(reason) = view.execute_blocked {
+                    text.draw(
+                        p,
+                        &text.fit(&format!("Execute unavailable: {reason}"), 12.5, cw),
+                        x,
+                        by + 68.0,
+                        12.5,
+                        pal.warn,
+                    );
                 }
             }
         }
@@ -1523,8 +1963,16 @@ fn draw_installer(
                 r2.contains(app.hover),
                 14.0,
             );
-            app.hits.push(r1, "nav:explore".to_string());
-            app.hits.push(r2, "nav:restart".to_string());
+            app.hits.push_semantic(
+                r1,
+                "nav:explore".to_string(),
+                HitMeta::button("Keep exploring live"),
+            );
+            app.hits.push_semantic(
+                r2,
+                "nav:restart".to_string(),
+                HitMeta::button("Restart (not performed)"),
+            );
         }
     }
 
@@ -1634,7 +2082,15 @@ fn draw_partitions(
             PartitionMode::Alongside => "mode:alongside",
             PartitionMode::Manual => "mode:manual",
         };
-        app.hits.push(r, id.to_string());
+        app.hits.push_semantic(
+            r,
+            id.to_string(),
+            HitMeta::button(mode.title())
+                .role(ui::Role::RadioButton)
+                .selected(selected)
+                .checked(selected)
+                .group("Partition mode"),
+        );
     }
     y += 92.0;
     // Disk rows (capped: offerable first, refused/virtual
@@ -1664,6 +2120,9 @@ fn draw_partitions(
             app.hover,
             &mut app.hits,
             &format!("disk:{i}"),
+            "Target disk",
+            ui::Role::RadioButton,
+            disk.refusal.is_some(),
         );
     }
     y += shown as f32 * 44.0 + 14.0;
@@ -1706,8 +2165,16 @@ fn draw_partitions(
             plus.contains(app.hover),
             16.0,
         );
-        app.hits.push(minus, "alongside:-".to_string());
-        app.hits.push(plus, "alongside:+".to_string());
+        app.hits.push_semantic(
+            minus,
+            "alongside:-".to_string(),
+            HitMeta::button("Decrease space for Crabby Linux"),
+        );
+        app.hits.push_semantic(
+            plus,
+            "alongside:+".to_string(),
+            HitMeta::button("Increase space for Crabby Linux"),
+        );
         text.draw_center(
             p,
             &format!("{} GiB", app.state.alongside_gib),
@@ -1772,8 +2239,24 @@ fn draw_partitions(
                     esp_r.contains(app.hover),
                     12.5,
                 );
-                app.hits.push(root_r, format!("manual-root:{i}"));
-                app.hits.push(esp_r, format!("manual-esp:{i}"));
+                app.hits.push_semantic(
+                    root_r,
+                    format!("manual-root:{i}"),
+                    HitMeta::button(format!("Use {} as root", part.name))
+                        .role(ui::Role::RadioButton)
+                        .selected(app.state.manual_root == Some(i))
+                        .checked(app.state.manual_root == Some(i))
+                        .group("Root partition"),
+                );
+                app.hits.push_semantic(
+                    esp_r,
+                    format!("manual-esp:{i}"),
+                    HitMeta::button(format!("Use {} as EFI system partition", part.name))
+                        .role(ui::Role::RadioButton)
+                        .selected(app.state.manual_esp == Some(i))
+                        .checked(app.state.manual_esp == Some(i))
+                        .group("EFI system partition"),
+                );
             }
             y += disk.partitions.len() as f32 * 40.0 + 10.0;
         }
@@ -1839,6 +2322,7 @@ fn draw_partitions(
         pal,
         &mut app.hits,
         "toggle:encrypt",
+        false,
     ) + 12.0;
     tx += toggle(
         text,
@@ -1850,6 +2334,7 @@ fn draw_partitions(
         pal,
         &mut app.hits,
         "toggle:home",
+        false,
     ) + 12.0;
     tx += toggle(
         text,
@@ -1861,6 +2346,7 @@ fn draw_partitions(
         pal,
         &mut app.hits,
         "toggle:swap",
+        false,
     ) + 12.0;
     for (label, fs, id) in [
         ("ext4", RootFs::Ext4, "fs:ext4"),
@@ -1881,7 +2367,15 @@ fn draw_partitions(
             r.contains(app.hover),
             12.5,
         );
-        app.hits.push(r, id.to_string());
+        app.hits.push_semantic(
+            r,
+            id.to_string(),
+            HitMeta::button(format!("Root filesystem {label}"))
+                .role(ui::Role::RadioButton)
+                .selected(app.state.root_fs == fs)
+                .checked(app.state.root_fs == fs)
+                .group("Root filesystem"),
+        );
         tx += 88.0;
     }
     y += 52.0;
@@ -1898,6 +2392,7 @@ fn draw_partitions(
         pal,
         &mut app.hits,
         "toggle:persist",
+        false,
     ) + 12.0;
     if let Some(plan) = app.state.persistence.clone() {
         let enc_r = Rect::new(tx, y, 210.0, 36.0);
@@ -1914,7 +2409,14 @@ fn draw_partitions(
             enc_r.contains(app.hover),
             12.5,
         );
-        app.hits.push(enc_r, "persist-enc".to_string());
+        app.hits.push_semantic(
+            enc_r,
+            "persist-enc".to_string(),
+            HitMeta::button(match plan.encryption {
+                Encryption::Luks => "Persistence encryption: LUKS (default)",
+                Encryption::None => "Persistence encryption: unencrypted (warned)",
+            }),
+        );
         tx += 222.0;
         let minus = Rect::new(tx, y, 40.0, 36.0);
         let plus = Rect::new(tx + 128.0, y, 40.0, 36.0);
@@ -1938,8 +2440,16 @@ fn draw_partitions(
             plus.contains(app.hover),
             15.0,
         );
-        app.hits.push(minus, "persist:-".to_string());
-        app.hits.push(plus, "persist:+".to_string());
+        app.hits.push_semantic(
+            minus,
+            "persist:-".to_string(),
+            HitMeta::button("Decrease persistence size"),
+        );
+        app.hits.push_semantic(
+            plus,
+            "persist:+".to_string(),
+            HitMeta::button("Increase persistence size"),
+        );
         text.draw_center(
             p,
             &format!("{} GiB", plan.size_gib),
@@ -2045,6 +2555,9 @@ fn draw_firstboot(
                     app.hover,
                     &mut app.hits,
                     id,
+                    "Language and region",
+                    ui::Role::Button,
+                    false,
                 );
                 y += 72.0;
             }
@@ -2111,7 +2624,15 @@ fn draw_firstboot(
                     ThemeChoice::Dark => "fb:theme:dark",
                     ThemeChoice::Glass => "fb:theme:glass",
                 };
-                app.hits.push(r, id.to_string());
+                app.hits.push_semantic(
+                    r,
+                    id.to_string(),
+                    HitMeta::button(format!("{} theme", theme.label()))
+                        .role(ui::Role::RadioButton)
+                        .selected(selected)
+                        .checked(selected)
+                        .group("First-boot theme"),
+                );
             }
             y += 186.0;
             chrome::heading(text, p, "Accent", x, y + 14.0, pal);
@@ -2124,9 +2645,14 @@ fn draw_firstboot(
                     p.circle_border(Point::new(cx, y + 28.0), 31.0, 2.4, CRAB);
                 }
                 text.draw_center(p, name, cx, y + 76.0, 11.0, pal.muted, false);
-                app.hits.push(
+                app.hits.push_semantic(
                     Rect::new(cx - 34.0, y - 4.0, 68.0, 92.0),
                     format!("fb:accent:{i}"),
+                    HitMeta::button(format!("Accent {name}"))
+                        .role(ui::Role::RadioButton)
+                        .selected(app.fb.accent == i)
+                        .checked(app.fb.accent == i)
+                        .group("Accent"),
                 );
             }
         }
@@ -2171,6 +2697,7 @@ fn draw_firstboot(
                     pal,
                     &mut app.hits,
                     id,
+                    false,
                 );
                 y += 56.0;
             }
@@ -2195,6 +2722,7 @@ fn draw_firstboot(
                 pal,
                 &mut app.hits,
                 "fb:telemetry-locked",
+                true,
             );
             y += 56.0;
             let rows: [(&str, bool, &str); 3] = [
@@ -2215,7 +2743,7 @@ fn draw_firstboot(
                 ),
             ];
             for (label, on, id) in rows {
-                toggle(text, p, x, y, label, on, pal, &mut app.hits, id);
+                toggle(text, p, x, y, label, on, pal, &mut app.hits, id, false);
                 y += 56.0;
             }
         }
@@ -2245,6 +2773,9 @@ fn draw_firstboot(
                     app.hover,
                     &mut app.hits,
                     id,
+                    "Update channel",
+                    ui::Role::RadioButton,
+                    false,
                 );
                 y += 72.0;
             }
@@ -3578,6 +4109,21 @@ fn main() {
     let (mut w, mut h) = window.size();
     let mut dirty = true;
     loop {
+        // Draw before waiting so the first frame (and the
+        // focus model synced from its hit regions) exists
+        // before the first key or click arrives.
+        app.tick();
+        if app.mode == GuiMode::Installer && app.state.step == Step::Install {
+            dirty = true;
+        }
+        if dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+            window.present(fb.pixels(), pw, ph);
+            dirty = false;
+        }
         let installing = app.mode == GuiMode::Installer && app.state.step == Step::Install;
         match window.next_event(Duration::from_millis(if installing { 90 } else { 250 })) {
             Some(Event::Close) => break,
@@ -3604,42 +4150,525 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Key {
-                key, pressed: true, ..
+                key,
+                pressed: true,
+                modifiers,
             }) => {
-                match key {
-                    PKey::Backspace => app.backspace(),
-                    PKey::Enter => match app.mode {
-                        GuiMode::Installer => {
-                            if app.state.step == Step::Summary {
-                                app.activate("nav:install");
-                            } else {
-                                app.activate("nav:next");
-                            }
-                        }
-                        GuiMode::FirstBoot => app.activate("fb:next"),
-                    },
-                    PKey::Escape => match app.mode {
-                        GuiMode::Installer => app.activate("nav:back"),
-                        GuiMode::FirstBoot => app.activate("fb:back"),
-                    },
-                    _ => {}
-                }
+                app.handle_key(key, modifiers);
                 dirty = true;
             }
             _ => {}
         }
-        app.tick();
-        if installing {
-            dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod keyboard_nav_tests {
+    use super::*;
+
+    fn frame(app: &mut App, text: &Text) {
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(app, text, &mut fb, 1280.0, 820.0, 1.0);
+    }
+
+    fn installer_at(step: Step) -> App {
+        let mut state = InstallerState::demo();
+        state.step = step;
+        App::new(ThemeKind::Light, GuiMode::Installer, state)
+    }
+
+    fn firstboot_at(step: FirstBootStep) -> App {
+        let mut app = App::new(ThemeKind::Light, GuiMode::FirstBoot, InstallerState::demo());
+        app.fb.step = step;
+        app
+    }
+
+    fn key(app: &mut App, text: &Text, k: PKey) {
+        app.handle_key(k, Modifiers::NONE);
+        frame(app, text);
+    }
+
+    fn shift_tab(app: &mut App, text: &Text) {
+        app.handle_key(
+            PKey::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+        );
+        frame(app, text);
+    }
+
+    fn click_id(app: &mut App, text: &Text, id: &str) {
+        let rect = app
+            .hits
+            .entries()
+            .find(|(_, hid, _)| *hid == id)
+            .map(|(r, _, _)| r)
+            .unwrap_or_else(|| panic!("no hit region for {id}"));
+        app.click(rect.center());
+        frame(app, text);
+    }
+
+    fn order(app: &App) -> Vec<String> {
+        app.focus
+            .tab_order()
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn installer_focus_order_per_step() {
+        let text = Text::load();
+        let themes = ["theme:light", "theme:dark", "theme:glass"];
+
+        let mut app = installer_at(Step::Welcome);
+        frame(&mut app, &text);
+        let mut expected: Vec<String> = themes.iter().map(|s| s.to_string()).collect();
+        expected.extend((0..8).map(|i| format!("lang:{i}")));
+        expected.push("nav:next".into());
+        assert_eq!(order(&app), expected);
+        assert_eq!(app.focus.focused_id(), Some("lang:0"), "step entry focus");
+
+        let mut app = installer_at(Step::Location);
+        frame(&mut app, &text);
+        let mut expected: Vec<String> = themes.iter().map(|s| s.to_string()).collect();
+        expected.extend((0..8).map(|i| format!("tz:{i}")));
+        expected.extend(["nav:back".into(), "nav:next".into()]);
+        assert_eq!(order(&app), expected);
+        assert_eq!(app.focus.focused_id(), Some("tz:0"));
+
+        let mut app = installer_at(Step::Keyboard);
+        frame(&mut app, &text);
+        let mut expected: Vec<String> = themes.iter().map(|s| s.to_string()).collect();
+        expected.extend((0..7).map(|i| format!("kb:{i}")));
+        expected.extend(["field:kb_test".into(), "nav:back".into(), "nav:next".into()]);
+        assert_eq!(order(&app), expected);
+
+        // Partitions: refused demo disk:2 is registered but
+        // never in the Tab order.
+        let mut app = installer_at(Step::Partitions);
+        frame(&mut app, &text);
+        let mut expected: Vec<String> = themes.iter().map(|s| s.to_string()).collect();
+        expected.extend(
+            [
+                "mode:erase",
+                "mode:alongside",
+                "mode:manual",
+                "disk:0",
+                "disk:1",
+                "toggle:encrypt",
+                "toggle:home",
+                "toggle:swap",
+                "fs:ext4",
+                "fs:btrfs",
+                "toggle:persist",
+                "nav:back",
+                "nav:next",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        assert_eq!(order(&app), expected);
+        assert!(
+            app.focus
+                .controls()
+                .iter()
+                .any(|c| c.id == "disk:2" && !c.enabled),
+            "refused disk registered disabled"
+        );
+
+        let mut app = installer_at(Step::Users);
+        frame(&mut app, &text);
+        let mut expected: Vec<String> = themes.iter().map(|s| s.to_string()).collect();
+        expected.extend(
+            [
+                "field:full_name",
+                "field:username",
+                "field:hostname",
+                "field:password",
+                "field:password_confirm",
+                "toggle:admin",
+                "toggle:autologin",
+                "nav:back",
+                "nav:next",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        assert_eq!(order(&app), expected);
+        assert_eq!(app.focus.focused_id(), Some("field:full_name"));
+
+        // Summary with the erase acknowledgement unticked:
+        // Install is disabled and skipped.
+        let mut app = installer_at(Step::Summary);
+        frame(&mut app, &text);
+        let mut expected: Vec<String> = themes.iter().map(|s| s.to_string()).collect();
+        expected.extend(["toggle:ack".into(), "nav:back".into()]);
+        assert_eq!(order(&app), expected);
+        assert_eq!(app.focus.focused_id(), Some("toggle:ack"));
+
+        let mut app = installer_at(Step::Finished);
+        frame(&mut app, &text);
+        let mut expected: Vec<String> = themes.iter().map(|s| s.to_string()).collect();
+        expected.extend(["nav:explore".into(), "nav:restart".into()]);
+        assert_eq!(order(&app), expected);
+    }
+
+    #[test]
+    fn install_step_blocked_execute_skipped_until_passphrase_ready() {
+        let text = Text::load();
+        let mut app = installer_at(Step::Install);
+        frame(&mut app, &text); // demo sealed plan, encrypting
+        assert_eq!(
+            order(&app),
+            vec![
+                "theme:light",
+                "theme:dark",
+                "theme:glass",
+                "field:luks_passphrase",
+                "field:luks_confirm",
+                "run:validate",
+                "run:cancel",
+            ],
+            "blocked Execute is not a Tab stop"
+        );
+        assert_eq!(app.focus.focused_id(), Some("field:luks_passphrase"));
+        // Clicking blocked Execute explains, never dispatches.
+        click_id(&mut app, &text, "run:execute");
+        assert!(
+            app.status.contains("passphrase"),
+            "status explains block: {}",
+            app.status
+        );
+        // Type a matching passphrase by keyboard only.
+        let secret = "correct-horse-battery-9";
+        app.focus.focus("field:luks_passphrase");
+        app.text_input(secret);
+        key(&mut app, &text, PKey::Tab);
+        assert_eq!(app.focus.focused_id(), Some("field:luks_confirm"));
+        assert!(
+            !app.status.contains(secret),
+            "secret echoed: {}",
+            app.status
+        );
+        app.text_input(secret);
+        frame(&mut app, &text);
+        assert!(
+            order(&app).contains(&"run:execute".to_string()),
+            "Execute joins Tab order once passphrase ready: {:?}",
+            order(&app)
+        );
+        assert!(!app.status.contains(secret));
+        // Announcement is label only.
+        app.focus.focus("field:luks_passphrase");
+        key(&mut app, &text, PKey::Tab);
+        assert_eq!(
+            app.status, "Focus: Confirm passphrase, password field",
+            "label-only announcement"
+        );
+    }
+
+    #[test]
+    fn tab_wrap_arrows_select_and_step_change_resets_focus() {
+        let text = Text::load();
+        let mut app = installer_at(Step::Welcome);
+        frame(&mut app, &text);
+        // Shift+Tab from lang:0 wraps through themes to Next.
+        shift_tab(&mut app, &text);
+        assert_eq!(app.focus.focused_id(), Some("theme:glass"));
+        shift_tab(&mut app, &text);
+        shift_tab(&mut app, &text);
+        shift_tab(&mut app, &text);
+        assert_eq!(app.focus.focused_id(), Some("nav:next"));
+        key(&mut app, &text, PKey::Tab);
+        assert_eq!(app.focus.focused_id(), Some("theme:light"), "Tab wraps");
+        // Arrows in the language radio group move and select.
+        app.focus.focus("lang:0");
+        key(&mut app, &text, PKey::Down);
+        assert_eq!(app.focus.focused_id(), Some("lang:1"));
+        assert_eq!(app.state.language, 1, "arrow selects radio");
+        assert!(
+            app.status.contains("English (United Kingdom)"),
+            "{}",
+            app.status
+        );
+        key(&mut app, &text, PKey::End);
+        assert_eq!(app.focus.focused_id(), Some("lang:7"));
+        assert_eq!(app.state.language, 7);
+        // Enter on Next: step change resets focus to entry
+        // control and announces step + focus.
+        app.focus.focus("nav:next");
+        key(&mut app, &text, PKey::Enter);
+        assert_eq!(app.state.step, Step::Location);
+        assert_eq!(app.focus.focused_id(), Some("tz:0"));
+        assert!(app.status.contains("Step: Location"), "{}", app.status);
+        assert!(app.status.contains("Focus:"), "{}", app.status);
+        // Escape goes back, focus resets again.
+        key(&mut app, &text, PKey::Escape);
+        assert_eq!(app.state.step, Step::Welcome);
+        assert_eq!(app.focus.focused_id(), Some("lang:0"));
+    }
+
+    #[test]
+    fn keyboard_activation_parity_with_click() {
+        let text = Text::load();
+        // Disk selection: click vs Tab+Space land identically.
+        let mut clicked = installer_at(Step::Partitions);
+        frame(&mut clicked, &text);
+        click_id(&mut clicked, &text, "disk:1");
+        let mut keyed = installer_at(Step::Partitions);
+        frame(&mut keyed, &text);
+        keyed.focus.focus("disk:1");
+        key(&mut keyed, &text, PKey::Space);
+        assert_eq!(clicked.state.disk, 1);
+        assert_eq!(keyed.state.disk, clicked.state.disk);
+        assert_eq!(keyed.focus.focused_id(), Some("disk:1"));
+        // The Space key's paired Text(" ") must not leak.
+        keyed.text_input(" ");
+        frame(&mut keyed, &text);
+        assert_eq!(keyed.state.disk, 1);
+        // Toggle: click vs Enter.
+        let mut clicked = installer_at(Step::Partitions);
+        frame(&mut clicked, &text);
+        click_id(&mut clicked, &text, "toggle:encrypt");
+        let mut keyed = installer_at(Step::Partitions);
+        frame(&mut keyed, &text);
+        keyed.focus.focus("toggle:encrypt");
+        key(&mut keyed, &text, PKey::Enter);
+        assert!(clicked.state.encrypt_root);
+        assert_eq!(keyed.state.encrypt_root, clicked.state.encrypt_root);
+        assert!(
+            keyed.status.contains("Encrypt root (LUKS), on"),
+            "{}",
+            keyed.status
+        );
+        // Refused disk: click explains and does not select;
+        // direct activation refuses too.
+        let mut app = installer_at(Step::Partitions);
+        frame(&mut app, &text);
+        click_id(&mut app, &text, "disk:2");
+        assert_eq!(app.state.disk, 0, "refused disk not selected");
+        assert!(app.status.contains("refused"), "{}", app.status);
+        app.activate("disk:2");
+        assert_eq!(app.state.disk, 0);
+    }
+
+    #[test]
+    fn users_fields_tab_typing_and_secret_non_echo() {
+        let text = Text::load();
+        let mut app = installer_at(Step::Users);
+        frame(&mut app, &text);
+        assert_eq!(app.focus.focused_id(), Some("field:full_name"));
+        // Enter in a text field moves to the next field.
+        key(&mut app, &text, PKey::Enter);
+        assert_eq!(app.focus.focused_id(), Some("field:username"));
+        assert!(
+            app.status.contains("Username, text field"),
+            "{}",
+            app.status
+        );
+        // Tab through to the password field and type a secret.
+        key(&mut app, &text, PKey::Tab);
+        key(&mut app, &text, PKey::Tab);
+        assert_eq!(app.focus.focused_id(), Some("field:password"));
+        app.state.user.password.clear();
+        let secret = "hunter2-secret-value";
+        app.text_input(secret);
+        key(&mut app, &text, PKey::Tab);
+        assert_eq!(app.focus.focused_id(), Some("field:password_confirm"));
+        assert!(
+            !app.status.contains(secret),
+            "secret echoed: {}",
+            app.status
+        );
+        assert_eq!(app.status, "Focus: Confirm password, password field");
+        // Space types one space in a text field (paired Text
+        // event), it does not activate anything.
+        app.focus.focus("field:full_name");
+        let before = app.state.user.full_name.clone();
+        app.handle_key(PKey::Space, Modifiers::NONE);
+        app.text_input(" ");
+        frame(&mut app, &text);
+        assert_eq!(app.state.user.full_name, format!("{before} "));
+        // Typing with a toggle focused goes nowhere.
+        app.focus.focus("toggle:admin");
+        app.text_input("zzz");
+        assert!(!app.state.user.full_name.contains("zzz"));
+    }
+
+    #[test]
+    fn summary_ack_enables_install_and_seal_focuses_confirmation() {
+        let text = Text::load();
+        let mut app = installer_at(Step::Summary);
+        frame(&mut app, &text);
+        // Clicking disabled Install explains the gate.
+        click_id(&mut app, &text, "nav:install");
+        assert!(
+            app.status.contains("erase acknowledgement"),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.state.step, Step::Summary);
+        // Space on the acknowledgement enables Install; focus
+        // stays put, Install joins the Tab order.
+        app.focus.focus("toggle:ack");
+        key(&mut app, &text, PKey::Space);
+        assert!(app.state.erase_acknowledged);
+        assert!(order(&app).contains(&"nav:install".to_string()));
+        app.focus.focus("nav:install");
+        key(&mut app, &text, PKey::Enter);
+        assert_eq!(app.state.step, Step::Install);
+        assert_eq!(
+            app.focus.focused_id(),
+            Some("field:typed_device"),
+            "sealing focuses typed confirmation"
+        );
+        assert!(app.status.contains("confirm the target"), "{}", app.status);
+    }
+
+    #[test]
+    fn probed_state_refused_disks_skipped() {
+        let text = Text::load();
+        let mut state = InstallerState::demo();
+        state.step = Step::Partitions;
+        state.data_source = "probed from this machine".into();
+        // Probed-shaped data: mounted root disk refused, one
+        // offerable disk, live medium refused.
+        state.disks[0].refusal = Some("mounted partitions: / is on this disk".into());
+        state.disk = 1;
+        let mut app = App::new(ThemeKind::Dark, GuiMode::Installer, state);
+        frame(&mut app, &text);
+        let order = order(&app);
+        assert!(order.contains(&"disk:1".to_string()));
+        assert!(!order.contains(&"disk:0".to_string()), "{order:?}");
+        assert!(!order.contains(&"disk:2".to_string()), "{order:?}");
+        // Arrow inside the disk group cannot land on a refusal.
+        app.focus.focus("disk:1");
+        key(&mut app, &text, PKey::Down);
+        assert_eq!(app.focus.focused_id(), Some("disk:1"));
+        assert_eq!(app.state.disk, 1);
+    }
+
+    #[test]
+    fn firstboot_focus_order_and_locked_telemetry() {
+        let text = Text::load();
+        let themes = ["theme:light", "theme:dark", "theme:glass"];
+        let cases: [(FirstBootStep, Vec<&str>, &str); 7] = [
+            (FirstBootStep::Welcome, vec!["fb:next"], "fb:next"),
+            (
+                FirstBootStep::Locale,
+                vec![
+                    "fb:locale-language",
+                    "fb:locale-keyboard",
+                    "fb:locale-timezone",
+                    "fb:back",
+                    "fb:next",
+                ],
+                "fb:locale-language",
+            ),
+            (
+                FirstBootStep::Appearance,
+                vec![
+                    "fb:theme:light",
+                    "fb:theme:dark",
+                    "fb:theme:glass",
+                    "fb:accent:0",
+                    "fb:accent:1",
+                    "fb:accent:2",
+                    "fb:accent:3",
+                    "fb:accent:4",
+                    "fb:back",
+                    "fb:next",
+                ],
+                "fb:theme:light",
+            ),
+            (
+                FirstBootStep::Defaults,
+                vec![
+                    "fb:browser",
+                    "fb:mail",
+                    "fb:open-files",
+                    "fb:back",
+                    "fb:next",
+                ],
+                "fb:browser",
+            ),
+            (
+                FirstBootStep::Privacy,
+                vec![
+                    "fb:recent",
+                    "fb:clipboard",
+                    "fb:agent",
+                    "fb:back",
+                    "fb:next",
+                ],
+                "fb:recent",
+            ),
+            (
+                FirstBootStep::Updates,
+                vec![
+                    "fb:updates-stable",
+                    "fb:updates-manual",
+                    "fb:back",
+                    "fb:next",
+                ],
+                "fb:updates-stable",
+            ),
+            (FirstBootStep::Done, vec!["fb:back", "fb:finish"], "fb:back"),
+        ];
+        for (step, expected, entry) in cases {
+            let mut app = firstboot_at(step);
+            frame(&mut app, &text);
+            let mut full: Vec<String> = themes.iter().map(|s| s.to_string()).collect();
+            full.extend(expected.iter().map(|s| s.to_string()));
+            assert_eq!(order(&app), full, "first-boot {step:?} order");
+            assert_eq!(
+                app.focus.focused_id(),
+                Some(entry),
+                "first-boot {step:?} entry"
+            );
         }
-        if dirty {
-            let scale = window.scale_factor();
-            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
-            dirty = false;
+        // Locked telemetry: registered disabled, click explains.
+        let mut app = firstboot_at(FirstBootStep::Privacy);
+        frame(&mut app, &text);
+        assert!(app
+            .focus
+            .controls()
+            .iter()
+            .any(|c| c.id == "fb:telemetry-locked" && !c.enabled));
+        click_id(&mut app, &text, "fb:telemetry-locked");
+        assert!(app.status.contains("locked off"), "{}", app.status);
+        // Appearance arrows select theme/accent.
+        let mut app = firstboot_at(FirstBootStep::Appearance);
+        frame(&mut app, &text);
+        key(&mut app, &text, PKey::Right);
+        assert_eq!(app.focus.focused_id(), Some("fb:theme:dark"));
+        assert_eq!(app.fb.theme, ThemeChoice::Dark);
+        assert_eq!(app.kind, ThemeKind::Dark);
+        app.focus.focus("fb:accent:0");
+        key(&mut app, &text, PKey::Right);
+        assert_eq!(app.fb.accent, 1);
+        // Whole first-boot flow by keyboard: Enter on Next
+        // each step, Finish on Done.
+        let mut app = firstboot_at(FirstBootStep::Welcome);
+        frame(&mut app, &text);
+        for expected in [
+            FirstBootStep::Locale,
+            FirstBootStep::Appearance,
+            FirstBootStep::Defaults,
+            FirstBootStep::Privacy,
+            FirstBootStep::Updates,
+            FirstBootStep::Done,
+        ] {
+            app.focus.focus("fb:next");
+            key(&mut app, &text, PKey::Enter);
+            assert_eq!(app.fb.step, expected);
         }
+        app.focus.focus("fb:finish");
+        key(&mut app, &text, PKey::Enter);
+        assert!(app.status.contains("Choices ready"), "{}", app.status);
     }
 }
 
