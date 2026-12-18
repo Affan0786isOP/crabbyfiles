@@ -75,6 +75,9 @@
 //!   polling snapshot differ for platforms without a native watcher
 //! - [`trash`]: freedesktop trash spec (files/ + info/.trashinfo)
 //! - [`net`]: HTTP/1.1 + HTTPS (own TLS 1.3) + WebDAV + FTP clients
+//! - [`links`]: Explorer link services (create/inspect symlink +
+//!   hard links, broken/loop scan, repair candidates + repoint,
+//!   batch link plans, `.desktop`/`.url`/`.lnk` shortcut files)
 //! - [`library`]: tags/ratings/comments, collections, session, recents/
 //!   favorites, folder compare/sync, auto-organize rules
 //! - [`smb`]: SMB2/3 client + NTLMSSP/NTLMv2, message signing
@@ -99,6 +102,7 @@ pub mod entry;
 pub mod grouping;
 pub mod index;
 pub mod library;
+pub mod links;
 pub mod loader;
 pub mod lzma;
 pub mod nearby;
@@ -366,3 +370,16 @@ pub use thumb_cache::{
     DEFAULT_THUMB_MAX_ENTRIES, DEFAULT_THUMB_MAX_PENDING, NEGATIVE_ENTRY_BYTES,
 };
 pub use viewport::{Viewport, VisibleWindow};
+
+pub use links::{
+    build_lnk_shortcut, create_link, execute_link_batch, file_url_for_path, find_repair_candidates,
+    format_link_info, inspect_link, lexical_absolute, parse_desktop_link, parse_lnk_shortcut,
+    parse_url_shortcut, path_from_file_url, plan_link_batch, read_shortcut_file, relative_target,
+    render_desktop_link, render_url_shortcut, repoint_link, scan_links, shortcut_format_for,
+    suggested_link_name, unique_link_destination, write_shortcut_file, BatchItemStatus,
+    BatchLinkItem, BatchLinkPlan, BatchLinkReport, CreateLinkOptions, LinkConflict, LinkError,
+    LinkInfo, LinkKind, LinkOutcome, LinkResult, LinkScanReport, LinkState, RepairCandidate,
+    ScanOptions, ShortcutFile, ShortcutFormat, TargetStyle, DEFAULT_SCAN_MAX_DEPTH,
+    DEFAULT_SCAN_MAX_ENTRIES, MAX_BATCH_LINKS, MAX_LINK_CHAIN, MAX_LISTED_PROBLEM_LINKS,
+    MAX_REPAIR_CANDIDATES, MAX_SHORTCUT_BYTES, MAX_SHORTCUT_FIELD_CHARS,
+};
