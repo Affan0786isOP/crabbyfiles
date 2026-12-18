@@ -21,7 +21,7 @@
 use crate::exec::{
     execute, CommandPlan, ExecError, ExecMode, ExecOutcome, PlanKind, DEFAULT_CAPTURE_CAP,
 };
-use crate::textfmt::{esc, refuse_symlinked_store_parent, unesc};
+use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc};
 use crate::vm::{GuestOs, VmState};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -617,7 +617,7 @@ pub const MAX_IMAGE_REGISTRY_BYTES: u64 = 1024 * 1024;
 /// corrupt lines skipped, and whether the file existed.
 pub fn load_image_registry_file(path: &Path) -> std::io::Result<(VmImageRegistry, usize, bool)> {
     use std::io::Read;
-    let file = match std::fs::File::open(path) {
+    let file = match open_store_file(path, "image registry") {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok((VmImageRegistry::new(), 0, false));
