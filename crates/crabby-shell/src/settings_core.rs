@@ -924,6 +924,43 @@ impl SettingsNavHistory {
         };
         nav
     }
+
+    /// Persist atomically (temp file + rename, same pattern as
+    /// the other shell state files) so a crash mid-write can
+    /// never leave a half-written history.
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("tsv.tmp");
+        std::fs::write(&tmp, self.serialize())?;
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+
+    /// Load a persisted history; missing/oversized/corrupt
+    /// files yield an empty history (bounded read: a planted
+    /// huge file is never slurped whole).
+    pub fn load_from(path: &std::path::Path) -> SettingsNavHistory {
+        use std::io::Read;
+        let Ok(file) = std::fs::File::open(path) else {
+            return SettingsNavHistory::new();
+        };
+        let mut text = String::new();
+        if file.take(64 * 1024).read_to_string(&mut text).is_err() {
+            return SettingsNavHistory::new();
+        }
+        SettingsNavHistory::deserialize(&text)
+    }
+}
+
+pub fn settings_nav_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("settings-nav.tsv")
 }
 
 // ------------------------------------------------------ typo-tolerant search
@@ -1162,5 +1199,26 @@ mod leap3_tests {
         assert_eq!(edit_distance("bluetooth", "bluetoth", 1), Some(1));
         assert_eq!(edit_distance("abc", "xyz", 1), None);
         assert_eq!(edit_distance("", "", 0), Some(0));
+    }
+    #[test]
+    fn leap6_nav_history_persistence_round_trip() {
+        let dir = std::env::temp_dir().join(format!("crabby-nav-test-{}", std::process::id()));
+        let path = settings_nav_path(&dir);
+        // Missing file -> empty, never a panic.
+        assert!(SettingsNavHistory::load_from(&path).entries().is_empty());
+        let mut nav = SettingsNavHistory::new();
+        let first = crate::settings_core::search_pages("display")
+            .first()
+            .map(|p| p.id)
+            .unwrap_or("display");
+        assert!(nav.visit(first));
+        nav.save_to(&path).unwrap();
+        let back = SettingsNavHistory::load_from(&path);
+        assert_eq!(back.entries(), nav.entries());
+        assert_eq!(back.cursor(), nav.cursor());
+        // Corrupt file -> empty.
+        std::fs::write(&path, "garbage\n").unwrap();
+        assert!(SettingsNavHistory::load_from(&path).entries().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
