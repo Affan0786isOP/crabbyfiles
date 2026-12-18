@@ -3,7 +3,7 @@
 //! disk-usage treemap, nearby-share dialog. Std-only, on our own crates.
 
 use crate::*;
-use crabby_core::duplicates::find_duplicates_in;
+use crabby_core::duplicates::{find_duplicates_with, DuplicateOptions};
 use crabby_core::nearby::{
     pairing_payload, send_files_with_control, TransferControl, TransferState, TrustAssessment,
 };
@@ -1990,7 +1990,7 @@ impl App {
         } else {
             text.draw(
                 p,
-                "Tab: next field    Enter: rename    Esc: cancel",
+                &i18n::t("batch.footer"),
                 r.left() + 24.0,
                 r.bottom() - 34.0,
                 12.0,
@@ -1998,13 +1998,25 @@ impl App {
             );
         }
         let (cancel, apply) = Self::batch_button_rects(r);
-        self.draw_segment(p, text, cancel, "Cancel", false);
+        self.draw_segment(p, text, cancel, &i18n::t("common.cancel"), false);
         if summary.can_apply() {
-            self.draw_segment(p, text, apply, &format!("Rename {}", summary.ready), true);
+            self.draw_segment(
+                p,
+                text,
+                apply,
+                &i18n::tf(
+                    "batch.rename_n",
+                    &[("count", &i18n::fmt_int(summary.ready as i64))],
+                ),
+                true,
+            );
         } else {
             p.rounded_rect(apply, 8.0, t.control);
             p.border(apply, 8.0, 1.0, t.border);
-            let label = format!("Rename {}", summary.ready);
+            let label = i18n::tf(
+                "batch.rename_n",
+                &[("count", &i18n::fmt_int(summary.ready as i64))],
+            );
             let lw = text.width(&label, 13.0);
             text.draw(
                 p,
@@ -2021,15 +2033,35 @@ impl App {
     pub(crate) fn open_duplicates(&mut self) {
         let dir = self.tab_ref().current.clone();
         self.tab().status = i18n::t("dup.scanning");
-        let groups = find_duplicates_in(&dir);
+        // Bounded scan with an honest partial note: a huge tree
+        // must not hang the dialog or present a capped scan as
+        // complete.
+        let report = find_duplicates_with(
+            std::slice::from_ref(&dir),
+            &DuplicateOptions::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut |_, _| {},
+        );
+        let groups = report.groups;
         let wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
-        self.tab().status = i18n::tf(
+        let summary = i18n::tf(
             "dup.summary",
             &[
                 ("count", &i18n::fmt_int(groups.len() as i64)),
                 ("size", &i18n::fmt_size(wasted)),
             ],
         );
+        self.tab().status = if report.truncated || report.cancelled {
+            format!(
+                "{summary} — {}",
+                i18n::tf(
+                    "dup.partial",
+                    &[("count", &i18n::fmt_int(report.files_scanned as i64))],
+                )
+            )
+        } else {
+            summary
+        };
         self.dup_view = Some(groups);
         self.overlay_scroll = 0.0;
     }

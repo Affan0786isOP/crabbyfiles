@@ -9,7 +9,7 @@
 //! Augments the plain fallback in [`crate::ops`]; new code should use this.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -68,9 +68,47 @@ impl Trash {
         Ok(())
     }
 
+    /// A trash name is a single bare file name, never a path: a
+    /// crafted `../../x` (or `.`/`..`, or a name with a separator)
+    /// must not let restore/delete/empty reach outside the trash.
+    fn validate_name(name: &str) -> io::Result<()> {
+        let path = Path::new(name);
+        let ok = !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains('\0')
+            && path.file_name().is_some_and(|n| n == name)
+            && path.components().count() == 1;
+        if ok {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid trash item name: {name:?}"),
+            ))
+        }
+    }
+
+    fn occupied(path: &Path) -> bool {
+        // symlink_metadata, not exists(): a broken symlink occupies
+        // its name, and writing/moving through it would follow it.
+        fs::symlink_metadata(path).is_ok()
+    }
+
     /// Move `path` into the trash. Returns the resulting item.
     pub fn trash(&self, path: &Path) -> io::Result<TrashItem> {
         let original = absolute(path)?;
+        if original.parent().is_none() || original.file_name().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to trash a filesystem root: {}",
+                    original.display()
+                ),
+            ));
+        }
         if fs::symlink_metadata(&original).is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -85,8 +123,8 @@ impl Trash {
         // Pick a name free in both files/ and info/.
         let mut name = base.clone();
         let mut counter = 1;
-        while self.files_dir().join(&name).exists()
-            || self.info_dir().join(format!("{name}.trashinfo")).exists()
+        while Self::occupied(&self.files_dir().join(&name))
+            || Self::occupied(&self.info_dir().join(format!("{name}.trashinfo")))
         {
             counter += 1;
             name = format!("{base}.{counter}");
@@ -94,14 +132,28 @@ impl Trash {
         let deletion_date = deletion_date_now();
         // Write info first (spec order), roll back on move failure.
         let info_path = self.info_dir().join(format!("{name}.trashinfo"));
-        fs::write(
-            &info_path,
-            format!(
-                "[Trash Info]\nPath={}\nDeletionDate={}\n",
-                percent_encode_path(&original),
-                deletion_date
-            ),
-        )?;
+        // Exclusive create, owner-only on Unix: a pre-planted file
+        // or symlink at the info path must never be truncated or
+        // written through (it records where restore will write).
+        {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut info = opts.open(&info_path)?;
+            info.write_all(
+                format!(
+                    "[Trash Info]\nPath={}\nDeletionDate={}\n",
+                    percent_encode_path(&original),
+                    deletion_date
+                )
+                .as_bytes(),
+            )?;
+            info.sync_all()?;
+        }
         let dest = self.files_dir().join(&name);
         let cancel = AtomicBool::new(false);
         match move_path(&original, &dest, ConflictPolicy::Fail, &cancel, &mut |_| {}) {
@@ -114,7 +166,8 @@ impl Trash {
                 ));
             }
         }
-        let is_dir = dest.is_dir();
+        let is_dir =
+            fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
         Ok(TrashItem {
             name,
             trashed_path: dest,
@@ -137,9 +190,25 @@ impl Trash {
             let Some(name) = file_name.strip_suffix(".trashinfo") else {
                 continue;
             };
-            let Ok(content) = fs::read_to_string(entry.path()) else {
+            if Self::validate_name(name).is_err() {
+                continue;
+            }
+            // Bounded read: a hostile or corrupt multi-GB
+            // .trashinfo must not be loaded whole. Real entries
+            // are a few hundred bytes; 64 KiB is generous.
+            let Ok(mut file) = fs::File::open(entry.path()) else {
                 continue;
             };
+            let mut bytes = Vec::new();
+            if std::io::Read::by_ref(&mut file)
+                .take(64 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() > 64 * 1024
+            {
+                continue;
+            }
+            let content = String::from_utf8_lossy(&bytes);
             let (mut original, mut date) = (None, String::new());
             for line in content.lines() {
                 if let Some(v) = line.strip_prefix("Path=") {
@@ -148,11 +217,17 @@ impl Trash {
                     date = v.trim().to_string();
                 }
             }
-            if let Some(original_path) = original {
+            // Spec: Path is absolute. A relative or root path in
+            // a crafted info file would make restore write to a
+            // caller-relative (or whole-filesystem) location.
+            if let Some(original_path) =
+                original.filter(|p| p.is_absolute() && p.file_name().is_some())
+            {
                 let trashed_path = self.files_dir().join(name);
                 items.push(TrashItem {
                     name: name.to_string(),
-                    is_dir: trashed_path.is_dir(),
+                    is_dir: fs::symlink_metadata(&trashed_path)
+                        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()),
                     trashed_path,
                     original_path,
                     deletion_date: date,
@@ -166,6 +241,7 @@ impl Trash {
     /// Restore an item (by trash name) to its original location.
     /// If something already exists there, restores to a unique sibling name.
     pub fn restore(&self, name: &str) -> io::Result<PathBuf> {
+        Self::validate_name(name)?;
         let item = self
             .list()?
             .into_iter()
@@ -176,7 +252,7 @@ impl Trash {
         if let Some(parent) = item.original_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let dest = if item.original_path.exists() {
+        let dest = if Self::occupied(&item.original_path) {
             unique_destination(&item.original_path)
         } else {
             item.original_path.clone()
@@ -197,11 +273,17 @@ impl Trash {
 
     /// Permanently delete one item from the trash.
     pub fn delete_item(&self, name: &str) -> io::Result<()> {
+        Self::validate_name(name)?;
         let path = self.files_dir().join(name);
-        if path.is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else if path.exists() || path.symlink_metadata().is_ok() {
-            fs::remove_file(&path)?;
+        // symlink_metadata: a symlink to a directory is removed
+        // as a link, never recursed into its target.
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                fs::remove_dir_all(&path)?;
+            }
+            Ok(_) => fs::remove_file(&path)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let _ = fs::remove_file(self.info_dir().join(format!("{name}.trashinfo")));
         Ok(())
@@ -218,10 +300,14 @@ impl Trash {
         if let Ok(entries) = fs::read_dir(self.files_dir()) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
-                } else {
-                    let _ = fs::remove_file(&p);
+                match fs::symlink_metadata(&p) {
+                    Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                        let _ = fs::remove_dir_all(&p);
+                    }
+                    Ok(_) => {
+                        let _ = fs::remove_file(&p);
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -378,5 +464,71 @@ mod tests {
         assert_eq!(percent_decode_path(&encoded), p);
         assert_eq!(format_datetime(0), "1970-01-01T00:00:00");
         assert_eq!(format_datetime(1_700_000_000), "2023-11-14T22:13:20");
+    }
+
+    #[test]
+    fn delete_and_restore_reject_traversal_names() {
+        let base = temp_dir("traversal");
+        let trash = Trash::at(base.join("Trash"));
+        let victim = base.join("victim.txt");
+        fs::write(&victim, b"keep").unwrap();
+        for bad in ["../victim.txt", "..", ".", "a/b", "", "a\\b"] {
+            assert!(trash.delete_item(bad).is_err(), "{bad:?}");
+            assert!(trash.restore(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_skips_crafted_info_entries() {
+        let base = temp_dir("crafted");
+        let trash = Trash::at(base.join("Trash"));
+        fs::create_dir_all(base.join("Trash/info")).unwrap();
+        fs::create_dir_all(base.join("Trash/files")).unwrap();
+        // Relative original path: restore would be caller-relative.
+        fs::write(
+            base.join("Trash/info/rel.trashinfo"),
+            "[Trash Info]\nPath=relative/x.txt\nDeletionDate=2026-01-01T00:00:00\n",
+        )
+        .unwrap();
+        // Oversized info file: bounded read skips it.
+        let big = format!("[Trash Info]\nPath=/tmp/x\n{}", "A".repeat(200_000));
+        fs::write(base.join("Trash/info/big.trashinfo"), big).unwrap();
+        // One honest entry still lists.
+        fs::write(
+            base.join("Trash/info/ok.trashinfo"),
+            "[Trash Info]\nPath=/tmp/ok.txt\nDeletionDate=2026-01-01T00:00:00\n",
+        )
+        .unwrap();
+        let listed = trash.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "ok");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_removes_symlink_not_its_target() {
+        let base = temp_dir("emptylink");
+        let trash = Trash::at(base.join("Trash"));
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        fs::create_dir_all(base.join("Trash/files")).unwrap();
+        fs::create_dir_all(base.join("Trash/info")).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("Trash/files/link")).unwrap();
+        trash.empty().unwrap();
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(base.join("Trash/files/link")).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trash_refuses_root() {
+        let base = temp_dir("root");
+        let trash = Trash::at(base.join("Trash"));
+        assert!(trash.trash(Path::new("/")).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -96,8 +96,8 @@ pub mod zstd;
 
 pub use agent::{
     validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentEntry, AgentError,
-    AgentPlan, AgentPolicy, AgentRequest, AgentResponse, AgentResult, AuditEntry, AuditOutcome,
-    RootGrant,
+    AgentHealth, AgentPlan, AgentPolicy, AgentRequest, AgentResponse, AgentResult, AuditEntry,
+    AuditOutcome, RootGrant,
 };
 pub use archive::{
     contained_join, crc32, create_contained_dir, deflate, detect_format, extract_archive,
@@ -109,10 +109,12 @@ pub use archive::{
     ZipWriter,
 };
 pub use bzip2::{decode_bzip2, is_bzip2};
-pub use duplicates::{find_duplicates, DuplicateGroup};
+pub use duplicates::{
+    find_duplicates, find_duplicates_with, DuplicateGroup, DuplicateOptions, DuplicateReport,
+};
 pub use entry::{
-    folder_size, format_size, home_dir, list_directory, places, sort_entries, Entry, Kind, Listing,
-    Place, SortKey,
+    folder_size, format_size, home_dir, list_directory, places, sort_entries, usage_report, Entry,
+    Kind, Listing, Place, SortKey, UsageReport,
 };
 pub use index::{
     CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, RankedHit, SearchHit,
@@ -146,7 +148,7 @@ pub use opqueue::{
 };
 pub use ops::{
     copy_path, delete_path, move_path, ConflictPolicy, OpError, OpProgress, OpResult, UndoAction,
-    UndoStack,
+    UndoStack, MAX_UNDO_ACTIONS,
 };
 pub use permissions::{
     aggregate_modes, apply_bit_masks, apply_mode_batch, apply_uniform_mode, parse_octal_mode,

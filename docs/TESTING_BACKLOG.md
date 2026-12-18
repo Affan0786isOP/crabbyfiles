@@ -72,6 +72,20 @@ app, the testing still owed before the app can be called done.
       languages (hi/pt/zh/ko/it fall back to English)
 - [ ] Leap-1: screen-reader pass over Settings depth sections
       with localized labels (VM tree evidence only)
+- [ ] Leap-2 (chief/explorer-leap2): run new core tests
+      (ops move-overwrite staging/root guard/bounded undo,
+      trash traversal/crafted-info/symlink-empty, search
+      capped index + bounded content scan, entry usage_report
+      hard-link/cap/cancel, duplicates bounded/partial-hash,
+      agent health) — compile-checked only in the bundle run
+      per testing-at-end; then app i18n tests for
+      batch.footer/batch.rename_n/dup.partial (7 languages)
+- [ ] Leap-2: move-overwrite staging on real Windows/macOS
+      (rename-over-existing, staged-restore on failure) and
+      cross-device move failure restoring the old destination
+- [ ] Leap-2: duplicates dialog partial-scan status and batch
+      rename footer/buttons in es/fr/de at real window sizes
+      (Light/Dark/Glass trio owed; no screenshot sweep in bundle)
 
 ### Browser (chief)
 
