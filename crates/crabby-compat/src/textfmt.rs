@@ -160,6 +160,69 @@ pub fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::Fil
     Ok(file)
 }
 
+/// Open a text-store file for reading, refusing symlinks and
+/// non-regular files without a stat-then-open window: the open
+/// itself is O_NOFOLLOW|O_NONBLOCK on Unix, so a symlink or
+/// fifo planted at (or swapped into) the store path is refused
+/// instead of followed or blocking forever, matching the
+/// save-side refusal to write through a link. `what` names the
+/// store for the refusal messages. A missing file propagates
+/// NotFound so loaders can treat it as an empty store.
+pub fn open_store_file(path: &std::path::Path, what: &str) -> std::io::Result<std::fs::File> {
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(path) {
+        Err(e) => return Err(e),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to read {what} through a symlink"),
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{what} exists and is not a file"),
+            ));
+        }
+        Ok(_) => {}
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const FLAGS: i32 = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(target_os = "linux"))]
+        const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+        opts.custom_flags(FLAGS);
+    }
+    let file = opts.open(path).map_err(|e| {
+        // ELOOP is how O_NOFOLLOW reports a final symlink.
+        #[cfg(target_os = "linux")]
+        let eloop = e.raw_os_error() == Some(40);
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let eloop = e.raw_os_error() == Some(62);
+        #[cfg(not(unix))]
+        let eloop = false;
+        if eloop {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to read {what} through a symlink"),
+            )
+        } else {
+            e
+        }
+    })?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} exists and is not a file"),
+        ));
+    }
+    Ok(file)
+}
+
 /// Read a whole text file, refusing non-regular files (a fifo
 /// would block the open; a device could stream forever) and
 /// anything over `cap` bytes. The size is proven by reading
@@ -274,6 +337,40 @@ mod parent_guard_tests {
             assert!(super::read_bounded_text(&fifo, 16).is_err());
             assert!(super::read_head_bytes(&fifo, 8).is_empty());
             assert!(super::open_regular_file(&fifo).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_open_refuses_symlink_and_fifo() {
+        let dir = fixture("store-open");
+        let real = dir.join("store.txt");
+        std::fs::write(&real, "keep me").unwrap();
+        assert!(super::open_store_file(&real, "store").is_ok());
+        // Missing propagates NotFound (loaders treat as empty).
+        let err = super::open_store_file(&dir.join("missing"), "store").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(super::open_store_file(&dir, "store").is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err = super::open_store_file(&link, "store").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("through a symlink"), "{err}");
+            // Dangling link refuses the same way.
+            let dangling = dir.join("dangling.txt");
+            std::os::unix::fs::symlink(dir.join("gone"), &dangling).unwrap();
+            assert!(super::open_store_file(&dangling, "store").is_err());
+            // A fifo store must refuse, not block the open.
+            let fifo = dir.join("pipe");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert!(super::open_store_file(&fifo, "store").is_err());
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "keep me");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

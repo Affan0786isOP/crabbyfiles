@@ -16,7 +16,7 @@
 
 use crate::launch::{DesktopSpec, LaunchRequest, RuntimeChoice};
 use crate::learning::program_key;
-use crate::textfmt::{esc, parse_tri, refuse_symlinked_store_parent, tri, unesc};
+use crate::textfmt::{esc, open_store_file, parse_tri, refuse_symlinked_store_parent, tri, unesc};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -670,29 +670,9 @@ pub const MAX_PROFILE_STORE_BYTES: u64 = 1024 * 1024;
 /// [`ProfileStore::parse`].
 pub fn load_profile_store_file(path: &Path) -> std::io::Result<(ProfileStore, usize, bool)> {
     use std::io::Read;
-    // Mirror the save-side guards on load (Remy, #394): a
-    // symlinked store is not followed, and a FIFO/device at the
-    // path is refused instead of blocking in open() forever.
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((ProfileStore::new(), 0, false));
-        }
-        Err(e) => return Err(e),
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "refusing to read profile store through a symlink",
-            ));
-        }
-        Ok(meta) if !meta.is_file() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "profile store path exists and is not a file",
-            ));
-        }
-        Ok(_) => {}
-    }
-    let file = match std::fs::File::open(path) {
+    // No-follow non-blocking open: a symlinked or fifo
+    // store is refused, never followed or blocked on.
+    let file = match open_store_file(path, "profile store") {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok((ProfileStore::new(), 0, false));
