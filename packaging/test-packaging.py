@@ -1812,6 +1812,31 @@ def test_guest_agent(tmp):
           and (wcstate / "window-control.applied").read_text()
           == "sess-4 3\n",
           "guest sync window-control native failure counted rc1")
+    # Wayland feed: native title-matched apply. The fake
+    # agent's enumeration writes id 513 "Native wayland";
+    # the sync loop resolves that exact title from the feed
+    # and passes it with --title, while id 999 (absent from
+    # the feed) is counted unapplied and never reaches the
+    # agent. State still advances past both.
+    wc_log.write_text("")
+    wlstate = tmp / "guest-state-control-wayland"
+    wlstate.mkdir()
+    (wlstate / "window-control.seam").write_text(
+        "#session sess-5\n1\tfocus\t513\n2\tclose\t999\n")
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(wlstate), "--feed", "wayland",
+                "--clipboard", "none", "--drag-drop", "none",
+                "--agent-bin", str(fake_agent)], env=cenv)
+    check(proc.returncode == 0
+          and "window-control --apply wayland --request focus:513 "
+              "--title Native wayland --execute" in wc_log.read_text()
+          and "999" not in wc_log.read_text()
+          and "1 request(s) unapplied" in proc.stderr
+          and (wlstate / "window-control.applied").read_text()
+          == "sess-5 2\n",
+          f"guest sync window-control wayland title-matched, "
+          f"absent id unapplied rc{proc.returncode} "
+          f"({proc.stderr.strip()})")
     # Hyprland feed ids do not map: counted unapplied,
     # state still advances, nothing guessed at.
     hstate = tmp / "guest-state-control-hypr"

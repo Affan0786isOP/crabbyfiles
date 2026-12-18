@@ -26,10 +26,16 @@
 # natively via the agent for the x11 feed (EWMH client
 # messages, no wmctrl needed), with wmctrl for the wmctrl
 # feed (both ids are the X window id), or with swaymsg
-# (sway feed, id is the con_id). Hyprland feed ids
-# are folded hashes and native Wayland handle ids are
-# connection-local, so those requests are counted unapplied,
-# never guessed at. Best effort: the host confirms via the
+# (sway feed, id is the con_id). Native Wayland handle ids
+# are connection-local, so wayland-feed requests apply
+# title-matched instead: the id is resolved to its exact
+# title in the windows feed and the agent activates/closes
+# only a unique exact title match (zero/duplicate matches
+# refused inside the agent, still rc0; an id absent from
+# the feed or with an empty title is counted unapplied,
+# never guessed at). Hyprland feed ids are folded hashes
+# with no such mapping, so those requests stay counted
+# unapplied. Best effort: the host confirms via the
 # focus/close announcements that follow.
 #
 # Drag-drop is names only: each cycle the agent syncs the
@@ -83,10 +89,13 @@ usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
                    requests from window-control.seam;
                    x11 feed applies natively via the
                    agent (EWMH client messages, no
-                   wmctrl needed), wmctrl feed via
-                   wmctrl, sway via swaymsg;
-                   hyprland/wayland ids unapplied,
-                   never guessed; none disables it
+                   wmctrl needed), wayland feed applies
+                   natively title-matched (handle ids
+                   are connection-local; duplicates
+                   refused by the agent), wmctrl feed
+                   via wmctrl, sway via swaymsg;
+                   hyprland ids unapplied, never
+                   guessed; none disables it
   --interval-ms N  loop interval, 100..60000 (default 1000)
   --agent-bin PATH crabby-guest-agent binary (default: PATH lookup)
   --execute        actually sync; without it, print the plan only
@@ -603,6 +612,30 @@ sync_window_control() {
                                 "$swaymsg_bin" "[con_id=$wid] kill" >/dev/null 2>&1
                             fi
                             ;;
+                        wayland)
+                            # Native apply, title-matched:
+                            # handle ids are connection-
+                            # local, so resolve wid to its
+                            # exact feed title (id<TAB>title
+                            # [<TAB>focused]; titles carry
+                            # spaces but no tabs) and let
+                            # the agent match a unique exact
+                            # title. Absent id / empty title
+                            # is counted unapplied, never
+                            # guessed; rc0 counts applied
+                            # even when the agent refused a
+                            # zero/duplicate title match.
+                            title=
+                            if [ -f "$feed_file" ] && [ ! -L "$feed_file" ]; then
+                                title=$(awk -F '\t' -v wid="$wid" \
+                                    '($1 "") == (wid "") { print $2; exit }' \
+                                    "$feed_file" 2>/dev/null)
+                            fi
+                            if [ -z "$title" ]; then
+                                unapplied=$((unapplied + 1)); continue
+                            fi
+                            "$agent_bin" window-control --apply wayland --request "$action:$wid" --title "$title" --execute >/dev/null 2>&1
+                            ;;
                         *)
                             unapplied=$((unapplied + 1)); continue ;;
                     esac
@@ -632,7 +665,7 @@ sync_window_control() {
             || { rm -f "$control_applied_file.tmp"; log "window-control applied-state write failed"; return 1; }
     fi
     if [ "$unapplied" -gt 0 ]; then
-        log "window-control: $unapplied request(s) unapplied (feed $feed_src id does not map to a control tool)"
+        log "window-control: $unapplied request(s) unapplied (feed $feed_src: id does not map to a control target)"
     fi
     if [ "$failed" -gt 0 ]; then
         log "window-control: $failed request(s) failed in control tool"
