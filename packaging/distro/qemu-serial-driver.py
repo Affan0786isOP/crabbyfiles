@@ -81,11 +81,11 @@ def main(argv=None):
     if not (args.timeout > 0) or args.timeout != args.timeout \
             or args.timeout in (float("inf"), float("-inf")):
         parser.error("--timeout must be a positive finite number")
-    if args.max_prompts < 1:
-        parser.error("--max-prompts must be at least 1")
-    if args.passphrase_fd < 3:
-        parser.error("--passphrase-fd must be an inherited fd >= 3 "
-                     "(never stdin/stdout/stderr)")
+    if not 1 <= args.max_prompts <= 64:
+        parser.error("--max-prompts must be between 1 and 64")
+    if not 3 <= args.passphrase_fd <= 1024:
+        parser.error("--passphrase-fd must be an inherited fd "
+                     "between 3 and 1024 (never stdin/stdout/stderr)")
 
     passphrase = read_passphrase(args.passphrase_fd)
     deadline = time.monotonic() + args.timeout
@@ -171,6 +171,12 @@ def main(argv=None):
                     tail = b""
                 elif b"\n" in tail:
                     tail = tail.rsplit(b"\n", 1)[-1]
+                # Bound the unterminated-line buffer: a guest
+                # spewing output with no newline must not grow it
+                # without limit. Only the final line can be a
+                # prompt, and prompts are short.
+                if len(tail) > 4096:
+                    tail = tail[-4096:]
         finally:
             if holdback:
                 log.write(redact(holdback))
