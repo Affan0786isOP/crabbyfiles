@@ -30,6 +30,15 @@ pub use availability::{
     MAX_AVAILABILITY_SLOTS, MAX_DAILY_WINDOWS,
 };
 pub mod caldav;
+pub mod calendar_meta;
+pub use calendar_meta::{
+    normalize_color, normalize_source, parse_calendar_meta, parse_document_meta,
+    plan_subscription, uri_host, write_calendar_meta, write_conference, CalendarImage,
+    CalendarMeta, Conference, ConferenceFeature, ConferenceSafety, DocumentMeta,
+    EventConferences, ImageDisplay, ImagePlan, MetaError, MetaResult, SubscriptionPlan,
+    MAX_CONFERENCES_PER_EVENT, MAX_INLINE_IMAGE_BYTES, MAX_META_BYTES, MAX_REFRESH_SECS,
+    MIN_REFRESH_SECS,
+};
 pub mod caldav_sync;
 pub mod conflict_planner;
 pub use conflict_planner::{

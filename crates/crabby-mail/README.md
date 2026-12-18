@@ -412,3 +412,29 @@ the sync report and never fails the sync. Agent verb
 `mailbox_quota` reads the snapshots (empty = unknown, never
 "ok"; no live fetch in the facade). Honest limits: no
 real-server proof yet, no GUI quota surface/screenshots yet.
+
+## CardDAV sync planning (2026-12-18)
+
+`src/carddav.rs`: the transport-free half of CardDAV
+(RFC 6352) address-book sync. Discovery request builders
+(current-user-principal -> addressbook-home-set -> collection
+list) and a bounded, namespace-agnostic multistatus parser
+(display name, getctag, sync token, max-resource-size,
+supported vCard versions; DOCTYPE/entities refused),
+sync-collection (RFC 6578) / addressbook-multiget /
+addressbook-query REPORT builders (query property allow-list,
+needle XML-escaped), and conditional PUT/DELETE builders
+(`If-None-Match: *` creates, `If-Match` updates/deletes) as
+plain `DavRequest` data - the host owns sockets, TLS and
+credentials, and no credential appears in a built request.
+A persisted sync state (collection, sync token, ctag,
+per-contact href/ETag/base hash; strict versioned text format)
+feeds a three-way planner (local vs remote vs base):
+upload/download/delete/conflict/unchanged/skip per contact,
+deletes only when explicitly allowed, absence in an
+incremental listing never read as deletion, both-sides edits
+always conflict. Downloaded vCards apply into the address
+book with duplicate-e-mail refusal preserved. Honest limits:
+no network transport/auth/GUI surface, no real-server proof,
+FNV-1a hash is change detection only, group-card semantics
+not modelled.

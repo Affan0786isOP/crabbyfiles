@@ -319,3 +319,24 @@ catalog wiring owed outside this crate). Honest limits:
 wall-clock frame as written (TZID not converted, like
 tasks/journal), no GUI surface, no CalDAV
 availability-collection wiring, no real-server proof.
+
+## Calendar metadata + conference links (2026-12-18)
+
+`src/calendar_meta.rs`: RFC 7986 properties Crabby Calendar
+used to drop. Bounded parse/write of the VCALENDAR metadata
+block (`NAME`/`DESCRIPTION` with LANGUAGE, `UID`,
+`LAST-MODIFIED`, `URL`, `SOURCE`, `REFRESH-INTERVAL`,
+`COLOR`, `CATEGORIES`, `IMAGE`; `X-WR-CALNAME`/`X-WR-CALDESC`
+read fallbacks, never written; unknown properties verbatim),
+COLOR normalisation (hex + common CSS-name subset) with
+apply-to-local-calendar, subscription planning from
+SOURCE + REFRESH-INTERVAL (webcal -> https, credential and
+non-web sources refused, interval clamped 5m..7d with
+failure backoff; a plan, never a fetch), IMAGE display plans
+(remote never fetched here, inline data: size-capped), and
+per-event `CONFERENCE` entries with FEATURE/LABEL, URI safety
+(script/data/file refused, credentials/plaintext cautioned)
+and a join planner (safest, then video-first; display labels
+never leak the raw URI). Honest limits: library model only -
+no GUI join button, subscription fetcher or image loading;
+CSS colour table is a subset; LAST-MODIFIED kept as written.

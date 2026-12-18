@@ -111,6 +111,17 @@ pub use sieve::{
     VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
+pub mod carddav;
+pub use carddav::{
+    addressbook_home_request, apply_remote_cards, card_content_hash, collection_list_request,
+    contact_content_hash, delete_request, href_for_uid, href_in_collection, multiget_request,
+    parse_card_listing, parse_discovery, plan_carddav_sync, principal_discovery_request,
+    put_new_request, put_update_request, query_request, sync_collection_request,
+    ApplyReport as CardDavApplyReport, CardDavAction, CardDavActionKind, CardDavError, CardDavPlan,
+    CardDavPlanOptions, CardDavResult, CardDavState, CardListing, CollectionInfo, DavRequest,
+    Discovery as CardDavDiscovery, RemoteCard, SyncEntry as CardDavSyncEntry, MAX_CARDDAV_BYTES,
+    MAX_CARDDAV_RESOURCES,
+};
 pub mod contacts;
 pub use contacts::{
     autocomplete, history_counts, import_contacts, normalize_email, parse_contacts_csv,

@@ -51,3 +51,21 @@ with the Crabby UI engine.
 - Honest limits: wall-clock frame as written (TZID not
   converted, like tasks/journal), no GUI surface, no CalDAV
   availability-collection wiring, no real-server proof.
+
+## Calendar metadata + conference links (`src/calendar_meta.rs`)
+
+- RFC 7986 VCALENDAR metadata: bounded parse/write of
+  NAME/DESCRIPTION (LANGUAGE kept), UID, LAST-MODIFIED, URL,
+  SOURCE, REFRESH-INTERVAL, COLOR, CATEGORIES, IMAGE;
+  X-WR-CALNAME/CALDESC are read fallbacks only, unknown
+  properties preserved verbatim.
+- COLOR normalisation (hex + common CSS-name subset) and
+  apply-to-local-calendar; subscription planning (webcal ->
+  https, credential/non-web sources refused, refresh clamped
+  5m..7d with failure backoff; plan only, no fetch); IMAGE
+  display plans (remote never fetched here, inline capped).
+- Per-event CONFERENCE with FEATURE/LABEL, URI safety
+  (script/data/file refused; credentials/plaintext cautioned)
+  and a safest/video-first join planner whose labels never
+  leak the raw URI. No GUI join button, fetcher or image
+  loading yet.

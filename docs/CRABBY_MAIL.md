@@ -182,3 +182,13 @@ tokens live in the OS keychain; access tokens stay in memory.
   `mailbox_quota` (read, audited; empty means unknown, never
   assumed ok; no live fetch). No real-server proof or GUI
   quota surface yet.
+- **CardDAV sync planning** (`src/carddav.rs`): RFC 6352
+  discovery builders + bounded multistatus parser (DOCTYPE
+  refused), RFC 6578 sync-collection / multiget / query
+  REPORT builders, conditional PUT/DELETE (`If-None-Match` /
+  `If-Match`) as host-transported `DavRequest` data with no
+  credentials, persisted sync state (token/ctag/href/ETag/base
+  hash), and a three-way planner (deletes opt-in only,
+  incremental absence is not deletion, both-sides edits
+  conflict). Downloaded cards apply with duplicate-e-mail
+  refusal. No transport/auth/GUI or real-server proof yet.
