@@ -32,8 +32,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::probe::ArchiveProbe;
 use crate::{
-    ArchiveDoc, CreateSpec, DropQueue, EntryView, ExtractReport, IntegrityReport, Overwrite,
-    SortKey,
+    ArchiveDoc, CreateSpec, DropQueue, EntryPreview, EntryView, ExtractReport, IntegrityReport,
+    Overwrite, SortKey,
 };
 
 /// Cap for `read_entry` through the agent facade.
@@ -276,6 +276,57 @@ impl AgentApi {
         }
     }
 
+    /// Bounded entry preview (text head / binary hex head).
+    /// Discloses content, so it needs the same
+    /// `can_read_content` grant as `read_entry` and is audited
+    /// the same way; `max_bytes` is capped at the agent read cap.
+    pub fn preview(
+        &mut self,
+        index: usize,
+        max_bytes: usize,
+        now: i64,
+    ) -> Result<EntryPreview, String> {
+        if !self.permissions.can_read_content {
+            self.log(
+                now,
+                "preview",
+                "refused: can_read_content not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: entry contents need can_read_content".into());
+        }
+        let capped = max_bytes.min(MAX_AGENT_ENTRY_BYTES as usize);
+        match self.doc.preview_entry(index, capped) {
+            Ok(preview) => {
+                let name = self
+                    .doc
+                    .entries
+                    .get(index)
+                    .map(|e| e.name.clone())
+                    .unwrap_or_default();
+                self.log(
+                    now,
+                    "preview",
+                    format!("{name:?}, up to {capped} bytes"),
+                    true,
+                    "entry content head was disclosed to the agent",
+                );
+                Ok(preview)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "preview",
+                    format!("entry {index}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -331,6 +382,17 @@ impl AgentApi {
             mk(
                 "read_entry",
                 "Read entry contents (capped, audited)",
+                self.permissions.can_read_content,
+                false,
+                if self.permissions.can_read_content {
+                    "allowed, audited".into()
+                } else {
+                    "permission denied: needs can_read_content".into()
+                },
+            ),
+            mk(
+                "preview",
+                "Preview entry contents (bounded head, audited)",
                 self.permissions.can_read_content,
                 false,
                 if self.permissions.can_read_content {
@@ -717,10 +779,11 @@ mod tests {
         assert!(!api.list("").unwrap().is_empty());
         assert!(api.test_integrity().is_ok());
         assert!(api.read_entry(0, 100).is_err());
+        assert!(api.preview(0, 64, 100).is_err());
         assert!(api
             .extract(None, Path::new("/tmp/x"), Overwrite::Skip, true, 101)
             .is_err());
-        assert_eq!(api.audit().len(), 2);
+        assert_eq!(api.audit().len(), 3);
     }
 
     #[test]

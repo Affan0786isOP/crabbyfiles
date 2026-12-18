@@ -26,8 +26,8 @@ pub struct SplitVolume {
     pub base_name: String,
 }
 
-const ARCHIVE_EXTS: [&str; 10] = [
-    "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "tgz", "cbz",
+const ARCHIVE_EXTS: [&str; 13] = [
+    "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "tgz", "cbz", "iso", "deb", "cpio",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
@@ -513,6 +513,10 @@ pub struct ArchiveProbe {
     pub zip: Option<ZipProbe>,
     pub tar: Option<TarProbe>,
     pub gzip: Option<GzipProbe>,
+    /// Legacy container kind when recognized by magic:
+    /// `"ar"`, `"cpio (newc)"`, `"cpio (odc)"`, `"ISO 9660"`,
+    /// `"thin ar (external members)"`.
+    pub container: Option<&'static str>,
     pub warnings: Vec<String>,
 }
 
@@ -543,6 +547,9 @@ impl ArchiveProbe {
                 Some(i) => format!("split volume {i}"),
                 None => "split volume".to_string(),
             });
+        }
+        if let Some(c) = self.container {
+            parts.push(c.to_string());
         }
         if let Some(t) = &self.tar {
             parts.push(t.variant.label().to_string());
@@ -576,6 +583,25 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
         probe.tar = probe_tar(data);
     }
     probe.gzip = probe_gzip(data);
+    probe.container = if data.starts_with(b"!<thin>\n") {
+        Some("thin ar (external members)")
+    } else if data.starts_with(b"!<arch>\n") {
+        Some("ar")
+    } else if data.starts_with(b"070701") || data.starts_with(b"070702") {
+        Some("cpio (newc)")
+    } else if data.starts_with(b"070707") {
+        Some("cpio (odc)")
+    } else if crabby_core::containers::is_iso(data) {
+        Some("ISO 9660")
+    } else {
+        None
+    };
+    if probe.container == Some("thin ar (external members)") {
+        probe.warnings.push(
+            "thin ar archive: members are external files and cannot be listed from this image"
+                .into(),
+        );
+    }
 
     if let Some(s) = &probe.split {
         if s.is_first {
@@ -663,6 +689,22 @@ mod tests {
         assert!(detect_split_volume("notes.001").is_none());
         assert!(detect_split_volume("photo.rar").is_none());
         assert!(detect_split_volume("a.partx.rar").is_none());
+    }
+
+    #[test]
+    fn container_probe() {
+        assert_eq!(probe_archive("lib.a", b"!<arch>\n").container, Some("ar"));
+        assert_eq!(
+            probe_archive("x.cpio", b"070701").container,
+            Some("cpio (newc)")
+        );
+        assert_eq!(
+            probe_archive("x.cpio", b"070707").container,
+            Some("cpio (odc)")
+        );
+        let thin = probe_archive("lib.a", b"!<thin>\n");
+        assert!(thin.warnings.iter().any(|w| w.contains("thin ar")));
+        assert!(detect_split_volume("image.iso.002").is_some());
     }
 
     fn zip64_fixture() -> Vec<u8> {
