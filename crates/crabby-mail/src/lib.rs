@@ -128,6 +128,15 @@ pub use filter_rules::{
     TextMatch, MAX_BATCH_MESSAGES, MAX_BODY_SCAN_CHARS, MAX_FILTER_ACTIONS, MAX_FILTER_CONDITIONS,
     MAX_FILTER_RULES, MAX_FORWARD_RECIPIENTS, MAX_PATTERN_CHARS, MAX_RULE_SET_JSON_BYTES,
 };
+pub mod retention;
+pub use retention::{
+    plan_retention, sender_domain, storage_report, validate_retention_policies, LargestMessage,
+    RetentionAction, RetentionBucket, RetentionConfig, RetentionDecision, RetentionDiagnostic,
+    RetentionItem, RetentionPlan, RetentionPolicy, RetentionReport, RetentionScope,
+    RetentionSeverity, StorageReport, MAX_KEEP_NEWEST_PER_SENDER, MAX_POLICY_PROTECTIONS,
+    MAX_POLICY_TEXT_CHARS, MAX_RETENTION_AGE_DAYS, MAX_RETENTION_BUCKETS, MAX_RETENTION_ITEMS,
+    MAX_RETENTION_MESSAGES, MAX_RETENTION_POLICIES, MAX_RETENTION_SUBJECT_CHARS,
+};
 pub mod search_index;
 pub mod threading;
 pub use conversation::{
