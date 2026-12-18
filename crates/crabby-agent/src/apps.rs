@@ -3066,11 +3066,35 @@ mod catalog_pin_tests {
             "browser.set_reading_item_read",
             "browser.remove_reading_item",
             "browser.clear_read_reading_items",
+            // Leap-6 facade verbs wired in the Leap-7 catalog
+            // bundle (484 + 16 = 500).
+            "browser.update_reading_item",
+            "browser.export_reading_list",
+            "browser.import_reading_list",
+            "browser.forget_history_host",
+            "mail.vacation_plan",
+            "mail.queue_vacation_reply",
+            "calendar.task_occurrences",
+            "backup.churn",
+            "backup.chain_health",
+            "backup.point_in_time",
+            "backup.restore_to_time_plan",
+            "backup.inspect_bundle",
+            "backup.plan_bundle_import",
+            "backup.export_bundle",
+            "backup.execute_bundle_import",
+            "store.resolve_plan",
+            // Leap-7 facade verbs wired in the catalog repair
+            // (500 + 4 = 504).
+            "browser.suggestions",
+            "mail.run_vacation_trigger",
+            "calendar.task_dependencies",
+            "store.host_conditions",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 484; // 482 + 2 Task Manager Leap-3 history verbs
+    const CATALOG_PIN: usize = 504; // 500 + 4 Leap-7 facade verbs (browser.suggestions, mail.run_vacation_trigger, calendar.task_dependencies, store.host_conditions)
 }

@@ -34,10 +34,26 @@
 //! only, not a network service.
 
 use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
+use crate::insights::{
+    conversion_report_for_entry, explain_match, explain_query, history_report, near_duplicates,
+    retention_forecast, ConversionReport, HistoryReport, MatchExplanation, NearDuplicateReport,
+    QueryExplanation, RetentionForecast, DEFAULT_SIMILARITY_THRESHOLD,
+};
+use crate::model::RetentionPolicy;
 use crate::model::{
     looks_sensitive, masked_preview, AddOutcome, Entry, History, HistoryStats, Source,
 };
 use crate::transform::{parse_pipeline, preview_pipeline, PipelinePreview};
+
+/// Bundle returned by `AgentApi::insights`: detailed report,
+/// near-duplicate groups and retention forecast, computed
+/// over non-sensitive entries only (see that method).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InsightsBundle {
+    pub report: HistoryReport,
+    pub near_duplicates: NearDuplicateReport,
+    pub retention: RetentionForecast,
+}
 
 /// In-memory audit bound. Repeated refused calls must not
 /// grow memory without limit; when the bound is hit the
@@ -370,6 +386,34 @@ impl AgentApi {
             ActionInfo {
                 name: "pipeline_preview",
                 description: "Dry-run a transform pipeline over one entry (read-only; sensitive entries and sensitive-producing steps refused)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "insights",
+                description: "Detailed report, near-duplicate groups and retention forecast (non-sensitive entries only; sensitive count withheld)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "explain_query",
+                description: "Parse and diagnose a search query (terms, malformed filters, contradictions)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "explain_match",
+                description: "Explain why one entry matches a query (metadata and caller terms only; sensitive content never probed)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "conversion_report",
+                description: "HTML/RTF conversion-fidelity report for one entry (sensitive entries refused)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -857,6 +901,114 @@ impl AgentApi {
                 now,
                 "pipeline_preview",
                 format!("entry {id}: refused ({})", steps.len()),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// History intelligence bundle: detailed report,
+    /// near-duplicate groups (default threshold) and the
+    /// default-policy retention forecast. Read-gated like
+    /// `list`. Computed over a non-sensitive-only view, like
+    /// `health`: folding sensitive entries in would let a
+    /// plain-read caller infer their count, size, age or
+    /// similarity from the totals, so every number here
+    /// describes non-sensitive entries only and the
+    /// sensitive-excluded count is withheld (zero by
+    /// construction). Nothing is mutated or deleted;
+    /// near-duplicate "redundant" ids are advice, not action.
+    pub fn insights(&self, now: i64) -> Result<InsightsBundle, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let mut view = self.history.clone();
+        view.entries.retain(|e| !Self::effective_sensitive(e));
+        Ok(InsightsBundle {
+            report: history_report(&view, now),
+            near_duplicates: near_duplicates(&view, DEFAULT_SIMILARITY_THRESHOLD),
+            retention: retention_forecast(&view, now, RetentionPolicy::default()),
+        })
+    }
+
+    /// Diagnose a search query without running it: parsed
+    /// terms plus warnings for malformed filters, unknown
+    /// prefixes and contradictions that search would
+    /// otherwise turn into a silent empty result. Read-gated
+    /// and length-capped like `list`.
+    pub fn explain_query(&self, query: &str) -> Result<QueryExplanation, String> {
+        if query.len() > MAX_QUERY_BYTES {
+            return Err(format!(
+                "query is {} bytes; the limit is {MAX_QUERY_BYTES}",
+                query.len()
+            ));
+        }
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        Ok(explain_query(query))
+    }
+
+    /// Explain one entry against a query (`fuzzy` selects
+    /// ranked-search semantics). Reasons name caller terms
+    /// and entry metadata only; sensitive entries are
+    /// explained under search's masking rule, so this cannot
+    /// probe secret contents. Read-gated, length-capped.
+    pub fn explain_match(
+        &self,
+        id: u64,
+        query: &str,
+        fuzzy: bool,
+    ) -> Result<MatchExplanation, String> {
+        if query.len() > MAX_QUERY_BYTES {
+            return Err(format!(
+                "query is {} bytes; the limit is {MAX_QUERY_BYTES}",
+                query.len()
+            ));
+        }
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let entry = self
+            .history
+            .get(id)
+            .ok_or_else(|| format!("no entry with id {id}"))?;
+        Ok(explain_match(entry, query, fuzzy))
+    }
+
+    /// Conversion-fidelity report for one entry (HTML
+    /// sanitise / RTF to text / plain round-trip,
+    /// auto-detected). Read-gated; sensitive entries are
+    /// refused even for `can_read_sensitive` callers, like
+    /// `pipeline_preview`, and refusals are audited with the
+    /// entry id only, never content.
+    pub fn conversion_report(&mut self, id: u64, now: i64) -> Result<ConversionReport, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "conversion_report",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "conversion_report",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        conversion_report_for_entry(&entry).map_err(|e| {
+            self.log(
+                now,
+                "conversion_report",
+                format!("entry {id}: refused"),
                 false,
                 "no state changed",
             );
@@ -1456,5 +1608,58 @@ mod tests {
             .actions()
             .iter()
             .any(|a| a.name == "pipeline_preview" && a.allowed));
+    }
+
+    #[test]
+    fn insights_verbs_are_read_gated_and_withhold_sensitive() {
+        let now = 1_797_372_330;
+        let mut api = AgentApi::new(demo_history(now), AgentPermissions::default());
+        let bundle = api.insights(now).unwrap();
+        // Demo history has one sensitive entry; the bundle
+        // must not reveal it in any total.
+        assert_eq!(bundle.report.sensitive, 0);
+        assert_eq!(bundle.report.total, 8);
+        assert_eq!(bundle.near_duplicates.sensitive_excluded, 0);
+        assert_eq!(bundle.retention.expired_now_sensitive, 0);
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "insights" && a.allowed));
+
+        let explained = api.explain_query("kind:banana release").unwrap();
+        assert!(explained.has_errors());
+        let url_id = api.list("kind:url").unwrap()[0].id;
+        let matched = api.explain_match(url_id, "kind:url", false).unwrap();
+        assert!(matched.matches);
+        assert!(api.explain_match(999_999, "x", false).is_err());
+        assert!(api.explain_query(&"x".repeat(MAX_QUERY_BYTES + 1)).is_err());
+
+        // Conversion report: plain entry ok, sensitive refused
+        // and audited, even though demo sensitive is masked.
+        assert!(api.conversion_report(url_id, now).is_ok());
+        let sensitive_id = api
+            .list("")
+            .unwrap()
+            .iter()
+            .find(|v| v.sensitive)
+            .unwrap()
+            .id;
+        assert!(api.conversion_report(sensitive_id, now).is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .any(|a| a.action == "conversion_report" && !a.ok));
+
+        let mut denied = AgentApi::new(
+            demo_history(now),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.insights(now).is_err());
+        assert!(denied.explain_query("x").is_err());
+        assert!(denied.explain_match(url_id, "x", false).is_err());
+        assert!(denied.conversion_report(url_id, now).is_err());
     }
 }

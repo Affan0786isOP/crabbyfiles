@@ -172,6 +172,26 @@ the read-gated `pipeline_preview` verb.
   during generation (deep JSON pretty-printing cannot
   allocate past the cap before refusing). Results are added
   as new entries, the original is never destroyed.
+- `insights` — history intelligence over the model without
+  mutating it: near-duplicate grouping (case/whitespace/
+  punctuation twins and URLs differing only in tracking
+  parameters, keeper named, reclaimable bytes reported,
+  sensitive entries never grouped), retention forecasting
+  (dry-run prune: expired-now, next expiry, pinned-exempt),
+  search diagnostics (`explain_query` names malformed
+  filters/contradictions search would silently match
+  nothing on; `explain_match` explains one entry without
+  quoting its text or probing sensitive content), detailed
+  content-free reporting (per-kind/source, age/size/copy
+  distributions, size percentiles), and HTML/RTF
+  conversion-fidelity reports (tags/attributes/links
+  stripped, RTF destinations skipped, plain-text round-trip
+  differences; sensitive entries refused). Agents get these
+  as read-gated `insights` / `explain_query` /
+  `explain_match` / `conversion_report` verbs, computed
+  over non-sensitive entries only so the sensitive count
+  stays withheld. Nothing here deletes: redundant ids and
+  expiry schedules are advice for a caller to act on.
 - `agent` — semantic facade: masked list/search (full
   search grammar) with re-detected sensitivity, audited
   sensitive reads, sensitive-add refusal,

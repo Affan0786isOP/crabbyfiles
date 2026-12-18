@@ -294,7 +294,7 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 482-action catalog stays host-side (registry.descriptors;
+    // 504-action catalog stays host-side (registry.descriptors;
     // +4 Viewer Leap-2 verbs health/search_images/read_metadata/
     // analyze_image (read_color_profile was already counted,
     // now bus-reachable), +4 PDF Leap-2 verbs properties/list_links/follow_link/
@@ -317,11 +317,15 @@ fn suite_actions_and_registry_listing() {
     // reads upcoming_alarms/city_transitions/focus_plan wired
     // here = 451, +4 Notes Leap-3 reminder verbs
     // list_reminders/set_reminder/clear_reminder/set_reminder_done
-    // = 482), and
+    // = 482; +16 Leap-6 facade verbs wired Leap-7 (browser 4,
+    // mail 2, calendar 1, backup 8, store 1) = 500,
+    // +4 Leap-7 facade verbs (browser.suggestions,
+    // mail.run_vacation_trigger, calendar.task_dependencies,
+    // store.host_conditions) = 504), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 482);
-    assert!(list.len() < 482);
+    assert_eq!(reg.descriptors().len(), 504);
+    assert!(list.len() < 504);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -345,7 +349,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (482): auth/login/lock control verbs
+    // Host-side catalog (504): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {

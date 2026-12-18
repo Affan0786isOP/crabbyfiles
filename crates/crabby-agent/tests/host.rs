@@ -379,7 +379,7 @@ fn session_readonly_excludes_sensitive_and_unavailable_never_grantable() {
             }
         }
     }
-    assert_eq!(descriptors.len(), 482); // 451 + 4 Notes Leap-3 reminder verbs
+    assert_eq!(descriptors.len(), 504); // 500 + 4 Leap-7 facade verbs (browser.suggestions, mail.run_vacation_trigger, calendar.task_dependencies, store.host_conditions)
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -773,7 +773,7 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
         Some(120)
     );
     let counts = view.get("counts").unwrap();
-    assert_eq!(counts.get("total").and_then(Json::as_u64), Some(482));
+    assert_eq!(counts.get("total").and_then(Json::as_u64), Some(504));
     assert_eq!(
         counts.get("allowed_mutating").and_then(Json::as_u64),
         Some(0)
@@ -828,7 +828,7 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
             .unwrap()
             .get("total")
             .and_then(Json::as_u64),
-        Some(482)
+        Some(504)
     );
 
     // Pending counts are per-session and carry no token.

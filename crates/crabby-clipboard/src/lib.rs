@@ -5,7 +5,10 @@
 //! JSON/CSV/text import/export (sensitive entries are never
 //! exported and never imported), rich-format handling (HTML
 //! sanitisation, RTF conversion, image-header metadata) and
-//! transform pipelines with dry-run previews.
+//! transform pipelines with dry-run previews, and history
+//! intelligence (near-duplicate analysis, retention
+//! forecasting, search diagnostics, detailed reporting and
+//! conversion-fidelity reports).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -19,16 +22,25 @@
 pub mod agent;
 pub mod exchange;
 pub mod i18n;
+pub mod insights;
 pub mod model;
 pub mod persist;
 pub mod rich;
 pub mod transform;
 pub use crabby_suite_ui::png;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, EntryView};
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, EntryView, InsightsBundle};
 pub use exchange::{
     export_history, import_into, ExportFormat, ExportOutcome, ImportReport, MAX_IMPORT_BYTES,
     MAX_IMPORT_ENTRIES,
+};
+pub use insights::{
+    conversion_report_for_entry, explain_match, explain_query, history_report,
+    html_sanitize_report, near_duplicates, normalize_for_dedupe, plain_to_rtf_roundtrip_report,
+    retention_forecast, rtf_to_text_report, similarity_score, Bucket, ConversionKind,
+    ConversionReport, ExpiryEvent, HistoryReport, KindStats, MatchExplanation, NearDuplicateGroup,
+    NearDuplicateReport, QueryExplanation, QueryTerm, QueryTermKind, RetentionForecast,
+    SourceStats, DEFAULT_SIMILARITY_THRESHOLD, MAX_ANALYSIS_ENTRIES,
 };
 pub use model::{
     classify, demo_history, looks_sensitive, masked_preview, relative_time, AddOutcome, Entry,
