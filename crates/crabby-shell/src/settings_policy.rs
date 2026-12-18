@@ -510,3 +510,49 @@ mod tests {
         assert!(PolicySet::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl PolicySettings {
+    /// Native Settings rows. The open-scope id matches the
+    /// serialized text key; configured policies render as info
+    /// rows with computer-over-user precedence stated.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_choice, row_info};
+        let mut rows = vec![
+            row_choice(
+                "policy.open_scope",
+                "Editor opens on",
+                "Which scope the policy editor shows first; stored preference",
+                &[("computer", "Computer"), ("user", "User")],
+                self.open_scope.slug(),
+            ),
+            row_info(
+                "policy.configured_count",
+                "Configured policies",
+                "Only policies Crabby actually honours are offered; computer scope wins over user scope",
+                format!("{} configured", self.set.entries.len()),
+            ),
+        ];
+        for (scope, id, _state) in self.set.entries.iter().take(32) {
+            rows.push(row_info(
+                &format!("policy.entry.{}.{}", scope.slug(), id),
+                id,
+                scope.label(),
+                "Configured".into(),
+            ));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_key() {
+        let rows = PolicySettings::default().rows();
+        assert!(rows.iter().any(|r| r.id == "policy.open_scope"));
+    }
+}

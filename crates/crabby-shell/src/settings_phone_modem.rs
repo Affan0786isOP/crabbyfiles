@@ -606,3 +606,61 @@ mod tests {
         assert!(s.to_text().len() <= MAX_TEXT_BYTES);
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl PhoneModemSettings {
+    /// Native Settings rows. The current-location id matches the
+    /// serialized text key. Dial-up is honestly obsolete: the
+    /// model keeps locations for completeness and no modem is
+    /// invented when the backend reports none.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::row_info;
+        let mut rows = vec![
+            row_info(
+                "phone.current_location",
+                "Dialing location",
+                "Location whose dialing rules apply",
+                self.current_location
+                    .clone()
+                    .unwrap_or_else(|| "None".into()),
+            ),
+            row_info(
+                "phone.location_count",
+                "Dialing locations",
+                "Saved country/area-code and prefix rules",
+                format!("{} locations", self.locations.len()),
+            ),
+            row_info(
+                "phone.modem_count",
+                "Modems",
+                "Backend-reported modem inventory; empty when none is attached",
+                format!("{} modems", self.modems.len()),
+            ),
+        ];
+        for modem in self.modems.iter().take(16) {
+            rows.push(row_info(
+                &format!("phone.modem.{}", modem.port),
+                &modem.name,
+                &modem.port,
+                if modem.max_speed_bps == 0 {
+                    "Speed not reported".into()
+                } else {
+                    format!("{} bps", modem.max_speed_bps)
+                },
+            ));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_key() {
+        let rows = PhoneModemSettings::default().rows();
+        assert!(rows.iter().any(|r| r.id == "phone.current_location"));
+    }
+}

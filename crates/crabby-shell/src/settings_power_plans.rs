@@ -740,3 +740,54 @@ mod tests {
         assert!(set.to_text().len() <= MAX_TEXT_BYTES);
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl PowerPlanSet {
+    /// Native Settings rows. The active-plan id matches the
+    /// serialized text key; built-in plans can be edited and
+    /// activated, never removed.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::row_info;
+        let active = self
+            .plans
+            .iter()
+            .find(|p| p.id == self.active_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| self.active_id.clone());
+        let mut rows = vec![row_info(
+            "power.active",
+            "Active power plan",
+            "Plan currently in effect; stored preference until the power backend applies it",
+            active,
+        )];
+        for plan in self.plans.iter().take(32) {
+            rows.push(row_info(
+                &format!("power.plan.{}", plan.id),
+                &plan.name,
+                if plan.builtin {
+                    "Built-in plan"
+                } else {
+                    "Custom plan"
+                },
+                if plan.id == self.active_id {
+                    "Active".into()
+                } else {
+                    "Inactive".into()
+                },
+            ));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_key() {
+        let rows = PowerPlanSet::default().rows();
+        assert!(rows.iter().any(|r| r.id == "power.active"));
+    }
+}

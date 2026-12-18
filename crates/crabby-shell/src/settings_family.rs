@@ -578,3 +578,54 @@ mod tests {
         assert!(FamilySettings::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl FamilySettings {
+    /// Native Settings rows. The approval id matches the
+    /// serialized text key. Family settings are local-only:
+    /// no account, no sync, no telemetry.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_info, row_toggle};
+        let mut rows = vec![
+            row_toggle(
+                "family.require_parent_approval_for_purchases",
+                "Parent approval for purchases",
+                "Ask a parent before a child profile can buy anything; local-only, stored preference",
+                self.require_parent_approval_for_purchases,
+            ),
+            row_info(
+                "family.child_count",
+                "Child profiles",
+                "Local profiles with screen-time and bedtime limits",
+                format!("{} profiles", self.children.len()),
+            ),
+        ];
+        for child in self.children.iter().take(16) {
+            let limit = child
+                .screen_time_daily_limit_mins
+                .map(|m| format!("{m} min/day"))
+                .unwrap_or_else(|| "Unlimited".into());
+            rows.push(row_info(
+                &format!("family.child.{}", child.name),
+                &child.name,
+                child.age_band.label(),
+                limit,
+            ));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_key() {
+        let rows = FamilySettings::default().rows();
+        assert!(rows
+            .iter()
+            .any(|r| r.id == "family.require_parent_approval_for_purchases"));
+    }
+}

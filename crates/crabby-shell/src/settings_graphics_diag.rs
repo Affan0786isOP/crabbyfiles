@@ -748,3 +748,84 @@ mod tests {
         assert!(text.len() <= MAX_TEXT_BYTES);
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl GraphicsDiagReport {
+    /// Native Settings rows. Ids match the summary keys the
+    /// registry previously synthesized; the report never probes
+    /// hardware itself — inventory is backend-supplied.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::row_info;
+        let s = self.summary();
+        vec![
+            row_info(
+                "graphics.adapters",
+                "Display adapters",
+                "Adapters reported by the backend",
+                s.adapters.to_string(),
+            ),
+            row_info(
+                "graphics.sound_devices",
+                "Sound devices",
+                "Sound devices reported by the backend",
+                s.sound_devices.to_string(),
+            ),
+            row_info(
+                "graphics.input_devices",
+                "Input devices",
+                "Input devices reported by the backend",
+                s.input_devices.to_string(),
+            ),
+            row_info(
+                "graphics.total_vram_mb",
+                "Total video memory",
+                "Sum of adapter VRAM as reported",
+                format!("{} MB", s.total_vram_mb),
+            ),
+            row_info(
+                "graphics.problems",
+                "Problems",
+                "Devices the backend flagged with problems",
+                s.problems.to_string(),
+            ),
+            row_info(
+                "graphics.os_build",
+                "OS build",
+                "Build as reported by the backend",
+                if self.os_build.is_empty() {
+                    "Not reported".into()
+                } else {
+                    self.os_build.clone()
+                },
+            ),
+            row_info(
+                "graphics.directx_equivalent",
+                "DirectX equivalent",
+                "Level as reported by the backend",
+                if self.directx_equivalent.is_empty() {
+                    "Not reported".into()
+                } else {
+                    self.directx_equivalent.clone()
+                },
+            ),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_summary_keys() {
+        let rows = GraphicsDiagReport::default().rows();
+        for id in [
+            "graphics.adapters",
+            "graphics.total_vram_mb",
+            "graphics.problems",
+        ] {
+            assert!(rows.iter().any(|r| r.id == id), "missing {id}");
+        }
+    }
+}

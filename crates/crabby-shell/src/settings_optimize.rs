@@ -493,3 +493,86 @@ mod tests {
         assert!(!OptimizeSettings::default().to_text().is_empty());
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl OptimizeSettings {
+    /// Native Settings rows. Scalar ids match the serialized
+    /// text keys; drives render with the honest per-media action
+    /// (SSD = TRIM, HDD = defrag, other media = no action with
+    /// the reason).
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_choice, row_info, row_stepper_pct, row_toggle};
+        let mut rows = vec![
+            row_toggle(
+                "optimize.enabled",
+                "Scheduled optimization",
+                "Optimize drives on a schedule; stored preference until the privileged helper runs it",
+                self.schedule.enabled,
+            ),
+            row_choice(
+                "optimize.cadence",
+                "Frequency",
+                "How often scheduled optimization runs; stored preference",
+                &[("weekly", "Weekly"), ("monthly", "Monthly")],
+                self.schedule.cadence.slug(),
+            ),
+            row_stepper_pct(
+                "optimize.defrag_min_fragmentation_pct",
+                "Defragment threshold",
+                "Hard disks below this fragmentation are skipped on schedule; stored preference",
+                u16::from(self.schedule.defrag_min_fragmentation_pct),
+            ),
+            row_info(
+                "optimize.drive_count",
+                "Drives",
+                "SSDs get TRIM, never defrag; removable/network/unknown media get no automatic action",
+                format!("{} known", self.drives.len()),
+            ),
+        ];
+        for drive in self.drives.iter().take(32) {
+            let action = match drive.action() {
+                OptimizeAction::Trim => "TRIM".to_string(),
+                OptimizeAction::Defrag => match drive.fragmentation_pct {
+                    Some(p) => format!("Defrag ({p}% fragmented)"),
+                    None => "Defrag (not analyzed)".to_string(),
+                },
+                OptimizeAction::None(reason) => format!("No action: {reason}"),
+            };
+            rows.push(row_info(
+                &format!("optimize.drive.{}", drive.id),
+                &drive.label,
+                drive.media.label(),
+                if drive.excluded {
+                    format!("{action}; excluded")
+                } else {
+                    action
+                },
+            ));
+        }
+        rows.push(row_info(
+            "optimize.history_count",
+            "Optimization history",
+            "Completed runs reported back by the integrator",
+            format!("{} runs", self.history.len()),
+        ));
+        rows
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_keys() {
+        let rows = OptimizeSettings::default().rows();
+        for id in [
+            "optimize.enabled",
+            "optimize.cadence",
+            "optimize.defrag_min_fragmentation_pct",
+        ] {
+            assert!(rows.iter().any(|r| r.id == id), "missing {id}");
+        }
+    }
+}

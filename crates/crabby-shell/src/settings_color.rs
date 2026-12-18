@@ -414,3 +414,68 @@ mod tests {
         assert!(ColorSettings::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl ColorSettings {
+    /// Native Settings rows. The intent id matches the
+    /// serialized text key; profile/assignment rows state the
+    /// device class so a mismatched assignment is visible.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_choice, row_info};
+        let mut rows = vec![
+            row_choice(
+                "color.intent",
+                "Rendering intent",
+                "How out-of-gamut colors are mapped; stored preference",
+                &[
+                    ("perceptual", "Perceptual"),
+                    ("relative", "Relative colorimetric"),
+                    ("saturation", "Saturation"),
+                    ("absolute", "Absolute colorimetric"),
+                ],
+                self.intent.slug(),
+            ),
+            row_info(
+                "color.profile_count",
+                "Installed profiles",
+                "ICC profiles available for assignment",
+                format!("{} profiles", self.profiles.len()),
+            ),
+        ];
+        for (device, class, file) in self.assignments.iter().take(32) {
+            rows.push(row_info(
+                &format!("color.assignment.{device}"),
+                device,
+                class.label(),
+                file.clone(),
+            ));
+        }
+        for (class, file) in self.class_defaults.iter().take(16) {
+            rows.push(row_info(
+                &format!("color.default.{}", class.slug()),
+                &format!("{} default", class.label()),
+                "Profile used for new devices of this class",
+                file.clone(),
+            ));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_key_and_intent_options() {
+        let rows = ColorSettings::default().rows();
+        let intent = rows.iter().find(|r| r.id == "color.intent").unwrap();
+        match &intent.kind {
+            crate::settings::RowKind::Choice { options, .. } => {
+                assert_eq!(options.len(), 4);
+            }
+            other => panic!("intent must be a choice, got {other:?}"),
+        }
+    }
+}

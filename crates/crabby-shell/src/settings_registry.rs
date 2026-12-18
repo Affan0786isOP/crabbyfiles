@@ -299,6 +299,14 @@ fn row(module: &str, native: &str, label: String, desc: String, kind: RowKind) -
     }
 }
 
+/// Convert a model module's native rows (unprefixed ids) to
+/// registry rows.
+fn native(module: &str, rows: Vec<Row>) -> Vec<Row> {
+    rows.into_iter()
+        .map(|r| row(module, &r.id, r.label, r.desc, r.kind))
+        .collect()
+}
+
 fn header(page: &Page) -> Row {
     Row {
         id: format!("ext.{}.__header", page.module),
@@ -741,73 +749,47 @@ fn native_rows(module: &str) -> Vec<Row> {
                 )
             })
             .collect(),
-        "advanced" => text_rows(module, &settings_env::EnvSettings::default().to_text()),
-        "scheduler" => text_rows(
+        "advanced" => native(module, settings_env::EnvSettings::default().rows()),
+        "scheduler" => native(
             module,
-            &settings_scheduler::SchedulerSettings::default().to_text(),
+            settings_scheduler::SchedulerSettings::default().rows(),
         ),
-        "optimize" => text_rows(
+        "optimize" => native(
             module,
-            &settings_optimize::OptimizeSettings::default().to_text(),
+            settings_optimize::OptimizeSettings::default().rows(),
         ),
-        "troubleshooting" => text_rows(
+        "troubleshooting" => native(
             module,
-            &settings_troubleshoot::TroubleshootSettings::default().to_text(),
+            settings_troubleshoot::TroubleshootSettings::default().rows(),
         ),
-        "storage_spaces" => text_rows(
+        "storage_spaces" => native(
             module,
-            &settings_storage_spaces::StorageSpacesSettings::default().to_text(),
+            settings_storage_spaces::StorageSpacesSettings::default().rows(),
         ),
-        "policy" => text_rows(
+        "policy" => native(module, settings_policy::PolicySettings::default().rows()),
+        "config_editor" => native(
             module,
-            &settings_policy::PolicySettings::default().to_text(),
+            settings_config_editor::ConfigEditorSettings::default().rows(),
         ),
-        "config_editor" => text_rows(
+        "color" => native(module, settings_color::ColorSettings::default().rows()),
+        "fonts" => native(module, settings_fonts::FontsSettings::default().rows()),
+        "charmap" => native(module, settings_charmap::CharmapSettings::default().rows()),
+        "remote" => native(module, settings_remote::RemoteSettings::default().rows()),
+        "power_plans" => native(module, settings_power_plans::PowerPlanSet::default().rows()),
+        "phone_modem" => native(
             module,
-            &settings_config_editor::ConfigEditorSettings::default().to_text(),
+            settings_phone_modem::PhoneModemSettings::default().rows(),
         ),
-        "color" => text_rows(module, &settings_color::ColorSettings::default().to_text()),
-        "fonts" => text_rows(module, &settings_fonts::FontsSettings::default().to_text()),
-        "charmap" => text_rows(
+        "graphics_diag" => native(
             module,
-            &settings_charmap::CharmapSettings::default().to_text(),
+            settings_graphics_diag::GraphicsDiagReport::default().rows(),
         ),
-        "remote" => text_rows(
+        "family" => native(module, settings_family::FamilySettings::default().rows()),
+        "explorer_options" => native(
             module,
-            &settings_remote::RemoteSettings::default().to_text(),
+            settings_explorer_options::ExplorerSettings::default().rows(),
         ),
-        "power_plans" => text_rows(
-            module,
-            &settings_power_plans::PowerPlanSet::default().to_text(),
-        ),
-        "phone_modem" => text_rows(
-            module,
-            &settings_phone_modem::PhoneModemSettings::default().to_text(),
-        ),
-        "graphics_diag" => {
-            // The report export is dxdiag-style prose, not
-            // key=value; rows come from the summary counts.
-            let s = settings_graphics_diag::GraphicsDiagReport::default().summary();
-            text_rows(
-                module,
-                &format!(
-                    "graphics.adapters={}\ngraphics.sound_devices={}\ngraphics.input_devices={}\ngraphics.total_vram_mb={}\ngraphics.problems={}",
-                    s.adapters, s.sound_devices, s.input_devices, s.total_vram_mb, s.problems
-                ),
-            )
-        }
-        "family" => text_rows(
-            module,
-            &settings_family::FamilySettings::default().to_text(),
-        ),
-        "explorer_options" => text_rows(
-            module,
-            &settings_explorer_options::ExplorerSettings::default().to_text(),
-        ),
-        "speech" => text_rows(
-            module,
-            &settings_speech::SpeechSettings::default().to_text(),
-        ),
+        "speech" => native(module, settings_speech::SpeechSettings::default().rows()),
         _ => Vec::new(),
     }
 }
@@ -1567,6 +1549,40 @@ mod tests {
                 rows.iter().all(|r| r.id.starts_with("ext.")),
                 "{} row ids must be ext-prefixed",
                 page.module
+            );
+        }
+    }
+
+    #[test]
+    fn applet_pages_render_native_rows_not_text_dump() {
+        // The 17 Control Panel applet model modules render via
+        // native rows(): real labels/descriptions, never the
+        // serialized-text fallback description.
+        for module in [
+            "advanced",
+            "scheduler",
+            "optimize",
+            "troubleshooting",
+            "storage_spaces",
+            "policy",
+            "config_editor",
+            "color",
+            "fonts",
+            "charmap",
+            "remote",
+            "power_plans",
+            "phone_modem",
+            "graphics_diag",
+            "family",
+            "explorer_options",
+            "speech",
+        ] {
+            let page = page_for_module(module).unwrap();
+            let rows = module_rows_with(page, &Config::new());
+            assert!(!rows.is_empty(), "{module} renders no rows");
+            assert!(
+                rows.iter().all(|r| !r.desc.contains("model default")),
+                "{module} still renders the text dump"
             );
         }
     }
