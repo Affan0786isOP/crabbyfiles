@@ -1,0 +1,619 @@
+//! Dependency / conflict resolution planning (Leap-2).
+//!
+//! The signed manifest format carries no dependency lines yet, so
+//! relations are supplied by the caller (host policy / a future
+//! signed `depends:` line) and this module is the pure planner
+//! over them: given requested apps, declared relations, the
+//! offered (manifest) entries and what is installed, it produces
+//! a deterministic install order (dependencies first) or the
+//! exact blockers. It installs nothing and trusts nothing: the
+//! offered entries it sizes from must already have passed
+//! signature verification by the caller, exactly like
+//! [`crate::plan::build_install_plan`], and a revoked offered
+//! version is a blocker here too.
+//!
+//! Honest limits: no uninstall/replacement planning (a conflict
+//! with an installed app blocks, it never proposes removing the
+//! installed app), no version *ranges* beyond a minimum, and no
+//! optional/recommended dependencies. Bounds are hard: an
+//! over-large relation graph is refused with a blocker instead
+//! of being walked unbounded.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::preflight::{assess_space, SpaceRequirement, SpaceVerdict};
+use crate::{ManifestEntry, Version};
+
+pub const MAX_RESOLVE_APPS: usize = 1_024;
+pub const MAX_RELATIONS: usize = 4_096;
+pub const MAX_DEPS_PER_APP: usize = 64;
+pub const MAX_RESOLVE_DEPTH: usize = 64;
+
+/// One declared dependency: `app_id` must be present at
+/// `min_version` or newer (any version when `None`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dependency {
+    pub app_id: String,
+    pub min_version: Option<Version>,
+}
+
+/// Declared relations for one app.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppRelations {
+    pub app_id: String,
+    pub depends_on: Vec<Dependency>,
+    pub conflicts_with: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolveAction {
+    Install,
+    Update,
+    /// Installed build already satisfies every requirement;
+    /// nothing downloads for this app.
+    AlreadySatisfied,
+}
+
+impl ResolveAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            ResolveAction::Install => "Install",
+            ResolveAction::Update => "Update",
+            ResolveAction::AlreadySatisfied => "Already satisfied",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedApp {
+    pub app_id: String,
+    /// Version that will be present after the plan (offered for
+    /// install/update, installed for already-satisfied).
+    pub version: Version,
+    pub action: ResolveAction,
+    pub download_bytes: u64,
+    pub peak_bytes: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolutionPlan {
+    /// Dependencies before dependents; deterministic for a
+    /// given input order.
+    pub ordered: Vec<ResolvedApp>,
+    pub blockers: Vec<String>,
+    pub total_download_bytes: u64,
+    pub total_peak_bytes: u64,
+}
+
+impl ResolutionPlan {
+    pub fn can_proceed(&self) -> bool {
+        self.blockers.is_empty() && !self.ordered.is_empty()
+    }
+
+    pub fn space_verdict(&self, available_bytes: Option<u64>) -> SpaceVerdict {
+        assess_space(self.total_peak_bytes, available_bytes)
+    }
+
+    pub fn summary(&self) -> String {
+        if !self.blockers.is_empty() {
+            return format!(
+                "cannot resolve: {} blocker(s); first: {}",
+                self.blockers.len(),
+                self.blockers[0]
+            );
+        }
+        let installs = self
+            .ordered
+            .iter()
+            .filter(|a| a.action != ResolveAction::AlreadySatisfied)
+            .count();
+        format!(
+            "{} app(s) in order, {} to download ({} bytes, {} peak)",
+            self.ordered.len(),
+            installs,
+            self.total_download_bytes,
+            self.total_peak_bytes
+        )
+    }
+}
+
+fn id_ok(id: &str) -> bool {
+    !id.is_empty() && id.chars().count() <= 128 && !id.chars().any(char::is_control)
+}
+
+/// Resolve `requested` against declared `relations`, offered
+/// manifest `offered` entries, and `installed` versions.
+/// Pure: no I/O, no state change.
+pub fn resolve_install(
+    requested: &[String],
+    relations: &[AppRelations],
+    offered: &[ManifestEntry],
+    installed: &[(String, Version)],
+) -> ResolutionPlan {
+    let mut plan = ResolutionPlan::default();
+    let blocker = |plan: &mut ResolutionPlan, msg: String| {
+        if !plan.blockers.contains(&msg) {
+            plan.blockers.push(msg);
+        }
+    };
+
+    if requested.is_empty() {
+        blocker(&mut plan, "nothing requested".into());
+        return plan;
+    }
+    if requested.len() > MAX_RESOLVE_APPS
+        || relations.len() > MAX_RELATIONS
+        || offered.len() > MAX_RESOLVE_APPS
+        || installed.len() > MAX_RESOLVE_APPS
+    {
+        blocker(
+            &mut plan,
+            format!(
+                "resolution input too large (max {MAX_RESOLVE_APPS} apps, {MAX_RELATIONS} relation rows)"
+            ),
+        );
+        return plan;
+    }
+
+    // Index inputs, refusing duplicates instead of picking one.
+    let mut rel_map: HashMap<&str, &AppRelations> = HashMap::new();
+    for rel in relations {
+        if !id_ok(&rel.app_id)
+            || rel.depends_on.len() > MAX_DEPS_PER_APP
+            || rel.conflicts_with.len() > MAX_DEPS_PER_APP
+        {
+            blocker(
+                &mut plan,
+                format!("relations for {:?} are malformed or over-large", rel.app_id),
+            );
+            continue;
+        }
+        if rel_map.insert(rel.app_id.as_str(), rel).is_some() {
+            blocker(&mut plan, format!("duplicate relations for {}", rel.app_id));
+        }
+        for dep in &rel.depends_on {
+            if dep.app_id == rel.app_id {
+                blocker(&mut plan, format!("{} depends on itself", rel.app_id));
+            } else if !id_ok(&dep.app_id) {
+                blocker(
+                    &mut plan,
+                    format!("{} has a malformed dependency id", rel.app_id),
+                );
+            }
+        }
+        if rel.conflicts_with.iter().any(|c| c == &rel.app_id) {
+            blocker(&mut plan, format!("{} conflicts with itself", rel.app_id));
+        }
+    }
+    let mut offered_map: HashMap<&str, &ManifestEntry> = HashMap::new();
+    for entry in offered {
+        if offered_map.insert(entry.app_id.as_str(), entry).is_some() {
+            blocker(
+                &mut plan,
+                format!("duplicate offered entry for {}", entry.app_id),
+            );
+        }
+    }
+    let installed_map: BTreeMap<&str, &Version> =
+        installed.iter().map(|(id, v)| (id.as_str(), v)).collect();
+
+    let mut requested_set: HashSet<&str> = HashSet::new();
+    let mut roots: Vec<&str> = Vec::new();
+    for id in requested {
+        if !id_ok(id) {
+            blocker(&mut plan, format!("malformed requested app id {id:?}"));
+        } else if requested_set.insert(id.as_str()) {
+            roots.push(id.as_str());
+        }
+    }
+
+    // Closure + strictest minimum per app, expanding until stable
+    // (a later dependent can raise an earlier app's minimum).
+    let mut required_min: HashMap<String, Option<Version>> = HashMap::new();
+    for root in &roots {
+        required_min.entry(root.to_string()).or_insert(None);
+    }
+    loop {
+        let mut changed = false;
+        let snapshot: Vec<String> = required_min.keys().cloned().collect();
+        if snapshot.len() > MAX_RESOLVE_APPS {
+            blocker(
+                &mut plan,
+                format!("dependency closure exceeds {MAX_RESOLVE_APPS} apps"),
+            );
+            return plan;
+        }
+        for app in &snapshot {
+            if let Some(rel) = rel_map.get(app.as_str()) {
+                for dep in &rel.depends_on {
+                    if dep.app_id == *app || !id_ok(&dep.app_id) {
+                        continue;
+                    }
+                    match required_min.get_mut(&dep.app_id) {
+                        None => {
+                            required_min.insert(dep.app_id.clone(), dep.min_version.clone());
+                            changed = true;
+                        }
+                        Some(slot) => {
+                            if let Some(min) = &dep.min_version {
+                                if slot.as_ref().is_none_or(|cur| min > cur) {
+                                    *slot = Some(min.clone());
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Conflicts: inside the closure, or against an installed app
+    // that is not itself being replaced by this plan.
+    for app in required_min.keys() {
+        if let Some(rel) = rel_map.get(app.as_str()) {
+            for conflict in &rel.conflicts_with {
+                if conflict == app {
+                    continue;
+                }
+                if required_min.contains_key(conflict) {
+                    blocker(
+                        &mut plan,
+                        format!("{app} conflicts with {conflict}, both in this plan"),
+                    );
+                } else if installed_map.contains_key(conflict.as_str()) {
+                    blocker(
+                        &mut plan,
+                        format!(
+                            "{app} conflicts with installed {conflict}; uninstall it first (this planner never removes apps)"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // Topological order, dependencies first, cycle-reporting DFS.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        Visiting,
+        Done,
+    }
+    fn visit<'a>(
+        app: &'a str,
+        depth: usize,
+        rel_map: &HashMap<&str, &'a AppRelations>,
+        marks: &mut HashMap<String, Mark>,
+        stack: &mut Vec<String>,
+        order: &mut Vec<String>,
+        blockers: &mut Vec<String>,
+    ) {
+        if depth > MAX_RESOLVE_DEPTH {
+            let msg = format!("dependency chain deeper than {MAX_RESOLVE_DEPTH} at {app}");
+            if !blockers.contains(&msg) {
+                blockers.push(msg);
+            }
+            return;
+        }
+        match marks.get(app) {
+            Some(Mark::Done) => return,
+            Some(Mark::Visiting) => {
+                let start = stack.iter().position(|s| s == app).unwrap_or(0);
+                let mut cycle: Vec<&str> = stack[start..].iter().map(String::as_str).collect();
+                cycle.push(app);
+                let msg = format!("dependency cycle: {}", cycle.join(" -> "));
+                if !blockers.contains(&msg) {
+                    blockers.push(msg);
+                }
+                return;
+            }
+            None => {}
+        }
+        marks.insert(app.to_string(), Mark::Visiting);
+        stack.push(app.to_string());
+        if let Some(rel) = rel_map.get(app) {
+            for dep in &rel.depends_on {
+                if dep.app_id != app && id_ok(&dep.app_id) {
+                    visit(
+                        &dep.app_id,
+                        depth + 1,
+                        rel_map,
+                        marks,
+                        stack,
+                        order,
+                        blockers,
+                    );
+                }
+            }
+        }
+        stack.pop();
+        marks.insert(app.to_string(), Mark::Done);
+        order.push(app.to_string());
+    }
+
+    let mut marks: HashMap<String, Mark> = HashMap::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut dfs_blockers: Vec<String> = Vec::new();
+    for root in &roots {
+        visit(
+            root,
+            0,
+            &rel_map,
+            &mut marks,
+            &mut stack,
+            &mut order,
+            &mut dfs_blockers,
+        );
+    }
+    for msg in dfs_blockers {
+        blocker(&mut plan, msg);
+    }
+
+    // Evaluate each app in order against offered/installed/minimum.
+    for app in &order {
+        let min = required_min.get(app).cloned().flatten();
+        let installed_v = installed_map.get(app.as_str()).copied();
+        let offered_e = offered_map.get(app.as_str()).copied();
+        let is_requested = requested_set.contains(app.as_str());
+
+        if let Some(entry) = offered_e {
+            if let Some(revoked) = entry.revocation(&entry.version) {
+                blocker(
+                    &mut plan,
+                    format!(
+                        "{app} v{} was revoked by the publisher ({})",
+                        entry.version, revoked.reason
+                    ),
+                );
+                continue;
+            }
+        }
+        let satisfied_by_installed =
+            installed_v.is_some_and(|v| min.as_ref().is_none_or(|m| v >= m));
+        if satisfied_by_installed && !is_requested {
+            // A dependency already present at a good version is
+            // not force-updated just because a newer build exists.
+            plan.ordered.push(ResolvedApp {
+                app_id: app.clone(),
+                version: installed_v.expect("satisfied implies installed").clone(),
+                action: ResolveAction::AlreadySatisfied,
+                download_bytes: 0,
+                peak_bytes: 0,
+                reason: "installed version satisfies the requirement".into(),
+            });
+            continue;
+        }
+        let Some(entry) = offered_e else {
+            blocker(
+                &mut plan,
+                match &min {
+                    Some(m) => format!("{app} >= {m} is required but not offered or installed"),
+                    None => format!("{app} is required but not offered or installed"),
+                },
+            );
+            continue;
+        };
+        if let Some(m) = &min {
+            if entry.version < *m {
+                blocker(
+                    &mut plan,
+                    format!(
+                        "{app} offered v{} is below the required minimum {m}",
+                        entry.version
+                    ),
+                );
+                continue;
+            }
+        }
+        if let Some(inst) = installed_v {
+            if entry.version <= *inst {
+                if is_requested {
+                    blocker(
+                        &mut plan,
+                        format!(
+                            "{app} offered v{} is not newer than installed {inst} (no downgrade/reinstall)",
+                            entry.version
+                        ),
+                    );
+                } else {
+                    plan.ordered.push(ResolvedApp {
+                        app_id: app.clone(),
+                        version: inst.clone(),
+                        action: ResolveAction::AlreadySatisfied,
+                        download_bytes: 0,
+                        peak_bytes: 0,
+                        reason: "installed version satisfies the requirement".into(),
+                    });
+                }
+                continue;
+            }
+        }
+        let req = SpaceRequirement::for_entry(entry, None);
+        plan.total_download_bytes = plan.total_download_bytes.saturating_add(req.download_bytes);
+        plan.total_peak_bytes = plan.total_peak_bytes.saturating_add(req.peak_bytes);
+        plan.ordered.push(ResolvedApp {
+            app_id: app.clone(),
+            version: entry.version.clone(),
+            action: if installed_v.is_some() {
+                ResolveAction::Update
+            } else {
+                ResolveAction::Install
+            },
+            download_bytes: req.download_bytes,
+            peak_bytes: req.peak_bytes,
+            reason: if is_requested {
+                "requested".into()
+            } else {
+                "required dependency".into()
+            },
+        });
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+
+    fn entry(id: &str, version: &str, size: u64) -> ManifestEntry {
+        ManifestEntry {
+            app_id: id.into(),
+            version: v(version),
+            size_bytes: size,
+            sha256_hex: "a".repeat(64),
+            url: format!("https://example.invalid/{id}"),
+            release_notes: String::new(),
+            deltas: Vec::new(),
+            security_floor: None,
+            revoked: Vec::new(),
+        }
+    }
+
+    fn rel(id: &str, deps: &[(&str, Option<&str>)], conflicts: &[&str]) -> AppRelations {
+        AppRelations {
+            app_id: id.into(),
+            depends_on: deps
+                .iter()
+                .map(|(d, min)| Dependency {
+                    app_id: d.to_string(),
+                    min_version: min.map(v),
+                })
+                .collect(),
+            conflicts_with: conflicts.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn leap2_chain_and_diamond_order_dependencies_first() {
+        let relations = vec![
+            rel("app", &[("lib", Some("2.0.0")), ("util", None)], &[]),
+            rel("lib", &[("core", None)], &[]),
+            rel("util", &[("core", None)], &[]),
+        ];
+        let offered = vec![
+            entry("app", "1.0.0", 100),
+            entry("lib", "2.1.0", 200),
+            entry("util", "1.0.0", 50),
+            entry("core", "3.0.0", 10),
+        ];
+        let plan = resolve_install(&["app".into()], &relations, &offered, &[]);
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        let ids: Vec<&str> = plan.ordered.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(ids, vec!["core", "lib", "util", "app"]);
+        assert_eq!(plan.total_download_bytes, 360);
+        assert!(plan.total_peak_bytes > plan.total_download_bytes);
+        assert!(plan.space_verdict(Some(u64::MAX)).needed() == plan.total_peak_bytes);
+        assert!(plan.space_verdict(Some(0)).blocks());
+        assert!(matches!(
+            plan.space_verdict(None),
+            SpaceVerdict::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn leap2_cycle_missing_and_minimum_block() {
+        let relations = vec![rel("a", &[("b", None)], &[]), rel("b", &[("a", None)], &[])];
+        let offered = vec![entry("a", "1.0.0", 1), entry("b", "1.0.0", 1)];
+        let plan = resolve_install(&["a".into()], &relations, &offered, &[]);
+        assert!(!plan.can_proceed());
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("cycle")),
+            "{:?}",
+            plan.blockers
+        );
+
+        let relations = vec![rel("app", &[("ghost", Some("1.0.0"))], &[])];
+        let plan = resolve_install(
+            &["app".into()],
+            &relations,
+            &[entry("app", "1.0.0", 1)],
+            &[],
+        );
+        assert!(plan.blockers.iter().any(|b| b.contains("ghost")));
+
+        let relations = vec![rel("app", &[("lib", Some("2.0.0"))], &[])];
+        let offered = vec![entry("app", "1.0.0", 1), entry("lib", "1.9.0", 1)];
+        let plan = resolve_install(&["app".into()], &relations, &offered, &[]);
+        assert!(plan
+            .blockers
+            .iter()
+            .any(|b| b.contains("below the required minimum")));
+    }
+
+    #[test]
+    fn leap2_conflicts_revoked_and_satisfied_dependency() {
+        // Conflict with an installed app blocks; never auto-removes.
+        let relations = vec![rel("app", &[], &["old"])];
+        let plan = resolve_install(
+            &["app".into()],
+            &relations,
+            &[entry("app", "1.0.0", 1)],
+            &[("old".into(), v("1.0.0"))],
+        );
+        assert!(plan
+            .blockers
+            .iter()
+            .any(|b| b.contains("conflicts with installed")));
+
+        // Satisfied dependency is not force-updated.
+        let relations = vec![rel("app", &[("lib", Some("2.0.0"))], &[])];
+        let offered = vec![entry("app", "1.0.0", 10), entry("lib", "3.0.0", 999)];
+        let plan = resolve_install(
+            &["app".into()],
+            &relations,
+            &offered,
+            &[("lib".into(), v("2.5.0"))],
+        );
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        assert_eq!(plan.ordered[0].action, ResolveAction::AlreadySatisfied);
+        assert_eq!(plan.total_download_bytes, 10);
+
+        // Requested downgrade/reinstall blocks.
+        let plan = resolve_install(
+            &["app".into()],
+            &[],
+            &[entry("app", "1.0.0", 1)],
+            &[("app".into(), v("1.0.0"))],
+        );
+        assert!(plan.blockers.iter().any(|b| b.contains("no downgrade")));
+
+        // Revoked offered version blocks.
+        let mut e = entry("app", "1.0.0", 1);
+        e.revoked.push(crate::RevokedVersion {
+            version: v("1.0.0"),
+            reason: "bad build".into(),
+        });
+        let plan = resolve_install(&["app".into()], &[], &[e], &[]);
+        assert!(plan.blockers.iter().any(|b| b.contains("revoked")));
+    }
+
+    #[test]
+    fn leap2_bounds_and_duplicates_refused() {
+        let plan = resolve_install(&[], &[], &[], &[]);
+        assert!(!plan.can_proceed());
+        let dup = vec![entry("app", "1.0.0", 1), entry("app", "2.0.0", 1)];
+        let plan = resolve_install(&["app".into()], &[], &dup, &[]);
+        assert!(plan
+            .blockers
+            .iter()
+            .any(|b| b.contains("duplicate offered")));
+        let many: Vec<String> = (0..=MAX_RESOLVE_APPS).map(|i| format!("app{i}")).collect();
+        let plan = resolve_install(&many, &[], &[], &[]);
+        assert!(plan.blockers.iter().any(|b| b.contains("too large")));
+        let self_dep = vec![rel("app", &[("app", None)], &[])];
+        let plan = resolve_install(&["app".into()], &self_dep, &[entry("app", "1.0.0", 1)], &[]);
+        assert!(plan
+            .blockers
+            .iter()
+            .any(|b| b.contains("depends on itself")));
+    }
+}
