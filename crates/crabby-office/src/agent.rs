@@ -11,6 +11,7 @@
 //! allowed or refused, is appended to an in-memory audit log the
 //! host can show the user. Text inputs are bounded.
 
+use crate::history::{decode_entries, plan_history, recovery_candidate, HistoryPolicy};
 use crate::sheet::{CellAddr, Sheet};
 use crate::slides::{Deck, Layout};
 use crate::writer::{Document, Paragraph};
@@ -53,6 +54,10 @@ pub enum OfficeAction {
     SlideAdd { title: String, body: String },
     /// Set speaker notes of one slide (write).
     SlideSetNotes { slide: usize, notes: String },
+    /// Document-history dry run over encoded history entries
+    /// (see `history::encode_entries`): keep/prune summary plus
+    /// any crash-recovery candidate. Read-only; deletes nothing.
+    HistoryPlan { entries_text: String, now_unix: u64 },
 }
 
 impl OfficeAction {
@@ -80,6 +85,7 @@ impl OfficeAction {
             Self::SlideNotes { .. } => "slides.notes",
             Self::SlideAdd { .. } => "slides.add",
             Self::SlideSetNotes { .. } => "slides.set_notes",
+            Self::HistoryPlan { .. } => "history.plan",
         }
     }
 }
@@ -309,6 +315,26 @@ impl OfficeAgent {
                     Err(format!("no slide {slide}"))
                 }
             }
+            OfficeAction::HistoryPlan {
+                entries_text,
+                now_unix,
+            } => {
+                if entries_text.len() > 100_000 {
+                    return Err("history text over the 100000-byte agent limit".into());
+                }
+                let entries = decode_entries(entries_text)?;
+                let plan = plan_history(&entries, &HistoryPolicy::default(), *now_unix)?;
+                let recovery = match recovery_candidate(&entries, *now_unix)? {
+                    Some(c) => format!(
+                        "; recovery candidate {} ({}s of unsaved work{})",
+                        c.entry.id,
+                        c.unsaved_secs,
+                        if c.future_dated { ", future-dated" } else { "" }
+                    ),
+                    None => "; no recovery candidate".into(),
+                };
+                Ok(format!("history dry run: {}{recovery}", plan.summary()))
+            }
         }
     }
 }
@@ -323,6 +349,43 @@ mod tests {
         deck: &'a mut Deck,
     ) -> OfficeModels<'a> {
         OfficeModels { doc, sheets, deck }
+    }
+
+    #[test]
+    fn history_plan_is_read_only_and_reports_recovery() {
+        use crate::history::{encode_entries, DocKind, HistoryEntry, HistoryOrigin};
+        let mut doc = Document::demo();
+        let mut sheets = vec![Sheet::new("Sheet1")];
+        let mut deck = Deck::demo();
+        let mut manual = HistoryEntry::new("v1", DocKind::Writer, 1_700_000_000);
+        manual.bytes = 100;
+        let mut auto = HistoryEntry::new("v2", DocKind::Writer, 1_700_003_600);
+        auto.origin = HistoryOrigin::Autosave;
+        auto.bytes = 110;
+        let text = encode_entries(&[manual, auto]).unwrap();
+        let mut agent = OfficeAgent::new(); // read-only
+        let out = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::HistoryPlan {
+                    entries_text: text,
+                    now_unix: 1_700_010_000,
+                },
+            )
+            .unwrap();
+        assert!(out.contains("history dry run"), "{out}");
+        assert!(out.contains("recovery candidate v2"), "{out}");
+        assert!(agent.audit_log().iter().any(|a| a.contains("history.plan")));
+        // Garbage entries refused, audited.
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::HistoryPlan {
+                    entries_text: "garbage".into(),
+                    now_unix: 1,
+                },
+            )
+            .is_err());
     }
 
     #[test]

@@ -34,6 +34,7 @@ use crate::diffplan::{
 };
 use crate::integrity::verify_chain;
 use crate::planning::{assess_job, last_success_from_history, plan_gfs_retention, GfsPolicy};
+use crate::retention::{plan_prune, PrunePlan, PrunePolicy, SnapshotMeta};
 use crate::{
     apply_retention, compare_snapshots, execute_bundle_import, execute_restore, export_bundle,
     inspect_bundle, list_snapshots, load_history, plan_bundle_import, plan_gc, plan_restore,
@@ -578,6 +579,89 @@ impl AgentApi {
             "plan only; nothing deleted",
         );
         Ok(decisions)
+    }
+
+    /// Leap-11 retention dry run: full GFS prune plan (daily /
+    /// weekly / monthly / yearly bucket tiers, pinned snapshots
+    /// never pruned, reclaim estimate, safety gates) over the
+    /// job's on-disk snapshots. Plan only; deletes nothing, and
+    /// a `Blocked` verdict must not be applied by any caller.
+    /// `policy_text` is the strict `PrunePolicy` text form
+    /// (`None` = default policy); `pinned_ids` are snapshot ids
+    /// the host marks pinned (bounded). Unique bytes are not
+    /// computed here, so the reclaim figure honestly reports
+    /// its unknown count instead of inventing one.
+    pub fn retention_dry_run(
+        &mut self,
+        job_id: &str,
+        policy_text: Option<&str>,
+        pinned_ids: &[String],
+        now: i64,
+    ) -> Result<PrunePlan, String> {
+        self.read_gate("retention_dry_run", now)?;
+        if pinned_ids.len() > MAX_AGENT_LIST {
+            let e = format!("pinned id list over the {MAX_AGENT_LIST} limit");
+            self.log(
+                now,
+                "retention_dry_run",
+                format!("{job_id}: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let policy = match policy_text {
+            Some(text) => match PrunePolicy::from_text(text) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.log(
+                        now,
+                        "retention_dry_run",
+                        format!("{job_id}: {e}"),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(e);
+                }
+            },
+            None => PrunePolicy::default(),
+        };
+        let job = self.job(job_id)?.clone();
+        let metas: Vec<SnapshotMeta> = list_snapshots(&job)
+            .iter()
+            .map(|s| SnapshotMeta {
+                id: s.id.clone(),
+                created_unix: s.manifest.created_unix,
+                logical_bytes: s.manifest.total_bytes(),
+                unique_bytes: None,
+                pinned: pinned_ids.iter().any(|p| p == &s.id),
+                locked: false,
+                verified: None,
+                parent_id: s.manifest.parent_id.clone(),
+            })
+            .collect();
+        match plan_prune(&metas, &policy, now.max(0) as u64) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "retention_dry_run",
+                    format!("{job_id}: {}", plan.summary()),
+                    true,
+                    "dry run only; nothing deleted",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "retention_dry_run",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
     }
 
     /// Build the cross-snapshot timeline for a job from its
@@ -1232,6 +1316,13 @@ impl AgentApi {
             mk(
                 "retention_plan",
                 "GFS retention plan only; deletes nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "retention_dry_run",
+                "Full GFS prune dry run with safety gates; deletes nothing",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -1897,6 +1988,66 @@ mod tests {
         assert!(api.apply_retention(&id, true, 1_700_000_002).is_err());
         assert_eq!(api.audit().len(), 3);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leap11_retention_dry_run_is_read_only_and_gated() {
+        let (root, job) = setup("leap11-dry");
+        let id = job.id.clone();
+        let mut api = AgentApi::new(
+            vec![job],
+            AgentPermissions {
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        let first = api.run_backup(&id, true, 1_700_000_000).unwrap();
+        std::fs::write(root.join("src/a.txt"), b"alpha changed").unwrap();
+        let _second = api.run_backup(&id, true, 1_700_086_400).unwrap();
+        // Default policy dry run: both kept, nothing deleted,
+        // reclaim honestly unknown (unique bytes not computed).
+        let plan = api
+            .retention_dry_run(&id, None, &[], 1_700_086_500)
+            .unwrap();
+        assert_eq!(plan.decisions.len(), 2);
+        assert_eq!(plan.prune_count, 0);
+        assert_eq!(api.list_snapshots(&id).unwrap().len(), 2);
+        // Pinned first snapshot + strict policy text accepted.
+        let plan = api
+            .retention_dry_run(
+                &id,
+                Some("keep_last=1 keep_daily=0 keep_weekly=0 keep_monthly=0 keep_yearly=0 min_age_days=0"),
+                std::slice::from_ref(&first.snapshot_id),
+                1_700_086_500,
+            )
+            .unwrap();
+        assert!(
+            plan.decisions
+                .iter()
+                .find(|d| d.snapshot_id == first.snapshot_id)
+                .unwrap()
+                .pinned
+        );
+        // Bad policy text and oversized pin list refused.
+        assert!(api
+            .retention_dry_run(&id, Some("bogus=1"), &[], 1_700_086_500)
+            .is_err());
+        let many: Vec<String> = (0..=MAX_AGENT_LIST).map(|i| i.to_string()).collect();
+        assert!(api.retention_dry_run(&id, None, &many, 1).is_err());
+        // Read gate applies.
+        let mut blind = AgentApi::new(
+            api.jobs.clone(),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind.retention_dry_run(&id, None, &[], 1).is_err());
+        // Verb advertised as read-only.
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "retention_dry_run" && a.allowed && !a.requires_confirmation));
     }
 
     #[test]

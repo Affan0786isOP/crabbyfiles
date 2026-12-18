@@ -38,6 +38,7 @@
 
 pub mod agent;
 pub mod export;
+pub mod history;
 pub mod i18n;
 pub mod import;
 pub mod sheet;
@@ -47,6 +48,11 @@ pub mod writer;
 
 pub use agent::{Capability, OfficeAction, OfficeAgent, OfficeModels};
 pub use export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
+pub use history::{
+    decode_entries, encode_entries, plan_history, recovery_candidate, restore_point, DocKind,
+    HistoryAction, HistoryDecision, HistoryEntry, HistoryKeepReason, HistoryOrigin, HistoryPlan,
+    HistoryPolicy, RecoveryCandidate, RestorePoint, MAX_HISTORY_ENTRIES, MAX_HISTORY_TEXT_BYTES,
+};
 pub use i18n::Locale;
 pub use import::{import_office, import_path, ImportKind, ImportReport, ImportedOffice};
 pub use sheet::{valid_defined_name, CellAddr, CellValue, NamedRange, Sheet, SheetClipboard};

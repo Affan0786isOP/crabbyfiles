@@ -218,6 +218,12 @@ pub use lock::{
     JOB_LOCK_NAME, LEGACY_DAEMON_LOCK_NAME,
 };
 pub mod planning;
+pub mod retention;
+pub use retention::{
+    compare_policies, plan_prune, project_prune, GateSeverity, KeepReason, PlanVerdict, PolicyDiff,
+    PruneAction, PruneDecision, PrunePlan, PrunePolicy, PruneProjection, SafetyGate, SnapshotMeta,
+    MAX_POLICY_TEXT_BYTES, MAX_RETENTION_SNAPSHOTS,
+};
 pub mod timeline;
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
