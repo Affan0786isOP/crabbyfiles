@@ -196,13 +196,17 @@ pub fn chunk_path(store: &Path, sha256_hex: &str) -> Result<PathBuf> {
 }
 
 /// The chunk store belonging to a snapshot directory
-/// (`<job>/snapshots/<id>` -> `<job>/chunks`), if the snapshot
-/// sits in the expected layout.
+/// (`<job>/snapshots/<id>` -> `<job>/chunks`, or the Leap-20
+/// shared store named by the job's `shared-store.txt`
+/// marker), if the snapshot sits in the expected layout.
 pub fn store_for_snapshot(snapshot_dir: &Path) -> Option<PathBuf> {
     snapshot_dir
         .parent()
         .and_then(|snapshots| snapshots.parent())
-        .map(|job_dir| job_dir.join("chunks"))
+        .map(|job_dir| {
+            crate::shared_store::shared_store_for_job_dir(job_dir)
+                .unwrap_or_else(|| job_dir.join("chunks"))
+        })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -572,7 +576,17 @@ fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<String>)> {
 }
 
 /// Plan chunk garbage collection for a job. Deletes nothing.
+/// Leap-20: a job repointed at a shared store refuses — its
+/// unreferenced set is not the store's, and collecting from
+/// one job's references would delete other jobs' chunks.
 pub fn plan_gc(job: &BackupJob) -> Result<GcPlan> {
+    if let Some(shared) = crate::shared_store::shared_store_for_job_dir(&job.job_dir()) {
+        return invalid(format!(
+            "chunk GC refused for job {}: it uses shared store {}; collecting a shared store needs every job's references",
+            job.id,
+            shared.display()
+        ));
+    }
     let (scanned, referenced) = referenced_chunks(job)?;
     let (on_disk, invalid_entries) = store_chunks(&job.chunk_store_dir())?;
     let missing_referenced: Vec<String> = referenced

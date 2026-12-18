@@ -365,6 +365,27 @@ external dependencies, no telemetry):
   ADDRESS need a host cell the evaluator does not carry and
   are honest `#VALUE!`.
 
+- **Leap-20 conditional formatting**: priority-ordered rules
+  over ranges (cell-is with formula operands, text
+  contains/begins/ends/equal, duplicate/unique, top/bottom
+  items/percent, above/below-average, and relative formula
+  rules), differential fill/ink/bold/italic styles with
+  per-property priority cascade and stop-if-true, evaluated
+  live in the grid (`Sheet::effective_format`), Data >
+  Conditional prompt (`>100 fill:FFC7CE ink:9C0006 bold`,
+  `between`, `contains:`, `duplicate`, `top:10`,
+  `above-average`, `formula:$A1>50`, `clear`) + Clear cond.,
+  undo/redo and insert/delete row/column shifting, own-format
+  `cf` records, `.xlsx` `<conditionalFormatting>` + `<dxfs>`
+  export and import (priority order, sqref multi-ranges;
+  colour scales/data bars/icon sets/time-period rules are
+  reported as warnings, not approximated), and lint findings
+  for low-contrast rule styles and rules matching nothing.
+  `.ods` writing omits conditional formatting (no ODF
+  equivalent in this writer; never approximated), ODS import
+  does not read it, there are no colour-scale/data-bar/icon
+  rules, and agent/bus verbs are still owed.
+
 - **Leap-19 dynamic-filter clock re-anchor**: date-kind
   dynamic filters can be re-anchored to a host-supplied
   today (`Sheet::reanchor_dynamic_filters`, Data >
@@ -383,8 +404,9 @@ What does **not** exist — no compatibility is claimed:
   files next to it. `.docx` / `.odt` / `.xlsx` /
   `.ods` / `.pptx` / `.odp` export writes only what the Crabby
   models hold — no images, headers/footers, footnotes,
-  comments, hyperlinks, editable chart parts/objects,
-  conditional formatting; the `.pptx`
+  comments, hyperlinks, editable chart parts/objects;
+  conditional formatting is written to `.xlsx` only (Leap-20,
+  omitted from `.ods`); the `.pptx`
   master/layouts/theme and the `.odp` master page are
   minimal-but-valid (one master, five layouts, Calibri theme
   fonts / one Default master page, Liberation Sans), with no
@@ -448,7 +470,7 @@ What does **not** exist — no compatibility is claimed:
   .xlsx/.ods; no
   charts as
   cell objects (the inspector chart is derived from D2:D7),
-  no pivot tables, conditional formatting, data validation,
+  no pivot tables, data validation,
   array formulas, a date/time cell type
   (imported dates become ISO text).
   Formula range expansion is capped. Range selection exists

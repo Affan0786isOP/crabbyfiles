@@ -254,9 +254,11 @@ pub use service::{
     TimeZone,
 };
 pub use shared_store::{
-    inventory_from_manifests, plan_shared_store, JobChunkInventory, JobSharing, SharedStorePlan,
-    SharedStorePolicy, SharedStoreStep, SharedStoreVerdict, MAX_SHARED_CHUNK_REFS, MAX_SHARED_JOBS,
-    MAX_SHARED_LISTED,
+    execute_shared_store_migration, inventory_from_manifests, plan_shared_store,
+    plan_shared_store_for_jobs, shared_store_for_job_dir, shared_store_marker, JobChunkInventory,
+    JobSharing, SharedStoreJobReport, SharedStoreMarker, SharedStoreMigrationReport,
+    SharedStorePlan, SharedStorePolicy, SharedStoreStep, SharedStoreVerdict, MAX_SHARED_CHUNK_REFS,
+    MAX_SHARED_JOBS, MAX_SHARED_LISTED, SHARED_STORE_MARKER,
 };
 pub use timeline::{
     ChainHealth, Churn, ChurnEntry, ChurnKind, DeletedFile, FileVersion, QuotaForecast,
@@ -617,9 +619,16 @@ impl BackupJob {
         self.job_dir().join("snapshots")
     }
     /// Content-addressed chunk store shared by all snapshots of
-    /// this job (see [`dedup`]).
+    /// this job (see [`dedup`]). Leap-20: a job repointed at a
+    /// cross-job shared store by a `shared-store.txt` marker
+    /// ingests/verifies/restores against that store instead,
+    /// so new backups deduplicate across jobs too. A malformed
+    /// marker is ignored here (per-job store, which then
+    /// verifies loudly as missing after a retire) and refused
+    /// by migration, never guessed around.
     pub fn chunk_store_dir(&self) -> PathBuf {
-        self.job_dir().join("chunks")
+        shared_store::shared_store_for_job_dir(&self.job_dir())
+            .unwrap_or_else(|| self.job_dir().join("chunks"))
     }
 
     /// Shape checks that do not touch the filesystem, plus the
@@ -5496,6 +5505,18 @@ pub struct Args {
     /// bytes re-hashed, post-repair verify); exit 1 when the
     /// snapshot is still not fully repaired.
     pub repair_execute: Option<String>,
+    /// `--shared-store-plan <shared-dir> --shared-job <id>...`:
+    /// print the cross-job shared chunk-store migration plan
+    /// (Leap-20) and its confirmation fingerprint; writes
+    /// nothing. Jobs come from the jobs file.
+    pub shared_store_plan: Option<String>,
+    /// `--shared-store-execute <shared-dir>:<fingerprint>`:
+    /// execute exactly the reviewed plan (copy verified
+    /// chunks, repoint jobs); with `--shared-retire` also
+    /// delete per-job copies after a healthy verify.
+    pub shared_store_execute: Option<String>,
+    pub shared_jobs: Vec<String>,
+    pub shared_retire: bool,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5801,6 +5822,18 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     BackupError::Invalid("--daemon-stop-file needs a path".into())
                 })?);
             }
+            "--shared-store-plan" | "--shared-store-execute" | "--shared-job" => {
+                let flag = arg.clone();
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid(format!("{flag} needs a value")))?;
+                match flag.as_str() {
+                    "--shared-store-plan" => a.shared_store_plan = Some(v),
+                    "--shared-store-execute" => a.shared_store_execute = Some(v),
+                    _ => a.shared_jobs.push(v),
+                }
+            }
+            "--shared-retire" => a.shared_retire = true,
             "--service-plan" | "--service-exe" | "--service-jobs" | "--tz-next" | "--tz" => {
                 let flag = arg.clone();
                 let v = it
@@ -5933,6 +5966,24 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if let Some(zone) = &a.tz {
         crate::service::TimeZone::parse(zone)?;
     }
+    if a.shared_store_plan.is_some() && a.shared_store_execute.is_some() {
+        return invalid("--shared-store-plan and --shared-store-execute cannot be combined");
+    }
+    if (a.shared_store_plan.is_some() || a.shared_store_execute.is_some())
+        && a.shared_jobs.len() < 2
+    {
+        return invalid("shared store needs at least two --shared-job <id> flags");
+    }
+    if a.shared_store_plan.is_none() && a.shared_store_execute.is_none() {
+        if !a.shared_jobs.is_empty() || a.shared_retire {
+            return invalid(
+                "--shared-job/--shared-retire need --shared-store-plan or --shared-store-execute",
+            );
+        }
+    }
+    if a.shared_retire && a.shared_store_execute.is_none() {
+        return invalid("--shared-retire needs --shared-store-execute");
+    }
     Ok(a)
 }
 
@@ -6047,6 +6098,22 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    file history, point-in-time state with a
                    restore-to-time plan vs the latest snapshot, and
                    a quota forecast. Read-only; restores nothing
+  --shared-store-plan <shared-dir> --shared-job <id> --shared-job <id>...
+                   Print the cross-job shared chunk-store plan:
+                   union/saving/reclaim per job, ordered steps,
+                   and the confirmation fingerprint. Writes
+                   nothing; jobs come from the jobs file
+  --shared-store-execute <shared-dir>:<fingerprint>
+                   --shared-job <id> --shared-job <id>...
+                   [--shared-retire]
+                   Execute exactly the reviewed plan under every
+                   job's lock: donor chunks re-hashed at copy
+                   time, shared store verified whole, jobs
+                   repointed by marker (new backups then dedup
+                   across jobs). --shared-retire deletes per-job
+                   copies last, per job, only after its
+                   snapshots verify healthy against the shared
+                   store; without it copies are kept
   --repair-plan <job-id>:<snapshot-id>
                    Print the snapshot repair plan: files repairable
                    from hash-verified sibling donors, unrecoverable

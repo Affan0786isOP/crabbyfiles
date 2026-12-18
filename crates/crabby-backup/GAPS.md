@@ -112,17 +112,30 @@ Honest limits / not yet:
   chain. Snapshot folders are plain; encryption is the
   `.crabenc` export layer only (PBKDF2-HMAC-SHA256, not
   memory-hard; no recovery key).
-- **Dedup is per job.** Two jobs backing up the same content
-  each keep their own chunk store. `src/shared_store.rs`
-  (BOS refill 2026-12-18) is the pure cross-job planner for
-  that gap: per-job inventories (adapted from manifests),
-  exact union/saving/reclaim attribution, corrupt-chunk
-  (same hash, two lengths) and malformed-input blockers,
-  legacy unchunked bytes excluded from the saving, a
-  saving-floor verdict, and ordered verify/copy/verify/
-  repoint/retire-last steps with a confirmation fingerprint.
-  It copies and deletes nothing; executing a migration, GUI
-  wiring and bus registration are still owed. Chunk existence is trusted
+- **Cross-job shared store (Leap-20).** Dedup was per job;
+  `src/shared_store.rs` now also executes the migration its
+  planner describes: CLI `--shared-store-plan <dir>
+  --shared-job <id>...` prints union/saving/reclaim, steps
+  and a confirmation fingerprint (writes nothing);
+  `--shared-store-execute <dir>:<fingerprint> [--shared-retire]`
+  re-plans under every job's lock (changed inventory
+  refuses), copies each union chunk from a donor whose bytes
+  re-hash to the chunk name, verifies the shared store
+  whole, repoints each job by an atomic `shared-store.txt`
+  marker, and only with `--shared-retire` deletes per-job
+  copies last, per job, after its snapshots verify healthy
+  against the shared store. The marker is honoured by
+  ingest (new backups dedup across jobs), verify, restore,
+  bundle export and repair; a malformed marker is refused
+  by migration and ignored (loudly missing) elsewhere; a
+  job already pointing at a different shared store is
+  refused. Chunk GC refuses on a repointed job (collecting
+  a shared store needs every job's references). Agent
+  facade `plan_shared_store` / `execute_shared_store`
+  (control + confirmation; retire also needs the prune
+  grant). GUI wiring and bus registration are still owed;
+  legacy unchunked bytes stay per-snapshot and never count
+  toward the saving. Chunk existence is trusted
   by size at ingest; Verify re-hashes every chunk, which is
   where store bit-rot is caught. GC execute is CLI/GUI only,
   deliberately not an agent verb.

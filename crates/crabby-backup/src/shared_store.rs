@@ -27,15 +27,32 @@
 //! * Below the policy's saving floor the verdict is an honest
 //!   "not worth it" with the numbers, not a migration.
 //!
-//! Pure planning over caller-supplied inventories: no
-//! filesystem, no hashing, no copying, no deletion. Executing
-//! a migration stays with the backup engine behind its own
-//! grants; this module only decides and explains.
+//! Leap-20 execution ([`execute_shared_store_migration`]):
+//! the plan above is now carried out — every union chunk is
+//! copied into the shared store from a donor whose bytes
+//! re-hash to the chunk name, the shared store is re-verified
+//! whole, each job is repointed by an atomic
+//! `shared-store.txt` marker in its job folder (honoured by
+//! backup ingest, verify, restore, bundle export and repair
+//! through `BackupJob::chunk_store_dir` /
+//! `dedup::store_for_snapshot`), and only then — with the
+//! caller's explicit retire flag and a healthy post-repoint
+//! verify — are per-job copies deleted. A failure before
+//! repointing deletes nothing and repoints nothing; partial
+//! shared copies are harmless content-addressed bytes. Chunk
+//! GC refuses on a repointed job (collecting a shared store
+//! needs every job's references, not one job's).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
-use crate::dedup::ChunkRef;
-use crate::SnapshotManifest;
+use crate::dedup::{chunk_path, ChunkRef};
+use crate::lock::JobLock;
+use crate::{
+    hex, invalid, read_manifest_text, verify_snapshot, BackupJob, Result, SnapshotManifest,
+};
 
 /// Most jobs one shared-store plan will consider.
 pub const MAX_SHARED_JOBS: usize = 1_024;
@@ -458,6 +475,552 @@ pub fn plan_shared_store(
     }
 }
 
+/// Marker file in a repointed job folder naming its shared
+/// chunk store (Leap-20). Plain text, strict parse:
+/// `CRABBY-SHARED-STORE 1`, `path|<path>`, `fingerprint|<hex>`,
+/// `jobs|<id,id,...>`. The path is stored as given at
+/// migration time (absolute in CLI/agent use); a relative
+/// path resolves against the job folder.
+pub const SHARED_STORE_MARKER: &str = "shared-store.txt";
+const MAX_MARKER_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SharedStoreMarker {
+    Absent,
+    Valid {
+        store: PathBuf,
+        fingerprint: String,
+        jobs: Vec<String>,
+    },
+    Malformed(String),
+}
+
+/// Read a job folder's shared-store marker. A malformed
+/// marker is reported, never guessed around: callers that
+/// only need the store path treat it as absent (the per-job
+/// store then verifies as missing after a retire, which is
+/// loud, not silent), while migration refuses to overwrite it.
+pub fn shared_store_marker(job_dir: &Path) -> SharedStoreMarker {
+    let path = job_dir.join(SHARED_STORE_MARKER);
+    let mut bytes = Vec::new();
+    match fs::File::open(&path) {
+        Ok(f) => {
+            if f.take(MAX_MARKER_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return SharedStoreMarker::Malformed("marker unreadable".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SharedStoreMarker::Absent,
+        Err(e) => return SharedStoreMarker::Malformed(format!("marker unreadable: {e}")),
+    }
+    if bytes.len() as u64 > MAX_MARKER_BYTES {
+        return SharedStoreMarker::Malformed("marker too large".into());
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return SharedStoreMarker::Malformed("marker is not UTF-8".into());
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some("CRABBY-SHARED-STORE 1") {
+        return SharedStoreMarker::Malformed("bad marker header".into());
+    }
+    let (mut store, mut fingerprint, mut jobs) = (None, None, None);
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('|') else {
+            return SharedStoreMarker::Malformed(format!("bad marker line {line:?}"));
+        };
+        match key {
+            "path" if store.is_none() && !value.is_empty() => {
+                let raw = PathBuf::from(value);
+                store = Some(if raw.is_absolute() {
+                    raw
+                } else {
+                    job_dir.join(raw)
+                });
+            }
+            "fingerprint" if fingerprint.is_none() && !value.is_empty() => {
+                fingerprint = Some(value.to_string())
+            }
+            "jobs" if jobs.is_none() => {
+                jobs = Some(value.split(',').map(str::to_string).collect::<Vec<_>>())
+            }
+            _ => return SharedStoreMarker::Malformed(format!("bad marker line {line:?}")),
+        }
+    }
+    match (store, fingerprint, jobs) {
+        (Some(store), Some(fingerprint), Some(jobs)) => SharedStoreMarker::Valid {
+            store,
+            fingerprint,
+            jobs,
+        },
+        _ => SharedStoreMarker::Malformed("marker missing fields".into()),
+    }
+}
+
+/// The shared store a job folder is repointed at, if its
+/// marker is present and well-formed.
+pub fn shared_store_for_job_dir(job_dir: &Path) -> Option<PathBuf> {
+    match shared_store_marker(job_dir) {
+        SharedStoreMarker::Valid { store, .. } => Some(store),
+        _ => None,
+    }
+}
+
+fn load_job_manifests(job_dir: &Path) -> Result<Vec<(PathBuf, SnapshotManifest)>> {
+    let snapshots = job_dir.join("snapshots");
+    let mut out = Vec::new();
+    let entries = match fs::read_dir(&snapshots) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e.into()),
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".partial-") {
+            return invalid(format!(
+                "snapshot {name} in {} is partial; finish or remove it before migrating",
+                job_dir.display()
+            ));
+        }
+        if name.starts_with('.') {
+            continue;
+        }
+        let dir = entry.path();
+        if fs::symlink_metadata(&dir)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
+            return invalid(format!(
+                "snapshot entry {} is not a real directory; refusing to migrate around it",
+                dir.display()
+            ));
+        }
+        dirs.push(dir);
+    }
+    dirs.sort();
+    for dir in dirs {
+        let text = read_manifest_text(&dir)?;
+        let manifest = SnapshotManifest::from_text(&text)?;
+        out.push((dir, manifest));
+    }
+    Ok(out)
+}
+
+fn check_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
+    if jobs.len() < 2 {
+        return invalid("shared store needs at least two jobs");
+    }
+    if jobs.len() > MAX_SHARED_JOBS {
+        return invalid(format!(
+            "{} jobs exceeds the {MAX_SHARED_JOBS} cap",
+            jobs.len()
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    let mut dirs = BTreeSet::new();
+    for job in jobs {
+        if !ids.insert(job.id.clone()) {
+            return invalid(format!("duplicate job id {:?}", job.id));
+        }
+        let dir = job.job_dir();
+        if !dirs.insert(dir.clone()) {
+            return invalid(format!("jobs share the folder {}", dir.display()));
+        }
+        match fs::symlink_metadata(&dir) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+            _ => {
+                return invalid(format!(
+                    "job folder {} is not a real directory",
+                    dir.display()
+                ))
+            }
+        }
+        if shared_store.starts_with(&dir) || dir.starts_with(shared_store) {
+            return invalid(format!(
+                "shared store {} must not be inside, or contain, job folder {}",
+                shared_store.display(),
+                dir.display()
+            ));
+        }
+        match shared_store_marker(&dir) {
+            SharedStoreMarker::Malformed(why) => {
+                return invalid(format!(
+                "job {} has a malformed {SHARED_STORE_MARKER} ({why}); refusing to overwrite it",
+                job.id
+            ))
+            }
+            SharedStoreMarker::Valid { store, .. } if store != shared_store => {
+                return invalid(format!(
+                    "job {} already points at shared store {}; refusing to repoint it at {}",
+                    job.id,
+                    store.display(),
+                    shared_store.display()
+                ))
+            }
+            _ => {}
+        }
+    }
+    if let Ok(md) = fs::symlink_metadata(shared_store) {
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return invalid(format!(
+                "shared store {} exists and is not a real directory",
+                shared_store.display()
+            ));
+        }
+    }
+    if shared_store
+        .to_string_lossy()
+        .chars()
+        .any(|c| c == '|' || c.is_control())
+    {
+        return invalid(
+            "shared store path cannot be recorded in the marker (contains | or control characters)",
+        );
+    }
+    Ok(())
+}
+
+/// Plan a shared-store migration from the jobs' real snapshot
+/// manifests (Leap-20). Read-only: copies, repoints and
+/// deletes nothing. The plan fingerprint binds the later
+/// confirmed execution to exactly this inventory.
+pub fn plan_shared_store_for_jobs(
+    jobs: &[BackupJob],
+    shared_store: &Path,
+    policy: &SharedStorePolicy,
+) -> Result<SharedStorePlan> {
+    check_job_set(jobs, shared_store)?;
+    let mut inventories = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let manifests: Vec<SnapshotManifest> = load_job_manifests(&job.job_dir())?
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect();
+        inventories.push(inventory_from_manifests(job.id.clone(), &manifests));
+    }
+    Ok(plan_shared_store(&inventories, policy))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedStoreJobReport {
+    pub job_id: String,
+    pub snapshots: usize,
+    pub repointed: bool,
+    pub retired_chunks: usize,
+    pub retired_bytes: u64,
+    /// Why per-job copies were kept (no retire flag, or the
+    /// post-repoint verify was not healthy).
+    pub kept_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedStoreMigrationReport {
+    pub fingerprint: String,
+    pub shared_store: PathBuf,
+    pub union_chunks: usize,
+    pub union_bytes: u64,
+    pub copied_chunks: usize,
+    pub copied_bytes: u64,
+    pub already_present_chunks: usize,
+    pub saving_bytes: u64,
+    pub jobs: Vec<SharedStoreJobReport>,
+}
+
+impl SharedStoreMigrationReport {
+    pub fn summary(&self) -> String {
+        let retired: u64 = self.jobs.iter().map(|j| j.retired_bytes).sum();
+        format!(
+            "shared store {}: {} union chunks ({} bytes), {} copied, {} already present, {} job(s) repointed, {} per-job bytes retired, saving {} bytes when retirement completes",
+            self.shared_store.display(),
+            self.union_chunks,
+            self.union_bytes,
+            self.copied_chunks,
+            self.already_present_chunks,
+            self.jobs.iter().filter(|j| j.repointed).count(),
+            retired,
+            self.saving_bytes
+        )
+    }
+    pub fn report_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.summary()];
+        for job in &self.jobs {
+            lines.push(format!(
+                "job {}: {} snapshot(s), repointed={}, retired {} chunk(s) ({} bytes){}",
+                job.job_id,
+                job.snapshots,
+                job.repointed,
+                job.retired_chunks,
+                job.retired_bytes,
+                job.kept_reason
+                    .as_ref()
+                    .map(|r| format!("; per-job copies kept: {r}"))
+                    .unwrap_or_default()
+            ));
+        }
+        lines
+    }
+}
+
+fn read_verified_chunk(store: &Path, hash: &str, len: u32) -> Option<Vec<u8>> {
+    let path = chunk_path(store, hash).ok()?;
+    let md = fs::symlink_metadata(&path).ok()?;
+    if md.file_type().is_symlink() || !md.is_file() || md.len() != u64::from(len) {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    if bytes.len() != len as usize || hex(&foundation::crypto::sha256(&bytes)) != hash {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn write_chunk_atomic(store: &Path, hash: &str, bytes: &[u8]) -> Result<()> {
+    let path = chunk_path(store, hash)?;
+    let fanout = path.parent().expect("chunk path has a fanout parent");
+    fs::create_dir_all(fanout)?;
+    let temp = fanout.join(format!(".tmp-shared-{hash}-{}", std::process::id()));
+    {
+        let mut f = fs::File::create(&temp)?;
+        if bytes.iter().all(|&b| b == 0) {
+            f.set_len(bytes.len() as u64)?;
+        } else {
+            f.write_all(bytes)?;
+        }
+        f.sync_all()?;
+    }
+    match fs::rename(&temp, &path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&temp);
+            if read_verified_chunk(store, hash, bytes.len() as u32).is_some() {
+                Ok(())
+            } else {
+                Err(e.into())
+            }
+        }
+    }
+}
+
+fn write_marker(
+    job_dir: &Path,
+    shared_store: &Path,
+    fingerprint: &str,
+    job_ids: &[String],
+) -> Result<()> {
+    let text = format!(
+        "CRABBY-SHARED-STORE 1\npath|{}\nfingerprint|{fingerprint}\njobs|{}\n",
+        shared_store.display(),
+        job_ids.join(",")
+    );
+    let temp = job_dir.join(format!(".tmp-shared-store-{}", std::process::id()));
+    {
+        let mut f = fs::File::create(&temp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&temp, job_dir.join(SHARED_STORE_MARKER))?;
+    Ok(())
+}
+
+/// Execute a shared-store migration (Leap-20). `confirm`
+/// must be the fingerprint of the plan the caller reviewed
+/// ([`plan_shared_store_for_jobs`]); the inventory is
+/// re-planned under every job's lock and a changed inventory
+/// refuses instead of migrating something else. With
+/// `retire`, per-job copies are deleted last, per job, only
+/// after that job's snapshots verify healthy against the
+/// shared store; without it they are kept and the saving is
+/// not yet realized (the report says so per job).
+pub fn execute_shared_store_migration(
+    jobs: &[BackupJob],
+    shared_store: &Path,
+    policy: &SharedStorePolicy,
+    confirm_fingerprint: &str,
+    retire: bool,
+) -> Result<SharedStoreMigrationReport> {
+    check_job_set(jobs, shared_store)?;
+    // Lock every job in id order so two migrations (or a
+    // backup) cannot interleave; a held lock refuses whole.
+    let mut sorted: Vec<&BackupJob> = jobs.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut locks = Vec::with_capacity(sorted.len());
+    for job in &sorted {
+        locks.push(JobLock::acquire(&job.job_dir(), "shared-store-migration")?);
+    }
+    let plan = plan_shared_store_for_jobs(jobs, shared_store, policy)?;
+    if plan.fingerprint != confirm_fingerprint {
+        return invalid(format!(
+            "shared store plan changed since review (fingerprint {} != confirmed {confirm_fingerprint}); re-plan and confirm the new plan",
+            plan.fingerprint
+        ));
+    }
+    if plan.verdict != SharedStoreVerdict::Recommend {
+        return invalid(format!(
+            "shared store migration refused: {}",
+            plan.summary()
+        ));
+    }
+
+    // Union inventory with donor jobs per chunk.
+    let mut union: BTreeMap<String, (u32, Vec<String>)> = BTreeMap::new();
+    let mut per_job_snapshots: Vec<(String, Vec<PathBuf>)> = Vec::new();
+    for job in jobs {
+        let loaded = load_job_manifests(&job.job_dir())?;
+        per_job_snapshots.push((
+            job.id.clone(),
+            loaded.iter().map(|(dir, _)| dir.clone()).collect(),
+        ));
+        let manifests: Vec<SnapshotManifest> = loaded.into_iter().map(|(_, m)| m).collect();
+        let inv = inventory_from_manifests(job.id.clone(), &manifests);
+        let mut seen = BTreeSet::new();
+        for chunk in inv.chunks {
+            if seen.insert(chunk.sha256_hex.clone()) {
+                union
+                    .entry(chunk.sha256_hex)
+                    .or_insert_with(|| (chunk.len, Vec::new()))
+                    .1
+                    .push(job.id.clone());
+            }
+        }
+    }
+
+    fs::create_dir_all(shared_store)?;
+    let job_by_id: BTreeMap<&str, &BackupJob> = jobs.iter().map(|j| (j.id.as_str(), j)).collect();
+    let mut report = SharedStoreMigrationReport {
+        fingerprint: plan.fingerprint.clone(),
+        shared_store: shared_store.to_path_buf(),
+        union_chunks: union.len(),
+        union_bytes: plan.shared_store_bytes,
+        saving_bytes: plan.saving_bytes,
+        ..Default::default()
+    };
+
+    // Copy phase: donor bytes re-hash to the chunk name or
+    // the whole migration stops before any repoint/retire.
+    for (hash, (len, donors)) in &union {
+        if read_verified_chunk(shared_store, hash, *len).is_some() {
+            report.already_present_chunks += 1;
+            continue;
+        }
+        // A corrupt file already sitting in the shared store
+        // under this hash is never overwritten silently.
+        if let Ok(path) = chunk_path(shared_store, hash) {
+            if fs::symlink_metadata(&path).is_ok() {
+                return invalid(format!(
+                    "shared store already holds a corrupt chunk {hash}; refusing to overwrite it"
+                ));
+            }
+        }
+        let mut copied = false;
+        for donor_id in donors {
+            let donor = job_by_id[donor_id.as_str()];
+            // Donor store: its current store (per-job, or the
+            // shared store when already repointed).
+            let store = donor.chunk_store_dir();
+            if let Some(bytes) = read_verified_chunk(&store, hash, *len) {
+                write_chunk_atomic(shared_store, hash, &bytes)?;
+                report.copied_chunks += 1;
+                report.copied_bytes += u64::from(*len);
+                copied = true;
+                break;
+            }
+        }
+        if !copied {
+            return invalid(format!(
+                "chunk {hash} ({len} bytes) has no donor copy that verifies; nothing repointed or retired (run Verify/repair first)"
+            ));
+        }
+    }
+    // Verify the shared store whole before repointing anyone.
+    for (hash, (len, _)) in &union {
+        if read_verified_chunk(shared_store, hash, *len).is_none() {
+            return invalid(format!(
+                "shared store chunk {hash} failed verification after copy; nothing repointed or retired"
+            ));
+        }
+    }
+
+    let job_ids: Vec<String> = sorted.iter().map(|j| j.id.clone()).collect();
+    for job in jobs {
+        write_marker(&job.job_dir(), shared_store, &plan.fingerprint, &job_ids)?;
+    }
+
+    // Retire phase, per job, after a healthy verify of every
+    // snapshot against the shared store.
+    for job in jobs {
+        let snapshot_dirs = per_job_snapshots
+            .iter()
+            .find(|(id, _)| id == &job.id)
+            .map(|(_, dirs)| dirs.clone())
+            .unwrap_or_default();
+        let mut row = SharedStoreJobReport {
+            job_id: job.id.clone(),
+            snapshots: snapshot_dirs.len(),
+            repointed: true,
+            ..Default::default()
+        };
+        if !retire {
+            row.kept_reason = Some("retire not requested".into());
+            report.jobs.push(row);
+            continue;
+        }
+        let mut unhealthy: Option<String> = None;
+        for dir in &snapshot_dirs {
+            match verify_snapshot(dir) {
+                Ok(v) if v.is_healthy() => {}
+                Ok(v) => {
+                    unhealthy = Some(format!(
+                        "snapshot {} not healthy after repoint ({})",
+                        v.snapshot_id,
+                        v.summary()
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    unhealthy = Some(format!("verify failed after repoint: {e}"));
+                    break;
+                }
+            }
+        }
+        if let Some(reason) = unhealthy {
+            row.kept_reason = Some(reason);
+            report.jobs.push(row);
+            continue;
+        }
+        let per_job_store = job.job_dir().join("chunks");
+        for (hash, (len, donors)) in &union {
+            if !donors.contains(&job.id) {
+                continue;
+            }
+            let path = chunk_path(&per_job_store, hash)?;
+            match fs::symlink_metadata(&path) {
+                Ok(md)
+                    if md.is_file()
+                        && !md.file_type().is_symlink()
+                        && md.len() == u64::from(*len) =>
+                {
+                    fs::remove_file(&path)?;
+                    row.retired_chunks += 1;
+                    row.retired_bytes += u64::from(*len);
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::remove_dir(parent);
+                    }
+                }
+                _ => {}
+            }
+        }
+        report.jobs.push(row);
+    }
+    drop(locks);
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,5 +1163,176 @@ mod tests {
         let inv = inventory_from_manifests("a", &[manifest]);
         assert_eq!(inv.chunks.len(), 1);
         assert_eq!((inv.legacy_files, inv.legacy_bytes), (1, 42));
+    }
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "crabby-backup-shared-test-{}-{tag}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn two_jobs(root: &Path) -> (BackupJob, BackupJob) {
+        // Same content in both sources: every chunk is shared.
+        let mut jobs = Vec::new();
+        for (name, extra) in [("Alpha", "alpha-only"), ("Beta", "beta-only")] {
+            let src = root.join(format!("src-{name}"));
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("shared.txt"), "shared content ".repeat(500)).unwrap();
+            fs::write(src.join("own.txt"), extra).unwrap();
+            let job = BackupJob::new(name, vec![src], root.join("dest"));
+            crate::run_backup(&job, 1_700_000_000).unwrap();
+            jobs.push(job);
+        }
+        let beta = jobs.pop().unwrap();
+        let alpha = jobs.pop().unwrap();
+        (alpha, beta)
+    }
+
+    #[test]
+    fn leap20_migration_copies_repoints_retires_and_verifies() {
+        let tmp = TempDir::new("migrate");
+        let (alpha, beta) = two_jobs(&tmp.0);
+        let shared = tmp.0.join("shared-chunks");
+        let jobs = vec![alpha.clone(), beta.clone()];
+        let plan =
+            plan_shared_store_for_jobs(&jobs, &shared, &SharedStorePolicy::default()).unwrap();
+        assert_eq!(
+            plan.verdict,
+            SharedStoreVerdict::Recommend,
+            "{}",
+            plan.summary()
+        );
+        assert!(plan.saving_bytes > 0);
+        // Wrong fingerprint refuses, writes no marker.
+        assert!(execute_shared_store_migration(
+            &jobs,
+            &shared,
+            &SharedStorePolicy::default(),
+            "deadbeefdeadbeef",
+            true
+        )
+        .is_err());
+        assert_eq!(
+            shared_store_marker(&alpha.job_dir()),
+            SharedStoreMarker::Absent
+        );
+        let report = execute_shared_store_migration(
+            &jobs,
+            &shared,
+            &SharedStorePolicy::default(),
+            &plan.fingerprint,
+            true,
+        )
+        .unwrap();
+        assert!(report.copied_chunks > 0, "{}", report.summary());
+        assert!(report.jobs.iter().all(|j| j.repointed));
+        assert!(report.jobs.iter().all(|j| j.retired_bytes > 0));
+        // Markers honoured: store resolution + verify + GC guard.
+        assert_eq!(alpha.chunk_store_dir(), shared);
+        assert_eq!(
+            shared_store_for_job_dir(&beta.job_dir()),
+            Some(shared.clone())
+        );
+        for job in [&alpha, &beta] {
+            let snaps = crate::list_snapshots(job);
+            assert_eq!(snaps.len(), 1);
+            assert!(verify_snapshot(&snaps[0].dir).unwrap().is_healthy());
+            assert!(crate::plan_gc(job).is_err(), "shared GC must refuse");
+        }
+        // New backup ingests into the shared store (dedup
+        // across jobs): unchanged content writes no new chunks.
+        let again = crate::run_backup(&beta, 1_700_003_600).unwrap();
+        assert_eq!(again.new_chunks, 0);
+        // Idempotent re-plan/execute against the same store.
+        let plan2 =
+            plan_shared_store_for_jobs(&jobs, &shared, &SharedStorePolicy::default()).unwrap();
+        let report2 = execute_shared_store_migration(
+            &jobs,
+            &shared,
+            &SharedStorePolicy::default(),
+            &plan2.fingerprint,
+            true,
+        )
+        .unwrap();
+        assert_eq!(report2.copied_chunks, 0);
+        // A different shared store is refused, not repointed.
+        assert!(plan_shared_store_for_jobs(
+            &jobs,
+            &tmp.0.join("elsewhere"),
+            &SharedStorePolicy::default()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn leap20_migration_without_retire_keeps_copies_and_corrupt_donor_blocks() {
+        let tmp = TempDir::new("keep");
+        let (alpha, beta) = two_jobs(&tmp.0);
+        let shared = tmp.0.join("shared-chunks");
+        let jobs = vec![alpha.clone(), beta.clone()];
+        let plan =
+            plan_shared_store_for_jobs(&jobs, &shared, &SharedStorePolicy::default()).unwrap();
+        let report = execute_shared_store_migration(
+            &jobs,
+            &shared,
+            &SharedStorePolicy::default(),
+            &plan.fingerprint,
+            false,
+        )
+        .unwrap();
+        assert!(report
+            .jobs
+            .iter()
+            .all(|j| j.retired_bytes == 0 && j.kept_reason.is_some()));
+        // Per-job copies still on disk.
+        assert!(alpha.job_dir().join("chunks").is_dir());
+
+        // Corrupt every donor copy of one shared chunk in a
+        // fresh pair: migration stops before repointing.
+        let tmp2 = TempDir::new("corrupt");
+        let (a2, b2) = two_jobs(&tmp2.0);
+        let shared2 = tmp2.0.join("shared-chunks");
+        let jobs2 = vec![a2.clone(), b2.clone()];
+        let plan2 =
+            plan_shared_store_for_jobs(&jobs2, &shared2, &SharedStorePolicy::default()).unwrap();
+        let hash = plan2.top_shared[0].0.clone();
+        for job in [&a2, &b2] {
+            let path = chunk_path(&job.job_dir().join("chunks"), &hash).unwrap();
+            let len = fs::metadata(&path).unwrap().len();
+            fs::write(&path, vec![0xEE; len as usize]).unwrap();
+        }
+        let err = execute_shared_store_migration(
+            &jobs2,
+            &shared2,
+            &SharedStorePolicy::default(),
+            &plan2.fingerprint,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no donor"), "{err}");
+        assert_eq!(
+            shared_store_marker(&a2.job_dir()),
+            SharedStoreMarker::Absent
+        );
+        // Malformed marker is reported and blocks planning.
+        fs::write(a2.job_dir().join(SHARED_STORE_MARKER), "junk\n").unwrap();
+        assert!(matches!(
+            shared_store_marker(&a2.job_dir()),
+            SharedStoreMarker::Malformed(_)
+        ));
+        assert!(
+            plan_shared_store_for_jobs(&jobs2, &shared2, &SharedStorePolicy::default()).is_err()
+        );
     }
 }
