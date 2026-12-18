@@ -154,6 +154,26 @@ def test_checker(rows, tmp):
         proc = run([sys.executable, script, "--root", str(tmp / "nope")])
         check(proc.returncode == 1 and "Traceback" not in proc.stderr,
               f"{script} missing --root tree is clean rc1")
+    # Abbreviated long flags must not bypass strict-arg checks
+    # (argparse allow_abbrev=False everywhere): --ro is not --root.
+    for script in ("packaging/macos/check-macos.py",
+                   "packaging/nix/check-nix.py",
+                   "packaging/windows/validate-iss.py",
+                   "packaging/windows/winget/check-winget.py",
+                   "examples/check-examples.py",
+                   "android/check-android.py"):
+        proc = run([sys.executable, script, "--ro", "."])
+        check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+              f"{script} refuses abbreviated --ro rc2")
+    proc = run([sys.executable, "packaging/windows/validate-iss.py",
+                "--is", "x.iss"])
+    check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+          "validate-iss.py refuses abbreviated --is rc2")
+    proc = run([sys.executable, "packaging/distro/qemu-serial-driver.py",
+                "--log", str(tmp / "serial.log"), "--timeou", "5",
+                "--expect", "y", "--", "true"])
+    check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+          "qemu-serial-driver.py refuses abbreviated --timeou rc2")
     proc = run([sys.executable, "packaging/check-workspace.py"])
     check(proc.returncode == 0,
           f"workspace metadata pin passes ({proc.stdout.strip()})")
@@ -907,8 +927,23 @@ def test_portable_zips(rows, tmp):
                    "SHELL_INTEGRATION.md", "crates\\app\\Cargo.toml",
                    "Compress-Archive", "Get-FileHash",
                    "crabbyfiles-$Version-windows-x64",
-                   "-p crabbyfiles -p crabby-shell-dll"):
+                   "-p crabbyfiles -p crabby-shell-dll",
+                   # Same plain-version rule as package-zip.sh: the
+                   # version names the Remove-Item -Recurse'd stage
+                   # dir, so a path-shaped -Version must throw.
+                   r"'^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'",
+                   "$Version.Length -gt 64"):
         check(needle in ps1, f"package-zip.ps1 contains {needle!r}")
+    # Every shipped .ps1 is an advanced script: without
+    # [CmdletBinding()] an unknown/typoed named parameter silently
+    # lands in $args instead of erroring (e.g. -SmokeTest typo
+    # would skip the installer smoke and still exit 0).
+    for rel in ("packaging/windows/package-zip.ps1",
+                "packaging/windows/build-installer.ps1",
+                "packaging/windows/msix/build-msix.ps1",
+                ".github/scripts/windows-smoke.ps1"):
+        check("[CmdletBinding()]" in (ROOT / rel).read_text(),
+              f"{rel} is [CmdletBinding()] (unknown params error)")
 
 
 def test_workflow_wiring():
@@ -1401,6 +1436,33 @@ def test_smoke_scripts():
           f"(got {len(fixture)} problems)")
 
 
+def test_repeat_root():
+    # Every --root checker refuses a repeated --root (last-wins
+    # would silently check a different tree than the first flag
+    # named) and a flag-shaped --root value, both rc2 usage.
+    checkers = [
+        "android/check-android.py", "assets/check-icons.py",
+        "brand/check-brand.py", "examples/check-examples.py",
+        "packaging/aur/check-aur.py",
+        "packaging/check-dependencies.py",
+        "packaging/check-suite-catalog.py",
+        "packaging/check-workspace.py",
+        "packaging/macos/check-macos.py",
+        "packaging/nix/check-nix.py",
+        "packaging/windows/winget/check-winget.py",
+        "packaging/windows/validate-iss.py",
+    ]
+    for rel in checkers:
+        for args, label in (
+                (["--root", ".", "--root", "."], "repeated --root"),
+                (["--root", "--bogus"], "flag-shaped --root value")):
+            r = run(["python3", str(ROOT / rel), *args])
+            check(r.returncode == 2 and "Traceback" not in r.stderr,
+                  f"{rel} refuses {label} rc2 "
+                  f"(got {r.returncode})")
+    r = run(["python3", str(ROOT / "packaging/windows/validate-iss.py"),
+             "--iss", "a", "--iss", "b"])
+    check(r.returncode == 2, "validate-iss refuses repeated --iss rc2")
 def test_app_manifest_args():
     # Exact argv shapes: extra/unknown args refuse rc2 before any
     # manifest load, and `generate <slug> extra` writes nothing.
@@ -1506,6 +1568,7 @@ def main():
         test_gitignore_secrets()
         test_gitattributes(tmp)
         test_smoke_scripts()
+        test_repeat_root()
         test_app_manifest_args()
         test_render_tools_strict()
         test_linux(rows, tmp)

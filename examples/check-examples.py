@@ -106,8 +106,10 @@ def problems(root: Path) -> list[str]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
+    if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
+        ap.error("--root given more than once")
     args = ap.parse_args()
     root = Path(args.root)
     bad = problems(root)

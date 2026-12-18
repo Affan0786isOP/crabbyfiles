@@ -291,6 +291,13 @@ fi
 # qemu-boot-test env knobs are validated before tool checks.
 rc=0; sh "$DISTRO/stage-suite.sh" a b c 2>/dev/null || rc=$?
 [ "$rc" = 2 ] || err "stage-suite.sh extra arg rc=$rc, want 2"
+# Unsafe includes dirs refuse rc2 before mkdir: empty would stage
+# into live /usr+/etc; system dirs/children and dot spellings too.
+for bad_inc in "" "/" "/usr" "/usr/local" "/etc/skel" "-x" \
+               "$STAGE_TMP/../includes.chroot" "$STAGE_TMP//includes.chroot"; do
+  rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" "$bad_inc" 2>/dev/null || rc=$?
+  [ "$rc" = 2 ] || err "stage-suite.sh accepted unsafe includes dir '$bad_inc' rc=$rc"
+done
 rc=0; sh "$DISTRO/qemu-boot-test.sh" a b c 2>/dev/null || rc=$?
 [ "$rc" = 2 ] || err "qemu-boot-test.sh extra arg rc=$rc, want 2"
 rc=0; QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$?

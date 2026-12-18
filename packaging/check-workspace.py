@@ -182,11 +182,14 @@ def check(root):
 
 def main(argv):
     root = ROOT
+    seen_root = False
     args = list(argv)
     while args:
         arg = args.pop(0)
-        if arg == "--root" and args:
+        if (arg == "--root" and args and not args[0].startswith("-")
+                and not seen_root):
             root = pathlib.Path(args.pop(0))
+            seen_root = True
         else:
             print(f"usage: check-workspace.py [--root DIR]",
                   file=sys.stderr)

@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 use crabby_core::{
     Access, Agent, AgentConflict, AgentEntry, AgentError, AgentPolicy, AgentRequest, AgentResponse,
+    KeepRule,
 };
 
 use crate::bus::{
@@ -143,6 +144,24 @@ impl FilesApp {
             },
             "checksum_verify" => AgentRequest::ChecksumVerify {
                 path: path("path")?,
+            },
+            "duplicates_find" => AgentRequest::DuplicatesFind {
+                path: path("path")?,
+                include_hidden: opt_bool(args, "include_hidden", false),
+                rule: match opt_str(args, "rule").unwrap_or("newest") {
+                    label => KeepRule::from_label(label).ok_or_else(|| BusError::InvalidInput {
+                        reason: format!(
+                            "unknown keep rule {label:?} \
+                                 (newest|oldest|shortest-path|longest-path|first-path)"
+                        ),
+                    })?,
+                },
+            },
+            "storage_analyze" => AgentRequest::StorageAnalyze {
+                path: path("path")?,
+                include_hidden: opt_bool(args, "include_hidden", false),
+                stale_days: opt_u64(args, "stale_days").map(|n| n as u32),
+                limit: opt_u64(args, "limit").map(|n| n as usize),
             },
             "trash" => AgentRequest::Trash {
                 path: path("path")?,
@@ -346,6 +365,142 @@ fn response_json(r: &AgentResponse) -> Json {
                 Json::Arr(failures.iter().map(Json::s).collect()),
             ),
         ]),
+        AgentResponse::DuplicatesFound {
+            root,
+            rule,
+            groups,
+            files_scanned,
+            excluded_copies,
+            reclaimable_bytes,
+            truncated,
+            plan_fingerprint,
+        } => Json::obj(vec![
+            ("root", Json::s(root.to_string_lossy())),
+            ("rule", Json::s(rule.label())),
+            (
+                "groups",
+                Json::Arr(
+                    groups
+                        .iter()
+                        .map(|g| {
+                            Json::obj(vec![
+                                ("size", Json::Num(g.size as f64)),
+                                ("sha256", Json::s(&g.sha256_hex)),
+                                ("keep", Json::s(g.keep.to_string_lossy())),
+                                (
+                                    "remove",
+                                    Json::Arr(
+                                        g.remove
+                                            .iter()
+                                            .map(|p| Json::s(p.to_string_lossy()))
+                                            .collect(),
+                                    ),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("files_scanned", Json::Num(*files_scanned as f64)),
+            ("excluded_copies", Json::Num(*excluded_copies as f64)),
+            ("reclaimable_bytes", Json::Num(*reclaimable_bytes as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            ("plan_fingerprint", Json::s(plan_fingerprint)),
+            (
+                "note",
+                Json::s(
+                    "read-only plan preview; nothing removed - trash remove paths                      individually under the trash grant to clean up",
+                ),
+            ),
+        ]),
+        AgentResponse::StorageAnalyzed {
+            root,
+            files,
+            dirs,
+            symlinks,
+            logical_bytes,
+            unique_bytes,
+            allocated_bytes,
+            visited,
+            skipped,
+            truncated,
+            folders,
+            categories,
+            extensions,
+            largest,
+            stale,
+            stale_count,
+            stale_bytes,
+        } => {
+            let file_json = |f: &crabby_core::AgentStorageFile| {
+                Json::obj(vec![
+                    ("path", Json::s(f.path.to_string_lossy())),
+                    ("size", Json::Num(f.size as f64)),
+                    ("modified_unix", Json::Num(f.modified_unix as f64)),
+                    ("hardlink_duplicate", Json::Bool(f.hardlink_duplicate)),
+                ])
+            };
+            let rollup = |rows: &[(String, u64, u64)]| {
+                Json::Arr(
+                    rows.iter()
+                        .map(|(name, count, bytes)| {
+                            Json::obj(vec![
+                                ("name", Json::s(name)),
+                                ("files", Json::Num(*count as f64)),
+                                ("bytes", Json::Num(*bytes as f64)),
+                            ])
+                        })
+                        .collect(),
+                )
+            };
+            Json::obj(vec![
+                ("root", Json::s(root.to_string_lossy())),
+                ("files", Json::Num(*files as f64)),
+                ("dirs", Json::Num(*dirs as f64)),
+                ("symlinks", Json::Num(*symlinks as f64)),
+                ("logical_bytes", Json::Num(*logical_bytes as f64)),
+                ("unique_bytes", Json::Num(*unique_bytes as f64)),
+                ("allocated_bytes", Json::Num(*allocated_bytes as f64)),
+                ("visited", Json::Num(*visited as f64)),
+                ("skipped", Json::Num(*skipped as f64)),
+                ("truncated", Json::Bool(*truncated)),
+                (
+                    "folders",
+                    Json::Arr(
+                        folders
+                            .iter()
+                            .map(|f| {
+                                Json::obj(vec![
+                                    ("path", Json::s(f.path.to_string_lossy())),
+                                    ("total_files", Json::Num(f.total_files as f64)),
+                                    (
+                                        "total_logical_bytes",
+                                        Json::Num(f.total_logical_bytes as f64),
+                                    ),
+                                    (
+                                        "total_unique_bytes",
+                                        Json::Num(f.total_unique_bytes as f64),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                ("categories", rollup(categories)),
+                ("extensions", rollup(extensions)),
+                (
+                    "largest",
+                    Json::Arr(largest.iter().map(file_json).collect()),
+                ),
+                ("stale", Json::Arr(stale.iter().map(file_json).collect())),
+                ("stale_count", Json::Num(*stale_count as f64)),
+                ("stale_bytes", Json::Num(*stale_bytes as f64)),
+                (
+                    "note",
+                    Json::s("read-only storage analysis; nothing moved or deleted"),
+                ),
+            ])
+        }
         AgentResponse::Trashed { original, trashed } => Json::obj(vec![
             ("original", Json::s(original.to_string_lossy())),
             ("trashed", Json::s(trashed.to_string_lossy())),
@@ -455,6 +610,31 @@ impl SemanticApp for FilesApp {
                 false,
                 false,
                 p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "duplicates_find",
+                "Find duplicate files under a folder (size pre-filter + SHA-256) and return a keep/remove plan preview; read-only, nothing removed, sensitive/denied/hidden copies excluded and counted (rule: newest|oldest|shortest-path|longest-path|first-path)",
+                false,
+                false,
+                p(&[
+                    ("path", "string", true),
+                    ("include_hidden", "boolean", false),
+                    ("rule", "string", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "storage_analyze",
+                "Storage analytics for a folder: logical/unique/allocated bytes, folder/category/extension rollups, largest and stale files; read-only, sensitive/denied/hidden excluded and counted",
+                false,
+                false,
+                p(&[
+                    ("path", "string", true),
+                    ("include_hidden", "boolean", false),
+                    ("stale_days", "integer", false),
+                    ("limit", "integer", false),
+                ]),
             ),
             desc(
                 "files",
@@ -1380,6 +1560,87 @@ impl SemanticApp for ClockApp {
             ),
             desc(
                 "clock",
+                "parse_when",
+                "Parse a natural when expression (tomorrow 7am, in 2 hours, friday) to a unix instant",
+                false,
+                false,
+                schema(&[("text", "string", true)]),
+            ),
+            desc(
+                "clock",
+                "sleep_options",
+                "Sleep-cycle bedtime options for a wake time (planning heuristic, not medical advice)",
+                false,
+                false,
+                schema(&[
+                    ("wake_unix", "integer", true),
+                    ("cycle_min", "integer", false),
+                    ("fall_asleep_min", "integer", false),
+                    ("count", "integer", false),
+                ]),
+            ),
+            desc(
+                "clock",
+                "daylight_year",
+                "A city's daylight extremes and totals for one year",
+                false,
+                false,
+                schema(&[("name", "string", true), ("year", "integer", true)]),
+            ),
+            desc(
+                "clock",
+                "dst_year",
+                "A city's DST transitions and offset summary for one year",
+                false,
+                false,
+                schema(&[("name", "string", true), ("year", "integer", true)]),
+            ),
+            desc(
+                "clock",
+                "offset_timeline",
+                "Contiguous UTC-offset segments for a city over a window",
+                false,
+                false,
+                schema(&[
+                    ("name", "string", true),
+                    ("from_unix", "integer", true),
+                    ("to_unix", "integer", true),
+                ]),
+            ),
+            desc(
+                "clock",
+                "alarm_dst_impacts",
+                "Dates in a year where a daily alarm time hits a DST gap or fold in a city",
+                false,
+                false,
+                schema(&[
+                    ("name", "string", true),
+                    ("hour", "integer", true),
+                    ("minute", "integer", true),
+                    ("year", "integer", true),
+                ]),
+            ),
+            desc(
+                "clock",
+                "timer_timeline",
+                "Every timer-cycle finish within a horizon, soonest first",
+                false,
+                false,
+                schema(&[("horizon_secs", "integer", false)]),
+            ),
+            desc(
+                "clock",
+                "pace_plan",
+                "Target-pace lap plan against the stopwatch's recorded laps",
+                false,
+                false,
+                schema(&[
+                    ("target_total_ms", "integer", true),
+                    ("total_laps", "integer", true),
+                ]),
+            ),
+            desc(
+                "clock",
                 "add_alarm",
                 "Create an alarm (label, hour, minute, days[7] Sun..Sat)",
                 true,
@@ -1551,6 +1812,322 @@ impl SemanticApp for ClockApp {
                     "plan",
                     Json::Arr(plan),
                 )])))
+            }
+            "parse_when" => {
+                let parsed = self
+                    .api
+                    .parse_when(arg_str(args, "text")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("unix", Json::Num(parsed.unix as f64)),
+                    ("kind", Json::s(format!("{:?}", parsed.kind))),
+                    ("label", Json::s(&parsed.label)),
+                ])))
+            }
+            "sleep_options" => {
+                let wake = args
+                    .get("wake_unix")
+                    .and_then(Json::as_i64)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "missing integer argument \"wake_unix\"".into(),
+                    })?;
+                let options = self
+                    .api
+                    .sleep_options(
+                        wake,
+                        args.get("cycle_min").and_then(Json::as_i64).unwrap_or(90),
+                        args.get("fall_asleep_min")
+                            .and_then(Json::as_i64)
+                            .unwrap_or(15),
+                        opt_u64(args, "count").unwrap_or(6) as u32,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "options",
+                    Json::Arr(
+                        options
+                            .iter()
+                            .map(|o| {
+                                Json::obj(vec![
+                                    ("bedtime_unix", Json::Num(o.bedtime_unix as f64)),
+                                    ("wake_unix", Json::Num(o.wake_unix as f64)),
+                                    ("cycles", Json::Num(o.cycles as f64)),
+                                    ("sleep_minutes", Json::Num(o.sleep_minutes as f64)),
+                                    (
+                                        "fall_asleep_minutes",
+                                        Json::Num(o.fall_asleep_minutes as f64),
+                                    ),
+                                    ("recommended", Json::Bool(o.recommended)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )])))
+            }
+            "daylight_year" => {
+                let name = arg_str(args, "name")?;
+                let year = args.get("year").and_then(Json::as_i64).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: "missing integer argument \"year\"".into(),
+                    }
+                })?;
+                let date = |d: crabby_clock::CivilDate| {
+                    Json::s(format!("{:04}-{:02}-{:02}", d.year, d.month, d.day))
+                };
+                let moment = |m: Option<(crabby_clock::CivilDate, f64)>| match m {
+                    Some((d, mins)) => {
+                        Json::obj(vec![("date", date(d)), ("minutes", Json::Num(mins))])
+                    }
+                    None => Json::Null,
+                };
+                match self.api.daylight_year(name, year).map_err(classify)? {
+                    Some(y) => Ok(CallOutcome::read(Json::obj(vec![
+                        ("name", Json::s(name)),
+                        ("year", Json::Num(y.year as f64)),
+                        ("longest_date", date(y.longest_date)),
+                        ("longest_min", Json::Num(y.longest_min)),
+                        ("shortest_date", date(y.shortest_date)),
+                        ("shortest_min", Json::Num(y.shortest_min)),
+                        ("earliest_sunrise", moment(y.earliest_sunrise)),
+                        ("latest_sunrise", moment(y.latest_sunrise)),
+                        ("earliest_sunset", moment(y.earliest_sunset)),
+                        ("latest_sunset", moment(y.latest_sunset)),
+                        ("polar_day_count", Json::Num(y.polar_day_count as f64)),
+                        ("polar_night_count", Json::Num(y.polar_night_count as f64)),
+                        ("total_daylight_min", Json::Num(y.total_daylight_min)),
+                    ]))),
+                    None => Err(BusError::InvalidInput {
+                        reason: format!("unknown city {name:?} or year out of range"),
+                    }),
+                }
+            }
+            "dst_year" => {
+                let name = arg_str(args, "name")?;
+                let year = args.get("year").and_then(Json::as_i64).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: "missing integer argument \"year\"".into(),
+                    }
+                })?;
+                match self.api.dst_year(name, year).map_err(classify)? {
+                    Some(y) => Ok(CallOutcome::read(Json::obj(vec![
+                        ("name", Json::s(name)),
+                        ("year", Json::Num(y.year as f64)),
+                        (
+                            "transitions",
+                            Json::Arr(
+                                y.transitions
+                                    .iter()
+                                    .map(|(at, dst_after)| {
+                                        Json::obj(vec![
+                                            ("at_unix", Json::Num(*at as f64)),
+                                            ("dst_after", Json::Bool(*dst_after)),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                        ("dst_seconds", Json::Num(y.dst_seconds as f64)),
+                        ("standard_seconds", Json::Num(y.standard_seconds as f64)),
+                        ("min_offset_min", Json::Num(y.min_offset_min as f64)),
+                        ("max_offset_min", Json::Num(y.max_offset_min as f64)),
+                        (
+                            "spring_forward",
+                            y.spring_forward
+                                .map(|n| Json::Num(n as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "fall_back",
+                            y.fall_back
+                                .map(|n| Json::Num(n as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                    ]))),
+                    None => Err(BusError::InvalidInput {
+                        reason: format!("unknown city {name:?} or year out of range"),
+                    }),
+                }
+            }
+            "offset_timeline" => {
+                let name = arg_str(args, "name")?;
+                let from = args
+                    .get("from_unix")
+                    .and_then(Json::as_i64)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "missing integer argument \"from_unix\"".into(),
+                    })?;
+                let to = args.get("to_unix").and_then(Json::as_i64).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: "missing integer argument \"to_unix\"".into(),
+                    }
+                })?;
+                match self.api.offset_timeline(name, from, to).map_err(classify)? {
+                    Some(segments) => Ok(CallOutcome::read(Json::obj(vec![
+                        ("name", Json::s(name)),
+                        (
+                            "segments",
+                            Json::Arr(
+                                segments
+                                    .iter()
+                                    .map(|seg| {
+                                        Json::obj(vec![
+                                            ("from_unix", Json::Num(seg.from_unix as f64)),
+                                            ("to_unix", Json::Num(seg.to_unix as f64)),
+                                            ("offset_min", Json::Num(seg.offset_min as f64)),
+                                            ("is_dst", Json::Bool(seg.is_dst)),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ]))),
+                    None => Err(BusError::InvalidInput {
+                        reason: format!("unknown city {name:?}"),
+                    }),
+                }
+            }
+            "alarm_dst_impacts" => {
+                let name = arg_str(args, "name")?;
+                let year = args.get("year").and_then(Json::as_i64).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: "missing integer argument \"year\"".into(),
+                    }
+                })?;
+                let hour =
+                    u32::try_from(arg_u64(args, "hour")?).map_err(|_| BusError::InvalidInput {
+                        reason: "hour out of range".into(),
+                    })?;
+                let minute = u32::try_from(arg_u64(args, "minute")?).map_err(|_| {
+                    BusError::InvalidInput {
+                        reason: "minute out of range".into(),
+                    }
+                })?;
+                match self
+                    .api
+                    .alarm_dst_impacts(name, hour, minute, year)
+                    .map_err(classify)?
+                {
+                    Some(days) => Ok(CallOutcome::read(Json::obj(vec![
+                        ("name", Json::s(name)),
+                        (
+                            "days",
+                            Json::Arr(
+                                days.iter()
+                                    .map(|d| {
+                                        Json::obj(vec![
+                                            (
+                                                "date",
+                                                Json::s(format!(
+                                                    "{:04}-{:02}-{:02}",
+                                                    d.date.year, d.date.month, d.date.day
+                                                )),
+                                            ),
+                                            ("hour", Json::Num(d.hour as f64)),
+                                            ("minute", Json::Num(d.minute as f64)),
+                                            ("kind", Json::s(format!("{:?}", d.kind))),
+                                            ("unix", Json::Num(d.unix as f64)),
+                                            (
+                                                "second_unix",
+                                                d.second_unix
+                                                    .map(|n| Json::Num(n as f64))
+                                                    .unwrap_or(Json::Null),
+                                            ),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ]))),
+                    None => Err(BusError::InvalidInput {
+                        reason: format!("unknown city {name:?} or year out of range"),
+                    }),
+                }
+            }
+            "timer_timeline" => {
+                let horizon = args
+                    .get("horizon_secs")
+                    .and_then(Json::as_i64)
+                    .unwrap_or(86_400);
+                let finishes = self.api.timer_timeline(now, horizon).map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "finishes",
+                    Json::Arr(
+                        finishes
+                            .iter()
+                            .map(|f| {
+                                Json::obj(vec![
+                                    ("timer_id", Json::Num(f.timer_id as f64)),
+                                    ("label", Json::s(&f.label)),
+                                    ("cycle", Json::Num(f.cycle as f64)),
+                                    ("finish_ms", Json::Num(f.finish_ms as f64)),
+                                    ("projected", Json::Bool(f.projected)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )])))
+            }
+            "pace_plan" => {
+                let target = args
+                    .get("target_total_ms")
+                    .and_then(Json::as_i64)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "missing integer argument \"target_total_ms\"".into(),
+                    })?;
+                let laps = arg_u64(args, "total_laps")? as usize;
+                match self.api.pace_plan(target, laps).map_err(classify)? {
+                    Some(plan) => Ok(CallOutcome::read(Json::obj(vec![
+                        ("target_total_ms", Json::Num(plan.target_total_ms as f64)),
+                        ("total_laps", Json::Num(plan.total_laps as f64)),
+                        ("strategy", Json::s(format!("{:?}", plan.strategy))),
+                        ("per_lap_ms", Json::Num(plan.per_lap_ms)),
+                        ("completed_laps", Json::Num(plan.completed_laps as f64)),
+                        (
+                            "required_remaining_per_lap_ms",
+                            plan.required_remaining_per_lap_ms
+                                .map(Json::Num)
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "projected_total_ms",
+                            plan.projected_total_ms
+                                .map(|n| Json::Num(n as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "splits",
+                            Json::Arr(
+                                plan.splits
+                                    .iter()
+                                    .map(|sp| {
+                                        Json::obj(vec![
+                                            ("lap", Json::Num(sp.lap as f64)),
+                                            (
+                                                "target_cumulative_ms",
+                                                Json::Num(sp.target_cumulative_ms as f64),
+                                            ),
+                                            (
+                                                "actual_cumulative_ms",
+                                                sp.actual_cumulative_ms
+                                                    .map(|n| Json::Num(n as f64))
+                                                    .unwrap_or(Json::Null),
+                                            ),
+                                            (
+                                                "delta_ms",
+                                                sp.delta_ms
+                                                    .map(|n| Json::Num(n as f64))
+                                                    .unwrap_or(Json::Null),
+                                            ),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ]))),
+                    None => Err(BusError::InvalidInput {
+                        reason: "pace plan needs a positive target and lap count".into(),
+                    }),
+                }
             }
             "add_alarm" => {
                 let mut days = [false; 7];
@@ -3175,11 +3752,77 @@ mod catalog_pin_tests {
             "browser.ungroup_tabs",
             "browser.group_tabs_by_site",
             "browser.close_tab_group",
+            // Leap-9 facade verbs wired in the integration
+            // catalog bundle (518 + 18 = 536; browser count
+            // includes the never-delegable set_default_permission
+            // catalog entry, listed unavailable like
+            // set_privacy_settings).
+            "files.duplicates_find",
+            "browser.list_site_permissions",
+            "browser.site_permission",
+            "browser.set_site_permission",
+            "browser.reset_site_permission",
+            "browser.set_default_permission",
+            "calendar.find_meeting_slots",
+            "calendar.parse_freebusy",
+            "calendar.list_tentative_holds",
+            "calendar.place_tentative_hold",
+            "calendar.release_tentative_hold",
+            "backup.diff_snapshots",
+            "backup.restore_dry_run",
+            "shell.privacy_overview",
+            "shell.list_app_permissions",
+            "shell.recent_permission_access",
+            "shell.revoke_app_permission",
+            "shell.set_default_permission_policy",
+            // Text Editor + Clock Leap-4 facade verbs, never
+            // wired until now (text x4 auto-counted unavailable,
+            // clock x8 uncounted): 536 + 4 + 8 = 548.
+            "text_editor.diff_tabs",
+            "text_editor.spell_check_tab",
+            "text_editor.fuzzy_rank_tabs",
+            "text_editor.sort_lines_mode",
+            "clock.parse_when",
+            "clock.sleep_options",
+            "clock.daylight_year",
+            "clock.dst_year",
+            "clock.offset_timeline",
+            "clock.alarm_dst_impacts",
+            "clock.timer_timeline",
+            "clock.pace_plan",
+            // Leap-10 facade verbs (548 + 22 = 570).
+            "files.storage_analyze",
+            "browser.list_session_snapshots",
+            "browser.snapshot_session",
+            "browser.restore_session_snapshot",
+            "browser.discard_session_snapshot",
+            "mail.filter_rules_validate",
+            "mail.filter_rules_dry_run",
+            "mail.filter_rules_apply",
+            "mail.filter_rules_export",
+            "store.update_plan",
+            "store.channel_switch_impact",
+            "store.rollback_preview",
+            "shell.list_workspace_layouts",
+            "shell.diff_workspace_layouts",
+            "shell.export_workspace_layouts",
+            "shell.save_workspace_layout",
+            "shell.rename_workspace_layout",
+            "shell.duplicate_workspace_layout",
+            "shell.delete_workspace_layout",
+            "shell.set_workspace_layout_hotkey",
+            "shell.import_workspace_layouts",
+            "shell.plan_workspace_layout_restore",
+            // Quick Settings depth (8006f73c): 570 + 4 = 574.
+            "quicksettings.tray_overflow",
+            "quicksettings.set_tray_pinned",
+            "quicksettings.schedule_status",
+            "quicksettings.accessibility_tree",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 518; // 505 + 13 Leap-8 facade verbs (files checksum x2, mail.sender_authentication, browser tab groups x10)
+    const CATALOG_PIN: usize = 574; // 518 + 18 Leap-9 + 4 text-editor Leap-4 + 8 clock Leap-4 + 22 Leap-10 + 4 quicksettings depth facade verbs
 }
