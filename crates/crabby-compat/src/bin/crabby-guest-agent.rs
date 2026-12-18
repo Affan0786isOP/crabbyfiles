@@ -27,6 +27,7 @@ use crabby_compat::wayland_enum::enumerate_wayland_windows;
 use crabby_compat::window_feed::{
     format_windows_feed, produce_windows, read_enumerator_input, write_windows_feed, FeedSource,
 };
+use crabby_compat::x11_clipboard::{read_x11_clipboard, serve_x11_clipboard};
 use crabby_compat::x11_enum::enumerate_x11_windows;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -45,9 +46,13 @@ usage:
   crabby-guest-agent feed --from wmctrl|sway|hyprland|x11|wayland
                      [--input FILE] [--display DISPLAY]
                      [--out FILE] [--execute]
-  crabby-guest-agent clipboard --from xclip|xsel|wl
-                     [--input FILE] [--out FILE] [--execute]
+  crabby-guest-agent clipboard --from xclip|xsel|wl|x11
+                     [--input FILE] [--display DISPLAY]
+                     [--out FILE] [--execute]
   crabby-guest-agent clipboard --apply xclip|xsel|wl --seam FILE
+  crabby-guest-agent clipboard --apply x11 --seam FILE
+                     [--display DISPLAY] [--serve-secs N]
+                     [--execute]
   crabby-guest-agent drag-drop --dir DIR --offer NAME [NAME...] [--execute]
   crabby-guest-agent drag-drop --dir DIR --clear [--execute]
   crabby-guest-agent drag-drop --dir DIR --show-inbox
@@ -85,12 +90,18 @@ zwlr_foreign_toplevel_manager_v1 is an honest error.
 clipboard: bridge the --clipboard-file seam. Intake pipes a
 clipboard reader's output (`xclip -selection clipboard -o`,
 `xsel --clipboard --output`, `wl-paste --no-newline`) on
-stdin (or --input FILE); dry run validates and reports byte
-count/format only (contents are never printed), --execute
---out FILE writes the seam atomically (0600). --apply prints
-the exact writer command for the seam's current bytes
-(format-aware; xsel cannot apply PNG) and runs nothing. The
-agent never spawns a clipboard tool itself.
+stdin (or --input FILE), or reads the CLIPBOARD selection
+natively with --from x11 (TARGETS negotiation, INCR
+reassembly; local displays only); dry run validates and
+reports byte count/format only (contents are never
+printed), --execute --out FILE writes the seam atomically
+(0600). --apply prints the exact writer command for the
+seam's current bytes (format-aware; xsel cannot apply PNG)
+and runs nothing; --apply x11 --execute instead owns
+CLIPBOARD itself and answers selection requests with the
+seam bytes for --serve-secs (default 30), ending early if
+another client takes the selection. The agent never spawns
+a clipboard tool itself.
 
 drag-drop: bridge the --drag-drop-dir seam. --offer records base
 names (never paths) as the current guest->host offer in
@@ -477,32 +488,57 @@ fn run_feed(args: &[String]) -> ExitCode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardKind {
+    /// Operator-piped reader/writer tool (xclip/xsel/wl).
+    Tool(ClipboardTool),
+    /// Native X11 selection client (no tool spawned).
+    X11,
+}
+
+impl ClipboardKind {
+    fn parse(label: &str) -> Option<Self> {
+        if label == "x11" {
+            Some(Self::X11)
+        } else {
+            ClipboardTool::parse(label).map(Self::Tool)
+        }
+    }
+}
+
 enum ClipboardMode {
     Intake {
-        tool: ClipboardTool,
+        kind: ClipboardKind,
         input: Option<PathBuf>,
+        display: Option<String>,
         out: Option<PathBuf>,
         execute: bool,
     },
     Apply {
-        tool: ClipboardTool,
+        kind: ClipboardKind,
         seam: PathBuf,
+        display: Option<String>,
+        serve_secs: u64,
+        execute: bool,
     },
 }
 
 fn parse_clipboard_args(args: &[String]) -> Result<ClipboardMode, String> {
-    let mut from: Option<ClipboardTool> = None;
-    let mut apply: Option<ClipboardTool> = None;
+    let mut from: Option<ClipboardKind> = None;
+    let mut apply: Option<ClipboardKind> = None;
     let mut input: Option<PathBuf> = None;
+    let mut display: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut seam: Option<PathBuf> = None;
+    let mut serve_secs: Option<u64> = None;
     let mut execute = false;
     let mut seen: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
-            "--from" | "--apply" | "--input" | "--out" | "--seam" => {
+            "--from" | "--apply" | "--input" | "--display" | "--out" | "--seam"
+            | "--serve-secs" => {
                 if seen.contains(&arg) {
                     return Err(format!("{arg} given twice"));
                 }
@@ -510,8 +546,10 @@ fn parse_clipboard_args(args: &[String]) -> Result<ClipboardMode, String> {
                     "--from" => "--from",
                     "--apply" => "--apply",
                     "--input" => "--input",
+                    "--display" => "--display",
                     "--out" => "--out",
-                    _ => "--seam",
+                    "--seam" => "--seam",
+                    _ => "--serve-secs",
                 });
                 i += 1;
                 let v = args
@@ -520,19 +558,30 @@ fn parse_clipboard_args(args: &[String]) -> Result<ClipboardMode, String> {
                     .ok_or_else(|| format!("{arg} needs a value"))?;
                 match arg {
                     "--from" => {
-                        from =
-                            Some(ClipboardTool::parse(&v).ok_or_else(|| {
-                                format!("--from needs xclip, xsel, or wl, got {v:?}")
-                            })?)
+                        from = Some(ClipboardKind::parse(&v).ok_or_else(|| {
+                            format!("--from needs xclip, xsel, wl, or x11, got {v:?}")
+                        })?)
                     }
                     "--apply" => {
-                        apply = Some(ClipboardTool::parse(&v).ok_or_else(|| {
-                            format!("--apply needs xclip, xsel, or wl, got {v:?}")
+                        apply = Some(ClipboardKind::parse(&v).ok_or_else(|| {
+                            format!("--apply needs xclip, xsel, wl, or x11, got {v:?}")
                         })?)
                     }
                     "--input" => input = Some(PathBuf::from(v)),
+                    "--display" => display = Some(v),
                     "--out" => out = Some(PathBuf::from(v)),
-                    _ => seam = Some(PathBuf::from(v)),
+                    "--seam" => seam = Some(PathBuf::from(v)),
+                    _ => {
+                        let n: u64 = v.parse().map_err(|_| {
+                            format!("--serve-secs needs an integer 1..=86400, got {v:?}")
+                        })?;
+                        if !(1..=86400).contains(&n) {
+                            return Err(format!(
+                                "--serve-secs needs an integer 1..=86400, got {v:?}"
+                            ));
+                        }
+                        serve_secs = Some(n);
+                    }
                 }
             }
             "--execute" => {
@@ -547,31 +596,70 @@ fn parse_clipboard_args(args: &[String]) -> Result<ClipboardMode, String> {
     }
     match (from, apply) {
         (Some(_), Some(_)) => Err("clipboard takes either --from or --apply, not both".into()),
-        (None, None) => Err("clipboard needs --from xclip|xsel|wl or --apply xclip|xsel|wl".into()),
-        (Some(tool), None) => {
+        (None, None) => {
+            Err("clipboard needs --from xclip|xsel|wl|x11 or --apply xclip|xsel|wl|x11".into())
+        }
+        (Some(kind), None) => {
             if seam.is_some() {
                 return Err("clipboard --seam only applies with --apply".into());
+            }
+            if serve_secs.is_some() {
+                return Err("clipboard --serve-secs only applies with --apply x11".into());
+            }
+            if kind == ClipboardKind::X11 && input.is_some() {
+                return Err(
+                    "clipboard --from x11 reads the display itself; --input is refused".into(),
+                );
+            }
+            if kind != ClipboardKind::X11 && display.is_some() {
+                return Err("clipboard --display only applies to x11".into());
             }
             if execute && out.is_none() {
                 return Err("clipboard --execute needs --out FILE".into());
             }
             Ok(ClipboardMode::Intake {
-                tool,
+                kind,
                 input,
+                display,
                 out,
                 execute,
             })
         }
-        (None, Some(tool)) => {
-            if input.is_some() || out.is_some() || execute {
-                return Err("clipboard --apply only prints the writer command; \
-                     --input/--out/--execute do not apply"
+        (None, Some(kind)) => {
+            let seam = seam.ok_or("clipboard --apply needs --seam FILE")?;
+            if kind != ClipboardKind::X11 {
+                if input.is_some()
+                    || out.is_some()
+                    || execute
+                    || display.is_some()
+                    || serve_secs.is_some()
+                {
+                    return Err("clipboard --apply for a tool only prints the writer \
+                         command; --input/--out/--display/--serve-secs/--execute \
+                         do not apply"
+                        .into());
+                }
+            } else if input.is_some() || out.is_some() {
+                return Err("clipboard --apply x11 serves the seam itself; \
+                     --input/--out do not apply"
                     .into());
             }
-            let seam = seam.ok_or("clipboard --apply needs --seam FILE")?;
-            Ok(ClipboardMode::Apply { tool, seam })
+            Ok(ClipboardMode::Apply {
+                kind,
+                seam,
+                display,
+                serve_secs: serve_secs.unwrap_or(30),
+                execute,
+            })
         }
     }
+}
+
+fn display_spec(display: &Option<String>) -> String {
+    display
+        .clone()
+        .or_else(|| std::env::var("DISPLAY").ok())
+        .unwrap_or_else(|| ":0".to_string())
 }
 
 fn run_clipboard(args: &[String]) -> ExitCode {
@@ -583,7 +671,11 @@ fn run_clipboard(args: &[String]) -> ExitCode {
         }
     };
     match mode {
-        ClipboardMode::Apply { tool, seam } => match clipboard_apply_plan(tool, &seam) {
+        ClipboardMode::Apply {
+            kind: ClipboardKind::Tool(tool),
+            seam,
+            ..
+        } => match clipboard_apply_plan(tool, &seam) {
             Ok(plan) => {
                 println!("{plan}");
                 eprintln!(
@@ -597,18 +689,87 @@ fn run_clipboard(args: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        ClipboardMode::Intake {
-            tool,
-            input,
-            out,
+        ClipboardMode::Apply {
+            kind: ClipboardKind::X11,
+            seam,
+            display,
+            serve_secs,
             execute,
         } => {
-            let data = match read_clipboard_input(input.as_deref()) {
+            let data = match read_clipboard_input(Some(&seam)) {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!("crabby-guest-agent clipboard: {e}");
                     return ExitCode::from(1);
                 }
+            };
+            let format = match validate_clipboard_bytes(&data) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("crabby-guest-agent clipboard: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            if !execute {
+                eprintln!(
+                    "dry run: would own CLIPBOARD on {} and serve {} byte(s) of {} \
+                     seam bytes for up to {serve_secs}s; contents not printed; \
+                     re-run with --execute to serve",
+                    display_spec(&display),
+                    data.len(),
+                    format.label()
+                );
+                return ExitCode::SUCCESS;
+            }
+            match serve_x11_clipboard(
+                &display_spec(&display),
+                &data,
+                Duration::from_secs(serve_secs),
+            ) {
+                Ok(stats) => {
+                    println!(
+                        "served {} byte(s) of {} clipboard on CLIPBOARD: {} request(s) \
+                         answered, {} refused{}",
+                        data.len(),
+                        format.label(),
+                        stats.served,
+                        stats.refused,
+                        if stats.cleared {
+                            "; another client took the selection"
+                        } else {
+                            ""
+                        }
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("crabby-guest-agent clipboard: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ClipboardMode::Intake {
+            kind,
+            input,
+            display,
+            out,
+            execute,
+        } => {
+            let (data, source) = match kind {
+                ClipboardKind::X11 => match read_x11_clipboard(&display_spec(&display)) {
+                    Ok(d) => (d, "native X11 CLIPBOARD selection".to_string()),
+                    Err(e) => {
+                        eprintln!("crabby-guest-agent clipboard: {e}");
+                        return ExitCode::from(1);
+                    }
+                },
+                ClipboardKind::Tool(tool) => match read_clipboard_input(input.as_deref()) {
+                    Ok(d) => (d, tool.read_command().to_string()),
+                    Err(e) => {
+                        eprintln!("crabby-guest-agent clipboard: {e}");
+                        return ExitCode::from(1);
+                    }
+                },
             };
             if execute {
                 let out = out.as_deref().expect("checked in parse_clipboard_args");
@@ -618,7 +779,7 @@ fn run_clipboard(args: &[String]) -> ExitCode {
                             "wrote {} byte(s) of {} clipboard from {} to {}",
                             data.len(),
                             format.label(),
-                            tool.read_command(),
+                            source,
                             out.display()
                         );
                         ExitCode::SUCCESS
@@ -636,7 +797,7 @@ fn run_clipboard(args: &[String]) -> ExitCode {
                              printed; re-run with --execute --out FILE to write the seam",
                             data.len(),
                             format.label(),
-                            tool.read_command()
+                            source
                         );
                         ExitCode::SUCCESS
                     }
@@ -1110,6 +1271,97 @@ mod tests {
             args.config.drag_drop_dir.as_deref(),
             Some(std::path::Path::new("/tmp/drag"))
         );
+    }
+
+    #[test]
+    fn clipboard_args_parse_and_refuse() {
+        let ok = parse_clipboard_args(&[
+            "--from".into(),
+            "x11".into(),
+            "--display".into(),
+            ":1".into(),
+            "--out".into(),
+            "/tmp/seam".into(),
+            "--execute".into(),
+        ])
+        .unwrap();
+        match ok {
+            ClipboardMode::Intake {
+                kind,
+                display,
+                execute,
+                ..
+            } => {
+                assert_eq!(kind, ClipboardKind::X11);
+                assert_eq!(display.as_deref(), Some(":1"));
+                assert!(execute);
+            }
+            _ => panic!("expected intake mode"),
+        }
+        let ok = parse_clipboard_args(&[
+            "--apply".into(),
+            "x11".into(),
+            "--seam".into(),
+            "/tmp/seam".into(),
+            "--serve-secs".into(),
+            "60".into(),
+            "--execute".into(),
+        ])
+        .unwrap();
+        match ok {
+            ClipboardMode::Apply {
+                kind,
+                serve_secs,
+                execute,
+                ..
+            } => {
+                assert_eq!(kind, ClipboardKind::X11);
+                assert_eq!(serve_secs, 60);
+                assert!(execute);
+            }
+            _ => panic!("expected apply mode"),
+        }
+        for bad in [
+            vec!["--from".into(), "bogus".into()],
+            vec![
+                "--from".into(),
+                "x11".into(),
+                "--input".into(),
+                "/tmp/x".into(),
+            ],
+            vec![
+                "--from".into(),
+                "xclip".into(),
+                "--display".into(),
+                ":0".into(),
+            ],
+            vec![
+                "--apply".into(),
+                "xclip".into(),
+                "--seam".into(),
+                "/tmp/seam".into(),
+                "--execute".into(),
+            ],
+            vec![
+                "--apply".into(),
+                "x11".into(),
+                "--seam".into(),
+                "/tmp/seam".into(),
+                "--serve-secs".into(),
+                "0".into(),
+            ],
+            vec![
+                "--apply".into(),
+                "x11".into(),
+                "--seam".into(),
+                "/tmp/seam".into(),
+                "--out".into(),
+                "/tmp/x".into(),
+            ],
+            vec!["--from".into(), "x11".into(), "--from".into(), "wl".into()],
+        ] {
+            assert!(parse_clipboard_args(&bad).is_err(), "must refuse {bad:?}");
+        }
     }
 
     #[test]

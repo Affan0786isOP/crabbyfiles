@@ -1470,9 +1470,20 @@ app, the testing still owed before the app can be called done.
       refusal with victim intact; format-aware apply-plan
       (PNG target for xclip/wl, xsel+PNG refuses, shell
       quoting); bounded regular-only intake read
+- [x] Native X11 clipboard (`x11_clipboard.rs` +
+      `crabby-guest-agent clipboard --from x11` /
+      `--apply x11`, 2026-12-18, glint): TARGETS negotiation
+      (PNG preferred, UTF8/text aliases, STRING Latin-1
+      conversion, TARGETS-refusal fallback), INCR
+      reassembly and INCR serving over 64 KiB, oversize
+      refused whole by bytes-after, serve window ending on
+      SelectionClear, sync loop native intake + background
+      serve with echo suppression; fixture X server +
+      fake-agent cycles
 - [ ] Clipboard bridge against real `xclip`/`xsel`/
-      `wl-clipboard` inside a guest (fixture bytes only so
-      far); sync loop above is fixture-proven only
+      `wl-clipboard` and native X11 clipboard against a
+      live guest X session (fixture evidence only so far);
+      sync loop above is fixture-proven only
 - [x] Drag-drop seam (`drag_drop.rs` + daemon
       `--drag-drop-dir` + `crabby-guest-agent drag-drop
       --offer/--clear/--show-inbox`, 2026-12-18, glint):

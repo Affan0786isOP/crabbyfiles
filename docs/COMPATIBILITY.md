@@ -502,9 +502,27 @@ refuse to launch, and `assoc decide` stays decision-only.
   `xsel` is text-only, so a PNG apply-plan for it refuses)
   with the seam path shell-quoted, and runs nothing. The
   agent never spawns a clipboard tool in either direction.
-  Evidence is fixture intake bytes and apply-plan strings;
-  no real `xclip`/`xsel`/`wl-clipboard` run has been
-  verified. The seam operator is now packaged
+  On X11 guests the clipboard is also native
+  (`x11_clipboard.rs`, CLI `clipboard --from x11` /
+  `clipboard --apply x11 --seam FILE [--serve-secs N]
+  [--execute]`): a pure-std selection client reusing the
+  enumerator's connection/auth (local displays only, TCP
+  refused, cookie never printed) reads `CLIPBOARD` via
+  `ConvertSelection` with `TARGETS` negotiation
+  (`image/png` preferred, then `UTF8_STRING`,
+  `text/plain;charset=utf-8`, `text/plain`, Latin-1
+  `STRING` converted to UTF-8; owners refusing `TARGETS`
+  get a direct attempt), reassembles `INCR` transfers,
+  and refuses an over-cap value whole by bytes-after
+  count, never truncated; the apply side owns `CLIPBOARD`
+  and answers `SelectionRequest` with the validated seam
+  bytes for a bounded window (INCR over 64 KiB, ending
+  early on `SelectionClear`). Contents are never printed.
+  Evidence is a fixture X server (negotiation, PNG
+  preference, INCR both ways, oversize refusal, serve +
+  cleared) plus fixture intake bytes and apply-plan
+  strings; no real `xclip`/`xsel`/`wl-clipboard` run and
+  no live guest X session has been verified. The seam operator is now packaged
   (`packaging/guest-agent/`): `crabby-guest-sync.sh` pipes
   real enumerator/clipboard-reader output into the two
   producers and applies host-originated seam changes with
@@ -516,9 +534,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   (`graphical-session.target`, never root). Evidence is
   fake-tool fixture cycles in `test-packaging.py`; a live
   guest run stays owed. What
-  remains owed: native clipboard inside the guest (the X11
-  and Wayland enumerators above replace the piped seam on
-  X11 and wlroots guests), and live verification
+  remains owed: native Wayland clipboard inside the guest
+  (the X11 enumerator/clipboard and Wayland enumerator
+  above replace the piped seams on X11 and wlroots
+  guests), and live verification
   — no live guest channel has been verified; evidence is the
   daemon against fixture hosts and the real host-side
   `guest-agent serve` over a Unix socket. Snapshot reconciliation against a
