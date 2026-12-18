@@ -549,6 +549,30 @@ esac
 rm -rf "$IP_TMP"
 echo "install probe: good fixture ok, live/persistence/overlay/uuid/token refusals fail closed"
 
+# --- update channel wiring (Debian base only, Crabby channel gated) ---
+APT_SOURCES="$CFG/includes.chroot/etc/apt/sources.list.d/crabby-debian.sources"
+[ -f "$APT_SOURCES" ] || err "missing crabby-debian.sources apt sources"
+for needle in 'Suites: trixie trixie-updates' 'Suites: trixie-security' \
+  'deb.debian.org/debian-security' 'debian-archive-keyring.gpg'; do
+  grep -q "$needle" "$APT_SOURCES" || err "apt sources missing: $needle"
+done
+if grep -qi 'crabbyfiles.com.*apt\|trusted=yes' "$APT_SOURCES"; then
+  err "apt sources point at a Crabby/unsigned repo (signing is Roshan-gated)"
+fi
+grep -q -- '--security true' "$DISTRO/build-iso.sh" \
+  || err "build-iso.sh does not enable the Debian security suite"
+UPDATE_CHECK="$CFG/includes.chroot/usr/local/bin/crabby-update-check"
+CRABBY_APT_SOURCES="$APT_SOURCES" sh "$UPDATE_CHECK" --status \
+  | grep -q 'debian base channel: configured' \
+  || err "crabby-update-check does not report Debian channel configured"
+CRABBY_APT_SOURCES="$APT_SOURCES" sh "$UPDATE_CHECK" --status \
+  | grep -q 'crabby suite channel: none' \
+  || err "crabby-update-check must honestly report no Crabby channel"
+if sh "$UPDATE_CHECK" --apply >/dev/null 2>&1; then
+  err "crabby-update-check accepted --apply (must refuse in prototype)"
+fi
+echo "update channel: Debian trixie+updates+security wired, Crabby channel honestly absent, apply refused"
+
 # --- prose drift (current-state docs vs tree) ---
 python3 "$DISTRO/check-doc-drift.py" || FAIL=1
 python3 "$DISTRO/check-doc-drift.py" --self-test || FAIL=1
