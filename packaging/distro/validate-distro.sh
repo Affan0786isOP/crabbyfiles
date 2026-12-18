@@ -592,6 +592,34 @@ fi
 if grep -q 'persistent' "$GRUB_TMP/boot/grub/grub.cfg"; then
   err "boot-menu hook added persistence without a live entry to derive from"
 fi
+# Symlinked tmp/config are never written through: a planted
+# grub.cfg.crabby-tmp symlink must not be truncated, mv-ed over
+# grub.cfg, or receive the derived-entry appends; a symlinked
+# grub.cfg/isolinux cfg is skipped entirely.
+mkdir -p "$GRUB_TMP/boot/grub/themes/crabby"
+cp "$CFG/includes.binary/boot/grub/themes/crabby/theme.txt" \
+   "$GRUB_TMP/boot/grub/themes/crabby/"
+cp "$DISTRO/fixtures/boot-menu/grub.cfg" "$GRUB_TMP/boot/grub/grub.cfg"
+echo victim > "$GRUB_TMP/tmp-victim"
+ln -s "$GRUB_TMP/tmp-victim" "$GRUB_TMP/boot/grub/grub.cfg.crabby-tmp"
+(cd "$GRUB_TMP" && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary")
+[ "$(cat "$GRUB_TMP/tmp-victim")" = victim ] \
+  || err "boot-menu hook wrote through symlinked crabby-tmp"
+[ ! -L "$GRUB_TMP/boot/grub/grub.cfg" ] \
+  || err "boot-menu hook replaced grub.cfg with the tmp symlink"
+if grep -q 'set theme=' "$GRUB_TMP/boot/grub/grub.cfg"; then
+  err "boot-menu hook wired theme despite symlinked crabby-tmp"
+fi
+rm "$GRUB_TMP/boot/grub/grub.cfg" "$GRUB_TMP/boot/grub/grub.cfg.crabby-tmp" \
+  "$GRUB_TMP/isolinux/live.cfg"
+echo victim > "$GRUB_TMP/cfg-victim"
+ln -s "$GRUB_TMP/cfg-victim" "$GRUB_TMP/boot/grub/grub.cfg"
+ln -s "$GRUB_TMP/cfg-victim" "$GRUB_TMP/isolinux/live.cfg"
+(cd "$GRUB_TMP" && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary")
+[ "$(cat "$GRUB_TMP/cfg-victim")" = victim ] \
+  || err "boot-menu hook edited/appended through a symlinked config"
+[ -L "$GRUB_TMP/boot/grub/grub.cfg" ] \
+  || err "boot-menu hook replaced a symlinked grub.cfg"
 rm -rf "$GRUB_TMP"
 echo "grub hook: wires theme once, rebrands, opt-in persistent + recovery entries once, no-op without theme/live entry"
 
