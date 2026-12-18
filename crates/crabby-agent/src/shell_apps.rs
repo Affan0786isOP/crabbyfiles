@@ -83,7 +83,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             "get_clipboard" | "list_clipboard" | "request_screenshot" | "list_notifications"
         ) | ("notifications", "list" | "search")
             | ("wm", "list_windows")
-            | ("search", "search")
+            // search.query returns file names/paths and (when
+            // the host opted in) the installed-apps inventory:
+            // personal metadata, never a readonly freebie. The
+            // verb is `query`; a stale `search` entry here left
+            // it readable under the readonly grant.
+            | ("search", "query")
             | (
                 "eventviewer",
                 "load" | "query" | "export" | "describe" | "apply_view" | "list_views"
@@ -1327,8 +1332,64 @@ impl SearchApp {
             undoable_executions: Vec::new(),
         }
     }
-    /// No providers attached: query honestly returns nothing
-    /// until the host constructs the adapter with live providers.
+    /// Host-scoped live search (Leap 4): suite catalog,
+    /// settings, actions and calculator always; files **only**
+    /// from host-granted roots with `Deny` carve-outs excluded
+    /// and credential-named/symlink entries skipped by the
+    /// scan; OS installed-apps inventory only when the host
+    /// explicitly opted in (`allow_installed_apps`), since it
+    /// discloses the machine's software list; clipboard never
+    /// (no bus grant surface for it — honestly not wired).
+    /// With no granted roots the files provider is not wired
+    /// and query cannot see any file name: deny by default.
+    pub fn host_scoped(
+        read_roots: &[std::path::PathBuf],
+        deny_roots: &[std::path::PathBuf],
+        allow_installed_apps: bool,
+        now_unix: i64,
+    ) -> SearchApp {
+        use crabby_search::model::{Engine, Provider, SourceStatus};
+        use crabby_search::providers::{
+            ActionsProvider, AppsProvider, CalculatorProvider, ClipboardProvider, FilesProvider,
+            SettingsProvider,
+        };
+        let files: Box<dyn Provider> = if read_roots.is_empty() {
+            Box::new(FilesProvider {
+                entries: Vec::new(),
+                status: SourceStatus::NotWired,
+                root_label: "no host-granted file roots".into(),
+                now_unix,
+            })
+        } else {
+            Box::new(FilesProvider::scan_scoped(
+                read_roots, deny_roots, 3, 4000, now_unix,
+            ))
+        };
+        let mut providers: Vec<Box<dyn Provider>> = vec![Box::new(AppsProvider)];
+        if allow_installed_apps {
+            providers.push(Box::new(
+                crabby_search::installed_apps::InstalledAppsProvider::system(),
+            ));
+        }
+        providers.push(files);
+        providers.push(Box::new(SettingsProvider));
+        providers.push(Box::new(ActionsProvider));
+        providers.push(Box::new(CalculatorProvider));
+        providers.push(Box::new(ClipboardProvider::not_wired()));
+        SearchApp::new(crabby_search::agent::AgentApi::new(
+            Engine::new(providers),
+            crabby_search::agent::AgentPermissions {
+                can_query: true,
+                can_execute: true,
+                can_read_clipboard: false,
+                can_read_sensitive: false,
+                require_confirmation: true,
+            },
+        ))
+    }
+
+    /// No providers attached: query honestly returns nothing.
+    /// Kept for hermetic tests; hosts use `host_scoped`.
     /// Clipboard results stay withheld (separate permission).
     pub fn empty() -> SearchApp {
         SearchApp::new(crabby_search::agent::AgentApi::new(
@@ -1377,7 +1438,7 @@ impl SemanticApp for SearchApp {
         out.push(desc(
             "search",
             "providers",
-            "List search providers with honest source status (empty until the host attaches providers)",
+            "List search providers with honest source status (files scoped to host-granted roots; installed-apps inventory only on host opt-in; clipboard not wired)",
             false,
             false,
             schema(&[]),
@@ -4366,7 +4427,7 @@ impl SemanticApp for RecoveryApp {
 /// Live variant: settings load from and persist to the real
 /// shared settings file; everything else matches
 /// [`register_shell_suite`].
-pub fn register_shell_suite_live(registry: &mut Registry, actor: &str) {
+pub fn register_shell_suite_live(registry: &mut Registry, actor: &str, search: &SearchScope) {
     registry.register(Box::new(ShellApp::empty()));
     registry.register(Box::new(SettingsApp::live_persisting()));
     registry.register(Box::new(DevmgrApp::system(actor)));
@@ -4377,14 +4438,54 @@ pub fn register_shell_suite_live(registry: &mut Registry, actor: &str) {
     registry.register(Box::new(SecurityApp::live(actor)));
     registry.register(Box::new(RecoveryApp::live()));
     registry.register(Box::new(NotificationsApp::empty()));
-    registry.register(Box::new(SearchApp::empty()));
+    registry.register(Box::new(SearchApp::host_scoped(
+        &search.read_roots,
+        &search.deny_roots,
+        search.allow_installed_apps,
+        search.now_unix,
+    )));
     registry.register(Box::new(QuickSettingsApp::empty()));
     registry.register(Box::new(LauncherApp::suite()));
     registry.register(Box::new(WidgetsApp::empty()));
     registry.register(Box::new(WmApp::empty()));
 }
 
-pub fn register_shell_suite(registry: &mut Registry, actor: &str) {
+/// Host scope for the search adapter: file roots the host
+/// granted (read or read-write), `Deny` carve-outs inside
+/// them, and the installed-apps inventory opt-in. Derived
+/// from the host's file policy by the register callers; agent
+/// arguments can never widen it.
+#[derive(Clone, Debug, Default)]
+pub struct SearchScope {
+    pub read_roots: Vec<std::path::PathBuf>,
+    pub deny_roots: Vec<std::path::PathBuf>,
+    pub allow_installed_apps: bool,
+    pub now_unix: i64,
+}
+
+impl SearchScope {
+    pub fn from_policy(
+        policy: &crabby_core::AgentPolicy,
+        allow_installed_apps: bool,
+        now_unix: i64,
+    ) -> SearchScope {
+        let mut scope = SearchScope {
+            allow_installed_apps,
+            now_unix,
+            ..Default::default()
+        };
+        for root in &policy.roots {
+            if root.access == crabby_core::Access::Deny {
+                scope.deny_roots.push(root.path.clone());
+            } else {
+                scope.read_roots.push(root.path.clone());
+            }
+        }
+        scope
+    }
+}
+
+pub fn register_shell_suite(registry: &mut Registry, actor: &str, search: &SearchScope) {
     registry.register(Box::new(ShellApp::empty()));
     registry.register(Box::new(SettingsApp::live()));
     registry.register(Box::new(DevmgrApp::system(actor)));
@@ -4395,7 +4496,12 @@ pub fn register_shell_suite(registry: &mut Registry, actor: &str) {
     registry.register(Box::new(SecurityApp::live(actor)));
     registry.register(Box::new(RecoveryApp::live()));
     registry.register(Box::new(NotificationsApp::empty()));
-    registry.register(Box::new(SearchApp::empty()));
+    registry.register(Box::new(SearchApp::host_scoped(
+        &search.read_roots,
+        &search.deny_roots,
+        search.allow_installed_apps,
+        search.now_unix,
+    )));
     registry.register(Box::new(QuickSettingsApp::empty()));
     registry.register(Box::new(LauncherApp::suite()));
     registry.register(Box::new(WidgetsApp::empty()));
@@ -4460,6 +4566,9 @@ mod tests {
             "settings.list",
             "notifications.list",
             "wm.list_windows",
+            // File names/paths + installed-apps inventory are
+            // sensitive metadata, not readonly (Leap 4 fix).
+            "search.query",
         ] {
             let err = registry
                 .call(
@@ -4501,6 +4610,83 @@ mod tests {
             .audit_log()
             .iter()
             .any(|a| a.action_id == "widgets.add_widget"));
+    }
+
+    #[test]
+    fn search_host_scoped_to_granted_roots_only() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-agent-search-scope-test-{}",
+            std::process::id()
+        ));
+        let root = base.join("granted");
+        let vault = root.join("vault");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("quarterly-report.txt"), "x").unwrap();
+        std::fs::write(vault.join("vault-secret-plan.txt"), "x").unwrap();
+        std::fs::write(outside.join("outside-report.txt"), "x").unwrap();
+        std::fs::write(root.join("credentials.json"), "{}").unwrap();
+
+        let mut registry = Registry::new();
+        registry.register(Box::new(SearchApp::host_scoped(
+            std::slice::from_ref(&root),
+            std::slice::from_ref(&vault),
+            false,
+            1_797_372_330,
+        )));
+        registry.grant("search.query");
+        registry.grant("search.providers");
+        let query = |registry: &mut Registry, text: &str| {
+            registry
+                .call(
+                    "agent",
+                    "search.query",
+                    &Json::obj(vec![("text", Json::s(text)), ("limit", Json::Num(20.0))]),
+                    CallOptions::default(),
+                    1_797_372_330,
+                )
+                .unwrap()
+                .to_string_compact()
+        };
+        let hits = query(&mut registry, "report");
+        assert!(hits.contains("quarterly-report.txt"), "{hits}");
+        assert!(!hits.contains("outside-report.txt"), "{hits}");
+        let vault_hits = query(&mut registry, "vault-secret-plan");
+        assert!(
+            !vault_hits.contains("vault-secret-plan.txt"),
+            "{vault_hits}"
+        );
+        let cred_hits = query(&mut registry, "credentials");
+        assert!(!cred_hits.contains("credentials.json"), "{cred_hits}");
+        // Installed-apps inventory is opt-in: absent by default.
+        let providers = registry
+            .call(
+                "agent",
+                "search.providers",
+                &Json::obj(vec![]),
+                CallOptions::default(),
+                1_797_372_330,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(!providers.contains("Installed apps"), "{providers}");
+        assert!(providers.contains("Files"), "{providers}");
+
+        // No granted roots: no file names at all, catalog still answers.
+        let mut unscoped = Registry::new();
+        unscoped.register(Box::new(SearchApp::host_scoped(
+            &[],
+            &[],
+            false,
+            1_797_372_330,
+        )));
+        unscoped.grant("search.query");
+        let hits = query(&mut unscoped, "report");
+        assert!(!hits.contains("quarterly-report.txt"), "{hits}");
+        let hits = query(&mut unscoped, "terminal");
+        assert!(hits.contains("Crabby Terminal"), "{hits}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

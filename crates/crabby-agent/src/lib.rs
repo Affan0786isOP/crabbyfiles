@@ -82,6 +82,12 @@ pub struct HostOptions {
     pub allow_editor_save: bool,
     pub allow_viewer_exif: bool,
     pub allow_viewer_location: bool,
+    /// Host opt-in for the OS installed-apps inventory in
+    /// `search.query` (software-list disclosure). Default off;
+    /// search file results are scoped to the granted roots
+    /// either way, and `search.query` itself is a sensitive
+    /// verb that `readonly` does not grant.
+    pub allow_search_installed_apps: bool,
     /// Grant patterns: `readonly`, `files.*`, `files.list`, `*`.
     pub grants: Vec<String>,
     /// Deprecated for agent transports: caller-asserted
@@ -150,6 +156,7 @@ impl HostOptions {
                 "--allow-editor-save" => opts.allow_editor_save = true,
                 "--allow-viewer-exif" => opts.allow_viewer_exif = true,
                 "--allow-viewer-location" => opts.allow_viewer_location = true,
+                "--allow-search-installed-apps" => opts.allow_search_installed_apps = true,
                 "--trust-client-confirmation" => opts.trust_client_confirmation = true,
                 "--preapprove-confirmations" => opts.preapprove_confirmations = true,
                 "--confirmation-ttl" => {
@@ -283,6 +290,7 @@ impl HostOptions {
             // No host provider in this process: auth/login/
             // lock status stays honestly not_available.
             auth_status: None,
+            allow_search_installed_apps: self.allow_search_installed_apps,
             now_unix: now_unix(),
         };
         if self.live {
@@ -385,6 +393,7 @@ pub fn usage() -> &'static str {
      \x20 --allow-editor-save   editor save/save_as (host confirmation only)\n\
      \x20 --allow-viewer-exif   image EXIF reads (sensitive)\n\
      \x20 --allow-viewer-location  GPS field inside EXIF (needs --allow-viewer-exif)\n\
+     \x20 --allow-search-installed-apps  OS installed-apps inventory in search.query (sensitive)\n\
      \x20 --preapprove-confirmations  host approves every planned mutation (unattended; tokens stay single-use)\n\
      \x20 --confirmation-ttl SECS  confirmation token lifetime (default 120)\n\
      \x20 --trust-client-confirmation  deprecated: ignored by MCP/IPC host gate (in-process CLI only)\n\
