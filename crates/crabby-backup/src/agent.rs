@@ -29,6 +29,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::coverage::{plan_coverage, CoveragePlan, CoveragePoint, CoveragePolicy, LocationClass};
 use crate::diffplan::{
     diff_snapshots_detailed, dry_run_restore, RestoreDryRun, SnapshotDiffDetail,
 };
@@ -839,6 +840,69 @@ impl AgentApi {
         }
     }
 
+    /// Leap-13 restore-coverage plan: RPO age/headroom/deadline,
+    /// historical gap breaches, verified-age, location-class
+    /// redundancy and RTO estimate for one job. This facade
+    /// persists no verification history or location registry, so
+    /// points are honestly `verified: None` / location unknown
+    /// (never assumed verified or offsite) and no restore rate
+    /// is invented. Plan only; deletes/copies/verifies nothing.
+    /// Read-only; audited.
+    pub fn restore_coverage_plan(
+        &mut self,
+        job_id: &str,
+        policy_text: Option<&str>,
+        now: i64,
+    ) -> Result<CoveragePlan, String> {
+        self.read_gate("restore_coverage_plan", now)?;
+        let policy = match policy_text {
+            Some(text) => CoveragePolicy::from_text(text).map_err(|e| {
+                self.log(
+                    now,
+                    "restore_coverage_plan",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?,
+            None => CoveragePolicy::default(),
+        };
+        let job = self.job(job_id)?.clone();
+        let points: Vec<CoveragePoint> = list_snapshots(&job)
+            .iter()
+            .map(|s| CoveragePoint {
+                id: s.id.clone(),
+                created_unix: s.manifest.created_unix,
+                logical_bytes: s.manifest.total_bytes(),
+                verified: None,
+                location: LocationClass::Unknown,
+            })
+            .collect();
+        match plan_coverage(&points, &policy, now.max(0) as u64) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "restore_coverage_plan",
+                    format!("{job_id}: {}", plan.summary()),
+                    plan.verdict == crate::coverage::CoverageVerdict::Ready,
+                    "plan only; nothing deleted, copied or verified",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "restore_coverage_plan",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
     /// Build the cross-snapshot timeline for a job from its
     /// on-disk manifests (Leap-5: the Leap-4 timeline was
     /// library-only; these verbs are its agent surface).
@@ -1512,6 +1576,13 @@ impl AgentApi {
             mk(
                 "restore_point_prune_guard",
                 "Refuse pruning the last verified restore point / ancestors / newest / quarantined evidence; deletes nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "restore_coverage_plan",
+                "Restore coverage: RPO age/deadline, gap breaches, verified age, location redundancy, RTO estimate (plan only)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),

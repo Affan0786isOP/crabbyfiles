@@ -37,6 +37,7 @@
 //! Honest limits live in `GAPS.md` in this crate.
 
 pub mod agent;
+pub mod compare;
 pub mod export;
 pub mod history;
 pub mod i18n;
@@ -47,6 +48,10 @@ pub mod ui;
 pub mod writer;
 
 pub use agent::{Capability, OfficeAction, OfficeAgent, OfficeModels};
+pub use compare::{
+    compare_documents, plan_merge, ChangeKind, CompareReport, CompareRow, MergePlan, MergePolicy,
+    MergeRow, MergeRowKind, WordSpan, MAX_COMPARE_BLOCKS, MAX_COMPARE_CHARS,
+};
 pub use export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 pub use history::{
     decode_entries, encode_entries, plan_history, recovery_candidate, restore_point, DocKind,

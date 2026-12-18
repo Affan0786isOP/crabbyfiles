@@ -110,6 +110,12 @@ pub use entitlement::{
 };
 pub mod library;
 pub mod remote;
+pub mod rollout_plan;
+pub use rollout_plan::{
+    device_wave_decision, plan_channel_promotion, plan_rollout, DeviceWave, PromotionFacts,
+    PromotionGate, PromotionPlan, RolloutBlocker, RolloutDecision, RolloutPlan, RolloutSchedule,
+    RolloutWaveSpec, WaveOutcomes, MAX_ROLLOUT_WAVES,
+};
 pub mod schedule;
 pub use schedule::{
     backoff_secs, probe_host_conditions, probe_real_host_conditions, AutoUpdateMode,

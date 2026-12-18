@@ -186,6 +186,12 @@ pub use encryption::{
     is_encrypted_file, EncryptedHeader,
 };
 pub mod compare;
+pub mod coverage;
+pub use coverage::{
+    plan_coverage, project_coverage, CoverageFinding, CoverageGap, CoveragePlan, CoveragePoint,
+    CoveragePolicy, CoverageVerdict, FindingSeverity, LocationClass, MAX_COVERAGE_POINTS,
+    MAX_COVERAGE_POLICY_TEXT_BYTES, MAX_GAPS_LISTED,
+};
 pub mod diffplan;
 pub use diffplan::{
     diff_manifests_detailed, diff_snapshots_detailed, dry_run_restore, parse_conflict_policy,
