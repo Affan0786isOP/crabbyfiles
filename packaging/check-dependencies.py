@@ -102,7 +102,8 @@ def problems(root):
 
 def main(argv):
     root = Path(__file__).resolve().parent.parent
-    if argv[:1] == ["--root"] and len(argv) == 2:
+    if (argv[:1] == ["--root"] and len(argv) == 2
+            and not argv[1].startswith("-")):
         root = Path(argv[1])
     elif argv:
         print("usage: check-dependencies.py [--root DIR]", file=sys.stderr)

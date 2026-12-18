@@ -115,6 +115,8 @@ def check(root):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", type=pathlib.Path, default=ROOT)
+    if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
+        ap.error("--root given more than once")
     args = ap.parse_args()
     problems = check(args.root)
     for p in problems:

@@ -35,6 +35,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=str(
         pathlib.Path(__file__).resolve().parents[2]))
+    if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
+        ap.error("--root given more than once")
     root = pathlib.Path(ap.parse_args().root)
     errors = []
 
