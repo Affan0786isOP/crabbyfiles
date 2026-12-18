@@ -15,7 +15,9 @@ use crabby_compat::guest_agent::{
 use crabby_compat::guest_agent_client::{run_client, ClientSession};
 use crabby_compat::guest_transport::{serve_session, DEFAULT_MAX_MESSAGES};
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
-use crabby_compat::learning::classify_failure;
+use crabby_compat::learning::{
+    classify_failure, load_store_file, save_store_file, LearningConsent,
+};
 use crabby_compat::lifecycle::observed_state;
 use crabby_compat::looking_glass::{client_present_in, plan_looking_glass, LookingGlassRequest};
 use crabby_compat::media::inspect_iso;
@@ -60,7 +62,7 @@ fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<Option<Vec<u
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat classify <exit-code> <stderr text...>"
     );    ExitCode::from(2)}
 
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
@@ -433,6 +435,211 @@ fn guest_agent_serve(args: &[String]) -> ExitCode {
         let _ = (timeout_secs, max_messages);
         eprintln!("refused: guest-agent serve needs a Unix socket host");
         ExitCode::from(1)
+    }
+}
+
+/// Failure-learning store CLI. Recording is consent-gated by the
+/// store itself: with consent off (the default for a fresh or
+/// missing store) record-* writes nothing and exits 1 saying so,
+/// never claiming learning happened. Read-only subcommands never
+/// create the file.
+fn learn_cmd(args: &[String], roots: &ProbeRoots) -> ExitCode {
+    let Some(sub) = args.get(1).map(String::as_str) else {
+        return usage();
+    };
+    let Some(store_path) = args.get(2) else {
+        return usage();
+    };
+    let store_path = std::path::Path::new(store_path);
+    let (mut store, skipped, existed) = match load_store_file(store_path) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("learn: cannot load {}: {e}", store_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if skipped > 0 {
+        eprintln!("learn: skipped {skipped} corrupt store line(s)");
+    }
+    let save = |store: &crabby_compat::learning::FailureStore| -> ExitCode {
+        match save_store_file(store_path, store) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("learn: cannot save {}: {e}", store_path.display());
+                ExitCode::FAILURE
+            }
+        }
+    };
+    match sub {
+        "show" if args.len() == 3 => {
+            if !existed {
+                println!(
+                    "no store at {} yet (consent would be off)",
+                    store_path.display()
+                );
+                return ExitCode::SUCCESS;
+            }
+            println!("consent: {}", store.consent().label());
+            println!("failure records: {}", store.records().len());
+            println!("success entries: {}", store.success_entries());
+            for key in store.excluded_programs() {
+                println!("excluded: {key}");
+            }
+            ExitCode::SUCCESS
+        }
+        "consent" if args.len() == 4 => {
+            let consent = match args[3].as_str() {
+                "on" => LearningConsent::On,
+                "off" => LearningConsent::Off,
+                _ => return usage(),
+            };
+            store.set_consent(consent);
+            let code = save(&store);
+            if code == ExitCode::SUCCESS {
+                println!("consent: {}", consent.label());
+            }
+            code
+        }
+        "record-failure" if args.len() == 6 || args.len() == 8 => {
+            let program = std::path::Path::new(&args[3]);
+            let exit_code = if args[5] == "none" {
+                None
+            } else {
+                match args[5].parse::<i32>() {
+                    Ok(c) => Some(c),
+                    Err(_) => return usage(),
+                }
+            };
+            let stderr_tail = if args.len() == 8 {
+                if args[6] != "--stderr-file" {
+                    return usage();
+                }
+                match read_capped(std::path::Path::new(&args[7]), 64 * 1024) {
+                    Ok(Some(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Ok(None) => {
+                        eprintln!("learn: stderr file exceeds 64 KiB cap");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("learn: cannot read stderr file: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                String::new()
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            match store.record_failure(program, &args[4], exit_code, &stderr_tail, now) {
+                Some(kind) => {
+                    let code = save(&store);
+                    if code == ExitCode::SUCCESS {
+                        println!("recorded failure: {}", kind.label());
+                    }
+                    code
+                }
+                None => {
+                    eprintln!(
+                        "not recorded: consent is {} or the program is excluded; nothing written",
+                        store.consent().label()
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "record-success" if args.len() == 5 => {
+            let program = std::path::Path::new(&args[3]);
+            if store.record_success(program, &args[4]) {
+                let code = save(&store);
+                if code == ExitCode::SUCCESS {
+                    println!("recorded success");
+                }
+                code
+            } else {
+                eprintln!(
+                    "not recorded: consent is {} or the program is excluded; nothing written",
+                    store.consent().label()
+                );
+                ExitCode::FAILURE
+            }
+        }
+        "recommend" if args.len() == 4 => {
+            let program = std::path::Path::new(&args[3]);
+            let installs = detect_runtimes(roots);
+            let rec = store.recommend(program, &installs);
+            match &rec.runtime_id {
+                Some(id) => println!("recommended runtime: {id}"),
+                None => println!("no runtime recommended"),
+            }
+            for reason in &rec.reasons {
+                println!("  {reason}");
+            }
+            for suggestion in &rec.suggestions {
+                println!(
+                    "  suggestion{}: {}",
+                    if suggestion.vm_fallback {
+                        " (VM fallback)"
+                    } else {
+                        ""
+                    },
+                    suggestion.text
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        "forget" if args.len() == 4 => {
+            let (failures, successes) = if args[3] == "--all" {
+                store.forget_all()
+            } else {
+                store.forget_program(std::path::Path::new(&args[3]))
+            };
+            let code = save(&store);
+            if code == ExitCode::SUCCESS {
+                println!("forgot {failures} failure record(s), {successes} success entry(ies)");
+            }
+            code
+        }
+        "exclude" | "include" if args.len() == 4 => {
+            let program = std::path::Path::new(&args[3]);
+            let changed = if sub == "exclude" {
+                store.exclude_program(program)
+            } else {
+                store.include_program(program)
+            };
+            if !changed {
+                println!(
+                    "no change (already {})",
+                    if sub == "exclude" {
+                        "excluded"
+                    } else {
+                        "included"
+                    }
+                );
+                return ExitCode::SUCCESS;
+            }
+            save(&store)
+        }
+        "prune" if args.len() == 5 && args[3] == "--older-than-days" => {
+            let Ok(days) = args[4].parse::<i64>() else {
+                return usage();
+            };
+            if days < 0 {
+                return usage();
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let removed = store.prune_older_than(now - days * 86_400);
+            let code = save(&store);
+            if code == ExitCode::SUCCESS {
+                println!("pruned {removed} failure record(s) older than {days} day(s)");
+            }
+            code
+        }
+        _ => usage(),
     }
 }
 
@@ -814,6 +1021,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("learn") => learn_cmd(&args, &roots),
         Some("classify") => {
             let code: Option<i32> = args.get(1).and_then(|s| s.parse().ok());
             let text = args[2.min(args.len())..].join(" ");
