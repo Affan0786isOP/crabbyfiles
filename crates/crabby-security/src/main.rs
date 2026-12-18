@@ -1981,7 +1981,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     for (i, line) in text
         .wrap(
-            "Live code from the published RFC 6238 test secret (demo only, not your account). Real accounts enroll by otpauth link or base32 secret, stored inside the encrypted vault. SHA-256/SHA-512 supported; SHA-1 not yet wired.",
+            "Live code from the published RFC 6238 test secret (demo only, not your account). Real accounts enroll by otpauth link or base32 secret, stored inside the encrypted vault. SHA-1, SHA-256 and SHA-512 supported.",
             12.5,
             card.width() - 48.0,
             4,
@@ -2234,11 +2234,16 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             } else if sl.quarantine_btn.contains(pt) {
                 if let Some(r) = &app.last_scan {
                     let path = r.hash.path.clone();
-                    let dir = app
-                        .state_dir
-                        .as_deref()
-                        .map(PersistedState::quarantine_dir)
-                        .unwrap_or_else(|| std::env::temp_dir().join("crabby-quarantine"));
+                    // No shared-temp fallback: quarantine bytes
+                    // only ever live in private state.
+                    let Some(dir) = app.state_dir.as_deref().map(PersistedState::quarantine_dir)
+                    else {
+                        app.dialog = Some(Dialog::Info {
+                            title: "Quarantine unavailable".into(),
+                            body: "No private state directory is available, so quarantined files have nowhere safe to be held. Crabby will not use a shared temporary directory for malware bytes.".into(),
+                        });
+                        return;
+                    };
                     match app.quarantine.quarantine_file(
                         &path,
                         &dir,
@@ -2287,6 +2292,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 let opts = vault::GeneratorOptions::default();
                 match vault::generate_password(&opts, &mut vault::OsRandom) {
                     Ok(password) => {
+                        if let Some(old) = &mut app.generated_password {
+                            wipe_secret(old);
+                        }
                         app.generated_password = Some(password);
                         app.status =
                             "Generated locally from the OS random source. Not stored anywhere."
@@ -2367,8 +2375,27 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
-    std::fs::write(path, png).expect("write screenshot png");
+    // Never panic on a render path; never follow a symlink.
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        eprintln!("refusing to write render through a symlink");
+        std::process::exit(1);
+    }
+    if let Err(e) = std::fs::write(path, png) {
+        eprintln!("write screenshot png: {e}");
+        std::process::exit(1);
+    }
     println!("rendered {path} ({w}x{h})");
+}
+
+fn wipe_secret(s: &mut String) {
+    let cap = s.capacity();
+    unsafe {
+        std::ptr::write_bytes(s.as_mut_ptr(), 0, cap);
+    }
+    s.clear();
 }
 
 fn main() {

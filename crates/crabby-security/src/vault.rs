@@ -229,6 +229,29 @@ fn wipe_string(s: &mut String) {
     // is cleared immediately after and never read as UTF-8 again.
     unsafe { wipe(s.as_bytes_mut()) };
     s.clear();
+    // Spare capacity holds bytes from before a shrink/edit.
+    let mut v = std::mem::take(s).into_bytes();
+    for slot in v.spare_capacity_mut() {
+        // SAFETY: valid, uniquely borrowed memory.
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+}
+
+pub const MAX_MASTER_PASSWORD_LEN: usize = 4096;
+pub const MIN_MASTER_PASSWORD_LEN: usize = 8;
+
+fn validate_master_password(password: &[u8]) -> VaultResult<()> {
+    if password.len() < MIN_MASTER_PASSWORD_LEN {
+        return Err(VaultError::Validation(format!(
+            "master password must be at least {MIN_MASTER_PASSWORD_LEN} bytes"
+        )));
+    }
+    if password.len() > MAX_MASTER_PASSWORD_LEN {
+        return Err(VaultError::Validation(
+            "master password is oversized".into(),
+        ));
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------ PBKDF2
@@ -242,7 +265,10 @@ pub fn pbkdf2_hmac_sha256(
     iterations: u32,
     out_len: usize,
 ) -> Vec<u8> {
-    assert!(iterations >= 1, "PBKDF2 iterations must be >= 1");
+    // Bounded, panic-free even for hostile direct callers: the
+    // header parser enforces tighter limits before derivation.
+    let iterations = iterations.clamp(1, MAX_ITERATIONS);
+    let out_len = out_len.min(1024);
     let mut out = Vec::with_capacity(out_len);
     let mut block_index: u32 = 1;
     while out.len() < out_len {
@@ -261,7 +287,7 @@ pub fn pbkdf2_hmac_sha256(
         out.extend_from_slice(&t[..take]);
         wipe(&mut u);
         wipe(&mut t);
-        block_index += 1;
+        block_index = block_index.saturating_add(1);
     }
     out
 }
@@ -293,6 +319,15 @@ pub fn argon2id_derive(
     out: &mut [u8],
 ) -> VaultResult<()> {
     params.validate()?;
+    if password.len() > MAX_MASTER_PASSWORD_LEN
+        || !(8..=64).contains(&salt.len())
+        || out.is_empty()
+        || out.len() > 1024
+    {
+        return Err(VaultError::Validation(
+            "Argon2id password/salt/output length out of range".into(),
+        ));
+    }
     let argon_params = argon2::Params::new(
         params.m_cost_kib,
         params.t_cost,
@@ -307,6 +342,19 @@ pub fn argon2id_derive(
     )
     .hash_password_into(password, salt, out)
     .map_err(|e| VaultError::Malformed(format!("Argon2id derivation failed: {e}")))
+}
+
+/// Fill from the RNG, refusing an all-zero result (a broken or
+/// stubbed random source must not silently produce a predictable
+/// salt/nonce).
+fn fill_nonzero(rng: &mut dyn RandomSource, buf: &mut [u8]) -> VaultResult<()> {
+    for _ in 0..4 {
+        rng.fill(buf)?;
+        if buf.iter().any(|b| *b != 0) {
+            return Ok(());
+        }
+    }
+    Err(VaultError::NoRandomness)
 }
 
 fn derive_key(password: &[u8], salt: &[u8], kdf: KdfParams) -> VaultResult<[u8; KEY_LEN]> {
@@ -414,6 +462,55 @@ impl VaultEntry {
                     "{name} must not contain NUL"
                 )));
             }
+        }
+        for (name, value) in [
+            ("title", &self.title),
+            ("username", &self.username),
+            ("url", &self.url),
+        ] {
+            if value.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{feff}')
+            }) {
+                return Err(VaultError::Validation(format!(
+                    "{name} contains control/format characters"
+                )));
+            }
+        }
+        // Only web URLs belong on a login entry: javascript:/data:/
+        // file: URLs are an autofill/phishing primitive when a
+        // future UI makes them clickable.
+        if !self.url.is_empty() {
+            let lower = self.url.to_ascii_lowercase();
+            if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+                return Err(VaultError::Validation(
+                    "url must start with https:// or http://".into(),
+                ));
+            }
+            if self.url.contains(char::is_whitespace) {
+                return Err(VaultError::Validation(
+                    "url must not contain whitespace".into(),
+                ));
+            }
+        }
+        if let Some(totp) = &self.totp_secret_base32 {
+            if totp.len() > 512
+                || crate::totp::base32_decode(totp)
+                    .map(|s| s.len() < 10)
+                    .unwrap_or(true)
+            {
+                return Err(VaultError::Validation(
+                    "TOTP secret is not valid base32 of at least 80 bits".into(),
+                ));
+            }
+        }
+        if self.modified_unix != 0
+            && self.created_unix != 0
+            && self.modified_unix < self.created_unix
+        {
+            return Err(VaultError::Validation(
+                "modified time precedes created time".into(),
+            ));
         }
         if self.kind == EntryKind::PasskeyReference && !self.secret.is_empty() {
             return Err(VaultError::Validation(
@@ -679,11 +776,25 @@ fn deserialize_entries(bytes: &[u8]) -> VaultResult<(Vec<VaultEntry>, u64)> {
             "entry count {count} exceeds cap"
         )));
     }
-    let mut entries = Vec::with_capacity(count);
+    let mut entries = Vec::with_capacity(count.min(1024));
+    let mut seen_ids = std::collections::HashSet::new();
     for _ in 0..count {
         let id = r.u64()?;
+        if id == 0 || id == u64::MAX || !seen_ids.insert(id) {
+            return Err(VaultError::Malformed(
+                "vault payload has a zero/duplicate entry id".into(),
+            ));
+        }
         let kind = EntryKind::from_byte(r.u8()?)?;
-        let favorite = r.u8()? != 0;
+        let favorite = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(VaultError::Malformed(
+                    "vault payload favorite flag is not 0/1".into(),
+                ))
+            }
+        };
         let created_unix = r.u64()?;
         let modified_unix = r.u64()?;
         let title = r.string()?;
@@ -724,6 +835,14 @@ fn deserialize_entries(bytes: &[u8]) -> VaultResult<(Vec<VaultEntry>, u64)> {
             "trailing bytes in vault payload".into(),
         ));
     }
+    // next_id must stay ahead of every live id, or the next add()
+    // would mint a duplicate and update/remove would hit the
+    // wrong entry.
+    if entries.iter().any(|e| e.id >= next_id) || next_id == u64::MAX {
+        return Err(VaultError::Malformed(
+            "vault payload next_id does not exceed entry ids".into(),
+        ));
+    }
     Ok((entries, next_id))
 }
 
@@ -740,6 +859,7 @@ pub struct UnlockedVault {
     kdf: KdfParams,
     last_activity_unix: u64,
     pub auto_lock_secs: u64,
+    last_nonce: Option<[u8; NONCE_LEN]>,
 }
 
 impl std::fmt::Debug for UnlockedVault {
@@ -807,13 +927,9 @@ impl UnlockedVault {
         rng: &mut dyn RandomSource,
         now_unix: u64,
     ) -> VaultResult<Self> {
-        if password.is_empty() {
-            return Err(VaultError::Validation(
-                "master password must not be empty".into(),
-            ));
-        }
+        validate_master_password(password)?;
         let mut salt = [0u8; SALT_LEN];
-        rng.fill(&mut salt)?;
+        fill_nonzero(rng, &mut salt)?;
         Ok(Self {
             entries: Vec::new(),
             next_id: 1,
@@ -822,6 +938,7 @@ impl UnlockedVault {
             kdf,
             last_activity_unix: now_unix,
             auto_lock_secs: DEFAULT_AUTO_LOCK_SECS,
+            last_nonce: None,
         })
     }
 
@@ -829,6 +946,9 @@ impl UnlockedVault {
     /// is reported as [`VaultError::WrongPasswordOrCorrupt`] —
     /// never as a definite "wrong password".
     pub fn unlock(bytes: &[u8], password: &[u8], now_unix: u64) -> VaultResult<Self> {
+        if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_LEN {
+            return Err(VaultError::WrongPasswordOrCorrupt);
+        }
         let header = parse_header(bytes)?;
         let mut key = derive_key(password, &header.salt, header.kdf_params())?;
         let aad = &bytes[..header.header_len];
@@ -855,14 +975,28 @@ impl UnlockedVault {
             kdf: header.kdf_params(),
             last_activity_unix: now_unix,
             auto_lock_secs: DEFAULT_AUTO_LOCK_SECS,
+            last_nonce: None,
         })
     }
 
     /// Seal to bytes with a fresh nonce. The header (including KDF
     /// parameters) is authenticated as AEAD additional data.
-    pub fn seal(&self, rng: &mut dyn RandomSource) -> VaultResult<Vec<u8>> {
+    pub fn seal(&mut self, rng: &mut dyn RandomSource) -> VaultResult<Vec<u8>> {
         let mut nonce = [0u8; NONCE_LEN];
-        rng.fill(&mut nonce)?;
+        // AEAD nonce reuse under one key is catastrophic: refuse
+        // a repeated nonce from a broken RNG instead of sealing.
+        let mut attempts = 0;
+        loop {
+            fill_nonzero(rng, &mut nonce)?;
+            if self.last_nonce != Some(nonce) {
+                break;
+            }
+            attempts += 1;
+            if attempts >= 4 {
+                return Err(VaultError::NoRandomness);
+            }
+        }
+        self.last_nonce = Some(nonce);
         let (format_version, iterations, m_cost_kib, p_cost, header_len) = match self.kdf {
             KdfParams::Pbkdf2 { iterations } => {
                 (VAULT_FORMAT_VERSION_PBKDF2, iterations, 0, 0, HEADER_LEN_V1)
@@ -888,6 +1022,12 @@ impl UnlockedVault {
         };
         let header_bytes = header.to_bytes();
         let mut plaintext = serialize_entries(&self.entries, self.next_id);
+        if plaintext.len() + header_bytes.len() + 16 > MAX_VAULT_FILE_LEN {
+            wipe(&mut plaintext);
+            return Err(VaultError::Validation(
+                "vault contents exceed the maximum sealed file size".into(),
+            ));
+        }
         let ciphertext = chacha20_poly1305_encrypt(&self.key, &nonce, &plaintext, &header_bytes);
         wipe(&mut plaintext);
         let mut out = header_bytes;
@@ -905,11 +1045,7 @@ impl UnlockedVault {
         rng: &mut dyn RandomSource,
         now_unix: u64,
     ) -> VaultResult<()> {
-        if new_password.is_empty() {
-            return Err(VaultError::Validation(
-                "master password must not be empty".into(),
-            ));
-        }
+        validate_master_password(new_password)?;
         let params = match self.kdf {
             KdfParams::Argon2id(p) => p.raised_to_default(),
             KdfParams::Pbkdf2 { .. } => Argon2Params::DEFAULT,
@@ -956,7 +1092,10 @@ impl UnlockedVault {
         now_unix: u64,
     ) -> VaultResult<()> {
         let mut salt = [0u8; SALT_LEN];
-        rng.fill(&mut salt)?;
+        fill_nonzero(rng, &mut salt)?;
+        if salt == self.salt {
+            return Err(VaultError::NoRandomness);
+        }
         let new_key = derive_key(password, &salt, kdf)?;
         wipe(&mut self.key);
         self.key = new_key;
@@ -984,7 +1123,12 @@ impl UnlockedVault {
 
     // ---- auto-lock ----
     pub fn touch(&mut self, now_unix: u64) {
-        self.last_activity_unix = now_unix;
+        // Monotonic: a future-dated touch would disable auto-lock
+        // until that date; a past touch must not shorten it either
+        // beyond what inactivity already implies. Only forward.
+        if now_unix > self.last_activity_unix {
+            self.last_activity_unix = now_unix;
+        }
     }
     /// Idle seconds remaining before auto-lock; `None` when
     /// auto-lock is disabled (0). Callers poll this and drop the
@@ -1021,6 +1165,11 @@ impl UnlockedVault {
         entry.validate()?;
         if self.entries.len() >= MAX_ENTRIES {
             return Err(VaultError::Validation("vault entry cap reached".into()));
+        }
+        if self.next_id == u64::MAX {
+            return Err(VaultError::Validation(
+                "vault entry id space exhausted".into(),
+            ));
         }
         entry.id = self.next_id;
         self.next_id += 1;
@@ -1061,6 +1210,9 @@ impl UnlockedVault {
     /// Case-insensitive substring search over title/username/url.
     /// Secrets are never searched (and never leave via search).
     pub fn search(&self, query: &str) -> Vec<&VaultEntry> {
+        if query.len() > 1024 {
+            return Vec::new();
+        }
         let q = query.to_lowercase();
         self.entries
             .iter()
@@ -1076,26 +1228,39 @@ impl UnlockedVault {
     /// single biggest real-world vault risk). Returns ids grouped
     /// by shared secret; empty secrets are ignored.
     pub fn reused_secret_groups(&self) -> Vec<Vec<u64>> {
+        // Group by SHA-256 of the secret (O(n log n)); the old
+        // pairwise ct_eq scan was quadratic and turned health()
+        // into a denial of service on a large vault. Digests are
+        // wiped before returning.
+        let mut keyed: Vec<([u8; 32], u64)> = self
+            .entries
+            .iter()
+            .filter(|e| !e.secret.is_empty())
+            .map(|e| (foundation::crypto::sha256(e.secret.as_bytes()), e.id))
+            .collect();
+        keyed.sort();
         let mut groups: Vec<Vec<u64>> = Vec::new();
-        for entry in &self.entries {
-            if entry.secret.is_empty() {
-                continue;
-            }
-            let mut placed = false;
-            for group in &mut groups {
-                if let Some(first) = self.get(group[0]) {
-                    if ct_eq(first.secret.as_bytes(), entry.secret.as_bytes()) {
-                        group.push(entry.id);
-                        placed = true;
-                        break;
-                    }
+        let mut run: Vec<u64> = Vec::new();
+        let mut run_key: Option<[u8; 32]> = None;
+        for (key, id) in keyed.iter() {
+            if run_key == Some(*key) {
+                run.push(*id);
+            } else {
+                if run.len() > 1 {
+                    groups.push(std::mem::take(&mut run));
+                } else {
+                    run.clear();
                 }
-            }
-            if !placed {
-                groups.push(vec![entry.id]);
+                run_key = Some(*key);
+                run.push(*id);
             }
         }
-        groups.retain(|g| g.len() > 1);
+        if run.len() > 1 {
+            groups.push(run);
+        }
+        for (key, _) in keyed.iter_mut() {
+            wipe(key);
+        }
         groups
     }
     /// Health summary for the UI: counts only, no secrets.
@@ -1158,28 +1323,14 @@ pub fn save_sealed(path: &Path, sealed: &[u8]) -> VaultResult<()> {
 }
 
 pub fn load_sealed(path: &Path) -> VaultResult<Vec<u8>> {
-    use std::io::Read;
-    let meta = std::fs::metadata(path)
-        .map_err(|e| VaultError::Io(format!("stat {}: {e}", path.display())))?;
-    if meta.len() as usize > MAX_VAULT_FILE_LEN {
-        return Err(VaultError::Malformed(format!(
-            "vault file exceeds {MAX_VAULT_FILE_LEN} bytes"
-        )));
+    // Same bounded, regular-file-only, no-symlink read as durable
+    // state: a planted symlink/FIFO at the vault path must not be
+    // followed or hang the unlock path.
+    match crate::read_bounded(path, MAX_VAULT_FILE_LEN as u64) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err(VaultError::Io("vault file does not exist".into())),
+        Err(e) => Err(VaultError::Io(e)),
     }
-    // Bounded read: memory stays capped even if the file grows
-    // between the stat and the read.
-    let file = std::fs::File::open(path)
-        .map_err(|e| VaultError::Io(format!("open {}: {e}", path.display())))?;
-    let mut buf = Vec::new();
-    file.take(MAX_VAULT_FILE_LEN as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| VaultError::Io(format!("read {}: {e}", path.display())))?;
-    if buf.len() > MAX_VAULT_FILE_LEN {
-        return Err(VaultError::Malformed(format!(
-            "vault file exceeds {MAX_VAULT_FILE_LEN} bytes"
-        )));
-    }
-    Ok(buf)
 }
 
 // ------------------------------------------------------------ generator + strength
@@ -1238,15 +1389,20 @@ fn classes(opts: &GeneratorOptions) -> Vec<Vec<u8>> {
 
 /// Uniform index in `0..n` via rejection sampling (no modulo bias).
 fn uniform_below(rng: &mut dyn RandomSource, n: usize) -> VaultResult<usize> {
-    debug_assert!(n >= 1 && n <= 256);
+    if n == 0 || n > 256 {
+        return Err(VaultError::Validation("generator alphabet size".into()));
+    }
     let limit = 256 - (256 % n);
-    loop {
+    // A broken RNG that always lands in the rejection zone must
+    // error, not spin forever.
+    for _ in 0..1024 {
         let mut byte = [0u8; 1];
         rng.fill(&mut byte)?;
         if (byte[0] as usize) < limit {
             return Ok(byte[0] as usize % n);
         }
     }
+    Err(VaultError::NoRandomness)
 }
 
 /// Generate a password from the OS RNG (or injected source).
@@ -1289,7 +1445,7 @@ pub fn generate_password(
 /// the per-class guarantee; labeled approximate wherever shown.
 pub fn generator_entropy_bits(opts: &GeneratorOptions) -> f64 {
     let alphabet_len: usize = classes(opts).iter().map(|c| c.len()).sum();
-    if alphabet_len <= 1 {
+    if alphabet_len <= 1 || opts.length > 256 {
         return 0.0;
     }
     opts.length as f64 * (alphabet_len as f64).log2()
@@ -1333,11 +1489,33 @@ const COMMON_PASSWORDS: &[&str] = &[
 /// certify: the label says "estimate" wherever the UI shows it.
 pub fn estimate_strength(password: &str) -> StrengthEstimate {
     let mut suggestions = Vec::new();
-    let lower = password.to_lowercase();
+    if password.len() > 4096 {
+        return StrengthEstimate {
+            score: 0,
+            label: "Very weak (oversized input)",
+            suggestions: vec!["Use a passphrase of at most a few hundred characters."],
+        };
+    }
+    let mut lower = password.to_lowercase();
+    // Leet-normalized copy for common-password matching
+    // (p@ssw0rd is still "password").
+    let leet: String = lower
+        .chars()
+        .map(|c| match c {
+            '@' | '4' => 'a',
+            '0' => 'o',
+            '1' | '!' => 'i',
+            '3' => 'e',
+            '5' | '$' => 's',
+            '7' => 't',
+            c => c,
+        })
+        .collect();
     if COMMON_PASSWORDS
         .iter()
-        .any(|c| lower == *c || lower.starts_with(c))
+        .any(|c| lower == *c || lower.starts_with(c) || leet == *c || leet.starts_with(c))
     {
+        wipe_string(&mut lower);
         return StrengthEstimate {
             score: 0,
             label: "Very weak (common password)",
@@ -1371,11 +1549,22 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     }
     // Repetition / sequence penalties.
     let chars: Vec<char> = password.chars().collect();
+    wipe_string(&mut lower);
     let repeated = chars.windows(3).any(|w| w[0] == w[1] && w[1] == w[2]);
     let sequential = chars.windows(4).any(|w| {
         let v: Vec<i32> = w.iter().map(|c| *c as i32).collect();
-        v[1] == v[0] + 1 && v[2] == v[1] + 1 && v[3] == v[2] + 1
+        (v[1] == v[0] + 1 && v[2] == v[1] + 1 && v[3] == v[2] + 1)
+            || (v[1] == v[0] - 1 && v[2] == v[1] - 1 && v[3] == v[2] - 1)
     });
+    // A long string of one repeated character is not "fair".
+    let unique: std::collections::HashSet<char> = chars.iter().copied().collect();
+    if len >= 8 && unique.len() <= 2 {
+        return StrengthEstimate {
+            score: 0,
+            label: "Very weak (repeated characters)",
+            suggestions: vec!["Use varied characters or a longer passphrase."],
+        };
+    }
     if repeated || sequential {
         points -= 1;
         suggestions.push("Avoid repeated or sequential characters (aaa, abcd).");
@@ -1413,26 +1602,57 @@ pub struct CsvImportReport {
 /// escapes. Deliberately small: import is a migration path, not a
 /// spreadsheet engine. Multi-line quoted fields are not supported
 /// and such rows are skipped by the caller.
-fn split_csv_line(line: &str) -> Vec<String> {
+fn split_csv_line(line: &str) -> Option<Vec<String>> {
+    // Strict RFC 4180 field shape: a quote may only open at the
+    // start of a field and close immediately before a comma or
+    // end of line. Unterminated/misplaced quotes are a malformed
+    // row, not something to guess at with passwords inside.
     let mut fields = Vec::new();
     let mut cur = String::new();
     let mut chars = line.chars().peekable();
     let mut in_quotes = false;
+    let mut field_started = false;
+    let mut quoted_closed = false;
     while let Some(c) = chars.next() {
         match c {
             '"' if in_quotes && chars.peek() == Some(&'"') => {
                 cur.push('"');
                 chars.next();
             }
-            '"' => in_quotes = !in_quotes,
+            '"' if in_quotes => {
+                in_quotes = false;
+                quoted_closed = true;
+            }
+            '"' if !field_started && cur.is_empty() => {
+                in_quotes = true;
+                field_started = true;
+            }
+            '"' => return None,
             ',' if !in_quotes => {
                 fields.push(std::mem::take(&mut cur));
+                field_started = false;
+                quoted_closed = false;
+                if fields.len() > 64 {
+                    return None;
+                }
             }
-            _ => cur.push(c),
+            _ => {
+                if quoted_closed {
+                    return None;
+                }
+                field_started = true;
+                cur.push(c);
+            }
+        }
+        if cur.len() > MAX_FIELD_LEN {
+            return None;
         }
     }
+    if in_quotes {
+        return None;
+    }
     fields.push(cur);
-    fields
+    Some(fields)
 }
 
 /// Import the common browser/password-manager CSV shape. Header
@@ -1441,14 +1661,29 @@ fn split_csv_line(line: &str) -> Vec<String> {
 /// Rows without a title or password are skipped and counted.
 /// There is intentionally no matching plaintext export.
 pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
+    if text.len() > MAX_VAULT_FILE_LEN {
+        return Err(VaultError::Validation("CSV import is oversized".into()));
+    }
+    // Excel/browser exports often carry a UTF-8 BOM.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header = lines
         .next()
         .ok_or_else(|| VaultError::Validation("CSV is empty".into()))?;
     let columns: Vec<String> = split_csv_line(header)
+        .ok_or_else(|| VaultError::Validation("CSV header is malformed".into()))?
         .iter()
         .map(|c| c.trim().to_lowercase())
         .collect();
+    // Duplicate columns make field selection ambiguous (which
+    // "password" column wins?) — refuse the file.
+    for (i, c) in columns.iter().enumerate() {
+        if !c.is_empty() && columns[..i].contains(c) {
+            return Err(VaultError::Validation(
+                "CSV header has duplicate columns".into(),
+            ));
+        }
+    }
     let find = |names: &[&str]| columns.iter().position(|c| names.contains(&c.as_str()));
     let title_col = find(&["name", "title", "account"])
         .ok_or_else(|| VaultError::Validation("CSV has no name/title column".into()))?;
@@ -1464,9 +1699,20 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
     };
     let mut report = CsvImportReport::default();
     for line in lines {
-        let fields = split_csv_line(line);
+        if report.entries.len() + report.skipped_rows >= MAX_ENTRIES {
+            return Err(VaultError::Validation(
+                "CSV import exceeds the vault entry cap".into(),
+            ));
+        }
+        let Some(fields) = split_csv_line(line) else {
+            report.skipped_rows += 1;
+            continue;
+        };
         let title = get(&fields, Some(title_col));
-        let secret = get(&fields, Some(password_col));
+        // Passwords are never trimmed: leading/trailing spaces
+        // can be part of the secret, and silently altering it
+        // locks the user out of the imported account.
+        let secret = fields.get(password_col).cloned().unwrap_or_default();
         if title.is_empty() || secret.is_empty() {
             report.skipped_rows += 1;
             continue;
@@ -1551,7 +1797,7 @@ mod tests {
 
     #[test]
     fn seal_unlock_round_trip_and_no_plaintext_leak() {
-        let vault = sample_vault();
+        let mut vault = sample_vault();
         let mut rng = SeqRandom(99);
         let sealed = vault.seal(&mut rng).unwrap();
         // Secrets, usernames and titles must not appear in the file.
@@ -1581,7 +1827,7 @@ mod tests {
 
     #[test]
     fn wrong_password_and_tampering_fail_identically() {
-        let vault = sample_vault();
+        let mut vault = sample_vault();
         let mut rng = SeqRandom(3);
         let sealed = vault.seal(&mut rng).unwrap();
         assert_eq!(
@@ -1766,7 +2012,7 @@ mod tests {
 
     #[test]
     fn pbkdf2_vault_migrates_to_argon2id_on_unlock() {
-        let vault = sample_vault(); // legacy PBKDF2
+        let mut vault = sample_vault(); // legacy PBKDF2
         let mut rng = SeqRandom(9);
         let sealed = vault.seal(&mut rng).unwrap();
         assert_eq!(
@@ -1904,8 +2150,60 @@ mod tests {
     }
 
     #[test]
+    fn hostile_vault_inputs_fail_closed() {
+        // Short master passwords refused at create/change.
+        let mut rng = SeqRandom(11);
+        assert!(UnlockedVault::create(b"short", &mut rng, 0).is_err());
+        assert!(UnlockedVault::create(&vec![b'x'; 5000], &mut rng, 0).is_err());
+        // Entry validation: dangerous URL schemes, bad TOTP.
+        let mut vault = sample_vault();
+        for url in [
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "file:///etc/passwd",
+        ] {
+            let mut e = VaultEntry::new_login("T", "u", "secret123", 100);
+            e.url = url.into();
+            assert!(vault.add(e, 100).is_err(), "{url}");
+        }
+        let mut e = VaultEntry::new_login("T", "u", "secret123", 100);
+        e.totp_secret_base32 = Some("not!base32".into());
+        assert!(vault.add(e, 100).is_err());
+        // Repeated-character and leet-common passwords score 0.
+        assert_eq!(estimate_strength("aaaaaaaaaaaaaaaaaaaa").score, 0);
+        assert_eq!(estimate_strength("P@ssw0rd123").score, 0);
+        assert_eq!(estimate_strength("zyxwvutsrqponmlk").score <= 2, true);
+        // CSV: password whitespace preserved, BOM handled,
+        // duplicate header refused, malformed quote skipped.
+        let csv = "\u{feff}name,username,password,url\nBank,u,\"  spaced pw  \",https://example.com\nBad,u,\"unterminated,https://x.example\n";
+        let report = import_csv(csv, 100).unwrap();
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].secret, "  spaced pw  ");
+        assert_eq!(report.skipped_rows, 1);
+        assert!(import_csv("name,password,password\nA,x,y\n", 0).is_err());
+        // Mutation/truncation of a sealed vault never panics and
+        // never unlocks.
+        let mut rng = SeqRandom(21);
+        let sealed = vault.seal(&mut rng).unwrap();
+        for cut in 0..sealed.len() {
+            assert!(UnlockedVault::unlock(&sealed[..cut], b"correct horse battery", 0).is_err());
+        }
+        for i in (0..sealed.len()).step_by(7) {
+            let mut mutated = sealed.clone();
+            mutated[i] ^= 0xff;
+            assert!(
+                UnlockedVault::unlock(&mutated, b"correct horse battery", 0).is_err(),
+                "byte {i}"
+            );
+        }
+        // PBKDF2 direct call with hostile params does not panic.
+        assert_eq!(pbkdf2_hmac_sha256(b"pw", b"salt", 0, 32).len(), 32);
+        assert_eq!(pbkdf2_hmac_sha256(b"pw", b"salt", 2, 10_000).len(), 1024);
+    }
+
+    #[test]
     fn save_and_load_sealed_file() {
-        let vault = sample_vault();
+        let mut vault = sample_vault();
         let mut rng = SeqRandom(5);
         let sealed = vault.seal(&mut rng).unwrap();
         let dir = std::env::temp_dir().join(format!("crabby-vault-test-{}", std::process::id()));
@@ -1925,7 +2223,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn save_sealed_planted_temp_symlink_not_followed() {
-        let vault = sample_vault();
+        let mut vault = sample_vault();
         let mut rng = SeqRandom(7);
         let sealed = vault.seal(&mut rng).unwrap();
         let dir =

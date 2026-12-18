@@ -43,6 +43,12 @@ const MAX_USERNAME: usize = 256;
 const MAX_ANSWER: usize = 8 * 1024;
 const MAX_CMD_ARGS: usize = 64;
 const MAX_ENV: usize = 64;
+/// PAM conversations are a handful of prompts. A peer that keeps
+/// prompting is looping or hostile; cap prompts (and secret
+/// prompts) so the user is not milked for credentials forever.
+const MAX_PROMPTS: usize = 32;
+const MAX_MESSAGE_LEN: usize = 4096;
+const MAX_FIELDS: usize = 16;
 
 // ---------- secret answer ----------
 
@@ -61,7 +67,10 @@ impl SecretAnswer {
     /// Append one typed character. Returns false past the answer
     /// cap (the character is not stored).
     pub fn push(&mut self, c: char) -> bool {
-        if c.is_control() || self.bytes.len() + c.len_utf8() > MAX_ANSWER {
+        if c.is_control()
+            || crate::is_format_spoof(c)
+            || self.bytes.len() + c.len_utf8() > MAX_ANSWER
+        {
             return false;
         }
         let mut buf = [0u8; 4];
@@ -85,6 +94,7 @@ impl SecretAnswer {
     pub fn clear(&mut self) {
         wipe(&mut self.bytes);
         self.bytes.clear();
+        wipe_spare(&mut self.bytes);
     }
     /// Character count for masked-dot rendering (never content).
     pub fn char_len(&self) -> usize {
@@ -116,7 +126,27 @@ impl fmt::Debug for SecretAnswer {
 impl Drop for SecretAnswer {
     fn drop(&mut self) {
         wipe(&mut self.bytes);
+        // Bytes popped by backspace live on in spare capacity.
+        wipe_spare(&mut self.bytes);
     }
+}
+
+/// Wipe a Vec's spare capacity (where popped/shrunk secret bytes
+/// otherwise survive until the allocation is reused).
+fn wipe_spare(bytes: &mut Vec<u8>) {
+    for slot in bytes.spare_capacity_mut() {
+        // SAFETY: slot is valid, uniquely borrowed memory.
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    std::hint::black_box(bytes);
+}
+
+fn wipe_string(s: &mut String) {
+    // SAFETY: overwriting existing bytes in place; cleared after.
+    unsafe { wipe(s.as_bytes_mut()) };
+    s.clear();
+    let mut v = std::mem::take(s).into_bytes();
+    wipe_spare(&mut v);
 }
 
 /// Best-effort wipe that the compiler may not elide.
@@ -265,12 +295,16 @@ fn json_escape_into(out: &mut String, s: &str) {
 fn validate_username(username: &str) -> Result<()> {
     if username.is_empty()
         || username.len() > MAX_USERNAME
-        || username
-            .chars()
-            .any(|c| c.is_control() || c == ':' || c == '/')
+        || username.starts_with('-')
+        || username.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || crate::is_format_spoof(c)
+                || matches!(c, ':' | '/' | '\\')
+        })
     {
         return Err(GreetdError::Invalid(
-            "username must be 1..=256 chars without control, ':' or '/'".into(),
+            "username must be 1..=256 bytes without whitespace, control/format, ':' or '/'".into(),
         ));
     }
     Ok(())
@@ -282,24 +316,50 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
             "start_session needs a non-empty command".into(),
         ));
     }
-    if cmd.iter().any(|a| a.contains('\0')) || env.len() > MAX_ENV {
+    // The session command must be an absolute path: a relative
+    // name would be resolved against a PATH the greeter does not
+    // control at login time.
+    if !cmd[0].starts_with('/') {
+        return Err(GreetdError::Invalid(
+            "start_session command must be an absolute path".into(),
+        ));
+    }
+    if cmd
+        .iter()
+        .any(|a| a.len() > 4096 || a.chars().any(|c| c.is_control()))
+        || env.len() > MAX_ENV
+    {
         return Err(GreetdError::Invalid("bad start_session arguments".into()));
     }
+    let mut seen_keys: Vec<&str> = Vec::new();
     for entry in env {
+        // Env values can carry tokens: never echo an entry into
+        // an error that may be logged or displayed.
         let (key, _) = entry
             .split_once('=')
-            .ok_or_else(|| GreetdError::Invalid(format!("env entry {entry:?} is not KEY=VALUE")))?;
+            .ok_or_else(|| GreetdError::Invalid("env entry is not KEY=VALUE".into()))?;
         let mut chars = key.chars();
         let key_ok = chars
             .next()
             .map(|c| c.is_ascii_alphabetic() || c == '_')
             .unwrap_or(false)
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !key_ok || entry.contains('\0') {
-            return Err(GreetdError::Invalid(format!(
-                "env entry {entry:?} has an invalid key"
-            )));
+        // Loader-injection variables must never be settable
+        // through the greeter session environment.
+        let loader_var = key.starts_with("LD_")
+            || key.starts_with("DYLD_")
+            || matches!(key, "IFS" | "ENV" | "BASH_ENV" | "ZDOTDIR");
+        if !key_ok
+            || loader_var
+            || entry.len() > 8192
+            || entry.chars().any(|c| c.is_control())
+            || seen_keys.contains(&key)
+        {
+            return Err(GreetdError::Invalid(
+                "env entry has an invalid, duplicate or loader key".into(),
+            ));
         }
+        seen_keys.push(key);
     }
     Ok(())
 }
@@ -364,6 +424,7 @@ fn encode_request(req: &GreetdRequest) -> Result<Vec<u8>> {
     // The intermediate String may hold a secret; wipe it.
     let mut json_bytes = json.into_bytes();
     wipe(&mut json_bytes);
+    wipe_spare(&mut json_bytes);
     Ok(frame)
 }
 
@@ -529,6 +590,9 @@ pub fn decode_response(payload: &[u8]) -> Result<GreetdResponse> {
             // A non-string value is a protocol violation here,
             // not something to skip silently.
             let value = p.string()?;
+            if fields.len() >= MAX_FIELDS {
+                return Err(GreetdError::Protocol("too many response fields".into()));
+            }
             if fields.iter().any(|(k, _)| *k == key) {
                 return Err(GreetdError::Protocol(format!("duplicate field {key:?}")));
             }
@@ -554,18 +618,57 @@ pub fn decode_response(payload: &[u8]) -> Result<GreetdResponse> {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     };
+    // Only the fields greetd-ipc(7) defines per response type.
+    let allowed: &[&str] = match get("type") {
+        Some("success") => &["type"],
+        Some("error") => &["type", "error_type", "description"],
+        Some("auth_message") => &["type", "auth_message_type", "auth_message"],
+        _ => &[],
+    };
+    if !allowed.is_empty() && fields.iter().any(|(k, _)| !allowed.contains(&k.as_str())) {
+        return Err(GreetdError::Protocol(
+            "response carries an undefined field".into(),
+        ));
+    }
+    // Peer text is painted on the login screen: bound it and
+    // refuse terminal-escape / bidi-spoofing content outright.
+    let peer_text = |name: &str| -> Result<String> {
+        let value =
+            get(name).ok_or_else(|| GreetdError::Protocol(format!("response missing {name}")))?;
+        if value.len() > MAX_MESSAGE_LEN
+            || value
+                .chars()
+                .any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) || crate::is_format_spoof(c))
+        {
+            return Err(GreetdError::Protocol(format!(
+                "response {name} is oversized or contains control/format characters"
+            )));
+        }
+        Ok(value.to_string())
+    };
     match get("type") {
         Some("success") => Ok(GreetdResponse::Success),
         Some("error") => {
             let kind = match get("error_type") {
                 Some("auth_error") => GreetdErrorKind::Auth,
                 Some("error") => GreetdErrorKind::General,
-                Some(other) => GreetdErrorKind::Unknown(other.to_string()),
+                Some(other) => {
+                    if other.len() > 64
+                        || !other
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        return Err(GreetdError::Protocol(
+                            "error_type is not a plain identifier".into(),
+                        ));
+                    }
+                    GreetdErrorKind::Unknown(other.to_string())
+                }
                 None => return Err(GreetdError::Protocol("error without error_type".into())),
             };
             Ok(GreetdResponse::Error {
                 kind,
-                description: get("description").unwrap_or("").to_string(),
+                description: peer_text("description")?,
             })
         }
         Some("auth_message") => {
@@ -576,12 +679,10 @@ pub fn decode_response(payload: &[u8]) -> Result<GreetdResponse> {
                 })?;
             Ok(GreetdResponse::AuthMessage {
                 kind,
-                message: get("auth_message").unwrap_or("").to_string(),
+                message: peer_text("auth_message")?,
             })
         }
-        Some(other) => Err(GreetdError::Protocol(format!(
-            "unknown response type {other:?}"
-        ))),
+        Some(_) => Err(GreetdError::Protocol("unknown response type".into())),
         None => Err(GreetdError::Protocol("response without type".into())),
     }
 }
@@ -635,9 +736,10 @@ pub enum ConversationEvent {
 /// Pure conversation guard: validates every transition before a
 /// byte is sent, so UI bugs cannot send `start_session` before
 /// PAM success or answer a secret prompt visibly.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct GreetdConversation {
     state: ConversationState,
+    prompts: usize,
 }
 
 impl Default for GreetdConversation {
@@ -650,6 +752,7 @@ impl GreetdConversation {
     pub fn new() -> Self {
         GreetdConversation {
             state: ConversationState::Idle,
+            prompts: 0,
         }
     }
     pub fn state(&self) -> ConversationState {
@@ -664,6 +767,7 @@ impl GreetdConversation {
             | ConversationState::Failed
             | ConversationState::Cancelled => {
                 self.state = ConversationState::Authenticating { pending: None };
+                self.prompts = 0;
                 Ok(())
             }
             other => Err(GreetdError::Invalid(format!(
@@ -697,6 +801,15 @@ impl GreetdConversation {
         }
     }
 
+    /// The outstanding prompt has been answered and the answer is
+    /// on the wire; the next response is in sequence only from
+    /// here. Called by the transport after `check_answer`.
+    pub fn mark_answer_sent(&mut self) {
+        if let ConversationState::Authenticating { pending } = &mut self.state {
+            *pending = None;
+        }
+    }
+
     pub fn check_start(&self, cmd: &[String], env: &[String]) -> Result<()> {
         validate_start(cmd, env)?;
         if self.state != ConversationState::Authenticated {
@@ -708,8 +821,15 @@ impl GreetdConversation {
         Ok(())
     }
 
-    pub fn mark_starting(&mut self) {
+    /// Only reachable from `Authenticated`: an unguarded
+    /// transition here would let any caller forge the
+    /// post-PAM-success state without a conversation.
+    pub fn mark_starting(&mut self) -> bool {
+        if self.state != ConversationState::Authenticated {
+            return false;
+        }
         self.state = ConversationState::Starting;
+        true
     }
 
     pub fn cancel(&mut self) -> Result<()> {
@@ -738,15 +858,22 @@ impl GreetdConversation {
     pub fn on_response(&mut self, resp: GreetdResponse) -> Result<ConversationEvent> {
         match (self.state, resp) {
             (
-                ConversationState::Authenticating { .. },
+                ConversationState::Authenticating { pending: None },
                 GreetdResponse::AuthMessage { kind, message },
             ) => {
+                self.prompts += 1;
+                if self.prompts > MAX_PROMPTS {
+                    self.state = ConversationState::Failed;
+                    return Err(GreetdError::Protocol(
+                        "PAM conversation exceeded the prompt cap".into(),
+                    ));
+                }
                 self.state = ConversationState::Authenticating {
                     pending: Some(kind),
                 };
                 Ok(ConversationEvent::Prompt { kind, message })
             }
-            (ConversationState::Authenticating { .. }, GreetdResponse::Success) => {
+            (ConversationState::Authenticating { pending: None }, GreetdResponse::Success) => {
                 self.state = ConversationState::Authenticated;
                 Ok(ConversationEvent::Authenticated)
             }
@@ -774,8 +901,9 @@ impl GreetdConversation {
             }
             (state, resp) => {
                 self.state = ConversationState::Failed;
+                let _ = resp;
                 Err(GreetdError::Protocol(format!(
-                    "response {resp:?} out of sequence in state {state:?}"
+                    "response out of sequence in state {state:?}"
                 )))
             }
         }
@@ -805,8 +933,21 @@ impl<S: Read + Write> GreetdClient<S> {
 
     fn roundtrip(&mut self, req: GreetdRequest) -> Result<ConversationEvent> {
         let mut frame = encode_request(&req)?;
-        // The request (and any secret in it) is dropped/wiped
-        // here; the frame is wiped after the write either way.
+        // The request (and any secret in it) is wiped here; the
+        // frame is wiped after the write either way. Visible
+        // answers / env values are plain Strings, so wipe them
+        // explicitly instead of relying on drop.
+        let mut req = req;
+        match &mut req {
+            GreetdRequest::CreateSession { username } => wipe_string(username),
+            GreetdRequest::PostAnswer(AuthAnswer::Visible(s)) => wipe_string(s),
+            GreetdRequest::StartSession { cmd, env } => {
+                for s in cmd.iter_mut().chain(env.iter_mut()) {
+                    wipe_string(s);
+                }
+            }
+            _ => {}
+        }
         drop(req);
         let write_result = self
             .stream
@@ -837,8 +978,12 @@ impl<S: Read + Write> GreetdClient<S> {
             )));
         }
         let mut payload = vec![0u8; len];
-        self.stream.read_exact(&mut payload)?;
-        decode_response(&payload)
+        let read = self.stream.read_exact(&mut payload);
+        let decoded = read
+            .map_err(GreetdError::from)
+            .and_then(|()| decode_response(&payload));
+        wipe(&mut payload);
+        decoded
     }
 
     pub fn create_session(&mut self, username: &str) -> Result<ConversationEvent> {
@@ -852,12 +997,17 @@ impl<S: Read + Write> GreetdClient<S> {
         // On mismatch the answer (incl. any secret) is dropped
         // and wiped; state is unchanged so the user can retype.
         self.conversation.check_answer(&answer)?;
+        self.conversation.mark_answer_sent();
         self.roundtrip(GreetdRequest::PostAnswer(answer))
     }
 
     pub fn start_session(&mut self, cmd: &[String], env: &[String]) -> Result<ConversationEvent> {
         self.conversation.check_start(cmd, env)?;
-        self.conversation.mark_starting();
+        if !self.conversation.mark_starting() {
+            return Err(GreetdError::Invalid(
+                "start_session requires PAM success first".into(),
+            ));
+        }
         self.roundtrip(GreetdRequest::StartSession {
             cmd: cmd.to_vec(),
             env: env.to_vec(),
@@ -888,9 +1038,9 @@ impl<S: Read + Write> GreetdClient<S> {
         result?;
         match self.read_response()? {
             GreetdResponse::Success => Ok(ConversationEvent::Cancelled),
-            other => Err(GreetdError::Protocol(format!(
-                "cancel_session answered with {other:?}"
-            ))),
+            _other => Err(GreetdError::Protocol(
+                "cancel_session was not answered with success".into(),
+            )),
         }
     }
 }
@@ -909,10 +1059,43 @@ impl GreetdClient<std::os::unix::net::UnixStream> {
     }
 
     pub fn connect_path(path: &std::path::Path) -> Result<Self> {
-        if !path.is_absolute() {
-            return Err(GreetdError::Invalid(format!(
-                "GREETD_SOCK path {path:?} is not absolute"
-            )));
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(GreetdError::Invalid(
+                "GREETD_SOCK path is not a clean absolute path".into(),
+            ));
+        }
+        // The socket must be a real socket owned by root or by
+        // this user and not world-writable: GREETD_SOCK comes
+        // from the environment, and connecting the greeter (and
+        // the user's password) to an attacker-planted socket is
+        // exactly the failure this check exists to prevent.
+        {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            let md = std::fs::symlink_metadata(path).map_err(GreetdError::from)?;
+            if !md.file_type().is_socket() || md.mode() & 0o002 != 0 {
+                return Err(GreetdError::Invalid(
+                    "GREETD_SOCK is not a non-world-writable socket".into(),
+                ));
+            }
+            let euid = std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find_map(|l| l.strip_prefix("Uid:"))
+                        .and_then(|r| r.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<u32>().ok())
+                });
+            if let Some(euid) = euid {
+                if md.uid() != 0 && md.uid() != euid {
+                    return Err(GreetdError::Invalid(
+                        "GREETD_SOCK socket is owned by another user".into(),
+                    ));
+                }
+            }
         }
         let stream = std::os::unix::net::UnixStream::connect(path)?;
         // PAM can legitimately take a while (faillock delay,
@@ -1016,11 +1199,11 @@ mod tests {
         );
         // Start is only legal now, with a validated env.
         assert!(c
-            .start_session(&["crabby-shell".into()], &["BAD-KEY=x".into()])
+            .start_session(&["/usr/bin/crabby-shell".into()], &["BAD-KEY=x".into()])
             .is_err());
         assert_eq!(
             c.start_session(
-                &["crabby-shell".into()],
+                &["/usr/bin/crabby-shell".into()],
                 &["XDG_SESSION_TYPE=wayland".into()]
             )
             .unwrap(),
@@ -1036,7 +1219,7 @@ mod tests {
         );
         assert_eq!(
             reqs[3],
-            r#"{"type":"start_session","cmd":["crabby-shell"],"env":["XDG_SESSION_TYPE=wayland"]}"#
+            r#"{"type":"start_session","cmd":["/usr/bin/crabby-shell"],"env":["XDG_SESSION_TYPE=wayland"]}"#
         );
     }
 
@@ -1127,6 +1310,90 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn hostile_peer_and_forged_transitions_fail_closed() {
+        // mark_starting cannot forge post-auth state.
+        let mut conv = GreetdConversation::new();
+        assert!(!conv.mark_starting());
+        assert_eq!(conv.state(), ConversationState::Idle);
+        assert!(conv.on_response(GreetdResponse::Success).is_err());
+        // Undefined fields, missing message, escape/bidi text,
+        // and non-identifier error types are protocol errors.
+        for bad in [
+            r#"{"type":"success","auth_message":"x"}"#,
+            r#"{"type":"auth_message","auth_message_type":"secret"}"#,
+            "{\"type\":\"auth_message\",\"auth_message_type\":\"secret\",\"auth_message\":\"\\u001b[2JPassword:\"}",
+            "{\"type\":\"auth_message\",\"auth_message_type\":\"secret\",\"auth_message\":\"\\u202ePassword:\"}",
+            r#"{"type":"error","error_type":"auth error!","description":"x"}"#,
+            r#"{"type":"error","error_type":"auth_error"}"#,
+        ] {
+            assert!(decode_response(bad.as_bytes()).is_err(), "{bad}");
+        }
+        // Prompt cap: a peer prompting forever is cut off.
+        let mut conv = GreetdConversation::new();
+        conv.begin("user").unwrap();
+        for _ in 0..MAX_PROMPTS {
+            conv.on_response(GreetdResponse::AuthMessage {
+                kind: AuthMessageKind::Info,
+                message: "hi".into(),
+            })
+            .unwrap();
+            conv.mark_answer_sent();
+        }
+        assert!(conv
+            .on_response(GreetdResponse::AuthMessage {
+                kind: AuthMessageKind::Info,
+                message: "hi".into(),
+            })
+            .is_err());
+        assert_eq!(conv.state(), ConversationState::Failed);
+        // Second prompt without an answer is out of sequence.
+        let mut conv = GreetdConversation::new();
+        conv.begin("user").unwrap();
+        conv.on_response(GreetdResponse::AuthMessage {
+            kind: AuthMessageKind::Secret,
+            message: "Password:".into(),
+        })
+        .unwrap();
+        assert!(conv.on_response(GreetdResponse::Success).is_err());
+        // Loader env, duplicate env, relative command, and
+        // secret-bearing env values never reach the wire or errors.
+        for (cmd, env) in [
+            (vec!["relative".to_string()], vec![]),
+            (
+                vec!["/bin/sh".to_string()],
+                vec!["LD_PRELOAD=/tmp/x.so".to_string()],
+            ),
+            (
+                vec!["/bin/sh".to_string()],
+                vec!["A=1".to_string(), "A=2".to_string()],
+            ),
+            (vec!["/bin/sh".to_string()], vec!["TOKEN".to_string()]),
+        ] {
+            let err = validate_start(&cmd, &env).unwrap_err().to_string();
+            assert!(
+                !err.contains("TOKEN") && !err.contains("LD_PRELOAD"),
+                "{err}"
+            );
+        }
+        assert!(validate_username("-root").is_err());
+        assert!(validate_username("a b").is_err());
+        assert!(validate_username("user\u{202e}").is_err());
+        // Truncation/mutation fuzz: decoder never panics.
+        let good =
+            br#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password: "}"#;
+        for cut in 0..good.len() {
+            let _ = decode_response(&good[..cut]);
+        }
+        for i in 0..good.len() {
+            for byte in [0u8, b'"', b'\\', 0xff] {
+                let mut mutated = good.to_vec();
+                mutated[i] = byte;
+                let _ = decode_response(&mutated);
+            }
+        }
+    }
+
     #[test]
     fn unix_socketpair_round_trip() {
         use std::os::unix::net::UnixStream;
