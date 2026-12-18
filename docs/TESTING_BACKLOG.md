@@ -1073,6 +1073,30 @@ app, the testing still owed before the app can be called done.
       binding end to end, incl. a same-model disk swap
       refusing; devices exposing neither serial nor WWN
       characterised (current evidence is fixtures only)
+- [x] Interrupted-install recovery journal + classifier
+      (2026-12-18, glint): journal records sealed manifest
+      digest, device+serial binding, mode, journal phase
+      and per-job module/destructive/phase (no secrets);
+      guarded storage (atomic 0600 writes, symlink/fifo/
+      corrupt refusal on load); classifier verdicts
+      (not-started / resume-from-job / completed / manual
+      intervention / identity mismatch) with the
+      never-guess rule (started/failed destructive-class
+      or unknown job is manual intervention, identity
+      mismatch refuses);
+      read-only `crabby-installer --journal-status PATH`
+      (strict rc2 args, identity labelled not re-probed);
+      installer 206 lib + 17 bin tests, offline.
+      Fixture evidence only; see docs/DISTRO_HELPER.md
+      "Interrupted-install recovery journal"
+- [ ] Helper writes the recovery journal during real
+      execution + recovery resume proof: journal placement
+      (target vs live medium) settled, resume after
+      interruption proven on QEMU (gate 3) and real
+      hardware (gate 5), incl. power loss mid-destructive-
+      job classifying as manual intervention and a swapped
+      disk refusing on identity mismatch (current evidence
+      is fixtures only; execution still gate-refused)
 - [x] Helper implementation + security review landed
       (#559-#593): validation/IPC/audit/polkit staging,
       sandbox execution backend, GUI polkit client,

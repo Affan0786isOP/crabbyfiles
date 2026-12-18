@@ -7,6 +7,27 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Interrupted-install recovery journal (2026-12-18)
+- **Journal + recovery classifier + read-only status CLI**:
+  new `install_journal` module records an install run's
+  sealed manifest digest, target device+serial binding,
+  mode, journal phase and per-job module/destructive-flag/
+  phase (no secrets), stored atomically at 0600 with
+  symlink/fifo/corrupt refusal on load. The classifier
+  judges an interrupted run from the journal plus freshly
+  probed identity facts — not-started, resume-from-job,
+  completed, manual intervention or identity mismatch —
+  under a never-guess rule: a started/failed
+  destructive-class or unknown job is manual intervention,
+  and a digest/serial mismatch refuses rather than letting
+  a swapped disk inherit the run. New `crabby-installer
+  --journal-status PATH` prints the recorded state and verdict read-only
+  (strict rc2 args; identity labelled not re-probed).
+  Fixture evidence only: the helper does not yet write
+  the journal during a real run, destructive execution
+  remains gate-refused, and QEMU/real-hardware recovery
+  proof (incl. power loss mid-destructive-job) is owed.
+
 ### Hyprland window-control apply (2026-12-18)
 - **Guest focus/close on Hyprland feeds, title-matched**:
   feed ids are folded 64-bit addresses, so new

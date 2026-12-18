@@ -17,6 +17,12 @@
 //!   action ids the GUI registers as click regions (Tab /
 //!   Shift+Tab / arrows / Enter / Space, disabled skipping,
 //!   label-only announcements; no AT bridge claimed).
+//! * [`install_journal`] — crash-recovery journal bound to a
+//!   sealed manifest (strict canonical text, guarded atomic
+//!   save, per-job phases) plus the recovery classifier that
+//!   decides not-started / resume / completed / manual /
+//!   identity-mismatch without ever guessing past an
+//!   interrupted destructive or unknown job.
 //!
 //! Safety contract: the distro installer is a dry-run
 //! prototype — nothing in this crate opens, partitions,
@@ -40,6 +46,7 @@ pub mod hardware;
 pub mod helper;
 pub mod helper_client;
 pub mod helper_exec;
+pub mod install_journal;
 pub mod installprobe;
 pub mod manifest;
 pub mod model;
