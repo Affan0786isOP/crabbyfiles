@@ -484,7 +484,7 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/spec/FEATURES.md` — researched feature catalogue
 - `docs/ARCHITECTURE.md` — crate map (50 workspace crates), dependency policy, honest status
 - `docs/AGENT_API.md` — agent-native semantic API (deny-by-default registry)
-- `screenshots/README.md` — 2054 screenshots organized by OS function
+- `screenshots/README.md` — 2102 screenshots organized by OS function
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
 - `docs/PERFORMANCE.md` — measured numbers and caveats
 - `docs/PRIVACY.md` — what does and doesn't leave your machine
