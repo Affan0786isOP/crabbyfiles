@@ -12,7 +12,9 @@
 //! `has:incomplete-checklist`, `has:link`,
 //! `before:YYYY-MM-DD` / `after:YYYY-MM-DD` (on `updated_at`,
 //! UTC day boundaries; `after:` is inclusive of that day,
-//! `before:` exclusive), `created-before:` / `created-after:`
+//! `before:` exclusive), `created-before:` / `created-after:`,
+//! `has:reminder`, `is:reminder-done`, `due-before:` /
+//! `due-after:` (pending reminder due date),
 //! (same, on `created_at`), `notebook:<name-or-id>` (name is
 //! matched case-insensitively with spaces as `-`, so
 //! `notebook:my-work` finds "My Work"), `tag:<tag>` (alias of
@@ -68,6 +70,8 @@ struct Meta {
     created_at: i64,
     updated_at: i64,
     word_count: usize,
+    reminder_at: Option<i64>,
+    reminder_done: bool,
     notebook_name: Option<String>,
     body_plain: String,
     tags: Vec<String>,
@@ -113,6 +117,14 @@ pub enum FieldFilter {
     HasChecklist,
     HasIncompleteChecklist,
     HasLink,
+    /// Pending reminder (`has:reminder`); done ones are
+    /// `is:reminder-done`.
+    HasReminder,
+    ReminderDone,
+    /// Pending reminder due before / at-or-after this Unix
+    /// second (UTC day start): `due-before:` / `due-after:`.
+    DueBefore(i64),
+    DueAfter(i64),
     /// `updated_at` before this Unix second (UTC day start).
     Before(i64),
     /// `updated_at` at/after this Unix second (UTC day start).
@@ -159,6 +171,8 @@ pub struct FilterContext<'a> {
     pub created_at: i64,
     pub updated_at: i64,
     pub word_count: usize,
+    pub reminder_at: Option<i64>,
+    pub reminder_done: bool,
 }
 
 /// Normalise a notebook name for `notebook:` matching.
@@ -181,6 +195,14 @@ impl FieldFilter {
             FieldFilter::HasChecklist => ctx.has_checklist,
             FieldFilter::HasIncompleteChecklist => ctx.has_incomplete_checklist,
             FieldFilter::HasLink => ctx.has_link,
+            FieldFilter::HasReminder => ctx.reminder_at.is_some() && !ctx.reminder_done,
+            FieldFilter::ReminderDone => ctx.reminder_at.is_some() && ctx.reminder_done,
+            FieldFilter::DueBefore(t) => {
+                !ctx.reminder_done && ctx.reminder_at.is_some_and(|at| at < *t)
+            }
+            FieldFilter::DueAfter(t) => {
+                !ctx.reminder_done && ctx.reminder_at.is_some_and(|at| at >= *t)
+            }
             FieldFilter::Before(t) => ctx.updated_at < *t,
             FieldFilter::After(t) => ctx.updated_at >= *t,
             FieldFilter::CreatedBefore(t) => ctx.created_at < *t,
@@ -250,6 +272,10 @@ fn parse_field_filter(raw: &str) -> Option<FieldFilter> {
         ("has", "checklist") => Some(FieldFilter::HasChecklist),
         ("has", "incomplete-checklist") => Some(FieldFilter::HasIncompleteChecklist),
         ("has", "link") => Some(FieldFilter::HasLink),
+        ("has", "reminder") => Some(FieldFilter::HasReminder),
+        ("is", "reminder-done") => Some(FieldFilter::ReminderDone),
+        ("due-before", v) => parse_day(v).map(FieldFilter::DueBefore),
+        ("due-after", v) => parse_day(v).map(FieldFilter::DueAfter),
         ("before", v) => parse_day(v).map(FieldFilter::Before),
         ("after", v) => parse_day(v).map(FieldFilter::After),
         ("created-before", v) => parse_day(v).map(FieldFilter::CreatedBefore),
@@ -476,6 +502,8 @@ impl SearchIndex {
                 created_at: note.created_at,
                 updated_at: note.updated_at,
                 word_count: note.word_count(),
+                reminder_at: note.reminder.map(|r| r.at),
+                reminder_done: note.reminder.is_some_and(|r| r.done),
                 notebook_name: None,
                 body_plain,
                 tags: note.tags.clone(),
@@ -590,6 +618,8 @@ impl SearchIndex {
                     created_at: meta.created_at,
                     updated_at: meta.updated_at,
                     word_count: meta.word_count,
+                    reminder_at: meta.reminder_at,
+                    reminder_done: meta.reminder_done,
                 };
                 let field_ok = |f: &FieldFilter| f.matches(&ctx);
                 if !parsed.field_filters.iter().all(&field_ok)
@@ -927,5 +957,32 @@ mod tests {
         assert_eq!(idx.search("#t3 common").len(), 400);
         assert_eq!(idx.search("notebook:bulk -#t0 -#t1 -#t2 -#t3").len(), 400);
         assert_eq!(idx.search("words:>12").len(), 200);
+    }
+
+    #[test]
+    fn reminder_field_filters() {
+        let mut s = Store::new();
+        let a = s.create_note("Alpha", "body", None, 1_700_000_000);
+        let b = s.create_note("Beta", "body", None, 1_700_000_000);
+        let c = s.create_note("Gamma", "body", None, 1_700_000_000);
+        // 2023-11-20 / 2023-12-01 UTC.
+        s.set_reminder(a, 1_700_438_400, 1_700_000_000);
+        s.set_reminder(b, 1_701_388_800, 1_700_000_000);
+        s.set_reminder(c, 1_700_438_400, 1_700_000_000);
+        s.set_reminder_done(c, true, 1_700_000_000);
+        let index = SearchIndex::build(&s);
+        let ids = |q: &str| {
+            let mut v: Vec<Id> = index.search(q).iter().map(|h| h.note_id).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(ids("has:reminder"), vec![a, b]);
+        assert_eq!(ids("is:reminder-done"), vec![c]);
+        assert_eq!(ids("due-before:2023-11-25"), vec![a]);
+        assert_eq!(ids("due-after:2023-11-25"), vec![b]);
+        assert_eq!(ids("-has:reminder"), vec![c]);
+        assert!(parse_query("due-before:not-a-date")
+            .field_filters
+            .is_empty());
     }
 }
