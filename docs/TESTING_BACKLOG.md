@@ -108,6 +108,18 @@ app, the testing still owed before the app can be called done.
 - [ ] Cookies/cache/forms persistence across restart; download
       handling end to end
 - [ ] Real Windows/Mac run (input, IME, high-DPI)
+- [ ] Browser download security (Tejaswi #227 cross-review):
+      agent start_download public http/https only (file:/data:/
+      loopback/private/link-local refused), redirect guard
+      (no https->http downgrade, no public->private hop,
+      Authorization stripped cross-origin, cookies recomputed
+      per hop), textual downloads full 32 MiB bytes, symlink/
+      dangling-symlink save tests — unit tests in PR; owed:
+      DNS-rebinding TOCTOU (check and connect resolve
+      separately; pinned-IP connect with TLS SNI/hostname
+      verification not yet), real-server redirect chain,
+      proxy-mode private-target behavior, GUI user-initiated
+      file download still allowed by design
 
 ### Mail (chief)
 
@@ -138,6 +150,22 @@ app, the testing still owed before the app can be called done.
       screen-reader pass (Orca/Narrator/VoiceOver) over the
       a11y registry; es/fr/de chrome reviewed by a native
       speaker at real window sizes (label truncation)
+- [x] Leap-1 end gate: fmt clean (crabby-mail/crabby-agent),
+      crabby-mail 155 lib + 5 bin tests, mail_registry 3,
+      fr Light/Dark/Glass trio rendered (--locale fr,
+      hermetic HOME, palette-quantized) and visually
+      inspected — header/action overlap found and fixed with
+      locale-aware wrapping geometry; gallery 1901 to 1904
+      (Mail 37 to 40), refs == disk exact. CI + cross-review
+      owed on the PR (no self-merge; push held this cycle).
+- [ ] Leap-1 owed:
+      corrupt-mailbox preservation exercised on real
+      Windows/macOS (0600/rename semantics, backup naming);
+      strict --locale exit code checked from packaged
+      binaries; mail.* bus gating re-verified in a live host
+      with real grants (mail_registry pins it in-process);
+      manifest long_description/associations confirmed by
+      owner before any store submission or OS registration
 
 ### Calendar (chief)
 
@@ -173,6 +201,30 @@ app, the testing still owed before the app can be called done.
       trio recaptured), visually inspected (fixed history
       overflow, footer overlap, EN retention label), gallery
       1675 to 1687, Backup 42 to 54, refs == disk
+- [x] Leap-1 end gate (2026-12-17): `cargo fmt -p
+      crabby-backup -p crabby-agent`; `cargo test -p
+      crabby-backup` 113 lib + 14 bin passed (one selective-
+      restore hardlink cross-check failure found and fixed at
+      the gate); agent targeted `suite_actions_and_registry_
+      listing` + `per_app_smoke_via_registry_dispatch` passed
+      (catalog 396); manifest validator 19/19 clean; CLI smoke
+      `--version` + strict `--locale ja` refused exit 2; fr
+      Light/Dark/Glass trio rendered (`backup-locale-fr-*`,
+      main render state) and visually inspected (detail-label
+      overlap fixed), gallery 1901 to 1904 exact refs == disk.
+      Not pushed / no PR this cycle (main CI gate priority);
+      workspace-wide test + CI owed at integration.
+- [ ] Leap-1 (2026-12-17) owed: live-host agent grant UX for
+      backup.health/compare/gc_plan/retention_plan over the bus
+      (facade + descriptor wiring unit-covered; host session /
+      confirmation-token flow not exercised end to end);
+      manifest generated-JSON drift check in CI; real es/fr/de
+      system-locale rendering + font coverage (fr trio is
+      headless render only); multi-million-file manifest parse
+      timing on a real large profile (linear-time rewrite is
+      unit-covered, not benchmarked at 2M+ records); oversize
+      manifest/history refusal at the real caps (512 MiB /
+      4 MiB tail unit-covered at reduced scale)
 - [ ] Restore fidelity: mode/mtime, hard links, symlinks,
       path-aware excludes, directory metadata — restore onto a
       clean tree and diff
@@ -680,3 +732,16 @@ app, the testing still owed before the app can be called done.
   screen-reader bridge over `access::describe_view`; follow mode
   on journald (sd-journal) instead of F5 refresh; local-time
   journal timestamps with a timezone database.
+
+## Browser Leap-1 (2026-12-17)
+- [ ] French locale Light/Dark/Glass screenshot trio visual QA
+      (menu/find/settings/settings-language surfaces; About
+      version line now crate version, recapture about trio)
+- [ ] Full workspace gate for chief/browser-leap1 (tests, fmt,
+      clippy, gallery) at integration, once per batch
+- [ ] Real Windows/macOS run: window, downloads, print/PDF,
+      high-DPI, `--version`/`--lang` on packaged binaries
+- [ ] Screen-reader pass (Orca/UIA/VoiceOver) over localized
+      a11y labels; mirrored RTL (ar) chrome layout proof
+- [ ] Agent download SSRF guard adversarial pass (redirects to
+      private hosts, DNS rebinding) beyond unit refusal tests

@@ -15,11 +15,11 @@
 //! [`crate::execute_restore`] path.
 
 use crate::{
-    plan_restore, BackupError, ConflictPolicy, RestoreActionKind, RestoreDirActionKind,
-    RestoreDirMetaKind, RestoreLinkActionKind, RestorePlan, Result, SnapshotManifest,
-    MANIFEST_NAME,
+    plan_restore, ConflictPolicy, RestoreActionKind, RestoreDirActionKind, RestoreDirMetaKind,
+    RestoreLinkActionKind, RestorePlan, Result, SnapshotManifest,
 };
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
@@ -208,9 +208,7 @@ pub fn compare_manifests(from: &SnapshotManifest, to: &SnapshotManifest) -> Snap
 }
 
 fn load_manifest(snapshot_dir: &Path) -> Result<SnapshotManifest> {
-    let text = fs::read_to_string(snapshot_dir.join(MANIFEST_NAME)).map_err(|e| {
-        BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display()))
-    })?;
+    let text = crate::read_manifest_text(snapshot_dir)?;
     SnapshotManifest::from_text(&text)
 }
 

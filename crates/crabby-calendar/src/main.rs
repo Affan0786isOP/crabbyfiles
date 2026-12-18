@@ -273,18 +273,18 @@ impl RepeatUnit {
             RepeatUnit::Weeks => 604_800,
         }
     }
-    fn label(self, amount: i64) -> &'static str {
+    fn label(self, locale: LocaleNames, amount: i64) -> &'static str {
         match (self, amount == 1) {
-            (RepeatUnit::Seconds, true) => "second",
-            (RepeatUnit::Seconds, false) => "seconds",
-            (RepeatUnit::Minutes, true) => "minute",
-            (RepeatUnit::Minutes, false) => "minutes",
-            (RepeatUnit::Hours, true) => "hour",
-            (RepeatUnit::Hours, false) => "hours",
-            (RepeatUnit::Days, true) => "day",
-            (RepeatUnit::Days, false) => "days",
-            (RepeatUnit::Weeks, true) => "week",
-            (RepeatUnit::Weeks, false) => "weeks",
+            (RepeatUnit::Seconds, true) => locale.unit_second,
+            (RepeatUnit::Seconds, false) => locale.unit_seconds,
+            (RepeatUnit::Minutes, true) => locale.unit_minute,
+            (RepeatUnit::Minutes, false) => locale.unit_minutes,
+            (RepeatUnit::Hours, true) => locale.unit_hour,
+            (RepeatUnit::Hours, false) => locale.unit_hours,
+            (RepeatUnit::Days, true) => locale.unit_day,
+            (RepeatUnit::Days, false) => locale.unit_days,
+            (RepeatUnit::Weeks, true) => locale.unit_week,
+            (RepeatUnit::Weeks, false) => locale.unit_weeks,
         }
     }
     fn next(self) -> RepeatUnit {
@@ -697,18 +697,18 @@ fn form_recurrence(form: &NewEventForm) -> Option<RecurrenceRule> {
     Some(rule)
 }
 
-fn recurrence_choice_label(form: &NewEventForm) -> String {
+fn recurrence_choice_label(form: &NewEventForm, locale: LocaleNames) -> String {
     match form.recurrence_choice {
         RecurrenceChoice::Custom => form
             .custom_recurrence
             .as_ref()
             .map(|r| r.describe())
-            .unwrap_or_else(|| "Custom rule".into()),
-        RecurrenceChoice::None => "Does not repeat".into(),
-        RecurrenceChoice::Daily => "Daily".into(),
-        RecurrenceChoice::Weekly => "Weekly".into(),
-        RecurrenceChoice::Monthly => "Monthly".into(),
-        RecurrenceChoice::Yearly => "Yearly".into(),
+            .unwrap_or_else(|| locale.custom_rule.into()),
+        RecurrenceChoice::None => locale.does_not_repeat.into(),
+        RecurrenceChoice::Daily => locale.daily.into(),
+        RecurrenceChoice::Weekly => locale.weekly.into(),
+        RecurrenceChoice::Monthly => locale.monthly.into(),
+        RecurrenceChoice::Yearly => locale.yearly.into(),
     }
 }
 
@@ -835,7 +835,9 @@ impl App {
                 self.focus.day,
                 self.focus.year
             ),
-            ViewKind::Agenda => format!("From {}", self.focus.pretty()),
+            ViewKind::Agenda => self
+                .locale
+                .fill(self.locale.from_template, &[&self.focus.pretty()]),
         }
     }
 
@@ -868,12 +870,12 @@ impl App {
                     .map(|s| {
                         format!(
                             "{} {} · {}",
-                            s.date.weekday().short(),
+                            self.locale.weekday_short(s.date.weekday()),
                             s.date.day,
                             s.time.pretty12()
                         )
                     })
-                    .unwrap_or_else(|| "no upcoming".into());
+                    .unwrap_or_else(|| self.locale.no_upcoming.into());
                 (e.id.clone(), format!("{}  ·  {}", e.title, when), next)
             })
             .collect()
@@ -896,24 +898,26 @@ impl App {
 
     fn sync_label(&self) -> String {
         if self.is_syncing() {
-            return "CalDAV syncing...".into();
+            return self.locale.caldav_syncing.into();
         }
         match &self.meta.caldav {
-            None => "Local only - CalDAV not configured".into(),
-            Some(c) if !c.last_error.is_empty() => {
-                format!("CalDAV error: {}", c.last_error)
-            }
+            None => self.locale.local_only.into(),
+            Some(c) if !c.last_error.is_empty() => self
+                .locale
+                .fill(self.locale.caldav_error_template, &[&c.last_error]),
             Some(c) => match c.last_sync_unix {
-                Some(t) => format!(
-                    "CalDAV {} synced {} UTC",
-                    if c.calendar_name.is_empty() {
-                        "calendar"
-                    } else {
-                        &c.calendar_name
-                    },
-                    DateTime::from_epoch_seconds_utc(t).time.hhmm()
+                Some(t) => self.locale.fill(
+                    self.locale.caldav_synced_template,
+                    &[
+                        if c.calendar_name.is_empty() {
+                            self.locale.calendar_lower
+                        } else {
+                            &c.calendar_name
+                        },
+                        &DateTime::from_epoch_seconds_utc(t).time.hhmm(),
+                    ],
                 ),
-                None => "CalDAV configured - not synced yet".into(),
+                None => self.locale.caldav_not_synced.into(),
             },
         }
     }
@@ -1069,7 +1073,7 @@ impl App {
         };
         let name = form.name.trim().to_string();
         if name.is_empty() {
-            self.status = "Calendar needs a name".into();
+            self.status = self.locale.calendar_needs_name.into();
             return;
         }
         let (color, reminder, visible, editing) = (
@@ -1086,7 +1090,9 @@ impl App {
                     cal.default_reminder_minutes = reminder;
                     cal.visible = visible;
                 }
-                self.status = format!("Saved calendar \"{name}\"");
+                self.status = self
+                    .locale
+                    .fill(self.locale.saved_calendar_template, &[&name]);
             }
             None => {
                 let base: String = name
@@ -1106,7 +1112,9 @@ impl App {
                 cal.default_reminder_minutes = reminder;
                 cal.visible = visible;
                 self.store.add_calendar(cal);
-                self.status = format!("Added calendar \"{name}\"");
+                self.status = self
+                    .locale
+                    .fill(self.locale.added_calendar_template, &[&name]);
             }
         }
         self.dialog = None;
@@ -1121,7 +1129,7 @@ impl App {
             return;
         };
         if self.store.calendars.len() <= 1 {
-            self.status = "Keep at least one calendar".into();
+            self.status = self.locale.keep_one_calendar.into();
             return;
         }
         if !form.confirm_delete {
@@ -1137,9 +1145,9 @@ impl App {
                 c.local_calendar_id = self.store.calendars[0].id.clone();
             }
         }
-        self.status = format!(
-            "Deleted calendar \"{}\" and its {removed} event(s)",
-            cal.name
+        self.status = self.locale.fill(
+            self.locale.deleted_calendar_template,
+            &[&cal.name, &removed.to_string()],
         );
         self.dialog = None;
         self.persist();
@@ -1174,11 +1182,13 @@ impl App {
         let server_url = form.server_url.trim().to_string();
         let username = form.username.trim().to_string();
         if server_url.is_empty() || username.is_empty() {
-            self.status = "CalDAV needs a server URL and username".into();
+            self.status = self.locale.caldav_needs_server.into();
             return false;
         }
         if let Err(e) = ServerUrl::parse(&server_url) {
-            self.status = format!("CalDAV server URL: {e}");
+            self.status = self
+                .locale
+                .fill(self.locale.caldav_server_url_template, &[&e.to_string()]);
             return false;
         }
         let local_calendar_id = self
@@ -1222,33 +1232,34 @@ impl App {
         if !same_account {
             self.caldav_session = SyncSession::new();
         }
-        self.status = "CalDAV saved - password held for this session only, never stored".into();
+        self.status = self.locale.caldav_saved_status.into();
         self.persist();
         true
     }
 
     fn start_caldav_sync(&mut self) {
         if self.is_syncing() {
-            self.status = "CalDAV sync already running...".into();
+            self.status = self.locale.caldav_sync_running.into();
             return;
         }
         if self.meta.caldav.is_none() {
             self.open_caldav();
-            self.status = "Configure CalDAV first".into();
+            self.status = self.locale.configure_caldav_first.into();
             return;
         }
         if self.caldav_password.is_empty() {
             self.open_caldav();
-            self.status = "Enter the CalDAV password (session only)".into();
+            self.status = self.locale.enter_caldav_password.into();
             return;
         }
         let mut store = self.store.clone();
         let mut meta = self.meta.clone();
         let mut session = self.caldav_session.clone();
         let password = self.caldav_password.clone();
+        let locale = self.locale;
         let (tx, rx) = std::sync::mpsc::channel();
         self.sync_rx = Some(rx);
-        self.status = "CalDAV syncing...".into();
+        self.status = self.locale.caldav_syncing.into();
         std::thread::spawn(move || {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1270,7 +1281,7 @@ impl App {
                     }
                     summary
                 }),
-                None => Err("CalDAV is not configured".into()),
+                None => Err(locale.caldav_not_configured.into()),
             };
             let _ = tx.send((store, meta, session, result));
         });
@@ -1288,7 +1299,9 @@ impl App {
                 self.caldav_session = session;
                 self.status = match result {
                     Ok(summary) => summary,
-                    Err(e) => format!("CalDAV sync failed: {e}"),
+                    Err(e) => self
+                        .locale
+                        .fill(self.locale.caldav_sync_failed_template, &[&e]),
                 };
                 self.persist();
                 true
@@ -1296,7 +1309,7 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.sync_rx = None;
-                self.status = "CalDAV sync worker stopped unexpectedly".into();
+                self.status = self.locale.caldav_worker_stopped.into();
                 true
             }
         }
@@ -1317,7 +1330,9 @@ impl App {
                 copy.id = new_uid.clone();
                 copy.uid = new_uid.clone();
                 copy.recurrence_id = None;
-                copy.title = format!("{} (local copy)", copy.title);
+                copy.title = self
+                    .locale
+                    .fill(self.locale.local_copy_template, &[&copy.title.clone()]);
                 self.store.add_event(copy);
             }
         }
@@ -1353,13 +1368,9 @@ impl App {
                 .insert(uid.clone(), "keep-local".into());
         }
         self.status = match choice {
-            ConflictChoice::KeepLocal => "Conflict: keeping your copy - sync to upload it".into(),
-            ConflictChoice::KeepRemote => {
-                "Conflict: keeping the server copy - sync to download it".into()
-            }
-            ConflictChoice::KeepBoth => {
-                "Conflict: keeping both - sync to upload the local copy".into()
-            }
+            ConflictChoice::KeepLocal => self.locale.conflict_keep_local_status.into(),
+            ConflictChoice::KeepRemote => self.locale.conflict_keep_remote_status.into(),
+            ConflictChoice::KeepBoth => self.locale.conflict_keep_both_status.into(),
         };
         self.persist();
     }
@@ -1403,12 +1414,16 @@ impl App {
                 now_utc(),
             );
             self.status = match until {
-                Some(until) => format!("Reminder snoozed until {} UTC", until.time.hhmm()),
-                None => "Reminder already dismissed".into(),
+                Some(until) => self
+                    .locale
+                    .fill(self.locale.reminder_snoozed_template, &[&until.time.hhmm()]),
+                None => self.locale.reminder_already_dismissed.into(),
             };
         } else {
             self.reminder_engine.dismiss(&key);
-            self.status = format!("Reminder dismissed: {}", due.title);
+            self.status = self
+                .locale
+                .fill(self.locale.reminder_dismissed_template, &[&due.title]);
         }
         self.persist();
     }
@@ -1424,7 +1439,10 @@ impl App {
         }
         if let Some(path) = &self.store_path {
             if let Err(e) = save_store_with_meta(&self.store, &self.meta, path) {
-                self.status = format!("Could not save {}: {e}", path.display());
+                self.status = self.locale.fill(
+                    self.locale.could_not_save_template,
+                    &[&path.display().to_string(), &e.to_string()],
+                );
             }
         }
     }
@@ -1434,12 +1452,12 @@ impl App {
             return;
         };
         if self.store.calendars.is_empty() {
-            self.status = "No calendar to save into".into();
+            self.status = self.locale.no_calendar_to_save.into();
             return;
         }
         let cal = &self.store.calendars[form.calendar_idx % self.store.calendars.len()];
         let title = if form.title.trim().is_empty() {
-            "Untitled event".to_string()
+            self.locale.untitled_event.to_string()
         } else {
             form.title.trim().to_string()
         };
@@ -1506,7 +1524,7 @@ impl App {
 
         let problems = if let Some(id) = &editing_id {
             let Some(mut event) = self.store.event(id).cloned() else {
-                self.status = "That event no longer exists".into();
+                self.status = self.locale.that_event_gone.into();
                 self.dialog = None;
                 return;
             };
@@ -1592,12 +1610,14 @@ impl App {
         self.dialog = None;
         self.status = if problems.is_empty() {
             if editing_id.is_some() {
-                format!("Saved \"{title}\"")
+                self.locale.fill(self.locale.saved_template, &[&title])
             } else {
-                format!("Added \"{title}\" on {}", date.pretty())
+                self.locale
+                    .fill(self.locale.added_on_template, &[&title, &date.pretty()])
             }
         } else {
-            format!("Saved with warnings: {}", problems.join(", "))
+            self.locale
+                .fill(self.locale.saved_warnings_template, &[&problems.join(", ")])
         };
         self.persist();
     }
@@ -1605,14 +1625,19 @@ impl App {
     fn cancel_occurrence_action(&mut self, event_id: &str, occurrence_start: DateTime) {
         match cancel_occurrence(&mut self.store, event_id, occurrence_start) {
             Ok(()) => {
-                self.status = format!(
-                    "Cancelled the {} occurrence - the series continues",
-                    occurrence_start.date.pretty()
+                self.status = self.locale.fill(
+                    self.locale.cancelled_occurrence_template,
+                    &[&occurrence_start.date.pretty()],
                 );
                 self.dialog = None;
                 self.persist();
             }
-            Err(e) => self.status = format!("Could not cancel occurrence: {e}"),
+            Err(e) => {
+                self.status = self.locale.fill(
+                    self.locale.could_not_cancel_occurrence_template,
+                    &[&e.to_string()],
+                )
+            }
         }
     }
 
@@ -1627,41 +1652,50 @@ impl App {
             OccurrenceEdit::default(),
         ) {
             Ok(detached) => {
-                self.status = "Detached this occurrence - editing the standalone copy".into();
+                self.status = self.locale.detached_status.into();
                 self.persist();
                 self.open_edit_event(&detached.event_id);
             }
-            Err(e) => self.status = format!("Could not detach occurrence: {e}"),
+            Err(e) => {
+                self.status = self
+                    .locale
+                    .fill(self.locale.could_not_detach_template, &[&e.to_string()])
+            }
         }
     }
 
     fn restore_excluded_action(&mut self, event_id: &str) {
         let excluded = excluded_occurrences(&self.store, event_id).unwrap_or_default();
         let Some(last) = excluded.last().copied() else {
-            self.status = "No excluded occurrences to restore".into();
+            self.status = self.locale.no_excluded_restore.into();
             return;
         };
         match restore_occurrence(&mut self.store, event_id, last) {
             Ok(()) => {
-                self.status = format!("Restored the {} occurrence", last.date.pretty());
+                self.status = self.locale.fill(
+                    self.locale.restored_occurrence_template,
+                    &[&last.date.pretty()],
+                );
                 self.dialog = None;
                 self.persist();
             }
-            Err(e) => self.status = format!("Could not restore occurrence: {e}"),
+            Err(e) => {
+                self.status = self
+                    .locale
+                    .fill(self.locale.could_not_restore_template, &[&e.to_string()])
+            }
         }
     }
 
     // ---------- accessibility wiring (issue #9) ----------
     fn set_theme_kind(&mut self, kind: ThemeKind) {
         self.theme = self.a11y.theme(kind);
-        self.status = format!(
-            "{} theme",
-            match kind {
-                ThemeKind::Light => "Light",
-                ThemeKind::Dark => "Dark",
-                ThemeKind::Glass => "Glass",
-            }
-        );
+        self.status = match kind {
+            ThemeKind::Light => self.locale.light_theme,
+            ThemeKind::Dark => self.locale.dark_theme,
+            ThemeKind::Glass => self.locale.glass_theme,
+        }
+        .into();
     }
 
     fn day_focus_id(&self) -> String {
@@ -2106,7 +2140,7 @@ impl App {
         if self.is_syncing() {
             // Store swap on completion must not lose edits;
             // only the theme switcher stays live (as before).
-            self.status = "CalDAV syncing...".into();
+            self.status = self.locale.caldav_syncing.into();
             return;
         }
         if let Some(name) = id.strip_prefix("view:") {
@@ -2150,7 +2184,11 @@ impl App {
                         self.status = format!(
                             "{} {}",
                             cal.name,
-                            if cal.visible { "shown" } else { "hidden" }
+                            if cal.visible {
+                                self.locale.shown_label.to_lowercase()
+                            } else {
+                                self.locale.hidden_label.to_lowercase()
+                            }
                         );
                         self.persist();
                     }
@@ -2165,7 +2203,9 @@ impl App {
                         if let Some(start) = next {
                             self.focus = start.date;
                             self.view = ViewKind::Day;
-                            self.status = format!("Jumped to {}", start.date.pretty());
+                            self.status = self
+                                .locale
+                                .fill(self.locale.jumped_to_template, &[&start.date.pretty()]);
                         }
                         self.query.clear();
                         self.editing = true;
@@ -2214,7 +2254,10 @@ impl App {
                 } else {
                     Weekday::Mon
                 };
-                self.status = format!("Week starts on {}", self.meta.week_start.long());
+                self.status = self.locale.fill(
+                    self.locale.week_starts_template,
+                    &[self.locale.weekday_long(self.meta.week_start)],
+                );
                 self.persist();
             }
             "sync-configure" if self.dialog.is_none() => {
@@ -2482,7 +2525,7 @@ impl App {
                     };
                     if removed > 0 {
                         self.reminder_engine.dismiss_event(&event_id);
-                        self.status = "Event series deleted".into();
+                        self.status = self.locale.event_series_deleted.into();
                         self.persist();
                     }
                     self.close_dialog();
@@ -2767,6 +2810,7 @@ fn detail_button_rects(
     r: Rect,
     recurring: bool,
     has_excluded: bool,
+    locale: LocaleNames,
 ) -> Vec<(Rect, &'static str, String)> {
     let y = r.bottom() - 58.0;
     let mut out = vec![
@@ -2774,20 +2818,20 @@ fn detail_button_rects(
             Rect::new(r.x() + 24.0, y, 116.0, 38.0),
             "delete",
             if recurring || has_excluded {
-                "Delete series".to_string()
+                locale.delete_series.to_string()
             } else {
-                "Delete event".to_string()
+                locale.delete_event.to_string()
             },
         ),
         (
             Rect::new(r.right() - 24.0 - 116.0 - 10.0 - 104.0, y, 104.0, 38.0),
             "edit",
-            "Edit".to_string(),
+            locale.edit.to_string(),
         ),
         (
             Rect::new(r.right() - 24.0 - 116.0, y, 116.0, 38.0),
             "close",
-            "Close".to_string(),
+            locale.close.to_string(),
         ),
     ];
     if recurring || has_excluded {
@@ -2797,13 +2841,13 @@ fn detail_button_rects(
             out.push((
                 Rect::new(x, y2, 150.0, 38.0),
                 "cancel-occ",
-                "Cancel occurrence".to_string(),
+                locale.cancel_occurrence.to_string(),
             ));
             x += 160.0;
             out.push((
                 Rect::new(x, y2, 140.0, 38.0),
                 "detach",
-                "Detach & edit".to_string(),
+                locale.detach_edit.to_string(),
             ));
             x += 150.0;
         }
@@ -2811,7 +2855,7 @@ fn detail_button_rects(
             out.push((
                 Rect::new(x, y2, 130.0, 38.0),
                 "restore",
-                "Restore excluded".to_string(),
+                locale.restore_excluded.to_string(),
             ));
         }
     }
@@ -2980,48 +3024,63 @@ fn chip(app: &App, text: &Text, p: &mut Painter, r: Rect, occ: &Occurrence, show
 }
 
 // ---------- accessible names ----------
-fn date_label(date: Date, today: Date, selected: bool, events: usize) -> String {
+fn date_label(
+    date: Date,
+    today: Date,
+    selected: bool,
+    events: usize,
+    locale: LocaleNames,
+) -> String {
     let mut label = format!(
         "{} {} {} {}",
-        date.weekday().long(),
+        locale.weekday_long(date.weekday()),
         date.day,
-        date.month_name(),
+        locale.month_name(date.month),
         date.year
     );
     if date == today {
-        label.push_str(", today");
+        label.push_str(&format!(", {}", locale.today.to_lowercase()));
     }
     if selected {
-        label.push_str(", selected");
+        label.push_str(&format!(", {}", locale.selected_word));
     }
     match events {
         0 => {}
-        1 => label.push_str(", 1 event"),
-        n => label.push_str(&format!(", {n} events")),
+        1 => label.push_str(&format!(", {}", locale.event_count_one)),
+        n => label.push_str(&format!(
+            ", {}",
+            locale.fill(locale.events_count_template, &[&n.to_string()])
+        )),
     }
     label
 }
 
-fn occurrence_label(occ: &Occurrence, calendar_name: &str) -> String {
+fn occurrence_label(occ: &Occurrence, calendar_name: &str, locale: LocaleNames) -> String {
     let when = if occ.all_day {
-        format!("{}, all day", occ.start.date.pretty())
+        format!(
+            "{}, {}",
+            occ.start.date.pretty(),
+            locale.all_day.to_lowercase()
+        )
     } else {
         format!(
-            "{}, {} to {}",
+            "{}, {}",
             occ.start.date.pretty(),
-            occ.start.time.pretty12(),
-            occ.end.time.pretty12()
+            locale.fill(
+                locale.time_range_template,
+                &[&occ.start.time.pretty12(), &occ.end.time.pretty12()],
+            )
         )
     };
     let mut label = format!("{}, {when}", occ.title);
     if !calendar_name.is_empty() {
-        label.push_str(&format!(", {calendar_name} calendar"));
+        label = locale.fill(locale.calendar_suffix_template, &[&label, calendar_name]);
     }
     if !occ.location.is_empty() {
         label.push_str(&format!(", {}", occ.location));
     }
     if occ.is_recurring {
-        label.push_str(", recurring");
+        label.push_str(&format!(", {}", locale.recurring_word));
     }
     label
 }
@@ -3055,14 +3114,20 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     suite::draw_background(&mut p, w, h, t.kind, &app.a11y.palette(t.kind));
 
     let sub = format!(
-        "{}  ·  {} calendars  ·  {} events{}  ·  {}",
+        "{}  ·  {}  ·  {}{}  ·  {}",
         app.period_title(),
-        app.store.calendars.len(),
-        app.store.events.len(),
+        app.locale.fill(
+            app.locale.calendars_count_template,
+            &[&app.store.calendars.len().to_string()],
+        ),
+        app.locale.fill(
+            app.locale.events_count_template,
+            &[&app.store.events.len().to_string()],
+        ),
         if app.demo {
-            "  ·  sample events, not your data"
+            format!("  ·  {}", app.locale.sample_events_note)
         } else {
-            ""
+            String::new()
         },
         app.sync_label()
     );
@@ -3101,9 +3166,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
     if !modal {
         for (i, (id, label, kind)) in [
-            ("theme:light", "Light theme", ThemeKind::Light),
-            ("theme:dark", "Dark theme", ThemeKind::Dark),
-            ("theme:glass", "Glass theme", ThemeKind::Glass),
+            ("theme:light", app.locale.light_theme, ThemeKind::Light),
+            ("theme:dark", app.locale.dark_theme, ThemeKind::Dark),
+            ("theme:glass", app.locale.glass_theme, ThemeKind::Glass),
         ]
         .iter()
         .enumerate()
@@ -3113,7 +3178,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 *id,
                 HitMeta::button(*label)
                     .role(ui::Role::RadioButton)
-                    .group("Theme")
+                    .group(app.locale.theme_group)
                     .checked(t.kind == *kind)
                     .selected(t.kind == *kind),
             );
@@ -3122,9 +3187,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             l.search,
             "search",
             HitMeta::button(if app.query.is_empty() {
-                "Search events".to_string()
+                app.locale.search.to_string()
             } else {
-                format!("Search events: {}", app.query)
+                app.locale.fill(app.locale.search_template, &[&app.query])
             })
             .role(ui::Role::TextField)
             .access_key('s')
@@ -3248,17 +3313,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
 
     if !modal {
-        let period = match app.view {
-            ViewKind::Month => "month",
-            ViewKind::Week => "week",
-            ViewKind::Day => "day",
-            ViewKind::Agenda => "week",
-            ViewKind::Year => "year",
-        };
+        let period = app.locale.view_label(match app.view {
+            ViewKind::Month => ViewKind::Month,
+            ViewKind::Week | ViewKind::Agenda => ViewKind::Week,
+            ViewKind::Day => ViewKind::Day,
+            ViewKind::Year => ViewKind::Year,
+        });
         app.hits.push_semantic(
             l.today_btn,
             "today",
-            HitMeta::button("Today")
+            HitMeta::button(app.locale.today)
                 .access_key('t')
                 .shortcut("Home")
                 .disabled(blocked),
@@ -3266,23 +3330,26 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.hits.push_semantic(
             l.prev_btn,
             "prev-period",
-            HitMeta::button(format!("Previous {period}"))
-                .shortcut("PageUp")
-                .disabled(blocked),
+            HitMeta::button(
+                app.locale
+                    .fill(app.locale.previous_period_template, &[period]),
+            )
+            .shortcut("PageUp")
+            .disabled(blocked),
         );
         app.hits.push_semantic(
             l.next_btn,
             "next-period",
-            HitMeta::button(format!("Next {period}"))
+            HitMeta::button(app.locale.fill(app.locale.next_period_template, &[period]))
                 .shortcut("PageDown")
                 .disabled(blocked),
         );
-        for (i, (id, label, key)) in [
-            ("view:month", "Month view", 'm'),
-            ("view:week", "Week view", 'w'),
-            ("view:day", "Day view", 'd'),
-            ("view:agenda", "Agenda view", 'a'),
-            ("view:year", "Year view", 'y'),
+        for (i, (id, view, key)) in [
+            ("view:month", ViewKind::Month, 'm'),
+            ("view:week", ViewKind::Week, 'w'),
+            ("view:day", ViewKind::Day, 'd'),
+            ("view:agenda", ViewKind::Agenda, 'a'),
+            ("view:year", ViewKind::Year, 'y'),
         ]
         .iter()
         .enumerate()
@@ -3290,19 +3357,22 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             app.hits.push_semantic(
                 l.view_btns[i],
                 *id,
-                HitMeta::button(*label)
-                    .role(ui::Role::RadioButton)
-                    .group("View")
-                    .access_key(*key)
-                    .checked(i == view_idx)
-                    .selected(i == view_idx)
-                    .disabled(blocked),
+                HitMeta::button(
+                    app.locale
+                        .fill(app.locale.view_template, &[app.locale.view_label(*view)]),
+                )
+                .role(ui::Role::RadioButton)
+                .group(app.locale.view_group)
+                .access_key(*key)
+                .checked(i == view_idx)
+                .selected(i == view_idx)
+                .disabled(blocked),
             );
         }
         app.hits.push_semantic(
             l.new_btn,
             "new-event",
-            HitMeta::button("New event")
+            HitMeta::button(app.locale.new_event)
                 .access_key('n')
                 .shortcut("Ctrl+N")
                 .disabled(blocked),
@@ -3370,22 +3440,39 @@ fn draw_reminder_banner(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         Color::WHITE,
     );
     let when = format!(
-        "Starts {} {} UTC{}{}",
-        due.occurrence_start.date.weekday().short(),
-        due.occurrence_start.time.hhmm(),
+        "{}{}{}",
+        app.locale.fill(
+            app.locale.starts_template,
+            &[
+                app.locale
+                    .weekday_short(due.occurrence_start.date.weekday()),
+                &due.occurrence_start.time.hhmm(),
+            ],
+        ),
         // A repeating alarm's banner says which firing this is,
         // so a repeat is not mistaken for a duplicate alert.
         if due.repeat_count > 0 {
             format!(
-                "  ·  firing {} of {}",
-                due.repeat_index + 1,
-                due.repeat_count + 1
+                "  ·  {}",
+                app.locale.fill(
+                    app.locale.firing_of_template,
+                    &[
+                        &(due.repeat_index + 1).to_string(),
+                        &(due.repeat_count + 1).to_string(),
+                    ],
+                )
             )
         } else {
             String::new()
         },
         if app.due_reminders.len() > 1 {
-            format!("  ·  +{} more", app.due_reminders.len() - 1)
+            format!(
+                "  ·  {}",
+                app.locale.fill(
+                    app.locale.more_template,
+                    &[&(app.due_reminders.len() - 1).to_string()]
+                )
+            )
         } else {
             String::new()
         }
@@ -3401,23 +3488,33 @@ fn draw_reminder_banner(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     app.hits.push_semantic(
         card,
         "reminder:bg",
-        HitMeta::button(format!("Reminder: {}. {when}", due.title))
-            .role(ui::Role::Dialog)
-            .disabled(true),
+        HitMeta::button(
+            app.locale
+                .fill(app.locale.reminder_banner_template, &[&due.title, &when]),
+        )
+        .role(ui::Role::Dialog)
+        .disabled(true),
     );
     app.hits.push_semantic(
         snooze,
         "reminder-snooze",
-        HitMeta::button(format!("Snooze reminder {} for 10 minutes", due.title))
-            .disabled(app.is_syncing()),
+        HitMeta::button(
+            app.locale
+                .fill(app.locale.snooze_reminder_template, &[&due.title]),
+        )
+        .disabled(app.is_syncing()),
     );
     app.hits.push_semantic(
         dismiss,
         "reminder-dismiss",
-        HitMeta::button(format!("Dismiss reminder {}", due.title)).disabled(app.is_syncing()),
+        HitMeta::button(
+            app.locale
+                .fill(app.locale.dismiss_reminder_template, &[&due.title]),
+        )
+        .disabled(app.is_syncing()),
     );
-    button(app, text, p, snooze, "Snooze 10 min", false);
-    button(app, text, p, dismiss, "Dismiss", true);
+    button(app, text, p, snooze, app.locale.snooze_10, false);
+    button(app, text, p, dismiss, app.locale.dismiss, true);
 }
 
 fn sidebar_colors(app: &App) -> (Color, Color, Color) {
@@ -3518,9 +3615,10 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                         app.today,
                         cell.is_selected,
                         cell.occurrences.len(),
+                        app.locale,
                     ))
                     .role(ui::Role::ListItem)
-                    .group("Mini calendar days")
+                    .group(app.locale.mini_calendar_days)
                     .selected(cell.is_selected)
                     .disabled(blocked),
                 );
@@ -3558,7 +3656,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             app.hits.push_semantic(
                 add_r,
                 "calendar-new",
-                HitMeta::button("Add calendar").disabled(blocked),
+                HitMeta::button(app.locale.add_calendar).disabled(blocked),
             );
         }
     }
@@ -3621,23 +3719,35 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             app.hits.push_semantic(
                 r,
                 format!("calendar:{i}"),
-                HitMeta::button(format!(
-                    "{} calendar, {} events, {}",
-                    cal.name,
-                    count,
-                    if cal.visible { "shown" } else { "hidden" }
-                ))
+                HitMeta::button(
+                    app.locale.fill(
+                        app.locale.calendar_row_template,
+                        &[
+                            &cal.name,
+                            &count.to_string(),
+                            &if cal.visible {
+                                app.locale.shown_label
+                            } else {
+                                app.locale.hidden_label
+                            }
+                            .to_lowercase(),
+                        ],
+                    ),
+                )
                 .role(ui::Role::CheckBox)
-                .group("Calendars")
+                .group(app.locale.calendars)
                 .checked(cal.visible)
                 .disabled(blocked),
             );
             app.hits.push_semantic(
                 Rect::new(r.right() - 28.0, r.y(), 28.0, r.height()),
                 format!("calendar-edit:{i}"),
-                HitMeta::button(format!("Edit {} calendar", cal.name))
-                    .group("Calendar edit")
-                    .disabled(blocked),
+                HitMeta::button(
+                    app.locale
+                        .fill(app.locale.edit_calendar_template, &[&cal.name]),
+                )
+                .group(app.locale.calendar_edit_group)
+                .disabled(blocked),
             );
         }
     }
@@ -3647,7 +3757,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     bell_icon(p, sb.x() + 22.0, ry - 16.0, BRAND);
     text.draw(
         p,
-        "UPCOMING REMINDERS",
+        &app.locale.upcoming_reminders.to_uppercase(),
         sb.x() + 36.0,
         ry - 12.0,
         11.5,
@@ -3658,7 +3768,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     if due.is_empty() {
         text.draw(
             p,
-            "None in the next 7 days",
+            app.locale.none_next_7,
             sb.x() + 16.0,
             ry + 14.0,
             12.5,
@@ -3668,7 +3778,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             app.hits.push_semantic(
                 Rect::new(sb.x() + 12.0, ry, sb.width() - 24.0, 24.0),
                 "upcoming-reminders:none",
-                HitMeta::button("Upcoming reminders: none in the next 7 days")
+                HitMeta::button(app.locale.upcoming_none_a11y)
                     .role(ui::Role::Label)
                     .disabled(true),
             );
@@ -3709,9 +3819,15 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             // never implies it repeats with the series.
             let lead = if r.absolute {
                 if r.repeat_count == 0 {
-                    "once".to_string()
+                    app.locale.once_word.to_string()
                 } else {
-                    format!("firing {}/{}", r.repeat_index + 1, r.repeat_count + 1)
+                    app.locale.fill(
+                        app.locale.firing_template,
+                        &[
+                            &(r.repeat_index + 1).to_string(),
+                            &(r.repeat_count + 1).to_string(),
+                        ],
+                    )
                 }
             } else if r.repeat_count == 0 {
                 r.label().to_lowercase()
@@ -3723,7 +3839,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             };
             let when = format!(
                 "{} {} · {} · {}",
-                r.trigger.date.weekday().short(),
+                app.locale.weekday_short(r.trigger.date.weekday()),
                 r.trigger.date.day,
                 r.trigger.time.pretty12(),
                 lead
@@ -3740,16 +3856,18 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                 app.hits.push_semantic(
                     Rect::new(sb.x() + 12.0, y - 14.0, sb.width() - 24.0, 34.0),
                     format!("upcoming-reminder:{i}"),
-                    HitMeta::button(format!(
-                        "Upcoming reminder: {}, {} {} at {}, {}",
-                        r.title,
-                        r.trigger.date.weekday().long(),
-                        r.trigger.date.day,
-                        r.trigger.time.pretty12(),
-                        r.label()
+                    HitMeta::button(app.locale.fill(
+                        app.locale.upcoming_reminder_template,
+                        &[
+                            &r.title,
+                            app.locale.weekday_long(r.trigger.date.weekday()),
+                            &r.trigger.date.day.to_string(),
+                            &r.trigger.time.pretty12(),
+                            &r.label(),
+                        ],
                     ))
                     .role(ui::Role::ListItem)
-                    .group("Upcoming reminders")
+                    .group(app.locale.upcoming_reminders)
                     .disabled(true),
                 );
             }
@@ -3769,7 +3887,14 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             },
         );
         p.border(card, 10.0, 1.0, Color::WHITE.with_alpha(36));
-        text.draw(p, "SYNC", card.x() + 14.0, card.y() + 22.0, 11.0, faint);
+        text.draw(
+            p,
+            &app.locale.sync_heading.to_uppercase(),
+            card.x() + 14.0,
+            card.y() + 22.0,
+            11.0,
+            faint,
+        );
         text.draw(
             p,
             &text.fit(&app.sync_label(), 12.0, card.width() - 28.0),
@@ -3781,9 +3906,9 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             if app.incremental_sync() {
-                "Incremental \u{b7} click to configure"
+                app.locale.incremental_configure
             } else {
-                "Click to configure CalDAV"
+                app.locale.click_configure_caldav
             },
             card.x() + 14.0,
             card.y() + 56.0,
@@ -3795,7 +3920,10 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         p.border(toggle, 8.0, 1.0, Color::WHITE.with_alpha(36));
         text.draw_center(
             p,
-            &format!("Week: {}", app.week_start().short()),
+            &app.locale.fill(
+                app.locale.week_template,
+                &[app.locale.weekday_short(app.week_start())],
+            ),
             toggle.center().x,
             toggle.center().y + 4.5,
             11.5,
@@ -3806,15 +3934,18 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             app.hits.push_semantic(
                 card,
                 "sync-configure",
-                HitMeta::button(format!("Configure CalDAV sync. {}", app.sync_label()))
-                    .disabled(blocked),
+                HitMeta::button(
+                    app.locale
+                        .fill(app.locale.configure_caldav_template, &[&app.sync_label()]),
+                )
+                .disabled(blocked),
             );
             app.hits.push_semantic(
                 toggle,
                 "week-start",
-                HitMeta::button(format!(
-                    "Week starts on {}. Activate to change",
-                    app.week_start().long()
+                HitMeta::button(app.locale.fill(
+                    app.locale.week_starts_activate_template,
+                    &[app.locale.weekday_long(app.week_start())],
                 ))
                 .disabled(blocked),
             );
@@ -3834,21 +3965,23 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw(
             p,
-            "RECURRENCE",
+            &app.locale.recurrence_heading.to_uppercase(),
             card.x() + 14.0,
             card.y() + 22.0,
             11.0,
             faint,
         );
-        let line = format!(
-            "{} recurring series · {} exception{}",
-            summary.recurring_series,
-            summary.excluded_occurrences,
-            if summary.excluded_occurrences == 1 {
-                ""
-            } else {
-                "s"
-            }
+        let line = app.locale.fill(
+            app.locale.recurring_line_template,
+            &[
+                &summary.recurring_series.to_string(),
+                &summary.excluded_occurrences.to_string(),
+                if summary.excluded_occurrences == 1 {
+                    app.locale.exception_word
+                } else {
+                    app.locale.exceptions_word
+                },
+            ],
         );
         text.draw(
             p,
@@ -3860,7 +3993,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw(
             p,
-            &text.fit("Detach or cancel one at a time", 11.0, card.width() - 28.0),
+            &text.fit(app.locale.detach_cancel_hint, 11.0, card.width() - 28.0),
             card.x() + 14.0,
             card.y() + 58.0,
             11.0,
@@ -3873,9 +4006,12 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         app.hits.push_semantic(
             Rect::new(sb.x() + 12.0, sb.bottom() - 104.0, sb.width() - 24.0, 66.0),
             "recurrence-summary",
-            HitMeta::button(format!(
-                "Recurrence: {} recurring series, {} excluded occurrences",
-                summary.recurring_series, summary.excluded_occurrences
+            HitMeta::button(app.locale.fill(
+                app.locale.recurrence_summary_template,
+                &[
+                    &summary.recurring_series.to_string(),
+                    &summary.excluded_occurrences.to_string(),
+                ],
             ))
             .role(ui::Role::Label)
             .disabled(true),
@@ -4008,9 +4144,10 @@ fn draw_month(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                         app.today,
                         cell.is_selected,
                         cell.occurrences.len(),
+                        app.locale,
                     ))
                     .role(ui::Role::ListItem)
-                    .group("Month days")
+                    .group(app.locale.month_days)
                     .selected(cell.is_selected)
                     .disabled(blocked),
                 );
@@ -4035,9 +4172,9 @@ fn draw_month(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                     app.hits.push_semantic(
                         cr,
                         event_hit_id("event", occ, cell.date),
-                        HitMeta::button(occurrence_label(occ, &cal_name))
+                        HitMeta::button(occurrence_label(occ, &cal_name, app.locale))
                             .role(ui::Role::ListItem)
-                            .group("Events")
+                            .group(app.locale.events_group)
                             .disabled(blocked),
                     );
                 }
@@ -4045,7 +4182,8 @@ fn draw_month(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             if more > 0 {
                 text.draw(
                     p,
-                    &format!("+{more} more"),
+                    &app.locale
+                        .fill(app.locale.more_template, &[&more.to_string()]),
                     r.x() + 8.0,
                     r.y() + 30.0 + shown.len() as f32 * 21.0 + 13.0,
                     11.0,
@@ -4060,9 +4198,12 @@ fn draw_month(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                             18.0,
                         ),
                         format!("more-events:{}", cell.date.iso()),
-                        HitMeta::button(format!("{more} more events on {}", cell.date.pretty()))
-                            .role(ui::Role::Label)
-                            .disabled(true),
+                        HitMeta::button(app.locale.fill(
+                            app.locale.more_events_on_template,
+                            &[&more.to_string(), &cell.date.pretty()],
+                        ))
+                        .role(ui::Role::Label)
+                        .disabled(true),
                     );
                 }
             }
@@ -4152,9 +4293,10 @@ fn draw_year(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                         app.today,
                         cell.is_selected,
                         cell.event_count,
+                        app.locale,
                     ))
                     .role(ui::Role::ListItem)
-                    .group("Year days")
+                    .group(app.locale.year_days)
                     .selected(cell.is_selected)
                     .disabled(blocked),
                 );
@@ -4190,7 +4332,7 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
         let x = area.x() + gutter + col_w * i as f32;
         text.draw_center(
             p,
-            day.date.weekday().short(),
+            app.locale.weekday_short(day.date.weekday()),
             x + col_w / 2.0,
             area.y() + 18.0,
             12.0,
@@ -4239,9 +4381,14 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
                     app.today,
                     day.date == app.focus,
                     day.all_day.len() + day.blocks.len(),
+                    app.locale,
                 ))
                 .role(ui::Role::ListItem)
-                .group(if days.len() > 1 { "Week days" } else { "Day" })
+                .group(if days.len() > 1 {
+                    app.locale.week_days
+                } else {
+                    app.locale.view_label(ViewKind::Day)
+                })
                 .selected(day.date == app.focus)
                 .disabled(blocked),
             );
@@ -4263,9 +4410,9 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
                 app.hits.push_semantic(
                     cr,
                     event_hit_id("event", occ, day.date),
-                    HitMeta::button(occurrence_label(occ, &cal_name))
+                    HitMeta::button(occurrence_label(occ, &cal_name, app.locale))
                         .role(ui::Role::ListItem)
-                        .group("Events")
+                        .group(app.locale.events_group)
                         .disabled(blocked),
                 );
             }
@@ -4283,7 +4430,7 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
     }
     text.draw_right(
         p,
-        "All day",
+        app.locale.all_day,
         area.x() + gutter - 8.0,
         area.y() + header_h + 18.0,
         11.0,
@@ -4348,9 +4495,9 @@ fn draw_timeline(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, days: 
                 app.hits.push_semantic(
                     r,
                     event_hit_id("event", &block.occurrence, day.date),
-                    HitMeta::button(occurrence_label(&block.occurrence, &cal_name))
+                    HitMeta::button(occurrence_label(&block.occurrence, &cal_name, app.locale))
                         .role(ui::Role::ListItem)
-                        .group("Events")
+                        .group(app.locale.events_group)
                         .disabled(blocked),
                 );
             }
@@ -4426,7 +4573,14 @@ fn draw_day(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         l.main.width() * 0.38 - 30.0,
         l.main.height() - 32.0,
     );
-    text.draw(p, "SCHEDULE", side.x(), side.y() + 14.0, 11.5, t.text_faint);
+    text.draw(
+        p,
+        &app.locale.schedule_heading.to_uppercase(),
+        side.x(),
+        side.y() + 14.0,
+        11.5,
+        t.text_faint,
+    );
     let mut y = side.y() + 30.0;
     let mut rows: Vec<&Occurrence> = dv.all_day.iter().collect();
     rows.extend(dv.blocks.iter().map(|b| &b.occurrence));
@@ -4435,17 +4589,17 @@ fn draw_day(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             app.hits.push_semantic(
                 Rect::new(side.x(), y, side.width(), 52.0),
                 "schedule:none",
-                HitMeta::button(format!(
-                    "Schedule for {}: nothing scheduled",
-                    app.focus.pretty()
-                ))
+                HitMeta::button(
+                    app.locale
+                        .fill(app.locale.schedule_none_template, &[&app.focus.pretty()]),
+                )
                 .role(ui::Role::Label)
                 .disabled(true),
             );
         }
         text.draw(
             p,
-            "Nothing scheduled",
+            app.locale.nothing_scheduled,
             side.x(),
             y + 16.0,
             13.5,
@@ -4453,7 +4607,8 @@ fn draw_day(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw(
             p,
-            "Use New event to add one.",
+            &app.locale
+                .fill(app.locale.use_new_event_template, &[app.locale.new_event]),
             side.x(),
             y + 38.0,
             12.5,
@@ -4475,7 +4630,7 @@ fn draw_day(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             t.text,
         );
         let when = if occ.all_day {
-            "All day".to_string()
+            app.locale.all_day.to_string()
         } else {
             format!(
                 "{} – {}",
@@ -4505,9 +4660,9 @@ fn draw_day(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             app.hits.push_semantic(
                 Rect::new(side.x(), y, side.width(), 52.0),
                 event_hit_id("schedule-event", occ, occ.start.date),
-                HitMeta::button(occurrence_label(occ, &cal_name))
+                HitMeta::button(occurrence_label(occ, &cal_name, app.locale))
                     .role(ui::Role::ListItem)
-                    .group("Schedule events")
+                    .group(app.locale.schedule_events)
                     .disabled(app.is_syncing()),
             );
         }
@@ -4527,14 +4682,14 @@ fn draw_agenda(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             app.hits.push_semantic(
                 Rect::new(main.x() + 24.0, y, main.width() - 48.0, 40.0),
                 "agenda:none",
-                HitMeta::button("Agenda: nothing in the next 30 days")
+                HitMeta::button(app.locale.agenda_none_a11y)
                     .role(ui::Role::Label)
                     .disabled(true),
             );
         }
         text.draw(
             p,
-            "Nothing in the next 30 days",
+            app.locale.nothing_next_30,
             main.x() + 24.0,
             y + 20.0,
             15.0,
@@ -4547,13 +4702,13 @@ fn draw_agenda(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             break;
         }
         let label = if day.is_today {
-            format!("Today · {}", day.date.pretty())
+            format!("{} · {}", app.locale.today, day.date.pretty())
         } else {
             format!(
                 "{} · {} {} {}",
-                day.date.weekday().long(),
+                app.locale.weekday_long(day.date.weekday()),
                 day.date.day,
-                &day.date.month_name()[..3],
+                app.locale.months_short[(day.date.month - 1) as usize],
                 day.date.year
             )
         };
@@ -4577,6 +4732,7 @@ fn draw_agenda(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                     app.today,
                     day.date == app.focus,
                     day.occurrences.len(),
+                    app.locale,
                 ))
                 .role(ui::Role::Label)
                 .disabled(true),
@@ -4598,7 +4754,7 @@ fn draw_agenda(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             let color = app.calendar_color(&occ.calendar_id);
             p.rounded_rect(Rect::new(row.x(), row.y() + 5.0, 5.0, 28.0), 2.5, color);
             let when = if occ.all_day {
-                "All day".to_string()
+                app.locale.all_day.to_string()
             } else {
                 format!(
                     "{} – {}",
@@ -4641,9 +4797,9 @@ fn draw_agenda(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                 app.hits.push_semantic(
                     row,
                     event_hit_id("agenda-event", occ, day.date),
-                    HitMeta::button(occurrence_label(occ, &cal_name))
+                    HitMeta::button(occurrence_label(occ, &cal_name, app.locale))
                         .role(ui::Role::ListItem)
-                        .group("Agenda events")
+                        .group(app.locale.agenda_events)
                         .disabled(blocked),
                 );
             }
@@ -4670,14 +4826,17 @@ fn draw_search_results(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) 
     app.hits.push_semantic(
         r,
         "search-results:bg",
-        HitMeta::button(format!("Search results for {}", app.query))
-            .role(ui::Role::List)
-            .disabled(true),
+        HitMeta::button(
+            app.locale
+                .fill(app.locale.search_results_for_template, &[&app.query]),
+        )
+        .role(ui::Role::List)
+        .disabled(true),
     );
     if hits.is_empty() {
         text.draw(
             p,
-            "No matching events",
+            app.locale.no_matching_events,
             r.x() + 16.0,
             r.y() + 28.0,
             13.0,
@@ -4712,7 +4871,7 @@ fn draw_search_results(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) 
             format!("search-result:{i}"),
             HitMeta::button(label.clone())
                 .role(ui::Role::ListItem)
-                .group("Search results")
+                .group(app.locale.search_results_group)
                 .selected(i == 0)
                 .disabled(app.is_syncing()),
         );
@@ -4768,12 +4927,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         Rect::new(0.0, 0.0, w, h),
         "dialog:bg",
         HitMeta::button(match &app.dialog {
-            Some(Dialog::New(form)) if form.editing_id.is_some() => "Edit event dialog",
-            Some(Dialog::New(_)) => "New event dialog",
-            Some(Dialog::Detail { .. }) => "Event details dialog",
-            Some(Dialog::CalDav(_)) => "CalDAV sync dialog",
-            Some(Dialog::Calendar(_)) => "Calendar dialog",
-            None => "Dialog",
+            Some(Dialog::New(form)) if form.editing_id.is_some() => app.locale.edit_event_dialog,
+            Some(Dialog::New(_)) => app.locale.new_event_dialog,
+            Some(Dialog::Detail { .. }) => app.locale.event_details_dialog,
+            Some(Dialog::CalDav(_)) => app.locale.caldav_sync_dialog,
+            Some(Dialog::Calendar(_)) => app.locale.calendar_dialog,
+            None => app.locale.dialog_word,
         })
         .role(ui::Role::Dialog)
         .disabled(true),
@@ -4784,9 +4943,9 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 if form.editing_id.is_some() {
-                    "Edit event"
+                    app.locale.edit_event
                 } else {
-                    "New event"
+                    app.locale.new_event
                 },
                 r.x() + 24.0,
                 r.y() + 40.0,
@@ -4796,8 +4955,8 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             // Page tabs: Event | Reminders.
             let tab_y = r.y() + 18.0;
             for (i, (id, label)) in [
-                ("form:page-event", "Event"),
-                ("form:page-reminders", "Reminders"),
+                ("form:page-event", app.locale.event_tab),
+                ("form:page-reminders", app.locale.reminders),
             ]
             .iter()
             .enumerate()
@@ -4822,9 +4981,9 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 app.hits.push_semantic(
                     tr,
                     *id,
-                    HitMeta::button(format!("{label} page"))
+                    HitMeta::button(app.locale.fill(app.locale.page_template, &[label]))
                         .role(ui::Role::RadioButton)
-                        .group("Event dialog pages")
+                        .group(app.locale.event_dialog_pages)
                         .checked(selected)
                         .selected(selected)
                         .disabled(blocked),
@@ -4833,11 +4992,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 if form.page == 1 {
-                    "Reminders for this event. Relative fires each occurrence; absolute fires once."
+                    app.locale.reminders_page_hint
                 } else if form.editing_id.is_some() {
-                    "Editing the series. A custom recurrence rule is kept unless you change Repeats."
+                    app.locale.editing_series_hint
                 } else {
-                    "Click a row to change it. Type in title, location, notes or attendees."
+                    app.locale.click_row_hint
                 },
                 r.x() + 24.0,
                 r.y() + 62.0,
@@ -4850,14 +5009,14 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 .calendars
                 .get(form.calendar_idx % app.store.calendars.len().max(1))
                 .map(|c| c.name.clone())
-                .unwrap_or_else(|| "(none)".into());
+                .unwrap_or_else(|| app.locale.none_paren.into());
             // (label, value, hit id, is_text)
             let rows: Vec<(String, String, &'static str, bool)> = if form.page == 0 {
                 vec![
                     (
-                        "Title".into(),
+                        app.locale.title_label.into(),
                         if form.title.is_empty() {
-                            "Untitled event".into()
+                            app.locale.untitled_event.into()
                         } else {
                             form.title.clone()
                         },
@@ -4865,9 +5024,9 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         true,
                     ),
                     (
-                        "Location".into(),
+                        app.locale.location_label.into(),
                         if form.location.is_empty() {
-                            "Add location".into()
+                            app.locale.add_location.into()
                         } else {
                             form.location.clone()
                         },
@@ -4875,9 +5034,9 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         true,
                     ),
                     (
-                        "Notes".into(),
+                        app.locale.notes_label.into(),
                         if form.description.is_empty() {
-                            "Add notes".into()
+                            app.locale.add_notes.into()
                         } else {
                             form.description.clone()
                         },
@@ -4885,20 +5044,25 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         true,
                     ),
                     (
-                        "Attendees".into(),
+                        app.locale.attendees_label.into(),
                         if form.attendees.is_empty() {
-                            "Add emails, comma separated".into()
+                            app.locale.add_attendees_hint.into()
                         } else {
                             form.attendees.clone()
                         },
                         "form:attendees",
                         true,
                     ),
-                    ("Date".into(), form.date.pretty(), "form:date-next", false),
                     (
-                        "Starts".into(),
+                        app.locale.date_label.into(),
+                        form.date.pretty(),
+                        "form:date-next",
+                        false,
+                    ),
+                    (
+                        app.locale.starts_label.into(),
                         if form.all_day {
-                            "All day".into()
+                            app.locale.all_day.into()
                         } else {
                             TimeOfDay::hm(form.start_hour, form.start_minute).pretty12()
                         },
@@ -4906,61 +5070,73 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         false,
                     ),
                     (
-                        "Duration".into(),
+                        app.locale.duration_label.into(),
                         if form.all_day {
                             let days = (form.duration_minutes / 1440).max(1);
-                            if days == 1 {
-                                "1 day".into()
-                            } else {
-                                format!("{days} days")
-                            }
+                            format!(
+                                "{days} {}",
+                                if days == 1 {
+                                    app.locale.unit_day
+                                } else {
+                                    app.locale.unit_days
+                                }
+                            )
                         } else {
                             match form.duration_minutes {
-                                30 => "30 minutes".into(),
-                                60 => "1 hour".into(),
-                                120 => "2 hours".into(),
-                                240 => "4 hours".into(),
-                                m => format!("{m} minutes"),
+                                30 => format!("30 {}", app.locale.unit_minutes),
+                                60 => format!("1 {}", app.locale.unit_hour),
+                                120 => format!("2 {}", app.locale.unit_hours),
+                                240 => format!("4 {}", app.locale.unit_hours),
+                                m => format!("{m} {}", app.locale.unit_minutes),
                             }
                         },
                         "form:duration",
                         false,
                     ),
                     (
-                        "All day".into(),
+                        app.locale.all_day.into(),
                         if form.all_day {
-                            "On".into()
+                            app.locale.on_word.into()
                         } else {
-                            "Off".into()
+                            app.locale.off_word.into()
                         },
                         "form:all-day",
                         false,
                     ),
-                    ("Calendar".into(), cal_name, "form:calendar", false),
                     (
-                        "Timezone".into(),
+                        app.locale.calendar_label.into(),
+                        cal_name,
+                        "form:calendar",
+                        false,
+                    ),
+                    (
+                        app.locale.timezone_label.into(),
                         form.event_timezone.label(),
                         "form:timezone",
                         false,
                     ),
                     (
-                        "Repeats".into(),
-                        recurrence_choice_label(form),
+                        app.locale.repeats_label.into(),
+                        recurrence_choice_label(form, app.locale),
                         "form:recurrence",
                         false,
                     ),
                     (
-                        "Every".into(),
+                        app.locale.every_label.into(),
                         match form.recurrence_choice {
                             RecurrenceChoice::None | RecurrenceChoice::Custom => "—".into(),
                             _ => format!(
                                 "{} {}",
                                 form.recurrence_interval,
-                                match form.recurrence_choice {
-                                    RecurrenceChoice::Daily => "day(s)",
-                                    RecurrenceChoice::Weekly => "week(s)",
-                                    RecurrenceChoice::Monthly => "month(s)",
-                                    _ => "year(s)",
+                                match (form.recurrence_choice, form.recurrence_interval == 1) {
+                                    (RecurrenceChoice::Daily, true) => app.locale.unit_day,
+                                    (RecurrenceChoice::Daily, false) => app.locale.unit_days,
+                                    (RecurrenceChoice::Weekly, true) => app.locale.unit_week,
+                                    (RecurrenceChoice::Weekly, false) => app.locale.unit_weeks,
+                                    (RecurrenceChoice::Monthly, true) => app.locale.unit_month,
+                                    (RecurrenceChoice::Monthly, false) => app.locale.unit_months,
+                                    (_, true) => app.locale.unit_year,
+                                    (_, false) => app.locale.unit_years,
                                 }
                             ),
                         },
@@ -4968,24 +5144,26 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         false,
                     ),
                     (
-                        "Ends".into(),
+                        app.locale.ends_label.into(),
                         match form.recurrence_choice {
                             RecurrenceChoice::None | RecurrenceChoice::Custom => "—".into(),
                             _ => match form.recurrence_count {
-                                None => "Never".into(),
-                                Some(n) => format!("After {n} times"),
+                                None => app.locale.never_word.into(),
+                                Some(n) => app
+                                    .locale
+                                    .fill(app.locale.after_times_template, &[&n.to_string()]),
                             },
                         },
                         "form:recurrence-end",
                         false,
                     ),
                     (
-                        "Status".into(),
+                        app.locale.status_label.into(),
                         match (form.status, form.busy) {
-                            (EventStatus::Tentative, _) => "Tentative".into(),
-                            (EventStatus::Cancelled, _) => "Cancelled".into(),
-                            (_, false) => "Free".into(),
-                            _ => "Busy".into(),
+                            (EventStatus::Tentative, _) => app.locale.tentative.into(),
+                            (EventStatus::Cancelled, _) => app.locale.cancelled_word.into(),
+                            (_, false) => app.locale.free_word.into(),
+                            _ => app.locale.busy_word.into(),
                         },
                         "form:status",
                         false,
@@ -4994,21 +5172,23 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             } else {
                 vec![
                     (
-                        "Reminder".into(),
+                        app.locale.reminder.into(),
                         form.reminder_minutes
                             .map(|m| Reminder::display(m).label())
-                            .unwrap_or_else(|| "None".into()),
+                            .unwrap_or_else(|| app.locale.none_word.into()),
                         "form:reminder",
                         false,
                     ),
                     (
-                        "Repeat".into(),
+                        app.locale.repeat_label.into(),
                         if form.repeat_count.trim().is_empty() {
-                            "Off".into()
+                            app.locale.off_word.into()
                         } else {
                             match form.repeat_count.trim().parse::<u32>() {
-                                Ok(1) => "1 more time".into(),
-                                Ok(n) => format!("{n} more times"),
+                                Ok(1) => app.locale.more_time_one.into(),
+                                Ok(n) => app
+                                    .locale
+                                    .fill(app.locale.more_times_template, &[&n.to_string()]),
                                 Err(_) => form.repeat_count.clone(),
                             }
                         },
@@ -5016,23 +5196,26 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         true,
                     ),
                     (
-                        "Repeat every".into(),
+                        app.locale.repeat_every_label.into(),
                         {
                             let amount = form.repeat_interval_amount.trim();
                             if amount.is_empty() {
-                                format!("— {}", form.repeat_interval_unit.label(2))
+                                format!("— {}", form.repeat_interval_unit.label(app.locale, 2))
                             } else {
                                 let n: i64 = amount.parse().unwrap_or(2);
-                                format!("{amount} {}", form.repeat_interval_unit.label(n))
+                                format!(
+                                    "{amount} {}",
+                                    form.repeat_interval_unit.label(app.locale, n)
+                                )
                             }
                         },
                         "form:repeat-interval",
                         true,
                     ),
                     (
-                        "At (absolute)".into(),
+                        app.locale.at_absolute_label.into(),
                         if form.abs_at.trim().is_empty() {
-                            "None - type YYYY-MM-DD HH:MM".into()
+                            app.locale.none_type_hint.into()
                         } else {
                             format!(
                                 "{} {}",
@@ -5044,13 +5227,15 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         true,
                     ),
                     (
-                        "At repeat".into(),
+                        app.locale.at_repeat_label.into(),
                         if form.abs_repeat_count.trim().is_empty() {
-                            "Off".into()
+                            app.locale.off_word.into()
                         } else {
                             match form.abs_repeat_count.trim().parse::<u32>() {
-                                Ok(1) => "1 more time".into(),
-                                Ok(n) => format!("{n} more times"),
+                                Ok(1) => app.locale.more_time_one.into(),
+                                Ok(n) => app
+                                    .locale
+                                    .fill(app.locale.more_times_template, &[&n.to_string()]),
                                 Err(_) => form.abs_repeat_count.clone(),
                             }
                         },
@@ -5058,29 +5243,32 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         true,
                     ),
                     (
-                        "At repeat every".into(),
+                        app.locale.at_repeat_every_label.into(),
                         {
                             let amount = form.abs_repeat_interval_amount.trim();
                             if amount.is_empty() {
-                                format!("— {}", form.abs_repeat_interval_unit.label(2))
+                                format!("— {}", form.abs_repeat_interval_unit.label(app.locale, 2))
                             } else {
                                 let n: i64 = amount.parse().unwrap_or(2);
-                                format!("{amount} {}", form.abs_repeat_interval_unit.label(n))
+                                format!(
+                                    "{amount} {}",
+                                    form.abs_repeat_interval_unit.label(app.locale, n)
+                                )
                             }
                         },
                         "form:abs-repeat-interval",
                         true,
                     ),
                     (
-                        "Convert".into(),
+                        app.locale.convert_label.into(),
                         match (
                             form.reminder_minutes.is_some(),
                             !form.abs_at.trim().is_empty(),
                         ) {
-                            (true, true) => "Clear one reminder first".into(),
-                            (true, false) => "Relative -> Absolute (fires once)".into(),
-                            (false, true) => "Absolute -> Relative (each occurrence)".into(),
-                            (false, false) => "Set a reminder first".into(),
+                            (true, true) => app.locale.clear_one_reminder_first.into(),
+                            (true, false) => app.locale.relative_to_absolute.into(),
+                            (false, true) => app.locale.absolute_to_relative.into(),
+                            (false, false) => app.locale.set_reminder_first.into(),
                         },
                         "form:convert",
                         false,
@@ -5142,12 +5330,15 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 let meta = if *is_text {
                     HitMeta::button(row_label)
                         .role(ui::Role::TextField)
-                        .group("Event fields")
+                        .group(app.locale.event_fields)
                         .disabled(blocked)
                 } else {
-                    HitMeta::button(format!("{row_label}. Activate to change"))
-                        .group("Event fields")
-                        .disabled(blocked)
+                    HitMeta::button(
+                        app.locale
+                            .fill(app.locale.activate_to_change_template, &[&row_label]),
+                    )
+                    .group(app.locale.event_fields)
+                    .disabled(blocked)
                 };
                 app.hits.push_semantic(fr, *id, meta);
                 // Stepper sub-hits: date prev, repeat count -/+,
@@ -5156,9 +5347,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     app.hits.push_semantic(
                         Rect::new(fr.right() - 54.0, fr.y(), 24.0, fr.height()),
                         "form:date-prev",
-                        HitMeta::button(format!("Previous day. {label}: {value}"))
-                            .group("Event fields")
-                            .disabled(blocked),
+                        HitMeta::button(
+                            app.locale
+                                .fill(app.locale.previous_day_template, &[label, value]),
+                        )
+                        .group(app.locale.event_fields)
+                        .disabled(blocked),
                     );
                 }
                 if *id == "form:repeat-count" || *id == "form:abs-repeat-count" {
@@ -5170,16 +5364,22 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     app.hits.push_semantic(
                         Rect::new(fr.right() - 54.0, fr.y(), 24.0, fr.height()),
                         dec,
-                        HitMeta::button(format!("Decrease. {label}: {value}"))
-                            .group("Event fields")
-                            .disabled(blocked),
+                        HitMeta::button(
+                            app.locale
+                                .fill(app.locale.decrease_template, &[label, value]),
+                        )
+                        .group(app.locale.event_fields)
+                        .disabled(blocked),
                     );
                     app.hits.push_semantic(
                         Rect::new(fr.right() - 30.0, fr.y(), 30.0, fr.height()),
                         inc,
-                        HitMeta::button(format!("Increase. {label}: {value}"))
-                            .group("Event fields")
-                            .disabled(blocked),
+                        HitMeta::button(
+                            app.locale
+                                .fill(app.locale.increase_template, &[label, value]),
+                        )
+                        .group(app.locale.event_fields)
+                        .disabled(blocked),
                     );
                     chevron(p, fr.right() - 42.0, fr.center().y, -1.0, t.text_faint);
                     chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
@@ -5193,9 +5393,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     app.hits.push_semantic(
                         Rect::new(fr.right() - 30.0, fr.y(), 30.0, fr.height()),
                         unit,
-                        HitMeta::button(format!("Change unit. {label}: {value}"))
-                            .group("Event fields")
-                            .disabled(blocked),
+                        HitMeta::button(
+                            app.locale
+                                .fill(app.locale.change_unit_template, &[label, value]),
+                        )
+                        .group(app.locale.event_fields)
+                        .disabled(blocked),
                     );
                     chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
                 }
@@ -5203,8 +5406,8 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             app.hits.push_semantic(
                 cancel,
                 "form:cancel",
-                HitMeta::button("Cancel")
-                    .group("Event actions")
+                HitMeta::button(app.locale.cancel)
+                    .group(app.locale.event_actions)
                     .access_key('c')
                     .disabled(blocked),
             );
@@ -5212,11 +5415,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 primary,
                 "form:save",
                 HitMeta::button(if form.editing_id.is_some() {
-                    "Save changes"
+                    app.locale.save_changes
                 } else {
-                    "Save event"
+                    app.locale.save_event
                 })
-                .group("Event actions")
+                .group(app.locale.event_actions)
                 .access_key('s')
                 .shortcut("Enter")
                 .disabled(blocked),
@@ -5226,17 +5429,13 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             } else {
                 (
                     match form.recurrence_choice {
-                        RecurrenceChoice::Custom => {
-                            "Custom recurrence preserved. Cycle Repeats to replace it.".into()
-                        }
-                        RecurrenceChoice::None => {
-                            "One-time event. Reminders are on the Reminders page.".into()
-                        }
-                        _ => format!(
-                            "Repeats: {}. Reminders are on the Reminders page.",
-                            form_recurrence(form)
+                        RecurrenceChoice::Custom => app.locale.custom_recurrence_hint.into(),
+                        RecurrenceChoice::None => app.locale.one_time_hint.into(),
+                        _ => app.locale.fill(
+                            app.locale.repeats_hint_template,
+                            &[&form_recurrence(form)
                                 .map(|r| r.describe())
-                                .unwrap_or_default()
+                                .unwrap_or_default()],
                         ),
                     },
                     false,
@@ -5254,16 +5453,16 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     t.text_muted
                 },
             );
-            button(app, text, p, cancel, "Cancel", false);
+            button(app, text, p, cancel, app.locale.cancel, false);
             button(
                 app,
                 text,
                 p,
                 primary,
                 if form.editing_id.is_some() {
-                    "Save changes"
+                    app.locale.save_changes
                 } else {
-                    "Save event"
+                    app.locale.save_event
                 },
                 true,
             );
@@ -5275,7 +5474,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             let Some(event) = app.store.event(event_id) else {
                 text.draw(
                     p,
-                    "Event no longer exists",
+                    app.locale.event_no_longer_exists,
                     r.x() + 24.0,
                     r.y() + 48.0,
                     16.0,
@@ -5284,12 +5483,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 app.hits.push_semantic(
                     primary,
                     "detail:close",
-                    HitMeta::button("Close")
-                        .group("Event actions")
+                    HitMeta::button(app.locale.close)
+                        .group(app.locale.event_actions)
                         .access_key('c')
                         .disabled(blocked),
                 );
-                button(app, text, p, primary, "Close", true);
+                button(app, text, p, primary, app.locale.close, true);
                 return;
             };
             let color = app.calendar_color(&event.calendar_id);
@@ -5309,7 +5508,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 .unwrap_or_default();
             let end = occurrence_start.add_seconds(event.duration_seconds());
             let when = if event.all_day {
-                format!("{} · All day", occurrence_start.date.pretty())
+                format!(
+                    "{} · {}",
+                    occurrence_start.date.pretty(),
+                    app.locale.all_day
+                )
             } else {
                 format!(
                     "{} · {} – {}",
@@ -5319,19 +5522,19 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 )
             };
             let mut rows: Vec<(String, String)> = vec![
-                ("When".into(), when),
-                ("Calendar".into(), cal_name),
-                ("Timezone".into(), event.timezone.label()),
+                (app.locale.when_label.into(), when),
+                (app.locale.calendar_label.into(), cal_name),
+                (app.locale.timezone_label.into(), event.timezone.label()),
             ];
             if !event.location.is_empty() {
-                rows.push(("Location".into(), event.location.clone()));
+                rows.push((app.locale.location_label.into(), event.location.clone()));
             }
             if let Some(rule) = &event.recurrence {
-                rows.push(("Repeats".into(), rule.describe()));
+                rows.push((app.locale.repeats_label.into(), rule.describe()));
             }
             if !event.reminders.is_empty() {
                 rows.push((
-                    "Reminders".into(),
+                    app.locale.reminders.into(),
                     event
                         .reminders
                         .iter()
@@ -5341,34 +5544,41 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 ));
             }
             if !event.attendees.is_empty() {
-                rows.push(("Attendees".into(), event.attendees.join(", ")));
+                rows.push((
+                    app.locale.attendees_label.into(),
+                    event.attendees.join(", "),
+                ));
             }
             if !event.organizer.is_empty() {
-                rows.push(("Organizer".into(), event.organizer.clone()));
+                rows.push((app.locale.organizer_label.into(), event.organizer.clone()));
             }
             if !event.categories.is_empty() {
-                rows.push(("Categories".into(), event.categories.join(", ")));
+                rows.push((
+                    app.locale.categories_label.into(),
+                    event.categories.join(", "),
+                ));
             }
             if !event.url.is_empty() {
                 rows.push(("URL".into(), event.url.clone()));
             }
             rows.push((
-                "Status".into(),
+                app.locale.status_label.into(),
                 match (event.status, event.busy) {
-                    (EventStatus::Tentative, _) => "Tentative".into(),
-                    (EventStatus::Cancelled, _) => "Cancelled".into(),
-                    (_, false) => "Free".into(),
-                    _ => "Busy".into(),
+                    (EventStatus::Tentative, _) => app.locale.tentative.into(),
+                    (EventStatus::Cancelled, _) => app.locale.cancelled_word.into(),
+                    (_, false) => app.locale.free_word.into(),
+                    _ => app.locale.busy_word.into(),
                 },
             ));
             if let Some(rid) = event.recurrence_id {
                 rows.push((
-                    "Override of".into(),
-                    format!("{} occurrence", rid.date.pretty()),
+                    app.locale.override_of_label.into(),
+                    app.locale
+                        .fill(app.locale.occurrence_template, &[&rid.date.pretty()]),
                 ));
             }
             if !event.description.is_empty() {
-                rows.push(("Notes".into(), event.description.clone()));
+                rows.push((app.locale.notes_label.into(), event.description.clone()));
             }
             let mut y = r.y() + 92.0;
             for (label, value) in &rows {
@@ -5401,11 +5611,14 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 .role(ui::Role::Label)
                 .disabled(true),
             );
-            for (rect, action, label) in
-                detail_button_rects(r, event.recurrence.is_some(), !event.exdates.is_empty())
-            {
+            for (rect, action, label) in detail_button_rects(
+                r,
+                event.recurrence.is_some(),
+                !event.exdates.is_empty(),
+                app.locale,
+            ) {
                 let mut meta = HitMeta::button(label.clone())
-                    .group("Event actions")
+                    .group(app.locale.event_actions)
                     .disabled(blocked);
                 if action == "edit" {
                     meta = meta.access_key('e');
@@ -5428,9 +5641,9 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 if form.editing_idx.is_some() {
-                    "Edit calendar"
+                    app.locale.edit_calendar
                 } else {
-                    "New calendar"
+                    app.locale.new_calendar
                 },
                 r.x() + 24.0,
                 r.y() + 40.0,
@@ -5439,7 +5652,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             text.draw(
                 p,
-                "Name, colour and the reminder new events start with.",
+                app.locale.calendar_dialog_hint,
                 r.x() + 24.0,
                 r.y() + 62.0,
                 12.5,
@@ -5447,9 +5660,9 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             let rows: Vec<(String, String, &'static str, bool)> = vec![
                 (
-                    "Name".into(),
+                    app.locale.name_label.into(),
                     if form.name.is_empty() {
-                        "Calendar name".into()
+                        app.locale.calendar_name_placeholder.into()
                     } else {
                         form.name.clone()
                     },
@@ -5457,25 +5670,25 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     true,
                 ),
                 (
-                    "Colour".into(),
+                    app.locale.colour_label.into(),
                     form.color_hex.clone(),
                     "calform:color",
                     false,
                 ),
                 (
-                    "Default reminder".into(),
+                    app.locale.default_reminder_label.into(),
                     form.default_reminder_minutes
                         .map(|m| Reminder::display(m).label())
-                        .unwrap_or_else(|| "None".into()),
+                        .unwrap_or_else(|| app.locale.none_word.into()),
                     "calform:reminder",
                     false,
                 ),
                 (
-                    "Shown".into(),
+                    app.locale.shown_label.into(),
                     if form.visible {
-                        "Yes".into()
+                        app.locale.yes_word.into()
                     } else {
-                        "No".into()
+                        app.locale.no_word.into()
                     },
                     "calform:visible",
                     false,
@@ -5527,38 +5740,41 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 let meta = if *is_text {
                     HitMeta::button(row_label)
                         .role(ui::Role::TextField)
-                        .group("Calendar fields")
+                        .group(app.locale.calendar_fields)
                         .disabled(blocked)
                 } else {
-                    HitMeta::button(format!("{row_label}. Activate to change"))
-                        .group("Calendar fields")
-                        .disabled(blocked)
+                    HitMeta::button(
+                        app.locale
+                            .fill(app.locale.activate_to_change_template, &[&row_label]),
+                    )
+                    .group(app.locale.calendar_fields)
+                    .disabled(blocked)
                 };
                 app.hits.push_semantic(fr, *id, meta);
             }
             if form.editing_idx.is_some() {
                 let delete_r = Rect::new(r.x() + 24.0, r.bottom() - 58.0, 150.0, 38.0);
                 let label = if form.confirm_delete {
-                    "Delete calendar?"
+                    app.locale.delete_calendar_q
                 } else {
-                    "Delete calendar"
+                    app.locale.delete_calendar
                 };
                 app.hits.push_semantic(
                     delete_r,
                     "calform:delete",
                     HitMeta::button(if form.confirm_delete {
-                        "Confirm delete calendar and its events"
+                        app.locale.confirm_delete_calendar
                     } else {
-                        "Delete calendar"
+                        app.locale.delete_calendar
                     })
-                    .group("Calendar actions")
+                    .group(app.locale.calendar_actions)
                     .disabled(blocked || app.store.calendars.len() <= 1),
                 );
                 button(app, text, p, delete_r, label, false);
                 if form.confirm_delete {
                     text.draw(
                         p,
-                        "This deletes the calendar and all its events. Activate again to confirm.",
+                        app.locale.delete_calendar_hint,
                         r.x() + 24.0,
                         r.bottom() - 76.0,
                         12.0,
@@ -5569,28 +5785,35 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             app.hits.push_semantic(
                 cancel,
                 "calform:cancel",
-                HitMeta::button("Cancel")
-                    .group("Calendar actions")
+                HitMeta::button(app.locale.cancel)
+                    .group(app.locale.calendar_actions)
                     .access_key('c')
                     .disabled(blocked),
             );
             app.hits.push_semantic(
                 primary,
                 "calform:save",
-                HitMeta::button("Save calendar")
-                    .group("Calendar actions")
+                HitMeta::button(app.locale.save_calendar)
+                    .group(app.locale.calendar_actions)
                     .access_key('s')
                     .shortcut("Enter")
                     .disabled(blocked),
             );
-            button(app, text, p, cancel, "Cancel", false);
-            button(app, text, p, primary, "Save", true);
+            button(app, text, p, cancel, app.locale.cancel, false);
+            button(app, text, p, primary, app.locale.save, true);
         }
         Some(Dialog::CalDav(form)) => {
-            text.draw(p, "CalDAV sync", r.x() + 28.0, r.y() + 44.0, 20.0, t.text);
             text.draw(
                 p,
-                "HTTPS only. Password is held for this session, never stored.",
+                app.locale.caldav_sync_title,
+                r.x() + 28.0,
+                r.y() + 44.0,
+                20.0,
+                t.text,
+            );
+            text.draw(
+                p,
+                app.locale.caldav_https_hint,
                 r.x() + 28.0,
                 r.y() + 66.0,
                 12.5,
@@ -5602,20 +5825,24 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 .calendars
                 .get(form.local_calendar_idx % app.store.calendars.len().max(1))
                 .map(|c| c.name.clone())
-                .unwrap_or_else(|| "(none)".into());
+                .unwrap_or_else(|| app.locale.none_paren.into());
             let rows: Vec<(&str, String, &str)> = vec![
                 (
-                    "Server",
+                    app.locale.server_label,
                     form.server_url.clone(),
                     "https://dav.example.com/",
                 ),
-                ("Username", form.username.clone(), "you@example.com"),
                 (
-                    "Password",
-                    "\u{2022}".repeat(form.password.chars().count()),
-                    "App password (session only)",
+                    app.locale.username_label,
+                    form.username.clone(),
+                    "you@example.com",
                 ),
-                ("Local calendar", cal_name, ""),
+                (
+                    app.locale.password_label,
+                    "\u{2022}".repeat(form.password.chars().count()),
+                    app.locale.app_password_hint,
+                ),
+                (app.locale.local_calendar_label, cal_name, ""),
             ];
             for (i, ((label, value, placeholder), fr)) in rows.iter().zip(&fields).enumerate() {
                 text.draw(p, label, fr.x(), fr.y() - 8.0, 12.0, t.text_muted);
@@ -5650,9 +5877,12 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 }
             }
             let state_line = if app.is_syncing() {
-                "Syncing...".to_string()
+                app.locale.syncing_ellipsis.to_string()
             } else if app.incremental_sync() {
-                format!("{} \u{b7} incremental sync on", app.sync_label())
+                app.locale.fill(
+                    app.locale.incremental_sync_on_template,
+                    &[&app.sync_label()],
+                )
             } else {
                 app.sync_label()
             };
@@ -5668,7 +5898,8 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 text.draw(
                     p,
                     &text.fit(
-                        &format!("Conflict on {} - both sides changed. Choose:", conflict.uid),
+                        &app.locale
+                            .fill(app.locale.conflict_template, &[&conflict.uid]),
                         12.5,
                         r.width() - 56.0,
                     ),
@@ -5677,17 +5908,17 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     12.5,
                     t.danger,
                 );
-                for (rect, label) in
-                    conflict_btns
-                        .iter()
-                        .zip(["Keep mine", "Keep server", "Keep both"])
-                {
+                for (rect, label) in conflict_btns.iter().zip([
+                    app.locale.keep_mine,
+                    app.locale.keep_server,
+                    app.locale.keep_both,
+                ]) {
                     button(app, text, p, *rect, label, false);
                 }
             } else {
                 text.draw(
                     p,
-                    "Discovery picks the first server calendar (name match preferred).",
+                    app.locale.discovery_hint,
                     r.x() + 28.0,
                     r.y() + 384.0,
                     12.0,
@@ -5695,7 +5926,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 );
                 text.draw(
                     p,
-                    "Conflicts are never overwritten silently; you choose here.",
+                    app.locale.conflicts_hint,
                     r.x() + 28.0,
                     r.y() + 404.0,
                     12.0,
@@ -5716,50 +5947,64 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 let field_meta = |label: String| {
                     HitMeta::button(label)
                         .role(ui::Role::TextField)
-                        .group("CalDAV fields")
+                        .group(app.locale.caldav_fields)
                         .disabled(blocked)
                 };
                 app.hits.push_semantic(
                     fields[0],
                     "caldav:server",
-                    field_meta(format!("Server: {}", form.server_url)),
+                    field_meta(format!("{}: {}", app.locale.server_label, form.server_url)),
                 );
                 app.hits.push_semantic(
                     fields[1],
                     "caldav:username",
-                    field_meta(format!("Username: {}", form.username)),
+                    field_meta(format!("{}: {}", app.locale.username_label, form.username)),
                 );
                 // Never put the password itself in the tree.
                 app.hits.push_semantic(
                     fields[2],
                     "caldav:password",
-                    field_meta(format!(
-                        "Password, {} characters entered, held for this session only",
-                        form.password.chars().count()
+                    field_meta(app.locale.fill(
+                        app.locale.password_entered_template,
+                        &[&form.password.chars().count().to_string()],
                     )),
                 );
                 app.hits.push_semantic(
                     fields[3],
                     "caldav:local-calendar",
-                    HitMeta::button(format!("Local calendar: {}. Activate to change", rows[3].1))
-                        .group("CalDAV fields")
-                        .disabled(blocked),
+                    HitMeta::button(app.locale.fill(
+                        app.locale.activate_to_change_template,
+                        &[&format!(
+                            "{}: {}",
+                            app.locale.local_calendar_label, rows[3].1
+                        )],
+                    ))
+                    .group(app.locale.caldav_fields)
+                    .disabled(blocked),
                 );
                 if app.caldav_session.conflicts.first().is_some() {
                     for (rect, id, label) in [
-                        (conflict_btns[0], "caldav:conflict-keep-local", "Keep mine"),
+                        (
+                            conflict_btns[0],
+                            "caldav:conflict-keep-local",
+                            app.locale.keep_mine,
+                        ),
                         (
                             conflict_btns[1],
                             "caldav:conflict-keep-remote",
-                            "Keep server",
+                            app.locale.keep_server,
                         ),
-                        (conflict_btns[2], "caldav:conflict-keep-both", "Keep both"),
+                        (
+                            conflict_btns[2],
+                            "caldav:conflict-keep-both",
+                            app.locale.keep_both,
+                        ),
                     ] {
                         app.hits.push_semantic(
                             rect,
                             id,
                             HitMeta::button(label)
-                                .group("Conflict resolution")
+                                .group(app.locale.conflict_resolution)
                                 .disabled(blocked),
                         );
                     }
@@ -5767,16 +6012,16 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 app.hits.push_semantic(
                     buttons[0],
                     "caldav:cancel",
-                    HitMeta::button("Cancel")
-                        .group("CalDAV actions")
+                    HitMeta::button(app.locale.cancel)
+                        .group(app.locale.caldav_actions)
                         .access_key('c')
                         .disabled(blocked),
                 );
                 app.hits.push_semantic(
                     buttons[1],
                     "caldav:save",
-                    HitMeta::button("Save CalDAV settings")
-                        .group("CalDAV actions")
+                    HitMeta::button(app.locale.save_caldav_settings)
+                        .group(app.locale.caldav_actions)
                         .access_key('s')
                         .disabled(blocked),
                 );
@@ -5784,27 +6029,27 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     buttons[2],
                     "caldav:sync",
                     HitMeta::button(if app.is_syncing() {
-                        "Syncing"
+                        app.locale.syncing_word
                     } else {
-                        "Sync now"
+                        app.locale.sync_now
                     })
-                    .group("CalDAV actions")
+                    .group(app.locale.caldav_actions)
                     .access_key('y')
                     .shortcut("Enter")
                     .disabled(blocked),
                 );
             }
             button(app, text, p, buttons[0], "Cancel", false);
-            button(app, text, p, buttons[1], "Save", false);
+            button(app, text, p, buttons[1], app.locale.save, false);
             button(
                 app,
                 text,
                 p,
                 buttons[2],
                 if app.is_syncing() {
-                    "Syncing..."
+                    app.locale.syncing_ellipsis
                 } else {
-                    "Sync now"
+                    app.locale.sync_now
                 },
                 true,
             );
@@ -5831,7 +6076,7 @@ fn click(app: &mut App, x: f32, y: f32, _w: f32, _h: f32) {
         if id.as_str() == "dialog:bg" {
             app.activate(&id);
         } else if app.is_syncing() && !id.starts_with("theme:") {
-            app.status = "CalDAV syncing...".into();
+            app.status = app.locale.caldav_syncing.into();
         }
         return;
     }
@@ -5847,10 +6092,14 @@ Crabby Calendar — month/week/day/agenda/year calendar on the Crabby UI engine
 USAGE:
   crabby-calendar [--theme light|dark|glass] [--view month|week|day|agenda|year]
                   [--date YYYY-MM-DD] [--ics file.ics] [--store store.crabby]
-                  [--demo] [--week-start mon|sun]
+                  [--demo] [--week-start mon|sun] [--locale en|es|fr|de]
   crabby-calendar --render out.png     headless screenshot, then exit
   crabby-calendar --once               print the next 14 days, then exit
   crabby-calendar --export-ics out.ics export calendars to ICS, then exit
+  crabby-calendar --version            print version and exit (-V too)
+  --locale <tag>  UI language en|es|fr|de (a tag like es-ES
+                  works; unsupported tags are an error).
+                  Overrides CRABBY_LOCALE, then LANG.
 
 By default the app opens your persistent local store
 (CRABBY_CAL_DATA_DIR or the per-OS app data dir) and autosaves
@@ -5864,7 +6113,8 @@ store, de-duplicated by UID, and persists. CalDAV sync is
 configured in the window (Sync card); the password is held
 for the session only, or read from CRABBY_CALDAV_PASSWORD.
 Multiple calendars export as out-<calendar-id>.ics files.
-Env: CRABBY_CAL_THEME, CRABBY_CAL_RENDER, CRABBY_CAL_VIEW.
+Env: CRABBY_CAL_THEME, CRABBY_CAL_RENDER, CRABBY_CAL_VIEW,
+CRABBY_LOCALE (UI language, --locale overrides it).
 CRABBY_CAL_RENDER_STATE=a11y-focus renders keyboard focus
 for screenshots.
 Keys: Tab/Shift+Tab move focus through every control,
@@ -5888,6 +6138,8 @@ struct Args {
     export_ics: Option<String>,
     once: bool,
     help: bool,
+    version: bool,
+    locale: Option<LocaleNames>,
     dialog: Option<String>,
     search: Option<String>,
 }
@@ -5932,6 +6184,8 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
         export_ics: None,
         once: false,
         help: false,
+        version: false,
+        locale: None,
         dialog: None,
         search: None,
     };
@@ -5949,6 +6203,14 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
         };
         match flag.as_str() {
             "--help" | "-h" => out.help = true,
+            "--version" | "-V" => out.version = true,
+            "--locale" => {
+                let v = value("--locale", inline)?;
+                out.locale = Some(
+                    LocaleNames::try_from_tag(&v)
+                        .ok_or_else(|| format!("unsupported --locale {v:?} (en|es|fr|de)"))?,
+                );
+            }
             "--once" => out.once = true,
             "--theme" => {
                 let v = value("--theme", inline)?;
@@ -5987,6 +6249,7 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
 }
 
 fn build_app(args: &Args) -> Result<App, String> {
+    let locale = args.locale.unwrap_or_else(LocaleNames::from_env);
     let today = args.date.unwrap_or_else(today_utc);
     // --render is deterministic demo data unless the caller
     // explicitly names a store/import, so screenshots never
@@ -6017,7 +6280,10 @@ fn build_app(args: &Args) -> Result<App, String> {
                 store,
                 meta,
                 false,
-                format!("Loaded {n} events from {}", path.display()),
+                locale.fill(
+                    locale.loaded_events_template,
+                    &[&n.to_string(), &path.display().to_string()],
+                ),
             )
         } else {
             let mut store = CalendarStore::new();
@@ -6028,9 +6294,9 @@ fn build_app(args: &Args) -> Result<App, String> {
                 store,
                 StoreMeta::default(),
                 false,
-                format!(
-                    "New calendar store at {} - click New event to start",
-                    path.display()
+                locale.fill(
+                    locale.new_store_template,
+                    &[&path.display().to_string(), locale.new_event],
                 ),
             )
         }
@@ -6052,15 +6318,17 @@ fn build_app(args: &Args) -> Result<App, String> {
             for warning in &report.warnings {
                 eprintln!("crabby-calendar: {warning}");
             }
-            status = format!(
-                "Imported into store: {} added, {} updated{}",
-                report.added,
-                report.updated,
-                if report.warnings.is_empty() {
-                    String::new()
-                } else {
-                    format!("; {}", report.warnings.join("; "))
-                }
+            status = locale.fill(
+                locale.imported_store_template,
+                &[
+                    &report.added.to_string(),
+                    &report.updated.to_string(),
+                    &if report.warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", report.warnings.join("; "))
+                    },
+                ],
             );
             if let Some(path) = &store_path {
                 save_store_with_meta(&store, &meta, path)
@@ -6076,9 +6344,7 @@ fn build_app(args: &Args) -> Result<App, String> {
             for event in imp.events {
                 store.add_event(event);
             }
-            status = format!(
-                "Imported {n} events from {name} (in memory only - add --store to keep them)"
-            );
+            status = locale.fill(locale.imported_memory_template, &[&n.to_string(), &name]);
         }
     }
 
@@ -6154,7 +6420,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         pending_focus: None,
         win_w: 1280.0,
         win_h: 800.0,
-        locale: LocaleNames::from_env(),
+        locale,
     };
     if let Some(q) = &args.search {
         app.query = q.clone();
@@ -6326,19 +6592,23 @@ fn print_once(app: &App) {
     println!(
         "Crabby Calendar — {}{}",
         app.period_title(),
-        if app.demo { " (demo data)" } else { "" }
+        if app.demo {
+            format!(" {}", app.locale.demo_data_note)
+        } else {
+            String::new()
+        }
     );
     for day in agenda_view(&app.store, app.focus, 14, app.today) {
         println!(
             "\n{} {} {} {}",
-            day.date.weekday().long(),
+            app.locale.weekday_long(day.date.weekday()),
             day.date.day,
-            &day.date.month_name()[..3],
+            app.locale.months_short[(day.date.month - 1) as usize],
             day.date.year
         );
         for occ in &day.occurrences {
             let when = if occ.all_day {
-                "All day".to_string()
+                app.locale.all_day.to_string()
             } else {
                 format!("{} – {}", occ.start.time.hhmm(), occ.end.time.hhmm())
             };
@@ -6353,7 +6623,7 @@ fn print_once(app: &App) {
     let from = DateTime::midnight(app.focus);
     let due = app.store.reminders_between(from, from.add_days(7));
     if !due.is_empty() {
-        println!("\nReminders (next 7 days):");
+        println!("\n{}", app.locale.reminders_next_7_heading);
         for r in &due {
             println!(
                 "  {} {}  {} ({})",
@@ -6419,6 +6689,10 @@ fn main() {
     };
     if args.help {
         print!("{HELP}");
+        return;
+    }
+    if args.version {
+        println!("crabby-calendar {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     let mut app = match build_app(&args) {
@@ -6793,7 +7067,7 @@ mod repeat_form_tests {
                     interval_seconds: secs
                 }),
                 "{count} every {secs}s via {amount} {unit:?}",
-                unit = unit.label(2)
+                unit = unit.label(LocaleNames::for_tag("en"), 2)
             );
         }
         // No schedule: blank count, ready-to-create defaults.
@@ -7220,6 +7494,8 @@ mod a11y_tests {
             export_ics: None,
             once: false,
             help: false,
+            version: false,
+            locale: None,
             dialog: None,
             search: None,
         };

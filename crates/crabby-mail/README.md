@@ -19,7 +19,9 @@ cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view accounts
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view invite
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view attachment
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --render out.png
+cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --locale fr --theme dark
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --once
+cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --version
 cargo test --manifest-path crates/crabby-mail/Cargo.toml
 ```
 
@@ -49,8 +51,13 @@ cargo test --manifest-path crates/crabby-mail/Cargo.toml
   (`CRABBY_MAIL_DATA_DIR` override; `%APPDATA%\CrabbyMail` on
   Windows, `~/Library/Application Support/CrabbyMail` on macOS,
   `$XDG_DATA_HOME/crabby-mail` or `~/.local/share/crabby-mail` on
-  Linux), saved atomically via temp-file rename. Passwords are
-  never stored in it.
+  Linux), saved atomically via unique temp-file rename
+  (0600 on Unix, fsynced). Passwords are never stored in it.
+  A corrupt/unreadable mailbox is preserved byte-identical as
+  `mailbox.json.corrupt` before any fresh seed is saved; if
+  the backup fails the original is left untouched and demo
+  data runs in memory only, with the reason in the status
+  line.
 - Three-pane GUI: folder pane with unread pills and honest
   connection state, message list with avatars / unread dots / flag
   and attachment markers / thread badges, reading pane with
@@ -228,6 +235,13 @@ sent state), and no rules/sync verbs. Account listing/switching,
 .eml/mbox export (body grant, audited) and import,
 List-Unsubscribe lookup, calendar-invite parsing and RSVP
 draft creation are available behind the same permission
-model. Library facade
-only, not a network service or MCP endpoint, until a suite agent
-bus with caller authentication exists.
+model. The facade is registered on the suite agent bus as
+21 `mail.*` verbs (`crates/crabby-agent`, pinned by
+`tests/mail_registry.rs`): metadata/body reads are
+sensitive-classified and excluded from `readonly`, every
+mutation is confirmation-gated, queueing needs its own host
+opt-in, and `send_message` / `delete_permanently` /
+`sync_account` are unavailable catalog entries, never
+grantable. Chrome follows `--locale` (strict en|es|fr|de),
+then `CRABBY_LOCALE`/`LC_ALL`/`LANG`; sync status detail
+stays English.

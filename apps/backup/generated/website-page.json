@@ -1,0 +1,30 @@
+{
+  "generated_from": "apps/backup/app.toml",
+  "name": "Crabby Backup",
+  "slug": "backup",
+  "tier": 2,
+  "pitch": "Local snapshot backups with incremental diff, verify and restore \u2014 no account, no cloud required.",
+  "category": "backup",
+  "accent": "#4F772D",
+  "icon_master": "assets/icons/suite/crabby-backup.svg",
+  "path": "/apps/backup",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/backup",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-backup",
+  "honest_limits": [
+    "Local snapshots only; no hosted/cloud backup service.",
+    "No compression or network destinations; a snapshot folder alone is not self-contained without its chunk store.",
+    "No installed OS scheduler: a host must call the daemon tick periodically; schedule times are UTC.",
+    "Manifests are digest-chained but unsigned; snapshot folders are plain, encryption is the .crabenc export layer.",
+    "Not yet released as a standalone download."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby Backup is the Crabby suite local snapshot backup app on the shared pure-Rust UI engine, with no account and no cloud required. Jobs back up chosen folders to a destination you control: each run hashes sources with SHA-256, stores only new content in a deduplicated content-addressed chunk store, and writes a plain-text manifest you can read in any editor, digest-chained to its parent snapshot. Symlinks, hard links, empty directories, directory modes and mtimes, and path-aware exclude patterns with re-include rules are preserved; verify re-hashes every chunk and file, restore is plan-first with conflict policies (skip, keep both, fail, overwrite) and refuses symlink or out-of-target destinations, and retention plus chunk garbage collection are plan-first and never run implicitly. Encrypted .crabenc exports seal a file with PBKDF2-HMAC-SHA256 and chunked ChaCha20-Poly1305. Chrome is localized en/es/fr/de, and agents get confirmation-gated semantic verbs with separate overwrite, prune and job-management grants. Honest limits: local destinations only with no hosted or cloud backup service, no compression or network destinations, no installed OS scheduler (a host must call the daemon tick), manifests are digest-chained but unsigned, snapshot folders themselves are plain (encryption is the export layer), and it is not yet released as a standalone download."
+}
