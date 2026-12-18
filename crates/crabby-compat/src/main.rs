@@ -485,11 +485,23 @@ fn image_op(args: &[String], roots: &ProbeRoots) -> ExitCode {
     let mut positional: Vec<&str> = Vec::new();
     let mut execute_flag = false;
     let mut state = VmState::Starting;
+    let mut state_seen = false;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
-            "--execute" => execute_flag = true,
+            "--execute" => {
+                if execute_flag {
+                    eprintln!("--execute given twice");
+                    return usage();
+                }
+                execute_flag = true;
+            }
             "--state" => {
+                if state_seen {
+                    eprintln!("--state given twice");
+                    return usage();
+                }
+                state_seen = true;
                 let Some(value) = args.get(i + 1) else {
                     return usage();
                 };
@@ -674,8 +686,14 @@ fn guest_agent_serve(args: &[String]) -> ExitCode {
     }
     let mut timeout_secs: u64 = 30;
     let mut max_messages = DEFAULT_MAX_MESSAGES;
+    let mut seen: Vec<&str> = Vec::new();
     let mut i = 1;
     while i < args.len() {
+        if seen.contains(&args[i].as_str()) {
+            eprintln!("{} given twice", args[i]);
+            return usage();
+        }
+        seen.push(args[i].as_str());
         let value = args.get(i + 1).and_then(|v| v.parse::<u64>().ok());
         match (args[i].as_str(), value) {
             ("--timeout-secs", Some(v)) if (1..=3600).contains(&v) => timeout_secs = v,
@@ -1509,6 +1527,9 @@ fn main() -> ExitCode {
     let roots = ProbeRoots::from_env();
     match args.first().map(String::as_str) {
         Some("detect") => {
+            if args.len() != 1 {
+                return usage();
+            }
             let found = detect_runtimes(&roots);
             if found.is_empty() {
                 println!("no Proton/Wine runtime detected");
@@ -1541,25 +1562,35 @@ fn main() -> ExitCode {
                 return usage();
             };
             let program = PathBuf::from(program);
-            let head = std::fs::read(&program).unwrap_or_default();
-            let head = &head[..head.len().min(4096)];
-            let (kind, arch) = classify_windows_binary(&program, head);
-            println!(
-                "program: {} ({kind:?}{})",
-                program.display(),
-                arch.map(|a| format!(", {}", a.label())).unwrap_or_default()
-            );
             let mut prefix = roots.home.join(".local/share/crabby/compat/default");
+            let mut prefix_seen = false;
             let mut choice = RuntimeChoice::Auto;
+            let mut choice_seen = false;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--wine" => choice = RuntimeChoice::WineOnly,
-                    "--proton" => choice = RuntimeChoice::ProtonOnly,
+                    "--wine" | "--proton" => {
+                        if choice_seen {
+                            eprintln!("--wine/--proton given twice");
+                            return usage();
+                        }
+                        choice_seen = true;
+                        choice = if args[i] == "--wine" {
+                            RuntimeChoice::WineOnly
+                        } else {
+                            RuntimeChoice::ProtonOnly
+                        };
+                    }
                     "--prefix" => {
+                        if prefix_seen {
+                            eprintln!("--prefix given twice");
+                            return usage();
+                        }
+                        prefix_seen = true;
                         i += 1;
-                        if let Some(p) = args.get(i) {
-                            prefix = PathBuf::from(p);
+                        match args.get(i).filter(|v| !v.starts_with("--")) {
+                            Some(p) => prefix = PathBuf::from(p),
+                            None => return usage(),
                         }
                     }
                     other => {
@@ -1569,6 +1600,14 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
+            let head = std::fs::read(&program).unwrap_or_default();
+            let head = &head[..head.len().min(4096)];
+            let (kind, arch) = classify_windows_binary(&program, head);
+            println!(
+                "program: {} ({kind:?}{})",
+                program.display(),
+                arch.map(|a| format!(", {}", a.label())).unwrap_or_default()
+            );
             let mut req = LaunchRequest::new(program, kind, prefix);
             req.program_arch = arch;
             req.choice = choice;
@@ -1605,6 +1644,9 @@ fn main() -> ExitCode {
             }
         }
         Some("probe-plan") => {
+            if args.len() > 2 {
+                return usage();
+            }
             let needle = args.get(1).map(String::as_str).unwrap_or("");
             let installs = detect_runtimes(&roots);
             let mut shown = 0;
@@ -1768,6 +1810,9 @@ fn main() -> ExitCode {
         }
 
         Some("tools") => {
+            if args.len() != 1 {
+                return usage();
+            }
             let tools = probe_tools(&roots.path_dirs);
             for line in tools.describe_lines() {
                 println!("{line}");
@@ -1780,23 +1825,29 @@ fn main() -> ExitCode {
                 return usage();
             };
             let program = PathBuf::from(program);
-            let program = match std::fs::canonicalize(&program) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("cannot read {}: {e}", program.display());
-                    return ExitCode::from(1);
-                }
-            };
-            let mut mode = ExecMode::DryRun;
+            // Flags parse before the program is touched, so a
+            // repeated/conflicting flag is a usage error (rc2)
+            // even when the program path is also bad.
+            let mut mode: Option<ExecMode> = None;
             let mut prefix = roots.home.join(".local/share/crabby/compat/default");
+            let mut prefix_seen = false;
             let mut timeout: Option<Duration> = None;
             let mut profile_store: Option<PathBuf> = None;
             let mut prog_args: Vec<String> = Vec::new();
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--execute" => mode = ExecMode::Execute,
-                    "--dry-run" => mode = ExecMode::DryRun,
+                    "--execute" | "--dry-run" => {
+                        if mode.is_some() {
+                            eprintln!("--execute/--dry-run given twice");
+                            return usage();
+                        }
+                        mode = Some(if args[i] == "--execute" {
+                            ExecMode::Execute
+                        } else {
+                            ExecMode::DryRun
+                        });
+                    }
                     "--profile-store" => {
                         if profile_store.is_some() {
                             eprintln!("--profile-store given twice");
@@ -1809,13 +1860,22 @@ fn main() -> ExitCode {
                         }
                     }
                     "--prefix" => {
+                        if prefix_seen {
+                            eprintln!("--prefix given twice");
+                            return usage();
+                        }
+                        prefix_seen = true;
                         i += 1;
-                        match args.get(i) {
+                        match args.get(i).filter(|v| !v.starts_with("--")) {
                             Some(p) => prefix = PathBuf::from(p),
                             None => return usage(),
                         }
                     }
                     "--timeout-secs" => {
+                        if timeout.is_some() {
+                            eprintln!("--timeout-secs given twice");
+                            return usage();
+                        }
                         i += 1;
                         match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
                             Some(n) => timeout = Some(Duration::from_secs(n)),
@@ -1833,6 +1893,13 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
+            let program = match std::fs::canonicalize(&program) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("cannot read {}: {e}", program.display());
+                    return ExitCode::from(1);
+                }
+            };
             let sniffed = match sniff_file(&program) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1928,7 +1995,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            match execute(&cmd, mode) {
+            match execute(&cmd, mode.unwrap_or(ExecMode::DryRun)) {
                 Ok(outcome) => {
                     print_outcome(&outcome);
                     outcome_exit_code(&outcome)
@@ -2333,7 +2400,13 @@ fn main() -> ExitCode {
                     args.get(*i).filter(|v| !v.starts_with("--")).cloned()
                 };
                 match flag {
-                    "--execute" => execute = true,
+                    "--execute" => {
+                        if execute {
+                            eprintln!("--execute given twice");
+                            return usage();
+                        }
+                        execute = true;
+                    }
                     "--agent" | "--caps" | "--wait-secs" | "--timeout-secs" => {
                         if seen.contains(&flag) {
                             return usage();
@@ -2916,7 +2989,13 @@ fn main() -> ExitCode {
                     };
                     let mut kind = PrefixKind::Wine;
                     let mut arch = PrefixArch::Win64;
+                    let mut seen: Vec<&str> = Vec::new();
                     for flag in &args[4..] {
+                        if seen.contains(&flag.as_str()) {
+                            eprintln!("{flag} given twice");
+                            return usage();
+                        }
+                        seen.push(flag.as_str());
                         match flag.as_str() {
                             "--proton" => kind = PrefixKind::ProtonCompatData,
                             "--win32" => arch = PrefixArch::Win32,
@@ -3553,6 +3632,9 @@ fn main() -> ExitCode {
                 Some("inspect") => {}
                 _ => return usage(),
             }
+            if args.len() != 3 {
+                return usage();
+            }
             let Some(dir) = args.get(2) else {
                 return usage();
             };
@@ -3817,8 +3899,18 @@ fn main() -> ExitCode {
             let mut i = 4;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--execute" => execute_flag = true,
+                    "--execute" => {
+                        if execute_flag {
+                            eprintln!("--execute given twice");
+                            return usage();
+                        }
+                        execute_flag = true;
+                    }
                     "--format" => {
+                        if format.is_some() {
+                            eprintln!("--format given twice");
+                            return usage();
+                        }
                         format = match args.get(i + 1).map(String::as_str) {
                             Some("qcow2") => Some(ImageFormat::Qcow2),
                             Some("raw") => Some(ImageFormat::Raw),
@@ -3917,7 +4009,7 @@ fn main() -> ExitCode {
             image_op(&args, &roots)
         }
         Some("image") => {
-            if args.get(1).map(String::as_str) != Some("inspect") {
+            if args.get(1).map(String::as_str) != Some("inspect") || args.len() != 3 {
                 return usage();
             }
             let Some(file) = args.get(2) else {
@@ -4287,7 +4379,7 @@ fn main() -> ExitCode {
                 };
                 let mut positional: Vec<String> = Vec::new();
                 let mut execute = false;
-                let mut timeout_secs: u64 = 10;
+                let mut timeout_secs: Option<u64> = None;
                 let mut password_file: Option<String> = None;
                 let mut keep_connected = false;
                 let mut i = 3;
@@ -4320,6 +4412,10 @@ fn main() -> ExitCode {
                             execute = true;
                         }
                         "--timeout-secs" => {
+                            if timeout_secs.is_some() {
+                                eprintln!("--timeout-secs given twice");
+                                return usage();
+                            }
                             let Some(n) = args.get(i + 1).and_then(|v| v.parse::<u64>().ok())
                             else {
                                 eprintln!("--timeout-secs needs a number");
@@ -4329,7 +4425,7 @@ fn main() -> ExitCode {
                                 eprintln!("--timeout-secs must be 1..=3600");
                                 return usage();
                             }
-                            timeout_secs = n;
+                            timeout_secs = Some(n);
                             i += 1;
                         }
                         flag if flag.starts_with("--") => {
@@ -4412,7 +4508,7 @@ fn main() -> ExitCode {
                     match qmp_exec_unix(
                         std::path::Path::new(socket),
                         &command,
-                        Duration::from_secs(timeout_secs),
+                        Duration::from_secs(timeout_secs.unwrap_or(10)),
                     ) {
                         Ok(outcome) => {
                             println!("{}", outcome.describe());
@@ -4430,6 +4526,9 @@ fn main() -> ExitCode {
                 }
             }
             Some("check") => {
+                if args.len() != 3 {
+                    return usage();
+                }
                 let Some(file) = args.get(2) else {
                     return usage();
                 };
@@ -4626,10 +4725,33 @@ fn main() -> ExitCode {
             let mut tmpfiles_dir: Option<PathBuf> = None;
             let mut config_user: Option<String> = None;
             let mut req = LookingGlassRequest::default();
+            let mut seen: Vec<&str> = Vec::new();
             let mut i = 2;
             while i < args.len() {
                 let flag = args[i].as_str();
-                let value = |i: &usize| args.get(i + 1).cloned();
+                if matches!(
+                    flag,
+                    "--width"
+                        | "--height"
+                        | "--refresh"
+                        | "--shm"
+                        | "--spice-port"
+                        | "--no-spice"
+                        | "--guest"
+                ) {
+                    if seen.contains(&flag) {
+                        eprintln!("{flag} given twice");
+                        return usage();
+                    }
+                    if (flag == "--spice-port" && seen.contains(&"--no-spice"))
+                        || (flag == "--no-spice" && seen.contains(&"--spice-port"))
+                    {
+                        eprintln!("--spice-port and --no-spice conflict");
+                        return usage();
+                    }
+                    seen.push(flag);
+                }
+                let value = |i: &usize| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned();
                 match flag {
                     "--width" | "--height" | "--refresh" => {
                         let Some(n) = value(&i).and_then(|v| v.parse::<u32>().ok()) else {
@@ -5082,21 +5204,23 @@ fn main() -> ExitCode {
             // execute steps only on explicit --execute, through
             // the shape-re-validating executor.
             let mut sysfs_root = PathBuf::from("/sys");
+            let mut sysfs_root_seen = false;
             let mut request = PassthroughRequest::default();
             let mut execute = false;
             let mut state_file: Option<PathBuf> = None;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--sysfs-root" => match args.get(i + 1) {
-                        Some(v) => {
+                    "--sysfs-root" => match args.get(i + 1).filter(|v| !v.starts_with("--")) {
+                        Some(v) if !sysfs_root_seen => {
+                            sysfs_root_seen = true;
                             sysfs_root = PathBuf::from(v);
                             i += 2;
                         }
-                        None => return usage(),
+                        _ => return usage(),
                     },
                     "--primary" => match args.get(i + 1).map(|v| PciAddress::parse(v)) {
-                        Some(Ok(addr)) => {
+                        Some(Ok(addr)) if request.primary_gpu.is_none() => {
                             request.primary_gpu = Some(addr);
                             i += 2;
                         }
@@ -5104,11 +5228,11 @@ fn main() -> ExitCode {
                     },
                     "--romfile" => match args.get(i + 1).and_then(|v| v.split_once('=')) {
                         Some((addr, file)) => match PciAddress::parse(addr) {
-                            Ok(addr) => {
+                            Ok(addr) if !request.romfiles.contains_key(&addr) => {
                                 request.romfiles.insert(addr, PathBuf::from(file));
                                 i += 2;
                             }
-                            Err(_) => return usage(),
+                            _ => return usage(),
                         },
                         None => return usage(),
                     },
@@ -5132,9 +5256,13 @@ fn main() -> ExitCode {
                         return usage();
                     }
                     other => match PciAddress::parse(other) {
-                        Ok(addr) => {
+                        Ok(addr) if !request.devices.contains(&addr) => {
                             request.devices.push(addr);
                             i += 1;
+                        }
+                        Ok(_) => {
+                            eprintln!("device {other} given twice");
+                            return usage();
                         }
                         Err(e) => {
                             eprintln!("refused: {e}");
@@ -5145,7 +5273,15 @@ fn main() -> ExitCode {
             }
             let groups = probe_iommu_groups(&sysfs_root);
             match args.get(1).map(String::as_str) {
-                Some("groups") if execute || state_file.is_some() => usage(),
+                Some("groups")
+                    if execute
+                        || state_file.is_some()
+                        || !request.devices.is_empty()
+                        || request.primary_gpu.is_some()
+                        || !request.romfiles.is_empty() =>
+                {
+                    usage()
+                }
                 Some("groups") => {
                     if groups.is_empty() {
                         println!(
