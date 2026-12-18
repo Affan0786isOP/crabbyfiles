@@ -42,6 +42,7 @@ pub mod prefix;
 pub mod probe;
 pub mod profile;
 pub mod qmp;
+pub mod qmp_transport;
 pub mod spice;
 mod textfmt;
 pub mod vfio;
@@ -105,6 +106,9 @@ pub use qmp::{
     parse_json, parse_message, parse_outbound, Json, QmpCommand, QmpMessage, QmpSession,
     MAX_QMP_DEPTH, MAX_QMP_LINE_BYTES, MAX_QMP_PENDING,
 };
+#[cfg(unix)]
+pub use qmp_transport::qmp_exchange;
+pub use qmp_transport::{qmp_exec_unix, render_json, QmpOutcome, MAX_QMP_MESSAGES};
 pub use spice::{plan_spice, SpiceDisplay, SpiceListen, SpicePlan, SpiceRequest};
 pub use vfio::{
     plan_passthrough, probe_iommu_groups, IommuGroup, PassthroughPlan, PassthroughRequest,
