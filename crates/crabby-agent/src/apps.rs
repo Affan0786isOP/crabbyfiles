@@ -144,6 +144,14 @@ impl FilesApp {
             "checksum_verify" => AgentRequest::ChecksumVerify {
                 path: path("path")?,
             },
+            // Leap-10 storage analytics: read-only rollup;
+            // stale_days/limit are bounded again by core policy.
+            "storage_analyze" => AgentRequest::StorageAnalyze {
+                path: path("path")?,
+                include_hidden: opt_bool(args, "include_hidden", false),
+                stale_days: opt_u64(args, "stale_days").map(|n| n.min(u32::MAX as u64) as u32),
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
             "trash" => AgentRequest::Trash {
                 path: path("path")?,
             },
@@ -346,6 +354,90 @@ fn response_json(r: &AgentResponse) -> Json {
                 Json::Arr(failures.iter().map(Json::s).collect()),
             ),
         ]),
+        AgentResponse::StorageAnalyzed {
+            root,
+            files,
+            dirs,
+            symlinks,
+            logical_bytes,
+            unique_bytes,
+            allocated_bytes,
+            visited,
+            skipped,
+            truncated,
+            folders,
+            categories,
+            extensions,
+            largest,
+            stale,
+            stale_count,
+            stale_bytes,
+        } => {
+            let breakdown = |rows: &Vec<(String, u64, u64)>| {
+                Json::Arr(
+                    rows.iter()
+                        .map(|(label, files, unique_bytes)| {
+                            Json::obj(vec![
+                                ("label", Json::s(label)),
+                                ("files", Json::Num(*files as f64)),
+                                ("unique_bytes", Json::Num(*unique_bytes as f64)),
+                            ])
+                        })
+                        .collect(),
+                )
+            };
+            let file_rows = |rows: &Vec<crabby_core::AgentStorageFile>| {
+                Json::Arr(
+                    rows.iter()
+                        .map(|f| {
+                            Json::obj(vec![
+                                ("path", Json::s(f.path.to_string_lossy())),
+                                ("size", Json::Num(f.size as f64)),
+                                ("modified_unix", Json::Num(f.modified_unix as f64)),
+                                ("hardlink_duplicate", Json::Bool(f.hardlink_duplicate)),
+                            ])
+                        })
+                        .collect(),
+                )
+            };
+            Json::obj(vec![
+                ("root", Json::s(root.to_string_lossy())),
+                ("files", Json::Num(*files as f64)),
+                ("dirs", Json::Num(*dirs as f64)),
+                ("symlinks", Json::Num(*symlinks as f64)),
+                ("logical_bytes", Json::Num(*logical_bytes as f64)),
+                ("unique_bytes", Json::Num(*unique_bytes as f64)),
+                ("allocated_bytes", Json::Num(*allocated_bytes as f64)),
+                ("visited", Json::Num(*visited as f64)),
+                ("skipped", Json::Num(*skipped as f64)),
+                ("truncated", Json::Bool(*truncated)),
+                (
+                    "folders",
+                    Json::Arr(
+                        folders
+                            .iter()
+                            .map(|f| {
+                                Json::obj(vec![
+                                    ("path", Json::s(f.path.to_string_lossy())),
+                                    ("total_files", Json::Num(f.total_files as f64)),
+                                    (
+                                        "total_logical_bytes",
+                                        Json::Num(f.total_logical_bytes as f64),
+                                    ),
+                                    ("total_unique_bytes", Json::Num(f.total_unique_bytes as f64)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                ("categories", breakdown(categories)),
+                ("extensions", breakdown(extensions)),
+                ("largest", file_rows(largest)),
+                ("stale", file_rows(stale)),
+                ("stale_count", Json::Num(*stale_count as f64)),
+                ("stale_bytes", Json::Num(*stale_bytes as f64)),
+            ])
+        }
         AgentResponse::Trashed { original, trashed } => Json::obj(vec![
             ("original", Json::s(original.to_string_lossy())),
             ("trashed", Json::s(trashed.to_string_lossy())),
@@ -455,6 +547,19 @@ impl SemanticApp for FilesApp {
                 false,
                 false,
                 p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "storage_analyze",
+                "Storage analytics for a folder: per-folder rollup, category/extension breakdown, largest and stale files (read-only; denied/sensitive/hidden excluded and counted, symlinks never followed)",
+                false,
+                false,
+                p(&[
+                    ("path", "string", true),
+                    ("include_hidden", "boolean", false),
+                    ("stale_days", "integer", false),
+                    ("limit", "integer", false),
+                ]),
             ),
             desc(
                 "files",
@@ -3175,11 +3280,35 @@ mod catalog_pin_tests {
             "browser.ungroup_tabs",
             "browser.group_tabs_by_site",
             "browser.close_tab_group",
+            // Leap-10 facade verbs wired in the catalog bundle
+            // (518 + 22 = 540).
+            "files.storage_analyze",
+            "browser.list_session_snapshots",
+            "browser.snapshot_session",
+            "browser.restore_session_snapshot",
+            "browser.discard_session_snapshot",
+            "mail.filter_rules_validate",
+            "mail.filter_rules_dry_run",
+            "mail.filter_rules_apply",
+            "mail.filter_rules_export",
+            "store.update_plan",
+            "store.channel_switch_impact",
+            "store.rollback_preview",
+            "shell.list_workspace_layouts",
+            "shell.diff_workspace_layouts",
+            "shell.export_workspace_layouts",
+            "shell.save_workspace_layout",
+            "shell.rename_workspace_layout",
+            "shell.duplicate_workspace_layout",
+            "shell.delete_workspace_layout",
+            "shell.set_workspace_layout_hotkey",
+            "shell.import_workspace_layouts",
+            "shell.plan_workspace_layout_restore",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 518; // 505 + 13 Leap-8 facade verbs (files checksum x2, mail.sender_authentication, browser tab groups x10)
+    const CATALOG_PIN: usize = 540; // 518 + 22 Leap-10 facade verbs (files storage_analyze, browser session snapshots x4, mail filter rules x4, store update planning x3, shell workspace layouts x10)
 }

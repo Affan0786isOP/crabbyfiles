@@ -265,6 +265,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "calendar_invite"
                 | "sieve_preview"
                 | "generate_sieve_from_rules"
+                // Rule text/names, condition explanations and
+                // forward recipients are address/subject data.
+                | "filter_rules_validate"
+                | "filter_rules_dry_run"
+                | "filter_rules_apply"
+                | "filter_rules_export"
                 | "vacation_plan"
                 // Report names queued recipients (addresses).
                 | "run_vacation_trigger"
@@ -533,6 +539,20 @@ fn tab_group_json(g: &crabby_browser::TabGroupView) -> Json {
     ])
 }
 
+/// Session snapshot metadata (Leap-10): counts only, never
+/// URLs, matching the facade's read gate.
+fn snapshot_json(s: &crabby_browser::SnapshotView) -> Json {
+    Json::obj(vec![
+        ("id", Json::Num(s.id as f64)),
+        ("created_unix", Json::Num(s.created_unix as f64)),
+        ("trigger", Json::s(s.trigger)),
+        ("clean_shutdown", Json::Bool(s.clean_shutdown)),
+        ("windows", Json::Num(s.windows as f64)),
+        ("tabs", Json::Num(s.tabs as f64)),
+        ("tab_groups", Json::Num(s.tab_groups as f64)),
+    ])
+}
+
 fn history_json(h: &crabby_browser::HistoryEntry) -> Json {
     Json::obj(vec![
         ("url", Json::s(&h.url)),
@@ -682,6 +702,21 @@ impl SemanticApp for BrowserApp {
                     ],
                 ),
                 destructive("start_download", &[("url", "string", true)]),
+                // Leap-10 session snapshots: list is counts/
+                // metadata only (no URLs, plain readonly);
+                // capture is control+confirmation; restore and
+                // discard are destructive (always confirmed),
+                // exactly as the facade gates them.
+                verb("list_session_snapshots", false, &[]),
+                verb("snapshot_session", true, &[]),
+                destructive(
+                    "restore_session_snapshot",
+                    &[("snapshot_id", "integer", false)],
+                ),
+                destructive(
+                    "discard_session_snapshot",
+                    &[("snapshot_id", "integer", true)],
+                ),
                 destructive("set_privacy_settings", &[]),
             ],
             vec![],
@@ -1549,6 +1584,73 @@ impl SemanticApp for BrowserApp {
                     "delete the saved file to undo the download",
                 )
             }
+            "list_session_snapshots" => {
+                let snapshots: Vec<Json> = self
+                    .api
+                    .list_session_snapshots()
+                    .map_err(classify)?
+                    .iter()
+                    .map(snapshot_json)
+                    .collect();
+                ok_read(Json::obj(vec![("snapshots", Json::Arr(snapshots))]))
+            }
+            "snapshot_session" => {
+                let snapshot = self
+                    .api
+                    .snapshot_session(confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("snapshot", snapshot_json(&snapshot))]),
+                    format!("Discard session snapshot {}", snapshot.id),
+                    Json::obj(vec![
+                        ("op", Json::s("discard_session_snapshot")),
+                        ("id", Json::Num(snapshot.id as f64)),
+                    ]),
+                )
+            }
+            "restore_session_snapshot" => {
+                // Destructive class: bulk-opens history-derived
+                // tabs, so confirmation is always required
+                // (descriptor + facade gate agree). No
+                // snapshot_id restores the latest snapshot.
+                let summary = self
+                    .api
+                    .restore_session_snapshot(opt_u64(args, "snapshot_id"), confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("snapshot_id", Json::Num(summary.snapshot_id as f64)),
+                        ("windows", Json::Num(summary.windows as f64)),
+                        ("tabs_opened", Json::Num(summary.tabs_opened as f64)),
+                        ("groups_created", Json::Num(summary.groups_created as f64)),
+                        (
+                            "skipped_duplicate",
+                            Json::Num(summary.skipped_duplicate as f64),
+                        ),
+                        (
+                            "skipped_already_open",
+                            Json::Num(summary.skipped_already_open as f64),
+                        ),
+                        (
+                            "skipped_unsafe_url",
+                            Json::Num(summary.skipped_unsafe_url as f64),
+                        ),
+                        ("skipped_private", Json::Num(summary.skipped_private as f64)),
+                        ("skipped_other", Json::Num(summary.skipped_other as f64)),
+                    ]),
+                    "close the opened tabs to undo; the snapshot itself is kept",
+                )
+            }
+            "discard_session_snapshot" => {
+                let id = arg_u64(args, "snapshot_id")?;
+                self.api
+                    .discard_session_snapshot(id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("discarded", Json::Num(id as f64))]),
+                    "discarded session snapshot cannot be restored",
+                )
+            }
             "set_privacy_settings" => Err(unavailable(
                 "browser",
                 action,
@@ -1785,6 +1887,23 @@ impl SemanticApp for BrowserApp {
                 self.api.history.restore(entries);
                 Ok(Json::obj(vec![("url", Json::s(url))]))
             }
+            Some("discard_session_snapshot") => {
+                let id = arg_u64(payload, "id")?;
+                // Already discarded since: undo's end state
+                // already holds, not a failure.
+                if self
+                    .api
+                    .list_session_snapshots()
+                    .map_err(classify)?
+                    .iter()
+                    .any(|s| s.id == id)
+                {
+                    self.api
+                        .discard_session_snapshot(id, true, now)
+                        .map_err(classify)?;
+                }
+                Ok(Json::obj(vec![("discarded", Json::Num(id as f64))]))
+            }
             Some("ungroup_tab_group") => {
                 let id = arg_u64(payload, "id")?;
                 let freed = self.api.ungroup_tabs(id, true, now).map_err(classify)?;
@@ -1964,6 +2083,93 @@ impl MailApp {
     }
 }
 
+/// Leap-10 filter-rules result shapes. Rule names, condition
+/// text and forward recipients are user/address data, which is
+/// why all four verbs are sensitive at the bus.
+fn planned_action_json(a: &crabby_mail::PlannedAction) -> Json {
+    Json::obj(vec![
+        ("rule_id", Json::s(&a.rule_id)),
+        ("rule_name", Json::s(&a.rule_name)),
+        ("action", Json::s(a.action.describe())),
+        ("description", Json::s(&a.description)),
+    ])
+}
+
+fn forward_plan_json(p: &crabby_mail::ForwardPlan) -> Json {
+    Json::obj(vec![
+        ("rule_id", Json::s(&p.rule_id)),
+        ("message_id", Json::s(&p.message_id)),
+        ("to", strs_json(&p.to)),
+        ("subject", Json::s(&p.subject)),
+        ("note", p.note.as_ref().map(Json::s).unwrap_or(Json::Null)),
+    ])
+}
+
+fn filter_evaluation_json(e: &crabby_mail::FilterEvaluation) -> Json {
+    Json::obj(vec![
+        ("message_id", Json::s(&e.message_id)),
+        (
+            "rules",
+            Json::Arr(
+                e.rules
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("rule_id", Json::s(&r.rule_id)),
+                            ("rule_name", Json::s(&r.rule_name)),
+                            ("priority", Json::Num(r.priority as f64)),
+                            ("matched", Json::Bool(r.matched)),
+                            (
+                                "skipped_reason",
+                                r.skipped_reason.as_ref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                            (
+                                "conditions",
+                                Json::Arr(
+                                    r.conditions
+                                        .iter()
+                                        .map(|c| {
+                                            Json::obj(vec![
+                                                ("condition", Json::s(&c.condition)),
+                                                ("matched", Json::Bool(c.matched)),
+                                                ("detail", Json::s(&c.detail)),
+                                            ])
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                            (
+                                "planned_actions",
+                                Json::Arr(
+                                    r.planned_actions.iter().map(planned_action_json).collect(),
+                                ),
+                            ),
+                            ("stop_after", Json::Bool(r.stop_after)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("matched_rule_ids", strs_json(&e.matched_rule_ids)),
+        (
+            "planned_actions",
+            Json::Arr(e.planned_actions.iter().map(planned_action_json).collect()),
+        ),
+        (
+            "forward_plans",
+            Json::Arr(e.forward_plans.iter().map(forward_plan_json).collect()),
+        ),
+        (
+            "stopped_by",
+            e.stopped_by.as_ref().map(Json::s).unwrap_or(Json::Null),
+        ),
+        ("resulting_folder_id", Json::s(&e.resulting_folder_id)),
+        ("resulting_read", Json::Bool(e.resulting_read)),
+        ("resulting_flagged", Json::Bool(e.resulting_flagged)),
+        ("resulting_labels", strs_json(&e.resulting_labels)),
+    ])
+}
+
 fn summary_json(m: &crabby_mail::MessageSummary) -> Json {
     Json::obj(vec![
         ("id", Json::s(&m.id)),
@@ -2075,6 +2281,27 @@ impl SemanticApp for MailApp {
                     &[("script", "string", true), ("id", "string", true)],
                 ),
                 verb("generate_sieve_from_rules", false, &[]),
+                // Leap-10 filter rules: validate/dry-run/export
+                // are can_read reads (sensitive at the bus);
+                // apply is control+confirmation. `rules_json`
+                // omitted = the stored rules; a supplied set is
+                // never saved into the store.
+                verb(
+                    "filter_rules_validate",
+                    false,
+                    &[("rules_json", "string", false)],
+                ),
+                verb(
+                    "filter_rules_dry_run",
+                    false,
+                    &[("id", "string", true), ("rules_json", "string", false)],
+                ),
+                verb(
+                    "filter_rules_apply",
+                    true,
+                    &[("id", "string", true), ("rules_json", "string", false)],
+                ),
+                verb("filter_rules_export", false, &[]),
                 verb(
                     "vacation_plan",
                     false,
@@ -2619,6 +2846,100 @@ impl SemanticApp for MailApp {
                         Json::Arr(generated.unmapped.iter().map(Json::s).collect()),
                     ),
                     ("equivalent", Json::Bool(generated.unmapped.is_empty())),
+                ]))
+            }
+            "filter_rules_validate" => {
+                let diagnostics = self
+                    .api
+                    .filter_rules_validate(opt_str(args, "rules_json"), now)
+                    .map_err(classify)?;
+                let errors = diagnostics
+                    .iter()
+                    .filter(|d| d.severity == crabby_mail::DiagnosticSeverity::Error)
+                    .count();
+                ok_read(Json::obj(vec![
+                    ("valid", Json::Bool(errors == 0)),
+                    ("errors", Json::Num(errors as f64)),
+                    (
+                        "diagnostics",
+                        Json::Arr(
+                            diagnostics
+                                .iter()
+                                .map(|d| {
+                                    Json::obj(vec![
+                                        (
+                                            "severity",
+                                            Json::s(match d.severity {
+                                                crabby_mail::DiagnosticSeverity::Error => "error",
+                                                crabby_mail::DiagnosticSeverity::Warning => {
+                                                    "warning"
+                                                }
+                                            }),
+                                        ),
+                                        (
+                                            "rule_id",
+                                            d.rule_id.as_ref().map(Json::s).unwrap_or(Json::Null),
+                                        ),
+                                        ("message", Json::s(&d.message)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("read-only validation; nothing stored or applied"),
+                    ),
+                ]))
+            }
+            "filter_rules_dry_run" => {
+                let evaluation = self
+                    .api
+                    .filter_rules_dry_run(opt_str(args, "rules_json"), arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                let mut result = filter_evaluation_json(&evaluation);
+                if let Json::Obj(map) = &mut result {
+                    map.insert(
+                        "note".into(),
+                        Json::s("dry-run only; nothing filed, sent, or deleted"),
+                    );
+                }
+                ok_read(result)
+            }
+            "filter_rules_apply" => {
+                // Forward actions stay plans (never queued or
+                // sent by the facade); delete goes to Trash.
+                let report = self
+                    .api
+                    .filter_rules_apply(
+                        opt_str(args, "rules_json"),
+                        arg_str(args, "id")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("evaluation", filter_evaluation_json(&report.evaluation)),
+                        ("executed", strs_json(&report.executed)),
+                        ("failed", strs_json(&report.failed)),
+                        (
+                            "forward_plans",
+                            Json::Arr(report.forward_plans.iter().map(forward_plan_json).collect()),
+                        ),
+                        ("forward_draft_ids", strs_json(&report.forward_draft_ids)),
+                    ]),
+                    "move back / unflag / remove tags to undo; forward plans sent nothing",
+                )
+            }
+            "filter_rules_export" => {
+                let json = self.api.filter_rules_export(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("rules_json", Json::s(json)),
+                    (
+                        "note",
+                        Json::s("read-only export; importing into the store is not an agent verb"),
+                    ),
                 ]))
             }
             "vacation_plan" => {
@@ -7535,6 +7856,101 @@ impl SemanticApp for BackupApp {
 
 // ------------------------------------------------------------------ store
 
+/// Caller-declared relation rows shared by `resolve_plan` and
+/// Leap-10 `update_plan`:
+/// `[{app_id, depends_on: ["id" | {app_id, min_version}],
+/// conflicts_with: []}]`. They may extend, never weaken, the
+/// signed manifest relations inside the facade.
+fn parse_store_relations(args: &Json) -> Result<Vec<crabby_store::AppRelations>, BusError> {
+    let mut relations: Vec<crabby_store::AppRelations> = Vec::new();
+    if let Some(rows) = args.get("relations").and_then(Json::as_arr) {
+        for row in rows {
+            let app_id = row
+                .get("app_id")
+                .and_then(Json::as_str)
+                .ok_or_else(|| BusError::InvalidInput {
+                    reason: "each relation needs a string app_id".into(),
+                })?
+                .to_string();
+            let mut depends_on = Vec::new();
+            if let Some(deps) = row.get("depends_on").and_then(Json::as_arr) {
+                for dep in deps {
+                    let (dep_id, min_version) = match dep {
+                        Json::Str(id) => (id.clone(), None),
+                        other => {
+                            let id = other
+                                .get("app_id")
+                                .and_then(Json::as_str)
+                                .ok_or_else(|| BusError::InvalidInput {
+                                    reason: "each dependency needs a string app_id".into(),
+                                })?
+                                .to_string();
+                            let min = match other.get("min_version").and_then(Json::as_str) {
+                                Some(raw) => {
+                                    Some(crabby_store::Version::parse(raw).ok_or_else(|| {
+                                        BusError::InvalidInput {
+                                            reason: format!("invalid min_version {raw:?}"),
+                                        }
+                                    })?)
+                                }
+                                None => None,
+                            };
+                            (id, min)
+                        }
+                    };
+                    depends_on.push(crabby_store::Dependency {
+                        app_id: dep_id,
+                        min_version,
+                    });
+                }
+            }
+            let conflicts_with = match row.get("conflicts_with") {
+                Some(_) => str_arr(row, "conflicts_with")?,
+                None => Vec::new(),
+            };
+            relations.push(crabby_store::AppRelations {
+                app_id,
+                depends_on,
+                conflicts_with,
+            });
+        }
+    } else if args.get("relations").is_some() {
+        return Err(BusError::InvalidInput {
+            reason: "relations must be an array of relation objects".into(),
+        });
+    }
+    Ok(relations)
+}
+
+/// `pinned`/`skipped` policy maps for `update_plan`:
+/// `{app_id: "version"}` objects; malformed versions refuse
+/// instead of being silently dropped.
+fn parse_version_map(
+    args: &Json,
+    key: &str,
+) -> Result<std::collections::BTreeMap<String, crabby_store::Version>, BusError> {
+    let mut out = std::collections::BTreeMap::new();
+    match args.get(key) {
+        None => Ok(out),
+        Some(Json::Obj(map)) => {
+            for (app_id, raw) in map {
+                let raw = raw.as_str().ok_or_else(|| BusError::InvalidInput {
+                    reason: format!("{key}.{app_id} must be a version string"),
+                })?;
+                let version =
+                    crabby_store::Version::parse(raw).ok_or_else(|| BusError::InvalidInput {
+                        reason: format!("invalid {key} version {raw:?} for {app_id}"),
+                    })?;
+                out.insert(app_id.clone(), version);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(BusError::InvalidInput {
+            reason: format!("{key} must be an object of app_id to version"),
+        }),
+    }
+}
+
 pub struct StoreApp {
     api: crabby_store::agent::AgentApi,
 }
@@ -7607,6 +8023,43 @@ impl SemanticApp for StoreApp {
                     "resolve_plan",
                     false,
                     &[("requested", "array", true), ("relations", "array", false)],
+                ),
+                // Leap-10 update planning: all three are
+                // can_read, plan/report/preview only (nothing
+                // downloaded, installed, or switched).
+                // `pinned`/`skipped` are {app_id: "version"}
+                // objects; omitted policy fields take the
+                // facade defaults (stable, 100% rollout, host
+                // device id for wave bucketing).
+                verb(
+                    "update_plan",
+                    false,
+                    &[
+                        ("channel", "string", false),
+                        ("pinned", "object", false),
+                        ("skipped", "object", false),
+                        ("hold_until_unix", "integer", false),
+                        ("rollout_percent", "integer", false),
+                        ("relations", "array", false),
+                    ],
+                ),
+                verb(
+                    "channel_switch_impact",
+                    false,
+                    &[("to_channel", "string", true)],
+                ),
+                verb(
+                    "rollback_preview",
+                    false,
+                    &[
+                        ("app_id", "string", true),
+                        ("target", "string", true),
+                        ("schema_migrated_forward", "boolean", false),
+                        ("backup_taken", "boolean", false),
+                        ("downgrade_migration_supported", "boolean", false),
+                        ("user_confirmed", "boolean", false),
+                        ("data_risk_acknowledged", "boolean", false),
+                    ],
                 ),
                 destructive("load_manifest", &[("path", "string", true)]),
                 destructive(
@@ -8043,67 +8496,7 @@ impl SemanticApp for StoreApp {
                 // Offered versions come only from the verified
                 // manifest inside the facade.
                 let requested = str_arr(args, "requested")?;
-                let mut relations: Vec<crabby_store::AppRelations> = Vec::new();
-                if let Some(rows) = args.get("relations").and_then(Json::as_arr) {
-                    for row in rows {
-                        let app_id = row
-                            .get("app_id")
-                            .and_then(Json::as_str)
-                            .ok_or_else(|| BusError::InvalidInput {
-                                reason: "each relation needs a string app_id".into(),
-                            })?
-                            .to_string();
-                        let mut depends_on = Vec::new();
-                        if let Some(deps) = row.get("depends_on").and_then(Json::as_arr) {
-                            for dep in deps {
-                                let (dep_id, min_version) = match dep {
-                                    Json::Str(id) => (id.clone(), None),
-                                    other => {
-                                        let id = other
-                                            .get("app_id")
-                                            .and_then(Json::as_str)
-                                            .ok_or_else(|| BusError::InvalidInput {
-                                                reason: "each dependency needs a string app_id"
-                                                    .into(),
-                                            })?
-                                            .to_string();
-                                        let min =
-                                            match other.get("min_version").and_then(Json::as_str) {
-                                                Some(raw) => Some(
-                                                    crabby_store::Version::parse(raw).ok_or_else(
-                                                        || BusError::InvalidInput {
-                                                            reason: format!(
-                                                                "invalid min_version {raw:?}"
-                                                            ),
-                                                        },
-                                                    )?,
-                                                ),
-                                                None => None,
-                                            };
-                                        (id, min)
-                                    }
-                                };
-                                depends_on.push(crabby_store::Dependency {
-                                    app_id: dep_id,
-                                    min_version,
-                                });
-                            }
-                        }
-                        let conflicts_with = match row.get("conflicts_with") {
-                            Some(_) => str_arr(row, "conflicts_with")?,
-                            None => Vec::new(),
-                        };
-                        relations.push(crabby_store::AppRelations {
-                            app_id,
-                            depends_on,
-                            conflicts_with,
-                        });
-                    }
-                } else if args.get("relations").is_some() {
-                    return Err(BusError::InvalidInput {
-                        reason: "relations must be an array of relation objects".into(),
-                    });
-                }
+                let relations = parse_store_relations(args)?;
                 let plan = self
                     .api
                     .resolve_plan(&requested, &relations, now)
@@ -8135,6 +8528,291 @@ impl SemanticApp for StoreApp {
                     (
                         "note",
                         Json::s("plan only; nothing downloaded, installed or removed"),
+                    ),
+                ]))
+            }
+            "update_plan" => {
+                // Plan only over the last verified manifest;
+                // with none loaded the plan carries that
+                // blocker instead of simulating offers.
+                let policy = crabby_store::UpdatePolicy {
+                    channel: crabby_store::Channel::parse(
+                        opt_str(args, "channel").unwrap_or("stable"),
+                    ),
+                    pinned: parse_version_map(args, "pinned")?,
+                    skipped: parse_version_map(args, "skipped")?,
+                    hold_until_unix: opt_i64(args, "hold_until_unix"),
+                    rollout_percent: opt_u64(args, "rollout_percent")
+                        .map(|n| n.min(100) as u8)
+                        .unwrap_or(100),
+                    // Empty inherits the host-configured device
+                    // id inside the facade (wave bucketing).
+                    device_id: String::new(),
+                };
+                let relations = parse_store_relations(args)?;
+                let plan = self
+                    .api
+                    .update_plan(&policy, &relations, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("channel", Json::s(&plan.channel)),
+                    (
+                        "manifest_generated_at",
+                        plan.manifest_generated_at
+                            .as_ref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("can_proceed", Json::Bool(plan.can_proceed())),
+                    ("summary", Json::s(plan.summary())),
+                    (
+                        "rows",
+                        Json::Arr(
+                            plan.rows
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("app_id", Json::s(&r.offer.app_id)),
+                                        ("installed", Json::s(r.offer.installed.to_string())),
+                                        ("available", Json::s(r.offer.available.to_string())),
+                                        ("size_bytes", Json::Num(r.offer.size_bytes as f64)),
+                                        ("decision", Json::s(r.decision.label())),
+                                        ("proceeds", Json::Bool(r.proceeds)),
+                                        (
+                                            "wave_bucket",
+                                            r.wave
+                                                .bucket
+                                                .map(|b| Json::Num(b as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        ("wave_percent", Json::Num(r.wave.percent as f64)),
+                                        ("wave_included", Json::Bool(r.wave.included)),
+                                        (
+                                            "wave_fail_closed_no_device",
+                                            Json::Bool(r.wave.fail_closed_no_device),
+                                        ),
+                                        ("note", Json::s(&r.note)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "guarded",
+                        Json::Arr(
+                            plan.guarded
+                                .iter()
+                                .map(|g| {
+                                    Json::obj(vec![
+                                        ("app_id", Json::s(&g.app_id)),
+                                        ("installed", Json::s(g.installed.to_string())),
+                                        (
+                                            "manifest_version",
+                                            Json::s(g.manifest_version.to_string()),
+                                        ),
+                                        (
+                                            "relation",
+                                            Json::s(match g.relation {
+                                                crabby_store::VersionRelation::Upgrade { step } => {
+                                                    format!("upgrade ({})", step.label())
+                                                }
+                                                crabby_store::VersionRelation::SameVersion => {
+                                                    "same version".into()
+                                                }
+                                                crabby_store::VersionRelation::Downgrade {
+                                                    step,
+                                                } => format!("downgrade ({})", step.label()),
+                                            }),
+                                        ),
+                                        ("label", Json::s(&g.label)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "steps",
+                        Json::Arr(
+                            plan.steps
+                                .iter()
+                                .map(|s| {
+                                    Json::obj(vec![
+                                        ("app_id", Json::s(&s.app_id)),
+                                        ("to_version", Json::s(s.to_version.to_string())),
+                                        ("action", Json::s(&s.action)),
+                                        ("download_bytes", Json::Num(s.download_bytes as f64)),
+                                        ("dependency_pull", Json::Bool(s.dependency_pull)),
+                                        ("reason", Json::s(&s.reason)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("blockers", strs_json(&plan.blockers)),
+                    (
+                        "total_download_bytes",
+                        Json::Num(plan.total_download_bytes as f64),
+                    ),
+                    ("total_peak_bytes", Json::Num(plan.total_peak_bytes as f64)),
+                    (
+                        "confirmation_fingerprint",
+                        Json::s(&plan.confirmation_fingerprint),
+                    ),
+                    (
+                        "note",
+                        Json::s("plan only; nothing downloaded or installed"),
+                    ),
+                ]))
+            }
+            "channel_switch_impact" => {
+                let report = self
+                    .api
+                    .channel_switch_impact(arg_str(args, "to_channel")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("from", Json::s(&report.from)),
+                    ("to", Json::s(&report.to)),
+                    ("summary", Json::s(report.summary())),
+                    ("seamless", Json::Num(report.seamless as f64)),
+                    (
+                        "wait_for_catch_up",
+                        Json::Num(report.wait_for_catch_up as f64),
+                    ),
+                    ("more_frequent", Json::Num(report.more_frequent as f64)),
+                    ("unknown_target", Json::Num(report.unknown_target as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            report
+                                .rows
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("app_id", Json::s(&r.app_id)),
+                                        ("installed", Json::s(r.installed.to_string())),
+                                        (
+                                            "target_latest",
+                                            r.target_latest
+                                                .as_ref()
+                                                .map(|v| Json::s(v.to_string()))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "switch",
+                                            Json::s(match &r.switch {
+                                                crabby_store::ChannelSwitch::NoChange => {
+                                                    "no_change"
+                                                }
+                                                crabby_store::ChannelSwitch::MoreFrequent => {
+                                                    "more_frequent"
+                                                }
+                                                crabby_store::ChannelSwitch::Seamless => "seamless",
+                                                crabby_store::ChannelSwitch::WaitForCatchUp {
+                                                    ..
+                                                } => "wait_for_catch_up",
+                                                crabby_store::ChannelSwitch::UnknownTarget => {
+                                                    "unknown_target"
+                                                }
+                                            }),
+                                        ),
+                                        ("action", Json::s(&r.action)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("blockers", strs_json(&report.blockers)),
+                    ("note", Json::s("report only; channel unchanged")),
+                ]))
+            }
+            "rollback_preview" => {
+                // Preview only; the fingerprint binds the exact
+                // plan a later confirmed execution must match.
+                // user_confirmed/data_risk_acknowledged are
+                // plan inputs the host asserts, not bus
+                // confirmation (this verb mutates nothing).
+                let migration = crabby_store::MigrationFlags {
+                    schema_migrated_forward: opt_bool(args, "schema_migrated_forward", false),
+                    backup_taken: opt_bool(args, "backup_taken", false),
+                    downgrade_migration_supported: args
+                        .get("downgrade_migration_supported")
+                        .and_then(Json::as_bool),
+                };
+                let plan = self
+                    .api
+                    .rollback_preview(
+                        arg_str(args, "app_id")?,
+                        arg_str(args, "target")?,
+                        migration,
+                        opt_bool(args, "user_confirmed", false),
+                        opt_bool(args, "data_risk_acknowledged", false),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&plan.base.app_id)),
+                    ("from", Json::s(plan.base.from.to_string())),
+                    ("to", Json::s(plan.base.to.to_string())),
+                    ("size_bytes", Json::Num(plan.base.size_bytes as f64)),
+                    ("sha256_hex", Json::s(&plan.base.sha256_hex)),
+                    ("steps", strs_json(&plan.base.steps)),
+                    ("warnings", strs_json(&plan.base.warnings)),
+                    ("target_retained", Json::Bool(plan.target_retained)),
+                    (
+                        "retention",
+                        Json::Arr(
+                            plan.retention
+                                .decisions
+                                .iter()
+                                .map(|d| {
+                                    Json::obj(vec![
+                                        ("version", Json::s(d.version.to_string())),
+                                        ("keep", Json::Bool(d.keep)),
+                                        ("reason", Json::s(&d.reason)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "migration",
+                        Json::obj(vec![
+                            (
+                                "level",
+                                Json::s(match plan.migration.level {
+                                    crabby_store::MigrationLevel::Safe => "safe",
+                                    crabby_store::MigrationLevel::CautionUnknownSupport => {
+                                        "caution_unknown_support"
+                                    }
+                                    crabby_store::MigrationLevel::BackupRequired => {
+                                        "backup_required"
+                                    }
+                                    crabby_store::MigrationLevel::IrreversibleWithoutBackup => {
+                                        "irreversible_without_backup"
+                                    }
+                                }),
+                            ),
+                            (
+                                "requires_backup",
+                                Json::Bool(plan.migration.requires_backup),
+                            ),
+                            (
+                                "blocks_rollback",
+                                Json::Bool(plan.migration.blocks_rollback),
+                            ),
+                            ("warnings", strs_json(&plan.migration.warnings)),
+                        ]),
+                    ),
+                    (
+                        "confirmation_fingerprint",
+                        Json::s(&plan.confirmation_fingerprint),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "preview only; nothing downloaded or installed; \
+                             target_retained false means re-download from the signed manifest",
+                        ),
                     ),
                 ]))
             }

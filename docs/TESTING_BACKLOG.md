@@ -1046,3 +1046,33 @@ app, the testing still owed before the app can be called done.
       wiring of the overlay model (open, type, filter chips,
       keyboard navigation, activate result) plus
       Light/Dark/Glass screenshots
+
+## Chief Leap-10 bundles (2026-12-18 cycle, catalog 518 -> 540)
+- [ ] Explorer Leap-10 storage analytics: storage view
+      Light/Dark/Glass screenshots (rollup, category/extension
+      breakdown, largest/stale lists, growth snapshots, empty
+      and truncated states); real-input drill-down + stale
+      horizon change on a real folder, incl. credential-named
+      and escaping-symlink exclusions staying unnamed
+- [ ] Browser Leap-10 session snapshots: snapshot list /
+      crash-recovery prompt Light/Dark/Glass screenshots
+      (clean vs crashed shutdown, restore summary with skip
+      reasons); real-input capture, restore into a live
+      session, and discard on real Windows/Mac profiles
+- [ ] Mail Leap-10 filter rules: rules editor + dry-run
+      explanation Light/Dark/Glass screenshots (validation
+      conflicts, per-condition match detail, forward-plan
+      not-sent state); real-input create/edit/apply on a real
+      mailbox, incl. body-condition grant refusal
+- [ ] Store Leap-10 update channels/rollback: channel switch
+      + rollback preview Light/Dark/Glass screenshots (staged
+      rollout wave, wait-for-catch-up, retention/migration
+      gates, fingerprint confirmation); real-input channel
+      switch and rollback against a signed manifest on real
+      hardware (no unsigned/simulated substitute)
+- [ ] Shell Leap-10 workspace layouts: layouts manager
+      Light/Dark/Glass screenshots (list/diff, hotkey binding
+      + reserved-hotkey refusal, restore plan steps/warnings);
+      real-input save/restore/hotkey-trigger on a real
+      multi-monitor desktop (host executes the plan; moves,
+      launches, focus, missing-app skips)

@@ -576,16 +576,20 @@ fn facade_audit_reports_surface_gaps() {
     // executing verbs are confirmation-gated and plan-bound).
     // media.bookmark stores a sensitive position.
     // mail.run_vacation_trigger queues auto-replies and its
-    // report names the recipients. All are excluded from
-    // `readonly`.
+    // report names the recipients; mail.filter_rules_apply
+    // reports rule names and forward recipients;
+    // shell.plan_workspace_layout_restore names the layout
+    // and its apps. All are excluded from `readonly`.
     assert_eq!(
         audit.sensitive_mutating,
         vec![
+            "mail.filter_rules_apply",
             "mail.run_vacation_trigger",
             "calendar.send_invitation",
             "media.bookmark",
             "backup.plan_restore",
             "backup.plan_bundle_import",
+            "shell.plan_workspace_layout_restore",
             "shell.request_screenshot",
             "eventviewer.load",
             "eventviewer.apply_view"

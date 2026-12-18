@@ -1804,3 +1804,332 @@ fn leap8_tab_groups_and_sender_authentication_dispatch() {
         Some(0)
     );
 }
+
+#[test]
+fn leap10_session_snapshots_filter_rules_and_update_planning_dispatch() {
+    // Leap-10 facade verbs (browser session snapshots x4,
+    // mail filter rules x4, store update planning x3)
+    // bus-reachable end to end, facade gate classes preserved.
+    let mut registry = Registry::new();
+    registry.register(Box::new(BrowserApp::new(
+        crabby_browser::Session::new(),
+        crabby_browser::History::new(),
+        crabby_browser::Bookmarks::new(),
+        crabby_browser::Downloads::new(),
+        crabby_browser::PrivacySettings::default(),
+        false,
+    )));
+    let mut store = crabby_mail::MailStore::new();
+    let acc = store.add_account("Me", "me@example.com");
+    let inbox = store
+        .system_folder(&acc, crabby_mail::FolderKind::Inbox)
+        .unwrap()
+        .id
+        .clone();
+    let raw = "From: Alice <alice@example.com>\r\nTo: me@example.com\r\nSubject: Invoice ready\r\nMessage-ID: <a1@example.com>\r\n\r\nhello\r\n";
+    let mut msg = crabby_mail::parse_mime_message(raw).into_message(&acc, &inbox, NOW);
+    msg.id = "m1".into();
+    store.messages.push(msg);
+    registry.register(Box::new(MailApp::new(store, false, false)));
+    registry.register(Box::new(StoreApp::new(None, "stable")));
+
+    let desc = |reg: &Registry, id: &str| {
+        reg.descriptors()
+            .into_iter()
+            .find(|(d, _, _)| d.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .0
+    };
+    // Reads: snapshot list is counts-only (plain readonly);
+    // filter-rules reads are sensitive; store plans are plain
+    // readonly plan/report/preview.
+    let d = desc(&registry, "browser.list_session_snapshots");
+    assert!(d.available && !d.mutates && !d.sensitive && !d.requires_confirmation);
+    for id in [
+        "mail.filter_rules_validate",
+        "mail.filter_rules_dry_run",
+        "mail.filter_rules_export",
+    ] {
+        let d = desc(&registry, id);
+        assert!(
+            d.available && !d.mutates && d.sensitive && !d.requires_confirmation,
+            "{id}"
+        );
+    }
+    for id in [
+        "store.update_plan",
+        "store.channel_switch_impact",
+        "store.rollback_preview",
+    ] {
+        let d = desc(&registry, id);
+        assert!(
+            d.available && !d.mutates && !d.sensitive && !d.requires_confirmation,
+            "{id}"
+        );
+    }
+    for id in [
+        "browser.snapshot_session",
+        "browser.restore_session_snapshot",
+        "browser.discard_session_snapshot",
+        "mail.filter_rules_apply",
+    ] {
+        let d = desc(&registry, id);
+        assert!(d.available && d.mutates && d.requires_confirmation, "{id}");
+    }
+
+    // Deny by default, then readonly keeps sensitive filter
+    // reads and every mutation out (snapshot list + store
+    // plans stay readable).
+    for (id, args) in [
+        ("browser.list_session_snapshots", obj(vec![])),
+        ("mail.filter_rules_export", obj(vec![])),
+        ("store.update_plan", obj(vec![])),
+    ] {
+        let err = call(&mut registry, id, args).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}");
+    }
+    registry.grant("readonly");
+    for (id, args) in [
+        ("mail.filter_rules_validate", obj(vec![])),
+        (
+            "mail.filter_rules_dry_run",
+            obj(vec![("id", Json::s("m1"))]),
+        ),
+        ("browser.snapshot_session", obj(vec![])),
+        ("mail.filter_rules_apply", obj(vec![("id", Json::s("m1"))])),
+    ] {
+        let err = call(&mut registry, id, args).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}: {err}");
+    }
+    assert!(call(&mut registry, "browser.list_session_snapshots", obj(vec![])).is_ok());
+    assert!(call(&mut registry, "store.update_plan", obj(vec![])).is_ok());
+
+    registry.grant("*");
+    registry.set_trust_client_confirmation(true);
+
+    // Browser: open a tab, snapshot it, list (counts only),
+    // restore (already-open tab skipped), undo the capture,
+    // then discard refuses for the gone snapshot.
+    call(
+        &mut registry,
+        "browser.open_tab",
+        obj(vec![("input", Json::s("example.com/a"))]),
+    )
+    .unwrap();
+    let captured = call(&mut registry, "browser.snapshot_session", obj(vec![])).unwrap();
+    let snapshot = captured.get("snapshot").unwrap().clone();
+    let snapshot_id = snapshot.get("id").and_then(Json::as_u64).unwrap();
+    assert!(snapshot.get("tabs").and_then(Json::as_u64).unwrap() >= 1);
+    assert!(
+        snapshot.get("url").is_none(),
+        "snapshot view never carries URLs"
+    );
+    let listed = call(&mut registry, "browser.list_session_snapshots", obj(vec![])).unwrap();
+    assert_eq!(
+        listed
+            .get("snapshots")
+            .and_then(Json::as_arr)
+            .map(|a| a.len()),
+        Some(1)
+    );
+    let restored = call(
+        &mut registry,
+        "browser.restore_session_snapshot",
+        obj(vec![("snapshot_id", Json::Num(snapshot_id as f64))]),
+    )
+    .unwrap();
+    assert_eq!(
+        restored.get("snapshot_id").and_then(Json::as_u64),
+        Some(snapshot_id)
+    );
+    assert_eq!(restored.get("tabs_opened").and_then(Json::as_u64), Some(0));
+    assert!(
+        restored
+            .get("skipped_already_open")
+            .and_then(Json::as_u64)
+            .unwrap()
+            >= 1
+    );
+    // Restore/discard are destructive: unconfirmed refuses.
+    let err = registry
+        .call(
+            "test-agent",
+            "browser.discard_session_snapshot",
+            &obj(vec![("snapshot_id", Json::Num(snapshot_id as f64))]),
+            CallOptions {
+                dry_run: false,
+                confirmed: false,
+            },
+            NOW,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "needs_confirmation", "{err}");
+    let undo_id = captured
+        .get("undo_id")
+        .and_then(Json::as_str)
+        .expect("snapshot undo id")
+        .to_string();
+    call(
+        &mut registry,
+        "bus.undo",
+        obj(vec![("undo_id", Json::s(undo_id))]),
+    )
+    .unwrap();
+    let listed = call(&mut registry, "browser.list_session_snapshots", obj(vec![])).unwrap();
+    assert_eq!(
+        listed
+            .get("snapshots")
+            .and_then(Json::as_arr)
+            .map(|a| a.len()),
+        Some(0)
+    );
+    assert!(call(
+        &mut registry,
+        "browser.discard_session_snapshot",
+        obj(vec![("snapshot_id", Json::Num(snapshot_id as f64))]),
+    )
+    .is_err());
+
+    // Mail: supplied rule set validates, dry-runs with
+    // explanations (nothing applied), applies (flag only;
+    // forward stays a plan), and stored rules export.
+    let rules_json = crabby_mail::FilterRuleSet::new(vec![crabby_mail::FilterRule {
+        conditions: vec![crabby_mail::FilterCondition::Subject(
+            crabby_mail::Pattern::contains("invoice"),
+        )],
+        actions: vec![
+            crabby_mail::FilterAction::Flag,
+            crabby_mail::FilterAction::ForwardPlan {
+                to: vec!["team@example.org".into()],
+                note: None,
+            },
+        ],
+        ..crabby_mail::FilterRule::new("invoices", "Invoices")
+    }])
+    .export_json();
+    let validated = call(
+        &mut registry,
+        "mail.filter_rules_validate",
+        obj(vec![("rules_json", Json::s(&rules_json))]),
+    )
+    .unwrap();
+    assert_eq!(
+        validated.get("valid"),
+        Some(&Json::Bool(true)),
+        "{validated:?}"
+    );
+    let dry = call(
+        &mut registry,
+        "mail.filter_rules_dry_run",
+        obj(vec![
+            ("id", Json::s("m1")),
+            ("rules_json", Json::s(&rules_json)),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        dry.get("matched_rule_ids")
+            .and_then(Json::as_arr)
+            .map(|a| a.len()),
+        Some(1)
+    );
+    assert_eq!(
+        dry.get("forward_plans")
+            .and_then(Json::as_arr)
+            .map(|a| a.len()),
+        Some(1)
+    );
+    let applied = call(
+        &mut registry,
+        "mail.filter_rules_apply",
+        obj(vec![
+            ("id", Json::s("m1")),
+            ("rules_json", Json::s(&rules_json)),
+        ]),
+    )
+    .unwrap();
+    assert!(!applied
+        .get("executed")
+        .and_then(Json::as_arr)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        applied
+            .get("forward_plans")
+            .and_then(Json::as_arr)
+            .map(|a| a.len()),
+        Some(1),
+        "forward stays a plan, never sent"
+    );
+    let exported = call(&mut registry, "mail.filter_rules_export", obj(vec![])).unwrap();
+    assert!(exported
+        .get("rules_json")
+        .and_then(Json::as_str)
+        .is_some_and(|s| !s.is_empty()));
+    // Malformed supplied rules refuse typed, never partially run.
+    assert!(call(
+        &mut registry,
+        "mail.filter_rules_validate",
+        obj(vec![("rules_json", Json::s("{}"))]),
+    )
+    .is_err());
+
+    // Store: no verified manifest -> update plan carries the
+    // blocker (no simulated offers); channel impact reports
+    // honestly; rollback of a non-installed app refuses.
+    let plan = call(
+        &mut registry,
+        "store.update_plan",
+        obj(vec![
+            ("channel", Json::s("beta")),
+            ("rollout_percent", Json::Num(25.0)),
+            (
+                "pinned",
+                Json::obj(vec![("crabby-files", Json::s("1.0.0"))]),
+            ),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(plan.get("can_proceed"), Some(&Json::Bool(false)));
+    assert!(!plan
+        .get("blockers")
+        .and_then(Json::as_arr)
+        .unwrap()
+        .is_empty());
+    assert!(plan
+        .get("confirmation_fingerprint")
+        .and_then(Json::as_str)
+        .is_some_and(|s| s.len() == 64));
+    assert!(call(
+        &mut registry,
+        "store.update_plan",
+        obj(vec![(
+            "pinned",
+            Json::obj(vec![("crabby-files", Json::s("not-a-version"))]),
+        )]),
+    )
+    .is_err());
+    let impact = call(
+        &mut registry,
+        "store.channel_switch_impact",
+        obj(vec![("to_channel", Json::s("beta"))]),
+    )
+    .unwrap();
+    assert_eq!(impact.get("from").and_then(Json::as_str), Some("stable"));
+    assert_eq!(impact.get("to").and_then(Json::as_str), Some("beta"));
+    assert!(call(
+        &mut registry,
+        "store.channel_switch_impact",
+        obj(vec![("to_channel", Json::s("bad channel!"))]),
+    )
+    .is_err());
+    assert!(call(
+        &mut registry,
+        "store.rollback_preview",
+        obj(vec![
+            ("app_id", Json::s("crabby-files")),
+            ("target", Json::s("0.9.0")),
+        ]),
+    )
+    .is_err());
+}
