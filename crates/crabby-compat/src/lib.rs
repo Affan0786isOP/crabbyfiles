@@ -32,6 +32,7 @@ pub mod exec;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
+pub mod looking_glass;
 pub mod prefix;
 pub mod probe;
 pub mod profile;
@@ -63,6 +64,9 @@ pub use learning::{
 };
 pub use lifecycle::{
     observed_state, LifecycleLedger, LifecycleState, PrefixLifecycle, ReconcileReport,
+};
+pub use looking_glass::{
+    client_present_in, plan_looking_glass, shm_size_mib, LookingGlassPlan, LookingGlassRequest,
 };
 pub use prefix::{
     inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix, PrefixArch,

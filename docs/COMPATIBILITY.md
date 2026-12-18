@@ -152,8 +152,17 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
   drag-and-drop need SPICE guest tools (Windows) or spice-vdagent
   (Linux) installed inside the guest.
 - Shared folders use 9p in this subset; virtiofs (needs
-  virtiofsd) is a later step. No GPU passthrough/VFIO, no
-  Looking Glass, snapshot execution.
+  virtiofsd) is a later step. No GPU passthrough/VFIO.
+  Looking Glass is planning only (`looking_glass.rs`, CLI
+  `looking-glass plan`): IVSHMEM shared-memory sizing from
+  resolution (1920x1080 -> 32 MiB, 2560x1440 -> 64,
+  3840x2160 -> 128), the QEMU `ivshmem-plain` fragment, a
+  tmpfiles.d line for the shared file (0660, kvm group), and
+  the host `client.ini` — but nothing creates the shared
+  file, installs the guest host service, or spawns the
+  client, and no real Looking Glass run is verified. It
+  only pays off with a passed-through GPU. No snapshot
+  execution.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
 - The Settings gaming profiles (`settings_gaming.rs`) are not yet
