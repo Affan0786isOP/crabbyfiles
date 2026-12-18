@@ -270,7 +270,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   already exist (never created implicitly). Execution is
   dry-run by default; explicit Execute re-validates at spawn
   time, creates the prefix directory only when the plan opted
-  in, filters inherited `LD_*`/`DYLD_*`/`WINELOADER`-style env,
+  in (a symlinked prefix or symlinked parent component is
+  refused, so Wine/Proton never initializes into a link
+  target), filters inherited `LD_*`/`DYLD_*`/`WINELOADER`-style env,
   captures stdout/stderr up to a cap with truncation flagged
   (grandchildren holding the pipe, e.g. wineserver, cannot hang
   capture), enforces the timeout by killing the direct child,
