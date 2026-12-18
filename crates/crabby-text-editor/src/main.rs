@@ -199,6 +199,15 @@ enum Command {
     FoldAll,
     UnfoldAll,
     DeleteLine,
+    ReverseLines,
+    RemoveDuplicates,
+    IndentToSpaces,
+    IndentToTabs,
+    IncrementNumber,
+    DecrementNumber,
+    SelectLine,
+    ExpandSelection,
+    TransposeChars,
     DuplicateLine,
     ToggleComment,
     Outline,
@@ -231,6 +240,35 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::FoldAll, "cmd_fold_all", "Ctrl+Alt+["),
     (Command::UnfoldAll, "cmd_unfold_all", "Ctrl+Alt+]"),
     (Command::DeleteLine, "cmd_delete_line", "Ctrl+Shift+K"),
+    (
+        Command::ReverseLines,
+        "cmd_reverse_lines",
+        "@selection_or_document",
+    ),
+    (
+        Command::RemoveDuplicates,
+        "cmd_remove_duplicates",
+        "@selection_or_document",
+    ),
+    (
+        Command::IndentToSpaces,
+        "cmd_indent_spaces",
+        "@selection_or_document",
+    ),
+    (
+        Command::IndentToTabs,
+        "cmd_indent_tabs",
+        "@selection_or_document",
+    ),
+    (Command::IncrementNumber, "cmd_increment_number", ""),
+    (Command::DecrementNumber, "cmd_decrement_number", ""),
+    (Command::SelectLine, "cmd_select_line", "Ctrl+L"),
+    (
+        Command::ExpandSelection,
+        "cmd_expand_selection",
+        "Shift+Alt+Right",
+    ),
+    (Command::TransposeChars, "cmd_transpose_chars", ""),
     (Command::DuplicateLine, "duplicate_line", "Ctrl+D"),
     (Command::ToggleComment, "cmd_toggle_comment", "Ctrl+/"),
     (Command::Outline, "cmd_toggle_outline", "Ctrl+Shift+O"),
@@ -1672,6 +1710,74 @@ impl App {
                 self.status = "Unfolded all".into();
             }
             Command::DeleteLine => self.editor.doc_mut().delete_line(),
+            Command::ReverseLines => {
+                self.status = if self.editor.doc_mut().reverse_lines() {
+                    "Reversed lines".into()
+                } else {
+                    "Nothing to reverse".into()
+                };
+            }
+            Command::RemoveDuplicates => {
+                let n = self.editor.doc_mut().remove_duplicate_lines();
+                self.status = if n == 0 {
+                    "No duplicate lines".into()
+                } else {
+                    format!(
+                        "Removed {n} duplicate line{}",
+                        if n == 1 { "" } else { "s" }
+                    )
+                };
+            }
+            Command::IndentToSpaces | Command::IndentToTabs => {
+                let to_tabs = command == Command::IndentToTabs;
+                let width = match self.editor.doc().detect_indent() {
+                    crabby_text_editor::IndentStyle::Spaces(n) => n,
+                    _ => 4,
+                };
+                let n = self.editor.doc_mut().convert_indentation(to_tabs, width);
+                self.status = if n == 0 {
+                    "Indentation already in that form".into()
+                } else {
+                    format!(
+                        "Converted indentation on {n} line{}",
+                        if n == 1 { "" } else { "s" }
+                    )
+                };
+            }
+            Command::IncrementNumber | Command::DecrementNumber => {
+                let delta = if command == Command::IncrementNumber {
+                    1
+                } else {
+                    -1
+                };
+                let n = self.editor.doc_mut().adjust_number(delta);
+                self.status = if n == 0 {
+                    "No number at the caret or in the selection".into()
+                } else {
+                    format!(
+                        "{} {n} number{}",
+                        if delta > 0 {
+                            "Incremented"
+                        } else {
+                            "Decremented"
+                        },
+                        if n == 1 { "" } else { "s" }
+                    )
+                };
+            }
+            Command::SelectLine => {
+                self.editor.doc_mut().select_line();
+            }
+            Command::ExpandSelection => {
+                if !self.editor.doc_mut().expand_selection() {
+                    self.status = "Selection cannot expand further".into();
+                }
+            }
+            Command::TransposeChars => {
+                if !self.editor.doc_mut().transpose_chars() {
+                    self.status = "Nothing to transpose here".into();
+                }
+            }
             Command::DuplicateLine => self.run_action(Action::Duplicate),
             Command::ToggleComment => self.run_action(Action::Comment),
             Command::Outline => self.run_action(Action::Outline),
@@ -6283,6 +6389,12 @@ fn handle_key(
         app.run_action(Action::Wrap);
         return false;
     }
+    // Shift+Alt+Right expands the selection (word -> string ->
+    // brackets -> line -> paragraph -> document).
+    if m.alt && m.shift && !primary && key == Key::Right && app.focus == Focus::Editor {
+        app.run_command(Command::ExpandSelection);
+        return false;
+    }
     // Ctrl+K folding chord: the second key may carry Ctrl or not
     // (VS Code style). Anything unrecognised cancels the chord.
     if app.pending_chord {
@@ -6658,6 +6770,10 @@ fn handle_key(
                 app.editor.doc_mut().move_to(end, m.shift);
             }
             Key::Backspace => app.editor.doc_mut().delete_word_back(),
+            Key::Delete => app.editor.doc_mut().delete_word_forward(),
+            Key::Char('l') if !m.shift => {
+                app.editor.doc_mut().select_line();
+            }
             _ => {}
         }
         return false;

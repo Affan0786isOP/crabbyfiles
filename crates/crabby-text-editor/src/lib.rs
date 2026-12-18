@@ -31,6 +31,7 @@ pub mod session;
 pub mod snippet_regex;
 pub mod snippets;
 pub mod strings;
+pub mod transforms;
 pub mod wrap;
 
 pub use agent::{
@@ -560,8 +561,14 @@ fn highlight_line(line: &str, lang: Language, in_block: &mut bool) -> Vec<Span> 
             i = j;
             continue;
         }
-        // Identifiers / keywords / types / calls.
-        if c.is_alphabetic() || c == '_' || c == '$' || c == '@' {
+        // Identifiers / keywords / types / calls. Test the real
+        // char, not the first byte as a char: a multi-byte
+        // symbol (emoji, bidi control) has a lead byte that
+        // reads as a Latin-1 letter, and entering this branch
+        // for it advanced zero bytes — an infinite loop on
+        // hostile/emoji text.
+        let ch = line[i..].chars().next().unwrap_or('\0');
+        if ch.is_alphabetic() || ch == '_' || ch == '$' || ch == '@' {
             let start = i;
             while i < b.len() {
                 let ch = line[i..].chars().next().unwrap();
@@ -899,7 +906,9 @@ impl Document {
 
     /// 0-based (line, column-in-chars) for a byte offset.
     pub fn line_col(&self, offset: usize) -> (usize, usize) {
-        let offset = offset.min(self.text.len());
+        // Clamp to a boundary: a stale/hostile offset must not
+        // panic the status bar or a command.
+        let offset = clamp_boundary(&self.text, offset);
         let before = &self.text[..offset];
         let line = before.bytes().filter(|&b| b == b'\n').count();
         let col = before.rsplit('\n').next().unwrap_or("").chars().count();
@@ -2260,14 +2269,18 @@ fn clamp_boundary(text: &str, offset: usize) -> usize {
 }
 
 fn prev_boundary(text: &str, offset: usize) -> usize {
+    // Step back over at most one char's continuation bytes.
+    // (Scanning char_indices from the start made word walks
+    // quadratic on huge lines: a 100k-char word took minutes.)
+    let offset = clamp_boundary(text, offset);
     if offset == 0 {
         return 0;
     }
-    text[..offset]
-        .char_indices()
-        .last()
-        .map(|(i, _)| i)
-        .unwrap_or(0)
+    let mut i = offset - 1;
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 fn word_left(text: &str, offset: usize) -> usize {
@@ -2325,6 +2338,8 @@ fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
     if text.is_empty() {
         return (0, 0);
     }
+    // Hostile/stale offsets must not panic on a non-boundary.
+    let offset = clamp_boundary(text, offset);
     // Probe the char at the offset, or just before it at line end.
     let probe = if offset < text.len() && !text[offset..].starts_with('\n') {
         offset
