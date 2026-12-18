@@ -14,9 +14,13 @@
 //!
 //! Library facade only, not a network service; see README.
 
-use crate::dst::{effective_offset, next_transition, next_transitions};
+use crate::dst::{
+    conversion_table, effective_offset, next_business_overlap, next_transition, next_transitions,
+    offset_difference_label, ConversionRow,
+};
 use crate::model::{
-    search_cities, upcoming_alarms, Alarm, CountdownTimer, FocusPlanEntry, FocusSession, Stopwatch,
+    alarm_collisions, alarms_ics, search_cities, upcoming_alarms, Alarm, AlarmCollision,
+    CountdownTimer, FocusGoalProgress, FocusPlanEntry, FocusSession, LapInsights, Stopwatch,
     TimerState, WORLD_CITIES,
 };
 use crate::solar::{daylight_summary, sun_times};
@@ -413,6 +417,114 @@ impl AgentApi {
         Ok(self.focus.plan(now_unix.saturating_mul(1000), count))
     }
 
+    /// Stopwatch lap insights (median/p90/consistency/trend);
+    /// `None` before the first lap.
+    pub fn lap_insights(&self) -> Result<Option<LapInsights>, String> {
+        self.read_gate()?;
+        Ok(self.stopwatch.lap_insights())
+    }
+
+    /// Alarm pairs due within `within_secs` of each other in
+    /// the next `window_secs` (likely double bookings).
+    pub fn alarm_collisions(
+        &self,
+        now_unix: i64,
+        window_secs: i64,
+        within_secs: i64,
+    ) -> Result<Vec<AlarmCollision>, String> {
+        self.read_gate()?;
+        Ok(alarm_collisions(
+            &self.alarms,
+            now_unix,
+            self.offset_min,
+            window_secs,
+            within_secs,
+        ))
+    }
+
+    /// Daily focus-goal progress for the local day containing
+    /// `now_unix` at this facade's offset.
+    pub fn focus_goal(
+        &self,
+        now_unix: i64,
+        goal_sessions: u32,
+    ) -> Result<FocusGoalProgress, String> {
+        self.read_gate()?;
+        let local_day = now_unix
+            .saturating_add(self.offset_min as i64 * 60)
+            .div_euclid(86_400);
+        Ok(self
+            .focus
+            .goal_progress(local_day, goal_sessions, now_unix.saturating_mul(1000)))
+    }
+
+    /// Enabled alarms as an iCalendar calendar (UTC-anchored;
+    /// see `model::alarm_ics` for the DST honest limit).
+    pub fn alarms_ics(&self, now_unix: i64) -> Result<String, String> {
+        self.read_gate()?;
+        Ok(alarms_ics(&self.alarms, now_unix, self.offset_min))
+    }
+
+    /// Next business-hours overlap window for the named
+    /// cities (exact catalogue names; unknown names are an
+    /// error, not silently dropped). `None` when no day in
+    /// range overlaps.
+    pub fn meeting_overlap(
+        &self,
+        city_names: &[&str],
+        now_unix: i64,
+        days_ahead: u32,
+        start_hour: u32,
+        end_hour: u32,
+    ) -> Result<Option<(i64, i64)>, String> {
+        self.read_gate()?;
+        let mut cities = Vec::new();
+        for name in city_names {
+            match WORLD_CITIES.iter().find(|c| c.name == *name) {
+                Some(city) => cities.push(city),
+                None => return Err(format!("unknown city: {name}")),
+            }
+        }
+        Ok(next_business_overlap(
+            &cities, now_unix, days_ahead, start_hour, end_hour,
+        ))
+    }
+
+    /// Hour-by-hour conversion table for the named cities on
+    /// the UTC day containing `now_unix`.
+    pub fn conversion_table(
+        &self,
+        city_names: &[&str],
+        now_unix: i64,
+    ) -> Result<Vec<ConversionRow>, String> {
+        self.read_gate()?;
+        let mut cities = Vec::new();
+        for name in city_names {
+            match WORLD_CITIES.iter().find(|c| c.name == *name) {
+                Some(city) => cities.push(city),
+                None => return Err(format!("unknown city: {name}")),
+            }
+        }
+        Ok(conversion_table(&cities, now_unix))
+    }
+
+    /// `Tokyo is 14h ahead of New York` for two named cities
+    /// at `now_unix`; `None` when either name is unknown.
+    pub fn offset_difference(
+        &self,
+        a_name: &str,
+        b_name: &str,
+        now_unix: i64,
+    ) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        let a = WORLD_CITIES.iter().find(|c| c.name == a_name);
+        let b = WORLD_CITIES.iter().find(|c| c.name == b_name);
+        Ok(match (a, b) {
+            (Some(a), Some(b)) => Some(offset_difference_label(a, b, now_unix)),
+            _ => None,
+        })
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -476,6 +588,34 @@ impl AgentApi {
             read(
                 "focus_plan",
                 "Back-to-back focus phase plan from now (earliest-finish projection)",
+            ),
+            read(
+                "lap_insights",
+                "Stopwatch lap median/p90/consistency/trend insights",
+            ),
+            read(
+                "alarm_collisions",
+                "Alarm pairs due close together (likely double bookings)",
+            ),
+            read(
+                "focus_goal",
+                "Daily focus-goal progress and earliest-finish ETA",
+            ),
+            read(
+                "alarms_ics",
+                "Enabled alarms as an iCalendar calendar (UTC-anchored)",
+            ),
+            read(
+                "meeting_overlap",
+                "Next business-hours overlap window for named cities",
+            ),
+            read(
+                "conversion_table",
+                "Hour-by-hour local-time table for named cities",
+            ),
+            read(
+                "offset_difference",
+                "How far ahead/behind one city is versus another",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -1297,6 +1437,13 @@ mod tests {
             "upcoming_alarms",
             "city_transitions",
             "focus_plan",
+            "lap_insights",
+            "alarm_collisions",
+            "focus_goal",
+            "alarms_ics",
+            "meeting_overlap",
+            "conversion_table",
+            "offset_difference",
             "extend_timer",
             "set_timer_cycles",
             "skip_focus",
@@ -1322,6 +1469,13 @@ mod tests {
                     "upcoming_alarms",
                     "city_transitions",
                     "focus_plan",
+                    "lap_insights",
+                    "alarm_collisions",
+                    "focus_goal",
+                    "alarms_ics",
+                    "meeting_overlap",
+                    "conversion_table",
+                    "offset_difference",
                 ]
                 .contains(&a.name)
             {
@@ -1598,5 +1752,109 @@ mod tests {
             .actions()
             .iter()
             .any(|a| a.name == "health" && !a.allowed));
+    }
+}
+
+#[cfg(test)]
+mod leap3_tests {
+    use super::*;
+
+    const DEMO_NOW: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
+
+    fn api() -> AgentApi {
+        let mut wake = Alarm::new(1, "Wake", 7, 30);
+        wake.days = [false, true, true, true, true, true, false];
+        let mut backup = Alarm::new(2, "Backup", 7, 35);
+        backup.days = [false, true, true, true, true, true, false];
+        AgentApi::new(
+            vec![wake, backup],
+            vec![],
+            -300,
+            AgentPermissions::default(),
+        )
+    }
+
+    #[test]
+    fn leap3_reads() {
+        let mut api = api();
+        // Collisions: Wake/Backup are 5 minutes apart.
+        let collisions = api.alarm_collisions(DEMO_NOW, 86_400, 600).unwrap();
+        assert_eq!(collisions.len(), 1);
+        assert_eq!(collisions[0].gap_secs, 300);
+        // ICS export contains both alarms.
+        let ics = api.alarms_ics(DEMO_NOW).unwrap();
+        assert_eq!(ics.matches("BEGIN:VEVENT").count(), 2);
+        // Lap insights: none until a lap exists.
+        assert_eq!(api.lap_insights().unwrap(), None);
+        api.stopwatch.start(0);
+        api.stopwatch.lap(10_000);
+        api.stopwatch.lap(19_000);
+        let insights = api.lap_insights().unwrap().unwrap();
+        assert_eq!(insights.median_ms, 9_500);
+        assert!(insights.negative_split);
+        // Focus goal: nothing done today yet.
+        let goal = api.focus_goal(DEMO_NOW, 4).unwrap();
+        assert_eq!(goal.remaining_sessions, 4);
+        assert!(goal.eta_ms.is_some());
+        // Meeting finder + conversion table + offset label.
+        let overlap = api
+            .meeting_overlap(&["New York", "London"], DEMO_NOW, 7, 9, 17)
+            .unwrap();
+        assert!(overlap.is_some());
+        assert!(api
+            .meeting_overlap(&["New York", "Atlantis"], DEMO_NOW, 7, 9, 17)
+            .is_err());
+        let table = api
+            .conversion_table(&["New York", "Tokyo"], DEMO_NOW)
+            .unwrap();
+        assert_eq!(table.len(), 24);
+        assert_eq!(
+            api.offset_difference("New York", "Tokyo", DEMO_NOW)
+                .unwrap()
+                .as_deref(),
+            Some("Tokyo is 14h ahead of New York") // December: EST (-5) vs JST (+9)
+        );
+        assert_eq!(
+            api.offset_difference("New York", "Atlantis", DEMO_NOW)
+                .unwrap(),
+            None
+        );
+        // New reads are advertised, read-only allowed.
+        for name in [
+            "lap_insights",
+            "alarm_collisions",
+            "focus_goal",
+            "alarms_ics",
+            "meeting_overlap",
+            "conversion_table",
+            "offset_difference",
+        ] {
+            let action = api.actions().into_iter().find(|a| a.name == name).unwrap();
+            assert!(action.allowed && !action.requires_confirmation, "{name}");
+        }
+    }
+
+    #[test]
+    fn leap3_reads_are_gated() {
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                ..Default::default()
+            },
+        );
+        assert!(denied.lap_insights().is_err());
+        assert!(denied.alarm_collisions(DEMO_NOW, 3600, 600).is_err());
+        assert!(denied.focus_goal(DEMO_NOW, 4).is_err());
+        assert!(denied.alarms_ics(DEMO_NOW).is_err());
+        assert!(denied
+            .meeting_overlap(&["London"], DEMO_NOW, 7, 9, 17)
+            .is_err());
+        assert!(denied.conversion_table(&["London"], DEMO_NOW).is_err());
+        assert!(denied
+            .offset_difference("London", "Tokyo", DEMO_NOW)
+            .is_err());
     }
 }

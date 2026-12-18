@@ -12,6 +12,15 @@
 //! a back-to-back focus plan, DST transition lists, and
 //! civil dawn/dusk plus solar noon in the daylight summary.
 //!
+//! Leap-3 adds insight and interchange: stopwatch lap
+//! insights (median/p90/consistency/trend, rankings,
+//! projected finish range), a snooze-escalation policy,
+//! alarm collision detection, named interval programs,
+//! daily focus-goal progress, iCalendar alarm export, a
+//! multi-day meeting-overlap finder, an hour-by-hour
+//! conversion table, and offset-difference labels — all
+//! read-gated through the agent facade.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -29,15 +38,17 @@ pub mod time;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CityDetail, HealthInfo};
 pub use dst::{
-    business_overlap, cities_by_offset, effective_offset, is_dst, minutes_until_transition,
-    next_transition, next_transitions, resolve_local, rule_for_city, transitions_between, DstRule,
-    LocalResolution,
+    business_overlap, cities_by_offset, conversion_table, effective_offset, is_dst,
+    minutes_until_transition, next_business_overlap, next_transition, next_transitions,
+    offset_difference_label, offset_difference_min, resolve_local, rule_for_city,
+    transitions_between, ConversionRow, DstRule, LocalResolution,
 };
 pub use model::{
-    day_part, fold_search_text, missed_alarms, parse_duration, pinned_first, relative_day_label,
-    search_cities, upcoming_alarms, Alarm, CountdownTimer, DayPart, FocusPhase, FocusPlanEntry,
-    FocusSession, Lap, Stopwatch, TimerState, WorldCity, MAX_PLAN_ENTRIES, TIMER_PRESETS,
-    WORLD_CITIES,
+    alarm_collisions, alarm_ics, alarms_ics, day_part, fold_search_text, missed_alarms,
+    parse_duration, pinned_first, relative_day_label, search_cities, upcoming_alarms, Alarm,
+    AlarmCollision, CountdownTimer, DayPart, FocusGoalProgress, FocusPhase, FocusPlanEntry,
+    FocusSession, IntervalProgram, IntervalSegment, Lap, LapInsights, SnoozePolicy, Stopwatch,
+    TimerState, WorldCity, MAX_INTERVAL_SEGMENTS, MAX_PLAN_ENTRIES, TIMER_PRESETS, WORLD_CITIES,
 };
 pub use persist::{
     backup_path, deserialize_alarms, deserialize_store, deserialize_store_at, load_alarms,
