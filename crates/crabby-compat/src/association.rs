@@ -11,9 +11,11 @@
 //! unless the caller passes it after user confirmation).
 //!
 //! Honest limits: installing an association does not launch
-//! anything; the decision returns what *should* happen, and a
-//! launch still goes through the dry-run plan path. A renamed
-//! text file with an `.exe` extension is rejected, not launched.
+//! anything; the decision returns what *should* happen. The CLI
+//! `open` target is a dry-run plan unless `--execute` is given,
+//! and only a Launch decision may execute (through the same
+//! guarded plan/execute path as `run`). A renamed text file
+//! with an `.exe` extension is rejected, not launched.
 
 use crate::detection::{classify_windows_binary, BinaryKind, PeArch};
 use crate::profile::ProfileStore;

@@ -227,6 +227,19 @@ pub struct TaskOccurrenceSummary {
     pub occurrences: Vec<DateTime>,
 }
 
+/// One task from `task_dependencies` (Leap-7): relation
+/// summary with blocked-by uids and ready flag. No
+/// description text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskDependencySummary {
+    pub uid: String,
+    pub summary: String,
+    pub status: crate::tasks::TaskStatus,
+    pub depends_on: Vec<String>,
+    pub blocked_by: Vec<String>,
+    pub ready: bool,
+}
+
 pub struct AgentApi {
     pub store: CalendarStore,
     /// Journal entries (VJOURNAL) held by the host; the event
@@ -845,6 +858,67 @@ impl AgentApi {
         Ok(out)
     }
 
+    /// Preview VTODO dependencies from ICS text (Leap-7):
+    /// `RELATED-TO;RELTYPE=DEPENDS-ON` blocked-by/ready state
+    /// plus dependency cycles. Stateless like
+    /// `task_occurrences`; nothing is imported or mutated.
+    pub fn task_dependencies(
+        &mut self,
+        ics_text: &str,
+        now: i64,
+    ) -> Result<(Vec<TaskDependencySummary>, Vec<Vec<String>>), String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "task_dependencies",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the calendar".into());
+        }
+        if ics_text.len() > MAX_IMPORT_BYTES {
+            return Err(format!("task ICS too large (max {MAX_IMPORT_BYTES} bytes)"));
+        }
+        let tasks = crate::tasks::parse_tasks(ics_text, "");
+        let out: Vec<TaskDependencySummary> = tasks
+            .iter()
+            .take(MAX_RESULTS)
+            .map(|t| {
+                let blocked_by: Vec<String> = crate::tasks::task_blocked_by(&tasks, t)
+                    .iter()
+                    .map(|u| u.to_string())
+                    .collect();
+                TaskDependencySummary {
+                    uid: t.uid.clone(),
+                    summary: t.summary.clone(),
+                    status: t.status,
+                    depends_on: t
+                        .relations
+                        .iter()
+                        .filter(|r| r.reltype == crate::tasks::TaskRelType::DependsOn)
+                        .map(|r| r.uid.clone())
+                        .collect(),
+                    ready: t.status.is_open() && blocked_by.is_empty(),
+                    blocked_by,
+                }
+            })
+            .collect();
+        let cycles = crate::tasks::task_dependency_cycles(&tasks);
+        self.log(
+            now,
+            "task_dependencies",
+            format!(
+                "{} task(s) previewed, {} dependency cycle(s); nothing imported",
+                out.len(),
+                cycles.len()
+            ),
+            true,
+            "read-only preview",
+        );
+        Ok((out, cycles))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -922,6 +996,13 @@ impl AgentApi {
             info(
                 "task_occurrences",
                 "Preview VTODO tasks from ICS text with EXDATE/RDATE applied (stateless, nothing imported)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "task_dependencies",
+                "Preview VTODO RELATED-TO dependencies, blocked-by/ready state and cycles from ICS text (stateless, nothing imported)",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -1671,7 +1752,7 @@ mod tests {
         assert!(find("health").allowed && !find("health").requires_confirmation);
         assert!(find("upcoming_reminders").allowed);
         assert!(!find("create_calendar").allowed && find("create_calendar").requires_confirmation);
-        assert_eq!(actions.len(), 16); // +Leap-6 task_occurrences
+        assert_eq!(actions.len(), 17); // +Leap-7 task_dependencies
     }
 
     #[test]
@@ -2078,5 +2159,25 @@ mod tests {
             .actions()
             .iter()
             .any(|a| a.name == "task_occurrences" && a.allowed));
+    }
+
+    #[test]
+    fn leap7_task_dependencies_preview() {
+        let mut api = demo_api(AgentPermissions::default());
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:a\r\nSUMMARY:A\r\nEND:VTODO\r\n\
+            BEGIN:VTODO\r\nUID:b\r\nSUMMARY:B\r\nRELATED-TO;RELTYPE=DEPENDS-ON:a\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+        let (out, cycles) = api.task_dependencies(ics, 0).unwrap();
+        assert!(cycles.is_empty());
+        assert!(out[0].ready && !out[1].ready);
+        assert_eq!(out[1].blocked_by, vec!["a".to_string()]);
+        let mut denied = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied.task_dependencies(ics, 0).is_err());
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "task_dependencies" && a.allowed));
     }
 }

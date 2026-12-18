@@ -6,10 +6,10 @@
 //! a bounded size walk) and reports what is actually there.
 //! The registry of Crabby-managed prefixes persists as local text.
 //!
-//! What is a plan: creating, deleting, and adding drive mappings
-//! produce argv/steps/warnings for a future confirmed backend.
-//! Nothing here runs `wineboot`, Proton, or deletes a directory —
-//! a half-created prefix must never be mistaken for an initialized
+//! Creating and deleting also have guarded executors
+//! ([`execute_create_prefix`], [`execute_delete_prefix`]) behind
+//! explicit confirmation; drive mappings are still plans. A
+//! half-created prefix must never be mistaken for an initialized
 //! one, and deletion of a directory tree is exactly the kind of
 //! action that needs explicit user confirmation at execution time.
 
@@ -526,6 +526,158 @@ impl PrefixRegistry {
     }
 }
 
+/// Cap on a registry file: a few hundred prefixes is already far
+/// beyond plausible; anything larger is corrupt or hostile.
+pub const MAX_REGISTRY_BYTES: u64 = 1024 * 1024;
+
+/// Load a registry file. A missing file is an empty registry with
+/// `existed == false`; oversized or non-UTF-8 is an error, never a
+/// partial parse. Returns the registry, corrupt lines skipped, and
+/// whether the file existed.
+pub fn load_registry_file(path: &Path) -> std::io::Result<(PrefixRegistry, usize, bool)> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((PrefixRegistry::new(), 0, false));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_REGISTRY_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_REGISTRY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "prefix registry exceeds size cap; refusing to parse",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "prefix registry is not UTF-8",
+        )
+    })?;
+    let (reg, skipped) = PrefixRegistry::parse(&text);
+    Ok((reg, skipped, true))
+}
+
+/// Save a registry file atomically (temp + rename, 0600 on Unix).
+/// A symlinked or non-file target is refused, mirroring the
+/// failure-learning store: writing through a symlink could clobber
+/// an unrelated file, and the registry records local paths.
+pub fn save_registry_file(path: &Path, registry: &PrefixRegistry) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write prefix registry through a symlink",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "prefix registry path exists and is not a file",
+            ));
+        }
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "registry".to_string());
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(registry.to_text().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
+}
+
+/// Register an existing directory as a managed prefix, inspecting
+/// it first. Missing, non-directory, and foreign directories are
+/// refused (registering the user's own files as a prefix is how a
+/// later "reset" deletes them); empty/partial prefixes register
+/// with a warning naming their state, since a Proton compatdata
+/// is legitimately uninitialized until first launch. The stored
+/// path is absolute; the id is the first free slug of `name`.
+/// Returns the allocated id and warnings. Nothing is created,
+/// initialized, or deleted.
+pub fn register_prefix_path(
+    registry: &mut PrefixRegistry,
+    path: &Path,
+    name: &str,
+    runtime_id: Option<&str>,
+    now_unix: i64,
+) -> Result<(String, Vec<String>), String> {
+    if name.is_empty() || name.chars().any(|c| c.is_control()) {
+        return Err("prefix name must be non-empty without control characters".into());
+    }
+    if let Some(r) = runtime_id {
+        if r.is_empty() || r.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(format!("runtime id {r:?} is not a valid identifier"));
+        }
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("cannot resolve relative prefix path: {e}"))?
+            .join(path)
+    };
+    let got = inspect_prefix(&absolute);
+    let mut warnings = Vec::new();
+    match &got.health {
+        PrefixHealth::Initialized => {}
+        PrefixHealth::Empty | PrefixHealth::Partial { .. } => {
+            warnings.push(format!(
+                "registered prefix is {} — not initialized yet",
+                got.health.label()
+            ));
+        }
+        other => {
+            return Err(format!(
+                "refusing to register {}: {}",
+                absolute.display(),
+                other.label()
+            ));
+        }
+    }
+    let base = slugify(name);
+    let mut id = base.clone();
+    for n in 2..1000 {
+        if registry.get(&id).is_none() {
+            break;
+        }
+        id = format!("{base}-{n}");
+    }
+    registry.add(ManagedPrefix {
+        id: id.clone(),
+        name: name.to_string(),
+        path: absolute,
+        kind: got.kind.unwrap_or(PrefixKind::Wine),
+        arch: got.arch.unwrap_or(PrefixArch::Win64),
+        runtime_id: runtime_id.map(str::to_string),
+        created_unix: now_unix,
+        last_used_unix: None,
+    })?;
+    Ok((id, warnings))
+}
+
 /// First free `<base>/<slug>`, `<base>/<slug>-2`, ... directory
 /// name. Existence is checked on disk; nothing is created.
 pub fn allocate_prefix_path(base: &Path, name: &str) -> PathBuf {
@@ -644,6 +796,198 @@ pub fn plan_create_prefix(
         argv,
         env,
         steps,
+        warnings,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixCreateReport {
+    /// Directory that was created.
+    pub path: PathBuf,
+    pub kind: PrefixKind,
+    /// True only when post-init inspection sees an initialized
+    /// prefix. Proton compatdata is honestly `false` here: it
+    /// initializes on first launch, not at create time.
+    pub initialized: bool,
+    /// Inspection health after creation/init, as a label.
+    pub health: String,
+    /// Init command outcome (`wineboot --init`), when one ran.
+    pub outcome: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Execute a prefix creation behind the caller's explicit
+/// confirmation (the CLI's `--execute`; dry-run stays
+/// [`plan_create_prefix`]).
+///
+/// The plan is re-run against the live filesystem first. The base
+/// must already exist as a real directory (never a symlink — the
+/// caller owns the dedicated base; this never creates parent
+/// chains), and only the allocated target directory is created:
+/// an existing file/dir/symlink at the target is refused, never
+/// replaced. Wine init runs only through the guarded exec harness
+/// with the exact `wineboot --init` argv and `WINEPREFIX`/
+/// `WINEARCH` env from the plan, and only from a probed absolute
+/// runtime executable — without a runtime the plan's bare `wine`
+/// is a guess and execution refuses before creating anything.
+/// Proton compatdata has no init command: the directory is
+/// created and reported uninitialized. A failed/timed-out init
+/// leaves the created directory in place and says so (it may be
+/// partial; `execute_delete_prefix` is the way back), and a
+/// zero-exit init whose markers are missing is reported partial,
+/// never rounded up to initialized.
+pub fn execute_create_prefix(
+    base: &Path,
+    name: &str,
+    kind: PrefixKind,
+    arch: PrefixArch,
+    runtime: Option<&RuntimeInstall>,
+    timeout: std::time::Duration,
+) -> Result<PrefixCreateReport, Vec<String>> {
+    use crate::exec::{execute, CommandPlan, ExecMode, ExecOutcome, PlanKind};
+    let mut errors = Vec::new();
+    if timeout.is_zero() || timeout > std::time::Duration::from_secs(24 * 3600) {
+        errors.push(format!("timeout {timeout:?} outside (0, 24h]"));
+    }
+    if !base.is_absolute()
+        || base
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        errors.push(format!(
+            "prefix base {} must be an absolute path without .. components",
+            base.display()
+        ));
+    }
+    match std::fs::symlink_metadata(base) {
+        Ok(md) if md.file_type().is_symlink() => errors.push(format!(
+            "prefix base {} is a symlink; refusing to create through it",
+            base.display()
+        )),
+        Ok(md) if !md.is_dir() => {
+            errors.push(format!("prefix base {} is not a directory", base.display()))
+        }
+        Ok(_) => {}
+        Err(_) => errors.push(format!(
+            "prefix base {} does not exist; create the dedicated base directory first",
+            base.display()
+        )),
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let plan = plan_create_prefix(base, name, kind, arch, runtime)?;
+    if plan.path.parent() != Some(base) {
+        return Err(vec![format!(
+            "allocated prefix {} is not directly under base {}; refusing",
+            plan.path.display(),
+            base.display()
+        )]);
+    }
+    if std::fs::symlink_metadata(&plan.path).is_ok() {
+        return Err(vec![format!(
+            "{} already exists; refusing to replace it",
+            plan.path.display()
+        )]);
+    }
+    // Build and validate the init command before creating
+    // anything, so a bad runtime refuses with nothing on disk.
+    let cmd = match kind {
+        PrefixKind::Wine => {
+            let Some(rt) = runtime else {
+                return Err(vec![
+                    "no probed Wine runtime; refusing to spawn a bare `wine` guess \
+                     (detect a runtime first, or create Proton compatdata)"
+                        .into(),
+                ]);
+            };
+            let argv = plan.argv.clone().unwrap_or_default();
+            let expected = vec![
+                rt.executable.to_string_lossy().into_owned(),
+                "wineboot".into(),
+                "--init".into(),
+            ];
+            if argv != expected {
+                return Err(vec![format!(
+                    "init argv {argv:?} is not the exact wineboot --init shape; refusing"
+                )]);
+            }
+            let cmd = CommandPlan {
+                kind: PlanKind::WineLaunch,
+                program: rt.executable.clone(),
+                argv,
+                env: plan.env.clone(),
+                cwd: None,
+                timeout: Some(timeout),
+                capture_cap_bytes: 64 * 1024,
+                prefix: Some(plan.path.clone()),
+                create_prefix_dir: false,
+                disk_image: None,
+                notes: Vec::new(),
+            };
+            cmd.validate().map_err(|e| vec![e.to_string()])?;
+            Some(cmd)
+        }
+        PrefixKind::ProtonCompatData => None,
+    };
+    std::fs::create_dir(&plan.path).map_err(|e| {
+        vec![format!(
+            "creating {} failed: {e}; nothing initialized",
+            plan.path.display()
+        )]
+    })?;
+    let mut warnings = plan.warnings.clone();
+    let outcome = match cmd {
+        None => {
+            warnings.push(
+                "Proton compatdata initializes on first launch; the directory is \
+                 created but not yet a prefix"
+                    .into(),
+            );
+            None
+        }
+        Some(cmd) => match execute(&cmd, ExecMode::Execute) {
+            Ok(
+                out @ ExecOutcome::Completed {
+                    exit_code: Some(0), ..
+                },
+            ) => Some(out.describe()),
+            Ok(out) => {
+                return Err(vec![format!(
+                    "wineboot --init {} — {} was created and may be partial; \
+                     inspect it, or remove it with prefix delete --confirm {}",
+                    out.describe(),
+                    plan.path.display(),
+                    plan.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                )]);
+            }
+            Err(e) => {
+                return Err(vec![format!(
+                    "wineboot --init could not run ({e}) — {} was created and is \
+                     uninitialized",
+                    plan.path.display()
+                )]);
+            }
+        },
+    };
+    let inspection = inspect_prefix(&plan.path);
+    let initialized = inspection.health == PrefixHealth::Initialized;
+    if kind == PrefixKind::Wine && !initialized {
+        warnings.push(format!(
+            "wineboot exited 0 but inspection reports {}; treating the prefix as \
+             not initialized",
+            inspection.health.label()
+        ));
+    }
+    Ok(PrefixCreateReport {
+        path: plan.path,
+        kind,
+        initialized,
+        health: inspection.health.label(),
+        outcome,
         warnings,
     })
 }
@@ -998,6 +1342,59 @@ mod tests {
     }
 
     #[test]
+    fn registry_file_round_trip_and_registration_refusals() {
+        let home = fixture_dir("registry");
+        let wine = home.join("starfall-pfx");
+        make_wine_prefix(&wine, true);
+        let mut reg = PrefixRegistry::new();
+        let (id, warnings) =
+            register_prefix_path(&mut reg, &wine, "Starfall", Some("wine-9"), 42).unwrap();
+        assert_eq!(id, "starfall");
+        assert!(warnings.is_empty());
+        // Same name, different directory: id allocated, not clobbered.
+        let empty = home.join("empty-compat");
+        std::fs::create_dir_all(&empty).unwrap();
+        let (id2, warnings2) =
+            register_prefix_path(&mut reg, &empty, "Starfall", None, 43).unwrap();
+        assert_eq!(id2, "starfall-2");
+        assert!(warnings2.iter().any(|w| w.contains("not initialized")));
+        // Foreign and missing directories are refused, registry unchanged.
+        let foreign = home.join("documents");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("notes.txt"), "hi").unwrap();
+        assert!(register_prefix_path(&mut reg, &foreign, "Docs", None, 44).is_err());
+        assert!(register_prefix_path(&mut reg, &home.join("nope"), "Nope", None, 44).is_err());
+        assert_eq!(reg.prefixes().len(), 2);
+
+        // File round-trip: missing = empty + existed=false; save is
+        // atomic and owner-only; symlink target refused.
+        let file = home.join("registry.txt");
+        let (loaded, skipped, existed) = load_registry_file(&file).unwrap();
+        assert_eq!((loaded.prefixes().len(), skipped, existed), (0, 0, false));
+        save_registry_file(&file, &reg).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let (loaded, skipped, existed) = load_registry_file(&file).unwrap();
+        assert_eq!((loaded.prefixes().len(), skipped, existed), (2, 0, true));
+        assert_eq!(
+            loaded.get("starfall").unwrap().runtime_id.as_deref(),
+            Some("wine-9")
+        );
+        #[cfg(unix)]
+        {
+            let link = home.join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(save_registry_file(&link, &reg).is_err());
+        }
+        assert!(save_registry_file(&home, &reg).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn registry_round_trips_and_rejects_duplicates() {
         let mut reg = PrefixRegistry::new();
         let p = ManagedPrefix {
@@ -1208,6 +1605,159 @@ mod tests {
         #[cfg(not(unix))]
         assert!(plan_add_drive_mapping(&pfx, 'z', &games).is_ok());
         assert!(plan_add_drive_mapping(&pfx, 'e', &home.join("nope")).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn create_executor_refuses_and_initializes() {
+        use crate::detection::{RuntimeKind, RuntimeSource};
+        use std::time::Duration;
+        let home = fixture_dir("prefix-create");
+        let base = home.join("prefixes");
+        std::fs::create_dir_all(&base).unwrap();
+        let t = Duration::from_secs(30);
+        // Missing base, relative base, zero timeout: refused,
+        // nothing created.
+        assert!(execute_create_prefix(
+            &home.join("nope"),
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+            t
+        )
+        .is_err());
+        assert!(execute_create_prefix(
+            Path::new("relative/base"),
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+            t
+        )
+        .is_err());
+        assert!(execute_create_prefix(
+            &base,
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+            Duration::ZERO
+        )
+        .is_err());
+        // Wine without a probed runtime refuses before creating.
+        let errs =
+            execute_create_prefix(&base, "Game", PrefixKind::Wine, PrefixArch::Win64, None, t)
+                .unwrap_err();
+        assert!(errs[0].contains("no probed Wine runtime"), "{errs:?}");
+        assert!(!base.join("game").exists());
+        // Proton compatdata: directory only, honestly
+        // uninitialized; a second create allocates game-2 rather
+        // than replacing.
+        let report = execute_create_prefix(
+            &base,
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+            t,
+        )
+        .unwrap();
+        assert_eq!(report.path, base.join("game"));
+        assert!(!report.initialized);
+        assert!(report.outcome.is_none());
+        let again = execute_create_prefix(
+            &base,
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+            t,
+        )
+        .unwrap();
+        assert_eq!(again.path, base.join("game-2"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Symlinked base refused.
+            let link = home.join("link-base");
+            std::os::unix::fs::symlink(&base, &link).unwrap();
+            assert!(execute_create_prefix(
+                &link,
+                "Other",
+                PrefixKind::ProtonCompatData,
+                PrefixArch::Win64,
+                None,
+                t
+            )
+            .is_err());
+            // Fake wine: exact argv + env, creates the markers a
+            // real wineboot would.
+            let exe = home.join("bin/wine");
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(
+                &exe,
+                "#!/bin/sh\n\
+                 [ \"$1\" = wineboot ] && [ \"$2\" = --init ] && [ $# -eq 2 ] || exit 9\n\
+                 [ \"$WINEARCH\" = win64 ] || exit 10\n\
+                 mkdir -p \"$WINEPREFIX/drive_c\" \"$WINEPREFIX/dosdevices\" || exit 11\n\
+                 printf 'WINE REGISTRY\\n' > \"$WINEPREFIX/system.reg\"\n\
+                 printf 'WINE REGISTRY\\n' > \"$WINEPREFIX/user.reg\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let rt = RuntimeInstall {
+                id: "wine:wine".into(),
+                kind: RuntimeKind::Wine,
+                name: "wine".into(),
+                version: String::new(),
+                executable: exe.clone(),
+                source: RuntimeSource::SystemPath,
+                steam_root: None,
+            };
+            let report = execute_create_prefix(
+                &base,
+                "Starfall",
+                PrefixKind::Wine,
+                PrefixArch::Win64,
+                Some(&rt),
+                t,
+            )
+            .unwrap();
+            assert!(report.initialized, "{report:?}");
+            assert_eq!(report.path, base.join("starfall"));
+            // Failing init: error names the created partial dir.
+            std::fs::write(&exe, "#!/bin/sh\nexit 3\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let errs = execute_create_prefix(
+                &base,
+                "Broken",
+                PrefixKind::Wine,
+                PrefixArch::Win64,
+                Some(&rt),
+                t,
+            )
+            .unwrap_err();
+            assert!(errs[0].contains("may be partial"), "{errs:?}");
+            assert!(base.join("broken").is_dir());
+            // Zero-exit init with no markers: partial, not rounded up.
+            std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let report = execute_create_prefix(
+                &base,
+                "Hollow",
+                PrefixKind::Wine,
+                PrefixArch::Win64,
+                Some(&rt),
+                t,
+            )
+            .unwrap();
+            assert!(!report.initialized);
+            assert!(report
+                .warnings
+                .iter()
+                .any(|w| w.contains("not initialized")));
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 }

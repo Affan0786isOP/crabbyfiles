@@ -1,0 +1,941 @@
+//! Guest-side client for the guest-agent protocol (Leap 8).
+//!
+//! `guest_agent.rs` is the wire protocol plus the *host*-side
+//! session validator; nothing spoke the protocol as the guest.
+//! This module is that other half: a client session validator
+//! (the host's hello-ack is pinned to the version and caps the
+//! guest offered, outbound messages are held to the negotiated
+//! caps and the advertised clipboard ceiling, inbound host
+//! messages are validated and guest-originated kinds refused)
+//! plus a Unix-socket transport that connects to an existing
+//! socket, handshakes, sends a scripted set of messages, and
+//! optionally collects host messages for a bounded wait.
+//!
+//! Honest limits: this is a client library + CLI, not a guest
+//! agent binary — nothing here enumerates real guest windows,
+//! reads a real guest clipboard, or runs inside a guest. The
+//! socket is never created by the client (a missing or
+//! non-socket path is refused), frames are capped from the
+//! header before allocation, and evidence is fixture socket
+//! servers, not a live virtio-serial/vdagent channel.
+
+use crate::guest_agent::{
+    caps, decode_frame, encode_message, AgentMessage, MAX_FRAME_BYTES, MAX_WINDOWS,
+    PROTOCOL_VERSION,
+};
+use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+
+/// Cap on host messages collected during the bounded wait, so a
+/// hostile or broken host cannot stream unbounded frames at the
+/// guest.
+pub const MAX_RECEIVED_MESSAGES: usize = 1024;
+
+/// Guest-side ceiling on one inbound (host -> guest) clipboard
+/// payload, matching the `ClipboardPolicy` cap the host side
+/// enforces. The frame cap alone would allow slightly more;
+/// a host exceeding the policy ceiling is refused, not
+/// truncated.
+pub const MAX_INBOUND_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
+/// Guest-side session state: what was offered, what the host
+/// granted, and the lifecycle the guest must keep consistent
+/// (open windows, heartbeat sequence) before anything is sent.
+#[derive(Debug)]
+pub struct ClientSession {
+    offered_caps: u32,
+    negotiated_caps: Option<u32>,
+    clipboard_max_bytes: u32,
+    windows: BTreeSet<u32>,
+    last_heartbeat: Option<u64>,
+    closed: bool,
+}
+
+impl ClientSession {
+    /// Offered caps are masked to the known set: the guest never
+    /// advertises a capability this build does not implement.
+    pub fn new(offered_caps: u32) -> Self {
+        Self {
+            offered_caps: offered_caps & caps::KNOWN,
+            negotiated_caps: None,
+            clipboard_max_bytes: 0,
+            windows: BTreeSet::new(),
+            last_heartbeat: None,
+            closed: false,
+        }
+    }
+
+    pub fn offered_caps(&self) -> u32 {
+        self.offered_caps
+    }
+
+    pub fn negotiated_caps(&self) -> Option<u32> {
+        self.negotiated_caps
+    }
+
+    pub fn clipboard_max_bytes(&self) -> u32 {
+        self.clipboard_max_bytes
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// The hello to send first. Refused once the session has
+    /// handshaked or closed: one hello per connection.
+    pub fn hello(&self, agent_name: &str) -> Result<AgentMessage, String> {
+        if self.closed {
+            return Err("session is closed".into());
+        }
+        if self.negotiated_caps.is_some() {
+            return Err("hello already sent and acked in this session".into());
+        }
+        let msg = AgentMessage::Hello {
+            version: PROTOCOL_VERSION,
+            agent_name: agent_name.to_string(),
+            caps: self.offered_caps,
+        };
+        // Same validation the host decoder applies (name caps,
+        // control characters) fails here instead of on the wire.
+        encode_message(&msg)?;
+        Ok(msg)
+    }
+
+    /// Validate the host's hello-ack: it must be the first inbound
+    /// message, pin the protocol version, grant only caps the
+    /// guest offered (a host granting unoffered caps is refused,
+    /// not silently enabled), and carry the clipboard ceiling.
+    pub fn accept_ack(&mut self, msg: &AgentMessage) -> Result<(), String> {
+        if self.closed {
+            return Err("message after session closed".into());
+        }
+        if self.negotiated_caps.is_some() {
+            return Err("duplicate hello-ack in one session".into());
+        }
+        match msg {
+            AgentMessage::HelloAck {
+                version,
+                caps: granted,
+                clipboard_max_bytes,
+            } => {
+                if *version != PROTOCOL_VERSION {
+                    return Err(format!(
+                        "host acked protocol v{version}, guest speaks v{PROTOCOL_VERSION}"
+                    ));
+                }
+                if granted & !self.offered_caps != 0 {
+                    return Err(format!(
+                        "host granted caps 0x{granted:08x} the guest never offered \
+                         (offered 0x{:08x})",
+                        self.offered_caps
+                    ));
+                }
+                self.negotiated_caps = Some(*granted);
+                self.clipboard_max_bytes = *clipboard_max_bytes;
+                Ok(())
+            }
+            AgentMessage::Error { code, message } => {
+                self.closed = true;
+                Err(format!("host refused the session: error {code}: {message}"))
+            }
+            other => Err(format!(
+                "first host message must be hello-ack, got {}",
+                other.describe()
+            )),
+        }
+    }
+
+    fn require_cap(&self, cap: u32, what: &str) -> Result<(), String> {
+        match self.negotiated_caps {
+            None => Err(format!("{what} before the hello handshake completed")),
+            Some(granted) if granted & cap == 0 => {
+                Err(format!("{what} but that capability was not negotiated"))
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Validate one outbound (guest -> host) message against the
+    /// negotiated caps, the clipboard ceiling, and the window /
+    /// heartbeat lifecycle, updating that lifecycle on success.
+    /// Host-originated kinds (`HelloAck`, host->guest clipboard
+    /// or drag-drop, `Error`) are refused outbound.
+    pub fn check_outbound(&mut self, msg: &AgentMessage) -> Result<(), String> {
+        if self.closed {
+            return Err("message after session closed".into());
+        }
+        match msg {
+            AgentMessage::Hello { .. } => {
+                Err("hello is sent via the handshake, not as a scripted message".into())
+            }
+            AgentMessage::HelloAck { .. } => {
+                Err("hello-ack is host-originated, refused outbound".into())
+            }
+            AgentMessage::Error { .. } => {
+                Err("error is host-originated in this protocol, refused outbound".into())
+            }
+            AgentMessage::WindowOpened { id, .. } => {
+                self.require_cap(caps::WINDOWS, "window-opened")?;
+                if self.windows.contains(id) {
+                    return Err(format!("window id {id} opened twice"));
+                }
+                if self.windows.len() >= MAX_WINDOWS {
+                    return Err(format!("over the {MAX_WINDOWS} open-window cap"));
+                }
+                encode_message(msg)?;
+                self.windows.insert(*id);
+                Ok(())
+            }
+            AgentMessage::WindowFocused { id } => {
+                self.require_cap(caps::WINDOWS, "window-focused")?;
+                if !self.windows.contains(id) {
+                    return Err(format!("focus for unknown window id {id}"));
+                }
+                Ok(())
+            }
+            AgentMessage::WindowClosed { id } => {
+                self.require_cap(caps::WINDOWS, "window-closed")?;
+                if !self.windows.remove(id) {
+                    return Err(format!("close for unknown window id {id}"));
+                }
+                Ok(())
+            }
+            AgentMessage::Clipboard {
+                guest_to_host,
+                data,
+                ..
+            } => {
+                self.require_cap(caps::CLIPBOARD, "clipboard")?;
+                if !guest_to_host {
+                    return Err("host->guest clipboard is host-originated, refused outbound".into());
+                }
+                if self.clipboard_max_bytes == 0 {
+                    return Err(
+                        "host advertised a 0 clipboard ceiling (disabled); refusing to send".into(),
+                    );
+                }
+                if data.len() > self.clipboard_max_bytes as usize {
+                    return Err(format!(
+                        "clipboard payload {} bytes over the host's {}-byte ceiling",
+                        data.len(),
+                        self.clipboard_max_bytes
+                    ));
+                }
+                encode_message(msg)?;
+                Ok(())
+            }
+            AgentMessage::DragDropOffer { guest_to_host, .. } => {
+                self.require_cap(caps::DRAG_DROP, "drag-drop")?;
+                if !guest_to_host {
+                    return Err("host->guest drag-drop is host-originated, refused outbound".into());
+                }
+                encode_message(msg)?;
+                Ok(())
+            }
+            AgentMessage::Heartbeat { seq } => {
+                self.require_cap(caps::HEARTBEAT, "heartbeat")?;
+                if let Some(last) = self.last_heartbeat {
+                    if *seq <= last {
+                        return Err(format!("heartbeat seq {seq} does not advance past {last}"));
+                    }
+                }
+                self.last_heartbeat = Some(*seq);
+                Ok(())
+            }
+            AgentMessage::Shutdown { .. } => {
+                if self.negotiated_caps.is_none() {
+                    return Err("shutdown before the hello handshake completed".into());
+                }
+                encode_message(msg)?;
+                self.closed = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Validate one inbound (host -> guest) message after the
+    /// handshake. Only host->guest clipboard / drag-drop,
+    /// shutdown, and error are legitimate; guest-originated
+    /// kinds arriving inbound are refused.
+    pub fn accept_inbound(&mut self, msg: &AgentMessage) -> Result<(), String> {
+        if self.closed {
+            return Err("message after session closed".into());
+        }
+        if self.negotiated_caps.is_none() {
+            return Err("host message before the hello handshake completed".into());
+        }
+        match msg {
+            AgentMessage::Clipboard {
+                guest_to_host,
+                data,
+                ..
+            } => {
+                self.require_cap(caps::CLIPBOARD, "clipboard")?;
+                if *guest_to_host {
+                    return Err("guest->host clipboard is guest-originated, refused inbound".into());
+                }
+                if data.len() > MAX_INBOUND_CLIPBOARD_BYTES {
+                    return Err(format!(
+                        "inbound clipboard payload {} bytes over the guest's \
+                         {MAX_INBOUND_CLIPBOARD_BYTES}-byte ceiling",
+                        data.len()
+                    ));
+                }
+                encode_message(msg)?;
+                Ok(())
+            }
+            AgentMessage::DragDropOffer { guest_to_host, .. } => {
+                self.require_cap(caps::DRAG_DROP, "drag-drop")?;
+                if *guest_to_host {
+                    return Err("guest->host drag-drop is guest-originated, refused inbound".into());
+                }
+                Ok(())
+            }
+            AgentMessage::Shutdown { .. } | AgentMessage::Error { .. } => {
+                self.closed = true;
+                Ok(())
+            }
+            other => Err(format!(
+                "{} is guest-originated, refused inbound",
+                other.describe()
+            )),
+        }
+    }
+}
+
+/// What a completed client run did, for CLI/report printing.
+#[derive(Debug)]
+pub struct ClientReport {
+    pub negotiated_caps: u32,
+    pub clipboard_max_bytes: u32,
+    pub sent: Vec<String>,
+    pub received: Vec<String>,
+}
+
+/// Why reading a frame failed. A wait timeout is distinguished
+/// by `ErrorKind`, never by matching error text (locale/OS
+/// fragile), and whether it struck mid-frame: a timeout at a
+/// frame boundary is the normal end of a bounded wait, a
+/// timeout with a partial header/body already read is a
+/// truncated host frame and an error.
+#[cfg(unix)]
+#[derive(Debug)]
+enum FrameReadError {
+    Message(String),
+    Timeout { partial: bool },
+}
+
+#[cfg(unix)]
+impl FrameReadError {
+    fn into_message(self) -> String {
+        match self {
+            FrameReadError::Message(m) => m,
+            FrameReadError::Timeout { partial: true } => {
+                "timed out mid-frame (truncated host frame)".into()
+            }
+            FrameReadError::Timeout { partial: false } => "read timed out".into(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// Read one frame, refusing an over-cap declared length from the
+/// header before allocating the body. `Ok(None)` is a clean EOF
+/// at a frame boundary; a partial header/body is an error.
+#[cfg(unix)]
+fn read_frame(stream: &mut UnixStream) -> Result<Option<AgentMessage>, FrameReadError> {
+    let mut header = [0u8; 4];
+    let mut filled = 0;
+    while filled < 4 {
+        match stream.read(&mut header[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(FrameReadError::Message(
+                    "connection closed mid-frame-header".into(),
+                ))
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_timeout(&e) => {
+                return Err(FrameReadError::Timeout {
+                    partial: filled > 0,
+                })
+            }
+            Err(e) => return Err(FrameReadError::Message(format!("read failed: {e}"))),
+        }
+    }
+    let len = u32::from_le_bytes(header) as usize;
+    if len == 0 {
+        return Err(FrameReadError::Message("zero-length frame".into()));
+    }
+    if len > MAX_FRAME_BYTES {
+        return Err(FrameReadError::Message(format!(
+            "declared frame length {len} is over the {MAX_FRAME_BYTES}-byte cap"
+        )));
+    }
+    let mut buf = Vec::with_capacity(4 + len);
+    buf.extend_from_slice(&header);
+    buf.resize(4 + len, 0);
+    stream.read_exact(&mut buf[4..]).map_err(|e| {
+        if is_timeout(&e) {
+            FrameReadError::Timeout { partial: true }
+        } else {
+            FrameReadError::Message(format!("connection closed mid-frame: {e}"))
+        }
+    })?;
+    let (msg, consumed) = decode_frame(&buf).map_err(FrameReadError::Message)?;
+    debug_assert_eq!(consumed, buf.len());
+    Ok(Some(msg))
+}
+
+#[cfg(unix)]
+fn write_frame(stream: &mut UnixStream, msg: &AgentMessage) -> Result<(), String> {
+    let bytes = encode_message(msg)?;
+    stream
+        .write_all(&bytes)
+        .map_err(|e| format!("write failed: {e}"))
+}
+
+/// Connect to an existing guest-agent Unix socket, handshake,
+/// send `script` (each message validated outbound first), then
+/// collect host messages for up to `wait` (zero = do not wait;
+/// a wait timeout or clean EOF ends collection normally, a host
+/// shutdown/error ends it as the last received message).
+///
+/// The socket path must already exist and be a socket — the
+/// client never creates it. `timeout` bounds connect-side
+/// reads/writes for the handshake and script. `wait` is a
+/// total collection deadline, not a per-read timeout: a host
+/// drip-feeding frames cannot extend it.
+#[cfg(unix)]
+pub fn run_client(
+    socket: &Path,
+    agent_name: &str,
+    offered_caps: u32,
+    script: &[AgentMessage],
+    timeout: Duration,
+    wait: Duration,
+) -> Result<ClientReport, String> {
+    let metadata =
+        std::fs::metadata(socket).map_err(|e| format!("cannot stat {}: {e}", socket.display()))?;
+    if !metadata.file_type().is_socket() {
+        return Err(format!(
+            "{} exists but is not a socket; refusing to connect",
+            socket.display()
+        ));
+    }
+    let mut session = ClientSession::new(offered_caps);
+    let hello = session.hello(agent_name)?;
+    let mut stream = UnixStream::connect(socket)
+        .map_err(|e| format!("cannot connect to {}: {e}", socket.display()))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("cannot set read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("cannot set write timeout: {e}"))?;
+
+    write_frame(&mut stream, &hello)?;
+    let ack = read_frame(&mut stream)
+        .map_err(FrameReadError::into_message)?
+        .ok_or_else(|| "host closed the connection before hello-ack".to_string())?;
+    session.accept_ack(&ack)?;
+
+    let mut sent = Vec::new();
+    for msg in script {
+        session.check_outbound(msg)?;
+        write_frame(&mut stream, msg)?;
+        sent.push(msg.describe());
+        if session.is_closed() {
+            break;
+        }
+    }
+
+    let mut received = Vec::new();
+    if !wait.is_zero() && !session.is_closed() {
+        let deadline = Instant::now() + wait;
+        loop {
+            if received.len() >= MAX_RECEIVED_MESSAGES {
+                return Err(format!(
+                    "host sent over the {MAX_RECEIVED_MESSAGES}-message collection cap"
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            stream
+                .set_read_timeout(Some(remaining))
+                .map_err(|e| format!("cannot set wait timeout: {e}"))?;
+            match read_frame(&mut stream) {
+                Ok(Some(msg)) => {
+                    session.accept_inbound(&msg)?;
+                    received.push(msg.describe());
+                    if session.is_closed() {
+                        break;
+                    }
+                }
+                // Clean EOF, or a timeout at a frame boundary,
+                // ends collection normally. A mid-frame timeout
+                // is a truncated host frame: an error.
+                Ok(None) => break,
+                Err(FrameReadError::Timeout { partial: false }) => break,
+                Err(e) => return Err(e.into_message()),
+            }
+        }
+    }
+
+    Ok(ClientReport {
+        negotiated_caps: session.negotiated_caps().unwrap_or(0),
+        clipboard_max_bytes: session.clipboard_max_bytes(),
+        sent,
+        received,
+    })
+}
+
+/// Non-Unix stub: the session validator above is portable,
+/// the Unix-socket transport is not (same treatment as
+/// `qmp_transport::qmp_exec_unix`).
+#[cfg(not(unix))]
+pub fn run_client(
+    _socket: &Path,
+    _agent_name: &str,
+    _offered_caps: u32,
+    _script: &[AgentMessage],
+    _timeout: Duration,
+    _wait: Duration,
+) -> Result<ClientReport, String> {
+    Err("guest-agent client Unix-socket transport is only available on Unix hosts".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest_agent::ClipboardFormat;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixListener;
+
+    fn ack(caps_granted: u32, ceiling: u32) -> AgentMessage {
+        AgentMessage::HelloAck {
+            version: PROTOCOL_VERSION,
+            caps: caps_granted,
+            clipboard_max_bytes: ceiling,
+        }
+    }
+
+    #[test]
+    fn ack_is_pinned_to_offered_caps_and_version() {
+        let mut s = ClientSession::new(caps::WINDOWS | caps::HEARTBEAT | (1 << 31));
+        assert_eq!(s.offered_caps(), caps::WINDOWS | caps::HEARTBEAT);
+        // Unoffered cap granted: refused, session not negotiated.
+        assert!(s
+            .accept_ack(&ack(caps::WINDOWS | caps::CLIPBOARD, 0))
+            .is_err());
+        assert_eq!(s.negotiated_caps(), None);
+        // Wrong version refused.
+        let bad = AgentMessage::HelloAck {
+            version: PROTOCOL_VERSION + 1,
+            caps: caps::WINDOWS,
+            clipboard_max_bytes: 0,
+        };
+        assert!(s.accept_ack(&bad).is_err());
+        // Narrowed grant accepted; duplicate ack refused.
+        s.accept_ack(&ack(caps::WINDOWS, 0)).unwrap();
+        assert_eq!(s.negotiated_caps(), Some(caps::WINDOWS));
+        assert!(s.accept_ack(&ack(caps::WINDOWS, 0)).is_err());
+        // Non-ack first message refused on a fresh session.
+        let mut s2 = ClientSession::new(caps::KNOWN);
+        assert!(s2.accept_ack(&AgentMessage::Heartbeat { seq: 1 }).is_err());
+        // Host error at handshake closes the session.
+        let mut s3 = ClientSession::new(caps::KNOWN);
+        assert!(s3
+            .accept_ack(&AgentMessage::Error {
+                code: 1,
+                message: "no".into()
+            })
+            .is_err());
+        assert!(s3.is_closed());
+    }
+
+    #[test]
+    fn outbound_held_to_negotiated_caps_ceiling_and_lifecycle() {
+        let mut s = ClientSession::new(caps::KNOWN);
+        // Before handshake everything scripted is refused.
+        assert!(s
+            .check_outbound(&AgentMessage::Heartbeat { seq: 1 })
+            .is_err());
+        s.accept_ack(&ack(caps::WINDOWS | caps::HEARTBEAT, 0))
+            .unwrap();
+        // Unnegotiated clipboard refused; window lifecycle tracked.
+        assert!(s
+            .check_outbound(&AgentMessage::Clipboard {
+                guest_to_host: true,
+                format: ClipboardFormat::Text,
+                data: b"hi".to_vec(),
+            })
+            .is_err());
+        s.check_outbound(&AgentMessage::WindowOpened {
+            id: 7,
+            title: "Editor".into(),
+        })
+        .unwrap();
+        assert!(s
+            .check_outbound(&AgentMessage::WindowOpened {
+                id: 7,
+                title: "Again".into(),
+            })
+            .is_err());
+        assert!(s
+            .check_outbound(&AgentMessage::WindowFocused { id: 9 })
+            .is_err());
+        s.check_outbound(&AgentMessage::WindowClosed { id: 7 })
+            .unwrap();
+        // Heartbeat sequence must advance.
+        s.check_outbound(&AgentMessage::Heartbeat { seq: 5 })
+            .unwrap();
+        assert!(s
+            .check_outbound(&AgentMessage::Heartbeat { seq: 5 })
+            .is_err());
+        // Host-originated kinds refused outbound.
+        assert!(s.check_outbound(&ack(caps::KNOWN, 1)).is_err());
+        // Shutdown closes; nothing after it.
+        s.check_outbound(&AgentMessage::Shutdown {
+            reason: "done".into(),
+        })
+        .unwrap();
+        assert!(s
+            .check_outbound(&AgentMessage::Heartbeat { seq: 6 })
+            .is_err());
+
+        // Clipboard ceiling: 0 disables, over-ceiling refused.
+        let mut s = ClientSession::new(caps::CLIPBOARD);
+        s.accept_ack(&ack(caps::CLIPBOARD, 4)).unwrap();
+        assert!(s
+            .check_outbound(&AgentMessage::Clipboard {
+                guest_to_host: true,
+                format: ClipboardFormat::Text,
+                data: b"12345".to_vec(),
+            })
+            .is_err());
+        s.check_outbound(&AgentMessage::Clipboard {
+            guest_to_host: true,
+            format: ClipboardFormat::Text,
+            data: b"1234".to_vec(),
+        })
+        .unwrap();
+        let mut s = ClientSession::new(caps::CLIPBOARD);
+        s.accept_ack(&ack(caps::CLIPBOARD, 0)).unwrap();
+        assert!(s
+            .check_outbound(&AgentMessage::Clipboard {
+                guest_to_host: true,
+                format: ClipboardFormat::Text,
+                data: b"x".to_vec(),
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn inbound_only_host_originated_kinds() {
+        let mut s = ClientSession::new(caps::KNOWN);
+        s.accept_ack(&ack(caps::KNOWN, 1024)).unwrap();
+        s.accept_inbound(&AgentMessage::Clipboard {
+            guest_to_host: false,
+            format: ClipboardFormat::Text,
+            data: b"from host".to_vec(),
+        })
+        .unwrap();
+        assert!(s
+            .accept_inbound(&AgentMessage::Clipboard {
+                guest_to_host: true,
+                format: ClipboardFormat::Text,
+                data: b"echo".to_vec(),
+            })
+            .is_err());
+        assert!(s
+            .accept_inbound(&AgentMessage::Heartbeat { seq: 1 })
+            .is_err());
+        assert!(s
+            .accept_inbound(&AgentMessage::WindowOpened {
+                id: 1,
+                title: "Fake".into(),
+            })
+            .is_err());
+        s.accept_inbound(&AgentMessage::Shutdown {
+            reason: "host stopping".into(),
+        })
+        .unwrap();
+        assert!(s.is_closed());
+    }
+
+    #[cfg(unix)]
+    fn temp_socket(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-guest-agent-client-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("agent.sock")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn client_handshakes_sends_script_and_collects_host_messages() {
+        let path = temp_socket("roundtrip");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let hello = read_frame(&mut stream).unwrap().unwrap();
+            match &hello {
+                AgentMessage::Hello { caps: offered, .. } => {
+                    assert_eq!(*offered, caps::KNOWN);
+                }
+                other => panic!("expected hello, got {}", other.describe()),
+            }
+            // Grant a narrowed set: windows + heartbeat + clipboard.
+            write_frame(
+                &mut stream,
+                &ack(caps::WINDOWS | caps::HEARTBEAT | caps::CLIPBOARD, 4096),
+            )
+            .unwrap();
+            let mut got = Vec::new();
+            for _ in 0..3 {
+                got.push(read_frame(&mut stream).unwrap().unwrap().describe());
+            }
+            write_frame(
+                &mut stream,
+                &AgentMessage::Clipboard {
+                    guest_to_host: false,
+                    format: ClipboardFormat::Text,
+                    data: b"host text".to_vec(),
+                },
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &AgentMessage::Shutdown {
+                    reason: "host done".into(),
+                },
+            )
+            .unwrap();
+            got
+        });
+        let script = vec![
+            AgentMessage::WindowOpened {
+                id: 1,
+                title: "Editor".into(),
+            },
+            AgentMessage::Heartbeat { seq: 1 },
+            AgentMessage::Clipboard {
+                guest_to_host: true,
+                format: ClipboardFormat::Text,
+                data: b"guest text".to_vec(),
+            },
+        ];
+        let report = run_client(
+            &path,
+            "crabby-guest-agent",
+            caps::KNOWN,
+            &script,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(
+            report.negotiated_caps,
+            caps::WINDOWS | caps::HEARTBEAT | caps::CLIPBOARD
+        );
+        assert_eq!(report.clipboard_max_bytes, 4096);
+        assert_eq!(report.sent.len(), 3);
+        assert_eq!(report.received.len(), 2);
+        let got = server.join().unwrap();
+        assert_eq!(got.len(), 3);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn client_refuses_missing_non_socket_and_hostile_ack() {
+        let missing = temp_socket("missing");
+        assert!(run_client(
+            &missing,
+            "agent",
+            caps::KNOWN,
+            &[],
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .is_err());
+        assert!(!missing.exists(), "client must not create the socket");
+
+        let regular = temp_socket("regular");
+        std::fs::write(&regular, b"not a socket").unwrap();
+        assert!(run_client(
+            &regular,
+            "agent",
+            caps::KNOWN,
+            &[],
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(regular.parent().unwrap());
+
+        // Hostile ack granting unoffered caps is refused.
+        let path = temp_socket("hostile");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_frame(&mut stream).unwrap();
+            write_frame(&mut stream, &ack(caps::KNOWN, 1)).unwrap();
+        });
+        let err = run_client(
+            &path,
+            "agent",
+            caps::HEARTBEAT,
+            &[],
+            Duration::from_secs(5),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(err.contains("never offered"), "{err}");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Oversized declared frame refused from the header.
+        let path = temp_socket("oversized");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_frame(&mut stream).unwrap();
+            stream
+                .write_all(&((MAX_FRAME_BYTES as u32 + 1).to_le_bytes()))
+                .unwrap();
+        });
+        let err = run_client(
+            &path,
+            "agent",
+            caps::KNOWN,
+            &[],
+            Duration::from_secs(5),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(err.contains("over the"), "{err}");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn inbound_clipboard_held_to_guest_ceiling() {
+        let mut s = ClientSession::new(caps::CLIPBOARD);
+        s.accept_ack(&ack(caps::CLIPBOARD, 0)).unwrap();
+        let over = AgentMessage::Clipboard {
+            guest_to_host: false,
+            format: ClipboardFormat::Text,
+            data: vec![b'x'; MAX_INBOUND_CLIPBOARD_BYTES + 1],
+        };
+        let err = s.accept_inbound(&over).unwrap_err();
+        assert!(err.contains("ceiling"), "{err}");
+        let at = AgentMessage::Clipboard {
+            guest_to_host: false,
+            format: ClipboardFormat::Text,
+            data: vec![b'x'; MAX_INBOUND_CLIPBOARD_BYTES],
+        };
+        s.accept_inbound(&at).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_timeout_mid_frame_is_an_error_not_clean_end() {
+        let path = temp_socket("midframe");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_frame(&mut stream).unwrap();
+            write_frame(&mut stream, &ack(caps::KNOWN, 0)).unwrap();
+            // Partial header, then stall past the client's wait.
+            stream.write_all(&[0x40, 0x00]).unwrap();
+            std::thread::sleep(Duration::from_millis(900));
+        });
+        let err = run_client(
+            &path,
+            "agent",
+            caps::KNOWN,
+            &[],
+            Duration::from_secs(5),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(err.contains("mid-frame"), "{err}");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_is_a_total_deadline_not_per_read() {
+        let path = temp_socket("dripfeed");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_frame(&mut stream).unwrap();
+            write_frame(&mut stream, &ack(caps::CLIPBOARD, 0)).unwrap();
+            // Drip-feed well inside any per-read wait; only a
+            // total deadline ends collection promptly.
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(100));
+                if write_frame(
+                    &mut stream,
+                    &AgentMessage::Clipboard {
+                        guest_to_host: false,
+                        format: ClipboardFormat::Text,
+                        data: b"drip".to_vec(),
+                    },
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        let report = run_client(
+            &path,
+            "agent",
+            caps::KNOWN,
+            &[],
+            Duration::from_secs(5),
+            Duration::from_millis(450),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "collection ran {:?}, past the total wait deadline",
+            started.elapsed()
+        );
+        assert!(!report.received.is_empty());
+        assert!(report.received.len() < 40);
+        drop(server);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

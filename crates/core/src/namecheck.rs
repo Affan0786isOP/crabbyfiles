@@ -1,0 +1,665 @@
+//! Filename portability audit: find names that break when a tree
+//! moves between Windows, macOS, and Linux (or onto NTFS/FAT/exFAT
+//! volumes, ZIP archives, and sync services), and suggest a safe
+//! rename for each fixable one.
+//!
+//! Checks (per name component):
+//! - Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+//!   `COM1`-`COM9`, `LPT1`-`LPT9`, the superscript-digit spellings
+//!   `COM¹`-`COM³` / `LPT¹`-`LPT³` Windows also reserves, and
+//!   `CONIN$` / `CONOUT$`), with any extension (`nul.txt` is still
+//!   the NUL device on Windows).
+//! - Characters Windows forbids in names: `< > : " / \ | ? *`
+//!   (the colon also covers NTFS alternate-data-stream syntax).
+//! - Control characters U+0000-U+001F.
+//! - Trailing dots/spaces, which Windows silently strips, so
+//!   `file.` and `file` are the same file there.
+//! - Leading spaces (kept by NTFS, stripped by much tooling).
+//! - Empty stem (`.txt`): creatable on Unix, not in Explorer.
+//! - Component longer than 255 bytes (ext4/APFS) or 255 UTF-16
+//!   code units (NTFS).
+//! - Full path longer than 259 characters (legacy `MAX_PATH`).
+//! - Sibling collisions under Windows equivalence: case-insensitive
+//!   (Unicode lowercase folding) after trailing dot/space trim, so
+//!   `Readme.md` vs `README.md` and `notes.` vs `notes` both flag.
+//!
+//! Honest limits: case folding is `char::to_lowercase`, not full
+//! NTFS upcase tables (e.g. `ß`/`SS` and Turkish dotless-i are not
+//! folded); Unicode normalization (NFC vs NFD) collisions are not
+//! detected; the audit never renames anything itself — suggestions
+//! are advisory and collision-checked against the sibling set.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Legacy Windows `MAX_PATH` minus the terminating NUL.
+pub const MAX_PATH_CHARS: usize = 259;
+/// Per-component limit shared by ext4/APFS (bytes) and NTFS
+/// (UTF-16 code units).
+pub const MAX_COMPONENT: usize = 255;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NameIssueKind {
+    /// Windows reserved device name (stem before the first dot).
+    ReservedDevice,
+    /// A character Windows forbids: one of `< > : " / \ | ? *`.
+    InvalidChar(char),
+    /// Control character U+0000-U+001F.
+    ControlChar(char),
+    /// Ends with a dot or space Windows would strip.
+    TrailingDotOrSpace,
+    /// Starts with a space.
+    LeadingSpace,
+    /// No stem before the extension dot (`.txt`).
+    EmptyStem,
+    /// Component over the byte / UTF-16-unit limit.
+    ComponentTooLong { bytes: usize, utf16_units: usize },
+    /// Full path over legacy `MAX_PATH`.
+    PathTooLong { chars: usize },
+    /// Another sibling is the same name under Windows equivalence.
+    CaseCollision { other: String },
+}
+
+impl NameIssueKind {
+    /// Stable machine-readable tag for agent/catalog surfaces.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            NameIssueKind::ReservedDevice => "reserved-device",
+            NameIssueKind::InvalidChar(_) => "invalid-char",
+            NameIssueKind::ControlChar(_) => "control-char",
+            NameIssueKind::TrailingDotOrSpace => "trailing-dot-or-space",
+            NameIssueKind::LeadingSpace => "leading-space",
+            NameIssueKind::EmptyStem => "empty-stem",
+            NameIssueKind::ComponentTooLong { .. } => "component-too-long",
+            NameIssueKind::PathTooLong { .. } => "path-too-long",
+            NameIssueKind::CaseCollision { .. } => "case-collision",
+        }
+    }
+
+    /// Short human label (English; the app localizes its summary,
+    /// per-issue detail rides this until a dialog surface lands).
+    pub fn label(&self) -> String {
+        match self {
+            NameIssueKind::ReservedDevice => "Windows reserved device name".to_string(),
+            NameIssueKind::InvalidChar(c) => format!("character '{c}' not allowed on Windows"),
+            NameIssueKind::ControlChar(c) => {
+                format!("control character U+{:04X}", *c as u32)
+            }
+            NameIssueKind::TrailingDotOrSpace => {
+                "trailing dot/space stripped by Windows".to_string()
+            }
+            NameIssueKind::LeadingSpace => "leading space".to_string(),
+            NameIssueKind::EmptyStem => "no name before the extension".to_string(),
+            NameIssueKind::ComponentTooLong { bytes, utf16_units } => format!(
+                "name too long ({bytes} bytes, {utf16_units} UTF-16 units; limit {MAX_COMPONENT})"
+            ),
+            NameIssueKind::PathTooLong { chars } => {
+                format!("path too long for legacy Windows apps ({chars} chars)")
+            }
+            NameIssueKind::CaseCollision { other } => {
+                format!("collides with '{other}' on case-insensitive filesystems")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameIssue {
+    /// Full path of the offending entry (for `audit_names`, just
+    /// the name as a relative path).
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: NameIssueKind,
+    /// Collision-checked safe rename, when one exists. `None` for
+    /// path-length and collision issues, where the fix is a move
+    /// or a human choice between the colliding names.
+    pub suggestion: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NameAudit {
+    pub issues: Vec<NameIssue>,
+    /// Entries examined (files + folders + symlinks, root excluded).
+    pub scanned: usize,
+    pub dirs_scanned: usize,
+    /// True when a cap or cancellation stopped the walk early, so
+    /// "no issues" must not be read as "tree is clean".
+    pub truncated: bool,
+}
+
+impl NameAudit {
+    pub fn is_clean(&self) -> bool {
+        self.issues.is_empty() && !self.truncated
+    }
+
+    /// Issue count per `NameIssueKind::tag`, sorted by tag.
+    pub fn counts_by_tag(&self) -> Vec<(&'static str, usize)> {
+        let mut map: HashMap<&'static str, usize> = HashMap::new();
+        for issue in &self.issues {
+            *map.entry(issue.kind.tag()).or_default() += 1;
+        }
+        let mut out: Vec<_> = map.into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NameAuditOptions {
+    /// Hard cap on entries examined (bounded like duplicates).
+    pub max_entries: usize,
+    /// Hard cap on directory depth below the root.
+    pub max_depth: usize,
+    /// Flag paths over legacy `MAX_PATH` (off for relative audits
+    /// where the eventual mount point is unknown).
+    pub check_path_length: bool,
+}
+
+impl Default for NameAuditOptions {
+    fn default() -> Self {
+        NameAuditOptions {
+            max_entries: 100_000,
+            max_depth: 64,
+            check_path_length: true,
+        }
+    }
+}
+
+fn is_reserved_stem(stem: &str) -> bool {
+    // Windows compares the stem case-insensitively and also
+    // reserves the superscript spellings COM¹..COM³ / LPT¹..LPT³.
+    let upper: String = stem.chars().flat_map(|c| c.to_uppercase()).collect();
+    match upper.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        _ => {
+            let bytes = upper.as_bytes();
+            if bytes.len() == 4 && (&bytes[..3] == b"COM" || &bytes[..3] == b"LPT") {
+                matches!(bytes[3], b'1'..=b'9')
+            } else {
+                // Superscript digits are multi-byte; check chars.
+                let mut chars = upper.chars();
+                let prefix: String = chars.by_ref().take(3).collect();
+                let rest: String = chars.collect();
+                (prefix == "COM" || prefix == "LPT") && matches!(rest.as_str(), "¹" | "²" | "³")
+            }
+        }
+    }
+}
+
+/// Windows-equivalence key: trailing dots/spaces stripped, then
+/// Unicode-lowercase folded.
+pub fn windows_equivalence_key(name: &str) -> String {
+    name.trim_end_matches(['.', ' '])
+        .chars()
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Audit one name component (no sibling context). Collision and
+/// path-length checks live in `audit_names` / `audit_tree`.
+pub fn audit_name(name: &str) -> Vec<NameIssueKind> {
+    let mut kinds = Vec::new();
+    if name.is_empty() {
+        kinds.push(NameIssueKind::EmptyStem);
+        return kinds;
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    // ".txt": stem empty but a dot follows. A bare ".gitignore"
+    // has the same shape and Explorer cannot create it either,
+    // so it flags too; the suggestion keeps the name readable.
+    if stem.is_empty() {
+        kinds.push(NameIssueKind::EmptyStem);
+    } else if is_reserved_stem(stem.trim_end_matches(['.', ' '])) {
+        kinds.push(NameIssueKind::ReservedDevice);
+    }
+    let mut seen_invalid: Vec<char> = Vec::new();
+    for c in name.chars() {
+        if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            if !seen_invalid.contains(&c) {
+                seen_invalid.push(c);
+                kinds.push(NameIssueKind::InvalidChar(c));
+            }
+        } else if (c as u32) < 0x20 {
+            if !seen_invalid.contains(&c) {
+                seen_invalid.push(c);
+                kinds.push(NameIssueKind::ControlChar(c));
+            }
+        }
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        kinds.push(NameIssueKind::TrailingDotOrSpace);
+    }
+    if name.starts_with(' ') {
+        kinds.push(NameIssueKind::LeadingSpace);
+    }
+    let bytes = name.len();
+    let utf16_units = name.encode_utf16().count();
+    if bytes > MAX_COMPONENT || utf16_units > MAX_COMPONENT {
+        kinds.push(NameIssueKind::ComponentTooLong { bytes, utf16_units });
+    }
+    kinds
+}
+
+/// Build a safe replacement name: invalid/control chars become
+/// `_`, trailing dots/spaces and leading spaces are trimmed, a
+/// reserved stem gains a trailing `_`, an empty stem becomes
+/// `file`, and the result is truncated to the component limit
+/// (extension preserved when it fits). `taken` is consulted with
+/// Windows-equivalence semantics by the caller; collisions get a
+/// ` (2)`, ` (3)`, ... suffix before the extension.
+pub fn suggest_safe_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    let mut cleaned: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || (c as u32) < 0x20
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned = cleaned
+        .trim_start_matches(' ')
+        .trim_end_matches(['.', ' '])
+        .to_string();
+    if cleaned.is_empty() {
+        cleaned = "file".to_string();
+    }
+    // Empty stem (".txt" -> "file.txt"; ".gitignore" keeps its
+    // identity as "gitignore" would lose meaning, so prefix).
+    if let Some(rest) = cleaned.strip_prefix('.') {
+        cleaned = if rest.contains('.') {
+            format!("file.{rest}")
+        } else {
+            format!("file{cleaned}")
+        };
+    }
+    let (stem, ext) = split_extension(&cleaned);
+    let stem = if is_reserved_stem(stem.trim_end_matches(['.', ' '])) {
+        format!("{stem}_")
+    } else {
+        stem.to_string()
+    };
+    let base = truncate_component(&stem, ext);
+    if !taken(&base) {
+        return base;
+    }
+    let (stem, ext) = split_extension(&base);
+    for n in 2..=9999u32 {
+        let candidate = truncate_component(&format!("{stem} ({n})"), ext);
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    // Practically unreachable; still return something safe.
+    truncate_component(&format!("{stem} (10000)"), ext)
+}
+
+fn split_extension(name: &str) -> (&str, &str) {
+    // Extension = last dot not at position 0, with something after.
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    }
+}
+
+fn truncate_component(stem: &str, ext: &str) -> String {
+    let fits = |s: &str| s.len() <= MAX_COMPONENT && s.encode_utf16().count() <= MAX_COMPONENT;
+    let whole = format!("{stem}{ext}");
+    if fits(&whole) {
+        return whole;
+    }
+    // Keep the extension when it alone fits with room for a stem.
+    let ext = if fits(ext) && ext.len() < MAX_COMPONENT {
+        ext
+    } else {
+        ""
+    };
+    let mut out = String::new();
+    for c in stem.chars() {
+        let mut trial = out.clone();
+        trial.push(c);
+        trial.push_str(ext);
+        if !fits(&trial) {
+            break;
+        }
+        out.push(c);
+    }
+    if out.is_empty() {
+        out.push_str("file");
+    }
+    format!("{}{}", out.trim_end_matches(['.', ' ']), ext)
+}
+
+/// Audit a sibling set (one directory's names): per-name checks
+/// plus Windows-equivalence collisions. Suggestions are checked
+/// against the whole set (and against earlier suggestions).
+pub fn audit_names(names: &[String]) -> Vec<NameIssue> {
+    let mut issues = Vec::new();
+    let mut first_by_key: HashMap<String, String> = HashMap::new();
+    let mut suggested_keys: Vec<String> = Vec::new();
+    let taken =
+        |candidate: &str, names: &[String], suggested_keys: &[String], except: &str| -> bool {
+            let key = windows_equivalence_key(candidate);
+            suggested_keys.contains(&key)
+                || names
+                    .iter()
+                    .any(|n| n != except && windows_equivalence_key(n) == key)
+        };
+    for name in names {
+        let kinds = audit_name(name);
+        if !kinds.is_empty() {
+            let suggestion = {
+                let s = suggest_safe_name(name, &|c| taken(c, names, &suggested_keys, name));
+                suggested_keys.push(windows_equivalence_key(&s));
+                Some(s)
+            };
+            for kind in kinds {
+                issues.push(NameIssue {
+                    path: PathBuf::from(name),
+                    name: name.clone(),
+                    kind,
+                    suggestion: suggestion.clone(),
+                });
+            }
+        }
+        let key = windows_equivalence_key(name);
+        match first_by_key.get(&key) {
+            Some(other) if other != name => {
+                issues.push(NameIssue {
+                    path: PathBuf::from(name),
+                    name: name.clone(),
+                    kind: NameIssueKind::CaseCollision {
+                        other: other.clone(),
+                    },
+                    suggestion: None,
+                });
+            }
+            _ => {
+                first_by_key.entry(key).or_insert_with(|| name.clone());
+            }
+        }
+    }
+    issues
+}
+
+/// Walk `root` (symlinks never followed) auditing every entry
+/// name, sibling collisions per directory, and optionally full
+/// path length. Bounded by `options`; cancellation via `cancel`.
+/// Unreadable directories are skipped and mark the audit
+/// truncated (never silently "clean").
+pub fn audit_tree(root: &Path, options: NameAuditOptions, cancel: &AtomicBool) -> NameAudit {
+    let mut audit = NameAudit::default();
+    // Stack of (dir, depth). Root itself is not audited: its own
+    // name was chosen by whoever mounted it.
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) || audit.scanned >= options.max_entries {
+            audit.truncated = true;
+            break;
+        }
+        let read = match std::fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => {
+                audit.truncated = true;
+                continue;
+            }
+        };
+        audit.dirs_scanned += 1;
+        let mut entries: Vec<(PathBuf, String, bool)> = Vec::new();
+        for entry in read {
+            let Ok(entry) = entry else {
+                audit.truncated = true;
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Non-UTF8 names lossy-convert; the replacement chars
+            // themselves are portable, and exact byte auditing is
+            // out of scope (documented in module limits).
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            entries.push((entry.path(), name, is_dir));
+        }
+        entries.sort_by(|a, b| a.1.cmp(&b.1));
+        let names: Vec<String> = entries.iter().map(|e| e.1.clone()).collect();
+        let by_name: HashMap<&str, &PathBuf> =
+            entries.iter().map(|e| (e.1.as_str(), &e.0)).collect();
+        for mut issue in audit_names(&names) {
+            if let Some(path) = by_name.get(issue.name.as_str()) {
+                issue.path = (*path).clone();
+            }
+            audit.issues.push(issue);
+        }
+        for (path, _name, is_dir) in entries {
+            if audit.scanned >= options.max_entries {
+                audit.truncated = true;
+                break;
+            }
+            audit.scanned += 1;
+            if options.check_path_length {
+                let chars = path.to_string_lossy().chars().count();
+                if chars > MAX_PATH_CHARS {
+                    audit.issues.push(NameIssue {
+                        name: path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        path: path.clone(),
+                        kind: NameIssueKind::PathTooLong { chars },
+                        suggestion: None,
+                    });
+                }
+            }
+            if is_dir {
+                if depth + 1 > options.max_depth {
+                    audit.truncated = true;
+                } else {
+                    stack.push((path, depth + 1));
+                }
+            }
+        }
+    }
+    audit
+        .issues
+        .sort_by(|a, b| a.path.cmp(&b.path).then(a.kind.tag().cmp(b.kind.tag())));
+    audit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tags(name: &str) -> Vec<&'static str> {
+        audit_name(name).iter().map(|k| k.tag()).collect()
+    }
+
+    #[test]
+    fn reserved_devices_with_and_without_extension() {
+        for name in [
+            "CON", "con", "Nul.txt", "COM1", "lpt9.log", "AUX", "PRN", "COM¹", "CONIN$",
+        ] {
+            assert_eq!(tags(name), ["reserved-device"], "{name}");
+        }
+        for name in ["CONSOLE", "COM10", "LPT", "null.txt", "auxiliary"] {
+            assert!(tags(name).is_empty(), "{name}: {:?}", tags(name));
+        }
+    }
+
+    #[test]
+    fn invalid_and_control_chars_deduped() {
+        assert_eq!(tags("a<b<c"), ["invalid-char"]); // same char deduped
+        assert_eq!(tags("a<b>c"), ["invalid-char", "invalid-char"]);
+        assert_eq!(
+            tags("a:b|c?d"),
+            ["invalid-char", "invalid-char", "invalid-char"]
+        );
+        assert_eq!(tags("a\tb"), ["control-char"]);
+        assert!(tags("normal name (final) v2.pdf").is_empty());
+    }
+
+    #[test]
+    fn trailing_leading_and_empty_stem() {
+        assert_eq!(tags("notes."), ["trailing-dot-or-space"]);
+        assert_eq!(tags("notes "), ["trailing-dot-or-space"]);
+        assert_eq!(tags(" notes"), ["leading-space"]);
+        assert_eq!(tags(".txt"), ["empty-stem"]);
+        assert_eq!(tags(""), ["empty-stem"]);
+        assert!(tags("archive.tar.gz").is_empty());
+    }
+
+    #[test]
+    fn component_length_bytes_and_utf16() {
+        let ascii = "a".repeat(256);
+        assert_eq!(tags(&ascii), ["component-too-long"]);
+        // 130 two-byte chars = 260 bytes, 130 UTF-16 units.
+        let accented = "é".repeat(130);
+        assert_eq!(tags(&accented), ["component-too-long"]);
+        // Astral chars: 128 emoji = 512 bytes / 256 UTF-16 units.
+        let emoji = "🦀".repeat(128);
+        assert_eq!(tags(&emoji), ["component-too-long"]);
+        assert!(tags(&"a".repeat(255)).is_empty());
+    }
+
+    #[test]
+    fn suggestions_are_safe() {
+        let none = |_: &str| false;
+        assert_eq!(suggest_safe_name("NUL.txt", &none), "NUL_.txt");
+        assert_eq!(suggest_safe_name("a<b>:c?.txt", &none), "a_b__c_.txt");
+        assert_eq!(suggest_safe_name("notes. ", &none), "notes");
+        assert_eq!(suggest_safe_name("  notes", &none), "notes");
+        assert_eq!(suggest_safe_name(".txt", &none), "file.txt");
+        assert_eq!(suggest_safe_name(".gitignore", &none), "file.gitignore");
+        assert_eq!(suggest_safe_name("...", &none), "file");
+        for raw in ["CON", "a|b", "x.", ".hidden", "🦀".repeat(200).as_str()] {
+            let s = suggest_safe_name(raw, &none);
+            assert!(
+                audit_name(&s).is_empty(),
+                "{raw} -> {s}: {:?}",
+                audit_name(&s)
+            );
+        }
+    }
+
+    #[test]
+    fn suggestion_truncates_keeping_extension() {
+        let none = |_: &str| false;
+        let long = format!("{}.pdf", "a".repeat(300));
+        let s = suggest_safe_name(&long, &none);
+        assert!(s.ends_with(".pdf"));
+        assert!(s.len() <= MAX_COMPONENT);
+        assert!(audit_name(&s).is_empty());
+    }
+
+    #[test]
+    fn suggestion_avoids_taken_names() {
+        let taken = |c: &str| windows_equivalence_key(c) == "nul_.txt";
+        assert_eq!(suggest_safe_name("NUL.txt", &taken), "NUL_ (2).txt");
+    }
+
+    #[test]
+    fn sibling_case_and_trailing_collisions() {
+        let names: Vec<String> = ["Readme.md", "README.md", "notes.", "notes", "ok.txt"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let issues = audit_names(&names);
+        let collisions: Vec<_> = issues
+            .iter()
+            .filter(|i| i.kind.tag() == "case-collision")
+            .collect();
+        assert_eq!(collisions.len(), 2, "{issues:?}");
+        // "notes." also carries its own trailing-dot issue with a
+        // suggestion that must not collide with sibling "notes".
+        let trailing = issues
+            .iter()
+            .find(|i| i.kind.tag() == "trailing-dot-or-space")
+            .expect("trailing issue");
+        assert_eq!(trailing.suggestion.as_deref(), Some("notes (2)"));
+    }
+
+    #[test]
+    fn clean_sibling_set_has_no_issues() {
+        let names: Vec<String> = ["a.txt", "B.txt", "folder", ".gitignore"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // .gitignore flags empty-stem by design; drop it for clean.
+        let issues = audit_names(&names[..3]);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(audit_names(&names).len(), 1);
+    }
+
+    #[test]
+    fn tree_audit_finds_nested_issues_and_caps() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-namecheck-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("CON.txt"), b"x").unwrap();
+        std::fs::write(root.join("ok.txt"), b"x").unwrap();
+        std::fs::write(root.join("sub").join("a<b.txt"), b"x").unwrap();
+        std::fs::write(root.join("sub").join("trailing."), b"x").unwrap();
+        let cancel = AtomicBool::new(false);
+        let audit = audit_tree(&root, NameAuditOptions::default(), &cancel);
+        assert_eq!(audit.scanned, 5);
+        assert_eq!(audit.dirs_scanned, 2);
+        assert!(!audit.truncated);
+        let tags: Vec<_> = audit.issues.iter().map(|i| i.kind.tag()).collect();
+        assert_eq!(
+            tags,
+            ["reserved-device", "invalid-char", "trailing-dot-or-space"],
+            "{:?}",
+            audit.issues
+        );
+        assert!(audit
+            .issues
+            .iter()
+            .all(|i| i.suggestion.is_some() && i.path.starts_with(&root)));
+        assert_eq!(
+            audit.counts_by_tag(),
+            [
+                ("invalid-char", 1),
+                ("reserved-device", 1),
+                ("trailing-dot-or-space", 1)
+            ]
+        );
+        // Cap: scanning stops and truncated is honest.
+        let capped = audit_tree(
+            &root,
+            NameAuditOptions {
+                max_entries: 2,
+                ..NameAuditOptions::default()
+            },
+            &cancel,
+        );
+        assert!(capped.truncated);
+        assert!(!capped.is_clean());
+        // Pre-cancelled: nothing scanned, truncated.
+        let cancelled = audit_tree(&root, NameAuditOptions::default(), &AtomicBool::new(true));
+        assert!(cancelled.truncated && cancelled.scanned == 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tree_audit_missing_root_is_truncated_not_clean() {
+        let audit = audit_tree(
+            Path::new("/nonexistent-crabby-namecheck-root"),
+            NameAuditOptions::default(),
+            &AtomicBool::new(false),
+        );
+        assert!(audit.truncated);
+        assert!(!audit.is_clean());
+    }
+
+    #[test]
+    fn equivalence_key_folds_case_and_trailing() {
+        assert_eq!(windows_equivalence_key("ReadMe.MD "), "readme.md");
+        assert_eq!(windows_equivalence_key("notes..."), "notes");
+        assert_ne!(
+            windows_equivalence_key("a.txt"),
+            windows_equivalence_key("b.txt")
+        );
+    }
+}

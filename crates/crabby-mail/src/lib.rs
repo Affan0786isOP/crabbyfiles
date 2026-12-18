@@ -93,12 +93,13 @@ pub use sieve::{
     managesieve_noop_command, managesieve_putscript_command, managesieve_renamescript_command,
     managesieve_setactive_command, managesieve_starttls_command, parse_managesieve_capabilities,
     parse_managesieve_listscripts, parse_managesieve_response, parse_sieve, plan_vacation_reply,
-    rules_to_sieve, sieve_matches, vacation_reply_draft, validate_script_name, validate_sieve,
-    AddressPart, Comparator, GeneratedSieve, ManageSieveCaps, ManageSieveError,
-    ManageSieveResponse, ManageSieveScriptInfo, ManageSieveSession, ManageSieveStatus, MatchType,
-    SieveAction, SieveCommand, SieveContext, SieveDiagnostic, SieveError, SieveOutcome,
-    SieveScript, SieveSeverity, SieveTest, VacationLedger, VacationReplyDraft, VacationSuppression,
-    MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES,
+    rules_to_sieve, run_vacation_trigger, sieve_matches, vacation_reply_draft,
+    validate_script_name, validate_sieve, AddressPart, Comparator, GeneratedSieve, ManageSieveCaps,
+    ManageSieveError, ManageSieveResponse, ManageSieveScriptInfo, ManageSieveSession,
+    ManageSieveStatus, MatchType, SieveAction, SieveCommand, SieveContext, SieveDiagnostic,
+    SieveError, SieveOutcome, SieveScript, SieveSeverity, SieveTest, VacationConfig,
+    VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
+    MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
 pub mod conversation;
 pub mod search_index;
@@ -1376,6 +1377,9 @@ pub struct MailStore {
     /// Leap-6: vacation-reply suppression ledger (per-sender
     /// last-reply times for the RFC 5230 `:days` window).
     pub vacation_replies: crate::sieve::VacationLedger,
+    /// Leap-7: stored vacation auto-reply configuration
+    /// (disabled by default; trigger queues Outbox drafts).
+    pub vacation: crate::sieve::VacationConfig,
     /// Account shown on launch (multi-account switching).
     /// `None` in older stores: the GUI falls back to the first
     /// configured account, then the first account.
@@ -4950,6 +4954,7 @@ impl MailStore {
                 "vacation_replies".into(),
                 Json::Str(self.vacation_replies.serialize()),
             ),
+            ("vacation".into(), Json::Str(self.vacation.serialize())),
             (
                 "rules".into(),
                 Json::Arr(
@@ -5289,6 +5294,9 @@ impl MailStore {
         }
         if let Some(text) = j.get("vacation_replies").and_then(Json::as_str) {
             store.vacation_replies = crate::sieve::VacationLedger::deserialize(text);
+        }
+        if let Some(text) = j.get("vacation").and_then(Json::as_str) {
+            store.vacation = crate::sieve::VacationConfig::deserialize(text);
         }
         for r in j.get("rules").and_then(Json::as_arr).unwrap_or(&[]) {
             store.rules.push(Rule {

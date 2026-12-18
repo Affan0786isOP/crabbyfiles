@@ -3,31 +3,42 @@
 //! explicit `--execute` spawns Wine/Proton/QEMU/native code.
 
 use crabby_compat::association::{decide_open, AssociationTable, OpenDecision};
+use crabby_compat::daemon::DaemonSupervisor;
 use crabby_compat::detection::{classify_windows_binary, detect_runtimes, ProbeRoots};
 use crabby_compat::exec::{
     decide_route, execute, host_elf_arch, plan_native_launch, plan_qemu_user_launch,
     plan_vm_launch, plan_wine_launch, probe_tools, sniff_file, ExecMode, Route, Sniffed,
 };
 use crabby_compat::gaming::{gaming_import_to_store, parse_gaming_compat};
-use crabby_compat::guest_agent::{decode_stream, AgentSession};
+use crabby_compat::guest_agent::{
+    caps, decode_stream, AgentMessage, AgentSession, ClipboardFormat,
+};
+use crabby_compat::guest_agent_client::{run_client, ClientSession};
 use crabby_compat::guest_transport::{serve_session, DEFAULT_MAX_MESSAGES};
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
-use crabby_compat::learning::classify_failure;
+use crabby_compat::learning::{
+    classify_failure, load_store_file, save_store_file, LearningConsent,
+};
 use crabby_compat::lifecycle::observed_state;
-use crabby_compat::looking_glass::{client_present_in, plan_looking_glass, LookingGlassRequest};
+use crabby_compat::looking_glass::{
+    client_present_in, plan_looking_glass, prepare_shm_file, LookingGlassRequest,
+};
 use crabby_compat::media::inspect_iso;
 use crabby_compat::prefix::{
-    execute_delete_prefix, inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix,
-    PrefixArch, PrefixKind, PrefixPlan,
+    execute_create_prefix, execute_delete_prefix, inspect_prefix, load_registry_file,
+    plan_create_prefix, plan_delete_prefix, register_prefix_path, save_registry_file,
+    ManagedPrefix, PrefixArch, PrefixKind, PrefixPlan,
 };
 use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
-use crabby_compat::qmp::{parse_message, parse_outbound, QmpCommand, QmpSession};
+use crabby_compat::qmp::{parse_message, parse_outbound, QmpCommand, QmpMessage, QmpSession};
+use crabby_compat::qmp_transport::qmp_exec_unix;
 use crabby_compat::spice::{plan_spice, SpiceDisplay, SpiceListen, SpiceRequest};
 use crabby_compat::vfio::{plan_passthrough, probe_iommu_groups, PassthroughRequest, PciAddress};
 use crabby_compat::virtio_serial::{plan_virtio_serial, VirtioSerialRequest};
 use crabby_compat::vm::{
-    build_vm_plan, detect_qemu, ClipboardPolicy, GuestOs, HostCaps, SeamlessVmSpec, VmState,
+    build_vm_plan, detect_qemu, detect_virtiofsd, ClipboardPolicy, GuestOs, HostCaps,
+    SeamlessVmSpec, SharedFolder, SharedFolderBackend, VmState,
 };
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, parse_image_size, parse_qemu_snapshot_list,
@@ -53,14 +64,73 @@ fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<Option<Vec<u
     Ok(Some(bytes))
 }
 
-fn usage() -> ExitCode {
-    eprintln!(
-        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat classify <exit-code> <stderr text...>"
-    );
-    ExitCode::from(2)
+/// Parse `--guest` / `--share-virtiofs tag=/abs/path[:ro]`
+/// options shared by vm-plan/vm-run. Returns the remaining
+/// positional/flag args untouched, or None on a usage error.
+/// Repeated single-value flags and flag-swallowing values are
+/// refused, matching the other subcommands.
+fn parse_vm_share_options(args: &[String]) -> Option<(GuestOs, Vec<SharedFolder>, Vec<String>)> {
+    let mut guest = GuestOs::Windows;
+    let mut guest_seen = false;
+    let mut folders: Vec<SharedFolder> = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--guest" => {
+                if guest_seen {
+                    eprintln!("--guest given twice");
+                    return None;
+                }
+                guest_seen = true;
+                i += 1;
+                match args.get(i).map(String::as_str) {
+                    Some("windows") => guest = GuestOs::Windows,
+                    Some("linux") => guest = GuestOs::Linux,
+                    _ => {
+                        eprintln!("--guest needs windows|linux");
+                        return None;
+                    }
+                }
+            }
+            "--share-virtiofs" => {
+                i += 1;
+                let Some(value) = args.get(i).filter(|v| !v.starts_with("--")) else {
+                    eprintln!("--share-virtiofs needs tag=/abs/path[:ro]");
+                    return None;
+                };
+                let Some((tag, path)) = value.split_once('=') else {
+                    eprintln!("--share-virtiofs needs tag=/abs/path[:ro], got {value:?}");
+                    return None;
+                };
+                let (path, read_only) = match path.strip_suffix(":ro") {
+                    Some(p) => (p, true),
+                    None => (path, false),
+                };
+                if tag.is_empty() || path.is_empty() {
+                    eprintln!("--share-virtiofs needs tag=/abs/path[:ro], got {value:?}");
+                    return None;
+                }
+                folders.push(SharedFolder {
+                    host_path: PathBuf::from(path),
+                    tag: tag.to_string(),
+                    read_only,
+                    backend: SharedFolderBackend::Virtiofs,
+                });
+            }
+            other => rest.push(other.to_string()),
+        }
+        i += 1;
+    }
+    Some((guest, folders, rest))
 }
 
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]   (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat classify <exit-code> <stderr text...>"    );
+    ExitCode::from(2)
+}
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
     use crabby_compat::exec::ExecOutcome;
     println!("{}", outcome.describe());
@@ -434,6 +504,211 @@ fn guest_agent_serve(args: &[String]) -> ExitCode {
     }
 }
 
+/// Failure-learning store CLI. Recording is consent-gated by the
+/// store itself: with consent off (the default for a fresh or
+/// missing store) record-* writes nothing and exits 1 saying so,
+/// never claiming learning happened. Read-only subcommands never
+/// create the file.
+fn learn_cmd(args: &[String], roots: &ProbeRoots) -> ExitCode {
+    let Some(sub) = args.get(1).map(String::as_str) else {
+        return usage();
+    };
+    let Some(store_path) = args.get(2) else {
+        return usage();
+    };
+    let store_path = std::path::Path::new(store_path);
+    let (mut store, skipped, existed) = match load_store_file(store_path) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("learn: cannot load {}: {e}", store_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if skipped > 0 {
+        eprintln!("learn: skipped {skipped} corrupt store line(s)");
+    }
+    let save = |store: &crabby_compat::learning::FailureStore| -> ExitCode {
+        match save_store_file(store_path, store) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("learn: cannot save {}: {e}", store_path.display());
+                ExitCode::FAILURE
+            }
+        }
+    };
+    match sub {
+        "show" if args.len() == 3 => {
+            if !existed {
+                println!(
+                    "no store at {} yet (consent would be off)",
+                    store_path.display()
+                );
+                return ExitCode::SUCCESS;
+            }
+            println!("consent: {}", store.consent().label());
+            println!("failure records: {}", store.records().len());
+            println!("success entries: {}", store.success_entries());
+            for key in store.excluded_programs() {
+                println!("excluded: {key}");
+            }
+            ExitCode::SUCCESS
+        }
+        "consent" if args.len() == 4 => {
+            let consent = match args[3].as_str() {
+                "on" => LearningConsent::On,
+                "off" => LearningConsent::Off,
+                _ => return usage(),
+            };
+            store.set_consent(consent);
+            let code = save(&store);
+            if code == ExitCode::SUCCESS {
+                println!("consent: {}", consent.label());
+            }
+            code
+        }
+        "record-failure" if args.len() == 6 || args.len() == 8 => {
+            let program = std::path::Path::new(&args[3]);
+            let exit_code = if args[5] == "none" {
+                None
+            } else {
+                match args[5].parse::<i32>() {
+                    Ok(c) => Some(c),
+                    Err(_) => return usage(),
+                }
+            };
+            let stderr_tail = if args.len() == 8 {
+                if args[6] != "--stderr-file" {
+                    return usage();
+                }
+                match read_capped(std::path::Path::new(&args[7]), 64 * 1024) {
+                    Ok(Some(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Ok(None) => {
+                        eprintln!("learn: stderr file exceeds 64 KiB cap");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("learn: cannot read stderr file: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                String::new()
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            match store.record_failure(program, &args[4], exit_code, &stderr_tail, now) {
+                Some(kind) => {
+                    let code = save(&store);
+                    if code == ExitCode::SUCCESS {
+                        println!("recorded failure: {}", kind.label());
+                    }
+                    code
+                }
+                None => {
+                    eprintln!(
+                        "not recorded: consent is {} or the program is excluded; nothing written",
+                        store.consent().label()
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "record-success" if args.len() == 5 => {
+            let program = std::path::Path::new(&args[3]);
+            if store.record_success(program, &args[4]) {
+                let code = save(&store);
+                if code == ExitCode::SUCCESS {
+                    println!("recorded success");
+                }
+                code
+            } else {
+                eprintln!(
+                    "not recorded: consent is {} or the program is excluded; nothing written",
+                    store.consent().label()
+                );
+                ExitCode::FAILURE
+            }
+        }
+        "recommend" if args.len() == 4 => {
+            let program = std::path::Path::new(&args[3]);
+            let installs = detect_runtimes(roots);
+            let rec = store.recommend(program, &installs);
+            match &rec.runtime_id {
+                Some(id) => println!("recommended runtime: {id}"),
+                None => println!("no runtime recommended"),
+            }
+            for reason in &rec.reasons {
+                println!("  {reason}");
+            }
+            for suggestion in &rec.suggestions {
+                println!(
+                    "  suggestion{}: {}",
+                    if suggestion.vm_fallback {
+                        " (VM fallback)"
+                    } else {
+                        ""
+                    },
+                    suggestion.text
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        "forget" if args.len() == 4 => {
+            let (failures, successes) = if args[3] == "--all" {
+                store.forget_all()
+            } else {
+                store.forget_program(std::path::Path::new(&args[3]))
+            };
+            let code = save(&store);
+            if code == ExitCode::SUCCESS {
+                println!("forgot {failures} failure record(s), {successes} success entry(ies)");
+            }
+            code
+        }
+        "exclude" | "include" if args.len() == 4 => {
+            let program = std::path::Path::new(&args[3]);
+            let changed = if sub == "exclude" {
+                store.exclude_program(program)
+            } else {
+                store.include_program(program)
+            };
+            if !changed {
+                println!(
+                    "no change (already {})",
+                    if sub == "exclude" {
+                        "excluded"
+                    } else {
+                        "included"
+                    }
+                );
+                return ExitCode::SUCCESS;
+            }
+            save(&store)
+        }
+        "prune" if args.len() == 5 && args[3] == "--older-than-days" => {
+            let Ok(days) = args[4].parse::<i64>() else {
+                return usage();
+            };
+            if days < 0 {
+                return usage();
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let removed = store.prune_older_than(now - days * 86_400);
+            let code = save(&store);
+            if code == ExitCode::SUCCESS {
+                println!("pruned {removed} failure record(s) older than {days} day(s)");
+            }
+            code
+        }
+        _ => usage(),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let roots = ProbeRoots::from_env();
@@ -567,11 +842,19 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("vm-plan") => {
-            let name = args.get(1).map(String::as_str).unwrap_or("windows-apps");
+            let Some((guest, folders, rest)) = parse_vm_share_options(&args[1..]) else {
+                return usage();
+            };
+            if rest.len() > 1 || rest.first().is_some_and(|a| a.starts_with("--")) {
+                return usage();
+            }
+            let name = rest.first().map(String::as_str).unwrap_or("windows-apps");
             let disk = roots
                 .home
                 .join(format!(".local/share/crabby/vm/{name}.qcow2"));
-            let spec = SeamlessVmSpec::windows_default(name, disk);
+            let mut spec = SeamlessVmSpec::windows_default(name, disk);
+            spec.guest = guest;
+            spec.shared_folders = folders;
             let host = HostCaps::probe(&roots.path_dirs);
             let qemu = detect_qemu(&roots.path_dirs)
                 .map(|p| p.to_string_lossy().into_owned())
@@ -580,6 +863,9 @@ fn main() -> ExitCode {
                 Ok(plan) => {
                     println!("seamless VM plan for {name} (dry run, not executed)");
                     println!("argv: {:?}", plan.argv);
+                    for d in &plan.daemons {
+                        println!("  daemon (spawned by vm-run --execute): {d:?}");
+                    }
                     for s in &plan.steps {
                         println!("  step: {s}");
                     }
@@ -735,6 +1021,10 @@ fn main() -> ExitCode {
             }
         }
         Some("vm-run") => {
+            let Some((guest, folders, rest)) = parse_vm_share_options(&args[1..]) else {
+                return usage();
+            };
+            let args: Vec<String> = std::iter::once(args[0].clone()).chain(rest).collect();
             let mut name = "windows-apps".to_string();
             let mut mode = ExecMode::DryRun;
             let mut disk: Option<PathBuf> = None;
@@ -776,7 +1066,9 @@ fn main() -> ExitCode {
             } else {
                 std::env::current_dir().unwrap_or_default().join(disk)
             };
-            let spec = SeamlessVmSpec::windows_default(&name, disk.clone());
+            let mut spec = SeamlessVmSpec::windows_default(&name, disk.clone());
+            spec.guest = guest;
+            spec.shared_folders = folders;
             let host = HostCaps::probe(&roots.path_dirs);
             let Some(qemu) = detect_qemu(&roots.path_dirs) else {
                 eprintln!("unavailable: qemu-system-* not found on PATH; not faking a VM launch");
@@ -801,7 +1093,37 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            match execute(&cmd, mode) {
+            // virtiofs daemons must be listening before QEMU
+            // connects; they spawn only on --execute and stop
+            // (socket cleanup included) when this scope ends,
+            // after QEMU exits. Dry-run spawns nothing.
+            let mut daemons = DaemonSupervisor::default();
+            if mode == ExecMode::Execute && !plan.daemons.is_empty() {
+                let Some(binary) = detect_virtiofsd(&roots.path_dirs) else {
+                    eprintln!(
+                        "unavailable: virtiofsd not found on PATH or in libexec; \
+                         not starting QEMU with dead virtiofs shares"
+                    );
+                    return ExitCode::from(1);
+                };
+                match DaemonSupervisor::spawn_all(&plan.daemons, &binary, Duration::from_secs(10)) {
+                    Ok(sup) => {
+                        println!("started {} virtiofsd daemon(s)", sup.len());
+                        daemons = sup;
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                for d in &plan.daemons {
+                    println!("  daemon (dry run, not spawned): {d:?}");
+                }
+            }
+            let outcome = execute(&cmd, mode);
+            daemons.stop();
+            match outcome {
                 Ok(outcome) => {
                     print_outcome(&outcome);
                     outcome_exit_code(&outcome)
@@ -812,11 +1134,212 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("learn") => learn_cmd(&args, &roots),
         Some("classify") => {
             let code: Option<i32> = args.get(1).and_then(|s| s.parse().ok());
             let text = args[2.min(args.len())..].join(" ");
             println!("{}", classify_failure(code, &text).label());
             ExitCode::SUCCESS
+        }
+        Some("guest-agent") if args.get(1).map(String::as_str) == Some("client") => {
+            // Guest-side client: handshake + scripted messages
+            // over an existing Unix socket. Dry run by default
+            // (validates the script assuming the host grants
+            // every offered cap; the real ack may narrow them,
+            // and outbound is re-validated against the granted
+            // set at execute time). Nothing connects without
+            // --execute, and the socket is never created.
+            let Some(socket) = args.get(2) else {
+                return usage();
+            };
+            if socket.starts_with("--") {
+                return usage();
+            }
+            let mut execute = false;
+            let mut agent_name = "crabby-guest-agent".to_string();
+            let mut offered = caps::KNOWN;
+            let mut script: Vec<AgentMessage> = Vec::new();
+            let mut wait_secs: u64 = 0;
+            let mut timeout_secs: u64 = 5;
+            let mut seen: Vec<&str> = Vec::new();
+            let mut i = 3;
+            while i < args.len() {
+                let flag = args[i].as_str();
+                let value = |i: &mut usize| -> Option<String> {
+                    *i += 1;
+                    args.get(*i).filter(|v| !v.starts_with("--")).cloned()
+                };
+                match flag {
+                    "--execute" => execute = true,
+                    "--agent" | "--caps" | "--wait-secs" | "--timeout-secs" => {
+                        if seen.contains(&flag) {
+                            return usage();
+                        }
+                        seen.push(flag);
+                        let Some(v) = value(&mut i) else {
+                            return usage();
+                        };
+                        match flag {
+                            "--agent" => agent_name = v,
+                            "--caps" => {
+                                offered = 0;
+                                for name in v.split(',') {
+                                    offered |= match name {
+                                        "windows" => caps::WINDOWS,
+                                        "clipboard" => caps::CLIPBOARD,
+                                        "drag" => caps::DRAG_DROP,
+                                        "heartbeat" => caps::HEARTBEAT,
+                                        _ => return usage(),
+                                    };
+                                }
+                                if offered == 0 {
+                                    return usage();
+                                }
+                            }
+                            "--wait-secs" => {
+                                let Ok(n) = v.parse() else { return usage() };
+                                wait_secs = n;
+                            }
+                            _ => {
+                                let Ok(n) = v.parse::<u64>() else {
+                                    return usage();
+                                };
+                                if n == 0 || n > 3600 {
+                                    return usage();
+                                }
+                                timeout_secs = n;
+                            }
+                        }
+                    }
+                    "--window" => {
+                        let Some(v) = value(&mut i) else {
+                            return usage();
+                        };
+                        let Some((id, title)) = v.split_once(':') else {
+                            return usage();
+                        };
+                        let Ok(id) = id.parse() else { return usage() };
+                        script.push(AgentMessage::WindowOpened {
+                            id,
+                            title: title.to_string(),
+                        });
+                    }
+                    "--focus" | "--close" | "--heartbeat" => {
+                        let Some(v) = value(&mut i) else {
+                            return usage();
+                        };
+                        if flag == "--heartbeat" {
+                            let Ok(seq) = v.parse() else { return usage() };
+                            script.push(AgentMessage::Heartbeat { seq });
+                        } else {
+                            let Ok(id) = v.parse() else { return usage() };
+                            script.push(if flag == "--focus" {
+                                AgentMessage::WindowFocused { id }
+                            } else {
+                                AgentMessage::WindowClosed { id }
+                            });
+                        }
+                    }
+                    "--clipboard-text" => {
+                        let Some(v) = value(&mut i) else {
+                            return usage();
+                        };
+                        script.push(AgentMessage::Clipboard {
+                            guest_to_host: true,
+                            format: ClipboardFormat::Text,
+                            data: v.into_bytes(),
+                        });
+                    }
+                    "--drag" => {
+                        let Some(v) = value(&mut i) else {
+                            return usage();
+                        };
+                        script.push(AgentMessage::DragDropOffer {
+                            guest_to_host: true,
+                            names: v.split(',').map(str::to_string).collect(),
+                        });
+                    }
+                    "--shutdown" => {
+                        let Some(v) = value(&mut i) else {
+                            return usage();
+                        };
+                        script.push(AgentMessage::Shutdown { reason: v });
+                    }
+                    _ => return usage(),
+                }
+                i += 1;
+            }
+            if wait_secs > 3600 {
+                return usage();
+            }
+            if !execute {
+                // Dry run: validate hello + script under the
+                // assumption the host grants all offered caps
+                // with an unbounded clipboard ceiling. The real
+                // ack can only narrow this; execute re-validates.
+                let mut session = ClientSession::new(offered);
+                let hello = match session.hello(&agent_name) {
+                    Ok(hello) => hello,
+                    Err(e) => {
+                        eprintln!("refused: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let assumed_ack = AgentMessage::HelloAck {
+                    version: crabby_compat::guest_agent::PROTOCOL_VERSION,
+                    caps: offered,
+                    clipboard_max_bytes: u32::MAX,
+                };
+                if let Err(e) = session.accept_ack(&assumed_ack) {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(1);
+                }
+                println!("dry run: would connect to {socket} (nothing connected)");
+                println!("  -> {}", hello.describe());
+                for msg in &script {
+                    if let Err(e) = session.check_outbound(msg) {
+                        eprintln!("refused: {}: {e}", msg.describe());
+                        return ExitCode::from(1);
+                    }
+                    println!("  -> {}", msg.describe());
+                }
+                println!(
+                    "ok: {} scripted message(s); host ack may narrow caps 0x{offered:08x} and the clipboard ceiling",
+                    script.len()
+                );
+                return ExitCode::SUCCESS;
+            }
+            match run_client(
+                std::path::Path::new(socket),
+                &agent_name,
+                offered,
+                &script,
+                Duration::from_secs(timeout_secs),
+                Duration::from_secs(wait_secs),
+            ) {
+                Ok(report) => {
+                    println!(
+                        "connected: negotiated caps 0x{:08x}, clipboard ceiling {} bytes",
+                        report.negotiated_caps, report.clipboard_max_bytes
+                    );
+                    for sent in &report.sent {
+                        println!("  -> {sent}");
+                    }
+                    for received in &report.received {
+                        println!("  <- {received}");
+                    }
+                    println!(
+                        "ok: {} sent, {} received",
+                        report.sent.len(),
+                        report.received.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    ExitCode::from(1)
+                }
+            }
         }
         Some("guest-agent") => {
             // Validate a captured guest-agent frame stream
@@ -935,20 +1458,62 @@ fn main() -> ExitCode {
 
         Some("open") | Some("assoc") => {
             // `open <file>` is the .desktop Exec target; `assoc
-            // decide <file>` is the same decision spelled out.
-            // Both stop at a dry-run plan: nothing is launched.
-            let file = if args[0] == "assoc" {
+            // decide <file>` is the same decision spelled out and
+            // stays decision-only. `open` is a dry-run plan unless
+            // --execute is given, and only a Launch decision may
+            // execute: AskUser/SeamlessVm/Reject never launch.
+            let (file, rest) = if args[0] == "assoc" {
                 if args.get(1).map(String::as_str) != Some("decide") {
                     return usage();
                 }
-                args.get(2)
+                (args.get(2), &args[3.min(args.len())..])
             } else {
-                args.get(1)
+                (args.get(1), &args[2.min(args.len())..])
             };
             let Some(file) = file else { return usage() };
+            let mut mode = ExecMode::DryRun;
+            let mut prefix = roots.home.join(".local/share/crabby/compat/default");
+            let mut timeout: Option<Duration> = None;
+            let mut seen: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let flag = rest[i].as_str();
+                if args[0] == "assoc" || seen.contains(&flag) {
+                    return usage();
+                }
+                seen.push(flag);
+                match flag {
+                    "--execute" => mode = ExecMode::Execute,
+                    "--prefix" => {
+                        i += 1;
+                        match rest.get(i) {
+                            Some(p) if !p.starts_with("--") => prefix = PathBuf::from(p),
+                            _ => return usage(),
+                        }
+                    }
+                    "--timeout-secs" => {
+                        i += 1;
+                        match rest.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                            Some(n) if n > 0 => timeout = Some(Duration::from_secs(n)),
+                            _ => return usage(),
+                        }
+                    }
+                    _ => return usage(),
+                }
+                i += 1;
+            }
             let path = PathBuf::from(file);
-            let head = std::fs::read(&path).unwrap_or_default();
-            let head = &head[..head.len().min(65536)];
+            // Sniff at most 64KiB; never read a whole (possibly
+            // multi-GB) installer just to classify it.
+            let head = {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                if let Ok(f) = std::fs::File::open(&path) {
+                    let _ = f.take(65536).read_to_end(&mut buf);
+                }
+                buf
+            };
+            let head = &head[..];
             match decide_open(&path, head, &AssociationTable::new(), None) {
                 OpenDecision::Launch {
                     kind,
@@ -964,17 +1529,33 @@ fn main() -> ExitCode {
                     for r in &reasons {
                         println!("  {r}");
                     }
-                    let prefix = roots.home.join(".local/share/crabby/compat/default");
-                    let req = LaunchRequest::new(path, kind, prefix);
+                    let mut req = LaunchRequest::new(path, kind, prefix);
+                    req.program_arch = arch;
                     let installs = detect_runtimes(&roots);
                     match build_launch_plan(&req, &installs, None) {
                         Ok(plan) => {
                             println!("runtime: {} ({})", plan.runtime_name, plan.runtime_id);
-                            println!("argv (dry run, not executed): {:?}", plan.argv);
                             for w in &plan.warnings {
                                 println!("  warning: {w}");
                             }
-                            ExitCode::SUCCESS
+                            if mode == ExecMode::DryRun {
+                                println!("argv (dry run, not executed): {:?}", plan.argv);
+                                return ExitCode::SUCCESS;
+                            }
+                            // Same guarded path as `run`: the plan
+                            // is re-validated at spawn by execute().
+                            match plan_wine_launch(&plan, timeout, true)
+                                .and_then(|cmd| execute(&cmd, mode))
+                            {
+                                Ok(outcome) => {
+                                    print_outcome(&outcome);
+                                    outcome_exit_code(&outcome)
+                                }
+                                Err(e) => {
+                                    eprintln!("{e}");
+                                    ExitCode::from(1)
+                                }
+                            }
                         }
                         Err(e) => {
                             eprintln!("cannot plan launch: {e}");
@@ -984,11 +1565,23 @@ fn main() -> ExitCode {
                 }
                 OpenDecision::AskUser { reason } => {
                     println!("ask user: {reason}");
-                    ExitCode::SUCCESS
+                    if mode == ExecMode::Execute {
+                        eprintln!("not launching: decision needs the user first");
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
                 }
                 OpenDecision::SeamlessVm { reason } => {
                     println!("seamless VM: {reason}");
-                    ExitCode::SUCCESS
+                    if mode == ExecMode::Execute {
+                        eprintln!(
+                            "not launching: use `crabby-compat vm-run` with a prepared disk image for this route"
+                        );
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
                 }
                 OpenDecision::Reject { reason } => {
                     eprintln!("not opening: {reason}");
@@ -1018,6 +1611,91 @@ fn main() -> ExitCode {
                         arch,
                         None,
                     ));
+                }
+                Some("create") => {
+                    let (Some(base), Some(name)) = (args.get(2), args.get(3)) else {
+                        return usage();
+                    };
+                    let mut kind = PrefixKind::Wine;
+                    let mut arch = PrefixArch::Win64;
+                    let mut execute = false;
+                    let mut timeout_secs: u64 = 300;
+                    let mut seen: Vec<&str> = Vec::new();
+                    let mut i = 4;
+                    while i < args.len() {
+                        let flag = args[i].as_str();
+                        if seen.contains(&flag) {
+                            return usage();
+                        }
+                        seen.push(flag);
+                        match flag {
+                            "--proton" => kind = PrefixKind::ProtonCompatData,
+                            "--win32" => arch = PrefixArch::Win32,
+                            "--execute" => execute = true,
+                            "--timeout-secs" => {
+                                let Some(v) = args.get(i + 1) else {
+                                    return usage();
+                                };
+                                if v.starts_with("--") {
+                                    return usage();
+                                }
+                                let Ok(n) = v.parse::<u64>() else {
+                                    return usage();
+                                };
+                                if n == 0 || n > 24 * 3600 {
+                                    return usage();
+                                }
+                                timeout_secs = n;
+                                i += 1;
+                            }
+                            _ => return usage(),
+                        }
+                        i += 1;
+                    }
+                    let base = PathBuf::from(base);
+                    if !execute {
+                        let code =
+                            print_prefix_plan(plan_create_prefix(&base, name, kind, arch, None));
+                        if code == ExitCode::SUCCESS {
+                            println!("nothing created; re-run with --execute to create");
+                        }
+                        return code;
+                    }
+                    // Wine init needs a probed runtime; Proton
+                    // compatdata creation spawns nothing.
+                    let installs = detect_runtimes(&ProbeRoots::default());
+                    let runtime = match kind {
+                        PrefixKind::Wine => installs.iter().find(|r| !r.kind.is_proton()),
+                        PrefixKind::ProtonCompatData => None,
+                    };
+                    return match execute_create_prefix(
+                        &base,
+                        name,
+                        kind,
+                        arch,
+                        runtime,
+                        Duration::from_secs(timeout_secs),
+                    ) {
+                        Ok(r) => {
+                            println!("created: {}", r.path.display());
+                            println!("kind: {}", r.kind.label());
+                            println!("initialized: {}", r.initialized);
+                            println!("health: {}", r.health);
+                            if let Some(outcome) = &r.outcome {
+                                println!("init: {outcome}");
+                            }
+                            for w in &r.warnings {
+                                println!("warning: {w}");
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(errs) => {
+                            for e in errs {
+                                eprintln!("refused: {e}");
+                            }
+                            ExitCode::from(1)
+                        }
+                    };
                 }
                 Some("plan-delete") => {
                     let Some(dir) = args.get(2) else {
@@ -1094,6 +1772,140 @@ fn main() -> ExitCode {
                             }
                             ExitCode::from(1)
                         }
+                    };
+                }
+                Some("registry") => {
+                    let (Some(sub), Some(file)) = (args.get(2).map(String::as_str), args.get(3))
+                    else {
+                        return usage();
+                    };
+                    let file = PathBuf::from(file);
+                    let (mut registry, skipped, existed) = match load_registry_file(&file) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("refused: {e}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    if skipped > 0 {
+                        eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+                    }
+                    return match sub {
+                        "list" => {
+                            if args.len() > 4 {
+                                return usage();
+                            }
+                            if !existed {
+                                println!("no registry file yet ({}); 0 prefixes", file.display());
+                                return ExitCode::SUCCESS;
+                            }
+                            for p in registry.prefixes() {
+                                println!(
+                                    "{}  {}  {}  {}  {}",
+                                    p.id,
+                                    p.name,
+                                    p.kind.as_str(),
+                                    p.arch.label(),
+                                    p.path.display()
+                                );
+                            }
+                            println!("{} prefix(es)", registry.prefixes().len());
+                            ExitCode::SUCCESS
+                        }
+                        "orphans" => {
+                            if args.len() > 4 {
+                                return usage();
+                            }
+                            let orphans = registry.orphans();
+                            for (p, health) in &orphans {
+                                println!("{}  {}  {}", p.id, health.label(), p.path.display());
+                            }
+                            println!("{} orphan(s)", orphans.len());
+                            ExitCode::SUCCESS
+                        }
+                        "add" => {
+                            let Some(dir) = args.get(4) else {
+                                return usage();
+                            };
+                            let dir = PathBuf::from(dir);
+                            let mut name: Option<String> = None;
+                            let mut runtime: Option<String> = None;
+                            let mut i = 5;
+                            while i < args.len() {
+                                let slot = match args[i].as_str() {
+                                    "--name" => &mut name,
+                                    "--runtime" => &mut runtime,
+                                    _ => return usage(),
+                                };
+                                if slot.is_some() {
+                                    return usage();
+                                }
+                                match args.get(i + 1) {
+                                    Some(v) if !v.starts_with("--") => *slot = Some(v.clone()),
+                                    _ => return usage(),
+                                }
+                                i += 2;
+                            }
+                            let name = name.unwrap_or_else(|| {
+                                dir.file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "prefix".into())
+                            });
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            match register_prefix_path(
+                                &mut registry,
+                                &dir,
+                                &name,
+                                runtime.as_deref(),
+                                now,
+                            ) {
+                                Ok((id, warnings)) => {
+                                    for w in &warnings {
+                                        eprintln!("warning: {w}");
+                                    }
+                                    if let Err(e) = save_registry_file(&file, &registry) {
+                                        eprintln!("refused: {e}");
+                                        return ExitCode::from(1);
+                                    }
+                                    println!("registered {id} -> {}", dir.display());
+                                    ExitCode::SUCCESS
+                                }
+                                Err(e) => {
+                                    eprintln!("refused: {e}");
+                                    ExitCode::from(1)
+                                }
+                            }
+                        }
+                        "remove" => {
+                            let Some(id) = args.get(4) else {
+                                return usage();
+                            };
+                            if args.len() > 5 {
+                                return usage();
+                            }
+                            match registry.remove(id) {
+                                Some(p) => {
+                                    if let Err(e) = save_registry_file(&file, &registry) {
+                                        eprintln!("refused: {e}");
+                                        return ExitCode::from(1);
+                                    }
+                                    println!(
+                                        "unregistered {} ({} left untouched)",
+                                        p.id,
+                                        p.path.display()
+                                    );
+                                    ExitCode::SUCCESS
+                                }
+                                None => {
+                                    eprintln!("refused: prefix id {id:?} is not registered");
+                                    ExitCode::from(1)
+                                }
+                            }
+                        }
+                        _ => usage(),
                     };
                 }
                 Some("inspect") => {}
@@ -1528,6 +2340,101 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            Some("exec") => {
+                let Some(socket) = args.get(2) else {
+                    return usage();
+                };
+                let mut positional: Vec<String> = Vec::new();
+                let mut execute = false;
+                let mut timeout_secs: u64 = 10;
+                let mut i = 3;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--execute" => {
+                            if execute {
+                                eprintln!("--execute given twice");
+                                return usage();
+                            }
+                            execute = true;
+                        }
+                        "--timeout-secs" => {
+                            let Some(n) = args.get(i + 1).and_then(|v| v.parse::<u64>().ok())
+                            else {
+                                eprintln!("--timeout-secs needs a number");
+                                return usage();
+                            };
+                            if n == 0 || n > 3600 {
+                                eprintln!("--timeout-secs must be 1..=3600");
+                                return usage();
+                            }
+                            timeout_secs = n;
+                            i += 1;
+                        }
+                        flag if flag.starts_with("--") => {
+                            eprintln!("unknown flag {flag}");
+                            return usage();
+                        }
+                        other => positional.push(other.to_string()),
+                    }
+                    i += 1;
+                }
+                let tag = positional.get(1).cloned().unwrap_or_default();
+                let vmstate = positional
+                    .get(2)
+                    .cloned()
+                    .unwrap_or_else(|| "disk0".to_string());
+                if positional.len() > 3 {
+                    return usage();
+                }
+                let command = match positional.first().map(String::as_str) {
+                    Some("capabilities") => QmpCommand::Capabilities,
+                    Some("query-status") => QmpCommand::QueryStatus,
+                    Some("stop") => QmpCommand::Stop,
+                    Some("cont") => QmpCommand::Cont,
+                    Some("powerdown") => QmpCommand::SystemPowerdown,
+                    Some("quit") => QmpCommand::Quit,
+                    Some("snapshot-save") => QmpCommand::SnapshotSave { tag, vmstate },
+                    Some("snapshot-load") => QmpCommand::SnapshotLoad { tag, vmstate },
+                    Some("snapshot-delete") => QmpCommand::SnapshotDelete { tag, vmstate },
+                    _ => return usage(),
+                };
+                if !execute {
+                    match command.encode(2) {
+                        Ok(line) => {
+                            println!("would connect to QMP socket {socket}");
+                            println!("would send {line}");
+                            for note in command.notes() {
+                                println!("note: {note}");
+                            }
+                            println!("dry run: no socket opened, nothing sent (pass --execute)");
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("refused: {e}");
+                            ExitCode::from(1)
+                        }
+                    }
+                } else {
+                    match qmp_exec_unix(
+                        std::path::Path::new(socket),
+                        &command,
+                        Duration::from_secs(timeout_secs),
+                    ) {
+                        Ok(outcome) => {
+                            println!("{}", outcome.describe());
+                            if matches!(outcome.response, QmpMessage::Error { .. }) {
+                                ExitCode::from(1)
+                            } else {
+                                ExitCode::SUCCESS
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("refused: {e}");
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+            }
             Some("check") => {
                 let Some(file) = args.get(2) else {
                     return usage();
@@ -1697,9 +2604,12 @@ fn main() -> ExitCode {
             }
         }
         Some("looking-glass") => {
-            if args.get(1).map(String::as_str) != Some("plan") {
-                return usage();
-            }
+            let prepare = match args.get(1).map(String::as_str) {
+                Some("plan") => false,
+                Some("prepare") => true,
+                _ => return usage(),
+            };
+            let mut execute = false;
             let mut req = LookingGlassRequest::default();
             let mut i = 2;
             while i < args.len() {
@@ -1732,6 +2642,13 @@ fn main() -> ExitCode {
                         i += 1;
                     }
                     "--no-spice" => req.spice_port = None,
+                    "--execute" => {
+                        if !prepare || execute {
+                            eprintln!("--execute is prepare-only and may appear once");
+                            return usage();
+                        }
+                        execute = true;
+                    }
                     "--guest" => {
                         match value(&i).as_deref() {
                             Some("windows") => req.guest = GuestOs::Windows,
@@ -1749,6 +2666,50 @@ fn main() -> ExitCode {
                     }
                 }
                 i += 1;
+            }
+            if prepare {
+                return match plan_looking_glass(&req) {
+                    Ok(plan) => {
+                        println!(
+                            "looking-glass prepare: shm {} MiB at {} (mode 0660)",
+                            plan.shm_size_mib,
+                            req.shm_path.display()
+                        );
+                        for warning in &plan.warnings {
+                            println!("  warning: {warning}");
+                        }
+                        if !execute {
+                            println!(
+                                "dry run: nothing was created (pass --execute to create the \
+                                 shared file; existing paths are refused)"
+                            );
+                            return ExitCode::SUCCESS;
+                        }
+                        match prepare_shm_file(&req) {
+                            Ok(prepared) => {
+                                println!(
+                                    "created {} ({} bytes); no client spawned, no tmpfiles.d \
+                                     entry installed",
+                                    prepared.path.display(),
+                                    prepared.size_bytes
+                                );
+                                ExitCode::SUCCESS
+                            }
+                            Err(errors) => {
+                                for e in &errors {
+                                    eprintln!("refused: {e}");
+                                }
+                                ExitCode::from(1)
+                            }
+                        }
+                    }
+                    Err(errors) => {
+                        for e in &errors {
+                            eprintln!("refused: {e}");
+                        }
+                        ExitCode::from(1)
+                    }
+                };
             }
             match plan_looking_glass(&req) {
                 Ok(plan) => {

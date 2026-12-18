@@ -45,6 +45,12 @@ external dependencies, no telemetry):
   ignored, errors propagate; length mismatch `#N/A`, except
   SLOPE/INTERCEPT `#DIV/0!` as in Excel; zero x-variance
   `#DIV/0!`), SKEW/KURT (Excel sample definitions, n>=3/n>=4),
+  financial family FV/PV/PMT/NPER/RATE (Newton, guess
+  supported)/NPV/IRR (Newton + bisection fallback; optional
+  IRR guess unsupported — flattened values cannot tell it
+  from a final cash flow; Excel sign convention, type 0/1;
+  pre-2007 names, bare in .xlsx and plain OpenFormula in
+  .ods; Leap-7; inspector chips PMT/NPV/IRR),
   TRIMMEAN (excluded count rounds down to a multiple of two)
   and the 2010 STDEV.S/STDEV.P/VAR.S/VAR.P spellings (Leap-6;
   dotted names carry `_xlfn.`/`COM.MICROSOFT.` as above,

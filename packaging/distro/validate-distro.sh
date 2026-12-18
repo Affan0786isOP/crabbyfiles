@@ -533,7 +533,8 @@ echo "persistence probe: absent/write/check ok, wrong-token and param misuse ref
 # Proves the labelled ext4 fixture image builds and reads back
 # (label + conf) without root; it does NOT prove a built ISO
 # persists -- that is the harness's three-boot run, manual/CI
-# opt-in (see PERSISTENCE.md). LUKS mode must refuse, not fake.
+# opt-in (see PERSISTENCE.md). LUKS mode without an ISO must
+# refuse with usage, never fake a pass.
 HARNESS_TMP=$(mktemp -d)
 if sh "$DISTRO/qemu-persistence-test.sh" --dry-run "$HARNESS_TMP" \
     > "$HARNESS_TMP/dry-run.log" 2>&1; then
@@ -544,11 +545,45 @@ if sh "$DISTRO/qemu-persistence-test.sh" --dry-run "$HARNESS_TMP" \
 else
   err "persistence harness --dry-run failed: $(cat "$HARNESS_TMP/dry-run.log")"
 fi
-if sh "$DISTRO/qemu-persistence-test.sh" --luks >/dev/null 2>&1; then
-  err "persistence harness --luks succeeded (LUKS test is not implemented)"
+if sh "$DISTRO/qemu-persistence-test.sh" --luks >"$HARNESS_TMP/luks-noiso.log" 2>&1; then
+  err "persistence harness --luks without ISO succeeded"
+fi
+grep -q 'usage: qemu-persistence-test.sh \[--luks\]' "$HARNESS_TMP/luks-noiso.log" \
+  || err "persistence harness --luks refusal lacks usage"
+if sh "$DISTRO/qemu-persistence-test.sh" --luks "$HARNESS_TMP/no.iso" >/dev/null 2>&1; then
+  err "persistence harness --luks accepted a missing ISO"
+fi
+# Serial passphrase driver fixture: a fake guest console that
+# prompts, accepts only the right passphrase, and re-prompts on
+# a wrong one. Correct entry must reach the marker, wrong entry
+# must fail closed (marker absent), and the passphrase must
+# never land in the serial log.
+cat > "$HARNESS_TMP/fake-guest.sh" <<'FAKE'
+#!/bin/sh
+printf 'Please unlock disk sda1: '
+read -r pass
+if [ "$pass" = "fixture-pass" ]; then echo; echo CRABBY_PERSIST_CHECK_OK; exit 0; fi
+printf '\nNo key available with this passphrase.\nPlease unlock disk sda1: '
+read -r pass
+echo; echo CRABBY_PERSIST_FAIL; exit 0
+FAKE
+printf 'fixture-pass\n' | python3 "$DISTRO/qemu-serial-driver.py" \
+    --log "$HARNESS_TMP/driver-ok.log" --timeout 30 \
+    --expect CRABBY_PERSIST_CHECK_OK \
+    --expect-absent CRABBY_PERSIST_FAIL --passphrase-fd 3 \
+    -- /bin/sh "$HARNESS_TMP/fake-guest.sh" 3<&0 >/dev/null \
+  || err "serial driver correct-passphrase fixture failed"
+printf 'wrong-pass\n' | python3 "$DISTRO/qemu-serial-driver.py" \
+    --log "$HARNESS_TMP/driver-wrong.log" --timeout 30 \
+    --fail-closed --expect-absent CRABBY_PERSIST_CHECK_OK \
+    --passphrase-fd 3 \
+    -- /bin/sh "$HARNESS_TMP/fake-guest.sh" 3<&0 >/dev/null \
+  || err "serial driver wrong-passphrase fixture did not fail closed"
+if grep -q 'fixture-pass' "$HARNESS_TMP/driver-ok.log"; then
+  err "serial driver leaked passphrase into log"
 fi
 rm -rf "$HARNESS_TMP"
-echo "persistence harness: dry-run image ok, --luks refuses (not implemented)"
+echo "persistence harness: dry-run image ok, --luks refuses without ISO, serial driver fixture ok"
 
 # --- QEMU install harness groundwork + LUKS dry-run plan ---
 # Plan checker over good/bad fixtures, dry-run virtual-disk
@@ -606,8 +641,8 @@ if sh "$DISTRO/qemu-persistence-test.sh" --luks-dry-run "$INSTALL_TMP/luks" \
     > "$INSTALL_TMP/luks.log" 2>&1; then
   grep -q 'LUKS DRY-RUN OK' "$INSTALL_TMP/luks.log" \
     || err "LUKS dry-run did not report LUKS DRY-RUN OK"
-  grep -q 'not implemented' "$INSTALL_TMP/luks/luks-plan.txt" \
-    || err "LUKS plan does not state not implemented"
+  grep -q 'green ISO run owed' "$INSTALL_TMP/luks/luks-plan.txt" \
+    || err "LUKS plan does not state green ISO run owed"
 else
   err "LUKS --luks-dry-run failed: $(cat "$INSTALL_TMP/luks.log")"
 fi

@@ -27,10 +27,12 @@
 //!   the machine.
 
 pub mod association;
+pub mod daemon;
 pub mod detection;
 pub mod exec;
 pub mod gaming;
 pub mod guest_agent;
+pub mod guest_agent_client;
 pub mod guest_transport;
 pub mod launch;
 pub mod learning;
@@ -41,6 +43,7 @@ pub mod prefix;
 pub mod probe;
 pub mod profile;
 pub mod qmp;
+pub mod qmp_transport;
 pub mod spice;
 mod textfmt;
 pub mod vfio;
@@ -51,6 +54,7 @@ pub mod vmimage;
 pub use association::{
     decide_open, install_association, parse_lnk_target, AssociationTable, Handler, OpenDecision,
 };
+pub use daemon::{parse_daemon_argv, DaemonSpec, DaemonSupervisor};
 pub use detection::{
     classify_windows_binary, detect_runtimes, parse_version_key, BinaryKind, PeArch, ProbeRoots,
     RuntimeInstall, RuntimeKind, RuntimeSource,
@@ -70,26 +74,31 @@ pub use guest_agent::{
     decode_frame, decode_stream, encode_message, AgentMessage, AgentSession, ClipboardFormat,
     SessionState, MAX_STREAM_MESSAGES,
 };
+pub use guest_agent_client::{
+    run_client, ClientReport, ClientSession, MAX_INBOUND_CLIPBOARD_BYTES, MAX_RECEIVED_MESSAGES,
+};
 pub use guest_transport::{serve_session, TransportReport, DEFAULT_MAX_MESSAGES};
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
     RuntimeChoice,
 };
 pub use learning::{
-    classify_failure, FailureKind, FailureRecord, FailureStore, LearningConsent, Recommendation,
-    Suggestion,
+    classify_failure, load_store_file, program_key, save_store_file, FailureKind, FailureRecord,
+    FailureStore, LearningConsent, Recommendation, Suggestion, MAX_STORE_BYTES,
 };
 pub use lifecycle::{
     observed_state, LifecycleLedger, LifecycleState, PrefixLifecycle, ReconcileReport,
 };
 pub use looking_glass::{
-    client_present_in, plan_looking_glass, shm_size_mib, LookingGlassPlan, LookingGlassRequest,
+    client_present_in, plan_looking_glass, prepare_shm_file, shm_size_mib, LookingGlassPlan,
+    LookingGlassRequest, PreparedShm,
 };
 pub use media::{inspect_iso, IsoEntry, IsoInspection};
 pub use prefix::{
-    execute_delete_prefix, inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix,
-    PrefixArch, PrefixDeleteReport, PrefixHealth, PrefixInspection, PrefixKind, PrefixPlan,
-    PrefixRegistry,
+    execute_create_prefix, execute_delete_prefix, inspect_prefix, load_registry_file,
+    plan_create_prefix, plan_delete_prefix, register_prefix_path, save_registry_file,
+    ManagedPrefix, PrefixArch, PrefixCreateReport, PrefixDeleteReport, PrefixHealth,
+    PrefixInspection, PrefixKind, PrefixPlan, PrefixRegistry,
 };
 pub use probe::{
     apply_probed_version, parse_version_output, plan_version_probe, read_proton_version_file,
@@ -103,6 +112,9 @@ pub use qmp::{
     parse_json, parse_message, parse_outbound, Json, QmpCommand, QmpMessage, QmpSession,
     MAX_QMP_DEPTH, MAX_QMP_LINE_BYTES, MAX_QMP_PENDING,
 };
+#[cfg(unix)]
+pub use qmp_transport::qmp_exchange;
+pub use qmp_transport::{qmp_exec_unix, render_json, QmpOutcome, MAX_QMP_MESSAGES};
 pub use spice::{plan_spice, SpiceDisplay, SpiceListen, SpicePlan, SpiceRequest};
 pub use vfio::{
     plan_passthrough, probe_iommu_groups, IommuGroup, PassthroughPlan, PassthroughRequest,

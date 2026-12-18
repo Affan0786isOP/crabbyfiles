@@ -1,18 +1,31 @@
 # Compatibility: Proton/Wine detection, seamless VM, failure learning
 
 Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
-`crabby-compat detect | plan <program> | open <program> |
+`crabby-compat detect | plan <program> |
+open <program> [--execute] [--prefix DIR] [--timeout-secs N] |
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
-[--win32] | prefix plan-delete <dir> |
+[--win32] | prefix create <base> <name> [--proton] [--win32]
+[--execute] | prefix plan-delete <dir> |
 prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
 image inspect <disk> | media inspect <install.iso> |
-profile templates | vm-plan [name] | classify <code> <stderr...> |
+profile templates | vm-plan [name] [--guest windows|linux]
+[--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
-tools | run <program> [--execute] | vm-run [name] [--execute] |
+tools | run <program> [--execute] |
+vm-run [name] [--execute] [--guest windows|linux]
+[--share-virtiofs tag=/abs/path[:ro]]... |
 gaming import <settings.txt> [--program <exe>] |
- guest-agent check <capture.bin> | qmp plan <command> [tag]
-  [vmstate] | qmp check <transcript.txt>`.
-`run`/`vm-run` are dry-run by default; only `--execute` spawns.
+ guest-agent check <capture.bin> | guest-agent serve <socket> |
+  guest-agent channel-plan | qmp plan <command> [tag] [vmstate] |
+  qmp check <transcript.txt> |
+  qmp exec <socket> <command> [tag] [vmstate] [--execute] |
+  learn show|consent|record-failure|record-success|recommend|
+  forget|exclude|include|prune <store>`.
+`run`/`vm-run`/`open` are dry-run by default; only `--execute`
+spawns. `open --execute` (the `.desktop` association target)
+launches only on a Launch decision, through the same guarded
+plan/execute path as `run`; AskUser/SeamlessVm/Reject decisions
+refuse to launch, and `assoc decide` stays decision-only.
 
 ## What is real
 
@@ -47,6 +60,13 @@ gaming import <settings.txt> [--program <exe>] |
   avoided while an alternative exists. Kernel anti-cheat history
   produces a seamless-VM/native-Windows suggestion, because
   Proton/Wine cannot load a Windows kernel driver by design.
+  The store is reachable from the CLI (`learn ... <store.txt>`):
+  recording is opt-in (`learn consent <store> on`; a missing
+  store records nothing and `record-*` exits 1 saying so),
+  per-program exclusion, forget/prune erasure, and `recommend`
+  ranking detected runtimes from the recorded history. Saves are
+  atomic (temp file + rename), owner-only (0600), refuse a
+  symlinked target, and reads are capped at 1 MiB.
 - **Seamless VM subset**: spec validation against host caps
   (KVM, RAM, CPUs, QEMU presence), a QEMU dry-run argv (q35,
   KVM or honest TCG downgrade with warning, QXL + SPICE display,
@@ -79,10 +99,25 @@ gaming import <settings.txt> [--program <exe>] |
   (with a warning when `z:` maps to `/`), and a bounded size walk
   that never follows links out of the prefix. A managed-prefix
   registry persists as local text (duplicate id/path rejected,
-  orphan detection by re-inspection). Create/delete/drive-mapping
+  orphan detection by re-inspection) with a guarded file surface
+  (`prefix registry list|add|remove|orphans <registry.txt>`:
+  atomic 0600 save, symlink/non-file target refused, add inspects
+  first and refuses missing/foreign directories, remove
+  unregisters only and leaves the directory untouched). Create/delete/drive-mapping
   are plans with hard refusals (shallow paths, foreign
   directories, remapping `c:`); Proton compatdata honestly has no
-  init command — it initializes on first launch.
+  init command — it initializes on first launch. Creation also
+  has a guarded executor (`prefix create <base> <name>
+  [--execute]`, dry-run by default): the base must already exist
+  as a real directory, only the allocated target is created
+  (never replaced), Wine init runs the exact `wineboot --init`
+  argv through the guarded exec harness from a probed runtime
+  only (no runtime = refusal before anything is created), and
+  post-init inspection decides `initialized` — a failed or
+  marker-less init is reported partial, not rounded up. Proton
+  compatdata creation makes the directory only and reports it
+  uninitialized. Evidence is a fake-`wine` fixture; no real
+  Wine prefix has been created on this VM.
 - **Per-app profiles** (`profile.rs`): runtime choice, managed
   prefix, DXVK/VKD3D/esync/fsync, DLL overrides
   (`WINEDLLOVERRIDES`), extra env, args, Windows version, and a
@@ -187,15 +222,27 @@ gaming import <settings.txt> [--program <exe>] |
   header before allocation, every frame session-validated,
   one best-effort `Error` frame on violation, message cap,
   socket removed on exit — proven against a fake guest over
-  a real socket. What remains owed: the guest-side agent
-  binary and wiring this session loop to a real
-  virtio-serial/vdagent chardev; no live guest channel has
-  been verified. The virtio-serial wiring is planned
-  (`virtio_serial.rs`, CLI `guest-agent channel-plan`): chardev
-  Unix-socket + virtio-serial-pci + virtserialport
+  a real socket. The guest-side client also exists
+  (`guest_agent_client.rs`, CLI `guest-agent client <socket>`,
+  dry-run unless `--execute`): the hello-ack is pinned to the
+  offered caps/version, outbound messages are held to the
+  negotiated caps and the advertised clipboard ceiling, and
+  inbound host messages are validated (including a 1 MiB
+  guest-side inbound clipboard ceiling) over a Unix socket
+  that must already exist (never created); the collection
+  wait is a total deadline and a mid-frame timeout is an
+  error, not a clean end. The session validator is portable;
+  the socket transport is Unix-only with a non-Unix stub. The virtio-serial wiring
+  is planned (`virtio_serial.rs`, CLI
+  `guest-agent channel-plan`): chardev Unix-socket +
+  virtio-serial-pci + virtserialport
   (`org.crabbyfiles.guest-agent.0`) fragments with socket-path
   validation and per-OS guest steps — dry-run only, no QEMU
-  spawned and no live channel verified. Snapshot reconciliation against a
+  spawned. What remains owed: the guest-side agent
+  binary enumerating real guest windows/clipboard and wiring
+  this session loop to a real virtio-serial/vdagent chardev;
+  no live guest channel has been verified, and client
+  evidence is fixture socket servers only. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing
@@ -211,36 +258,52 @@ gaming import <settings.txt> [--program <exe>] |
   and emitted as data — nothing spawns QEMU or opens a socket,
   and no real SPICE session is verified. Non-loopback binds are
   refused by construction.
-- virtiofs shared folders are planned (daemon argv + device),
-  not executed: nothing spawns virtiofsd or QEMU here, and a
-  real Linux-guest mount is unproven. GPU passthrough is
+- virtiofs shared folders have a guarded daemon supervisor
+  (`daemon.rs`): `vm-plan`/`vm-run --guest linux
+  --share-virtiofs tag=/abs/path[:ro]` plan the daemon argv +
+  device, and `vm-run --execute` spawns each `virtiofsd`
+  (exact argv shape re-validated, detected binary pinned,
+  existing socket refused, socket-ready wait, kill + socket
+  cleanup after QEMU exits; dry-run spawns nothing). Evidence
+  is a fake-`virtiofsd` fixture; no real virtiofsd/QEMU run or
+  Linux-guest mount is proven yet. GPU passthrough is
   planning only (`vfio.rs`, CLI `vfio groups|plan`): IOMMU
   groups are probed from sysfs, whole-group and boot-VGA rules
   are enforced, and the plan carries `vfio-pci` QEMU fragments
   plus prepare/restore steps — but nothing unbinds a host
   driver or writes sysfs, and no real passthrough run is
   verified.
-  Looking Glass is planning only (`looking_glass.rs`, CLI
-  `looking-glass plan`): IVSHMEM shared-memory sizing from
-  resolution (1920x1080 -> 32 MiB, 2560x1440 -> 64,
-  3840x2160 -> 128), the QEMU `ivshmem-plain` fragment, a
-  tmpfiles.d line for the shared file (0660, kvm group), and
-  the host `client.ini` — but nothing creates the shared
-  file, installs the guest host service, or spawns the
-  client, and no real Looking Glass run is verified. It
-  only pays off with a passed-through GPU.
-- QMP is planning/validation only (`qmp.rs`, CLI `qmp plan` /
-  `qmp check`): an allowlist of commands (capabilities,
-  query-status, stop/cont, system_powerdown, quit,
-  snapshot-save/load/delete — no human-monitor escape hatch)
-  encodes to JSON lines, inbound greeting/return/error/event
-  messages parse under size/depth caps, and a session validator
-  enforces greeting-first, capabilities-first negotiation, and
-  id-matched responses. No socket is opened and no live QMP
-  session has been verified; `system_powerdown` is an ACPI
-  request the guest may ignore, and `quit` is a hard stop.
+  Looking Glass (`looking_glass.rs`, CLI `looking-glass plan`):
+  IVSHMEM shared-memory sizing from resolution (1920x1080 ->
+  32 MiB, 2560x1440 -> 64, 3840x2160 -> 128), the QEMU
+  `ivshmem-plain` fragment, a tmpfiles.d line for the shared
+  file (0660, kvm group), and the host `client.ini`. The
+  shared file itself can be created guarded (`looking-glass
+  prepare [--execute]`, dry-run by default): exact planned
+  size, mode 0660, parent must exist, and an existing path or
+  symlink is refused rather than replaced or truncated. But
+  nothing installs the tmpfiles.d entry or the guest host
+  service, or spawns the client, and no real Looking Glass
+  run is verified. It only pays off with a passed-through GPU.
+- QMP planning/validation (`qmp.rs`, CLI `qmp plan` /
+  `qmp check`) plus a Unix-socket client transport
+  (`qmp_transport.rs`, CLI `qmp exec <socket> <command>
+  [--execute]`, dry-run by default): an allowlist of commands
+  (capabilities, query-status, stop/cont, system_powerdown,
+  quit, snapshot-save/load/delete — no human-monitor escape
+  hatch) encodes to JSON lines, inbound greeting/return/error/
+  event messages parse under size/depth caps, and a session
+  validator enforces greeting-first, capabilities-first
+  negotiation, and id-matched responses over the live stream
+  (capped lines/messages, read timeout, events collected).
+  Evidence is fixture Unix-socket servers only — no live QMP
+  session against real QEMU has been verified;
+  `system_powerdown` is an ACPI request the guest may ignore,
+  and `quit` is a hard stop.
 - Failure learning is counts, not a model, and only as good as
-  the recorded history. Signatures are stored locally only.
+  the recorded history. Signatures are stored locally only, in a
+  caller-supplied store file; nothing records until consent is
+  switched on, and the shell UI does not call the `learn` CLI yet.
 - Settings gaming profiles are importable (`gaming.rs`): the
   compat-relevant lines of the GamingSettings text form
   (`compat=`/`game=`/`default_compat_profile_id=`) are parsed and
@@ -249,8 +312,9 @@ gaming import <settings.txt> [--program <exe>] |
   assignment = file-name profile). Unexpressible fields surface as
   notes: a native runtime, a version pin (runtime choice here is
   Proton-only/Wine-only), and the prefix path (compat settings
-  reference a managed prefix id; registering the path is still the
-  caller's step). The shell UI does not call this yet.
+  reference a managed prefix id; registering the path is the
+  caller's step, via `prefix registry add`). The shell UI does
+  not call this yet.
 
 ## Screenshots
 
