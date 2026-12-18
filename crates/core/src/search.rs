@@ -19,6 +19,7 @@
 //!   candidate text files on demand.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::entry::{format_date_utc, now_unix};
@@ -58,14 +59,27 @@ impl SearchIndex {
     /// Index a folder tree recursively. Symlinked dirs are not followed.
     /// Returns the number of entries added.
     pub fn add_tree(&mut self, root: &Path) -> usize {
+        self.add_tree_capped(root, usize::MAX).0
+    }
+
+    /// [`SearchIndex::add_tree`] with an entry cap: returns
+    /// (added, truncated). A huge tree must not grow the in-memory
+    /// index without bound; callers surface `truncated` honestly
+    /// instead of presenting a partial index as complete.
+    pub fn add_tree_capped(&mut self, root: &Path, max_entries: usize) -> (usize, bool) {
         let before = self.entries.len();
+        let mut truncated = false;
         let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
+        'walk: while let Some(dir) = stack.pop() {
             let read = match fs::read_dir(&dir) {
                 Ok(r) => r,
                 Err(_) => continue,
             };
             for item in read.flatten() {
+                if self.entries.len() - before >= max_entries {
+                    truncated = true;
+                    break 'walk;
+                }
                 let meta = match item.metadata() {
                     Ok(m) => m,
                     Err(_) => continue,
@@ -79,11 +93,15 @@ impl SearchIndex {
                         .map(|e| e.to_string_lossy().to_ascii_lowercase())
                         .unwrap_or_default(),
                     size: if is_dir { 0 } else { meta.len() },
+                    // Signed, like Entry: pre-1970 files keep
+                    // their real date for dm: filters/sorting.
                     modified_unix: meta
                         .modified()
                         .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs() as i64)
+                        .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+                            Ok(d) => d.as_secs() as i64,
+                            Err(e) => -(e.duration().as_secs() as i64),
+                        })
                         .unwrap_or(0),
                     is_dir,
                     path: path.clone(),
@@ -93,7 +111,7 @@ impl SearchIndex {
                 }
             }
         }
-        self.entries.len() - before
+        (self.entries.len() - before, truncated)
     }
 
     pub fn clear(&mut self) {
@@ -102,21 +120,50 @@ impl SearchIndex {
 
     /// Run a query; results sorted by name (natural order).
     pub fn search(&self, query_text: &str) -> Vec<&IndexEntry> {
+        self.search_bounded(query_text, usize::MAX, usize::MAX).0
+    }
+
+    /// [`SearchIndex::search`] with result and content-scan caps:
+    /// returns (results, truncated). `content:` phrases read file
+    /// bodies, so an unbounded scan over a huge index is unbounded
+    /// disk work; once `max_content_files` bodies have been read,
+    /// remaining candidates are not content-checked and
+    /// `truncated` says the answer may be incomplete.
+    pub fn search_bounded(
+        &self,
+        query_text: &str,
+        max_results: usize,
+        max_content_files: usize,
+    ) -> (Vec<&IndexEntry>, bool) {
         let query = parse_query(query_text);
         let phrases = query.content_phrases();
-        let mut results: Vec<&IndexEntry> = self
-            .entries
-            .iter()
-            .filter(|e| query.matches(e))
-            .filter(|e| {
-                phrases.is_empty()
-                    || (!e.is_dir
-                        && read_text_file(&e.path, MAX_CONTENT_BYTES)
-                            .is_some_and(|text| text_matches_phrases(&text, &phrases)))
-            })
-            .collect();
+        let mut content_reads = 0usize;
+        let mut truncated = false;
+        let mut results: Vec<&IndexEntry> = Vec::new();
+        for entry in self.entries.iter().filter(|e| query.matches(e)) {
+            if !phrases.is_empty() {
+                if entry.is_dir {
+                    continue;
+                }
+                if content_reads >= max_content_files {
+                    truncated = true;
+                    continue;
+                }
+                content_reads += 1;
+                if !read_text_file(&entry.path, MAX_CONTENT_BYTES)
+                    .is_some_and(|text| text_matches_phrases(&text, &phrases))
+                {
+                    continue;
+                }
+            }
+            results.push(entry);
+        }
         results.sort_by(|a, b| crate::entry::natural_cmp(&a.name, &b.name));
-        results
+        if results.len() > max_results {
+            truncated = true;
+            results.truncate(max_results);
+        }
+        (results, truncated)
     }
 }
 
@@ -809,7 +856,18 @@ pub(crate) fn read_text_file(path: &Path, max_bytes: u64) -> Option<String> {
     if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
+    // Bounded read, not fs::read: the stat above is not a
+    // guarantee against a file growing (or a special file
+    // reporting a small size) between check and read.
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes || bytes.is_empty() {
+        return None;
+    }
     if bytes[..bytes.len().min(8192)].contains(&0) {
         return None;
     }
@@ -1338,5 +1396,30 @@ mod tests {
         assert!(!parse_query("dm:year").matches(&entry(now - 800 * 86_400)));
         // Future-dated files are outside every trailing window.
         assert!(!parse_query("dm:week").matches(&entry(now + 3 * 86_400)));
+    }
+
+    #[test]
+    fn add_tree_capped_and_search_bounded_report_truncation() {
+        let dir = crate::entry::testutil::TempDir::new("searchcap");
+        for n in 0..5 {
+            dir.write(&format!("f{n}.txt"), b"needle haystack");
+        }
+        let mut index = SearchIndex::new();
+        let (added, truncated) = index.add_tree_capped(dir.path(), 3);
+        assert_eq!(added, 3);
+        assert!(truncated);
+        let mut full = SearchIndex::new();
+        let (added, truncated) = full.add_tree_capped(dir.path(), usize::MAX);
+        assert_eq!(added, 5);
+        assert!(!truncated);
+        let (results, truncated) = full.search_bounded("content:needle", 2, usize::MAX);
+        assert_eq!(results.len(), 2);
+        assert!(truncated);
+        let (results, truncated) = full.search_bounded("content:needle", usize::MAX, 2);
+        assert!(results.len() <= 2);
+        assert!(truncated);
+        let (results, truncated) = full.search_bounded("content:needle", usize::MAX, usize::MAX);
+        assert_eq!(results.len(), 5);
+        assert!(!truncated);
     }
 }

@@ -395,7 +395,21 @@ fn xdg_user_dir_with(
         .filter(|p| p.is_absolute())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| home.join(".config"));
-    let text = fs::read_to_string(config.join("user-dirs.dirs")).ok()?;
+    // Bounded read: user-dirs.dirs is a few lines; a huge or
+    // special file there must not be loaded whole at startup.
+    let text = {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(config.join("user-dirs.dirs"))
+            .ok()?
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > 64 * 1024 {
+            return None;
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('#') {
@@ -515,6 +529,96 @@ pub fn folder_counts(path: &Path) -> (u64, u64) {
         }
     }
     (files, folders)
+}
+
+/// Recursive usage totals for one tree, with the honesty fields a
+/// Properties/usage surface needs: hard-link-aware unique bytes,
+/// skipped (unreadable) entries, and whether caps cut the walk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageReport {
+    pub files: u64,
+    pub folders: u64,
+    pub symlinks: u64,
+    /// Sum of file lengths counting every hard link.
+    pub logical_bytes: u64,
+    /// Sum counting each inode once (Unix; equals logical where
+    /// inode identity is unavailable).
+    pub unique_bytes: u64,
+    /// Entries that could not be stat'ed/read and were skipped.
+    pub skipped: u64,
+    /// True when `max_entries` or cancellation stopped the walk:
+    /// totals are a floor, not the whole tree.
+    pub truncated: bool,
+}
+
+/// Walk `path` (symlinked dirs never descended) collecting
+/// [`UsageReport`], stopping after `max_entries` visited entries
+/// or when `cancel` is set. Unlike [`folder_size`] this reports
+/// what it could not see instead of silently undercounting.
+pub fn usage_report(
+    path: &Path,
+    max_entries: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> UsageReport {
+    use std::sync::atomic::Ordering;
+    let mut report = UsageReport::default();
+    #[cfg(unix)]
+    let mut seen_inodes: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    let mut visited: u64 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        if cancel.load(Ordering::SeqCst) || visited >= max_entries {
+            report.truncated = true;
+            break;
+        }
+        visited += 1;
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(_) => {
+                report.skipped += 1;
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            report.symlinks += 1;
+            report.logical_bytes = report.logical_bytes.saturating_add(meta.len());
+            report.unique_bytes = report.unique_bytes.saturating_add(meta.len());
+            continue;
+        }
+        if meta.is_dir() {
+            // The root itself is not counted as a folder inside
+            // itself; nested folders are.
+            if current != path {
+                report.folders += 1;
+            }
+            match fs::read_dir(&current) {
+                Ok(read) => {
+                    for item in read {
+                        match item {
+                            Ok(item) => stack.push(item.path()),
+                            Err(_) => report.skipped += 1,
+                        }
+                    }
+                }
+                Err(_) => report.skipped += 1,
+            }
+        } else {
+            report.files += 1;
+            report.logical_bytes = report.logical_bytes.saturating_add(meta.len());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if seen_inodes.insert((meta.dev(), meta.ino())) {
+                    report.unique_bytes = report.unique_bytes.saturating_add(meta.len());
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                report.unique_bytes = report.unique_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    report
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -813,6 +917,48 @@ mod tests {
             xdg_user_dir_with(home, "XDG_DOCUMENTS_DIR", None, Some(other.path())),
             None
         );
+    }
+    #[test]
+    fn usage_report_counts_and_caps() {
+        let dir = testutil::TempDir::new("usage");
+        dir.write("a.txt", b"12345");
+        dir.write("sub/b.txt", b"123");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let report = usage_report(dir.path(), u64::MAX, &cancel);
+        assert_eq!(report.files, 2);
+        assert_eq!(report.folders, 1);
+        assert_eq!(report.logical_bytes, 8);
+        assert_eq!(report.unique_bytes, 8);
+        assert!(!report.truncated);
+        // Cap of 1 visited entry truncates honestly.
+        let capped = usage_report(dir.path(), 1, &cancel);
+        assert!(capped.truncated);
+        // Pre-set cancellation truncates with no totals claimed.
+        let cancelled = usage_report(
+            dir.path(),
+            u64::MAX,
+            &std::sync::atomic::AtomicBool::new(true),
+        );
+        assert!(cancelled.truncated);
+        assert_eq!(cancelled.files, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_report_hard_links_unique_bytes() {
+        let dir = testutil::TempDir::new("usagehard");
+        let a = dir.write("a.txt", b"1234567890");
+        fs::hard_link(&a, dir.path().join("b.txt")).unwrap();
+        std::os::unix::fs::symlink(&a, dir.path().join("link.txt")).unwrap();
+        let report = usage_report(
+            dir.path(),
+            u64::MAX,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert_eq!(report.files, 2);
+        assert_eq!(report.symlinks, 1);
+        assert_eq!(report.logical_bytes, 20 + a.to_string_lossy().len() as u64);
+        assert_eq!(report.unique_bytes, 10 + a.to_string_lossy().len() as u64);
     }
 }
 

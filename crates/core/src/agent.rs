@@ -612,6 +612,36 @@ impl Validated {
 /// A policy-bound agent session. One per requesting agent; not `Sync` —
 /// serialize requests through one instance so audit sequence and the
 /// undo stack stay coherent.
+
+/// Path-free health summary for `files.health`-style reporting:
+/// grant counts and caps, quota consumption, audit/undo state.
+/// Never includes root or trash paths (existence/location of
+/// grants is host information, not health information).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentHealth {
+    pub read_only_roots: usize,
+    pub read_write_roots: usize,
+    pub denied_roots: usize,
+    pub allow_trash: bool,
+    pub allow_content_search: bool,
+    pub allow_sensitive_read: bool,
+    pub max_entries: usize,
+    pub max_search_visited: usize,
+    pub max_copy_bytes: u64,
+    pub max_copy_files: u64,
+    pub max_read_bytes: usize,
+    pub requests_done: u64,
+    pub mutations_done: u64,
+    pub quota_max_requests: u64,
+    pub quota_max_mutations: u64,
+    pub quota_expires_at_unix: Option<i64>,
+    pub audit_entries: usize,
+    pub audit_persistent: bool,
+    pub audit_sink_failed: bool,
+    pub undo_depth: usize,
+    pub redo_depth: usize,
+}
+
 pub struct Agent {
     actor: String,
     policy: AgentPolicy,
@@ -900,6 +930,45 @@ impl Agent {
 
     /// Validate a request and describe its effect, without mutating
     /// anything. Audited as a dry run (including denials).
+
+    /// [`AgentHealth`] snapshot; see its docs for what is and is
+    /// not exposed.
+    pub fn health(&self) -> AgentHealth {
+        let count = |want: Access| self.roots.iter().filter(|r| r.access == want).count();
+        AgentHealth {
+            read_only_roots: count(Access::ReadOnly),
+            // Operator/Admin grants also satisfy ReadWrite.
+            read_write_roots: self
+                .roots
+                .iter()
+                .filter(|r| r.access.allows(Access::ReadWrite))
+                .count(),
+            denied_roots: count(Access::Deny),
+            allow_trash: self.policy.allow_trash,
+            allow_content_search: self.policy.allow_content_search,
+            allow_sensitive_read: self.policy.allow_sensitive_read,
+            max_entries: self.policy.max_entries,
+            max_search_visited: self.policy.max_search_visited,
+            max_copy_bytes: self.policy.max_copy_bytes,
+            max_copy_files: self.policy.max_copy_files,
+            max_read_bytes: self.policy.max_read_bytes,
+            requests_done: self.requests_done,
+            mutations_done: self.mutations_done,
+            quota_max_requests: self.policy.quota.max_requests,
+            quota_max_mutations: self.policy.quota.max_mutations,
+            quota_expires_at_unix: self.policy.quota.expires_at_unix,
+            audit_entries: self.audit.len(),
+            audit_persistent: self.audit_sink.is_some(),
+            audit_sink_failed: self.audit_error.is_some(),
+            undo_depth: self.undo_stack.len(),
+            redo_depth: self.redo_stack.len(),
+        }
+    }
+
+    pub fn peek_redo(&self) -> Option<String> {
+        self.redo_stack.last().map(|r| r.describe())
+    }
+
     pub fn plan(&mut self, request: &AgentRequest) -> AgentResult<AgentPlan> {
         self.audit_gate()?;
         if let Err(e) = self.charge_quota(false) {
@@ -3436,5 +3505,36 @@ mod tests {
             path: f.root.clone()
         }
         .is_mutation());
+    }
+
+    #[test]
+    fn health_is_path_free_and_tracks_state() {
+        let f = fixture("agent-health");
+        fs::write(f.root.join("a.txt"), b"hi").unwrap();
+        let mut agent = rw_agent(&f);
+        let health = agent.health();
+        assert_eq!(health.read_write_roots, 1);
+        assert_eq!(health.read_only_roots, 0);
+        assert!(health.allow_trash);
+        assert!(!health.allow_sensitive_read);
+        assert_eq!(health.undo_depth, 0);
+        assert!(!health.audit_persistent);
+        assert!(!health.audit_sink_failed);
+        agent.execute(list(&f.root)).unwrap();
+        agent
+            .execute(AgentRequest::Rename {
+                path: f.root.join("a.txt"),
+                new_name: "b.txt".into(),
+            })
+            .unwrap();
+        let health = agent.health();
+        assert_eq!(health.requests_done, 2);
+        assert_eq!(health.mutations_done, 1);
+        assert_eq!(health.undo_depth, 1);
+        assert_eq!(health.redo_depth, 0);
+        assert!(agent.peek_redo().is_none());
+        agent.execute(AgentRequest::Undo).unwrap();
+        assert_eq!(agent.health().redo_depth, 1);
+        assert!(agent.peek_redo().is_some());
     }
 }

@@ -515,44 +515,122 @@ pub fn move_path(
         None => return Ok(None),
     };
     guard_not_self_or_descendant(src, &resolved, "move")?;
-    if policy == ConflictPolicy::Overwrite && resolved.exists() && resolved != src {
-        remove_any(&resolved)?;
-    }
     if let Some(parent) = resolved.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    match fs::rename(src, &resolved) {
-        Ok(()) => {
-            let totals = measure(&resolved);
-            progress(&OpProgress {
-                current_file: src.to_path_buf(),
-                files_done: totals.files,
-                files_total: totals.files,
-                bytes_done: totals.bytes,
-                bytes_total: totals.bytes,
-            });
-            Ok(Some(resolved))
-        }
-        Err(_) => {
-            // Cross-device or other rename failure: copy then delete.
-            let copied = copy_path(src, &resolved, ConflictPolicy::Overwrite, cancel, progress)?;
-            if copied.is_some() {
-                remove_any(src)?;
+    // Overwrite must never destroy the old destination before the
+    // replacement is known-good: a cancelled or failed cross-device
+    // copy previously left neither old nor new item. Stage the old
+    // item aside under a unique sibling name, land the move, and
+    // only then delete the staged copy; on any failure remove the
+    // partial replacement and put the old item back.
+    let mut staged: Option<PathBuf> = None;
+    if policy == ConflictPolicy::Overwrite
+        && fs::symlink_metadata(&resolved).is_ok()
+        && normalized_absolute(&resolved) != normalized_absolute(src)
+    {
+        let backup = loop {
+            let candidate = partial_path(&resolved);
+            if fs::symlink_metadata(&candidate).is_err() {
+                break candidate;
             }
-            Ok(copied)
+        };
+        fs::rename(&resolved, &backup)?;
+        staged = Some(backup);
+    }
+    let landed = (|| -> OpResult<PathBuf> {
+        match fs::rename(src, &resolved) {
+            Ok(()) => {
+                let totals = measure(&resolved);
+                progress(&OpProgress {
+                    current_file: src.to_path_buf(),
+                    files_done: totals.files,
+                    files_total: totals.files,
+                    bytes_done: totals.bytes,
+                    bytes_total: totals.bytes,
+                });
+                Ok(resolved.clone())
+            }
+            Err(_) => {
+                // Cross-device or other rename failure: copy then
+                // delete. Fail (not Overwrite) so an item that raced
+                // into the destination is never clobbered.
+                let copied = copy_path(src, &resolved, ConflictPolicy::Fail, cancel, progress)?
+                    .ok_or_else(|| OpError::InvalidInput("move copy was skipped".into()))?;
+                remove_any(src)?;
+                Ok(copied)
+            }
+        }
+    })();
+    match landed {
+        Ok(actual) => {
+            if let Some(backup) = staged {
+                // The replacement is in place; deleting the staged
+                // old item is the point of no return. If that
+                // deletion fails the move itself still succeeded,
+                // so name the leftover instead of pretending the
+                // whole move failed (a retry would then be wrong).
+                if let Err(e) = remove_any(&backup) {
+                    return Err(OpError::InvalidInput(format!(
+                        "moved to {}, but the replaced item could not be removed and remains at {}: {e}",
+                        actual.display(),
+                        backup.display()
+                    )));
+                }
+            }
+            Ok(Some(actual))
+        }
+        Err(e) => {
+            if let Some(backup) = staged {
+                // Drop any partial replacement, restore the old item.
+                if fs::symlink_metadata(&resolved).is_ok() {
+                    let _ = remove_any(&resolved);
+                }
+                if let Err(restore) = fs::rename(&backup, &resolved) {
+                    return Err(OpError::InvalidInput(format!(
+                        "{e}; restoring the replaced item also failed ({restore}); it remains at {}",
+                        backup.display()
+                    )));
+                }
+            }
+            Err(e)
         }
     }
 }
 
 /// Permanently delete a file or folder tree.
 pub fn delete_path(path: &Path, cancel: &AtomicBool) -> OpResult<()> {
+    guard_not_root(path, "delete")?;
     if fs::symlink_metadata(path).is_err() {
         return Err(OpError::NotFound(path.to_path_buf()));
     }
     check_cancel(cancel)?;
     remove_any(path)
+}
+
+/// Refuse whole-filesystem targets: a path with no file name and
+/// no parent (`/`, a Windows drive root) is never a legitimate
+/// delete/trash operand, and `remove_dir_all` on it would be
+/// catastrophic if a caller ever passed one through.
+fn guard_not_root(path: &Path, verb: &str) -> OpResult<()> {
+    let has_dotdot = path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    });
+    if path.parent().is_none()
+        || has_dotdot
+        || path.file_name().is_none() && path.parent() == Some(Path::new(""))
+    {
+        return Err(OpError::InvalidInput(format!(
+            "refusing to {verb} a filesystem root: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn remove_any(path: &Path) -> OpResult<()> {
@@ -647,6 +725,7 @@ pub fn move_to_trash(path: &Path) -> OpResult<PathBuf> {
 }
 
 pub fn move_to_trash_in(path: &Path, trash: &Path) -> OpResult<PathBuf> {
+    guard_not_root(path, "trash")?;
     if fs::symlink_metadata(path).is_err() {
         return Err(OpError::NotFound(path.to_path_buf()));
     }
@@ -826,6 +905,9 @@ fn chmod_batch_or_error(requests: &[(PathBuf, u32)]) -> OpResult<()> {
     )))
 }
 
+/// Cap on retained undo actions (see [`UndoStack::push`]).
+pub const MAX_UNDO_ACTIONS: usize = 200;
+
 /// Undo/redo stack for rename, move, and delete-to-trash.
 #[derive(Debug, Default)]
 pub struct UndoStack {
@@ -840,7 +922,26 @@ impl UndoStack {
 
     pub fn push(&mut self, action: UndoAction) {
         self.undo.push(action);
+        // Bounded history: a long session must not retain an
+        // unbounded record list (paths only, but still). Oldest
+        // actions fall off; they simply stop being undoable.
+        if self.undo.len() > MAX_UNDO_ACTIONS {
+            let excess = self.undo.len() - MAX_UNDO_ACTIONS;
+            self.undo.drain(..excess);
+        }
         self.redo.clear();
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn redo_depth(&self) -> usize {
+        self.redo.len()
+    }
+
+    pub fn peek_redo(&self) -> Option<&UndoAction> {
+        self.redo.last()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -1343,5 +1444,97 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err}").contains("ancestor"), "{err}");
+    }
+
+    #[test]
+    fn move_overwrite_replaces_and_leaves_no_staging() {
+        let dir = TempDir::new("moveoverwrite");
+        let src = dir.write("src.txt", b"new");
+        let dest = dir.write("dest.txt", b"old contents here");
+        let moved = move_path(
+            &src,
+            &dest,
+            ConflictPolicy::Overwrite,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(moved, dest);
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert!(!src.exists());
+        // No .crabby-partial staging sibling remains.
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".crabby-partial")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn move_overwrite_cancelled_keeps_old_destination() {
+        // Cancellation is checked before staging, so the old item
+        // must be untouched and the source still present.
+        let dir = TempDir::new("moveovercancel");
+        let src = dir.write("src.txt", b"new");
+        let dest = dir.write("dest.txt", b"old");
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            move_path(&src, &dest, ConflictPolicy::Overwrite, &cancel, &mut |_| {}),
+            Err(OpError::Cancelled)
+        ));
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+    }
+
+    #[test]
+    fn move_overwrite_dir_replaces_tree() {
+        let dir = TempDir::new("moveoverdir");
+        dir.write("src/keep.txt", b"k");
+        dir.write("dest/stale.txt", b"s");
+        let moved = move_path(
+            &dir.path().join("src"),
+            &dir.path().join("dest"),
+            ConflictPolicy::Overwrite,
+            &no_cancel(),
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fs::read(moved.join("keep.txt")).unwrap(), b"k");
+        assert!(!moved.join("stale.txt").exists());
+    }
+
+    #[test]
+    fn delete_and_trash_refuse_root_and_dotdot() {
+        assert!(delete_path(Path::new("/"), &no_cancel()).is_err());
+        assert!(delete_path(Path::new(".."), &no_cancel()).is_err());
+        assert!(delete_path(Path::new("."), &no_cancel()).is_err());
+        let dir = TempDir::new("trashroot");
+        assert!(move_to_trash_in(Path::new("/"), &dir.path().join("trash")).is_err());
+    }
+
+    #[test]
+    fn undo_stack_is_bounded() {
+        let mut stack = UndoStack::new();
+        for n in 0..(MAX_UNDO_ACTIONS + 25) {
+            stack.push(UndoAction::Rename {
+                from: PathBuf::from(format!("a{n}")),
+                to: PathBuf::from(format!("b{n}")),
+            });
+        }
+        assert_eq!(stack.undo_depth(), MAX_UNDO_ACTIONS);
+        assert!(stack
+            .peek_undo()
+            .unwrap()
+            .describe()
+            .contains(&format!("b{}", MAX_UNDO_ACTIONS + 24)));
+        assert_eq!(stack.redo_depth(), 0);
+        assert!(stack.peek_redo().is_none());
     }
 }

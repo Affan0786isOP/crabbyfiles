@@ -29,3 +29,13 @@ paths.
 Honest limits live in the manifest `[limits] honest_limits` and
 owed verification in `docs/TESTING_BACKLOG.md` (Explorer section):
 real-Windows/Mac/LAN proof, real FTP/SMB interop, signing.
+
+Leap-2 depth (chief/explorer-leap2): move-overwrite staging (old
+destination restored on failure/cancel, never destroyed first),
+root/dotdot delete+trash guards, bounded undo history, freedesktop
+trash traversal/crafted-info/symlink hardening, capped in-memory
+search index + bounded content scan, hard-link-aware
+`usage_report`, bounded/cancellable duplicate scan with partial
+pre-hash and stable full hash (dialog reports partial scans),
+path-free `Agent::health`, batch-rename footer/buttons localized.
+No new agent verbs, so the agent catalog and gallery are unchanged.
