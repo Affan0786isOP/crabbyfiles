@@ -954,6 +954,61 @@ pub fn plan_snapshot_delete(
     }
 }
 
+/// Refuse a fresh-image destination whose parent path traverses a
+/// symlink: `qemu-img create`/`convert` follow the link, so the new
+/// disk would land in the link target instead of the directory the
+/// user named (and a dangling-symlink destination would be written
+/// through). Every existing component of the parent path must be a
+/// plain directory. The macOS canonical `/tmp`, `/var`, `/etc` links
+/// to `/private/*` are exempt so temp-dir destinations keep working.
+fn refuse_symlinked_dest_parent(dest: &Path) -> Result<(), String> {
+    let parent = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => {
+            return Err(format!(
+                "destination {} has no parent directory; refusing",
+                dest.display()
+            ))
+        }
+    };
+    let mut current = PathBuf::new();
+    for component in parent.components() {
+        current.push(component.as_os_str());
+        let meta = match std::fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(_) => {
+                return Err(format!(
+                    "destination directory {} does not exist; create it first",
+                    parent.display()
+                ))
+            }
+        };
+        if meta.file_type().is_symlink() {
+            let canonical_exempt =
+                matches!(current.to_str(), Some("/tmp") | Some("/var") | Some("/etc"))
+                    && std::fs::canonicalize(&current)
+                        .map(|target| {
+                            target
+                                == Path::new("/private")
+                                    .join(current.file_name().unwrap_or_default())
+                        })
+                        .unwrap_or(false);
+            if !canonical_exempt {
+                return Err(format!(
+                    "destination directory component {} is a symlink; refusing to write the image through it",
+                    current.display()
+                ));
+            }
+        } else if !meta.is_dir() {
+            return Err(format!(
+                "destination directory component {} is not a directory; refusing",
+                current.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn plan_clone_image(
     image: &VmImage,
     dest: &Path,
@@ -961,12 +1016,15 @@ pub fn plan_clone_image(
     qemu_img: &str,
 ) -> Result<ImagePlan, Vec<String>> {
     require_stopped(state, "clone an image")?;
-    if dest.exists() {
+    // symlink_metadata, not exists(): a dangling-symlink destination
+    // must refuse too, or convert writes through the link.
+    if std::fs::symlink_metadata(dest).is_ok() {
         return Err(vec![format!(
             "destination {} already exists; refusing to overwrite",
             dest.display()
         )]);
     }
+    refuse_symlinked_dest_parent(dest).map_err(|e| vec![e])?;
     Ok(ImagePlan {
         argv: Some(vec![
             qemu_img.into(),
@@ -1100,12 +1158,8 @@ pub fn plan_create_image(
     if dest.to_string_lossy().chars().any(|c| c.is_control()) {
         errors.push("image path contains control characters".into());
     }
-    match dest.parent() {
-        Some(parent) if parent.is_dir() => {}
-        _ => errors.push(format!(
-            "parent directory of {} does not exist; create it first (the plan never makes directories)",
-            dest.display()
-        )),
+    if let Err(e) = refuse_symlinked_dest_parent(dest) {
+        errors.push(e);
     }
     if std::fs::symlink_metadata(dest).is_ok() {
         errors.push(format!(
@@ -1221,12 +1275,7 @@ pub fn image_command_plan(plan: &ImagePlan) -> Result<CommandPlan, ExecError> {
                 "destination {path} now exists; refusing to overwrite it"
             )));
         }
-        match dest.parent() {
-            Some(parent) if parent.is_dir() => Ok(()),
-            _ => Err(ExecError::Unavailable(format!(
-                "destination directory for {path} does not exist"
-            ))),
-        }
+        refuse_symlinked_dest_parent(dest).map_err(ExecError::InvalidPlan)
     };
     match argv.get(1).map(String::as_str) {
         Some("snapshot") => {
@@ -1732,6 +1781,52 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("no internal snapshots")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_dest_symlinked_parent_and_dangling_dest_refused() {
+        let dir = fixture_dir("image-dest-guard");
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        let link = dir.join("linkdir");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        // Create plan under a symlinked parent refuses; nothing
+        // is planned into the link target.
+        let dest = link.join("fresh.qcow2");
+        assert!(plan_create_image(&dest, ImageFormat::Qcow2, 20 << 30, "qemu-img").is_err());
+        assert!(!victim.join("fresh.qcow2").exists());
+        // Clone plan: symlinked parent and dangling-symlink
+        // destination both refuse (exists() followed the link).
+        let reg = registry_with_image(&dir);
+        let image = reg.image("win").unwrap().clone();
+        assert!(plan_clone_image(
+            &image,
+            &link.join("clone.qcow2"),
+            VmState::Stopped,
+            "qemu-img"
+        )
+        .is_err());
+        let dangling = dir.join("dangling.qcow2");
+        std::os::unix::fs::symlink(victim.join("target.qcow2"), &dangling).unwrap();
+        assert!(plan_clone_image(&image, &dangling, VmState::Stopped, "qemu-img").is_err());
+        assert!(!victim.join("target.qcow2").exists());
+        // Execute re-check: a create plan built for a plain parent
+        // refuses after the parent is swapped for a symlink.
+        let plain = dir.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let plan = plan_create_image(
+            &plain.join("x.qcow2"),
+            ImageFormat::Qcow2,
+            20 << 30,
+            "qemu-img",
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&plain).unwrap();
+        std::os::unix::fs::symlink(&victim, &plain).unwrap();
+        let err = execute_image_plan(&plan, ExecMode::Execute).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!victim.join("x.qcow2").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
