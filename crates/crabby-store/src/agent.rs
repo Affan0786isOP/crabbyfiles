@@ -40,7 +40,10 @@ use std::path::Path;
 
 use crate::channels::Channel;
 use crate::deps::{resolve_install, AppRelations, ResolutionPlan};
-use crate::schedule::{AutoUpdatePolicy, DeviceConditions, PendingUpdate, QueuePlan};
+use crate::schedule::{
+    probe_real_host_conditions, AutoUpdatePolicy, DeviceConditions, HostProbe, PendingUpdate,
+    QueuePlan,
+};
 use crate::{
     apply_update_offers, assess_manifest_freshness, build_install_plan, builtin_catalog,
     check_updates, generated_at_epoch, load_signed_manifest_file, merge_remote_catalog,
@@ -696,6 +699,42 @@ impl AgentApi {
         Ok(plan)
     }
 
+    /// Probe real host device conditions (Leap-7): Linux sysfs
+    /// power-supply/net facts for the scheduling planner, with
+    /// unknowable fields named unknown instead of guessed.
+    /// Read-only; audited. Bus registration still owed.
+    pub fn host_conditions(&mut self, now: i64) -> Result<HostProbe, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "host_conditions",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let probe = probe_real_host_conditions();
+        self.log(
+            now,
+            "host_conditions",
+            format!(
+                "on_battery={} charging={} battery_percent={} unknown={}",
+                probe.conditions.on_battery,
+                probe.conditions.charging,
+                probe
+                    .conditions
+                    .battery_percent
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+                probe.unknown.join(",")
+            ),
+            true,
+            "read-only host probe; nothing downloaded or installed",
+        );
+        Ok(probe)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -779,6 +818,13 @@ impl AgentApi {
             mk(
                 "schedule_plan",
                 "When accepted updates should run (policy + conditions; plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "host_conditions",
+                "Probe real host battery/AC/link facts for scheduling (unknowns named, never guessed)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),

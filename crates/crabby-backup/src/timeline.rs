@@ -725,6 +725,182 @@ impl Timeline {
     }
 }
 
+/// Options for [`Timeline::report_lines`] (Leap-7 CLI surface).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimelineReportOptions {
+    /// Show every version of this relative path.
+    pub file: Option<String>,
+    /// Point-in-time / restore-to-time target (epoch seconds).
+    pub at_unix: Option<u64>,
+    /// Quota for the storage forecast, in bytes.
+    pub quota_bytes: Option<u64>,
+    /// Cap on listed deleted/most-changed rows (clamped).
+    pub limit: usize,
+}
+
+impl Timeline {
+    /// Human-readable timeline report (Leap-7): snapshot span,
+    /// chain health, per-snapshot growth, most-changed paths,
+    /// deleted-file recovery candidates, and — when asked — one
+    /// file's version history, the point-in-time state with a
+    /// restore-to-time plan against the latest snapshot, and a
+    /// quota forecast. Pure formatting over the queries above;
+    /// lists are bounded by `options.limit` with exact totals,
+    /// and nothing is read or written.
+    pub fn report_lines(&self, options: &TimelineReportOptions) -> Vec<String> {
+        let limit = options.limit.clamp(1, MAX_TIMELINE_RESULTS);
+        let mut lines = vec![format!(
+            "timeline: job {} - {} snapshot(s), {} .. {} (epoch seconds)",
+            self.job_id,
+            self.snapshots.len(),
+            self.oldest().created_unix,
+            self.latest().created_unix
+        )];
+        let health = self.chain_health();
+        if health.is_healthy() {
+            lines.push("chain: healthy (parents linked, digests match)".into());
+        } else {
+            lines.push(format!(
+                "chain: {} missing parent(s), {} parent-newer, {} unlinked, {} digest mismatch(es)",
+                health.missing_parents.len(),
+                health.parent_newer_than_child.len(),
+                health.unlinked.len(),
+                health.digest_mismatches.len()
+            ));
+            for (label, ids) in [
+                ("missing-parent", &health.missing_parents),
+                ("parent-newer", &health.parent_newer_than_child),
+                ("unlinked", &health.unlinked),
+                ("digest-mismatch", &health.digest_mismatches),
+            ] {
+                for id in ids.iter().take(limit) {
+                    lines.push(format!("chain: {label} {id}"));
+                }
+            }
+        }
+        for g in self.growth() {
+            lines.push(format!(
+                "snapshot: {} at {} - {} file(s), {} logical byte(s), +{} new store byte(s), {} cumulative",
+                g.snapshot_id, g.created_unix, g.file_count, g.logical_bytes,
+                g.new_store_bytes, g.cumulative_store_bytes
+            ));
+        }
+        if self.snapshots.len() > 1 {
+            if let Ok(c) = self.churn(
+                &self.oldest().snapshot_id,
+                &self.latest().snapshot_id,
+                limit,
+            ) {
+                lines.push(format!(
+                    "churn: {} -> {}: {} added, {} removed, {} changed, {} unchanged",
+                    c.from_snapshot_id,
+                    c.to_snapshot_id,
+                    c.added,
+                    c.removed,
+                    c.changed,
+                    c.unchanged
+                ));
+            }
+        }
+        let changed = self.most_changed_paths(2, limit);
+        for (path, versions) in &changed {
+            lines.push(format!("most-changed: {path} ({versions} version(s))"));
+        }
+        let deleted = self.deleted_files(options.at_unix, limit);
+        let deleted_total = self
+            .deleted_files(options.at_unix, MAX_TIMELINE_RESULTS)
+            .len();
+        lines.push(format!(
+            "deleted: {deleted_total} recoverable path(s) absent from the reference snapshot"
+        ));
+        for d in &deleted {
+            lines.push(format!(
+                "deleted: {} - last version {} byte(s) in {} at {}{}",
+                d.rel_path,
+                d.last_version.size,
+                d.last_version.last_snapshot_id,
+                d.last_version.last_seen_unix,
+                d.deletion_observed_unix
+                    .map(|t| format!(", deletion observed at {t}"))
+                    .unwrap_or_default()
+            ));
+        }
+        if deleted_total > deleted.len() {
+            lines.push(format!(
+                "deleted: ... {} more (raise --timeline-limit)",
+                deleted_total - deleted.len()
+            ));
+        }
+        if let Some(file) = &options.file {
+            let history = self.file_history(file);
+            if history.is_empty() {
+                lines.push(format!("history: {file} never appears in this timeline"));
+            }
+            for v in &history {
+                lines.push(format!(
+                    "history: {} {} byte(s) sha256={} in {} snapshot(s), {} .. {}{}",
+                    v.rel_path,
+                    v.size,
+                    v.sha256_hex,
+                    v.snapshot_count,
+                    v.first_seen_unix,
+                    v.last_seen_unix,
+                    if v.present_in_latest {
+                        " (present in latest)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+        if let Some(at) = options.at_unix {
+            match self.point_in_time(at) {
+                None => lines.push(format!(
+                    "point-in-time: no snapshot at or before {at} (oldest {})",
+                    self.oldest().created_unix
+                )),
+                Some((m, files)) => {
+                    lines.push(format!(
+                        "point-in-time: {} at {} - {} file(s)",
+                        m.snapshot_id,
+                        m.created_unix,
+                        files.len()
+                    ));
+                    // Plan against the latest snapshot's listing:
+                    // what a strict restore-to-time would change
+                    // relative to the newest backed-up state.
+                    let current: BTreeMap<String, String> = self
+                        .latest()
+                        .files
+                        .iter()
+                        .map(|f| (f.rel_path.clone(), f.sha256_hex.clone()))
+                        .collect();
+                    if let Ok(plan) = self.plan_restore_to_time(at, &current) {
+                        lines.push(format!(
+                            "restore-to-time plan (vs latest): {} copy ({} byte(s)), {} delete, {} unchanged - plan only, nothing restored",
+                            plan.copy_count, plan.copy_bytes, plan.delete_count, plan.unchanged_count
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(quota) = options.quota_bytes {
+            let f = self.forecast_quota(quota);
+            lines.push(match f.days_until_quota {
+                Some(days) => format!(
+                    "quota: {} of {} byte(s) used, growing {:.1} byte(s)/day over {} sample(s); quota in {days:.1} day(s)",
+                    f.current_store_bytes, f.quota_bytes, f.bytes_per_day, f.samples
+                ),
+                None => format!(
+                    "quota: {} of {} byte(s) used; no growth rate to forecast from ({} sample(s))",
+                    f.current_store_bytes, f.quota_bytes, f.samples
+                ),
+            });
+        }
+        lines
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,5 +1090,68 @@ mod tests {
         child.parent_manifest_sha256 = Some("0".repeat(64));
         let t3 = Timeline::new(vec![parent, child]).unwrap();
         assert_eq!(t3.chain_health().digest_mismatches, vec!["c".to_string()]);
+    }
+
+    #[test]
+    fn leap7_report_lines_cover_queries_and_bounds() {
+        let t = sample();
+        let lines = t.report_lines(&TimelineReportOptions {
+            file: Some("a.txt".into()),
+            at_unix: Some(250),
+            quota_bytes: Some(10_000),
+            limit: 1,
+        });
+        let text = lines.join("\n");
+        assert!(
+            text.contains("timeline: job job - 3 snapshot(s), 100 .. 300"),
+            "{text}"
+        );
+        assert!(text.contains("chain: healthy"), "{text}");
+        assert!(text.contains("snapshot: s3 at 300"), "{text}");
+        assert!(
+            text.contains("churn: s1 -> s3: 1 added, 1 removed, 0 changed, 1 unchanged"),
+            "{text}"
+        );
+        assert!(
+            text.contains("most-changed: a.txt (3 version(s))"),
+            "{text}"
+        );
+        // Reference snapshot is s2 (at=250): nothing deleted yet.
+        assert!(text.contains("deleted: 0 recoverable"), "{text}");
+        assert_eq!(text.matches("history: a.txt").count(), 3, "{text}");
+        assert!(
+            text.contains("point-in-time: s2 at 200 - 2 file(s)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("restore-to-time plan (vs latest): 2 copy"),
+            "{text}"
+        );
+        assert!(text.contains("quota: 72 of 10000 byte(s) used"), "{text}");
+        // Unknown file / pre-history time are honest lines, and
+        // the deleted list is bounded with an exact total.
+        let lines = t.report_lines(&TimelineReportOptions {
+            file: Some("nope.txt".into()),
+            at_unix: Some(50),
+            quota_bytes: None,
+            limit: 0,
+        });
+        let text = lines.join("\n");
+        assert!(text.contains("history: nope.txt never appears"), "{text}");
+        assert!(
+            text.contains("point-in-time: no snapshot at or before 50"),
+            "{text}"
+        );
+        // Reference time predates every snapshot: no deleted rows.
+        assert!(text.contains("deleted: 0 recoverable"), "{text}");
+        // Without --timeline-at the deleted list is vs latest.
+        let text = t
+            .report_lines(&TimelineReportOptions {
+                limit: 1,
+                ..Default::default()
+            })
+            .join("\n");
+        assert!(text.contains("deleted: 1 recoverable"), "{text}");
+        assert!(text.contains("deleted: b.txt"), "{text}");
     }
 }

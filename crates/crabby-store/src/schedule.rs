@@ -25,6 +25,7 @@
 //! bounded round-trip format to store next to the store state.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use crate::Version;
 
@@ -614,6 +615,169 @@ fn parse_flag(key: &str, value: &str) -> Result<bool, String> {
     }
 }
 
+/// Result of probing real host facts (Leap-7): the conditions
+/// plus an honest account of what was actually observed.
+/// Fields the probe cannot know stay at their defaults and are
+/// named in `unknown` — never guessed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostProbe {
+    pub conditions: DeviceConditions,
+    /// Human lines naming each observed fact and its source.
+    pub observed: Vec<String>,
+    /// Condition fields no source answered for.
+    pub unknown: Vec<&'static str>,
+}
+
+impl HostProbe {
+    pub fn lines(&self) -> Vec<String> {
+        let c = &self.conditions;
+        let mut lines = vec![format!(
+            "host conditions: on_battery={} charging={} battery_percent={} metered={} user_active={} free_disk_bytes={}",
+            c.on_battery,
+            c.charging,
+            c.battery_percent.map(|b| b.to_string()).unwrap_or_else(|| "unknown".into()),
+            c.metered_connection,
+            c.user_active,
+            c.free_disk_bytes.map(|b| b.to_string()).unwrap_or_else(|| "unknown".into()),
+        )];
+        for o in &self.observed {
+            lines.push(format!("observed: {o}"));
+        }
+        if !self.unknown.is_empty() {
+            lines.push(format!(
+                "unknown (defaults used, host may override): {}",
+                self.unknown.join(", ")
+            ));
+        }
+        lines
+    }
+}
+
+/// Probe device conditions from a Linux sysfs tree rooted at
+/// `sys_root` (normally `/sys`; tests pass a fixture tree):
+/// `class/power_supply/*/{type,status,capacity,online}` for
+/// battery/AC state and `class/net/*/operstate` for link state.
+/// Bounded (at most 64 supplies / 64 interfaces, small files
+/// only), read-only, no network. Metered-ness, user activity
+/// and free disk have no sysfs source and are reported
+/// unknown. On a tree without power supplies (desktop VM,
+/// container) battery fields are unknown, not invented; AC
+/// online with no battery reads as not-on-battery.
+pub fn probe_host_conditions(sys_root: &Path) -> HostProbe {
+    fn read_small(path: &Path) -> Option<String> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > 4096 {
+            return None;
+        }
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|t| t.trim().to_string())
+    }
+    let mut conditions = DeviceConditions::default();
+    let mut observed = Vec::new();
+    let mut saw_battery = false;
+    let mut saw_ac_online = false;
+    let mut saw_ac = false;
+    if let Ok(entries) = std::fs::read_dir(sys_root.join("class/power_supply")) {
+        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs.into_iter().take(64) {
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let kind = read_small(&dir.join("type")).unwrap_or_default();
+            match kind.as_str() {
+                "Battery" => {
+                    saw_battery = true;
+                    let status = read_small(&dir.join("status")).unwrap_or_default();
+                    if let Some(cap) = read_small(&dir.join("capacity"))
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .filter(|c| *c <= 100)
+                    {
+                        // Lowest battery governs deferral.
+                        conditions.battery_percent =
+                            Some(conditions.battery_percent.map_or(cap, |b: u8| b.min(cap)));
+                    }
+                    match status.as_str() {
+                        "Charging" => {
+                            conditions.charging = true;
+                            conditions.on_battery = false;
+                        }
+                        "Discharging" => conditions.on_battery = true,
+                        "Full" | "Not charging" => conditions.on_battery = false,
+                        _ => {}
+                    }
+                    observed.push(format!(
+                        "power_supply/{name}: battery status={status:?} capacity={}",
+                        conditions
+                            .battery_percent
+                            .map(|b| b.to_string())
+                            .unwrap_or_else(|| "unknown".into())
+                    ));
+                }
+                "Mains" | "USB" | "USB_C" | "Wireless" => {
+                    saw_ac = true;
+                    if read_small(&dir.join("online")).as_deref() == Some("1") {
+                        saw_ac_online = true;
+                        conditions.on_battery = false;
+                    }
+                    observed.push(format!(
+                        "power_supply/{name}: {kind} online={}",
+                        read_small(&dir.join("online")).unwrap_or_else(|| "unknown".into())
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    if saw_ac_online {
+        conditions.on_battery = false;
+    }
+    let mut links_up = 0usize;
+    if let Ok(entries) = std::fs::read_dir(sys_root.join("class/net")) {
+        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs.into_iter().take(64) {
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name == "lo" {
+                continue;
+            }
+            if read_small(&dir.join("operstate")).as_deref() == Some("up") {
+                links_up += 1;
+                observed.push(format!("net/{name}: operstate=up"));
+            }
+        }
+    }
+    if links_up == 0 {
+        observed.push("net: no non-loopback interface up (metered state still unknown)".into());
+    }
+    let mut unknown = vec!["metered_connection", "user_active", "free_disk_bytes"];
+    if !saw_battery {
+        unknown.push("battery_percent");
+        if !saw_ac {
+            unknown.push("on_battery");
+            unknown.push("charging");
+        }
+    } else if conditions.battery_percent.is_none() {
+        unknown.push("battery_percent");
+    }
+    HostProbe {
+        conditions,
+        observed,
+        unknown,
+    }
+}
+
+/// Probe the real host (`/sys` on Linux; elsewhere the tree is
+/// absent and every field reports unknown rather than guessed).
+pub fn probe_real_host_conditions() -> HostProbe {
+    probe_host_conditions(Path::new("/sys"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,5 +977,44 @@ mod tests {
         assert!(
             AutoUpdatePolicy::from_text("crabby-store-schedule 1\nwindow: 0000000 0 60\n").is_err()
         );
+    }
+
+    #[test]
+    fn leap7_host_probe_reads_sysfs_fixture_honestly() {
+        let root = std::env::temp_dir().join(format!("crabby-store-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bat = root.join("class/power_supply/BAT0");
+        let ac = root.join("class/power_supply/AC");
+        let net = root.join("class/net/wlan0");
+        for d in [&bat, &ac, &net] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(bat.join("type"), "Battery\n").unwrap();
+        std::fs::write(bat.join("status"), "Discharging\n").unwrap();
+        std::fs::write(bat.join("capacity"), "23\n").unwrap();
+        std::fs::write(ac.join("type"), "Mains\n").unwrap();
+        std::fs::write(ac.join("online"), "0\n").unwrap();
+        std::fs::write(net.join("operstate"), "up\n").unwrap();
+        let probe = probe_host_conditions(&root);
+        assert!(probe.conditions.on_battery);
+        assert!(!probe.conditions.charging);
+        assert_eq!(probe.conditions.battery_percent, Some(23));
+        assert!(probe.unknown.contains(&"metered_connection"));
+        assert!(!probe.unknown.contains(&"battery_percent"));
+        assert!(probe
+            .lines()
+            .iter()
+            .any(|l| l.contains("battery_percent=23")));
+        // Charging on AC flips both flags.
+        std::fs::write(bat.join("status"), "Charging\n").unwrap();
+        std::fs::write(ac.join("online"), "1\n").unwrap();
+        let probe = probe_host_conditions(&root);
+        assert!(probe.conditions.charging && !probe.conditions.on_battery);
+        let _ = std::fs::remove_dir_all(&root);
+        // Absent tree: everything unknown, nothing invented.
+        let probe = probe_host_conditions(Path::new("/nonexistent-crabby-sys"));
+        assert_eq!(probe.conditions, DeviceConditions::default());
+        assert!(probe.unknown.contains(&"on_battery"));
+        assert!(probe.unknown.contains(&"battery_percent"));
     }
 }

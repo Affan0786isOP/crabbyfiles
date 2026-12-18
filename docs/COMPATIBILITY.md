@@ -10,9 +10,12 @@ profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 tools | run <program> [--execute] | vm-run [name] [--execute] |
 gaming import <settings.txt> [--program <exe>] |
- guest-agent check <capture.bin> | qmp plan <command> [tag]
-  [vmstate] | qmp check <transcript.txt> |
-qmp exec <socket> <command> [tag] [vmstate] [--execute]`.
+ guest-agent check <capture.bin> | guest-agent serve <socket> |
+  guest-agent channel-plan | qmp plan <command> [tag] [vmstate] |
+  qmp check <transcript.txt> |
+  qmp exec <socket> <command> [tag] [vmstate] [--execute] |
+  learn show|consent|record-failure|record-success|recommend|
+  forget|exclude|include|prune <store>`.
 `run`/`vm-run` are dry-run by default; only `--execute` spawns.
 
 ## What is real
@@ -48,6 +51,13 @@ qmp exec <socket> <command> [tag] [vmstate] [--execute]`.
   avoided while an alternative exists. Kernel anti-cheat history
   produces a seamless-VM/native-Windows suggestion, because
   Proton/Wine cannot load a Windows kernel driver by design.
+  The store is reachable from the CLI (`learn ... <store.txt>`):
+  recording is opt-in (`learn consent <store> on`; a missing
+  store records nothing and `record-*` exits 1 saying so),
+  per-program exclusion, forget/prune erasure, and `recommend`
+  ranking detected runtimes from the recorded history. Saves are
+  atomic (temp file + rename), owner-only (0600), refuse a
+  symlinked target, and reads are capped at 1 MiB.
 - **Seamless VM subset**: spec validation against host caps
   (KVM, RAM, CPUs, QEMU presence), a QEMU dry-run argv (q35,
   KVM or honest TCG downgrade with warning, QXL + SPICE display,
@@ -258,7 +268,9 @@ qmp exec <socket> <command> [tag] [vmstate] [--execute]`.
   `system_powerdown` is an ACPI request the guest may ignore,
   and `quit` is a hard stop.
 - Failure learning is counts, not a model, and only as good as
-  the recorded history. Signatures are stored locally only.
+  the recorded history. Signatures are stored locally only, in a
+  caller-supplied store file; nothing records until consent is
+  switched on, and the shell UI does not call the `learn` CLI yet.
 - Settings gaming profiles are importable (`gaming.rs`): the
   compat-relevant lines of the GamingSettings text form
   (`compat=`/`game=`/`default_compat_profile_id=`) are parsed and
