@@ -21,7 +21,6 @@ use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
 use crabby_compat::vm::VmState;
 use crabby_compat::vm::{build_vm_plan, detect_qemu, GuestOs, HostCaps, SeamlessVmSpec};
-use crabby_compat::vm::{build_vm_plan, detect_qemu, HostCaps, SeamlessVmSpec};
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, parse_qemu_snapshot_list, plan_clone_image,
     plan_resize_image, plan_snapshot_create, plan_snapshot_delete, plan_snapshot_revert,
