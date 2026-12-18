@@ -2447,6 +2447,31 @@ impl SemanticApp for NotesApp {
                         ("pinned", "boolean", true),
                     ],
                 ),
+                verb("list_tags", false, &[]),
+                verb("library_stats", false, &[]),
+                verb("list_templates", false, &[]),
+                verb(
+                    "rename_tag",
+                    true,
+                    &[("old", "string", true), ("new", "string", true)],
+                ),
+                destructive("delete_tag", &[("tag", "string", true)]),
+                destructive("delete_notebook", &[("id", "integer", true)]),
+                verb(
+                    "move_note",
+                    true,
+                    &[("id", "integer", true), ("notebook_id", "integer", false)],
+                ),
+                verb("duplicate_note", true, &[("id", "integer", true)]),
+                verb(
+                    "create_from_template",
+                    true,
+                    &[
+                        ("template", "string", true),
+                        ("notebook_id", "integer", false),
+                        ("date", "string", false),
+                    ],
+                ),
                 destructive("purge_note", &[("id", "integer", true)]),
                 verb(
                     "export_notes",
@@ -2816,6 +2841,7 @@ impl SemanticApp for NotesApp {
                             ),
                             ("pinned", Json::Bool(r.pinned)),
                             ("word_count", Json::Num(r.word_count as f64)),
+                            ("attachment_count", Json::Num(r.attachment_count as f64)),
                         ])
                     })
                     .collect();
@@ -2846,6 +2872,22 @@ impl SemanticApp for NotesApp {
                             r.label.as_deref().map(Json::s).unwrap_or(Json::Null),
                         ),
                         ("pinned", Json::Bool(r.pinned)),
+                        (
+                            "attachments",
+                            Json::Arr(
+                                r.attachments
+                                    .iter()
+                                    .map(|a| {
+                                        Json::obj(vec![
+                                            ("id", Json::Num(a.id as f64)),
+                                            ("file_name", Json::s(&a.file_name)),
+                                            ("mime", Json::s(&a.mime)),
+                                            ("size_bytes", Json::Num(a.size_bytes as f64)),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
                     ]),
                 )]))
             }
@@ -2858,6 +2900,7 @@ impl SemanticApp for NotesApp {
                     "diff",
                     Json::obj(vec![
                         ("title_changed", Json::Bool(d.title_changed)),
+                        ("attachments_changed", Json::Bool(d.attachments_changed)),
                         ("added", strs_json(&d.added)),
                         ("removed", strs_json(&d.removed)),
                         ("unchanged", Json::Num(d.unchanged as f64)),
@@ -2942,6 +2985,190 @@ impl SemanticApp for NotesApp {
                         ("id", Json::Num(id as f64)),
                         ("revision_id", Json::Num(revision_id as f64)),
                         ("value", Json::Bool(previous)),
+                    ]),
+                )
+            }
+            "list_tags" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_tags()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|(tag, count)| {
+                        Json::obj(vec![
+                            ("tag", Json::s(tag)),
+                            ("count", Json::Num(*count as f64)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("tags", Json::Arr(items))]))
+            }
+            "library_stats" => {
+                let (stats, broken, orphans) = self.api.library_stats().map_err(classify)?;
+                let num = |n: usize| Json::Num(n as f64);
+                ok_read(Json::obj(vec![
+                    ("live", num(stats.live)),
+                    ("pinned", num(stats.pinned)),
+                    ("archived", num(stats.archived)),
+                    ("trashed", num(stats.trashed)),
+                    ("unfiled", num(stats.unfiled)),
+                    ("notebooks", num(stats.notebooks)),
+                    ("tags", num(stats.tags)),
+                    ("words", num(stats.words)),
+                    ("checklist_done", num(stats.checklist_done)),
+                    ("checklist_total", num(stats.checklist_total)),
+                    ("attachments", num(stats.attachments)),
+                    ("attachment_bytes", Json::Num(stats.attachment_bytes as f64)),
+                    ("revisions", num(stats.revisions)),
+                    ("broken_links", num(broken)),
+                    ("orphan_notes", num(orphans)),
+                ]))
+            }
+            "list_templates" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_templates()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|t| {
+                        Json::obj(vec![
+                            ("id", Json::s(t.id())),
+                            ("label", Json::s(t.label())),
+                            ("tag", Json::s(t.tag())),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("templates", Json::Arr(items))]))
+            }
+            "rename_tag" => {
+                let old = arg_str(args, "old")?.to_string();
+                let new = arg_str(args, "new")?.to_string();
+                let report = self
+                    .api
+                    .rename_tag(&old, &new, confirmed, now)
+                    .map_err(classify)?;
+                let result = Json::obj(vec![
+                    ("notes_changed", Json::Num(report.notes_changed as f64)),
+                    ("merged", Json::Num(report.merged as f64)),
+                ]);
+                if report.merged == 0 {
+                    ok_undoable(
+                        result,
+                        format!("Rename tag {new:?} back to {old:?}"),
+                        Json::obj(vec![
+                            ("op", Json::s("rename_tag")),
+                            ("old", Json::s(new)),
+                            ("new", Json::s(old)),
+                        ]),
+                    )
+                } else {
+                    ok_mutated(result, "rename merged onto an existing tag; no exact undo")
+                }
+            }
+            "delete_tag" => {
+                let tag = arg_str(args, "tag")?.to_string();
+                // Snapshot affected ids for an exact undo,
+                // bounded so the token cannot grow without limit.
+                let affected = self.api.store.notes_with_tag(&tag);
+                let report = self
+                    .api
+                    .delete_tag(&tag, confirmed, now)
+                    .map_err(classify)?;
+                let result = Json::obj(vec![(
+                    "notes_changed",
+                    Json::Num(report.notes_changed as f64),
+                )]);
+                if affected.len() <= 1000 {
+                    ok_undoable(
+                        result,
+                        format!("Restore tag {tag:?} on {} notes", affected.len()),
+                        Json::obj(vec![
+                            ("op", Json::s("restore_tag")),
+                            ("tag", Json::s(tag)),
+                            (
+                                "ids",
+                                Json::Arr(
+                                    affected.iter().map(|id| Json::Num(*id as f64)).collect(),
+                                ),
+                            ),
+                        ]),
+                    )
+                } else {
+                    ok_mutated(
+                        result,
+                        "too many notes for an undo token; re-add the tag manually",
+                    )
+                }
+            }
+            "delete_notebook" => {
+                let id = arg_u64(args, "id")?;
+                let unfiled = self
+                    .api
+                    .delete_notebook(id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        ("notes_unfiled", Json::Num(unfiled as f64)),
+                    ]),
+                    "notes were unfiled, not deleted; recreate the notebook to undo",
+                )
+            }
+            "move_note" => {
+                let id = arg_u64(args, "id")?;
+                let previous = self.api.store.note(id).map(|n| n.notebook_id);
+                // Absent notebook_id means Unfiled.
+                self.api
+                    .move_note(id, opt_u64(args, "notebook_id"), confirmed, now)
+                    .map_err(classify)?;
+                match previous {
+                    Some(prev) => ok_undoable(
+                        Json::obj(vec![("id", Json::Num(id as f64))]),
+                        format!("Move note {id} back"),
+                        Json::obj(vec![
+                            ("op", Json::s("move_note")),
+                            ("id", Json::Num(id as f64)),
+                            (
+                                "notebook_id",
+                                prev.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null),
+                            ),
+                        ]),
+                    ),
+                    None => ok_mutated(Json::obj(vec![]), "note was not found to snapshot"),
+                }
+            }
+            "duplicate_note" => {
+                let id = arg_u64(args, "id")?;
+                let new_id = self
+                    .api
+                    .duplicate_note(id, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("id", Json::Num(new_id as f64))]),
+                    format!("Trash duplicate note {new_id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("trash_note")),
+                        ("id", Json::Num(new_id as f64)),
+                    ]),
+                )
+            }
+            "create_from_template" => {
+                let id = self
+                    .api
+                    .create_from_template(
+                        arg_str(args, "template")?,
+                        opt_u64(args, "notebook_id"),
+                        opt_str(args, "date").unwrap_or(""),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("id", Json::Num(id as f64))]),
+                    format!("Trash template note {id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("trash_note")),
+                        ("id", Json::Num(id as f64)),
                     ]),
                 )
             }
@@ -3082,6 +3309,41 @@ impl SemanticApp for NotesApp {
                     .unwrap_or(0);
                 self.api
                     .set_revision_pinned(id, revision_id, value, true, now)
+                    .map_err(classify)?;
+            }
+            Some("rename_tag") => {
+                let old = token
+                    .payload
+                    .get("old")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let new = token
+                    .payload
+                    .get("new")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                self.api.rename_tag(old, new, true, now).map_err(classify)?;
+            }
+            Some("restore_tag") => {
+                let tag = token
+                    .payload
+                    .get("tag")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                if let Some(Json::Arr(ids)) = token.payload.get("ids") {
+                    for item in ids {
+                        if let Some(note_id) = item.as_u64() {
+                            // Best effort per note: a note deleted
+                            // since is skipped, the rest restore.
+                            let _ = self.api.add_tag(note_id, tag, true, now);
+                        }
+                    }
+                }
+            }
+            Some("move_note") => {
+                let notebook_id = token.payload.get("notebook_id").and_then(Json::as_u64);
+                self.api
+                    .move_note(id, notebook_id, true, now)
                     .map_err(classify)?;
             }
             Some("delete_notebook") => {
@@ -5357,4 +5619,120 @@ pub fn register_p1(registry: &mut crate::bus::Registry, opts: &P1Options) {
         opts.store_pinned_key,
         &opts.store_channel,
     )));
+}
+
+#[cfg(test)]
+mod notes_leap2_bus_tests {
+    use super::*;
+
+    fn notes_app() -> NotesApp {
+        let mut store = crabby_notes::Store::new();
+        let nb = store.create_notebook("Work", 1);
+        let a = store.create_note("Plan", "body words", Some(nb), 100);
+        store.add_tag(a, "wip", 100);
+        NotesApp::new(store, false)
+    }
+
+    #[test]
+    fn notes_organize_verbs_described_called_and_undone() {
+        let mut app = notes_app();
+        let ids: Vec<String> = app.descriptors().into_iter().map(|d| d.id).collect();
+        for verb in [
+            "list_tags",
+            "library_stats",
+            "list_templates",
+            "rename_tag",
+            "delete_tag",
+            "delete_notebook",
+            "move_note",
+            "duplicate_note",
+            "create_from_template",
+        ] {
+            assert!(
+                ids.contains(&format!("notes.{verb}")),
+                "descriptor notes.{verb}"
+            );
+        }
+        let now = 1_000;
+        let stats = app
+            .call("library_stats", &Json::obj(vec![]), false, now)
+            .unwrap();
+        assert_eq!(stats.result.get("live").and_then(Json::as_u64), Some(1));
+        assert_eq!(
+            stats.result.get("words").and_then(Json::as_u64),
+            Some(0),
+            "no body grant: word total withheld"
+        );
+        let tags = app
+            .call("list_tags", &Json::obj(vec![]), false, now)
+            .unwrap();
+        assert!(tags.result.to_string_compact().contains("wip"));
+        // Template + undo (trash).
+        let created = app
+            .call(
+                "create_from_template",
+                &Json::obj(vec![
+                    ("template", Json::s("meeting")),
+                    ("date", Json::s("2026-12-17")),
+                ]),
+                true,
+                now,
+            )
+            .unwrap();
+        let created_id = created.result.get("id").and_then(Json::as_u64).unwrap();
+        app.undo(&created.undo.unwrap(), now).unwrap();
+        assert!(app.api.store.note(created_id).unwrap().trashed);
+        // Rename tag + undo.
+        let renamed = app
+            .call(
+                "rename_tag",
+                &Json::obj(vec![("old", Json::s("wip")), ("new", Json::s("done"))]),
+                true,
+                now,
+            )
+            .unwrap();
+        assert!(app.api.store.notes_with_tag("done").len() == 1);
+        app.undo(&renamed.undo.unwrap(), now).unwrap();
+        assert!(app.api.store.notes_with_tag("wip").len() == 1);
+        // Delete tag + undo restores it.
+        let deleted = app
+            .call(
+                "delete_tag",
+                &Json::obj(vec![("tag", Json::s("wip"))]),
+                true,
+                now,
+            )
+            .unwrap();
+        assert!(app.api.store.notes_with_tag("wip").is_empty());
+        app.undo(&deleted.undo.unwrap(), now).unwrap();
+        assert!(app.api.store.notes_with_tag("wip").len() == 1);
+        // Move to Unfiled + undo returns to the notebook.
+        let note_id = app.api.store.notes_with_tag("wip")[0];
+        let moved = app
+            .call(
+                "move_note",
+                &Json::obj(vec![("id", Json::Num(note_id as f64))]),
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(app.api.store.note(note_id).unwrap().notebook_id, None);
+        app.undo(&moved.undo.unwrap(), now).unwrap();
+        assert!(app.api.store.note(note_id).unwrap().notebook_id.is_some());
+        // Delete notebook unfiles its notes.
+        let nb = app.api.store.note(note_id).unwrap().notebook_id.unwrap();
+        let out = app
+            .call(
+                "delete_notebook",
+                &Json::obj(vec![("id", Json::Num(nb as f64))]),
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            out.result.get("notes_unfiled").and_then(Json::as_u64),
+            Some(1)
+        );
+        assert!(app.api.store.note(note_id).is_some());
+    }
 }
