@@ -57,7 +57,7 @@ use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
     export_all_markdown_with_attachments, export_note_markdown_to_new_file,
     export_notebook_markdown_with_attachments, import_markdown_dir_with_attachments, link_summary,
-    load_store, load_sync_state, now_unix, orphan_notes, outgoing_links, parse_markdown,
+    load_or_create_store, load_sync_state, now_unix, orphan_notes, outgoing_links, parse_markdown,
     related_notes, relative_date, rename_note, restore_revision_rewriting_links,
     rewrite_inbound_links, save_store, save_sync_state, slugify, sync_with_folder, tr_chrome,
     ChromeKey, EditorBuffer, Id, Locale, NoteTemplate, ReminderState, Resolution, SearchIndex,
@@ -5370,21 +5370,19 @@ fn main() {
     };
     let (store, demo) = match &store_path {
         None => (demo_store(now_unix()), true),
-        Some(path) if path.exists() => match load_store(path) {
-            Ok(s) => (s, false),
+        // No-clobber open: an existing-but-corrupt/unreadable
+        // store (or dangling symlink) is refused and left
+        // untouched, never replaced with a fresh empty store.
+        Some(path) => match load_or_create_store(path) {
+            Ok((s, _created)) => (s, false),
             Err(e) => {
-                eprintln!("crabby-notes: cannot load {}: {e}", path.display());
+                eprintln!(
+                    "crabby-notes: cannot open {}: {e} (existing file left untouched)",
+                    path.display()
+                );
                 std::process::exit(1);
             }
         },
-        Some(path) => {
-            let s = Store::new();
-            if let Err(e) = save_store(&s, path) {
-                eprintln!("crabby-notes: cannot create {}: {e}", path.display());
-                std::process::exit(1);
-            }
-            (s, false)
-        }
     };
 
     let mut store = store;

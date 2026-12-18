@@ -46,7 +46,7 @@ const MANIFEST_HEADER: &str = "crabby-notes-sync-manifest\tv1";
 // vaults). A remote manifest or note past a cap is a named
 // error / skipped action, never a partial silent apply.
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
-const MAX_MANIFEST_RECORDS: usize = 200_000;
+pub(crate) const MAX_MANIFEST_RECORDS: usize = 200_000;
 const MAX_CLOCK_ENTRIES: usize = 1_024;
 const MAX_ATTACHMENT_HASHES: usize = 1_000;
 const MAX_SYNC_ID_BYTES: usize = 256;
@@ -551,7 +551,20 @@ pub fn conflict_copy_name(title: &str, device_id: &str, date: &str) -> String {
     } else {
         title.trim()
     };
-    format!("{base} (conflict from {device_id} {date})")
+    let suffix = format!(" (conflict from {device_id} {date})");
+    // The copy's title must fit the store's short-field cap or
+    // the whole post-sync save is refused; a max-length remote
+    // title plus the suffix would overflow it. Truncate the
+    // base (char-boundary safe), always keeping the suffix.
+    let budget = MAX_REMOTE_TITLE_BYTES.saturating_sub(suffix.len());
+    if base.len() <= budget {
+        return format!("{base}{suffix}");
+    }
+    let mut end = budget;
+    while end > 0 && !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", base[..end].trim_end())
 }
 
 /// Three-way merge plan. `base` is the manifest as of the last
@@ -1331,5 +1344,20 @@ mod tests {
         assert_eq!(report.pulled.len(), 1);
         assert_eq!(store.note(local).unwrap().body, "evil");
         assert!(store.note(local).unwrap().attachments.is_empty());
+    }
+
+    #[test]
+    fn conflict_copy_name_fits_store_title_cap() {
+        let long = "é".repeat(4_096); // 8192 bytes, multibyte
+        let name = conflict_copy_name(&long, "laptop", "2026-12-18");
+        assert!(name.len() <= MAX_REMOTE_TITLE_BYTES, "{}", name.len());
+        assert!(name.ends_with("(conflict from laptop 2026-12-18)"));
+        assert_eq!(
+            conflict_copy_name("Trip", "laptop", "2026-12-18"),
+            "Trip (conflict from laptop 2026-12-18)"
+        );
+        assert!(
+            conflict_copy_name("  ", "laptop", "2026-12-18").starts_with("Untitled note (conflict")
+        );
     }
 }
