@@ -30,6 +30,7 @@ pub mod association;
 pub mod detection;
 pub mod exec;
 pub mod gaming;
+pub mod guest_agent;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
@@ -61,6 +62,10 @@ pub use exec::{
 pub use gaming::{
     expand_prefix_path, gaming_import_to_store, gaming_profile_to_settings, parse_gaming_compat,
     GamingCompatImport, GamingCompatProfile, GamingGameAssignment, GamingRuntime, GamingSync,
+};
+pub use guest_agent::{
+    decode_frame, decode_stream, encode_message, AgentMessage, AgentSession, ClipboardFormat,
+    SessionState,
 };
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,

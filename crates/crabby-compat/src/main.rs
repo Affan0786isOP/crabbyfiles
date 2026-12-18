@@ -9,6 +9,7 @@ use crabby_compat::exec::{
     plan_vm_launch, plan_wine_launch, probe_tools, sniff_file, ExecMode, Route, Sniffed,
 };
 use crabby_compat::gaming::{gaming_import_to_store, parse_gaming_compat};
+use crabby_compat::guest_agent::{decode_stream, AgentSession};
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::classify_failure;
 use crabby_compat::lifecycle::observed_state;
@@ -22,9 +23,9 @@ use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
 use crabby_compat::spice::{plan_spice, SpiceDisplay, SpiceListen, SpiceRequest};
 use crabby_compat::vfio::{plan_passthrough, probe_iommu_groups, PassthroughRequest, PciAddress};
-use crabby_compat::vm::ClipboardPolicy;
-use crabby_compat::vm::VmState;
-use crabby_compat::vm::{build_vm_plan, detect_qemu, GuestOs, HostCaps, SeamlessVmSpec};
+use crabby_compat::vm::{
+    build_vm_plan, detect_qemu, ClipboardPolicy, GuestOs, HostCaps, SeamlessVmSpec, VmState,
+};
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, parse_image_size, parse_qemu_snapshot_list,
     plan_clone_image, plan_create_image, plan_resize_image, plan_snapshot_create,
@@ -38,7 +39,7 @@ use std::time::Duration;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -701,6 +702,60 @@ fn main() -> ExitCode {
             let code: Option<i32> = args.get(1).and_then(|s| s.parse().ok());
             let text = args[2.min(args.len())..].join(" ");
             println!("{}", classify_failure(code, &text).label());
+            ExitCode::SUCCESS
+        }
+        Some("guest-agent") => {
+            // Validate a captured guest-agent frame stream
+            // against the protocol + default clipboard policy.
+            // No socket is opened and nothing is spawned; this
+            // is the host-side contract check only.
+            if args.get(1).map(String::as_str) != Some("check") || args.len() != 3 {
+                return usage();
+            }
+            let path = PathBuf::from(&args[2]);
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) if bytes.len() <= 16 * 1024 * 1024 => bytes,
+                Ok(_) => {
+                    eprintln!("refused: capture over the 16 MiB check cap");
+                    return ExitCode::from(1);
+                }
+                Err(e) => {
+                    eprintln!("cannot read {}: {e}", path.display());
+                    return ExitCode::from(1);
+                }
+            };
+            let messages = match decode_stream(&bytes) {
+                Ok(messages) => messages,
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let policy = ClipboardPolicy::from_spec(&SeamlessVmSpec::windows_default(
+                "check",
+                PathBuf::from("check.qcow2"),
+            ));
+            let mut session = AgentSession::new();
+            for (i, msg) in messages.iter().enumerate() {
+                match session.accept(msg, &policy) {
+                    Ok(ack) => {
+                        println!("{i}: {}", msg.describe());
+                        if let Some(ack) = ack {
+                            println!("   -> {}", ack.describe());
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("refused at frame {i} ({}): {e}", msg.describe());
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            println!(
+                "ok: {} frame(s), session {:?}, {} window(s) open",
+                messages.len(),
+                session.state(),
+                session.open_windows()
+            );
             ExitCode::SUCCESS
         }
 
