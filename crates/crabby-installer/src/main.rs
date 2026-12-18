@@ -2018,6 +2018,8 @@ struct Args {
     probe_disks: bool,
     probe_requirements: bool,
     probe_hardware: bool,
+    sandbox_image: Option<String>,
+    sandbox_digest: Option<String>,
     demo: bool,
     probed: bool,
     help: bool,
@@ -2041,6 +2043,8 @@ fn parse_args() -> Result<Args, String> {
         probe_disks: false,
         probe_requirements: false,
         probe_hardware: false,
+        sandbox_image: None,
+        sandbox_digest: None,
         demo: false,
         probed: false,
         help: false,
@@ -2061,6 +2065,8 @@ fn parse_args() -> Result<Args, String> {
             "--probe-disks" => a.probe_disks = true,
             "--probe-requirements" => a.probe_requirements = true,
             "--probe-hardware" => a.probe_hardware = true,
+            "--sandbox-image" => a.sandbox_image = Some(value("--sandbox-image")?),
+            "--sandbox-digest" => a.sandbox_digest = Some(value("--sandbox-digest")?),
             "--demo" => a.demo = true,
             "--probed" => a.probed = true,
             "--check-persistence" => {
@@ -2118,6 +2124,9 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --probe-disks [--json]  (read-only disk probe + target verdicts)
        crabby-installer --probe-requirements  (real RAM/firmware/network/power checks)
        crabby-installer --probe-hardware  (PCI storage/network/display driver inventory)
+       crabby-installer --sandbox-image IMG --sandbox-digest HEX
+                        (apply sealed demo plan layout to a pre-sized regular
+                        file only; inert metadata, devices/symlinks refused)
        crabby-installer --demo            (labelled demo disks/requirements; default GUI probes this machine read-only, screenshots render demo unless --probed)
        crabby-installer --probed          (force probed state even when rendering)
 
@@ -2403,6 +2412,32 @@ fn main() {
     if args.probe_hardware {
         let report = crabby_installer::hardware::probe_hardware();
         print!("{}", crabby_installer::hardware::render_report(&report));
+        return;
+    }
+    if let Some(image) = &args.sandbox_image {
+        let mut state = InstallerState::demo();
+        state.erase_acknowledged = true;
+        let Some(digest) = &args.sandbox_digest else {
+            eprintln!(
+                "crabby-installer: --sandbox-image needs --sandbox-digest HEX \
+                 (the approved manifest digest; see --install-manifest)"
+            );
+            std::process::exit(2);
+        };
+        match crabby_installer::sandbox::execute_sandbox(
+            &state,
+            digest,
+            std::path::Path::new(image),
+        ) {
+            Ok(report) => print!("{}", report.render()),
+            Err(refusals) => {
+                eprintln!("sandbox refused ({} gate(s)):", refusals.len());
+                for r in &refusals {
+                    eprintln!("  [{}] {}", r.code, r.message);
+                }
+                std::process::exit(1);
+            }
+        }
         return;
     }
     if args.first_boot_plan {

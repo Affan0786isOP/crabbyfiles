@@ -14,7 +14,10 @@
 //! Safety contract: the distro installer is a dry-run
 //! prototype — nothing in this crate opens, partitions,
 //! formats or writes a disk, and its `execute_real` always
-//! refuses. [`app_install`] is separate: a real app-install
+//! refuses. [`sandbox`] is the one execution-shaped path: it
+//! writes inert layout metadata into a pre-sized regular
+//! file only, refusing devices, symlinks, system/virtual
+//! paths, mounted paths and digest mismatches. [`app_install`] is separate: a real app-install
 //! execution engine (staged copy, rollback journal, uninstall
 //! manifest) for installing the Crabby suite into a directory,
 //! with registry/shortcut writes honestly plan-only. Pure
@@ -29,6 +32,7 @@ pub mod manifest;
 pub mod model;
 pub mod persistence;
 pub mod probe;
+pub mod sandbox;
 pub use crabby_suite_ui::png;
 
 pub use configgen::{build_config_bundle, BootloaderKind, ConfigBundle, LocaleProfile};
