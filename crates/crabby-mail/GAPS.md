@@ -38,3 +38,12 @@ Known gaps / not proven:
   registry owed; real Windows/macOS runs owed.
 - Not yet released as a standalone download; .eml/mbox
   associations proposed only, nothing registered with any OS.
+
+Leap-2 notes (2026-12-17): bounds above are enforced locally and
+unit-tested, but not yet exercised against real servers or real
+Windows/macOS filesystems; the 8-bit body path still sends to
+servers that do not advertise 8BITMIME (BODY=8BITMIME is only
+declared when advertised) by existing design; charsets beyond
+the listed set still fall back to lossy UTF-8; agent `health`
+is a library facade verb, bus wiring/catalog counts are owned
+outside this crate and unchanged by Leap-2.

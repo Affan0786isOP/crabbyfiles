@@ -37,6 +37,11 @@ use crate::{
 /// Cap on rows returned by one read, so a single call cannot
 /// dump an entire folder.
 pub const MAX_RESULTS: usize = 200;
+/// Audit ring bound: oldest entries drop (counted in health)
+/// so a long-lived facade cannot grow without limit.
+pub const MAX_AUDIT_ENTRIES: usize = 1000;
+/// Largest single export returned to an agent caller.
+pub const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -138,6 +143,34 @@ pub struct MessageView {
     pub labels: Vec<String>,
 }
 
+/// Counts-only health summary. Deliberately no subjects,
+/// addresses, folder names, or body-derived data: safe to
+/// surface wherever `can_read` is granted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailHealth {
+    pub accounts: usize,
+    pub configured_accounts: usize,
+    pub folders: usize,
+    pub messages: usize,
+    pub unread: usize,
+    pub flagged: usize,
+    pub drafts: usize,
+    pub rules: usize,
+    pub enabled_rules: usize,
+    pub outbox_queued: usize,
+    pub outbox_failed: usize,
+    pub pending_flag_changes: usize,
+    pub pending_expunges: usize,
+    pub pending_appends: usize,
+    pub audit_entries: usize,
+    pub audit_dropped: usize,
+    pub can_read: bool,
+    pub can_read_body: bool,
+    pub can_control: bool,
+    pub can_send: bool,
+    pub require_confirmation: bool,
+}
+
 pub struct AgentApi {
     pub store: MailStore,
     /// Drafts queued through this API, in queue order. Their
@@ -147,6 +180,7 @@ pub struct AgentApi {
     pub permissions: AgentPermissions,
     next_draft: u64,
     audit: Vec<AuditEntry>,
+    audit_dropped: usize,
 }
 
 impl AgentApi {
@@ -157,10 +191,19 @@ impl AgentApi {
             permissions,
             next_draft: 1,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        // Detail is bounded: subjects are already capped at
+        // import, this keeps any caller-supplied id/text in a
+        // detail from bloating the audit ring.
+        let detail: String = detail.chars().take(512).collect();
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+            self.audit_dropped += 1;
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
@@ -168,6 +211,60 @@ impl AgentApi {
             ok,
             undo_note: undo.to_string(),
         });
+    }
+
+    pub fn audit_dropped(&self) -> usize {
+        self.audit_dropped
+    }
+
+    /// Counts-only health (see [`MailHealth`]).
+    pub fn health(&self) -> Result<MailHealth, String> {
+        self.read_gate()?;
+        use crate::QueueState;
+        Ok(MailHealth {
+            accounts: self.store.accounts.len(),
+            configured_accounts: self
+                .store
+                .accounts
+                .iter()
+                .filter(|a| crate::wiring::account_is_configured(Some(a)))
+                .count(),
+            folders: self.store.folders.len(),
+            messages: self.store.messages.len(),
+            unread: self.store.messages.iter().filter(|m| m.is_unread()).count(),
+            flagged: self
+                .store
+                .messages
+                .iter()
+                .filter(|m| m.flags.flagged)
+                .count(),
+            drafts: self.store.drafts.len(),
+            rules: self.store.rules.len(),
+            enabled_rules: self.store.rules.iter().filter(|r| r.enabled).count(),
+            outbox_queued: self
+                .store
+                .outbox_queue
+                .iter()
+                .filter(|q| q.state == QueueState::Queued)
+                .count()
+                + self.outbox.len(),
+            outbox_failed: self
+                .store
+                .outbox_queue
+                .iter()
+                .filter(|q| q.state == QueueState::Failed)
+                .count(),
+            pending_flag_changes: self.store.pending_flag_changes.len(),
+            pending_expunges: self.store.pending_expunges.len(),
+            pending_appends: self.store.pending_appends.len(),
+            audit_entries: self.audit.len(),
+            audit_dropped: self.audit_dropped,
+            can_read: self.permissions.can_read,
+            can_read_body: self.permissions.can_read_body,
+            can_control: self.permissions.can_control,
+            can_send: self.permissions.can_send,
+            require_confirmation: self.permissions.require_confirmation,
+        })
     }
 
     fn read_gate(&self) -> Result<(), String> {
@@ -183,13 +280,18 @@ impl AgentApi {
             id: m.id.clone(),
             folder_id: m.folder_id.clone(),
             from: m.from.full(),
-            to: m.to.iter().map(|a| a.full()).collect(),
-            subject: m.subject_display().to_string(),
+            to: m
+                .to
+                .iter()
+                .take(32)
+                .map(|a| a.full().chars().take(320).collect())
+                .collect(),
+            subject: m.subject_display().chars().take(998).collect(),
             date_unix: m.date_unix,
             unread: m.is_unread(),
             flagged: m.flags.flagged,
             has_attachment: m.has_attachment(),
-            labels: m.labels.clone(),
+            labels: m.labels.iter().take(64).cloned().collect(),
             snippet: if self.permissions.can_read_body {
                 m.snippet(120)
             } else {
@@ -255,9 +357,13 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read mail".into());
         }
+        if text.chars().count() > 1024 {
+            return Err("search text exceeds 1024 characters".into());
+        }
         let tokens: Vec<String> = text
-            .to_ascii_lowercase()
+            .to_lowercase()
             .split_whitespace()
+            .take(crate::MAX_SEARCH_TOKENS)
             .map(str::to_string)
             .collect();
         let mut hits: Vec<&Message> = if self.permissions.can_read_body {
@@ -278,20 +384,20 @@ impl AgentApi {
                     if tokens.is_empty() {
                         return true;
                     }
-                    let mut hay = m.subject.to_ascii_lowercase();
+                    let mut hay = m.subject.to_lowercase();
                     hay.push(' ');
-                    hay.push_str(&m.from.display().to_ascii_lowercase());
+                    hay.push_str(&m.from.display().to_lowercase());
                     hay.push(' ');
-                    hay.push_str(&m.from.email.to_ascii_lowercase());
+                    hay.push_str(&m.from.email.to_lowercase());
                     for a in m.to.iter().chain(m.cc.iter()) {
                         hay.push(' ');
-                        hay.push_str(&a.display().to_ascii_lowercase());
+                        hay.push_str(&a.display().to_lowercase());
                         hay.push(' ');
-                        hay.push_str(&a.email.to_ascii_lowercase());
+                        hay.push_str(&a.email.to_lowercase());
                     }
                     for l in &m.labels {
                         hay.push(' ');
-                        hay.push_str(&l.to_ascii_lowercase());
+                        hay.push_str(&l.to_lowercase());
                     }
                     tokens.iter().all(|t| hay.contains(t.as_str()))
                 })
@@ -399,6 +505,13 @@ impl AgentApi {
             reason,
         };
         vec![
+            info(
+                "health",
+                "Counts-only health summary (no subjects or addresses)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
             info(
                 "list_folders",
                 "List folders with unread counts",
@@ -760,6 +873,20 @@ impl AgentApi {
             );
             return Err(format!("no account with id {account_id}"));
         }
+        if to.len() > crate::MAX_ADDRESSES_PER_FIELD
+            || subject.chars().count() > 998
+            || body.len() > crate::MAX_BODY_TEXT_BYTES
+            || subject.chars().any(|c| c.is_control())
+        {
+            self.log(
+                now,
+                "create_draft",
+                "refused: draft exceeds size bounds".into(),
+                false,
+                "no state changed",
+            );
+            return Err("draft exceeds size bounds".into());
+        }
         let id = format!("agent-draft-{}", self.next_draft);
         self.next_draft += 1;
         let mut draft = ComposeDraft::new(&id, account_id, now);
@@ -973,7 +1100,11 @@ impl AgentApi {
                     true,
                     "export is read-only",
                 );
-                Ok(message_to_eml(&msg))
+                let eml = message_to_eml(&msg);
+                if eml.len() > MAX_EXPORT_BYTES {
+                    return Err("export exceeds the 32 MiB agent cap".into());
+                }
+                Ok(eml)
             }
             None => {
                 self.log(
@@ -1008,7 +1139,13 @@ impl AgentApi {
             true,
             "export is read-only",
         );
-        Ok(self.store.export_folder_mbox(folder_id))
+        let mbox = self.store.export_folder_mbox(folder_id);
+        if mbox.len() > MAX_EXPORT_BYTES {
+            return Err(
+                "folder export exceeds the 32 MiB agent cap; export a smaller folder".into(),
+            );
+        }
+        Ok(mbox)
     }
 
     pub fn import_mail(
@@ -1020,6 +1157,16 @@ impl AgentApi {
         now: i64,
     ) -> Result<ImportReport, String> {
         self.gate("import_mail", confirmed, now)?;
+        if text.len() > crate::interop::MAX_IMPORT_BYTES {
+            self.log(
+                now,
+                "import_mail",
+                "refused: import exceeds size cap".into(),
+                false,
+                "no state changed",
+            );
+            return Err("import text exceeds the size cap".into());
+        }
         match self
             .store
             .import_mail_text(account_id, folder_id, text, now)
@@ -1203,15 +1350,15 @@ mod tests {
             .iter()
             .flat_map(|m| m.body_text.split_whitespace())
             .find(|w| {
-                let w = w.to_ascii_lowercase();
+                let w = w.to_lowercase();
                 w.len() > 6
                     && w.chars().all(|c| c.is_ascii_alphabetic())
                     && !api.store.messages.iter().any(|m| {
-                        m.subject.to_ascii_lowercase().contains(&w)
-                            || m.from.email.to_ascii_lowercase().contains(&w)
+                        m.subject.to_lowercase().contains(&w)
+                            || m.from.email.to_lowercase().contains(&w)
                     })
             })
-            .map(|w| w.to_ascii_lowercase());
+            .map(|w| w.to_lowercase());
         if let Some(word) = body_word {
             let hits = api.search_messages(&word, None, false, now).unwrap();
             assert!(
@@ -1408,5 +1555,34 @@ mod tests {
         });
         assert!(meta_api.calendar_invite(&invite_id, now).is_err());
         assert!(meta_api.unsubscribe_actions(&news_id).is_ok());
+    }
+    #[test]
+    fn leap2_health_counts_only_and_bounds() {
+        let (mut api, _account, _inbox) = demo_api(AgentPermissions::default());
+        let health = api.health().unwrap();
+        assert_eq!(health.accounts, 1);
+        assert!(health.messages > 0);
+        assert!(health.unread > 0);
+        assert!(!health.can_read_body);
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "health" && a.allowed));
+        // No read grant: health refuses like other reads.
+        let (api2, _, _) = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(api2.health().is_err());
+        // Audit ring is bounded and drops are counted.
+        for i in 0..(MAX_AUDIT_ENTRIES + 5) {
+            let _ = api.read_message("nope", 1_700_000_000 + i as i64);
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert!(api.audit_dropped() >= 5);
+        // Oversized search / draft inputs refuse honestly.
+        assert!(api
+            .search_messages(&"x".repeat(2000), None, false, 1)
+            .is_err());
     }
 }

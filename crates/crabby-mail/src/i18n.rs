@@ -380,6 +380,234 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "Les messages classés ici apparaîtront dans cette liste.",
         "Hier abgelegte Nachrichten erscheinen in dieser Liste.",
     ),
+    ("health", "Health", "Estado", "État", "Status"),
+    (
+        "messages_count",
+        "Messages",
+        "Mensajes",
+        "Messages",
+        "Nachrichten",
+    ),
+    (
+        "outbox_failed",
+        "Outbox failed",
+        "Salida fallida",
+        "Envoi échoué",
+        "Postausgang fehlgeschlagen",
+    ),
+    (
+        "pending_changes",
+        "Pending changes",
+        "Cambios pendientes",
+        "Modifications en attente",
+        "Ausstehende Änderungen",
+    ),
+    (
+        "attachment_too_large",
+        "Attachment too large",
+        "Adjunto demasiado grande",
+        "Pièce jointe trop grande",
+        "Anhang zu groß",
+    ),
+    (
+        "too_many_recipients",
+        "Too many recipients",
+        "Demasiados destinatarios",
+        "Trop de destinataires",
+        "Zu viele Empfänger",
+    ),
+    (
+        "duplicate_recipient",
+        "Duplicate recipient",
+        "Destinatario duplicado",
+        "Destinataire en double",
+        "Doppelter Empfänger",
+    ),
+    (
+        "rule_from_domain",
+        "From domain",
+        "Dominio del remitente",
+        "Domaine de l'expéditeur",
+        "Absenderdomain",
+    ),
+    (
+        "rule_label",
+        "Label contains",
+        "Etiqueta contiene",
+        "Étiquette contient",
+        "Label enthält",
+    ),
+    (
+        "rule_attachment_name",
+        "Attachment name contains",
+        "Nombre de adjunto contiene",
+        "Nom de pièce jointe contient",
+        "Anhangname enthält",
+    ),
+    (
+        "rule_archive",
+        "Move to Archive",
+        "Mover a Archivo",
+        "Vers Archives",
+        "In Archiv verschieben",
+    ),
+    (
+        "rule_mark_unread",
+        "Mark unread",
+        "Marcar no leído",
+        "Marquer non lu",
+        "Als ungelesen markieren",
+    ),
+    (
+        "rule_unflag",
+        "Unflag",
+        "Quitar marca",
+        "Retirer le marqueur",
+        "Markierung entfernen",
+    ),
+    (
+        "search_limit",
+        "Showing first results",
+        "Mostrando primeros resultados",
+        "Premiers résultats affichés",
+        "Erste Ergebnisse werden gezeigt",
+    ),
+    (
+        "draft_too_large",
+        "Draft too large",
+        "Borrador demasiado grande",
+        "Brouillon trop grand",
+        "Entwurf zu groß",
+    ),
+    (
+        "queue_failed",
+        "Queued message failed",
+        "Mensaje en cola fallido",
+        "Message en file échoué",
+        "Warteschlangennachricht fehlgeschlagen",
+    ),
+    (
+        "retry",
+        "Retry",
+        "Reintentar",
+        "Réessayer",
+        "Erneut versuchen",
+    ),
+    (
+        "attachment_name",
+        "Attachment name",
+        "Nombre del adjunto",
+        "Nom de la pièce jointe",
+        "Anhangname",
+    ),
+    (
+        "sender_domain",
+        "Sender domain",
+        "Dominio del remitente",
+        "Domaine de l'expéditeur",
+        "Absenderdomain",
+    ),
+    (
+        "date_before",
+        "Date before",
+        "Fecha anterior a",
+        "Date avant",
+        "Datum vor",
+    ),
+    (
+        "date_after",
+        "Date after",
+        "Fecha posterior a",
+        "Date après",
+        "Datum nach",
+    ),
+    (
+        "export_too_large",
+        "Export too large",
+        "Exportación demasiado grande",
+        "Export trop grand",
+        "Export zu groß",
+    ),
+    (
+        "import_too_large",
+        "Import too large",
+        "Importación demasiado grande",
+        "Import trop grand",
+        "Import zu groß",
+    ),
+    (
+        "invalid_address",
+        "Invalid address",
+        "Dirección no válida",
+        "Adresse invalide",
+        "Ungültige Adresse",
+    ),
+    (
+        "no_recipients",
+        "Add at least one recipient",
+        "Añade al menos un destinatario",
+        "Ajoutez au moins un destinataire",
+        "Mindestens einen Empfänger hinzufügen",
+    ),
+    (
+        "subject_too_long",
+        "Subject too long",
+        "Asunto demasiado largo",
+        "Objet trop long",
+        "Betreff zu lang",
+    ),
+    (
+        "body_too_large",
+        "Message body too large",
+        "Cuerpo demasiado grande",
+        "Corps trop grand",
+        "Nachrichtentext zu groß",
+    ),
+    ("rules", "Rules", "Reglas", "Règles", "Regeln"),
+    ("enabled", "Enabled", "Activado", "Activé", "Aktiviert"),
+    (
+        "disabled",
+        "Disabled",
+        "Desactivado",
+        "Désactivé",
+        "Deaktiviert",
+    ),
+    ("snooze", "Snooze", "Posponer", "Reporter", "Zurückstellen"),
+    (
+        "archive_message",
+        "Archive message",
+        "Archivar mensaje",
+        "Archiver le message",
+        "Nachricht archivieren",
+    ),
+    (
+        "mark_all_read",
+        "Mark all read",
+        "Marcar todo leído",
+        "Tout marquer lu",
+        "Alle als gelesen markieren",
+    ),
+    (
+        "empty_trash",
+        "Empty Trash",
+        "Vaciar Papelera",
+        "Vider la corbeille",
+        "Papierkorb leeren",
+    ),
+    (
+        "message_count",
+        "{count} messages",
+        "{count} mensajes",
+        "{count} messages",
+        "{count} Nachrichten",
+    ),
+    (
+        "unread_count",
+        "{count} unread",
+        "{count} no leídos",
+        "{count} non lus",
+        "{count} ungelesen",
+    ),
 ];
 
 /// Translate a catalog key. Unknown keys return the key itself
@@ -450,5 +678,16 @@ mod tests {
         assert_eq!(Locale::try_from_tag("ja-JP"), None);
         assert_eq!(Locale::try_from_tag(""), None);
         assert_eq!(tr(Locale::En, "missing_key"), "missing_key");
+        // No duplicate keys; Leap-2 rows present in all locales.
+        let mut keys: Vec<&str> = CATALOG.iter().map(|(k, ..)| *k).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), CATALOG.len(), "duplicate i18n key");
+        assert!(CATALOG.len() >= 100, "catalog shrank: {}", CATALOG.len());
+        for key in ["health", "rule_archive", "attachment_too_large", "retry"] {
+            for locale in [Locale::En, Locale::Es, Locale::Fr, Locale::De] {
+                assert_ne!(tr(locale, key), key, "{key} untranslated");
+            }
+        }
     }
 }

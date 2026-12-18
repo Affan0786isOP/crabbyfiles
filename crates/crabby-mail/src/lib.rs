@@ -88,7 +88,7 @@ pub use interop::{
 
 pub use agent::{
     AccountView, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
-    AuditEntry as AgentAuditEntry, FolderView, MessageSummary, MessageView,
+    AuditEntry as AgentAuditEntry, FolderView, MailHealth, MessageSummary, MessageView,
 };
 
 use std::collections::HashMap;
@@ -129,7 +129,7 @@ impl Address {
             if !is_valid_email(&email) {
                 return None;
             }
-            let name = raw[..lt].trim().trim_matches('"').trim().to_string();
+            let name = sanitize_display_text(raw[..lt].trim().trim_matches('"'), 200);
             return Some(Address {
                 name: if name.is_empty() { None } else { Some(name) },
                 email,
@@ -184,9 +184,10 @@ impl Address {
 pub fn is_valid_email(email: &str) -> bool {
     let email = email.trim();
     if email.is_empty()
+        || email.len() > 254
         || email
             .chars()
-            .any(|c| c.is_whitespace() || c == '<' || c == '>')
+            .any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>')
     {
         return false;
     }
@@ -195,47 +196,110 @@ pub fn is_valid_email(email: &str) -> bool {
         (Some(l), Some(d), None) => (l, d),
         _ => return false,
     };
-    !local.is_empty()
-        && domain.len() >= 4
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    '.' | '!'
+                        | '#'
+                        | '$'
+                        | '%'
+                        | '&'
+                        | '\''
+                        | '*'
+                        | '+'
+                        | '-'
+                        | '/'
+                        | '='
+                        | '?'
+                        | '^'
+                        | '_'
+                        | '`'
+                        | '{'
+                        | '|'
+                        | '}'
+                        | '~'
+                )
+        })
+    {
+        return false;
+    }
+    domain.len() >= 4
+        && domain.len() <= 253
         && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && domain
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
 }
 
 /// Split an address list on commas that are not inside quotes or
 /// angle brackets, then parse each entry (invalid ones are skipped).
 pub fn parse_address_list(raw: &str) -> Vec<Address> {
+    // Bound the scan itself: a header value is already capped,
+    // but this is also called on typed compose input.
+    let raw: String = raw.chars().take(64 * 1024).collect();
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut depth = 0i32;
+    let mut comment_depth = 0i32;
+    let mut escaped = false;
     for ch in raw.chars() {
+        if comment_depth > 0 {
+            // RFC 5322 comments `(like this)` carry no address;
+            // drop them (nested, backslash-escaped) so a comment
+            // comma cannot split an address.
+            match ch {
+                '\\' if !escaped => escaped = true,
+                '(' if !escaped => comment_depth += 1,
+                ')' if !escaped => comment_depth -= 1,
+                _ => escaped = false,
+            }
+            if ch != '\\' {
+                escaped = false;
+            }
+            continue;
+        }
         match ch {
             '"' => {
                 in_quotes = !in_quotes;
                 cur.push(ch);
             }
+            '(' if !in_quotes => comment_depth = 1,
             '<' if !in_quotes => {
-                depth += 1;
+                depth = (depth + 1).min(8);
                 cur.push(ch);
             }
             '>' if !in_quotes => {
-                depth -= 1;
+                depth = (depth - 1).max(0);
                 cur.push(ch);
             }
             ',' if !in_quotes && depth <= 0 => {
                 parts.push(std::mem::take(&mut cur));
+                if parts.len() >= MAX_ADDRESSES_PER_FIELD {
+                    break;
+                }
             }
             _ => cur.push(ch),
         }
     }
-    if !cur.trim().is_empty() {
+    if !cur.trim().is_empty() && parts.len() < MAX_ADDRESSES_PER_FIELD {
         parts.push(cur);
     }
-    parts.iter().filter_map(|p| Address::parse(p)).collect()
+    parts
+        .iter()
+        .filter_map(|p| Address::parse(p))
+        .take(MAX_ADDRESSES_PER_FIELD)
+        .collect()
 }
 
 // ---------- accounts and folders ----------
@@ -635,6 +699,56 @@ pub fn parse_imap_label_identity(label: &str) -> Option<(String, Option<u64>, u6
 /// single MIME part (see `protocol::refetch_attachment_with_client`)
 /// and saved without ever entering the local store.
 pub const MAX_STORED_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// Leap-2 hostile-input bounds. A single imported/synced message
+/// must never be able to force unbounded allocation, however it
+/// is nested or however many parts/headers it claims.
+pub const MAX_MIME_HEADERS: usize = 512;
+pub const MAX_MIME_HEADER_BYTES: usize = 256 * 1024;
+pub const MAX_MIME_PARTS: usize = 256;
+pub const MAX_MIME_ATTACHMENTS: usize = 64;
+pub const MAX_MIME_DEPTH: usize = 8;
+pub const MAX_BODY_TEXT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_TOTAL_STORED_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_ADDRESSES_PER_FIELD: usize = 256;
+pub const MAX_REFERENCES: usize = 64;
+pub const MAX_SEARCH_TOKENS: usize = 16;
+pub const MAX_RULES_PER_MESSAGE_LOG: usize = 256;
+
+/// Strip controls and bidi/zero-width format characters from a
+/// sender-supplied display string (subject, display name,
+/// filename). These have no legitimate use there and are the
+/// classic spoofing toolkit (e.g. U+202E reversing a filename
+/// extension, U+200B hiding a lookalike sender). Ordinary
+/// whitespace collapses to single spaces; length is capped by
+/// characters, never splitting a scalar.
+pub fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut kept = 0usize;
+    let mut last_space = true; // also trims leading space
+    for c in raw.chars() {
+        if matches!(c,
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
+            | '\u{feff}' | '\u{00ad}')
+        {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        if kept >= max_chars {
+            break;
+        }
+        out.push(c);
+        kept += 1;
+        last_space = false;
+    }
+    out.trim_end().to_string()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
@@ -739,7 +853,8 @@ impl Attachment {
 /// returns an empty name.
 pub fn sanitize_attachment_filename(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let mut out: String = base
+    let cleaned = sanitize_display_text(base, 240);
+    let mut out: String = cleaned
         .chars()
         .map(|c| {
             if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
@@ -749,12 +864,40 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
             }
         })
         .collect();
-    out = out.trim().trim_start_matches('.').trim().to_string();
+    out = out
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' '])
+        .trim()
+        .to_string();
     if out.is_empty() {
         return "attachment".into();
     }
+    // Windows reserved device names, with or without extension.
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0')
+    {
+        out = format!("_{out}");
+    }
     if out.chars().count() > 120 {
-        out = out.chars().take(120).collect();
+        // Truncate the stem, keep a short extension visible so
+        // the file type is never disguised by the cap.
+        let (stem, ext) = match out.rsplit_once('.') {
+            Some((stem, ext)) if !ext.is_empty() && ext.chars().count() <= 16 => {
+                (stem.to_string(), format!(".{ext}"))
+            }
+            _ => (out.clone(), String::new()),
+        };
+        let keep = 120usize.saturating_sub(ext.chars().count());
+        out = format!("{}{}", stem.chars().take(keep).collect::<String>(), ext);
+        out = out.trim_end_matches(['.', ' ']).to_string();
+        if out.is_empty() {
+            return "attachment".into();
+        }
     }
     out
 }
@@ -1450,13 +1593,21 @@ impl MailStore {
     }
 
     pub fn search(&self, query: &SearchQuery) -> Vec<&Message> {
+        // Bounded, Unicode-aware matching: at most
+        // MAX_SEARCH_TOKENS tokens of bounded length, folded
+        // with full Unicode lowercase (not ASCII-only, so
+        // accented senders/subjects are findable).
         let tokens: Vec<String> = query
             .text
-            .to_ascii_lowercase()
+            .to_lowercase()
             .split_whitespace()
-            .map(str::to_string)
+            .take(MAX_SEARCH_TOKENS)
+            .map(|t| t.chars().take(128).collect())
             .collect();
-        let from_needle = query.from_contains.as_ref().map(|s| s.to_ascii_lowercase());
+        let from_needle = query
+            .from_contains
+            .as_ref()
+            .map(|s| s.chars().take(256).collect::<String>().to_lowercase());
         let mut out: Vec<&Message> = self
             .messages
             .iter()
@@ -1486,29 +1637,43 @@ impl MailStore {
                     }
                 }
                 if let Some(needle) = &from_needle {
-                    let hay = format!("{} {}", m.from.display(), m.from.email).to_ascii_lowercase();
+                    let hay = format!("{} {}", m.from.display(), m.from.email).to_lowercase();
                     if !hay.contains(needle.as_str()) {
                         return false;
                     }
                 }
                 if !tokens.is_empty() {
                     let mut hay = String::new();
-                    hay.push_str(&m.subject.to_ascii_lowercase());
+                    hay.push_str(&m.subject.to_lowercase());
                     hay.push(' ');
-                    hay.push_str(&m.from.display().to_ascii_lowercase());
+                    hay.push_str(&m.from.display().to_lowercase());
                     hay.push(' ');
-                    hay.push_str(&m.from.email.to_ascii_lowercase());
+                    hay.push_str(&m.from.email.to_lowercase());
                     for a in m.to.iter().chain(m.cc.iter()) {
                         hay.push(' ');
-                        hay.push_str(&a.display().to_ascii_lowercase());
+                        hay.push_str(&a.display().to_lowercase());
                         hay.push(' ');
-                        hay.push_str(&a.email.to_ascii_lowercase());
+                        hay.push_str(&a.email.to_lowercase());
                     }
                     hay.push(' ');
-                    hay.push_str(&m.body_text.to_ascii_lowercase());
+                    // Scan at most the stored-body cap; bodies
+                    // are already bounded at import, this keeps
+                    // a hand-edited store from making search
+                    // quadratic in a giant field.
+                    let body_scan: String = m
+                        .body_text
+                        .chars()
+                        .take(MAX_BODY_TEXT_BYTES / 4)
+                        .collect::<String>()
+                        .to_lowercase();
+                    hay.push_str(&body_scan);
+                    for att in &m.attachments {
+                        hay.push(' ');
+                        hay.push_str(&att.filename.to_lowercase());
+                    }
                     for l in &m.labels {
                         hay.push(' ');
-                        hay.push_str(&l.to_ascii_lowercase());
+                        hay.push_str(&l.to_lowercase());
                     }
                     if !tokens.iter().all(|t| hay.contains(t.as_str())) {
                         return false;
@@ -1518,6 +1683,12 @@ impl MailStore {
             })
             .collect();
         out.sort_by(|a, b| b.date_unix.cmp(&a.date_unix).then_with(|| b.id.cmp(&a.id)));
+        if query.offset > 0 {
+            out = out.into_iter().skip(query.offset).collect();
+        }
+        if let Some(limit) = query.limit {
+            out.truncate(limit);
+        }
         out
     }
 
@@ -1538,6 +1709,11 @@ pub struct SearchQuery {
     pub from_contains: Option<String>,
     pub after_unix: Option<i64>,
     pub before_unix: Option<i64>,
+    /// Page size cap applied after sorting; `None` = all hits
+    /// (the GUI folder view). Agent/API callers set this so one
+    /// query cannot materialize an unbounded result set.
+    pub limit: Option<usize>,
+    pub offset: usize,
 }
 
 // ---------- threading ----------
@@ -1807,6 +1983,7 @@ pub struct Header {
 pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
     let mut headers: Vec<Header> = Vec::new();
     let mut rest = raw;
+    let mut header_bytes = 0usize;
     loop {
         let (line, next) = match rest.find('\n') {
             Some(i) => (&rest[..i], &rest[i + 1..]),
@@ -1816,14 +1993,37 @@ pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
         if line.is_empty() {
             return (headers, next);
         }
+        header_bytes = header_bytes.saturating_add(line.len());
+        if header_bytes > MAX_MIME_HEADER_BYTES || headers.len() > MAX_MIME_HEADERS {
+            // Hostile header block: stop trusting it as headers;
+            // the remainder is body text, never more metadata.
+            return (headers, rest);
+        }
         if (line.starts_with(' ') || line.starts_with('\t')) && !headers.is_empty() {
             let last = headers.last_mut().unwrap();
-            last.value.push(' ');
-            last.value.push_str(line.trim());
+            if last.value.len() < 64 * 1024 {
+                last.value.push(' ');
+                let room = 64 * 1024 - last.value.len();
+                last.value
+                    .push_str(&line.trim().chars().take(room).collect::<String>());
+            }
         } else if let Some(colon) = line.find(':') {
+            let name = line[..colon].trim();
+            // Header names are RFC 5322 field-name tokens:
+            // printable ASCII except ':'. Anything else means
+            // this is not a header line at all.
+            if name.is_empty()
+                || name.len() > 128
+                || !name.bytes().all(|b| (33..=126).contains(&b) && b != b':')
+            {
+                return (headers, rest);
+            }
+            if headers.len() >= MAX_MIME_HEADERS {
+                return (headers, rest);
+            }
             headers.push(Header {
-                name: line[..colon].trim().to_ascii_lowercase(),
-                value: line[colon + 1..].trim().to_string(),
+                name: name.to_ascii_lowercase(),
+                value: line[colon + 1..].trim().chars().take(64 * 1024).collect(),
             });
         } else {
             // Not a header line: treat the remainder as body.
@@ -1846,15 +2046,40 @@ pub fn get_header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    // Strict shape: padding only as a 1-2 char tail, total
+    // length (sans whitespace) a multiple of 4 or an unpadded
+    // 2/3-char tail, never a lone trailing char, and no data
+    // after padding. Import callers fall back to raw bytes on
+    // None; the strict re-fetch path surfaces it as an error.
     let mut vals: Vec<u8> = Vec::new();
+    let mut padding = 0usize;
     for ch in input.chars() {
-        if ch.is_whitespace() || ch == '=' {
+        if ch.is_whitespace() {
             continue;
+        }
+        if ch == '=' {
+            padding += 1;
+            if padding > 2 {
+                return None;
+            }
+            continue;
+        }
+        if padding > 0 {
+            return None;
         }
         let v = B64.iter().position(|&b| b as char == ch)? as u8;
         vals.push(v);
+        if vals.len() > 96 * 1024 * 1024 {
+            return None;
+        }
     }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    if vals.len() % 4 == 1 {
+        return None;
+    }
+    if padding > 0 && (vals.len() + padding) % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4 + 3);
     for chunk in vals.chunks(4) {
         if chunk.len() < 2 {
             return None;
@@ -1869,6 +2094,32 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// Decoded size a base64 body claims, without decoding it:
+/// used to record honest metadata for oversized attachments
+/// instead of allocating the whole decoded body first.
+pub fn base64_decoded_len(input: &str) -> Option<u64> {
+    let mut chars = 0u64;
+    let mut padding = 0u64;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == '=' {
+            padding += 1;
+            continue;
+        }
+        if padding > 0 || !B64.iter().any(|&b| b as char == ch) {
+            return None;
+        }
+        chars += 1;
+    }
+    if chars % 4 == 1 || padding > 2 {
+        return None;
+    }
+    let _ = padding;
+    Some((chars / 4) * 3 + [0, 0, 1, 2][(chars % 4) as usize])
 }
 
 pub fn base64_encode(data: &[u8]) -> String {
@@ -1933,8 +2184,30 @@ pub fn decode_quoted_printable(input: &str, header_q: bool) -> Vec<u8> {
 /// declared) are exact; anything else falls back to lossy
 /// UTF-8 rather than failing the whole message.
 pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
-    let cs = charset.trim().trim_matches('"').to_ascii_lowercase();
+    // Normalize: strip quotes, RFC 2047 language tag
+    // (`utf-8*en`), and common alias spellings.
+    let cs = charset
+        .trim()
+        .trim_matches('"')
+        .split('*')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    let cs = match cs.as_str() {
+        "utf8" | "x-utf-8" => "utf-8".to_string(),
+        "ascii" | "us-ascii" | "iso-ir-6" | "ansi-x3.4-1968" => "us-ascii".to_string(),
+        "latin1" | "iso8859-1" | "iso88591" | "iso-8859" => "iso-8859-1".to_string(),
+        "latin9" | "iso8859-15" => "iso-8859-15".to_string(),
+        "cp1252" | "x-cp1252" | "windows1252" => "windows-1252".to_string(),
+        other => other.to_string(),
+    };
     match cs.as_str() {
+        "us-ascii" => bytes
+            .iter()
+            .map(|&b| if b < 0x80 { b as char } else { '\u{fffd}' })
+            .collect(),
         "iso-8859-1" | "latin1" | "iso8859-1" | "iso88591" => {
             bytes.iter().map(|&b| b as char).collect()
         }
@@ -1982,6 +2255,9 @@ pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
                 0x9C => '\u{0153}',
                 0x9E => '\u{017E}',
                 0x9F => '\u{0178}',
+                // Undefined in Windows-1252: replacement, not
+                // a raw C1 control in the reading pane.
+                0x81 | 0x8D | 0x8F | 0x90 | 0x9D => '\u{fffd}',
                 _ => b as char,
             })
             .collect(),
@@ -2005,6 +2281,25 @@ pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
                 .collect();
             String::from_utf16_lossy(&units)
         }
+        "utf-32" | "utf-32le" | "utf-32be" => {
+            let (big_endian, body) = if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+                (true, &bytes[4..])
+            } else if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+                (false, &bytes[4..])
+            } else {
+                (cs == "utf-32be", bytes)
+            };
+            body.chunks_exact(4)
+                .map(|c| {
+                    let v = if big_endian {
+                        u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                    } else {
+                        u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                    };
+                    char::from_u32(v).unwrap_or('\u{fffd}')
+                })
+                .collect()
+        }
         _ => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
@@ -2017,6 +2312,7 @@ pub fn decode_header_value(value: &str) -> String {
     let mut out = String::new();
     let mut rest = value;
     let mut last_was_encoded = false;
+    let mut encoded_words = 0usize;
     loop {
         let Some(start) = rest.find("=?") else {
             out.push_str(rest);
@@ -2036,6 +2332,22 @@ pub fn decode_header_value(value: &str) -> String {
             let after = &after[q2 + 1..];
             let end = after.find("?=")?;
             let payload = &after[..end];
+            // RFC 2047: charset is a token (optional *language),
+            // encoding one letter, payload has no spaces and an
+            // encoded-word is at most 75 chars. Oversized or
+            // malformed words stay literal text, never decoded
+            // into unbounded output.
+            if charset.is_empty()
+                || charset.len() > 64
+                || !charset
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '*'))
+                || encoding.len() != 1
+                || payload.len() > 4096
+                || payload.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return None;
+            }
             let bytes = match encoding.to_ascii_uppercase().as_str() {
                 "B" => base64_decode(payload)?,
                 "Q" => decode_quoted_printable(payload, true),
@@ -2046,30 +2358,38 @@ pub fn decode_header_value(value: &str) -> String {
             Some((text, 2 + q1 + 1 + q2 + 1 + end + 2))
         })();
         match parsed {
-            Some((text, consumed)) => {
+            Some((text, consumed)) if encoded_words < 64 => {
+                encoded_words += 1;
                 out.push_str(&text);
                 rest = &rest[start + consumed..];
                 last_was_encoded = true;
             }
-            None => {
+            _ => {
                 out.push_str("=?");
                 rest = &rest[start + 2..];
                 last_was_encoded = false;
             }
         }
+        if out.len() > 64 * 1024 {
+            break;
+        }
     }
-    out
+    out.chars().take(64 * 1024).collect()
 }
 
 fn strip_angle_id(raw: &str) -> Option<String> {
     let raw = raw.trim();
-    let inner = if raw.starts_with('<') && raw.ends_with('>') && raw.len() > 2 {
-        &raw[1..raw.len() - 1]
-    } else {
-        raw
+    // Message-IDs can appear amid comments / extra text; take
+    // the first <...> when present.
+    let inner = match (raw.find('<'), raw.find('>')) {
+        (Some(lt), Some(gt)) if gt > lt + 1 => &raw[lt + 1..gt],
+        _ => raw,
     };
     let inner = inner.trim();
-    if inner.is_empty() {
+    if inner.is_empty()
+        || inner.len() > 998
+        || inner.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         None
     } else {
         Some(inner.to_string())
@@ -2077,27 +2397,177 @@ fn strip_angle_id(raw: &str) -> Option<String> {
 }
 
 fn parse_id_list(raw: &str) -> Vec<String> {
-    raw.split_whitespace().filter_map(strip_angle_id).collect()
+    // References can be long; keep the most recent
+    // MAX_REFERENCES (the tail is the nearest ancestors,
+    // which threading needs most).
+    let mut ids: Vec<String> = raw.split_whitespace().filter_map(strip_angle_id).collect();
+    if ids.len() > MAX_REFERENCES {
+        ids.drain(..ids.len() - MAX_REFERENCES);
+    }
+    ids
 }
 
 /// `text/plain; charset="utf-8"; boundary=abc` ->
 /// ("text/plain", [("charset","utf-8"), ("boundary","abc")]).
+/// Quoted values may contain `;`/`=` and backslash escapes.
+/// RFC 2231 forms are folded in: `filename*=utf-8''%E2%82%AC.txt`
+/// and continuations `filename*0*=...; filename*1*=...` both
+/// surface as plain `filename`. At most 32 params, first wins.
 fn parse_content_type(raw: &str) -> (String, Vec<(String, String)>) {
-    let mut parts = raw.split(';');
-    let main = parts
-        .next()
-        .unwrap_or("text/plain")
-        .trim()
-        .to_ascii_lowercase();
-    let mut params = Vec::new();
-    for p in parts {
-        if let Some(eq) = p.find('=') {
-            let k = p[..eq].trim().to_ascii_lowercase();
-            let v = p[eq + 1..].trim().trim_matches('"').to_string();
+    // Split on ';' outside quotes.
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in raw.chars().take(16 * 1024) {
+        match ch {
+            '\\' if in_quotes && !escaped => {
+                escaped = true;
+                cur.push(ch);
+            }
+            '"' if !escaped => {
+                in_quotes = !in_quotes;
+                cur.push(ch);
+                escaped = false;
+            }
+            ';' if !in_quotes => {
+                segments.push(std::mem::take(&mut cur));
+                escaped = false;
+            }
+            _ => {
+                cur.push(ch);
+                escaped = false;
+            }
+        }
+    }
+    segments.push(cur);
+    let main = segments
+        .first()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty() && v.len() <= 128)
+        .unwrap_or_else(|| "text/plain".to_string());
+    let mut raw_params: Vec<(String, String)> = Vec::new();
+    for seg in segments.iter().skip(1).take(64) {
+        let Some(eq) = seg.find('=') else { continue };
+        let key = seg[..eq].trim().to_ascii_lowercase();
+        if key.is_empty() || key.len() > 64 {
+            continue;
+        }
+        let mut value = seg[eq + 1..].trim().to_string();
+        if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+            let inner = &value[1..value.len() - 1];
+            let mut unescaped = String::new();
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        unescaped.push(next);
+                    }
+                } else {
+                    unescaped.push(c);
+                }
+            }
+            value = unescaped;
+        }
+        raw_params.push((key, value.chars().take(4096).collect()));
+    }
+    // RFC 2231 folding.
+    let mut params: Vec<(String, String)> = Vec::new();
+    let push_param = |params: &mut Vec<(String, String)>, k: String, v: String| {
+        if params.len() < 32 && !params.iter().any(|(ek, _)| *ek == k) {
             params.push((k, v));
+        }
+    };
+    for (key, value) in &raw_params {
+        if let Some(base) = key.strip_suffix('*') {
+            if !base.contains('*') {
+                push_param(&mut params, base.to_string(), decode_rfc2231_value(value));
+            }
+        } else if !key.contains('*') {
+            push_param(&mut params, key.clone(), value.clone());
+        }
+    }
+    // Continuations: base*0[*], base*1[*], ... in order.
+    let mut bases: Vec<String> = Vec::new();
+    for (key, _) in &raw_params {
+        if let Some((base, rest)) = key.split_once('*') {
+            if rest
+                .trim_end_matches('*')
+                .chars()
+                .all(|c| c.is_ascii_digit())
+                && !rest.is_empty()
+                && !bases.iter().any(|b| b == base)
+            {
+                bases.push(base.to_string());
+            }
+        }
+    }
+    for base in bases {
+        if params.iter().any(|(k, _)| *k == base) {
+            continue;
+        }
+        let mut joined = String::new();
+        let mut charset = "utf-8".to_string();
+        for i in 0..16 {
+            let plain = format!("{base}*{i}");
+            let encoded = format!("{base}*{i}*");
+            if let Some((_, v)) = raw_params.iter().find(|(k, _)| *k == encoded) {
+                if i == 0 {
+                    // charset'lang'percent-encoded
+                    let mut split = v.splitn(3, '\'');
+                    if let (Some(cs), Some(_lang), Some(rest)) =
+                        (split.next(), split.next(), split.next())
+                    {
+                        charset = cs.to_string();
+                        joined.push_str(&percent_decode_bytes(rest));
+                        continue;
+                    }
+                }
+                joined.push_str(&percent_decode_bytes(v));
+            } else if let Some((_, v)) = raw_params.iter().find(|(k, _)| *k == plain) {
+                joined.push_str(v);
+            } else {
+                break;
+            }
+        }
+        if !joined.is_empty() {
+            // `joined` may hold raw bytes smuggled as chars
+            // 0-255 from percent decoding; reinterpret them.
+            let bytes: Vec<u8> = joined.chars().map(|c| (c as u32).min(255) as u8).collect();
+            push_param(&mut params, base, decode_charset(&bytes, &charset));
         }
     }
     (main, params)
+}
+
+fn percent_decode_bytes(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&value[i + 1..i + 3], 16) {
+                out.push(v as char);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn decode_rfc2231_value(value: &str) -> String {
+    let mut split = value.splitn(3, '\'');
+    if let (Some(cs), Some(_lang), Some(rest)) = (split.next(), split.next(), split.next()) {
+        if !cs.is_empty() && cs.len() <= 64 {
+            let raw = percent_decode_bytes(rest);
+            let bytes: Vec<u8> = raw.chars().map(|c| (c as u32).min(255) as u8).collect();
+            return decode_charset(&bytes, cs);
+        }
+    }
+    value.to_string()
 }
 
 fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -2105,6 +2575,69 @@ fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.as_str())
+}
+
+/// A MIME boundary is 1-70 chars from the RFC 2046 bchars set
+/// and does not end in space. Anything else is not trusted as
+/// a delimiter (the part is then treated as a leaf).
+fn valid_boundary(boundary: &str) -> bool {
+    !boundary.is_empty()
+        && boundary.len() <= 70
+        && !boundary.ends_with(' ')
+        && boundary.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '\'' | '(' | ')' | '+' | '_' | ',' | '-' | '.' | '/' | ':' | '=' | '?' | ' '
+                )
+        })
+}
+
+/// Split a multipart body on line-anchored boundary delimiters.
+/// `--boundary` only counts at the start of a line and only
+/// when followed by `--`, transport padding, or end-of-line,
+/// so `--boundaryXYZ` inside content never splits a part.
+/// Returns part bodies in order (preamble/epilogue dropped);
+/// part numbering counts every part, empty ones included.
+fn split_multipart<'a>(body: &'a str, boundary: &str) -> Vec<&'a str> {
+    let marker = format!("--{boundary}");
+    let mut parts: Vec<&str> = Vec::new();
+    let mut current: Option<usize> = None; // byte offset of part start
+    let mut pos = 0usize;
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = trimmed.strip_prefix(&marker) {
+            let rest_trim = rest.trim_end_matches([' ', '\t']);
+            if rest_trim.is_empty() || rest_trim == "--" {
+                if let Some(start) = current.take() {
+                    // Part content ends before the CRLF that
+                    // precedes this delimiter line.
+                    let mut end = pos;
+                    if body[..end].ends_with('\n') {
+                        end -= 1;
+                        if body[..end].ends_with('\r') {
+                            end -= 1;
+                        }
+                    }
+                    parts.push(&body[start..end.max(start)]);
+                }
+                if rest_trim == "--" {
+                    return parts;
+                }
+                current = Some(pos + line.len());
+                if parts.len() >= MAX_MIME_PARTS {
+                    return parts;
+                }
+                pos += line.len();
+                continue;
+            }
+        }
+        pos += line.len();
+    }
+    if let Some(start) = current {
+        parts.push(&body[start..]);
+    }
+    parts
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2140,6 +2673,29 @@ fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
     }
 }
 
+/// Decode at most `cap` bytes, reporting the full decoded
+/// size. Oversized base64 is sized from its encoded length
+/// without allocating the decoded body; other encodings are
+/// decoded then truncated (their encoded form is already in
+/// memory as part of the raw message).
+fn decode_transfer_capped(body: &str, encoding: Option<&str>, cap: usize) -> (Vec<u8>, u64) {
+    let enc = encoding.unwrap_or("7bit").trim().to_ascii_lowercase();
+    if enc == "base64" {
+        if let Some(total) = base64_decoded_len(body) {
+            if total > cap as u64 {
+                return (Vec::new(), total);
+            }
+        }
+    }
+    let bytes = decode_transfer(body, encoding);
+    let total = bytes.len() as u64;
+    if bytes.len() > cap {
+        (bytes[..cap].to_vec(), total)
+    } else {
+        (bytes, total)
+    }
+}
+
 /// Strict transfer decoding for a re-fetched IMAP section body:
 /// unlike import (where a malformed part must not lose the whole
 /// message), a failed decode here is an error the caller
@@ -2165,12 +2721,20 @@ pub fn decode_transfer_bytes(body: &[u8], encoding: Option<&str>) -> Result<Vec<
     }
 }
 
+/// Shared hostile-input budget for one message walk.
+#[derive(Default)]
+struct MimeBudget {
+    parts: usize,
+    stored_attachment_bytes: usize,
+}
+
 /// `section` is this part's IMAP section (`""` for a multipart
 /// root, whose children are `1`, `2`, ...; `2` for a nested
 /// multipart, whose children are `2.1`, ...; `TEXT` for a
 /// single-part message). Recorded on attachments so an
 /// oversized, metadata-only body can be re-fetched alone with
 /// `BODY.PEEK[<section>]`.
+#[allow(clippy::too_many_arguments)]
 fn collect_parts(
     headers: &[Header],
     body: &str,
@@ -2179,7 +2743,12 @@ fn collect_parts(
     attachments: &mut Vec<Attachment>,
     depth: usize,
     section: &str,
+    budget: &mut MimeBudget,
 ) {
+    budget.parts += 1;
+    if budget.parts > MAX_MIME_PARTS {
+        return;
+    }
     let (ctype, params) =
         parse_content_type(get_header(headers, "content-type").unwrap_or("text/plain"));
     let disposition = get_header(headers, "content-disposition").unwrap_or("");
@@ -2189,24 +2758,20 @@ fn collect_parts(
             let (_, dparams) = parse_content_type(disposition);
             param(&dparams, "filename").map(str::to_string)
         })
-        .map(|f| decode_header_value(&f));
+        .map(|f| sanitize_attachment_filename(&decode_header_value(&f)));
+    let encoding = get_header(headers, "content-transfer-encoding");
+    let disposition_attachment = disposition
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("attachment");
 
-    if ctype.starts_with("multipart/") && depth < 8 {
-        if let Some(boundary) = param(&params, "boundary") {
-            let marker = format!("--{boundary}");
-            // Part numbers count every part, empty ones included,
-            // and stop at the closing delimiter (epilogue is not
-            // a part) — matching the server's section numbering.
-            let mut index = 0usize;
-            for chunk in body.split(&marker).skip(1) {
-                if chunk.starts_with("--") {
+    if ctype.starts_with("multipart/") && depth < MAX_MIME_DEPTH && !disposition_attachment {
+        if let Some(boundary) = param(&params, "boundary").filter(|b| valid_boundary(b)) {
+            for (i, chunk) in split_multipart(body, boundary).into_iter().enumerate() {
+                if budget.parts > MAX_MIME_PARTS {
                     break;
                 }
-                index += 1;
-                let chunk = chunk
-                    .strip_prefix("\r\n")
-                    .or_else(|| chunk.strip_prefix('\n'))
-                    .unwrap_or(chunk);
+                let index = i + 1;
                 if chunk.trim().is_empty() {
                     continue;
                 }
@@ -2216,59 +2781,95 @@ fn collect_parts(
                     format!("{section}.{index}")
                 };
                 let (ph, pbody) = parse_headers(chunk);
-                collect_parts(&ph, pbody, text, html, attachments, depth + 1, &child);
+                collect_parts(
+                    &ph,
+                    pbody,
+                    text,
+                    html,
+                    attachments,
+                    depth + 1,
+                    &child,
+                    budget,
+                );
             }
             return;
         }
     }
 
-    let encoding = get_header(headers, "content-transfer-encoding");
+    // Nested message (forwarded mail): walk into it bounded by
+    // the same depth/part budget, unless it was explicitly
+    // attached as a file.
+    if (ctype == "message/rfc822" || ctype == "message/global")
+        && depth < MAX_MIME_DEPTH
+        && !disposition_attachment
+        && filename.is_none()
+    {
+        let decoded = decode_transfer_capped(body, encoding, MAX_BODY_TEXT_BYTES * 4).0;
+        let inner = String::from_utf8_lossy(&decoded).into_owned();
+        let (ph, pbody) = parse_headers(&inner);
+        // The inner message's own headers are not the outer
+        // message's; only its body parts are collected. Leak
+        // is avoided by recursing on owned copies via a
+        // synthetic single-part walk:
+        collect_parts_owned(
+            ph,
+            pbody.to_string(),
+            text,
+            html,
+            attachments,
+            depth + 1,
+            section,
+            budget,
+        );
+        return;
+    }
+
     // Calendar invites keep their bytes as an attachment so
     // the reading pane can parse the VEVENT and build an RSVP
     // reply; as plain text the invite would be flattened and
     // the UID/organizer lost.
     let is_calendar = ctype.starts_with("text/calendar") || ctype.starts_with("application/ics");
-    let is_attachment = is_calendar
-        || disposition
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("attachment")
-        || filename.is_some();
+    let is_attachment = is_calendar || disposition_attachment || filename.is_some();
     if is_attachment {
-        let bytes = decode_transfer(body, encoding);
+        if attachments.len() >= MAX_MIME_ATTACHMENTS {
+            return;
+        }
+        let remaining =
+            MAX_TOTAL_STORED_ATTACHMENT_BYTES.saturating_sub(budget.stored_attachment_bytes);
+        let cap = MAX_STORED_ATTACHMENT_BYTES.min(remaining);
+        let (bytes, total) = decode_transfer_capped(body, encoding, cap);
         let part_section = if section.is_empty() { "TEXT" } else { section };
-        attachments.push(
-            Attachment::with_data(
-                &filename.unwrap_or_else(|| {
-                    if is_calendar {
-                        "invite.ics".into()
-                    } else {
-                        "attachment".into()
-                    }
-                }),
-                &ctype,
-                bytes,
-            )
-            .with_remote_part(part_section, encoding),
-        );
+        let name = filename.unwrap_or_else(|| {
+            if is_calendar {
+                "invite.ics".into()
+            } else {
+                "attachment".into()
+            }
+        });
+        let att = if total > cap as u64 {
+            // Metadata only, honest size, re-fetchable by section.
+            Attachment::metadata(&name, &ctype, total)
+        } else {
+            budget.stored_attachment_bytes += bytes.len();
+            Attachment::with_data(&name, &ctype, bytes)
+        };
+        attachments.push(att.with_remote_part(part_section, encoding));
         return;
     }
     let charset = param(&params, "charset").unwrap_or("utf-8");
     match ctype.as_str() {
         "text/html" => {
             if html.is_none() {
-                *html = Some(
-                    decode_charset(&decode_transfer(body, encoding), charset)
-                        .trim()
-                        .to_string(),
-                );
+                let (bytes, _) = decode_transfer_capped(body, encoding, MAX_BODY_TEXT_BYTES);
+                *html = Some(decode_charset(&bytes, charset).trim().to_string());
             }
         }
         _ => {
             // text/plain and anything else textual: first wins.
             if text.is_none() {
+                let (bytes, _) = decode_transfer_capped(body, encoding, MAX_BODY_TEXT_BYTES);
                 *text = Some(
-                    decode_charset(&decode_transfer(body, encoding), charset)
+                    decode_charset(&bytes, charset)
                         .replace("\r\n", "\n")
                         .trim()
                         .to_string(),
@@ -2276,6 +2877,29 @@ fn collect_parts(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_parts_owned(
+    headers: Vec<Header>,
+    body: String,
+    text: &mut Option<String>,
+    html: &mut Option<String>,
+    attachments: &mut Vec<Attachment>,
+    depth: usize,
+    section: &str,
+    budget: &mut MimeBudget,
+) {
+    collect_parts(
+        &headers,
+        &body,
+        text,
+        html,
+        attachments,
+        depth,
+        section,
+        budget,
+    );
 }
 
 /// Parse a raw RFC 5322 / MIME message into the fields Crabby
@@ -2288,6 +2912,7 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
     let mut text = None;
     let mut html = None;
     let mut attachments = Vec::new();
+    let mut budget = MimeBudget::default();
     collect_parts(
         &headers,
         body,
@@ -2296,6 +2921,7 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         &mut attachments,
         0,
         "",
+        &mut budget,
     );
     ParsedMessage {
         from: decoded("from").and_then(|v| Address::parse(&v)),
@@ -2305,7 +2931,7 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         cc: decoded("cc")
             .map(|v| parse_address_list(&v))
             .unwrap_or_default(),
-        subject: decoded("subject").unwrap_or_default(),
+        subject: sanitize_display_text(&decoded("subject").unwrap_or_default(), 998),
         date_unix: get_header(&headers, "date").and_then(parse_rfc2822_date),
         message_id: get_header(&headers, "message-id").and_then(strip_angle_id),
         in_reply_to: get_header(&headers, "in-reply-to").and_then(strip_angle_id),
@@ -2316,10 +2942,11 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         body_text: text.unwrap_or_default(),
         body_html: html,
         attachments,
-        list_unsubscribe: get_header(&headers, "list-unsubscribe").map(|v| v.trim().to_string()),
+        list_unsubscribe: get_header(&headers, "list-unsubscribe")
+            .map(|v| v.trim().chars().take(4096).collect()),
         list_unsubscribe_post: get_header(&headers, "list-unsubscribe-post")
             .is_some_and(|v| v.to_ascii_lowercase().contains("one-click")),
-        list_id: get_header(&headers, "list-id").map(|v| v.trim().to_string()),
+        list_id: get_header(&headers, "list-id").map(|v| v.trim().chars().take(1024).collect()),
         headers,
     }
 }
@@ -2464,14 +3091,64 @@ impl ComposeDraft {
         if self.to.iter().all(|t| t.trim().is_empty()) {
             errors.push("add at least one recipient".into());
         }
+        let mut recipient_count = 0usize;
         for entry in all {
+            if entry.chars().any(|c| c.is_control()) {
+                errors.push("recipient contains control characters".into());
+                continue;
+            }
             for addr in entry.split(',') {
                 let addr = addr.trim();
-                if !addr.is_empty() && Address::parse(addr).is_none() {
-                    errors.push(format!("invalid address: {addr}"));
+                if !addr.is_empty() {
+                    recipient_count += 1;
+                    if Address::parse(addr).is_none() {
+                        errors.push(format!("invalid address: {addr}"));
+                    }
                 }
             }
         }
+        if recipient_count > MAX_ADDRESSES_PER_FIELD {
+            errors.push(format!(
+                "too many recipients ({recipient_count}, max {MAX_ADDRESSES_PER_FIELD})"
+            ));
+        }
+        if self.subject.chars().any(|c| c.is_control()) {
+            errors.push("subject contains control characters".into());
+        }
+        if self.subject.chars().count() > 998 {
+            errors.push("subject is too long (max 998 characters)".into());
+        }
+        if self.body.len() > MAX_BODY_TEXT_BYTES {
+            errors.push(format!(
+                "message body is too large ({} bytes, max {MAX_BODY_TEXT_BYTES})",
+                self.body.len()
+            ));
+        }
+        if self.attachments.len() > MAX_MIME_ATTACHMENTS {
+            errors.push(format!(
+                "too many attachments ({}, max {MAX_MIME_ATTACHMENTS})",
+                self.attachments.len()
+            ));
+        }
+        let attachment_bytes: u64 = self
+            .attachments
+            .iter()
+            .map(|a| a.size_bytes)
+            .fold(0u64, u64::saturating_add);
+        if attachment_bytes > MAX_TOTAL_STORED_ATTACHMENT_BYTES as u64 {
+            errors.push(format!(
+                "attachments total {attachment_bytes} bytes, over the {MAX_TOTAL_STORED_ATTACHMENT_BYTES} byte cap"
+            ));
+        }
+        for att in &self.attachments {
+            if att.data.is_empty() && att.size_bytes > 0 {
+                errors.push(format!(
+                    "attachment {:?} has no stored bytes and cannot be sent",
+                    att.filename
+                ));
+            }
+        }
+        errors.truncate(32);
         errors
     }
 
@@ -2483,6 +3160,27 @@ impl ComposeDraft {
         }
         if self.body.trim().is_empty() {
             out.push("empty body".into());
+        }
+        // Duplicate envelope recipients (case-insensitive).
+        let mut seen: Vec<String> = Vec::new();
+        let mut dup = false;
+        for list in [&self.to, &self.cc, &self.bcc] {
+            for entry in list {
+                for addr in parse_address_list(entry) {
+                    let key = addr.email.to_ascii_lowercase();
+                    if seen.contains(&key) {
+                        dup = true;
+                    } else {
+                        seen.push(key);
+                    }
+                }
+            }
+        }
+        if dup {
+            out.push("duplicate recipient".into());
+        }
+        if !self.attachment_names.is_empty() && self.attachments.is_empty() {
+            out.push("attachment names without file data will not be sent".into());
         }
         out
     }
@@ -2586,13 +3284,25 @@ pub enum Condition {
     BodyContains(String),
     HasAttachment,
     IsUnread,
+    /// Leap-2 additions. All string needles are bounded and an
+    /// empty needle never matches (it used to match everything).
+    FromDomain(String),
+    LabelContains(String),
+    AttachmentNameContains(String),
+    IsFlagged,
+    /// Message date strictly before this unix time.
+    DateBefore(i64),
+    /// Message date at/after this unix time.
+    DateAfter(i64),
 }
 
 impl Condition {
     pub fn matches(&self, msg: &Message) -> bool {
         let contains = |hay: &str, needle: &str| {
-            hay.to_ascii_lowercase()
-                .contains(&needle.to_ascii_lowercase())
+            let needle = needle.trim();
+            !needle.is_empty()
+                && needle.chars().count() <= 256
+                && hay.to_lowercase().contains(&needle.to_lowercase())
         };
         match self {
             Condition::FromContains(n) => {
@@ -2604,9 +3314,33 @@ impl Condition {
                 .chain(&msg.cc)
                 .any(|a| contains(&a.display(), n) || contains(&a.email, n)),
             Condition::SubjectContains(n) => contains(&msg.subject, n),
-            Condition::BodyContains(n) => contains(&msg.body_text, n),
+            Condition::BodyContains(n) => {
+                let body: String = msg
+                    .body_text
+                    .chars()
+                    .take(MAX_BODY_TEXT_BYTES / 4)
+                    .collect();
+                contains(&body, n)
+            }
             Condition::HasAttachment => msg.has_attachment(),
             Condition::IsUnread => msg.is_unread(),
+            Condition::FromDomain(n) => {
+                let want = n.trim().trim_start_matches('@').to_ascii_lowercase();
+                !want.is_empty()
+                    && msg
+                        .from
+                        .email
+                        .rsplit('@')
+                        .next()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&want))
+            }
+            Condition::LabelContains(n) => msg.labels.iter().any(|l| contains(l, n)),
+            Condition::AttachmentNameContains(n) => {
+                msg.attachments.iter().any(|a| contains(&a.filename, n))
+            }
+            Condition::IsFlagged => msg.flags.flagged,
+            Condition::DateBefore(t) => msg.date_unix < *t,
+            Condition::DateAfter(t) => msg.date_unix >= *t,
         }
     }
     pub fn describe(&self) -> String {
@@ -2617,6 +3351,14 @@ impl Condition {
             Condition::BodyContains(n) => format!("body contains {n:?}"),
             Condition::HasAttachment => "has attachment".into(),
             Condition::IsUnread => "is unread".into(),
+            Condition::FromDomain(n) => format!("from domain {n:?}"),
+            Condition::LabelContains(n) => format!("label contains {n:?}"),
+            Condition::AttachmentNameContains(n) => {
+                format!("attachment name contains {n:?}")
+            }
+            Condition::IsFlagged => "is flagged".into(),
+            Condition::DateBefore(t) => format!("date before {t}"),
+            Condition::DateAfter(t) => format!("date at/after {t}"),
         }
     }
 }
@@ -2628,6 +3370,10 @@ pub enum RuleAction {
     Flag,
     AddLabel(String),
     MoveToTrash,
+    MarkUnread,
+    Unflag,
+    /// Move to the owning account's Archive system folder.
+    MoveToArchive,
 }
 
 impl RuleAction {
@@ -2638,6 +3384,9 @@ impl RuleAction {
             RuleAction::Flag => "flag".into(),
             RuleAction::AddLabel(l) => format!("add label {l:?}"),
             RuleAction::MoveToTrash => "move to trash".into(),
+            RuleAction::MarkUnread => "mark unread".into(),
+            RuleAction::Unflag => "unflag".into(),
+            RuleAction::MoveToArchive => "move to archive".into(),
         }
     }
 }
@@ -2661,13 +3410,45 @@ pub struct Rule {
 
 impl Rule {
     pub fn matches(&self, msg: &Message) -> bool {
-        if !self.enabled || self.conditions.is_empty() {
+        if !self.enabled || self.conditions.is_empty() || self.conditions.len() > 32 {
             return false;
         }
         match self.mode {
             MatchMode::All => self.conditions.iter().all(|c| c.matches(msg)),
             MatchMode::Any => self.conditions.iter().any(|c| c.matches(msg)),
         }
+    }
+
+    /// Structural problems that keep a rule from being saved /
+    /// trusted from a hand-edited store. Empty = usable.
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.name.trim().is_empty() || self.name.chars().count() > 120 {
+            errors.push("rule name is empty or too long".into());
+        }
+        if self.conditions.is_empty() {
+            errors.push("rule has no conditions".into());
+        }
+        if self.conditions.len() > 32 {
+            errors.push("rule has too many conditions (max 32)".into());
+        }
+        if self.actions.is_empty() {
+            errors.push("rule has no actions".into());
+        }
+        if self.actions.len() > 16 {
+            errors.push("rule has too many actions (max 16)".into());
+        }
+        for action in &self.actions {
+            if let RuleAction::AddLabel(label) = action {
+                if label.trim().is_empty()
+                    || label.chars().count() > 64
+                    || label.chars().any(|c| c.is_control())
+                {
+                    errors.push(format!("invalid rule label {label:?}"));
+                }
+            }
+        }
+        errors
     }
 }
 
@@ -2704,19 +3485,49 @@ pub fn apply_rules(store: &mut MailStore, message_id: &str) -> Vec<String> {
                     log.push(format!("{}: {}", rule.name, action.describe()));
                 }
                 RuleAction::AddLabel(label) => {
-                    if let Some(m) = store.message_mut(message_id) {
-                        if !m.labels.contains(label) {
-                            m.labels.push(label.clone());
+                    let label = sanitize_display_text(label, 64);
+                    if !label.is_empty() {
+                        if let Some(m) = store.message_mut(message_id) {
+                            if !m.labels.contains(&label) && m.labels.len() < 64 {
+                                m.labels.push(label);
+                            }
                         }
+                        log.push(format!("{}: {}", rule.name, action.describe()));
                     }
+                }
+                RuleAction::MarkUnread => {
+                    store.mark_read(message_id, false);
                     log.push(format!("{}: {}", rule.name, action.describe()));
                 }
+                RuleAction::Unflag => {
+                    store.set_flagged(message_id, false);
+                    log.push(format!("{}: {}", rule.name, action.describe()));
+                }
+                RuleAction::MoveToArchive => {
+                    let archive = store
+                        .message(message_id)
+                        .map(|m| m.account_id.clone())
+                        .and_then(|acc| {
+                            store
+                                .system_folder(&acc, FolderKind::Archive)
+                                .map(|f| f.id.clone())
+                        });
+                    if let Some(fid) = archive {
+                        if store.move_message(message_id, &fid) {
+                            log.push(format!("{}: {}", rule.name, action.describe()));
+                        }
+                    }
+                }
             }
+        }
+        if log.len() >= MAX_RULES_PER_MESSAGE_LOG {
+            break;
         }
         if rule.stop_processing {
             break;
         }
     }
+    log.truncate(MAX_RULES_PER_MESSAGE_LOG);
     log
 }
 
@@ -2744,6 +3555,10 @@ pub fn run_rules_on_inbox(store: &mut MailStore, account_id: &str) -> (usize, Ve
         if !lines.is_empty() {
             touched += 1;
             log.extend(lines);
+            if log.len() >= 4096 {
+                log.truncate(4096);
+                break;
+            }
         }
     }
     (touched, log)
@@ -3107,6 +3922,7 @@ impl Json {
     }
 
     fn write(&self, out: &mut String, indent: usize) {
+        let indent = indent.min(64);
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -3175,9 +3991,12 @@ fn write_json_string(out: &mut String, s: &str) {
 }
 
 pub fn parse_json(input: &str) -> Result<Json, String> {
+    if input.len() > 512 * 1024 * 1024 {
+        return Err("JSON input exceeds 512 MiB cap".into());
+    }
     let bytes = input.as_bytes();
     let mut pos = 0usize;
-    let value = parse_json_value(bytes, &mut pos)?;
+    let value = parse_json_value(bytes, &mut pos, 0)?;
     skip_ws(bytes, &mut pos);
     if pos != bytes.len() {
         return Err(format!("trailing data at byte {pos}"));
@@ -3191,7 +4010,12 @@ fn skip_ws(bytes: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_json_value(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
+fn parse_json_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Json, String> {
+    // A hand-edited/hostile store must not stack-overflow the
+    // recursive parser; real stores nest <10 deep.
+    if depth > 64 {
+        return Err("JSON nesting exceeds 64 levels".into());
+    }
     skip_ws(bytes, pos);
     let Some(&b) = bytes.get(*pos) else {
         return Err("unexpected end of JSON".into());
@@ -3207,7 +4031,7 @@ fn parse_json_value(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
             }
             loop {
                 skip_ws(bytes, pos);
-                let key = match parse_json_value(bytes, pos)? {
+                let key = match parse_json_value(bytes, pos, depth + 1)? {
                     Json::Str(s) => s,
                     _ => return Err(format!("object key must be a string at byte {pos}")),
                 };
@@ -3216,7 +4040,7 @@ fn parse_json_value(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
                     return Err(format!("expected ':' at byte {pos}"));
                 }
                 *pos += 1;
-                let value = parse_json_value(bytes, pos)?;
+                let value = parse_json_value(bytes, pos, depth + 1)?;
                 pairs.push((key, value));
                 skip_ws(bytes, pos);
                 match bytes.get(*pos) {
@@ -3238,7 +4062,7 @@ fn parse_json_value(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
                 return Ok(Json::Arr(items));
             }
             loop {
-                items.push(parse_json_value(bytes, pos)?);
+                items.push(parse_json_value(bytes, pos, depth + 1)?);
                 skip_ws(bytes, pos);
                 match bytes.get(*pos) {
                     Some(b',') => *pos += 1,
@@ -3399,13 +4223,25 @@ fn attachment_from_json(a: &Json) -> Attachment {
     let section = a.get("mime_section").and_then(Json::as_str);
     let encoding = a.get("transfer_encoding").and_then(Json::as_str);
     let mut att = Attachment {
-        filename: a.str_or("filename", "attachment"),
-        content_type: a.str_or("content_type", "application/octet-stream"),
+        filename: sanitize_attachment_filename(&a.str_or("filename", "attachment")),
+        content_type: a
+            .str_or("content_type", "application/octet-stream")
+            .chars()
+            .take(128)
+            .filter(|c| !c.is_control())
+            .collect(),
         size_bytes: a.get("size_bytes").and_then(Json::as_u64).unwrap_or(0),
         data: a
             .get("data_b64")
             .and_then(Json::as_str)
-            .and_then(base64_decode)
+            .and_then(|v| {
+                // Never materialize more than the stored cap
+                // from a store file, whatever it claims.
+                if base64_decoded_len(v)? > MAX_STORED_ATTACHMENT_BYTES as u64 {
+                    return None;
+                }
+                base64_decode(v)
+            })
             .unwrap_or_default(),
         mime_section: None,
         transfer_encoding: None,
@@ -3422,7 +4258,12 @@ fn attachments_json(list: &[Attachment]) -> Json {
 
 fn attachments_from_json(j: Option<&Json>) -> Vec<Attachment> {
     j.and_then(Json::as_arr)
-        .map(|arr| arr.iter().map(attachment_from_json).collect())
+        .map(|arr| {
+            arr.iter()
+                .take(MAX_MIME_ATTACHMENTS)
+                .map(attachment_from_json)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -3486,7 +4327,8 @@ fn strings_from_json(j: Option<&Json>) -> Vec<String> {
     j.and_then(Json::as_arr)
         .map(|a| {
             a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
+                .take(4096)
+                .filter_map(|v| v.as_str().map(|s| s.chars().take(64 * 1024).collect()))
                 .collect()
         })
         .unwrap_or_default()
@@ -3529,6 +4371,12 @@ fn condition_json(c: &Condition) -> Json {
         Condition::BodyContains(v) => ("body-contains", Some(v.clone())),
         Condition::HasAttachment => ("has-attachment", None),
         Condition::IsUnread => ("is-unread", None),
+        Condition::FromDomain(v) => ("from-domain", Some(v.clone())),
+        Condition::LabelContains(v) => ("label-contains", Some(v.clone())),
+        Condition::AttachmentNameContains(v) => ("attachment-name-contains", Some(v.clone())),
+        Condition::IsFlagged => ("is-flagged", None),
+        Condition::DateBefore(t) => ("date-before", Some(t.to_string())),
+        Condition::DateAfter(t) => ("date-after", Some(t.to_string())),
     };
     Json::Obj(vec![
         ("kind".into(), Json::Str(kind.into())),
@@ -3550,6 +4398,12 @@ fn condition_from_json(j: &Json) -> Option<Condition> {
         "body-contains" => Condition::BodyContains(v()),
         "has-attachment" => Condition::HasAttachment,
         "is-unread" => Condition::IsUnread,
+        "from-domain" => Condition::FromDomain(v()),
+        "label-contains" => Condition::LabelContains(v()),
+        "attachment-name-contains" => Condition::AttachmentNameContains(v()),
+        "is-flagged" => Condition::IsFlagged,
+        "date-before" => Condition::DateBefore(v().parse().ok()?),
+        "date-after" => Condition::DateAfter(v().parse().ok()?),
         _ => return None,
     })
 }
@@ -3561,6 +4415,9 @@ fn action_json(a: &RuleAction) -> Json {
         RuleAction::Flag => ("flag", None),
         RuleAction::AddLabel(l) => ("add-label", Some(l.clone())),
         RuleAction::MoveToTrash => ("move-to-trash", None),
+        RuleAction::MarkUnread => ("mark-unread", None),
+        RuleAction::Unflag => ("unflag", None),
+        RuleAction::MoveToArchive => ("move-to-archive", None),
     };
     Json::Obj(vec![
         ("kind".into(), Json::Str(kind.into())),
@@ -3581,6 +4438,9 @@ fn action_from_json(j: &Json) -> Option<RuleAction> {
         "flag" => RuleAction::Flag,
         "add-label" => RuleAction::AddLabel(v()),
         "move-to-trash" => RuleAction::MoveToTrash,
+        "mark-unread" => RuleAction::MarkUnread,
+        "unflag" => RuleAction::Unflag,
+        "move-to-archive" => RuleAction::MoveToArchive,
         _ => return None,
     })
 }
@@ -4253,7 +5113,16 @@ impl MailStore {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        // Unique per save (pid + process counter + nanos): two
+        // concurrent saves in one process must not collide on
+        // create_new or clobber each other's temp file.
+        static SAVE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("json.tmp-{}-{seq}-{nanos}", std::process::id()));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -4267,7 +5136,18 @@ impl MailStore {
             .and_then(|()| file.sync_all());
         drop(file);
         match result {
-            Ok(()) => std::fs::rename(&tmp, path),
+            Ok(()) => {
+                std::fs::rename(&tmp, path)?;
+                // Fsync the directory so the rename itself is
+                // durable, not just the file contents.
+                #[cfg(unix)]
+                if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    if let Ok(dir_file) = std::fs::File::open(dir) {
+                        let _ = dir_file.sync_all();
+                    }
+                }
+                Ok(())
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 Err(e)
@@ -4276,6 +5156,14 @@ impl MailStore {
     }
 
     pub fn load_from_path(path: &Path) -> Result<MailStore, String> {
+        let meta = std::fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if meta.len() > 512 * 1024 * 1024 {
+            return Err(format!(
+                "mailbox file {} is {} bytes, over the 512 MiB load cap",
+                path.display(),
+                meta.len()
+            ));
+        }
         let text =
             std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         MailStore::deserialize(&text)
@@ -5738,5 +6626,158 @@ mod tests {
         }
         let (touched2, _) = run_rules_on_inbox(&mut store, &acc);
         assert_eq!(touched2, 0);
+    }
+    #[test]
+    fn leap2_mime_bounds_and_boundary_anchoring() {
+        // --boundaryXYZ inside content must not split the part.
+        let raw = "From: a@example.com\r\nSubject: hi\r\nContent-Type: multipart/mixed; boundary=\"BB\"\r\n\r\n--BB\r\nContent-Type: text/plain\r\n\r\nline one\r\n--BBXYZ not a delimiter\r\nline two\r\n--BB--\r\nepilogue\r\n";
+        let parsed = parse_mime_message(raw);
+        assert!(
+            parsed.body_text.contains("line one"),
+            "{:?}",
+            parsed.body_text
+        );
+        assert!(
+            parsed.body_text.contains("--BBXYZ"),
+            "{:?}",
+            parsed.body_text
+        );
+        assert!(parsed.body_text.contains("line two"));
+        assert!(!parsed.body_text.contains("epilogue"));
+        // Many parts: capped, first text still wins.
+        let mut many = String::from(
+            "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n",
+        );
+        for i in 0..600 {
+            many.push_str(&format!(
+                "--B\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"f{i}.bin\"\r\n\r\nx\r\n"
+            ));
+        }
+        many.push_str("--B--\r\n");
+        let parsed = parse_mime_message(&many);
+        assert!(parsed.attachments.len() <= MAX_MIME_ATTACHMENTS);
+        // Header flood: bounded, subject still parsed first.
+        let mut flood = String::from("Subject: kept\r\n");
+        for i in 0..2000 {
+            flood.push_str(&format!("X-Flood-{i}: {}\r\n", "y".repeat(200)));
+        }
+        flood.push_str("\r\nbody\r\n");
+        let parsed = parse_mime_message(&flood);
+        assert_eq!(parsed.subject, "kept");
+        assert!(parsed.headers.len() <= MAX_MIME_HEADERS);
+    }
+
+    #[test]
+    fn leap2_rfc2231_and_nested_message() {
+        let raw = "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n--B\r\nContent-Type: application/pdf; name*=utf-8''%E2%82%AC%20rates.pdf\r\nContent-Disposition: attachment; filename*0*=utf-8''%E2%82%AC%20ra; filename*1*=tes.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--B--\r\n";
+        let parsed = parse_mime_message(raw);
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "\u{20ac} rates.pdf");
+        // Forwarded message/rfc822: inner text is collected.
+        let fwd = "From: a@example.com\r\nSubject: Fwd: inner\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: message/rfc822\r\n\r\nFrom: b@example.com\r\nSubject: inner\r\nContent-Type: text/plain\r\n\r\ninner body here\r\n--B--\r\n";
+        let parsed = parse_mime_message(fwd);
+        assert!(
+            parsed.body_text.contains("inner body here"),
+            "{:?}",
+            parsed.body_text
+        );
+    }
+
+    #[test]
+    fn leap2_filename_and_display_safety() {
+        assert_eq!(sanitize_attachment_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_attachment_filename("..\\..\\evil.exe"), "evil.exe");
+        assert_eq!(sanitize_attachment_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_attachment_filename("com1"), "_com1");
+        assert_eq!(
+            sanitize_attachment_filename("invoice\u{202e}fdp.exe"),
+            "invoicefdp.exe"
+        );
+        assert_eq!(sanitize_attachment_filename("name...   "), "name");
+        let long = format!("{}.pdf", "a".repeat(200));
+        let cleaned = sanitize_attachment_filename(&long);
+        assert!(cleaned.chars().count() <= 120 && cleaned.ends_with(".pdf"));
+        assert_eq!(
+            sanitize_display_text("a\u{200b}b\u{202e}c  d", 100),
+            "abc d"
+        );
+    }
+
+    #[test]
+    fn leap2_encoded_word_charset_and_base64_strictness() {
+        assert_eq!(decode_header_value("=?UTF-8*en?Q?caf=C3=A9?="), "caf\u{e9}");
+        // Payload with a space is not a valid encoded-word.
+        assert!(decode_header_value("=?UTF-8?B?aGVs bG8=?=").contains("=?"));
+        assert_eq!(decode_charset(&[0x81], "windows-1252"), "\u{fffd}");
+        assert_eq!(decode_charset(&[0xe9], "us-ascii"), "\u{fffd}");
+        assert_eq!(decode_charset("hi".as_bytes(), "utf-8*en"), "hi");
+        assert!(base64_decode("QQ==QQ==").is_none(), "data after padding");
+        assert!(base64_decode("Q").is_none());
+        assert_eq!(base64_decode("QQ==").unwrap(), b"A".to_vec());
+        assert_eq!(base64_decoded_len("aGVsbG8="), Some(5));
+        assert_eq!(base64_decoded_len("QQ"), Some(1));
+    }
+
+    #[test]
+    fn leap2_rules_search_and_draft_bounds() {
+        let mut store = demo_mailbox(NOW);
+        let acc = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        // Empty needle never matches everything.
+        assert!(!Condition::SubjectContains(String::new())
+            .matches(&store.folder_messages(&inbox)[0].clone()));
+        let rule = Rule {
+            id: "r-leap2".into(),
+            name: "archive ci".into(),
+            enabled: true,
+            mode: MatchMode::All,
+            conditions: vec![Condition::FromDomain("crabby.local".into())],
+            actions: vec![RuleAction::MoveToArchive, RuleAction::AddLabel("ci".into())],
+            stop_processing: false,
+        };
+        assert!(rule.validate().is_empty());
+        store.rules = vec![rule];
+        let (touched, log) = run_rules_on_inbox(&mut store, &acc);
+        assert!(touched >= 1 && log.iter().any(|l| l.contains("archive")));
+        // Rule JSON round-trip for the new variants.
+        let back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert_eq!(back.rules[0].conditions, store.rules[0].conditions);
+        assert_eq!(back.rules[0].actions, store.rules[0].actions);
+        // Search limit/offset page deterministically.
+        let page1 = store.search(&SearchQuery {
+            limit: Some(2),
+            ..SearchQuery::default()
+        });
+        let page2 = store.search(&SearchQuery {
+            limit: Some(2),
+            offset: 2,
+            ..SearchQuery::default()
+        });
+        assert_eq!(page1.len(), 2);
+        assert!(page1.iter().all(|a| page2.iter().all(|b| a.id != b.id)));
+        // Draft bounds.
+        let mut draft = ComposeDraft::new("d1", &acc, NOW);
+        draft.to = vec!["maya@example.com".into(), "MAYA@example.com".into()];
+        draft.subject = "x".repeat(2000);
+        assert!(draft.validate().iter().any(|e| e.contains("subject")));
+        assert!(draft.warnings().iter().any(|w| w.contains("duplicate")));
+    }
+
+    #[test]
+    fn leap2_json_depth_and_address_hardening() {
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        assert!(parse_json(&deep).is_err());
+        assert!(!is_valid_email(".maya@example.com"));
+        assert!(!is_valid_email("ma..ya@example.com"));
+        assert!(!is_valid_email("maya@-example.com"));
+        assert!(is_valid_email("maya+tag@example.co.uk"));
+        let list =
+            parse_address_list("(comment, with comma) Maya <maya@example.com>, sam@example.com");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].email, "maya@example.com");
     }
 }

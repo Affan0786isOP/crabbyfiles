@@ -35,7 +35,13 @@ cargo test --manifest-path crates/crabby-mail/Cargo.toml
 - MIME basics: header unfolding, RFC 2047 encoded-words (B/Q),
   address-list parsing, RFC 2822 dates, `multipart/*` walking with
   `text/plain` extraction, attachment metadata, base64 and
-  quoted-printable bodies.
+  quoted-printable bodies. Leap-2 hardening: hostile-input bounds
+  everywhere (headers/parts/attachments/body/search/rules/queue),
+  line-anchored boundary splitting, RFC 2231 filename parameters
+  and continuations, nested `message/rfc822` walking,
+  traversal/reserved-name/bidi-safe attachment filenames,
+  strict base64 shape, and oversized attachments kept as honest
+  metadata (sized without decoding) for section re-fetch.
 - Thread grouping via References / In-Reply-To, with a
   normalized-subject fallback for reply chains.
 - Search / filter: free-text tokens plus folder, unread, flagged,
@@ -44,9 +50,12 @@ cargo test --manifest-path crates/crabby-mail/Cargo.toml
 - Compose drafts with autosave state (dirty flag, revision counter,
   idle-based autosave, "Autosaved locally" label), validation, and
   queue-to-Outbox. Reply / Forward prefill with quoted original.
-- Rules / filters: conditions (from/to/subject/body contains, has
-  attachment, is unread; all/any) to actions (move to folder/trash,
-  mark read, flag, add label), with stop-processing.
+- Rules / filters: conditions (from/to/subject/body contains,
+  from-domain, label, attachment name, has attachment, is
+  unread/flagged, date before/after; all/any) to actions (move
+  to folder/trash/archive, mark read/unread, flag/unflag, add
+  label), with stop-processing and structural validation.
+  Empty needles never match.
 - Local JSON store (`mailbox.json`) under the app data dir
   (`CRABBY_MAIL_DATA_DIR` override; `%APPDATA%\CrabbyMail` on
   Windows, `~/Library/Application Support/CrabbyMail` on macOS,
@@ -245,3 +254,19 @@ opt-in, and `send_message` / `delete_permanently` /
 grantable. Chrome follows `--locale` (strict en|es|fr|de),
 then `CRABBY_LOCALE`/`LC_ALL`/`LANG`; sync status detail
 stays English.
+
+## Leap-2 (2026-12-17)
+
+Depth/hardening bundle, direct-to-main: MIME bounds and RFC 2231,
+IMAP/SMTP wire bounds (response literal/untagged caps, capability
+sanitization, strict UID sets, token-exact flags, SMTP multiline
+code consistency, recipient/raw caps), outgoing header folding
+with <=75-char encoded-words and RFC 2231 filename parameters,
+search pagination (limit/offset) with Unicode folding, draft
+size/recipient/attachment validation, corrupt outbox entries
+parked as Failed instead of sent, JSON nesting cap, unique
+atomic-save temp files with directory fsync, agent `health`
+counts-only verb with a bounded audit ring and export caps, and
+a 105-key en/es/fr/de chrome catalog. Local gate: crabby-mail
+165 lib + 5 bin tests. Real-server interop, screenshots, and
+native-speaker review remain owed (see GAPS.md).
