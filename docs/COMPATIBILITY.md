@@ -180,10 +180,17 @@ gaming import <settings.txt> [--program <exe>] |
   handshake, window/clipboard/drag-drop/heartbeat messages, a
   host-side session validator holding every message to the
   negotiated caps and `ClipboardPolicy`, and a
-  `guest-agent check <capture.bin>` CLI) — but there is no
-  socket, no guest binary, and no live channel; a real
-  transport (virtio-serial / vdagent-style) and the guest-side
-  agent remain owed. Snapshot reconciliation against a
+  `guest-agent check <capture.bin>` CLI), and the guest-side
+  client exists (`guest_agent_client.rs`, CLI
+  `guest-agent client <socket>`, dry-run unless `--execute`):
+  the hello-ack is pinned to the offered caps/version, outbound
+  messages are held to the negotiated caps and the advertised
+  clipboard ceiling, and inbound host messages are validated
+  over a Unix socket that must already exist (never created).
+  But there is still no guest agent binary enumerating real
+  guest windows/clipboard and no live channel; a real transport
+  (virtio-serial / vdagent-style) wiring remains owed, and
+  client evidence is fixture socket servers only. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing
