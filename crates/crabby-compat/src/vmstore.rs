@@ -16,7 +16,7 @@
 //! deliberately not load errors: they depend on the machine the
 //! plan runs on, not on the stored spec.
 
-use crate::textfmt::{esc, refuse_symlinked_store_parent, unesc};
+use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc};
 use crate::vfio::PciAddress;
 use crate::vm::{
     validate_vm_spec, FirmwareSpec, GuestOs, HostCaps, LookingGlassVm, NetworkMode, SeamlessVmSpec,
@@ -524,7 +524,7 @@ fn parse_share_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
 /// `(registry, skipped_lines, existed)`.
 pub fn load_vm_registry_file(path: &Path) -> std::io::Result<(VmRegistry, usize, bool)> {
     use std::io::Read;
-    let file = match std::fs::File::open(path) {
+    let file = match open_store_file(path, "VM registry") {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok((VmRegistry::new(), 0, false));

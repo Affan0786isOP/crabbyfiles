@@ -75,7 +75,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   symlinked target or symlinked parent directory (shared guard
   across the compat text stores: learning, profiles, gaming,
   lifecycle, prefix/image/VM registries), and reads are capped
-  at 1 MiB. Other compat text inputs share the cap and refuse
+  at 1 MiB. Store loads (and the `--profile-store` reader) open
+  no-follow and non-blocking, so a symlinked or fifo store path
+  refuses instead of being followed or hanging the CLI,
+  matching the save-side refusal. Other compat text inputs share the cap and refuse
   non-regular files (`image reconcile` snapshot listing,
   `gaming import` settings, association mimeapps/desktop
   reads — install/uninstall refuse an oversized mimeapps.list

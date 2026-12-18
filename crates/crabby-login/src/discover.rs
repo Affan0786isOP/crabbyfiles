@@ -31,7 +31,27 @@ pub const MAX_SESSIONS: usize = 128;
 const MAX_LINE_CHARS: usize = 4096;
 
 fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
-    let file = std::fs::File::open(path)?;
+    // O_NONBLOCK + fstat: a fifo planted at a session/passwd
+    // path must refuse, never block greeter discovery on open.
+    // Symlinks to a regular file are still followed.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0004;
+        options.custom_flags(flags);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
     let mut buf = Vec::new();
     file.take(max_bytes).read_to_end(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
@@ -481,6 +501,14 @@ spoof:x:1006:1006:Evil\u{202e}Name:/home/spoof:/bin/zsh
         let sessions = discover_sessions_in(&[(dir, SessionKind::Wayland)]);
         let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["Real"]);
+        // A fifo readout path refuses, never blocks discovery.
+        let fifo = base.join("passwd-fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(read_bounded(&fifo, MAX_PASSWD_BYTES).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

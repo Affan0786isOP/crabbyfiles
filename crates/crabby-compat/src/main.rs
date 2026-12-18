@@ -66,7 +66,9 @@ use crabby_compat::vmimage::{
     Snapshot, SnapshotKind,
 };
 use crabby_compat::vmstore::{load_vm_registry_file, save_vm_registry_file};
-use crabby_compat::{open_regular_file, read_bounded_text, read_head_bytes, MAX_TEXT_INPUT_BYTES};
+use crabby_compat::{
+    open_regular_file, open_store_file, read_bounded_text, read_head_bytes, MAX_TEXT_INPUT_BYTES,
+};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -323,35 +325,33 @@ fn parse_vm_share_options(
 /// capped at 1 MiB and non-UTF-8 is refused; corrupt lines are
 /// counted and reported, matching the store parser.
 fn load_profile_store_flag(store_path: &std::path::Path) -> Result<(ProfileStore, usize), String> {
-    // Regular-file gate before open: a FIFO/device store would
-    // block in read_capped, and a symlinked store is not followed
-    // (same guard as the profile store file loader, #394).
-    match std::fs::symlink_metadata(store_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(format!(
-                "refusing to read profile store {} through a symlink",
-                store_path.display()
-            ));
-        }
-        Ok(meta) if !meta.is_file() => {
-            return Err(format!(
-                "profile store {} exists and is not a file",
-                store_path.display()
-            ));
-        }
-        _ => {}
-    }
-    let bytes = match read_capped(store_path, 1024 * 1024) {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            return Err(format!(
-                "profile store {} exceeds the 1 MiB cap",
-                store_path.display()
-            ))
-        }
+    // No-follow non-blocking open (same guard as the profile
+    // store file loader): a FIFO/device store refuses instead
+    // of blocking, and a symlinked store is not followed, with
+    // no stat-then-open swap window.
+    let bytes = match open_store_file(
+        store_path,
+        &format!("profile store {}", store_path.display()),
+    )
+    .and_then(|file| {
+        let mut bytes = Vec::new();
+        file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }) {
+        Ok(b) if b.len() as u64 > 1024 * 1024 => None,
+        Ok(b) => Some(b),
         Err(e) => {
             return Err(format!(
                 "cannot read profile store {}: {e}",
+                store_path.display()
+            ))
+        }
+    };
+    let bytes = match bytes {
+        Some(b) => b,
+        None => {
+            return Err(format!(
+                "profile store {} exceeds the 1 MiB cap",
                 store_path.display()
             ))
         }
