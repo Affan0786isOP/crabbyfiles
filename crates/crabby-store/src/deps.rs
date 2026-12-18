@@ -1,9 +1,12 @@
-//! Dependency / conflict resolution planning (Leap-2).
+//! Dependency / conflict resolution planning (Leap-2; signed
+//! manifest lines Leap-8).
 //!
-//! The signed manifest format carries no dependency lines yet, so
-//! relations are supplied by the caller (host policy / a future
-//! signed `depends:` line) and this module is the pure planner
-//! over them: given requested apps, declared relations, the
+//! Relations come from the signature-verified manifest
+//! (`depends:` / `conflicts:` lines, see
+//! [`relations_from_manifest`]) and may be extended, never
+//! weakened, by caller-declared relations (host policy) via
+//! [`merge_relations`]. This module is the pure planner over
+//! them: given requested apps, declared relations, the
 //! offered (manifest) entries and what is installed, it produces
 //! a deterministic install order (dependencies first) or the
 //! exact blockers. It installs nothing and trusts nothing: the
@@ -22,7 +25,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::preflight::{assess_space, SpaceRequirement, SpaceVerdict};
-use crate::{ManifestEntry, Version};
+use crate::{Manifest, ManifestEntry, Version};
 
 pub const MAX_RESOLVE_APPS: usize = 1_024;
 pub const MAX_RELATIONS: usize = 4_096;
@@ -116,6 +119,118 @@ impl ResolutionPlan {
             self.total_peak_bytes
         )
     }
+}
+
+/// Relations declared by a signature-verified manifest
+/// (Leap-8): one row per entry that carries signed
+/// `depends:`/`conflicts:` lines, in manifest order. Entries
+/// with no signed relations get no row. The caller must have
+/// verified the manifest signature first; this only reshapes
+/// already-trusted data for the planner.
+pub fn relations_from_manifest(manifest: &Manifest) -> Vec<AppRelations> {
+    manifest
+        .entries
+        .iter()
+        .filter(|e| !e.depends_on.is_empty() || !e.conflicts_with.is_empty())
+        .map(|e| AppRelations {
+            app_id: e.app_id.clone(),
+            depends_on: e.depends_on.clone(),
+            conflicts_with: e.conflicts_with.clone(),
+        })
+        .collect()
+}
+
+/// Merge signed relations with caller-declared ones (Leap-8).
+/// The union wins: a caller may add dependencies/conflicts or
+/// raise a minimum version, but can never drop or weaken what
+/// the publisher signed. Duplicate rows (within either side)
+/// fold into one row per app, first-seen order; for a repeated
+/// dependency the stricter (higher) minimum is kept, and an
+/// absent minimum never overrides a stated one.
+pub fn merge_relations(signed: &[AppRelations], caller: &[AppRelations]) -> Vec<AppRelations> {
+    let mut merged: Vec<AppRelations> = Vec::new();
+    for row in signed.iter().chain(caller.iter()) {
+        let idx = match merged.iter().position(|r| r.app_id == row.app_id) {
+            Some(i) => i,
+            None => {
+                merged.push(AppRelations {
+                    app_id: row.app_id.clone(),
+                    depends_on: Vec::new(),
+                    conflicts_with: Vec::new(),
+                });
+                merged.len() - 1
+            }
+        };
+        for dep in &row.depends_on {
+            match merged[idx]
+                .depends_on
+                .iter_mut()
+                .find(|d| d.app_id == dep.app_id)
+            {
+                Some(existing) => {
+                    if let Some(min) = &dep.min_version {
+                        if existing.min_version.as_ref().is_none_or(|cur| min > cur) {
+                            existing.min_version = Some(min.clone());
+                        }
+                    }
+                }
+                None => merged[idx].depends_on.push(dep.clone()),
+            }
+        }
+        for conflict in &row.conflicts_with {
+            if !merged[idx].conflicts_with.contains(conflict) {
+                merged[idx].conflicts_with.push(conflict.clone());
+            }
+        }
+    }
+    merged
+}
+
+/// Why installing `entry` right now would violate its signed
+/// relations (Leap-8), against the currently installed set:
+/// every dependency must already be installed at its minimum
+/// or newer, and no conflict may be installed. Empty = clear.
+/// This is the single-app install gate; multi-app installs go
+/// through [`resolve_install`], which orders dependencies
+/// first instead of refusing.
+pub fn signed_install_blockers(
+    entry: &ManifestEntry,
+    installed: &[(String, Version)],
+) -> Vec<String> {
+    let mut blockers = Vec::new();
+    for dep in &entry.depends_on {
+        match installed.iter().find(|(id, _)| id == &dep.app_id) {
+            None => blockers.push(match &dep.min_version {
+                Some(min) => format!(
+                    "{} requires {} v{min} or newer, which is not installed; install it first (or resolve the set together)",
+                    entry.app_id, dep.app_id
+                ),
+                None => format!(
+                    "{} requires {}, which is not installed; install it first (or resolve the set together)",
+                    entry.app_id, dep.app_id
+                ),
+            }),
+            Some((_, have)) => {
+                if let Some(min) = &dep.min_version {
+                    if have < min {
+                        blockers.push(format!(
+                            "{} requires {} v{min} or newer, but v{have} is installed; update it first",
+                            entry.app_id, dep.app_id
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for conflict in &entry.conflicts_with {
+        if installed.iter().any(|(id, _)| id == conflict) {
+            blockers.push(format!(
+                "{} conflicts with installed {conflict}; uninstall it first (nothing is removed automatically)",
+                entry.app_id
+            ));
+        }
+    }
+    blockers
 }
 
 fn id_ok(id: &str) -> bool {
@@ -475,6 +590,8 @@ mod tests {
             deltas: Vec::new(),
             security_floor: None,
             revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
         }
     }
 
@@ -615,5 +732,90 @@ mod tests {
             .blockers
             .iter()
             .any(|b| b.contains("depends on itself")));
+    }
+
+    #[test]
+    fn leap8_signed_relations_extract_merge_and_gate_install() {
+        // Extraction: only entries carrying signed lines get a
+        // row, in manifest order.
+        let mut app = entry("app", "1.0.0", 100);
+        app.depends_on = vec![Dependency {
+            app_id: "lib".into(),
+            min_version: Some(v("2.0.0")),
+        }];
+        app.conflicts_with = vec!["legacy".into()];
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-18T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: None,
+            entries: vec![app.clone(), entry("lib", "2.1.0", 50)],
+        };
+        let signed = relations_from_manifest(&manifest);
+        assert_eq!(signed.len(), 1);
+        assert_eq!(signed[0].app_id, "app");
+        assert_eq!(signed[0].depends_on[0].min_version, Some(v("2.0.0")));
+
+        // Merge: caller additions union in, a caller minimum
+        // below the signed one never weakens it, a higher one
+        // tightens, and signed conflicts survive a caller row
+        // that omits them.
+        let caller = vec![
+            rel("app", &[("lib", Some("1.0.0")), ("util", None)], &[]),
+            rel("util", &[("core", None)], &[]),
+        ];
+        let merged = merge_relations(&signed, &caller);
+        let app_row = merged.iter().find(|r| r.app_id == "app").unwrap();
+        assert_eq!(app_row.depends_on.len(), 2);
+        assert_eq!(
+            app_row
+                .depends_on
+                .iter()
+                .find(|d| d.app_id == "lib")
+                .unwrap()
+                .min_version,
+            Some(v("2.0.0")),
+            "signed minimum is not weakened by the caller"
+        );
+        assert_eq!(app_row.conflicts_with, vec!["legacy".to_string()]);
+        let tightened = merge_relations(&signed, &[rel("app", &[("lib", Some("2.5.0"))], &[])]);
+        assert_eq!(
+            tightened[0].depends_on[0].min_version,
+            Some(v("2.5.0")),
+            "caller may tighten"
+        );
+        // The merged graph resolves dependencies first.
+        let offered = vec![
+            entry("app", "1.0.0", 100),
+            entry("lib", "2.1.0", 50),
+            entry("util", "1.0.0", 10),
+            entry("core", "1.0.0", 10),
+        ];
+        let plan = resolve_install(&["app".into()], &merged, &offered, &[]);
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        let ids: Vec<&str> = plan.ordered.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(ids.last(), Some(&"app"));
+        assert!(ids.iter().position(|i| *i == "lib") < ids.iter().position(|i| *i == "app"));
+
+        // Single-app install gate: missing dependency, too-old
+        // dependency, and installed conflict each block with a
+        // named reason; satisfied set is clear.
+        let blockers = signed_install_blockers(&app, &[]);
+        assert_eq!(blockers.len(), 1);
+        assert!(blockers[0].contains("requires lib v2.0.0"), "{blockers:?}");
+        let blockers = signed_install_blockers(&app, &[("lib".into(), v("1.9.0"))]);
+        assert!(
+            blockers[0].contains("but v1.9.0 is installed"),
+            "{blockers:?}"
+        );
+        let blockers = signed_install_blockers(
+            &app,
+            &[("lib".into(), v("2.0.0")), ("legacy".into(), v("0.9.0"))],
+        );
+        assert_eq!(blockers.len(), 1);
+        assert!(blockers[0].contains("conflicts with installed legacy"));
+        assert!(signed_install_blockers(&app, &[("lib".into(), v("2.1.0"))]).is_empty());
+        // No signed relations = never blocked by this gate.
+        assert!(signed_install_blockers(&entry("plain", "1.0.0", 1), &[]).is_empty());
     }
 }

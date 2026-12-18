@@ -39,7 +39,10 @@
 use std::path::Path;
 
 use crate::channels::Channel;
-use crate::deps::{resolve_install, AppRelations, ResolutionPlan};
+use crate::deps::{
+    merge_relations, relations_from_manifest, resolve_install, signed_install_blockers,
+    AppRelations, ResolutionPlan,
+};
 use crate::schedule::{
     probe_real_host_conditions, AutoUpdatePolicy, DeviceConditions, HostProbe, PendingUpdate,
     QueuePlan,
@@ -383,6 +386,19 @@ impl AgentApi {
                         me.version, r.reason
                     ));
                 }
+                // Signed depends/conflicts (Leap-8): a single-app
+                // install refuses until dependencies are present
+                // and conflicts are gone; resolve_plan orders a
+                // whole set instead.
+                let installed_set: Vec<(String, crate::Version)> = self
+                    .store
+                    .installed()
+                    .into_iter()
+                    .map(|(id, v)| (id.clone(), v.clone()))
+                    .collect();
+                for blocker in signed_install_blockers(me, &installed_set) {
+                    push(blocker);
+                }
                 if let ManifestFreshness::Expired { .. } =
                     assess_manifest_freshness(manifest, now, None, i64::MAX / 2)
                 {
@@ -604,17 +620,17 @@ impl AgentApi {
         Ok(plan)
     }
 
-    /// Resolve a multi-app install against caller-declared
-    /// dependency/conflict relations (Leap-6 wiring of the
-    /// Leap-2 `deps` planner, which was library-only). Plan
-    /// only: installs and removes nothing. Offered versions
-    /// come solely from the verified manifest this facade
-    /// accepted — with none loaded the plan carries that as an
-    /// explicit blocker and only already-satisfied installed
-    /// apps can resolve; caller relations are never trusted
-    /// for versions, sizes or revocation. The signed manifest
-    /// still carries no dependency lines, so relations remain
-    /// host-declared until it does. Read-only; audited.
+    /// Resolve a multi-app install against dependency/conflict
+    /// relations (Leap-6 wiring of the Leap-2 `deps` planner;
+    /// signed manifest lines Leap-8). Plan only: installs and
+    /// removes nothing. Offered versions come solely from the
+    /// verified manifest this facade accepted — with none
+    /// loaded the plan carries that as an explicit blocker and
+    /// only already-satisfied installed apps can resolve.
+    /// Signed `depends:`/`conflicts:` lines from that manifest
+    /// always apply; caller relations may add or tighten but
+    /// never drop or weaken them, and are never trusted for
+    /// versions, sizes or revocation. Read-only; audited.
     /// Oversized inputs are refused, not truncated.
     pub fn resolve_plan(
         &mut self,
@@ -668,7 +684,13 @@ impl AgentApi {
                 ),
             ),
         };
-        let mut plan = resolve_install(requested, relations, &offered, &installed);
+        let signed_relations = self
+            .verified_manifest
+            .as_ref()
+            .map(relations_from_manifest)
+            .unwrap_or_default();
+        let merged = merge_relations(&signed_relations, relations);
+        let mut plan = resolve_install(requested, &merged, &offered, &installed);
         if let Some(blocker) = manifest_blocker {
             // An all-satisfied plan needs no offered bytes, so
             // the missing manifest only blocks when something
@@ -831,7 +853,7 @@ impl AgentApi {
             ),
             mk(
                 "resolve_plan",
-                "Dependency/conflict resolution over caller relations + verified manifest (plan only)",
+                "Dependency/conflict resolution over signed manifest relations plus caller additions (plan only)",
                 self.permissions.can_read,
                 false,
                 read_reason,
@@ -1127,6 +1149,21 @@ impl AgentApi {
                 ),
             ));
         }
+        // Signed depends/conflicts (Leap-8) gate the install
+        // itself, not just the plan: dependencies must already
+        // be installed at their minimum and conflicts absent.
+        {
+            let installed_set: Vec<(String, crate::Version)> = self
+                .store
+                .installed()
+                .into_iter()
+                .map(|(id, v)| (id.clone(), v.clone()))
+                .collect();
+            let blockers = signed_install_blockers(&entry, &installed_set);
+            if !blockers.is_empty() {
+                return Err(refuse(self, format!("refused: {}", blockers.join("; "))));
+            }
+        }
         // The accepted manifest may have expired since it was
         // loaded; expiry refuses installs, not just loads.
         if let Some(manifest) = &self.verified_manifest {
@@ -1263,6 +1300,8 @@ mod tests {
                 deltas: Vec::new(),
                 security_floor: None,
                 revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -1447,6 +1486,8 @@ mod tests {
                     deltas: Vec::new(),
                     security_floor: None,
                     revoked: Vec::new(),
+                    depends_on: Vec::new(),
+                    conflicts_with: Vec::new(),
                 }],
             };
             let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -1501,6 +1542,8 @@ mod tests {
                 deltas: Vec::new(),
                 security_floor: Some(Version::parse("0.1.5").unwrap()),
                 revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -1545,6 +1588,8 @@ mod tests {
             deltas: Vec::new(),
             security_floor: None,
             revoked,
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
         };
         let write = |name: &str, rollout: Option<u8>, e: ManifestEntry| {
             let signed = SignedManifest::sign(
@@ -1660,6 +1705,8 @@ mod tests {
                     deltas: Vec::new(),
                     security_floor: None,
                     revoked: Vec::new(),
+                    depends_on: Vec::new(),
+                    conflicts_with: Vec::new(),
                 }],
             };
             let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -1731,6 +1778,8 @@ mod tests {
                 deltas: Vec::new(),
                 security_floor: None,
                 revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
             }],
         };
         let path = dir.join("manifest-expiry.txt");
@@ -1976,6 +2025,93 @@ mod tests {
             },
         );
         assert!(blind.resolve_plan(&requested, &relations, 1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap8_signed_relations_apply_without_caller_and_gate_install() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-signed-deps-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let mut api = AgentApi::new(
+            Some(pubkey),
+            "stable",
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        // Manifest whose files entry carries a signed dependency
+        // on the store app; the caller declares nothing.
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: None,
+            entries: vec![ManifestEntry {
+                app_id: "com.crabbyfiles.files".into(),
+                version: Version::parse("0.1.4").unwrap(),
+                size_bytes: ARTIFACT.len() as u64,
+                sha256_hex: crate::hex_encode(&foundation::crypto::sha256(ARTIFACT)),
+                url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.4.zip".into(),
+                release_notes: String::new(),
+                deltas: Vec::new(),
+                security_floor: None,
+                revoked: Vec::new(),
+                depends_on: vec![crate::deps::Dependency {
+                    app_id: "com.crabbyfiles.store".into(),
+                    min_version: Some(Version::parse("0.9.0").unwrap()),
+                }],
+                conflicts_with: Vec::new(),
+            }],
+        };
+        let signed = crate::SignedManifest::sign(manifest, &SEED).unwrap();
+        let path = dir.join("signed-deps-manifest.txt");
+        std::fs::write(&path, signed.to_text()).unwrap();
+        let now = 1_797_379_200 + 300;
+        api.load_manifest(&path, true, now).unwrap();
+
+        // Resolve with zero caller relations still sees the
+        // signed dependency and blocks while it is missing.
+        let requested = vec!["com.crabbyfiles.files".to_string()];
+        let plan = api.resolve_plan(&requested, &[], now + 1).unwrap();
+        assert!(!plan.can_proceed(), "{:?}", plan.blockers);
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|b| b.contains("com.crabbyfiles.store")),
+            "{:?}",
+            plan.blockers
+        );
+        // Install plan and install itself refuse the same way.
+        let view = api.install_plan("com.crabbyfiles.files", now + 2).unwrap();
+        assert!(!view.can_proceed_real);
+        assert!(
+            view.blockers
+                .iter()
+                .any(|b| b.contains("requires com.crabbyfiles.store v0.9.0")),
+            "{:?}",
+            view.blockers
+        );
+        let err = api
+            .install("com.crabbyfiles.files", ARTIFACT, true, now + 3)
+            .unwrap_err();
+        assert!(err.contains("requires com.crabbyfiles.store"), "{err}");
+
+        // Once the dependency is installed at a satisfying
+        // version, resolve orders it first and install proceeds.
+        api.store
+            .set_installed("com.crabbyfiles.store", Version::parse("1.0.0").unwrap());
+        let plan = api.resolve_plan(&requested, &[], now + 4).unwrap();
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        let ids: Vec<&str> = plan.ordered.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(ids, vec!["com.crabbyfiles.store", "com.crabbyfiles.files"]);
+        api.install("com.crabbyfiles.files", ARTIFACT, true, now + 5)
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
