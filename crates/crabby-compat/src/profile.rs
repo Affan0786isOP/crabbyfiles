@@ -649,6 +649,28 @@ pub const MAX_PROFILE_STORE_BYTES: u64 = 1024 * 1024;
 /// [`ProfileStore::parse`].
 pub fn load_profile_store_file(path: &Path) -> std::io::Result<(ProfileStore, usize, bool)> {
     use std::io::Read;
+    // Mirror the save-side guards on load (Remy, #394): a
+    // symlinked store is not followed, and a FIFO/device at the
+    // path is refused instead of blocking in open() forever.
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((ProfileStore::new(), 0, false));
+        }
+        Err(e) => return Err(e),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to read profile store through a symlink",
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "profile store path exists and is not a file",
+            ));
+        }
+        Ok(_) => {}
+    }
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -702,6 +724,11 @@ pub fn save_profile_store_file(path: &Path, store: &ProfileStore) -> std::io::Re
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "profiles".to_string());
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Only remove the temp file if we created it: if create_new
+    // failed because something already sat at the predictable
+    // temp path, that pre-existing file is not ours to delete
+    // (Remy, #394).
+    let mut created = false;
     let write = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -712,12 +739,13 @@ pub fn save_profile_store_file(path: &Path, store: &ProfileStore) -> std::io::Re
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
+        created = true;
         file.write_all(store.to_text().as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
     })();
-    if write.is_err() {
+    if write.is_err() && created {
         let _ = std::fs::remove_file(&tmp);
     }
     write
@@ -883,7 +911,35 @@ mod tests {
             std::os::unix::fs::symlink(&target, &link).unwrap();
             assert!(save_profile_store_file(&link, &store()).is_err());
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+            // Load refuses the symlink too, and a directory.
+            assert!(load_profile_store_file(&link).is_err());
+            assert!(load_profile_store_file(&dir).is_err());
         }
+
+        // Hostile id/name/notes (newline, tab) are escaped by
+        // to_text and round-trip exactly — no line injection.
+        let mut hostile = ProfileStore::new();
+        hostile
+            .add(AppProfile {
+                id: "evil\tid".into(),
+                name: "Evil\nA\tfake\tprofile".into(),
+                matcher: ProfileMatch::FileName("evil.exe".into()),
+                settings: CompatSettings::default(),
+                notes: "line1\nline2\ttabbed".into(),
+            })
+            .unwrap();
+        let text = hostile.to_text();
+        assert_eq!(text.lines().filter(|l| l.starts_with("A\t")).count(), 1);
+        let (loaded, skipped) = ProfileStore::parse(&text);
+        assert_eq!(skipped, 0);
+        assert_eq!(loaded.profiles(), hostile.profiles());
+
+        // A pre-existing file at the predictable temp path is
+        // not deleted when create_new refuses.
+        let stale = dir.join(format!(".profiles.txt.tmp-{}", std::process::id()));
+        std::fs::write(&stale, "not ours").unwrap();
+        assert!(save_profile_store_file(&path, &store()).is_err());
+        assert_eq!(std::fs::read_to_string(&stale).unwrap(), "not ours");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

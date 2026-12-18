@@ -35,8 +35,13 @@ use crabby_compat::prefix::{
     save_registry_file, ManagedPrefix, PrefixArch, PrefixKind, PrefixPlan,
 };
 use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
-use crabby_compat::profile::{load_profile_store_file, profile_templates, save_profile_store_file, CompatSettings, ProfileMatch};
-use crabby_compat::qmp::{parse_message, parse_outbound, QmpCommand, QmpMessage, QmpSession, PasswordProtocol};
+use crabby_compat::profile::{
+    load_profile_store_file, profile_templates, save_profile_store_file, CompatSettings,
+    ProfileMatch,
+};
+use crabby_compat::qmp::{
+    parse_message, parse_outbound, PasswordProtocol, QmpCommand, QmpMessage, QmpSession,
+};
 use crabby_compat::qmp_transport::qmp_exec_unix;
 use crabby_compat::spice::{plan_spice, SpiceDisplay, SpiceListen, SpiceRequest};
 use crabby_compat::vfio::{
@@ -801,6 +806,17 @@ fn profile_cli(args: &[String]) -> ExitCode {
             println!("  {}", t.notes);
         }
         return ExitCode::SUCCESS;
+    }
+    // Validate subcommand + arity before touching the file, so
+    // a malformed invocation never opens the store (Remy, #394).
+    let arity_ok = match sub {
+        "list" => args.len() == 3,
+        "resolve" | "remove" => args.len() == 4,
+        "add-template" => args.len() >= 4,
+        _ => false,
+    };
+    if !arity_ok {
+        return usage();
     }
     let Some(file) = args.get(2) else {
         return usage();
