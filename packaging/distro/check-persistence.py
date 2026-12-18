@@ -23,13 +23,15 @@ FULL_UNION_TEMPLATE = "/ union\n"
 def check(text, full_union=False):
     allowed = "/" if full_union else "/home/crabby"
     problems = []
-    if len(text) > 4096:
+    # Byte lengths + full Cc control range, matching the Rust
+    # twin (is_control covers DEL/C1; len() there is bytes).
+    if len(text.encode()) > 4096:
         return ["conf is oversized (>4096 bytes)"]
-    if any(ord(c) < 32 and c not in "\n\t\r" for c in text):
+    if any((ord(c) < 32 or 127 <= ord(c) <= 159) and c not in "\n\t\r" for c in text):
         return ["conf contains control characters"]
     entries = []
     for lineno, raw in enumerate(text.splitlines(), 1):
-        if len(raw) > 256:
+        if len(raw.encode()) > 256:
             problems.append(f"line {lineno}: oversized line")
             continue
         line = raw.strip()
