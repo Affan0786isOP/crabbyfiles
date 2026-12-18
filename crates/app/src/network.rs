@@ -2363,11 +2363,12 @@ impl App {
         if self.network.session.is_none() {
             return false;
         }
-        let lines: Vec<&str> = if let Some(rest) = text.strip_prefix(CLIP_MARKER) {
-            rest.lines().skip(1).collect()
-        } else {
-            text.lines().collect()
+        // Same clipboard formats as local paste (marker, uri-list,
+        // GNOME copied-files, plain paths).
+        let Some(clip) = crabby_core::parse_clipboard_text(text) else {
+            return false;
         };
+        let lines: Vec<String> = clip.paths.iter().map(|p| p.display().to_string()).collect();
         let session = self.network.session.as_mut().unwrap();
         if !session.protocol.writable() {
             session.status = i18n::t("net.http_read_only");
@@ -2375,11 +2376,7 @@ impl App {
         }
         let mut done = 0usize;
         let mut errors = Vec::new();
-        for line in lines {
-            let line = line.trim().trim_start_matches("file://");
-            if line.is_empty() {
-                continue;
-            }
+        for line in &lines {
             let src = PathBuf::from(line);
             let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;

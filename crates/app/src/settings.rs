@@ -3015,6 +3015,10 @@ impl App {
                 let mut lines: Vec<(String, bool)> = vec![(dlg.shell_status.clone(), true)];
                 lines.extend(explanation.into_iter().map(|l| (l, false)));
                 lines.push((i18n::t("settings.shell_headless"), false));
+                lines.push((
+                    crabby_core::shell_extension_summary(crabby_core::ShellOs::current()),
+                    false,
+                ));
                 self.draw_card_lines(p, text, info, &lines, 24.0, 20.0);
                 for (act, rect) in &acts {
                     match act {

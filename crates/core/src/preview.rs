@@ -7,7 +7,10 @@
 //! - Hex preview.
 //! - Preview-handler dispatch ([`preview_document`]): image/PDF/audio/
 //!   video metadata, archive + Office/EPUB container listings, CSV/TSV
-//!   tables, JSON/XML structure, Markdown, text, and binary hex.
+//!   tables, JSON/XML structure, Markdown, fonts, email, calendar/
+//!   contact cards, shortcuts, executables, SQLite databases, PEM
+//!   certificates/keys (private-key material is never shown),
+//!   torrents, text, and binary hex.
 //!
 //! All parsers are defensive: truncated or hostile input yields `None` /
 //! partial fields, never a panic.
@@ -85,6 +88,15 @@ pub fn metadata_from_bytes(data: &[u8]) -> Option<Metadata> {
         return Some(m);
     }
     if let Some(m) = mp4_metadata(data) {
+        return Some(m);
+    }
+    if let Some(m) = font_metadata(data) {
+        return Some(m);
+    }
+    if let Some(m) = sqlite_metadata(data) {
+        return Some(m);
+    }
+    if let Some(m) = executable_metadata(data) {
         return Some(m);
     }
     None
@@ -798,6 +810,22 @@ pub enum PreviewHandlerKind {
     Markdown,
     Text,
     Binary,
+    Font,
+    Email,
+    /// iCalendar (.ics) events/tasks.
+    Calendar,
+    /// vCard (.vcf) contacts.
+    Contact,
+    /// .url / .desktop / .lnk shortcut files.
+    Shortcut,
+    /// ELF / PE / Mach-O / Java class executables (never executed).
+    Executable,
+    /// SQLite database header summary (never opened as a DB).
+    Database,
+    /// PEM certificate/key blocks (private material redacted).
+    Certificate,
+    /// BitTorrent metainfo (bencode, bounded parse).
+    Torrent,
 }
 
 impl PreviewHandlerKind {
@@ -814,6 +842,15 @@ impl PreviewHandlerKind {
             PreviewHandlerKind::Markdown => "markdown",
             PreviewHandlerKind::Text => "text",
             PreviewHandlerKind::Binary => "binary",
+            PreviewHandlerKind::Font => "font",
+            PreviewHandlerKind::Email => "email",
+            PreviewHandlerKind::Calendar => "calendar",
+            PreviewHandlerKind::Contact => "contact",
+            PreviewHandlerKind::Shortcut => "shortcut",
+            PreviewHandlerKind::Executable => "executable",
+            PreviewHandlerKind::Database => "database",
+            PreviewHandlerKind::Certificate => "certificate",
+            PreviewHandlerKind::Torrent => "torrent",
         }
     }
     pub fn label(self) -> &'static str {
@@ -829,6 +866,15 @@ impl PreviewHandlerKind {
             PreviewHandlerKind::Markdown => "Markdown",
             PreviewHandlerKind::Text => "Text",
             PreviewHandlerKind::Binary => "Binary data",
+            PreviewHandlerKind::Font => "Font",
+            PreviewHandlerKind::Email => "Email message",
+            PreviewHandlerKind::Calendar => "Calendar",
+            PreviewHandlerKind::Contact => "Contact card",
+            PreviewHandlerKind::Shortcut => "Shortcut",
+            PreviewHandlerKind::Executable => "Executable",
+            PreviewHandlerKind::Database => "Database",
+            PreviewHandlerKind::Certificate => "Certificate / key",
+            PreviewHandlerKind::Torrent => "Torrent",
         }
     }
 }
@@ -929,15 +975,62 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
     if data.starts_with(b"%PDF-") {
         return H::Pdf;
     }
+    if data.starts_with(b"II*\0")
+        || data.starts_with(b"MM\0*")
+        || data.starts_with(&[0, 0, 1, 0])
+        || data.starts_with(&[0, 0, 2, 0])
+    {
+        return H::Image;
+    }
     if data.starts_with(b"ID3")
         || data.starts_with(b"fLaC")
         || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE")
-        || data.starts_with(b"OggS")
+        || (data.starts_with(b"OggS") && ext != "ogv")
     {
         return H::Audio;
     }
+    if data.starts_with(b"OggS") || data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        // Ogg video, or Matroska/WebM EBML.
+        return if ext == "mka" { H::Audio } else { H::Video };
+    }
     if data.len() >= 12 && &data[4..8] == b"ftyp" {
-        return H::Video;
+        // ISO-BMFF brand decides: AVIF/HEIC are images and M4A/M4B
+        // are audio, not video (the old blanket Video was wrong).
+        return match &data[8..12] {
+            b"avif" | b"avis" | b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1" | b"heim"
+            | b"heis" => H::Image,
+            b"M4A " | b"M4B " | b"M4P " | b"F4A " => H::Audio,
+            _ => H::Video,
+        };
+    }
+    if is_font_magic(data) {
+        return H::Font;
+    }
+    if data.starts_with(b"SQLite format 3\0") {
+        return H::Database;
+    }
+    if is_executable_magic(data) {
+        return H::Executable;
+    }
+    if data.starts_with(b"-----BEGIN ") {
+        return H::Certificate;
+    }
+    if data.starts_with(&[0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00]) {
+        return H::Shortcut;
+    }
+    {
+        let head = &data[..data.len().min(4096)];
+        let head_text = String::from_utf8_lossy(head);
+        let trimmed = head_text.trim_start_matches('\u{feff}').trim_start();
+        if trimmed.starts_with("BEGIN:VCALENDAR") {
+            return H::Calendar;
+        }
+        if trimmed.starts_with("BEGIN:VCARD") {
+            return H::Contact;
+        }
+        if trimmed.starts_with("[InternetShortcut]") || trimmed.starts_with("[Desktop Entry]") {
+            return H::Shortcut;
+        }
     }
     if is_zip(data) {
         return match ext.as_str() {
@@ -953,7 +1046,16 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
     let textual = looks_like_text(data);
     match ext.as_str() {
         "csv" | "tsv" if textual => return H::Table,
-        "json" | "jsonl" | "xml" | "html" | "htm" | "svg" if textual => return H::Structured,
+        "svg" if textual => return H::Image,
+        "json" | "jsonl" | "xml" | "html" | "htm" if textual => return H::Structured,
+        "eml" | "mbox" if textual => return H::Email,
+        "msg" => return H::Email,
+        "ics" | "ical" if textual => return H::Calendar,
+        "vcf" if textual => return H::Contact,
+        "url" | "desktop" if textual => return H::Shortcut,
+        "lnk" => return H::Shortcut,
+        "torrent" => return H::Torrent,
+        "pem" | "crt" | "cer" | "key" if textual => return H::Certificate,
         "md" | "markdown" if textual => return H::Markdown,
         "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" => return H::Audio,
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "m4v" => return H::Video,
@@ -979,7 +1081,11 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
     let mut doc = PreviewDocument::new(handler);
     match handler {
         H::Image => {
+            if extension_of(name) == "svg" && looks_like_text(data) {
+                svg_preview(data, max_lines, &mut doc);
+            }
             if let Some(meta) = image_metadata(data) {
+                doc.field("Format", meta.kind);
                 doc.absorb(meta);
             }
             if let Some(meta) = metadata_from_bytes(data) {
@@ -991,9 +1097,18 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
             if let Some(meta) = metadata_from_bytes(data).or_else(|| wav_metadata(data)) {
                 doc.absorb(meta);
             }
+            if let Some(meta) = ogg_metadata(data) {
+                doc.absorb(meta);
+            }
         }
         H::Video => {
             if let Some(meta) = mp4_metadata(data) {
+                doc.absorb(meta);
+            }
+            if let Some(meta) = ebml_metadata(data) {
+                doc.absorb(meta);
+            }
+            if let Some(meta) = ogg_metadata(data) {
                 doc.absorb(meta);
             }
         }
@@ -1035,6 +1150,27 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
             );
             doc.truncated = tp.truncated;
         }
+        H::Font => {
+            if let Some(meta) = font_metadata(data) {
+                doc.absorb(meta);
+            }
+        }
+        H::Email => email_preview(name, data, max_lines, &mut doc),
+        H::Calendar => calendar_preview(data, max_lines, &mut doc),
+        H::Contact => contact_preview(data, max_lines, &mut doc),
+        H::Shortcut => shortcut_preview(name, data, &mut doc),
+        H::Executable => {
+            if let Some(meta) = executable_metadata(data) {
+                doc.absorb(meta);
+            }
+        }
+        H::Database => {
+            if let Some(meta) = sqlite_metadata(data) {
+                doc.absorb(meta);
+            }
+        }
+        H::Certificate => certificate_preview(data, max_lines, &mut doc),
+        H::Torrent => torrent_preview(data, max_lines, &mut doc),
         H::Binary => {
             let dump = preview_hex(data, max_lines.saturating_mul(16));
             doc.truncated = data.len() > max_lines.saturating_mul(16);
@@ -1059,7 +1195,13 @@ pub fn preview_document_file(path: &Path, max_lines: usize) -> Option<PreviewDoc
         | PreviewHandlerKind::Structured
         | PreviewHandlerKind::Markdown
         | PreviewHandlerKind::Text
-        | PreviewHandlerKind::Binary => 256 * 1024,
+        | PreviewHandlerKind::Binary
+        | PreviewHandlerKind::Email
+        | PreviewHandlerKind::Calendar
+        | PreviewHandlerKind::Contact
+        | PreviewHandlerKind::Shortcut
+        | PreviewHandlerKind::Certificate
+        | PreviewHandlerKind::Torrent => 256 * 1024,
         _ => 4 * 1024 * 1024,
     };
     if matches!(
@@ -1085,6 +1227,12 @@ pub fn preview_document_file(path: &Path, max_lines: usize) -> Option<PreviewDoc
                 | PreviewHandlerKind::Markdown
                 | PreviewHandlerKind::Text
                 | PreviewHandlerKind::Binary
+                | PreviewHandlerKind::Email
+                | PreviewHandlerKind::Calendar
+                | PreviewHandlerKind::Contact
+                | PreviewHandlerKind::Shortcut
+                | PreviewHandlerKind::Certificate
+                | PreviewHandlerKind::Torrent
         )
     {
         doc.truncated = true;
@@ -1482,6 +1630,77 @@ pub fn image_metadata(data: &[u8]) -> Option<Metadata> {
     } else if data.starts_with(&[0xFF, 0xD8]) {
         let (w, h) = jpeg_dimensions(data)?;
         ("JPEG image", w, h)
+    } else if (data.starts_with(b"II*\0") || data.starts_with(b"MM\0*")) && data.len() >= 8 {
+        // TIFF: first IFD offset, then tag 256/257 (width/height,
+        // SHORT or LONG). Defensive: any miss yields 0x0.
+        let le = data.starts_with(b"II");
+        let u16_at = |at: usize| -> Option<u16> {
+            let b: [u8; 2] = data.get(at..at + 2)?.try_into().ok()?;
+            Some(if le {
+                u16::from_le_bytes(b)
+            } else {
+                u16::from_be_bytes(b)
+            })
+        };
+        let u32_at = |at: usize| -> Option<u32> {
+            let b: [u8; 4] = data.get(at..at + 4)?.try_into().ok()?;
+            Some(if le {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            })
+        };
+        let (mut w, mut h) = (0u32, 0u32);
+        if let Some(ifd) = u32_at(4).map(|v| v as usize) {
+            let count = u16_at(ifd).unwrap_or(0) as usize;
+            for i in 0..count.min(512) {
+                let entry = ifd + 2 + i * 12;
+                let (Some(tag), Some(ty)) = (u16_at(entry), u16_at(entry + 2)) else {
+                    break;
+                };
+                let value = match ty {
+                    3 => u16_at(entry + 8).map(|v| v as u32),
+                    4 => u32_at(entry + 8),
+                    _ => None,
+                };
+                match (tag, value) {
+                    (256, Some(v)) => w = v,
+                    (257, Some(v)) => h = v,
+                    _ => {}
+                }
+            }
+        }
+        ("TIFF image", w, h)
+    } else if (data.starts_with(&[0, 0, 1, 0]) || data.starts_with(&[0, 0, 2, 0]))
+        && data.len() >= 8
+    {
+        // ICO/CUR directory: count, then 16-byte entries whose
+        // first two bytes are width/height (0 means 256).
+        let count = u16::from_le_bytes([data[4], data[5]]);
+        let (w, h) = if count > 0 && data.len() >= 8 {
+            (
+                if data[6] == 0 { 256 } else { data[6] as u32 },
+                if data[7] == 0 { 256 } else { data[7] as u32 },
+            )
+        } else {
+            (0, 0)
+        };
+        let mut meta = Metadata::new(if data[2] == 2 { "Cursor" } else { "Icon" });
+        meta.push("Images", count.to_string());
+        if w > 0 {
+            meta.push("Dimensions", format!("{w} × {h} px"));
+        }
+        return Some(meta);
+    } else if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        (
+            match &data[8..12] {
+                b"avif" | b"avis" => "AVIF image",
+                b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1" => "HEIF image",
+                _ => return None,
+            },
+            0,
+            0,
+        )
     } else if data.len() >= 2 && data[0] == b'P' && (b'1'..=b'6').contains(&data[1]) {
         let text = String::from_utf8_lossy(&data[..data.len().min(256)]);
         let mut nums = text
@@ -1647,6 +1866,1011 @@ pub fn mp4_metadata(data: &[u8]) -> Option<Metadata> {
     }
     boxes(data, 0, data.len(), 0, &mut meta);
     Some(meta)
+}
+
+// ---------------------------------------------------------------------------
+// Font / email / calendar / contact / shortcut / executable / database /
+// certificate / torrent / SVG / Ogg / EBML handlers. Same contract as
+// the rest of this module: bounded, defensive, inert (nothing is
+// executed, opened as a database, or resolved over the network), and
+// private-key material is never echoed into a preview.
+// ---------------------------------------------------------------------------
+
+fn is_font_magic(data: &[u8]) -> bool {
+    data.starts_with(&[0, 1, 0, 0])
+        || data.starts_with(b"OTTO")
+        || data.starts_with(b"true")
+        || data.starts_with(b"typ1")
+        || data.starts_with(b"ttcf")
+        || data.starts_with(b"wOFF")
+        || data.starts_with(b"wOF2")
+}
+
+fn be_u16(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
+}
+fn be_u32(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Font metadata: sfnt (TTF/OTF/TTC) table directory + `name` table
+/// family/full/version, `head` units-per-em, `maxp` glyph count;
+/// WOFF/WOFF2 headers (no decompression — flavor and table count
+/// only, stated as such).
+pub fn font_metadata(data: &[u8]) -> Option<Metadata> {
+    if !is_font_magic(data) {
+        return None;
+    }
+    let mut meta = Metadata::new("Font");
+    if data.starts_with(b"wOFF") || data.starts_with(b"wOF2") {
+        let woff2 = data.starts_with(b"wOF2");
+        meta.push(
+            "Format",
+            if woff2 {
+                "WOFF2 web font"
+            } else {
+                "WOFF web font"
+            },
+        );
+        if let Some(flavor) = data.get(4..8) {
+            meta.push(
+                "Flavor",
+                match flavor {
+                    b"OTTO" => "OpenType/CFF".to_string(),
+                    [0, 1, 0, 0] => "TrueType".to_string(),
+                    other => String::from_utf8_lossy(other).trim().to_string(),
+                },
+            );
+        }
+        if let Some(n) = be_u16(data, 12) {
+            meta.push("Tables", n.to_string());
+        }
+        if woff2 {
+            if let Some(total) = be_u32(data, 16) {
+                meta.push("Uncompressed size", format!("{total} bytes"));
+            }
+        } else if let Some(total) = be_u32(data, 16) {
+            meta.push("Uncompressed size", format!("{total} bytes"));
+        }
+        return Some(meta);
+    }
+    // TTC: first font offset at byte 12; parse that font.
+    let base = if data.starts_with(b"ttcf") {
+        meta.push("Format", "TrueType Collection");
+        if let Some(n) = be_u32(data, 8) {
+            meta.push("Fonts in collection", n.to_string());
+        }
+        be_u32(data, 12)? as usize
+    } else {
+        meta.push(
+            "Format",
+            if data.starts_with(b"OTTO") {
+                "OpenType/CFF font"
+            } else {
+                "TrueType font"
+            },
+        );
+        0
+    };
+    let num_tables = be_u16(data, base + 4)? as usize;
+    if num_tables > 512 {
+        return Some(meta);
+    }
+    meta.push("Tables", num_tables.to_string());
+    let table = |tag: &[u8; 4]| -> Option<(usize, usize)> {
+        for i in 0..num_tables {
+            let rec = base + 12 + i * 16;
+            if data.get(rec..rec + 4)? == tag {
+                let off = be_u32(data, rec + 8)? as usize;
+                let len = be_u32(data, rec + 12)? as usize;
+                return Some((off, len));
+            }
+        }
+        None
+    };
+    if let Some((off, _)) = table(b"head") {
+        if let Some(upem) = be_u16(data, off + 18) {
+            if upem > 0 {
+                meta.push("Units per em", upem.to_string());
+            }
+        }
+    }
+    if let Some((off, _)) = table(b"maxp") {
+        if let Some(glyphs) = be_u16(data, off + 4) {
+            meta.push("Glyphs", glyphs.to_string());
+        }
+    }
+    if let Some((off, len)) = table(b"name") {
+        // name table: format, count, stringOffset, then records of
+        // (platform, encoding, language, nameID, length, offset).
+        let count = be_u16(data, off + 2).unwrap_or(0) as usize;
+        let storage = off + be_u16(data, off + 4).unwrap_or(0) as usize;
+        let wanted = [
+            (1u16, "Family"),
+            (2, "Style"),
+            (4, "Full name"),
+            (5, "Version"),
+            (6, "PostScript name"),
+        ];
+        for (name_id, label) in wanted {
+            let mut best: Option<String> = None;
+            for i in 0..count.min(1024) {
+                let rec = off + 6 + i * 12;
+                if rec + 12 > off + len {
+                    break;
+                }
+                let platform = be_u16(data, rec).unwrap_or(0);
+                let id = be_u16(data, rec + 6).unwrap_or(0);
+                if id != name_id {
+                    continue;
+                }
+                let slen = be_u16(data, rec + 8).unwrap_or(0) as usize;
+                let soff = storage + be_u16(data, rec + 10).unwrap_or(0) as usize;
+                let Some(raw) = data.get(soff..soff + slen) else {
+                    continue;
+                };
+                let text = if platform == 3 || platform == 0 {
+                    // UTF-16BE.
+                    let units: Vec<u16> = raw
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                } else {
+                    String::from_utf8_lossy(raw).into_owned()
+                };
+                let text = text.trim().trim_matches('\0').trim().to_string();
+                if !text.is_empty() {
+                    // Prefer Windows/Unicode records over Mac ones.
+                    if platform == 3 || best.is_none() {
+                        best = Some(text);
+                    }
+                    if platform == 3 {
+                        break;
+                    }
+                }
+            }
+            if let Some(v) = best {
+                meta.push(label, v);
+            }
+        }
+    }
+    Some(meta)
+}
+
+/// SQLite database header (100 bytes, spec-defined offsets). The
+/// file is never opened as a database — header facts only.
+pub fn sqlite_metadata(data: &[u8]) -> Option<Metadata> {
+    if !data.starts_with(b"SQLite format 3\0") || data.len() < 100 {
+        return None;
+    }
+    let mut meta = Metadata::new("SQLite database");
+    let page_size_raw = be_u16(data, 16).unwrap_or(0) as u32;
+    let page_size = if page_size_raw == 1 {
+        65_536
+    } else {
+        page_size_raw
+    };
+    if page_size > 0 {
+        meta.push("Page size", format!("{page_size} bytes"));
+    }
+    meta.push(
+        "File format",
+        match (data[18], data[19]) {
+            (1, 1) => "rollback journal".to_string(),
+            (2, 2) => "WAL".to_string(),
+            (r, w) => format!("read {r} / write {w}"),
+        },
+    );
+    if let Some(pages) = be_u32(data, 28) {
+        if pages > 0 {
+            meta.push("Pages", pages.to_string());
+            if page_size > 0 {
+                meta.push(
+                    "Database size",
+                    format!("{} bytes", pages as u64 * page_size as u64),
+                );
+            }
+        }
+    }
+    if let Some(cookie) = be_u32(data, 40) {
+        meta.push("Schema cookie", cookie.to_string());
+    }
+    meta.push(
+        "Text encoding",
+        match be_u32(data, 56) {
+            Some(1) => "UTF-8",
+            Some(2) => "UTF-16le",
+            Some(3) => "UTF-16be",
+            _ => "unknown",
+        },
+    );
+    if let Some(version) = be_u32(data, 96) {
+        if version > 0 {
+            meta.push(
+                "SQLite version",
+                format!(
+                    "{}.{}.{}",
+                    version / 1_000_000,
+                    (version / 1_000) % 1_000,
+                    version % 1_000
+                ),
+            );
+        }
+    }
+    Some(meta)
+}
+
+fn is_executable_magic(data: &[u8]) -> bool {
+    data.starts_with(b"\x7fELF")
+        || data.starts_with(b"MZ")
+        || data.starts_with(&[0xFE, 0xED, 0xFA, 0xCE])
+        || data.starts_with(&[0xCE, 0xFA, 0xED, 0xFE])
+        || data.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
+        || data.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
+        || data.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
+        || data.starts_with(&[0xCA, 0xFE, 0xBA, 0xBF])
+}
+
+/// Executable header summary (ELF / PE / Mach-O / Java class).
+/// Header facts only — nothing is mapped or run.
+pub fn executable_metadata(data: &[u8]) -> Option<Metadata> {
+    if data.starts_with(b"\x7fELF") && data.len() >= 20 {
+        let mut meta = Metadata::new("ELF executable");
+        let class = data[4];
+        let le = data[5] != 2;
+        meta.push(
+            "Class",
+            match class {
+                1 => "32-bit",
+                2 => "64-bit",
+                _ => "unknown",
+            },
+        );
+        meta.push("Endianness", if le { "little" } else { "big" });
+        let u16_at = |at: usize| -> u16 {
+            let b = [data[at], data[at + 1]];
+            if le {
+                u16::from_le_bytes(b)
+            } else {
+                u16::from_be_bytes(b)
+            }
+        };
+        meta.push(
+            "Type",
+            match u16_at(16) {
+                1 => "relocatable object",
+                2 => "executable",
+                3 => "shared object / PIE",
+                4 => "core dump",
+                _ => "other",
+            },
+        );
+        meta.push(
+            "Machine",
+            match u16_at(18) {
+                3 => "x86",
+                40 => "ARM",
+                62 => "x86-64",
+                183 => "AArch64",
+                243 => "RISC-V",
+                other => {
+                    return {
+                        meta.push("Machine", format!("e_machine {other}"));
+                        Some(meta)
+                    }
+                }
+            },
+        );
+        return Some(meta);
+    }
+    if data.starts_with(b"MZ") && data.len() >= 64 {
+        let pe_off = u32::from_le_bytes(data[60..64].try_into().ok()?) as usize;
+        let mut meta = Metadata::new("Windows executable");
+        if data.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
+            meta.push("Format", "DOS MZ executable (no PE header)");
+            return Some(meta);
+        }
+        meta.push("Format", "PE executable");
+        let coff = pe_off + 4;
+        if let Some(machine) = data.get(coff..coff + 2) {
+            let m = u16::from_le_bytes([machine[0], machine[1]]);
+            meta.push(
+                "Machine",
+                match m {
+                    0x014c => "x86".to_string(),
+                    0x8664 => "x86-64".to_string(),
+                    0xAA64 => "ARM64".to_string(),
+                    0x01c0 | 0x01c4 => "ARM".to_string(),
+                    other => format!("machine {other:#06x}"),
+                },
+            );
+        }
+        if let Some(n) = data.get(coff + 2..coff + 4) {
+            meta.push("Sections", u16::from_le_bytes([n[0], n[1]]).to_string());
+        }
+        if let Some(ts) = data.get(coff + 4..coff + 8) {
+            let ts = u32::from_le_bytes(ts.try_into().ok()?);
+            if ts > 0 {
+                meta.push("Link timestamp", ts.to_string());
+            }
+        }
+        // Optional header magic: PE32 vs PE32+, DLL characteristic.
+        let opt = coff + 20;
+        if let Some(magic) = data.get(opt..opt + 2) {
+            meta.push(
+                "Optional header",
+                match u16::from_le_bytes([magic[0], magic[1]]) {
+                    0x20b => "PE32+ (64-bit)",
+                    0x10b => "PE32 (32-bit)",
+                    _ => "unknown",
+                },
+            );
+        }
+        if let Some(ch) = data.get(coff + 18..coff + 20) {
+            let ch = u16::from_le_bytes([ch[0], ch[1]]);
+            if ch & 0x2000 != 0 {
+                meta.push("Kind", "DLL");
+            } else if ch & 0x0002 != 0 {
+                meta.push("Kind", "executable");
+            }
+        }
+        return Some(meta);
+    }
+    if data.len() >= 8
+        && (data.starts_with(&[0xFE, 0xED, 0xFA, 0xCE])
+            || data.starts_with(&[0xCE, 0xFA, 0xED, 0xFE])
+            || data.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
+            || data.starts_with(&[0xCF, 0xFA, 0xED, 0xFE]))
+    {
+        let mut meta = Metadata::new("Mach-O executable");
+        let is64 = data[3] == 0xCF || data[0] == 0xCF;
+        meta.push("Class", if is64 { "64-bit" } else { "32-bit" });
+        let le = data[0] == 0xCE || data[0] == 0xCF;
+        let cpu = {
+            let b: [u8; 4] = data[4..8].try_into().ok()?;
+            if le {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            }
+        };
+        meta.push(
+            "CPU",
+            match cpu {
+                7 => "x86".to_string(),
+                0x0100_0007 => "x86-64".to_string(),
+                12 => "ARM".to_string(),
+                0x0100_000C => "ARM64".to_string(),
+                other => format!("cputype {other}"),
+            },
+        );
+        return Some(meta);
+    }
+    if data.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE]) && data.len() >= 8 {
+        // Fat Mach-O or Java class: class files carry minor/major
+        // version next; fat binaries carry an architecture count.
+        let mut meta = Metadata::new("Executable");
+        let major = be_u16(data, 6).unwrap_or(0);
+        if (45..=70).contains(&major) {
+            meta.push("Format", "Java class file");
+            meta.push("Class version", major.to_string());
+        } else {
+            meta.push("Format", "Mach-O universal (fat) binary");
+            if let Some(n) = be_u32(data, 4) {
+                meta.push("Architectures", n.to_string());
+            }
+        }
+        return Some(meta);
+    }
+    None
+}
+
+/// Ogg container: OpusHead / Vorbis identification header facts.
+pub fn ogg_metadata(data: &[u8]) -> Option<Metadata> {
+    if !data.starts_with(b"OggS") {
+        return None;
+    }
+    let mut meta = Metadata::new("Ogg container");
+    let head = &data[..data.len().min(8192)];
+    if let Some(pos) = find_subslice(head, b"OpusHead") {
+        meta.kind = "Opus audio";
+        if let Some(ch) = head.get(pos + 9) {
+            meta.push("Channels", ch.to_string());
+        }
+        if let Some(rate) = head.get(pos + 12..pos + 16) {
+            let rate = u32::from_le_bytes(rate.try_into().ok()?);
+            if rate > 0 {
+                meta.push("Input sample rate", format!("{rate} Hz"));
+            }
+        }
+    } else if let Some(pos) = find_subslice(head, b"\x01vorbis") {
+        meta.kind = "Vorbis audio";
+        if let Some(ch) = head.get(pos + 11) {
+            meta.push("Channels", ch.to_string());
+        }
+        if let Some(rate) = head.get(pos + 12..pos + 16) {
+            let rate = u32::from_le_bytes(rate.try_into().ok()?);
+            if rate > 0 {
+                meta.push("Sample rate", format!("{rate} Hz"));
+            }
+        }
+    } else if find_subslice(head, b"\x80theora").is_some() {
+        meta.kind = "Theora video";
+    }
+    Some(meta)
+}
+
+/// Matroska/WebM EBML DocType, read from the EBML header element
+/// (bounded scan of the first bytes; no cluster parsing).
+pub fn ebml_metadata(data: &[u8]) -> Option<Metadata> {
+    if !data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return None;
+    }
+    let mut meta = Metadata::new("Matroska/WebM");
+    // DocType element id 0x42 0x82, then a vint size, then ASCII.
+    let head = &data[..data.len().min(4096)];
+    if let Some(pos) = find_subslice(head, &[0x42, 0x82]) {
+        if let Some(&size_byte) = head.get(pos + 2) {
+            let len = (size_byte & 0x7F) as usize;
+            if let Some(raw) = head.get(pos + 3..pos + 3 + len) {
+                let doc = String::from_utf8_lossy(raw).trim().to_string();
+                if !doc.is_empty() {
+                    meta.push(
+                        "DocType",
+                        match doc.as_str() {
+                            "matroska" => "Matroska".to_string(),
+                            "webm" => "WebM".to_string(),
+                            other => other.to_string(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Some(meta)
+}
+
+fn svg_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
+    let text = decode_text(data, detect_encoding(data));
+    doc.field("Format", "SVG image");
+    let attr = |tag_start: usize, name: &str| -> Option<String> {
+        let slice = &text[tag_start..text.len().min(tag_start + 4096)];
+        let pat = format!("{name}=");
+        let pos = slice.find(&pat)? + pat.len();
+        let rest = slice[pos..].trim_start();
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let end = rest[1..].find(quote)?;
+        Some(rest[1..1 + end].to_string())
+    };
+    if let Some(svg_at) = text.find("<svg") {
+        if let Some(view_box) = attr(svg_at, "viewBox") {
+            doc.field("View box", view_box);
+        }
+        let (w, h) = (attr(svg_at, "width"), attr(svg_at, "height"));
+        if let (Some(w), Some(h)) = (w, h) {
+            doc.field("Dimensions", format!("{w} × {h}"));
+        }
+    }
+    if let Some(title) = xml_tag_text(&text, "title") {
+        doc.field("Title", title);
+    }
+    let tp = preview_text(data, max_lines);
+    doc.set_lines(tp.lines, max_lines);
+    doc.truncated |= tp.truncated;
+}
+
+/// Unfold RFC 5322 / iCalendar / vCard folded lines and return
+/// (name, value) pairs for the header block (up to the blank line
+/// for email; whole document for cards). Names are uppercased,
+/// parameters (`;TYPE=...`) stripped from the name.
+fn unfolded_fields(text: &str, header_only: bool) -> Vec<(String, String)> {
+    let mut logical: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if header_only && line.is_empty() {
+            break;
+        }
+        if (line.starts_with(' ') || line.starts_with('\t')) && !logical.is_empty() {
+            let last = logical.last_mut().unwrap();
+            last.push_str(line.trim());
+        } else {
+            logical.push(line.to_string());
+        }
+        if logical.len() > 4096 {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    for line in logical {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name
+                .split(';')
+                .next()
+                .unwrap_or(name)
+                .trim()
+                .to_ascii_uppercase();
+            if !name.is_empty() && name.len() <= 64 {
+                out.push((name, value.trim().to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Decode RFC 2047 encoded-words (`=?utf-8?B?...?=`, `?Q?`) in a
+/// header value; anything malformed is left as-is.
+fn decode_encoded_words(value: &str) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("=?") {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start + 2..];
+        let Some(end) = tail.find("?=") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let inner = &tail[..end];
+        let parts: Vec<&str> = inner.splitn(3, '?').collect();
+        let decoded = if parts.len() == 3 {
+            match parts[1].to_ascii_uppercase().as_str() {
+                "B" => crate::sftp::base64_decode(parts[2])
+                    .map(|b| String::from_utf8_lossy(&b).into_owned()),
+                "Q" => {
+                    let q = parts[2].replace('_', " ");
+                    let mut bytes: Vec<u8> = Vec::new();
+                    let raw = q.as_bytes();
+                    let mut i = 0;
+                    while i < raw.len() {
+                        if raw[i] == b'='
+                            && i + 2 < raw.len()
+                            && (raw[i + 1] as char).is_ascii_hexdigit()
+                            && (raw[i + 2] as char).is_ascii_hexdigit()
+                        {
+                            let hi = (raw[i + 1] as char).to_digit(16).unwrap() as u8;
+                            let lo = (raw[i + 2] as char).to_digit(16).unwrap() as u8;
+                            bytes.push(hi * 16 + lo);
+                            i += 3;
+                        } else {
+                            bytes.push(raw[i]);
+                            i += 1;
+                        }
+                    }
+                    Some(String::from_utf8_lossy(&bytes).into_owned())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match decoded {
+            Some(d) => out.push_str(d.trim()),
+            None => out.push_str(&rest[start..start + 2 + end + 2]),
+        }
+        rest = &tail[end + 2..];
+        // Whitespace between adjacent encoded-words is dropped.
+        if rest.trim_start().starts_with("=?") {
+            rest = rest.trim_start();
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn email_preview(name: &str, data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
+    if extension_of(name) == "msg" {
+        doc.field("Format", "Outlook MSG message");
+        doc.lines = vec!["Outlook .msg preview is not decoded; open it in a mail app.".to_string()];
+        return;
+    }
+    let text = decode_text(data, detect_encoding(data));
+    // mbox: count messages, preview the first.
+    let message_count = text.lines().filter(|l| l.starts_with("From ")).count();
+    if message_count > 1 {
+        doc.field("Messages", message_count.to_string());
+    }
+    let fields = unfolded_fields(&text, true);
+    let get = |want: &str| {
+        fields
+            .iter()
+            .find(|(n, _)| n == want)
+            .map(|(_, v)| decode_encoded_words(v))
+    };
+    for (want, label) in [
+        ("SUBJECT", "Subject"),
+        ("FROM", "From"),
+        ("TO", "To"),
+        ("CC", "Cc"),
+        ("DATE", "Date"),
+    ] {
+        if let Some(v) = get(want) {
+            doc.field(label, v);
+        }
+    }
+    // Attachment filenames anywhere in the message (bounded scan).
+    let mut attachments: Vec<String> = Vec::new();
+    for line in text.lines().take(20_000) {
+        let lower = line.to_ascii_lowercase();
+        if let Some(pos) = lower.find("filename=") {
+            let raw = line[pos + "filename=".len()..].trim().trim_matches('"');
+            let raw = raw
+                .split(';')
+                .next()
+                .unwrap_or(raw)
+                .trim()
+                .trim_matches('"');
+            if !raw.is_empty() && attachments.len() < 64 {
+                attachments.push(decode_encoded_words(raw));
+            }
+        }
+    }
+    if !attachments.is_empty() {
+        doc.field("Attachments", attachments.len().to_string());
+    }
+    // Body: after the first blank line, skipping MIME boundaries
+    // and part headers, until the next boundary. Plain text only;
+    // base64/quoted-printable bodies are named, not decoded into
+    // the pane (attachment payloads must not flood the preview).
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_body = false;
+    // MIME part state: after a boundary, part headers decide
+    // whether the part body is shown (text/plain, or untyped
+    // non-attachment) or skipped (attachments, HTML, base64).
+    let mut in_part_headers = false;
+    let mut part_is_text = true;
+    let mut part_headers = String::new();
+    for line in text.lines() {
+        if !in_body {
+            if line.is_empty() {
+                in_body = true;
+            }
+            continue;
+        }
+        if line.starts_with("--") && line.len() > 2 {
+            in_part_headers = true;
+            part_headers.clear();
+            continue;
+        }
+        if in_part_headers {
+            if line.is_empty() {
+                in_part_headers = false;
+                let lower = part_headers.to_ascii_lowercase();
+                part_is_text = !lower.contains("content-disposition: attachment")
+                    && (lower.contains("content-type: text/plain")
+                        || !lower.contains("content-type:"));
+            } else {
+                part_headers.push_str(line);
+                part_headers.push('\n');
+            }
+            continue;
+        }
+        if part_is_text {
+            lines.push(line.to_string());
+        }
+        if lines.len() > max_lines.saturating_mul(4) {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        lines = attachments
+            .iter()
+            .map(|a| format!("Attachment: {a}"))
+            .collect();
+    }
+    doc.set_lines(lines, max_lines);
+}
+
+fn calendar_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
+    let text = decode_text(data, detect_encoding(data));
+    let fields = unfolded_fields(&text, false);
+    let vevents = text.matches("BEGIN:VEVENT").count();
+    let vtodos = text.matches("BEGIN:VTODO").count();
+    if vevents > 0 {
+        doc.field("Events", vevents.to_string());
+    }
+    if vtodos > 0 {
+        doc.field("Tasks", vtodos.to_string());
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for (name, value) in &fields {
+        match name.as_str() {
+            "SUMMARY" => current.push(value.clone()),
+            "DTSTART" => current.push(format!("Starts: {value}")),
+            "DTEND" => current.push(format!("Ends: {value}")),
+            "LOCATION" => current.push(format!("Location: {value}")),
+            "ORGANIZER" => current.push(format!(
+                "Organizer: {}",
+                value.trim_start_matches("mailto:")
+            )),
+            "END" if value == "VEVENT" || value == "VTODO" => {
+                if !current.is_empty() {
+                    lines.push(current.join(" · "));
+                    current.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current.join(" · "));
+    }
+    doc.set_lines(lines, max_lines);
+}
+
+fn contact_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
+    let text = decode_text(data, detect_encoding(data));
+    let cards = text.matches("BEGIN:VCARD").count();
+    if cards > 1 {
+        doc.field("Contacts", cards.to_string());
+    }
+    let fields = unfolded_fields(&text, false);
+    let mut lines: Vec<String> = Vec::new();
+    for (name, value) in &fields {
+        match name.as_str() {
+            "FN" => {
+                doc.field("Name", value.clone());
+                lines.push(value.clone());
+            }
+            "ORG" => doc.field("Organization", value.replace(';', " · ")),
+            "TITLE" => doc.field("Title", value.clone()),
+            "EMAIL" => lines.push(format!("Email: {value}")),
+            "TEL" => lines.push(format!("Phone: {value}")),
+            "ADR" => {
+                let parts: Vec<&str> = value.split(';').filter(|p| !p.is_empty()).collect();
+                if !parts.is_empty() {
+                    lines.push(format!("Address: {}", parts.join(", ")));
+                }
+            }
+            "URL" => lines.push(format!("URL: {value}")),
+            _ => {}
+        }
+    }
+    doc.set_lines(lines, max_lines);
+}
+
+fn shortcut_preview(name: &str, data: &[u8], doc: &mut PreviewDocument) {
+    let ext = extension_of(name);
+    let parsed = match ext.as_str() {
+        "lnk" => crate::links::parse_lnk_shortcut(data).ok(),
+        "url" => {
+            let text = decode_text(data, detect_encoding(data));
+            crate::links::parse_url_shortcut(&text)
+                .ok()
+                .map(|target| crate::links::ShortcutFile {
+                    name: String::new(),
+                    target,
+                    working_directory: None,
+                    arguments: None,
+                    icon: None,
+                    comment: None,
+                })
+        }
+        _ => {
+            let text = decode_text(data, detect_encoding(data));
+            if text.contains("[InternetShortcut]") {
+                crate::links::parse_url_shortcut(&text).ok().map(|target| {
+                    crate::links::ShortcutFile {
+                        name: String::new(),
+                        target,
+                        working_directory: None,
+                        arguments: None,
+                        icon: None,
+                        comment: None,
+                    }
+                })
+            } else {
+                crate::links::parse_desktop_link(&text).ok()
+            }
+        }
+    };
+    doc.field(
+        "Format",
+        match ext.as_str() {
+            "lnk" => "Windows shortcut (.lnk)",
+            "url" => "Internet shortcut (.url)",
+            _ => "Desktop entry (.desktop)",
+        },
+    );
+    match parsed {
+        Some(link) => {
+            if !link.name.is_empty() {
+                doc.field("Name", link.name);
+            }
+            doc.field("Target", link.target.clone());
+            if let Some(v) = link.arguments {
+                doc.field("Arguments", v);
+            }
+            if let Some(v) = link.working_directory {
+                doc.field("Working directory", v);
+            }
+            if let Some(v) = link.icon {
+                doc.field("Icon", v);
+            }
+            if let Some(v) = link.comment {
+                doc.field("Comment", v);
+            }
+            doc.lines = vec![format!("→ {}", link.target)];
+        }
+        None => {
+            doc.lines = vec!["Shortcut target could not be read.".to_string()];
+        }
+    }
+}
+
+fn certificate_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
+    let text = decode_text(data, detect_encoding(data));
+    let mut lines: Vec<String> = Vec::new();
+    let mut rest = text.as_str();
+    let mut blocks = 0usize;
+    while let Some(start) = rest.find("-----BEGIN ") {
+        let tail = &rest[start + "-----BEGIN ".len()..];
+        let Some(end) = tail.find("-----") else { break };
+        let kind = tail[..end].trim().to_string();
+        blocks += 1;
+        let is_private = kind.contains("PRIVATE KEY");
+        lines.push(if is_private {
+            format!("{kind} (private material redacted)")
+        } else {
+            kind.clone()
+        });
+        if blocks == 1 {
+            doc.field("Block type", kind);
+        }
+        rest = &tail[end + 5..];
+        if blocks >= 64 {
+            break;
+        }
+    }
+    if blocks > 1 {
+        doc.field("PEM blocks", blocks.to_string());
+    }
+    if lines.is_empty() {
+        lines.push("No PEM block found.".to_string());
+    }
+    doc.set_lines(lines, max_lines);
+}
+
+/// Bounded bencode value for torrent metainfo.
+enum Bencode {
+    Int(i64),
+    Bytes(Vec<u8>),
+    List(Vec<Bencode>),
+    Dict(Vec<(Vec<u8>, Bencode)>),
+}
+
+fn parse_bencode(data: &[u8], pos: &mut usize, depth: usize) -> Option<Bencode> {
+    if depth > 32 || *pos >= data.len() {
+        return None;
+    }
+    match data[*pos] {
+        b'i' => {
+            let end = find_subslice(&data[*pos..], b"e")? + *pos;
+            let text = std::str::from_utf8(&data[*pos + 1..end]).ok()?;
+            let value: i64 = text.parse().ok()?;
+            *pos = end + 1;
+            Some(Bencode::Int(value))
+        }
+        b'l' | b'd' => {
+            let is_dict = data[*pos] == b'd';
+            *pos += 1;
+            let mut items = Vec::new();
+            let mut pairs = Vec::new();
+            loop {
+                if *pos >= data.len() {
+                    return None;
+                }
+                if data[*pos] == b'e' {
+                    *pos += 1;
+                    break;
+                }
+                if items.len() + pairs.len() > 100_000 {
+                    return None;
+                }
+                if is_dict {
+                    let key = match parse_bencode(data, pos, depth + 1)? {
+                        Bencode::Bytes(b) => b,
+                        _ => return None,
+                    };
+                    let value = parse_bencode(data, pos, depth + 1)?;
+                    pairs.push((key, value));
+                } else {
+                    items.push(parse_bencode(data, pos, depth + 1)?);
+                }
+            }
+            Some(if is_dict {
+                Bencode::Dict(pairs)
+            } else {
+                Bencode::List(items)
+            })
+        }
+        b'0'..=b'9' => {
+            let colon = find_subslice(&data[*pos..], b":")? + *pos;
+            let len: usize = std::str::from_utf8(&data[*pos..colon]).ok()?.parse().ok()?;
+            if len > 64 * 1024 * 1024 {
+                return None;
+            }
+            let start = colon + 1;
+            let raw = data.get(start..start + len)?;
+            *pos = start + len;
+            Some(Bencode::Bytes(raw.to_vec()))
+        }
+        _ => None,
+    }
+}
+
+fn bencode_get<'a>(dict: &'a [(Vec<u8>, Bencode)], key: &str) -> Option<&'a Bencode> {
+    dict.iter()
+        .find(|(k, _)| k == key.as_bytes())
+        .map(|(_, v)| v)
+}
+fn bencode_text(value: Option<&Bencode>) -> Option<String> {
+    match value {
+        Some(Bencode::Bytes(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+        _ => None,
+    }
+}
+fn bencode_int(value: Option<&Bencode>) -> Option<i64> {
+    match value {
+        Some(Bencode::Int(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+fn torrent_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
+    let mut pos = 0usize;
+    let Some(Bencode::Dict(root)) = parse_bencode(data, &mut pos, 0) else {
+        doc.lines = vec!["Torrent metainfo could not be parsed.".to_string()];
+        return;
+    };
+    if let Some(announce) = bencode_text(bencode_get(&root, "announce")) {
+        doc.field("Tracker", announce);
+    }
+    if let Some(created) = bencode_text(bencode_get(&root, "created by")) {
+        doc.field("Created by", created);
+    }
+    let Some(Bencode::Dict(info)) = bencode_get(&root, "info") else {
+        doc.lines = vec!["Torrent has no info dictionary.".to_string()];
+        return;
+    };
+    if let Some(name) = bencode_text(bencode_get(info, "name")) {
+        doc.field("Name", name);
+    }
+    if let Some(piece) = bencode_int(bencode_get(info, "piece length")) {
+        doc.field("Piece size", format!("{piece} bytes"));
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(length) = bencode_int(bencode_get(info, "length")) {
+        doc.field("Size", format!("{length} bytes"));
+        doc.field("Files", "1");
+        if let Some(name) = bencode_text(bencode_get(info, "name")) {
+            lines.push(format!("{name}  ({length} bytes)"));
+        }
+    } else if let Some(Bencode::List(files)) = bencode_get(info, "files") {
+        doc.field("Files", files.len().to_string());
+        let mut total: i64 = 0;
+        for file in files {
+            if let Bencode::Dict(entry) = file {
+                let length = bencode_int(bencode_get(entry, "length")).unwrap_or(0);
+                total += length;
+                let path = match bencode_get(entry, "path") {
+                    Some(Bencode::List(parts)) => parts
+                        .iter()
+                        .filter_map(|p| bencode_text(Some(p)))
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                    _ => String::new(),
+                };
+                if !path.is_empty() {
+                    lines.push(format!("{path}  ({length} bytes)"));
+                }
+            }
+        }
+        doc.field("Size", format!("{total} bytes"));
+    }
+    doc.set_lines(lines, max_lines);
 }
 
 #[cfg(test)]
@@ -1994,6 +3218,289 @@ mod tests {
     }
 
     #[test]
+    fn ftyp_brand_dispatch_avif_heic_m4a_not_video() {
+        let ftyp = |brand: &[u8; 4]| {
+            let mut d = Vec::new();
+            d.extend_from_slice(&16u32.to_be_bytes());
+            d.extend_from_slice(b"ftyp");
+            d.extend_from_slice(brand);
+            d
+        };
+        assert_eq!(
+            preview_handler_for("x.mp4", &ftyp(b"avif")),
+            PreviewHandlerKind::Image
+        );
+        assert_eq!(
+            preview_handler_for("x.bin", &ftyp(b"heic")),
+            PreviewHandlerKind::Image
+        );
+        assert_eq!(
+            preview_handler_for("x.mp4", &ftyp(b"M4A ")),
+            PreviewHandlerKind::Audio
+        );
+        assert_eq!(
+            preview_handler_for("x.m4a", &ftyp(b"isom")),
+            PreviewHandlerKind::Video
+        );
+        let doc = preview_document("photo.avif", &ftyp(b"avif"), 5);
+        assert!(
+            doc.fields
+                .iter()
+                .any(|(l, v)| l == "Format" && v.contains("AVIF"))
+                || doc.fields.iter().any(|(_, v)| v.contains("AVIF"))
+        );
+    }
+
+    #[test]
+    fn font_name_table_and_woff2_header() {
+        // Minimal sfnt: 1 table (name) + head/maxp omitted.
+        // Build name table with Family (ID 1) + Full (ID 4), platform 3.
+        let strings: Vec<u16> = "Crabby Sans".encode_utf16().collect();
+        let full: Vec<u16> = "Crabby Sans Bold".encode_utf16().collect();
+        let mut name: Vec<u8> = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes()); // format
+        name.extend_from_slice(&2u16.to_be_bytes()); // count
+        name.extend_from_slice(&(6 + 24u16).to_be_bytes()); // storage offset
+        let rec = |name: &mut Vec<u8>, id: u16, len: usize, off: usize| {
+            name.extend_from_slice(&3u16.to_be_bytes());
+            name.extend_from_slice(&1u16.to_be_bytes());
+            name.extend_from_slice(&0x409u16.to_be_bytes());
+            name.extend_from_slice(&id.to_be_bytes());
+            name.extend_from_slice(&(len as u16).to_be_bytes());
+            name.extend_from_slice(&(off as u16).to_be_bytes());
+        };
+        rec(&mut name, 1, strings.len() * 2, 0);
+        rec(&mut name, 4, full.len() * 2, strings.len() * 2);
+        for u in strings.iter().chain(full.iter()) {
+            name.extend_from_slice(&u.to_be_bytes());
+        }
+        let mut font: Vec<u8> = Vec::new();
+        font.extend_from_slice(&[0, 1, 0, 0]);
+        font.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        font.extend_from_slice(&[0; 6]);
+        font.extend_from_slice(b"name");
+        font.extend_from_slice(&0u32.to_be_bytes()); // checksum
+        font.extend_from_slice(&28u32.to_be_bytes()); // offset 12+16
+        font.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        font.extend_from_slice(&name);
+        assert_eq!(
+            preview_handler_for("x.bin", &font),
+            PreviewHandlerKind::Font
+        );
+        let meta = font_metadata(&font).unwrap();
+        assert_eq!(meta.get("Family"), Some("Crabby Sans"));
+        assert_eq!(meta.get("Full name"), Some("Crabby Sans Bold"));
+
+        let mut woff2 = b"wOF2".to_vec();
+        woff2.extend_from_slice(b"OTTO");
+        woff2.extend_from_slice(&1000u32.to_be_bytes());
+        woff2.extend_from_slice(&12u16.to_be_bytes());
+        woff2.extend_from_slice(&0u16.to_be_bytes());
+        woff2.extend_from_slice(&5000u32.to_be_bytes());
+        let meta = font_metadata(&woff2).unwrap();
+        assert_eq!(meta.get("Format"), Some("WOFF2 web font"));
+        assert_eq!(meta.get("Tables"), Some("12"));
+    }
+
+    #[test]
+    fn email_headers_encoded_words_attachments_body() {
+        let eml = "From: Ada <ada@example.com>\r\n\
+                   To: bob@example.com\r\n\
+                   Subject: =?utf-8?Q?Quarterly_report_=E2=80=94_final?=\r\n\
+                   Date: Fri, 18 Dec 2026 10:00:00 -0500\r\n\
+                   Content-Type: multipart/mixed; boundary=\"BB\"\r\n\
+                   \r\n\
+                   --BB\r\n\
+                   Content-Type: text/plain\r\n\
+                   \r\n\
+                   Hello Bob,\r\n\
+                   see attached.\r\n\
+                   --BB\r\n\
+                   Content-Disposition: attachment; filename=\"report.pdf\"\r\n\
+                   \r\n\
+                   JVBERi0=\r\n\
+                   --BB--\r\n";
+        let doc = preview_document("mail.eml", eml.as_bytes(), 10);
+        assert_eq!(doc.handler, PreviewHandlerKind::Email);
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "Subject" && v.contains("Quarterly report")));
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "Attachments" && v == "1"));
+        assert!(doc.lines.iter().any(|l| l.contains("Hello Bob")));
+        assert!(!doc.lines.iter().any(|l| l.contains("JVBERi0")));
+    }
+
+    #[test]
+    fn calendar_contact_shortcut_previews() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Design review\r\n\
+                   DTSTART:20261219T150000Z\r\nLOCATION:Room 4\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let doc = preview_document("x.txt", ics.as_bytes(), 10);
+        assert_eq!(doc.handler, PreviewHandlerKind::Calendar);
+        assert!(doc.lines[0].contains("Design review"));
+        assert!(doc.lines[0].contains("Room 4"));
+
+        let vcf = "BEGIN:VCARD\nVERSION:3.0\nFN:Ada Lovelace\nORG:Analytical Engines\n\
+                   EMAIL:ada@example.com\nTEL:+1-555-0100\nEND:VCARD\n";
+        let doc = preview_document("ada.vcf", vcf.as_bytes(), 10);
+        assert_eq!(doc.handler, PreviewHandlerKind::Contact);
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "Name" && v == "Ada Lovelace"));
+
+        let url = "[InternetShortcut]\nURL=https://example.com/docs\n";
+        let doc = preview_document("docs.url", url.as_bytes(), 10);
+        assert_eq!(doc.handler, PreviewHandlerKind::Shortcut);
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "Target" && v == "https://example.com/docs"));
+
+        let desktop =
+            "[Desktop Entry]\nType=Application\nName=Crabby\nExec=crabbyfiles %U\nIcon=crabby\n";
+        let doc = preview_document("crabby.desktop", desktop.as_bytes(), 10);
+        assert_eq!(doc.handler, PreviewHandlerKind::Shortcut);
+    }
+
+    #[test]
+    fn executable_and_sqlite_headers() {
+        let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+        elf.extend_from_slice(&[0; 8]);
+        elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf.extend_from_slice(&62u16.to_le_bytes()); // x86-64
+        let doc = preview_document("prog.bin", &elf, 5);
+        assert_eq!(doc.handler, PreviewHandlerKind::Executable);
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "Machine" && v == "x86-64"));
+
+        let mut pe = vec![0u8; 128];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+        pe[64..68].copy_from_slice(b"PE\0\0");
+        pe[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[70..72].copy_from_slice(&3u16.to_le_bytes());
+        pe[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+        let meta = executable_metadata(&pe).unwrap();
+        assert_eq!(meta.get("Machine"), Some("x86-64"));
+        assert_eq!(meta.get("Sections"), Some("3"));
+
+        let mut db = vec![0u8; 100];
+        db[..16].copy_from_slice(b"SQLite format 3\0");
+        db[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        db[18] = 2;
+        db[19] = 2;
+        db[28..32].copy_from_slice(&10u32.to_be_bytes());
+        db[56..60].copy_from_slice(&1u32.to_be_bytes());
+        db[96..100].copy_from_slice(&3_045_001u32.to_be_bytes());
+        let doc = preview_document("data.bin", &db, 5);
+        assert_eq!(doc.handler, PreviewHandlerKind::Database);
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "File format" && v == "WAL"));
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "SQLite version" && v == "3.45.1"));
+    }
+
+    #[test]
+    fn pem_private_key_never_echoed() {
+        let pem =
+            "-----BEGIN PRIVATE KEY-----\nSECRETKEYMATERIAL0123456789\n-----END PRIVATE KEY-----\n\
+                   -----BEGIN CERTIFICATE-----\nMIIBcert\n-----END CERTIFICATE-----\n";
+        let doc = preview_document("key.pem", pem.as_bytes(), 10);
+        assert_eq!(doc.handler, PreviewHandlerKind::Certificate);
+        let all = format!("{:?}", doc);
+        assert!(
+            !all.contains("SECRETKEYMATERIAL"),
+            "private material leaked: {all}"
+        );
+        assert!(doc.lines.iter().any(|l| l.contains("redacted")));
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "PEM blocks" && v == "2"));
+    }
+
+    #[test]
+    fn torrent_metainfo_files() {
+        let torrent = b"d8:announce18:http://tracker/ann4:infod5:filesld6:lengthi100e4:pathl5:a.txteed6:lengthi200e4:pathl3:sub5:b.txteee4:name4:demo12:piece lengthi16384eee";
+        let doc = preview_document("demo.torrent", torrent, 10);
+        assert_eq!(doc.handler, PreviewHandlerKind::Torrent);
+        assert!(doc.fields.iter().any(|(l, v)| l == "Name" && v == "demo"));
+        assert!(doc.fields.iter().any(|(l, v)| l == "Files" && v == "2"));
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "Size" && v == "300 bytes"));
+        assert!(doc.lines.iter().any(|l| l.contains("sub/b.txt")));
+        // Hostile bencode does not panic.
+        let _ = preview_document("x.torrent", b"d999999999:x", 5);
+        let _ = preview_document("x.torrent", b"llllllllllllllllllllllllllllllllllll", 5);
+    }
+
+    #[test]
+    fn svg_ogg_ebml_tiff_ico() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"640\" height=\"480\" viewBox=\"0 0 640 480\"><title>Logo</title></svg>";
+        let doc = preview_document("logo.svg", svg.as_bytes(), 5);
+        assert_eq!(doc.handler, PreviewHandlerKind::Image);
+        assert!(doc.fields.iter().any(|(l, v)| l == "Title" && v == "Logo"));
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "Dimensions" && v.contains("640")));
+
+        let mut ogg = b"OggS".to_vec();
+        ogg.extend_from_slice(&[0; 23]);
+        ogg.extend_from_slice(b"OpusHead");
+        ogg.push(1);
+        ogg.push(2); // channels at +9
+        ogg.extend_from_slice(&[0, 0]);
+        ogg.extend_from_slice(&48000u32.to_le_bytes());
+        let doc = preview_document("song.opus", &ogg, 5);
+        assert_eq!(doc.handler, PreviewHandlerKind::Audio);
+        assert!(doc.fields.iter().any(|(l, v)| l == "Channels" && v == "2"));
+
+        let mut mkv = vec![0x1A, 0x45, 0xDF, 0xA3];
+        mkv.extend_from_slice(&[0x42, 0x82, 0x84]);
+        mkv.extend_from_slice(b"webm");
+        let doc = preview_document("clip.mkv", &mkv, 5);
+        assert_eq!(doc.handler, PreviewHandlerKind::Video);
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "DocType" && v == "WebM"));
+
+        // TIFF little-endian, width/height LONG tags.
+        let mut tiff: Vec<u8> = Vec::new();
+        tiff.extend_from_slice(b"II*\0");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, value) in [(256u16, 1920u32), (257, 1080)] {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&4u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&value.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        let meta = image_metadata(&tiff).unwrap();
+        assert_eq!(meta.get("Dimensions"), Some("1920 × 1080 px"));
+
+        let ico = [0, 0, 1, 0, 2, 0, 32, 32, 0, 0, 0, 0, 0, 0, 0, 0];
+        let meta = image_metadata(&ico).unwrap();
+        assert_eq!(meta.get("Images"), Some("2"));
+        assert_eq!(meta.get("Dimensions"), Some("32 × 32 px"));
+    }
+
+    #[test]
     fn hostile_inputs_do_not_panic() {
         for data in [
             &b""[..],
@@ -2003,7 +3510,24 @@ mod tests {
             b"{\"a\":",
             b"RIFF",
         ] {
-            for name in ["x.docx", "x.csv", "x.json", "x.mp4", "x.wav", "x.png"] {
+            for name in [
+                "x.docx",
+                "x.csv",
+                "x.json",
+                "x.mp4",
+                "x.wav",
+                "x.png",
+                "x.ttf",
+                "x.eml",
+                "x.ics",
+                "x.vcf",
+                "x.lnk",
+                "x.torrent",
+                "x.pem",
+                "x.db",
+                "x.svg",
+                "x.mkv",
+            ] {
                 let _ = preview_document(name, data, 5);
             }
         }
