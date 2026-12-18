@@ -502,6 +502,15 @@ fn decode_ico_dib(d: &[u8]) -> Result<Image, String> {
             out[(y * w + x) as usize] = px;
         }
     }
+    // Legacy 32bpp icons leave alpha zero everywhere: that
+    // means opaque, with the AND mask cutting transparency.
+    // (Leap-2 review: mask-only handling left every unmasked
+    // pixel transparent too.)
+    if bpp == 32 && !any_alpha {
+        for px in &mut out {
+            *px |= 0xff00_0000;
+        }
+    }
     // AND mask: 1 = transparent. Applied when present and the
     // XOR bitmap carries no usable alpha of its own.
     if !any_alpha && d.len() >= mask_at + mask_row * h as usize {
@@ -513,11 +522,6 @@ fn decode_ico_dib(d: &[u8]) -> Result<Image, String> {
                     out[(y * w + x) as usize] &= 0x00ff_ffff;
                 }
             }
-        }
-    } else if bpp == 32 && !any_alpha {
-        // Legacy icons leave alpha zero everywhere: opaque.
-        for px in &mut out {
-            *px |= 0xff00_0000;
         }
     }
     Ok(Image::new(w, h, out))
@@ -545,15 +549,11 @@ pub fn decode_pam(data: &[u8]) -> Result<Image, String> {
         .ok_or("PAM: missing ENDHDR")?;
     let text = std::str::from_utf8(&data[..head_len])
         .map_err(|_| "PAM: header is not text".to_string())?;
-    let mut end = None;
     let (mut w, mut h, mut depth, mut maxval) = (0u32, 0u32, 0u32, 0u32);
     let mut tupl = String::new();
-    let mut offset = 0usize;
     for line in text.lines() {
-        offset += line.len() + 1;
         let line = line.trim();
         if line == "ENDHDR" {
-            end = Some(offset);
             break;
         }
         let mut parts = line.split_whitespace();
@@ -566,7 +566,16 @@ pub fn decode_pam(data: &[u8]) -> Result<Image, String> {
             _ => {}
         }
     }
-    let body_at = end.ok_or("PAM: missing ENDHDR")?;
+    // Body starts after ENDHDR's line ending (LF or CRLF;
+    // counting line lengths undercounts CRLF headers and
+    // shifts the binary body — Leap-2 review).
+    let mut body_at = head_len;
+    if data.get(body_at) == Some(&b'\r') {
+        body_at += 1;
+    }
+    if data.get(body_at) == Some(&b'\n') {
+        body_at += 1;
+    }
     if !(1..=4).contains(&depth) || maxval == 0 || maxval > 65535 {
         return Err(format!("PAM: unsupported DEPTH {depth} / MAXVAL {maxval}"));
     }
@@ -649,8 +658,13 @@ pub fn decode_pfm(data: &[u8]) -> Result<Image, String> {
         }
         tokens.push(String::from_utf8_lossy(&data[start..pos]).into_owned());
     }
-    // One whitespace byte separates header from binary body.
-    pos += 1;
+    // One whitespace byte separates header from binary body;
+    // a CRLF pair is that one separator (Leap-2 review).
+    if data.get(pos) == Some(&b'\r') && data.get(pos + 1) == Some(&b'\n') {
+        pos += 2;
+    } else {
+        pos += 1;
+    }
     let w: u32 = tokens[0].parse().map_err(|_| "PFM: bad width")?;
     let h: u32 = tokens[1].parse().map_err(|_| "PFM: bad height")?;
     let scale: f32 = tokens[2].parse().map_err(|_| "PFM: bad scale")?;
@@ -849,6 +863,17 @@ mod tests {
         assert_eq!(img.pixels[0], argb(255, 255, 0, 0));
         assert_eq!(img.pixels[1] >> 24, 255, "real alpha wins over mask");
         assert_eq!(img.pixels[2], argb(255, 0, 0, 255));
+        // Legacy zero-alpha 32bpp + AND mask: unmasked pixels
+        // are opaque, masked ones transparent (Leap-2 review).
+        let mut dib0 = dib.clone();
+        for i in 0..4 {
+            dib0[40 + i * 4 + 3] = 0;
+        }
+        let mut ico0 = ico[..22].to_vec();
+        ico0.extend(&dib0);
+        let img0 = decode_ico(&ico0).unwrap();
+        assert_eq!(img0.pixels[0], argb(255, 255, 0, 0), "unmasked opaque");
+        assert_eq!(img0.pixels[1] >> 24, 0, "masked transparent");
         assert!(decode_ico(&ico[..10]).is_err());
         assert!(!is_ico(b"not an icon........"));
     }
@@ -868,6 +893,14 @@ mod tests {
             argb(255, 128, 128, 128)
         );
         assert!(decode_pam(b"P7\nWIDTH 2\nENDHDR\n").is_err());
+        // CRLF header: body must not shift (Leap-2 review).
+        let mut pam_crlf =
+            b"P7\r\nWIDTH 2\r\nHEIGHT 1\r\nDEPTH 4\r\nMAXVAL 255\r\nENDHDR\r\n".to_vec();
+        pam_crlf.extend([255, 0, 0, 128, 0, 255, 0, 255]);
+        assert_eq!(
+            decode_pam(&pam_crlf).unwrap().pixels,
+            vec![argb(128, 255, 0, 0), argb(255, 0, 255, 0)]
+        );
 
         // PFM gray, little-endian, bottom-up: stored [0.0, 1.0]
         // for a 1x2 image means top row is white.
@@ -879,6 +912,11 @@ mod tests {
             img.pixels,
             vec![argb(255, 255, 255, 255), argb(255, 0, 0, 0)]
         );
+        // CRLF header separator (Leap-2 review).
+        let mut pfm_crlf = b"Pf\r\n1 2\r\n-1.0\r\n".to_vec();
+        pfm_crlf.extend(0.0f32.to_le_bytes());
+        pfm_crlf.extend(1.0f32.to_le_bytes());
+        assert_eq!(decode_pfm(&pfm_crlf).unwrap().pixels, img.pixels);
         assert!(decode_pfm(b"Pf\n9 9\n-1.0\nshort").is_err());
 
         let mut ff = b"farbfeld".to_vec();

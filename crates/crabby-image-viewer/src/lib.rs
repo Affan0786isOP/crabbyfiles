@@ -24,6 +24,8 @@
 //!   exposure summaries for Info/duplicates/agent reads.
 //! - [`metadata`]: XMP title/description/keywords/rating from
 //!   JPEG/PNG/WebP containers.
+//! - [`tools`]: duplicate detection with keeper recommendation,
+//!   batch export and contact sheets (Leap-3 library tools).
 //! - [`tiff`]: baseline TIFF decoding (strips/tiles,
 //!   LZW/PackBits/Deflate, palette/gray/RGB/CMYK, every page of
 //!   multi-page files).
@@ -50,6 +52,7 @@ pub mod recents;
 pub mod safeio;
 pub mod slideshow;
 pub mod tiff;
+pub mod tools;
 pub mod view;
 
 pub use agent::{
@@ -87,6 +90,12 @@ pub use metadata::{parse_xmp, xmp_metadata, XmpMetadata};
 pub use prefs::{default_prefs_path, ViewerPrefs};
 pub use recents::{default_recents_path, Recents, MAX_RECENTS};
 pub use tiff::{decode_tiff, decode_tiff_page, is_tiff, tiff_info, tiff_page_info, TiffInfo};
+pub use tools::{
+    contact_sheet, ensure_export_dir, export_batch, export_batch_paths, facts_for_path,
+    find_duplicate_groups, group_signature, load_for_export, scan_paths, write_contact_sheet,
+    BatchReport, BatchScope, BatchSettings, DismissedGroups, DuplicateGroup, DuplicateKind,
+    DuplicateScan, PhotoFacts,
+};
 pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};
 
 use render::Image;

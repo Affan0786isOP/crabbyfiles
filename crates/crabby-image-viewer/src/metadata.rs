@@ -162,7 +162,14 @@ fn webp_xmp(data: &[u8]) -> Option<&[u8]> {
 /// form (`<xmp:Rating>4</xmp:Rating>`), and rdf:Alt/Bag/Seq
 /// `rdf:li` lists for dc:title/description/subject/creator.
 pub fn parse_xmp(xml: &str) -> XmpMetadata {
-    let xml = &xml[..xml.len().min(MAX_XMP_BYTES)];
+    // Cap on a char boundary: slicing at exactly
+    // MAX_XMP_BYTES panics when a multibyte character
+    // straddles the cap (Leap-2 review).
+    let mut cap = xml.len().min(MAX_XMP_BYTES);
+    while cap > 0 && !xml.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    let xml = &xml[..cap];
     XmpMetadata {
         title: first_li(xml, "dc:title").or_else(|| element_text(xml, "dc:title")),
         description: first_li(xml, "dc:description")
@@ -414,6 +421,15 @@ mod tests {
 
         assert!(xmp_metadata(b"plain bytes").is_empty());
         assert!(xmp_metadata(&[0xFF, 0xD8, 0xFF, 0xD9]).is_empty());
+    }
+
+    #[test]
+    fn cap_straddling_multibyte_char_does_not_panic() {
+        // A 3-byte char straddling the 1 MiB cap (Leap-2 review).
+        let mut xml = "x".repeat(MAX_XMP_BYTES - 1);
+        xml.push('\u{20ac}');
+        xml.push_str("<xmp:Rating>5</xmp:Rating>");
+        let _ = parse_xmp(&xml); // must not panic
     }
 
     #[test]

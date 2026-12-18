@@ -1,0 +1,869 @@
+//! Library tools (Leap-3): duplicate detection with a keeper
+//! recommendation, batch export, and contact sheets.
+//!
+//! Duplicates: exact copies group by a non-cryptographic FNV-1a
+//! hash of the file bytes (plus equal length); near-duplicates
+//! group by perceptual hashes (dHash distance, aHash distance,
+//! aspect-ratio agreement). Two flat images (solid colours have
+//! dHash/aHash 0 regardless of colour) only group when their
+//! mean colours are also close, so a black frame and a white
+//! frame are never called duplicates. The keeper is the
+//! highest-resolution, then sharpest, then largest member;
+//! nothing is ever deleted — groups are a report, dismissed
+//! groups persist in a `.crabby-duplicates` sidecar, and batch
+//! export can keep only keepers.
+//!
+//! Batch export writes new files only (numbered siblings on
+//! collision, never an overwrite) into a `crabby-export`
+//! subfolder, applying each photo's `.crabbyedit` sidecar and
+//! EXIF orientation exactly like single export. Contact sheets
+//! compose a labelled thumbnail grid into one image.
+//!
+//! Honest limits: perceptual hashes are estimates (heavy crops
+//! or rotations will not group), the exact hash is FNV-1a (a
+//! grouping aid, not a cryptographic identity), scans decode
+//! every photo in the gallery (bounded by the gallery cap), and
+//! contact-sheet labels are an ASCII bitmap font (non-ASCII
+//! names show as `?` in the sheet only).
+
+use crate::analysis::{analyze, hamming};
+use crate::edit::{write_export_new, EditStack, ExportFormat};
+use crate::exif::{apply_orientation, parse_orientation};
+use crate::filters::{fit_dims, resize_image, Filter, Resample};
+use crate::safeio;
+use render::Image;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// Default dHash distance for near-duplicates (the usual
+/// perceptual-hash rule of thumb; see `analysis`).
+pub const DEFAULT_MAX_DISTANCE: u32 = 5;
+/// aHash must also agree within this distance.
+pub const MAX_AHASH_DISTANCE: u32 = 12;
+/// Cap on photos one scan/export touches (gallery cap is the
+/// same order; this bounds decode work per action).
+pub const MAX_TOOL_PHOTOS: usize = 2000;
+
+/// FNV-1a 64-bit. Grouping aid only, not cryptographic.
+pub fn fnv1a64(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in data {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Aggregate facts about one photo for duplicate grouping.
+/// No pixel data is retained.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhotoFacts {
+    /// Gallery index.
+    pub index: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub dhash: u64,
+    pub ahash: u64,
+    pub sharpness: f32,
+    pub entropy_bits: f32,
+    pub mean_rgb: [f32; 3],
+    /// FNV-1a of the file bytes (0 when unknown, e.g. demo).
+    pub exact_hash: u64,
+}
+
+impl PhotoFacts {
+    pub fn from_image(
+        index: usize,
+        name: String,
+        bytes: u64,
+        exact_hash: u64,
+        img: &Image,
+    ) -> Self {
+        let a = analyze(img);
+        Self {
+            index,
+            name,
+            width: img.width,
+            height: img.height,
+            bytes,
+            dhash: a.dhash,
+            ahash: a.ahash,
+            sharpness: a.sharpness,
+            entropy_bits: a.entropy_bits,
+            mean_rgb: a.mean_rgb,
+            exact_hash,
+        }
+    }
+
+    pub fn pixels(&self) -> u64 {
+        self.width as u64 * self.height as u64
+    }
+
+    fn aspect(&self) -> f32 {
+        if self.height == 0 {
+            0.0
+        } else {
+            self.width as f32 / self.height as f32
+        }
+    }
+
+    fn is_flat(&self) -> bool {
+        self.entropy_bits < 1.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicateKind {
+    /// Byte-identical files (same length + FNV-1a).
+    Exact,
+    /// Perceptually near-identical (re-encode/resize/burst).
+    Near,
+}
+
+impl DuplicateKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            DuplicateKind::Exact => "exact copies",
+            DuplicateKind::Near => "near-duplicates",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DuplicateGroup {
+    /// Gallery indices, ascending.
+    pub members: Vec<usize>,
+    /// Recommended keeper (a gallery index in `members`).
+    pub keeper: usize,
+    pub kind: DuplicateKind,
+    /// Largest pairwise dHash distance inside the group.
+    pub max_distance: u32,
+    /// Bytes the non-keeper members occupy.
+    pub reclaimable_bytes: u64,
+}
+
+fn exact_match(a: &PhotoFacts, b: &PhotoFacts) -> bool {
+    a.bytes > 0 && a.bytes == b.bytes && a.exact_hash != 0 && a.exact_hash == b.exact_hash
+}
+
+fn near_match(a: &PhotoFacts, b: &PhotoFacts, max_distance: u32) -> bool {
+    if hamming(a.dhash, b.dhash) > max_distance {
+        return false;
+    }
+    if hamming(a.ahash, b.ahash) > MAX_AHASH_DISTANCE {
+        return false;
+    }
+    // Aspect ratios must roughly agree: a 16:9 crop of a 4:3
+    // photo is a different framing, not a duplicate.
+    let (aa, ba) = (a.aspect(), b.aspect());
+    if aa <= 0.0 || ba <= 0.0 || (aa / ba).ln().abs() > 0.06 {
+        return false;
+    }
+    // Flat-image guard: solid colours all hash to 0, so colour
+    // itself must agree before two flat frames group.
+    if a.is_flat() && b.is_flat() {
+        let dist = (0..3)
+            .map(|i| (a.mean_rgb[i] - b.mean_rgb[i]).powi(2))
+            .sum::<f32>()
+            .sqrt();
+        if dist > 24.0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Group duplicate photos (union-find over exact + near
+/// matches). Only groups of 2+ return, ordered by first member.
+pub fn find_duplicate_groups(facts: &[PhotoFacts], max_distance: u32) -> Vec<DuplicateGroup> {
+    let n = facts.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if exact_match(&facts[i], &facts[j]) || near_match(&facts[i], &facts[j], max_distance) {
+                let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                if a != b {
+                    parent[a] = b;
+                }
+            }
+        }
+    }
+    let mut by_root: std::collections::HashMap<usize, Vec<usize>> =
+        std::collections::HashMap::new();
+    for i in 0..n {
+        by_root.entry(find(&mut parent, i)).or_default().push(i);
+    }
+    let mut groups: Vec<DuplicateGroup> = by_root
+        .into_values()
+        .filter(|g| g.len() > 1)
+        .map(|mut members| {
+            members.sort_by_key(|&i| facts[i].index);
+            // Keeper: most pixels, then sharpest, then largest
+            // file, then earliest in the gallery.
+            let keeper_pos = *members
+                .iter()
+                .max_by(|&&a, &&b| {
+                    facts[a]
+                        .pixels()
+                        .cmp(&facts[b].pixels())
+                        .then_with(|| {
+                            facts[a]
+                                .sharpness
+                                .partial_cmp(&facts[b].sharpness)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| facts[a].bytes.cmp(&facts[b].bytes))
+                        .then_with(|| facts[b].index.cmp(&facts[a].index))
+                })
+                .unwrap();
+            let all_exact = members
+                .iter()
+                .all(|&i| i == members[0] || exact_match(&facts[members[0]], &facts[i]));
+            let mut max_d = 0;
+            for &i in &members {
+                for &j in &members {
+                    max_d = max_d.max(hamming(facts[i].dhash, facts[j].dhash));
+                }
+            }
+            let reclaimable = members
+                .iter()
+                .filter(|&&i| i != keeper_pos)
+                .map(|&i| facts[i].bytes)
+                .sum();
+            DuplicateGroup {
+                members: members.iter().map(|&i| facts[i].index).collect(),
+                keeper: facts[keeper_pos].index,
+                kind: if all_exact {
+                    DuplicateKind::Exact
+                } else {
+                    DuplicateKind::Near
+                },
+                max_distance: max_d,
+                reclaimable_bytes: reclaimable,
+            }
+        })
+        .collect();
+    groups.sort_by_key(|g| g.members[0]);
+    groups
+}
+
+/// Stable signature of a group (sorted member names) for the
+/// dismissed-groups sidecar. Renaming a member un-dismisses it,
+/// which is the safe direction.
+pub fn group_signature(names: &[String]) -> String {
+    let mut sorted: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    sorted.sort_unstable();
+    format!("{:016x}", fnv1a64(sorted.join("\n").as_bytes()))
+}
+
+/// Groups the user marked "not duplicates", persisted in
+/// `.crabby-duplicates` beside the photos (atomic,
+/// symlink-refusing write; bounded read).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DismissedGroups {
+    pub signatures: BTreeSet<String>,
+}
+
+impl DismissedGroups {
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("# Crabby Image Viewer dismissed duplicate groups\n");
+        for sig in &self.signatures {
+            out.push_str(&format!("dismissed {sig}\n"));
+        }
+        out
+    }
+
+    pub fn from_text(text: &str) -> Self {
+        let mut signatures = BTreeSet::new();
+        for line in text.lines() {
+            if let Some(sig) = line.trim().strip_prefix("dismissed ") {
+                let sig = sig.trim();
+                if sig.len() == 16 && sig.chars().all(|c| c.is_ascii_hexdigit()) {
+                    signatures.insert(sig.to_ascii_lowercase());
+                }
+            }
+            if signatures.len() >= 10_000 {
+                break;
+            }
+        }
+        Self { signatures }
+    }
+
+    pub fn load(path: &Path) -> Self {
+        safeio::read_text_bounded(path, safeio::MAX_PREFS_BYTES, "duplicates sidecar")
+            .map(|t| Self::from_text(&t))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        safeio::write_sidecar_atomic(path, &self.to_text())
+    }
+
+    pub fn dismiss(&mut self, names: &[String]) {
+        self.signatures.insert(group_signature(names));
+    }
+
+    pub fn is_dismissed(&self, names: &[String]) -> bool {
+        self.signatures.contains(&group_signature(names))
+    }
+}
+
+/// Which photos a batch export / contact sheet includes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchScope {
+    All,
+    /// Duplicate keepers + every non-duplicate (needs a scan;
+    /// without one this is `All`).
+    Keepers,
+    Favorites,
+}
+
+impl BatchScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            BatchScope::All => "All photos",
+            BatchScope::Keepers => "Keepers only",
+            BatchScope::Favorites => "Favorites",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            BatchScope::All => BatchScope::Keepers,
+            BatchScope::Keepers => BatchScope::Favorites,
+            BatchScope::Favorites => BatchScope::All,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            BatchScope::All => "all",
+            BatchScope::Keepers => "keepers",
+            BatchScope::Favorites => "favorites",
+        }
+    }
+    pub fn parse(v: &str) -> Option<Self> {
+        match v {
+            "all" => Some(BatchScope::All),
+            "keepers" => Some(BatchScope::Keepers),
+            "favorites" => Some(BatchScope::Favorites),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BatchSettings {
+    pub format: ExportFormat,
+    /// Long-edge cap; 0 = full size.
+    pub max_dim: u32,
+    pub jpeg_quality: u8,
+    pub scope: BatchScope,
+    /// Contact-sheet columns (2..=8).
+    pub contact_cols: u32,
+}
+
+impl Default for BatchSettings {
+    fn default() -> Self {
+        Self {
+            format: ExportFormat::Jpeg,
+            max_dim: 2048,
+            jpeg_quality: crate::jpeg_encode::DEFAULT_JPEG_QUALITY,
+            scope: BatchScope::All,
+            contact_cols: 4,
+        }
+    }
+}
+
+impl BatchSettings {
+    pub fn clamped(mut self) -> Self {
+        self.max_dim = self.max_dim.min(65_536);
+        self.jpeg_quality = self.jpeg_quality.clamp(1, 100);
+        self.contact_cols = self.contact_cols.clamp(2, 8);
+        self
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BatchReport {
+    pub written: Vec<PathBuf>,
+    pub failures: Vec<String>,
+}
+
+impl BatchReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} written, {} failed",
+            self.written.len(),
+            self.failures.len()
+        )
+    }
+}
+
+/// Filter named by an edit sidecar's `filter <label>` line
+/// (labels as the Edit panel writes them).
+pub fn filter_from_label(label: &str) -> Filter {
+    match label.trim() {
+        "Blur" | "Gaussian Blur" => Filter::GaussianBlur { sigma: 2.0 },
+        "Sharpen" => Filter::Sharpen {
+            amount: 1.2,
+            sigma: 1.0,
+        },
+        "Edge" | "Edge Detect" => Filter::EdgeDetect,
+        "Emboss" => Filter::Emboss,
+        "Median" | "Median (denoise)" => Filter::Median3,
+        "Pixelate" => Filter::Pixelate { block: 12 },
+        "Posterize" => Filter::Posterize { levels: 5 },
+        "Invert" => Filter::Invert,
+        _ => Filter::None,
+    }
+}
+
+/// Decode a photo for export/scan: bounded read, ICC→sRGB via
+/// `decode_still`, EXIF orientation, then the non-destructive
+/// `.crabbyedit` sidecar + filter when present. The original
+/// file is never modified.
+pub fn load_for_export(path: &Path) -> Result<Image, String> {
+    let data = safeio::read_bounded(path, safeio::MAX_IMAGE_BYTES, "image file")
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let img = crate::decode_still(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+    let img = match parse_orientation(&data) {
+        Some(o) if o != 1 => apply_orientation(img, o),
+        _ => img,
+    };
+    let sidecar = format!("{}.crabbyedit", path.display());
+    if let Ok(text) = safeio::read_text_bounded(
+        Path::new(&sidecar),
+        safeio::MAX_EDIT_SIDECAR_BYTES,
+        "edit sidecar",
+    ) {
+        if let Some(stack) = EditStack::from_sidecar(&text) {
+            let filter = text
+                .lines()
+                .find_map(|l| l.strip_prefix("filter "))
+                .map(filter_from_label)
+                .unwrap_or(Filter::None);
+            let edited = stack.render(&img);
+            return Ok(crate::filters::apply_filter(&edited, filter));
+        }
+    }
+    Ok(img)
+}
+
+/// Facts for one file (decode + hash of the raw bytes).
+pub fn facts_for_path(index: usize, path: &Path) -> Result<PhotoFacts, String> {
+    let data = safeio::read_bounded(path, safeio::MAX_IMAGE_BYTES, "image file")
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let img = crate::decode_still(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+    let img = match parse_orientation(&data) {
+        Some(o) if o != 1 => apply_orientation(img, o),
+        _ => img,
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(PhotoFacts::from_image(
+        index,
+        name,
+        data.len() as u64,
+        fnv1a64(&data),
+        &img,
+    ))
+}
+
+/// Result of scanning a gallery for duplicates.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DuplicateScan {
+    pub facts: Vec<PhotoFacts>,
+    pub groups: Vec<DuplicateGroup>,
+    /// Per-file decode failures, named (never silently dropped).
+    pub failures: Vec<String>,
+}
+
+impl DuplicateScan {
+    pub fn reclaimable_bytes(&self) -> u64 {
+        self.groups.iter().map(|g| g.reclaimable_bytes).sum()
+    }
+    /// Gallery indices that are non-keeper duplicate members.
+    pub fn non_keepers(&self) -> BTreeSet<usize> {
+        self.groups
+            .iter()
+            .flat_map(|g| g.members.iter().copied())
+            .filter(|i| !self.groups.iter().any(|g| g.keeper == *i))
+            .collect()
+    }
+}
+
+pub fn scan_paths(paths: &[PathBuf], max_distance: u32) -> DuplicateScan {
+    let mut scan = DuplicateScan::default();
+    for (index, path) in paths.iter().take(MAX_TOOL_PHOTOS).enumerate() {
+        match facts_for_path(index, path) {
+            Ok(f) => scan.facts.push(f),
+            Err(e) => scan.failures.push(e),
+        }
+    }
+    scan.groups = find_duplicate_groups(&scan.facts, max_distance);
+    scan
+}
+
+/// The `crabby-export` subfolder of `base`, created if needed.
+/// A planted symlink at that name is refused, never followed.
+pub fn ensure_export_dir(base: &Path) -> std::io::Result<PathBuf> {
+    let dir = base.join("crabby-export");
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refusing export folder {} (not a real directory)",
+                    dir.display()
+                ),
+            ));
+        }
+        return Ok(dir);
+    }
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn sanitize_stem(name: &str) -> String {
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "photo".into());
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('-').to_string();
+    if cleaned.is_empty() {
+        "photo".into()
+    } else {
+        cleaned.chars().take(80).collect()
+    }
+}
+
+/// Batch-export already-decoded `(name, image)` entries into
+/// `out_dir`: resize to the long-edge cap (never upscale),
+/// encode, write new-only. Failures are collected per file;
+/// one bad photo never aborts the batch.
+pub fn export_batch(
+    entries: &[(String, Image)],
+    out_dir: &Path,
+    settings: &BatchSettings,
+) -> BatchReport {
+    let settings = settings.clamped();
+    let mut report = BatchReport::default();
+    for (name, img) in entries.iter().take(MAX_TOOL_PHOTOS) {
+        let resized = if settings.max_dim > 0
+            && (img.width > settings.max_dim || img.height > settings.max_dim)
+        {
+            let (w, h) = fit_dims(
+                img.width,
+                img.height,
+                settings.max_dim,
+                settings.max_dim,
+                false,
+            );
+            resize_image(img, w, h, Resample::Bicubic)
+        } else {
+            img.clone()
+        };
+        let bytes = settings
+            .format
+            .encode_with_quality(&resized, settings.jpeg_quality);
+        let desired = out_dir.join(format!(
+            "{}-export.{}",
+            sanitize_stem(name),
+            settings.format.extension()
+        ));
+        match write_export_new(&desired, &bytes) {
+            Ok(path) => report.written.push(path),
+            Err(e) => report.failures.push(format!("{name}: {e}")),
+        }
+    }
+    report
+}
+
+/// Batch-export files by path (edits/orientation applied).
+/// Streams one photo at a time so a large gallery never holds
+/// every decoded image in memory.
+pub fn export_batch_paths(
+    paths: &[PathBuf],
+    out_dir: &Path,
+    settings: &BatchSettings,
+) -> BatchReport {
+    let mut report = BatchReport::default();
+    for path in paths.iter().take(MAX_TOOL_PHOTOS) {
+        match load_for_export(path) {
+            Ok(img) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut one = export_batch(&[(name, img)], out_dir, settings);
+                report.written.append(&mut one.written);
+                report.failures.append(&mut one.failures);
+            }
+            Err(e) => report.failures.push(e),
+        }
+    }
+    report
+}
+
+// ---------- contact sheet ----------
+
+/// 5x7 bitmap glyphs for the contact-sheet label font
+/// (ASCII uppercase + digits + a few punctuation marks).
+fn glyph(c: char) -> [u8; 7] {
+    match c.to_ascii_uppercase() {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x0A, 0x04, 0x04, 0x04, 0x0A, 0x11],
+        'Y' => [0x11, 0x0A, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '.' => [0, 0, 0, 0, 0, 0x0C, 0x0C],
+        '-' => [0, 0, 0, 0x1F, 0, 0, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 0x1F],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        ' ' => [0; 7],
+        _ => [0x0E, 0x11, 0x01, 0x06, 0x04, 0, 0x04], // ?
+    }
+}
+
+fn draw_label(pixels: &mut [u32], sheet_w: u32, x0: u32, y0: u32, text: &str, color: u32) {
+    let mut cx = x0;
+    for c in text.chars() {
+        let g = glyph(c);
+        for (row, bits) in g.iter().enumerate() {
+            for col in 0..5u32 {
+                if bits & (0x10 >> col) != 0 {
+                    let (x, y) = (cx + col * 2, y0 + row as u32 * 2);
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let at = ((y + dy) * sheet_w + x + dx) as usize;
+                            if at < pixels.len() {
+                                pixels[at] = color;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 12;
+    }
+}
+
+/// Compose a contact sheet: `cols` columns of thumbnails with
+/// a filename label under each, on a dark background. Cell
+/// size is fixed (320x240 thumb + 28 label) so sheets print
+/// predictably; empty input yields a 1x1 image.
+pub fn contact_sheet(entries: &[(String, Image)], cols: u32) -> Image {
+    let cols = cols.clamp(1, 8);
+    if entries.is_empty() {
+        return Image::new(1, 1, vec![0xff10_1013]);
+    }
+    let entries = &entries[..entries.len().min(MAX_TOOL_PHOTOS)];
+    let rows = (entries.len() as u32).div_ceil(cols);
+    let (cell_w, cell_h, pad, label_h) = (320u32, 240u32, 12u32, 28u32);
+    let sheet_w = pad + cols * (cell_w + pad);
+    let sheet_h = pad + rows * (cell_h + label_h + pad);
+    let mut pixels = vec![0xff18_181c; (sheet_w * sheet_h) as usize];
+    for (i, (name, img)) in entries.iter().enumerate() {
+        let cx = pad + (i as u32 % cols) * (cell_w + pad);
+        let cy = pad + (i as u32 / cols) * (cell_h + label_h + pad);
+        if img.width > 0 && img.height > 0 {
+            let (tw, th) = fit_dims(img.width, img.height, cell_w, cell_h, true);
+            let thumb = resize_image(img, tw, th, Resample::Bicubic);
+            let ox = cx + (cell_w - tw) / 2;
+            let oy = cy + (cell_h - th) / 2;
+            for y in 0..th {
+                for x in 0..tw {
+                    let px = thumb.pixel(x, y);
+                    // Flatten alpha onto the sheet background.
+                    let a = (px >> 24) & 0xff;
+                    let blend = |c: u32, bg: u32| (c * a + bg * (255 - a)) / 255;
+                    pixels[((oy + y) * sheet_w + ox + x) as usize] = 0xff00_0000
+                        | (blend((px >> 16) & 0xff, 0x18) << 16)
+                        | (blend((px >> 8) & 0xff, 0x18) << 8)
+                        | blend(px & 0xff, 0x1c);
+                }
+            }
+        }
+        let label: String = name.chars().take(26).collect();
+        draw_label(
+            &mut pixels,
+            sheet_w,
+            cx + 2,
+            cy + cell_h + 6,
+            &label,
+            0xffe8_e8ec,
+        );
+    }
+    Image::new(sheet_w, sheet_h, pixels)
+}
+
+/// Write a contact sheet for `(name, image)` entries into
+/// `out_dir` (new-only, numbered on collision).
+pub fn write_contact_sheet(
+    entries: &[(String, Image)],
+    out_dir: &Path,
+    settings: &BatchSettings,
+) -> Result<PathBuf, String> {
+    if entries.is_empty() {
+        return Err("no photos for a contact sheet".into());
+    }
+    let settings = settings.clamped();
+    let sheet = contact_sheet(entries, settings.contact_cols);
+    let bytes = settings
+        .format
+        .encode_with_quality(&sheet, settings.jpeg_quality);
+    let desired = out_dir.join(format!("contact-sheet.{}", settings.format.extension()));
+    write_export_new(&desired, &bytes).map_err(|e| format!("contact sheet: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(seed: u32, w: u32, h: u32) -> Image {
+        crate::synthetic_photo(seed, w, h)
+    }
+
+    fn facts(index: usize, name: &str, img: &Image, bytes: u64, hash: u64) -> PhotoFacts {
+        PhotoFacts::from_image(index, name.into(), bytes, hash, img)
+    }
+
+    #[test]
+    fn exact_near_and_flat_grouping() {
+        let a = scene(2, 160, 120);
+        let small = resize_image(&a, 80, 60, Resample::Bicubic);
+        let other = scene(4, 160, 120);
+        let black = Image::new(160, 120, vec![0xff00_0000; 160 * 120]);
+        let white = Image::new(160, 120, vec![0xffff_ffff; 160 * 120]);
+        let near_black = Image::new(160, 120, vec![0xff05_0505; 160 * 120]);
+        let list = vec![
+            facts(0, "a.jpg", &a, 1000, 42),
+            facts(1, "a-copy.jpg", &a, 1000, 42),     // exact
+            facts(2, "a-small.jpg", &small, 400, 43), // near (resize)
+            facts(3, "other.jpg", &other, 900, 44),
+            facts(4, "black.jpg", &black, 100, 45),
+            facts(5, "white.jpg", &white, 100, 46),
+            facts(6, "near-black.jpg", &near_black, 100, 47),
+        ];
+        let groups = find_duplicate_groups(&list, DEFAULT_MAX_DISTANCE);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups[0].members, vec![0, 1, 2]);
+        // Keeper: full-size members tie on pixels; sharpness
+        // decides, never the small resize.
+        assert!(groups[0].keeper == 0 || groups[0].keeper == 1);
+        assert_eq!(groups[0].kind, DuplicateKind::Near);
+        assert!(groups[0].reclaimable_bytes >= 400);
+        // Flat guard: black groups with near-black, not white.
+        assert_eq!(groups[1].members, vec![4, 6]);
+        // Pure exact pair is labelled exact.
+        let exact = find_duplicate_groups(&list[0..2], DEFAULT_MAX_DISTANCE);
+        assert_eq!(exact[0].kind, DuplicateKind::Exact);
+        assert!(find_duplicate_groups(&[], 5).is_empty());
+    }
+
+    #[test]
+    fn dismissed_round_trip() {
+        let mut d = DismissedGroups::default();
+        d.dismiss(&["b.jpg".into(), "a.jpg".into()]);
+        assert!(d.is_dismissed(&["a.jpg".into(), "b.jpg".into()]));
+        assert!(!d.is_dismissed(&["a.jpg".into()]));
+        let back = DismissedGroups::from_text(&d.to_text());
+        assert_eq!(back, d);
+        assert_eq!(
+            DismissedGroups::from_text("dismissed nope\ndismissed 0123456789abcdef\n")
+                .signatures
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn batch_export_and_contact_sheet_write_new_only() {
+        let dir = std::env::temp_dir().join(format!("crabby-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entries = vec![
+            ("one.jpg".to_string(), scene(1, 200, 150)),
+            ("two.jpg".to_string(), scene(3, 200, 150)),
+        ];
+        let settings = BatchSettings {
+            format: ExportFormat::Png,
+            max_dim: 100,
+            ..BatchSettings::default()
+        };
+        let report = export_batch(&entries, &dir, &settings);
+        assert_eq!(report.written.len(), 2);
+        assert!(report.failures.is_empty());
+        let img = crate::decode_still(&std::fs::read(&report.written[0]).unwrap()).unwrap();
+        assert_eq!(img.width, 100);
+        // Re-export never overwrites: numbered siblings appear.
+        let again = export_batch(&entries, &dir, &settings);
+        assert_eq!(again.written.len(), 2);
+        assert_ne!(again.written[0], report.written[0]);
+        let sheet = write_contact_sheet(&entries, &dir, &settings).unwrap();
+        let sheet_img = crate::decode_still(&std::fs::read(&sheet).unwrap()).unwrap();
+        assert_eq!(sheet_img.width, 12 + 4 * 332);
+        assert!(write_contact_sheet(&[], &dir, &settings).is_err());
+        // Export dir refuses a planted symlink.
+        #[cfg(unix)]
+        {
+            let base = dir.join("base");
+            std::fs::create_dir_all(&base).unwrap();
+            std::os::unix::fs::symlink(&dir, base.join("crabby-export")).unwrap();
+            assert!(ensure_export_dir(&base).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
