@@ -143,17 +143,25 @@ explicit tool, not a first-boot side effect:
    neither is a substitute for the three-boot run. CI runs
    it only behind the manual `run_persistence` dispatch
    input on `distro-iso.yml`.
-3. **Not implemented.** LUKS variant of (2) with a test
-   passphrase; wrong passphrase falls back to a
-   non-persistent session with a clear message, never a
-   half-mounted home. It needs interactive passphrase entry
-   on the guest console, so `qemu-persistence-test.sh
-   --luks` refuses instead of faking a pass. Groundwork:
-   `--luks-dry-run` validates the fixture, builds the plain
-   labelled image, and writes the exact LUKS plan (regular
-   file only, passphrase from guest console only, never
-   argv/env/cmdline); cryptsetup is not run and nothing is
-   encrypted.
+3. **Harness implemented; green run against a built ISO still owed.** `qemu-persistence-test.sh --luks <iso>`
+   builds a LUKS2 image host-side (regular file only;
+   cryptsetup + device-mapper, so root is required and the
+   harness refuses honestly without them; per-run passphrase
+   fed via stdin/fd only, never argv/env/cmdline, never
+   logged), then boots write/check with
+   `persistence persistence-encryption=luks`, answering the
+   guest-console passphrase prompt over the serial line via
+   `qemu-serial-driver.py`. A wrong-passphrase boot must
+   fail closed: prompt answered, `CRABBY_PERSIST_CHECK_OK`
+   never appears, no half-mounted home. The absent boot is
+   unchanged. The serial driver is fixture-tested in
+   `validate-distro.sh` (fake guest console: correct entry
+   reaches the marker, wrong entry fails closed, passphrase
+   absent from the log); that is not a substitute for the
+   encrypted three-boot run. `--luks-dry-run` remains the
+   plan-only groundwork: it validates the fixture, builds
+   the plain labelled image, and writes the exact LUKS plan
+   without running cryptsetup or encrypting anything.
 4. Real USB stick on real hardware, BIOS + UEFI, including
    unclean-shutdown recovery (ext4 journal replay) before any
    public claim.

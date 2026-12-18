@@ -14,8 +14,8 @@ Current state: the catalog (`packaging/suite-apps.tsv`) holds
 three-boot QEMU harness
 (`packaging/distro/qemu-persistence-test.sh`) is implemented
 with validator-tested guest probe and fixture image, but a
-green run against a built ISO, the LUKS variant and real-USB
-proof are still owed. This block and the counts below are
+green runs against a built ISO (plain and the implemented
+LUKS variant) and real-USB proof are still owed. This block and the counts below are
 checked against the tree by
 `packaging/distro/check-doc-drift.py`.
 <!-- current-state:end -->
@@ -303,10 +303,11 @@ Light/Dark/Glass for partitions and Light for every step:
    root UUID). execute_real and green ISO run still owed.
 4. Persistence QEMU three-boot run green against a built ISO
    (`qemu-persistence-test.sh`; harness implemented, run still
-   owed), then the LUKS wrong-passphrase variant (not
-   implemented; `--luks` refuses, `--luks-dry-run` is plan-only
-   groundwork), then real USB on real
-   hardware (PERSISTENCE.md test plan).
+   owed), then the LUKS variant (`--luks <iso>` implemented:
+   host-built LUKS2 image, serial-console passphrase entry,
+   wrong-passphrase boot must fail closed; green run owed,
+   `--luks-dry-run` is plan-only groundwork), then real USB on
+   real hardware (PERSISTENCE.md test plan).
 5. Real-hardware install (BIOS + UEFI), dual-boot alongside
    shrink against a real Windows partition, Secure Boot story.
 6. Update channel for the installed system (Debian + Crabby

@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Serial-console driver for QEMU harness boots that need input.
+
+The persistence LUKS variant (PERSISTENCE.md test plan item 3)
+boots with console=ttyS0 and live-boot asks for the LUKS
+passphrase on that console. A plain `-serial file:` log cannot
+answer, so this driver spawns QEMU with `-serial stdio`, watches
+the output for an unlock prompt, and types the passphrase.
+
+The passphrase is read from an inherited file descriptor
+(--passphrase-fd, default 3), never from argv, the environment,
+or the kernel command line, and is never written to the log.
+Only prompt-shaped lines trigger entry: a line asking to unlock
+a disk / enter a passphrase and ending in a colon. Each prompt
+gets one entry, up to --max-prompts (cryptsetup retries a wrong
+passphrase; the wrong-passphrase boot relies on that, then must
+fail closed without the success marker).
+
+Exit status:
+  0  --expect marker seen (and --expect-absent not seen), or,
+     with --fail-closed, the passphrase prompt was seen and the
+     --expect-absent marker never appeared before the guest
+     exited or the timeout hit.
+  1  anything else (marker missing, absent-marker present,
+     no prompt in fail-closed mode, spawn failure).
+The full serial output is always written to --log.
+"""
+
+import argparse
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+
+PROMPT_RE = re.compile(
+    r"(?i)(please unlock|unlock disk|enter passphrase|"
+    r"passphrase for|enter password for)[^\n]*:\s*$"
+)
+
+
+def read_passphrase(fd):
+    chunks = []
+    while True:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        if b"\n" in chunk:
+            break
+    passphrase = b"".join(chunks).split(b"\n", 1)[0].strip()
+    if not passphrase:
+        raise SystemExit("FAIL: empty passphrase on fd %d" % fd)
+    return passphrase
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--log", required=True)
+    parser.add_argument("--timeout", type=float, default=420)
+    parser.add_argument("--expect", default="")
+    parser.add_argument("--expect-absent", default="")
+    parser.add_argument("--fail-closed", action="store_true",
+                        help="succeed when a prompt was answered and "
+                             "--expect-absent never appears")
+    parser.add_argument("--passphrase-fd", type=int, default=3)
+    parser.add_argument("--max-prompts", type=int, default=4)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    command = args.command
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        parser.error("no command after --")
+    if args.fail_closed and not args.expect_absent:
+        parser.error("--fail-closed needs --expect-absent")
+    if not args.fail_closed and not args.expect:
+        parser.error("--expect is required unless --fail-closed")
+
+    passphrase = read_passphrase(args.passphrase_fd)
+    deadline = time.monotonic() + args.timeout
+    prompts_answered = 0
+    tail = b""  # unprocessed output since the last newline
+    seen = b""
+    timed_out = False
+
+    with open(args.log, "wb") as log:
+        try:
+            proc = subprocess.Popen(
+                command, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        except OSError as exc:
+            print("FAIL: cannot spawn %s: %s" % (command[0], exc),
+                  file=sys.stderr)
+            return 1
+        try:
+            while True:
+                if args.expect and args.expect.encode() in seen:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                ready, _, _ = select.select(
+                    [proc.stdout], [], [], min(remaining, 1.0))
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                log.write(chunk)
+                log.flush()
+                seen += chunk
+                tail += chunk
+                # Answer at most one prompt per chunk; the prompt
+                # is the final, unterminated line of the output.
+                last_line = tail.rsplit(b"\n", 1)[-1]
+                if (prompts_answered < args.max_prompts
+                        and PROMPT_RE.search(
+                            last_line.decode("utf-8", "replace"))):
+                    proc.stdin.write(passphrase + b"\n")
+                    proc.stdin.flush()
+                    prompts_answered += 1
+                    tail = b""
+                elif b"\n" in tail:
+                    tail = tail.rsplit(b"\n", 1)[-1]
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+    absent_seen = bool(args.expect_absent) and \
+        args.expect_absent.encode() in seen
+    if absent_seen:
+        print("FAIL: %s appeared but must not" % args.expect_absent,
+              file=sys.stderr)
+        return 1
+    if args.fail_closed:
+        if prompts_answered == 0:
+            print("FAIL: no passphrase prompt seen; fail-closed "
+                  "not proven", file=sys.stderr)
+            return 1
+        print("serial driver: fail-closed OK (%d prompt(s) "
+              "answered, %s absent%s)"
+              % (prompts_answered, args.expect_absent,
+                 ", timeout" if timed_out else ""))
+        return 0
+    if args.expect.encode() in seen:
+        print("serial driver: %s seen (%d prompt(s) answered)"
+              % (args.expect, prompts_answered))
+        return 0
+    print("FAIL: %s not seen%s (%d prompt(s) answered, log %s)"
+          % (args.expect, " before timeout" if timed_out else "",
+             prompts_answered, args.log), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
