@@ -99,6 +99,7 @@ jobs:
         run: |
           python3 tools/signing/test_generate_sha256sums.py
           python3 tools/signing/test_generate_winget.py
+          python3 tools/signing/test_verify_release.py
       - name: AUR PKGBUILD static check (not makepkg/namcap)
         run: python3 packaging/aur/check-aur.py
       - name: Android companion lockstep (static, no SDK)
