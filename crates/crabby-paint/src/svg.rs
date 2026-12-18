@@ -1,0 +1,1289 @@
+//! SVG interchange subset (Paint Leap-7).
+//!
+//! Paint had Bézier/arrow shapes and path geometry
+//! (`studio`/`pro_tools`) but no way to exchange vector
+//! artwork with other tools. This module is a deliberately
+//! small, dependency-free SVG subset:
+//!
+//! - **Import** ([`parse_svg`]): `<svg>` with `width`/
+//!   `height`/`viewBox`, and `path` (M/L/H/V/C/S/Q/T/Z,
+//!   absolute + relative, implicit repeats), `rect`
+//!   (incl. rounded), `circle`, `ellipse`, `line`,
+//!   `polyline`, `polygon` elements with `fill`, `stroke`,
+//!   `stroke-width`, `opacity`, `fill-opacity`,
+//!   `stroke-opacity` presentation attributes. Curves are
+//!   flattened to polylines at parse time. Everything else
+//!   (script, foreignObject, use, image, text, transforms,
+//!   gradients...) is *skipped and counted*, never executed
+//!   or fetched: no external references are resolved, ever.
+//! - **Rasterise** ([`rasterize_svg`]): even-odd scanline
+//!   fill + stroke stamping onto a [`Canvas`], scaled from
+//!   viewBox to the target size.
+//! - **Export** ([`export_svg`]): shapes back out as SVG
+//!   text with XML-escaped title, hex colours, and
+//!   `fill-rule="evenodd"`; [`canvas_to_svg`] embeds a
+//!   raster canvas as run-length `<rect>` rows (exact,
+//!   if verbose) for small artwork / icons.
+//!
+//! Hostile-input rules: input capped at
+//! [`MAX_SVG_BYTES`], element/point counts capped, numbers
+//! must be finite and bounded (no `1e999`, no NaN), path
+//! data length capped, entity references are not expanded
+//! (only the five XML builtins + numeric refs in the
+//! title), and attribute parsing never allocates beyond
+//! the caps. Malformed input is `Err`, skipped elements
+//! are counted in [`SvgDocument::skipped_elements`].
+
+use crate::canvas::{blend_over, Canvas};
+use crate::imaging::is_consistent_canvas;
+use crate::palette::parse_hex_color;
+
+/// Largest SVG input accepted.
+pub const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
+/// Most shapes retained from one document.
+pub const MAX_SVG_SHAPES: usize = 4096;
+/// Most points in one flattened shape.
+pub const MAX_SVG_POINTS: usize = 65_536;
+/// Most points across the whole document.
+pub const MAX_SVG_TOTAL_POINTS: usize = 1_048_576;
+/// Coordinate magnitude cap (viewBox units).
+pub const MAX_SVG_COORD: f32 = 1_000_000.0;
+/// Flattening segments per curve (adaptive subdivision is
+/// bounded by this and by the point caps).
+const CURVE_SEGMENTS: usize = 24;
+
+/// One flattened vector shape: a polyline (closed when
+/// `closed`) plus paint attributes. `fill`/`stroke` are
+/// ARGB; `None` means `fill="none"` / no stroke.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SvgShape {
+    /// One or more subpath contours. Multi-contour shapes
+    /// (a path with several `M` subpaths) fill even-odd
+    /// across contours, so donut holes stay unfilled.
+    pub contours: Vec<Vec<(f32, f32)>>,
+    pub closed: bool,
+    pub fill: Option<u32>,
+    pub stroke: Option<u32>,
+    pub stroke_width: f32,
+}
+
+impl SvgShape {
+    /// Total points across all contours.
+    pub fn point_count(&self) -> usize {
+        self.contours.iter().map(Vec::len).sum()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SvgDocument {
+    /// viewBox (min_x, min_y, width, height); falls back to
+    /// width/height attributes, then 100x100.
+    pub view_box: (f32, f32, f32, f32),
+    pub shapes: Vec<SvgShape>,
+    /// Elements outside the supported subset (script,
+    /// text, use, g transforms are flattened through, ...).
+    pub skipped_elements: usize,
+    /// `<title>` text when present (sanitised, capped).
+    pub title: Option<String>,
+}
+
+fn finite_coord(v: f32) -> Option<f32> {
+    if v.is_finite() && v.abs() <= MAX_SVG_COORD {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Parse an SVG number: optional sign, digits, fraction,
+/// exponent. Rejects inf/NaN spellings and huge magnitudes.
+fn parse_number(text: &str) -> Option<f32> {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 32 {
+        return None;
+    }
+    // Reject non-numeric spellings Rust would accept.
+    if !t
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+    {
+        return None;
+    }
+    let v: f32 = t.parse().ok()?;
+    finite_coord(v)
+}
+
+/// Length with optional unit suffix (px/pt/pc/mm/cm/in/%).
+/// Percentages and unknown units are refused (no layout
+/// context to resolve them against); physical units convert
+/// at 96dpi, the CSS reference pixel.
+fn parse_length(text: &str) -> Option<f32> {
+    let t = text.trim();
+    let (num, scale) = if let Some(s) = t.strip_suffix("px") {
+        (s, 1.0)
+    } else if let Some(s) = t.strip_suffix("pt") {
+        (s, 96.0 / 72.0)
+    } else if let Some(s) = t.strip_suffix("pc") {
+        (s, 16.0)
+    } else if let Some(s) = t.strip_suffix("mm") {
+        (s, 96.0 / 25.4)
+    } else if let Some(s) = t.strip_suffix("cm") {
+        (s, 96.0 / 2.54)
+    } else if let Some(s) = t.strip_suffix("in") {
+        (s, 96.0)
+    } else {
+        (t, 1.0)
+    };
+    finite_coord(parse_number(num)? * scale)
+}
+
+/// CSS colour: `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(r,g,b)`,
+/// `rgba(...)`, a small named-colour table, `none`,
+/// `transparent`. Returns `Some(None)` for none/transparent
+/// paint, `None` for unparseable (caller treats as absent).
+fn parse_paint(text: &str) -> Option<Option<u32>> {
+    let t = text.trim().to_ascii_lowercase();
+    if t == "none" || t == "transparent" {
+        return Some(None);
+    }
+    if let Some(hex) = t.strip_prefix('#') {
+        return match hex.len() {
+            3 => {
+                let v = u32::from_str_radix(hex, 16).ok()?;
+                let (r, g, b) = ((v >> 8) & 0xf, (v >> 4) & 0xf, v & 0xf);
+                Some(Some(
+                    0xff00_0000 | ((r * 17) << 16) | ((g * 17) << 8) | (b * 17),
+                ))
+            }
+            6 => parse_hex_color(&t).map(Some),
+            8 => {
+                let v = u32::from_str_radix(hex, 16).ok()?;
+                // #rrggbbaa -> ARGB.
+                Some(Some((v << 24) | (v >> 8)))
+            }
+            _ => None,
+        };
+    }
+    if let Some(inner) = t
+        .strip_prefix("rgb(")
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| t.strip_prefix("rgba(").and_then(|s| s.strip_suffix(')')))
+    {
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() != 3 && parts.len() != 4 {
+            return None;
+        }
+        let mut rgb = [0u32; 3];
+        for (i, part) in parts[..3].iter().enumerate() {
+            let p = part.trim();
+            rgb[i] = if let Some(pct) = p.strip_suffix('%') {
+                let v = parse_number(pct)?;
+                (v.clamp(0.0, 100.0) * 255.0 / 100.0).round() as u32
+            } else {
+                parse_number(p)?.clamp(0.0, 255.0).round() as u32
+            };
+        }
+        let alpha = if parts.len() == 4 {
+            (parse_number(parts[3].trim())?.clamp(0.0, 1.0) * 255.0).round() as u32
+        } else {
+            255
+        };
+        return Some(Some(
+            (alpha << 24) | (rgb[0] << 16) | (rgb[1] << 8) | rgb[2],
+        ));
+    }
+    let named = match t.as_str() {
+        "black" => 0xff00_0000,
+        "white" => 0xffff_ffff,
+        "red" => 0xffff_0000,
+        "green" => 0xff00_8000,
+        "lime" => 0xff00_ff00,
+        "blue" => 0xff00_00ff,
+        "yellow" => 0xffff_ff00,
+        "cyan" | "aqua" => 0xff00_ffff,
+        "magenta" | "fuchsia" => 0xffff_00ff,
+        "gray" | "grey" => 0xff80_8080,
+        "silver" => 0xffc0_c0c0,
+        "maroon" => 0xff80_0000,
+        "olive" => 0xff80_8000,
+        "purple" => 0xff80_0080,
+        "teal" => 0xff00_8080,
+        "navy" => 0xff00_0080,
+        "orange" => 0xffff_a500,
+        "pink" => 0xffff_c0cb,
+        "brown" => 0xffa5_2a2a,
+        _ => return None,
+    };
+    Some(Some(named))
+}
+
+fn apply_opacity(color: u32, opacity: f32) -> u32 {
+    let a = ((color >> 24) as f32 * opacity.clamp(0.0, 1.0)).round() as u32;
+    (a << 24) | (color & 0x00ff_ffff)
+}
+
+/// Extract attributes from a tag body (`name="value"` /
+/// `name='value'` / bare). Bounded: at most 64 attributes,
+/// names/values capped; malformed tails are ignored.
+fn parse_attributes(body: &str) -> Vec<(String, String)> {
+    let bytes = body.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() && out.len() < 64 {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if name_start == i {
+            i += 1;
+            continue;
+        }
+        let name = body[name_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                value = body[start..i.min(start + 8192)].to_string();
+                i = (i + 1).min(bytes.len());
+            } else {
+                let start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                value = body[start..i].to_string();
+            }
+        }
+        if name.len() <= 64 {
+            out.push((name, value));
+        }
+    }
+    out
+}
+
+fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+}
+
+/// Presentation attributes shared by every shape element.
+/// `style="fill:...;stroke:..."` overrides attributes, per
+/// CSS cascade (only fill/stroke/opacity keys are read).
+fn shape_paint(attrs: &[(String, String)]) -> (Option<u32>, Option<u32>, f32) {
+    let mut fill_s = attr(attrs, "fill").map(str::to_string);
+    let mut stroke_s = attr(attrs, "stroke").map(str::to_string);
+    let mut opacity = attr(attrs, "opacity").and_then(parse_number).unwrap_or(1.0);
+    let mut fill_opacity = attr(attrs, "fill-opacity")
+        .and_then(parse_number)
+        .unwrap_or(1.0);
+    let mut stroke_opacity = attr(attrs, "stroke-opacity")
+        .and_then(parse_number)
+        .unwrap_or(1.0);
+    let mut stroke_width = attr(attrs, "stroke-width")
+        .and_then(parse_length)
+        .unwrap_or(1.0);
+    if let Some(style) = attr(attrs, "style") {
+        for decl in style.split(';').take(32) {
+            if let Some((k, v)) = decl.split_once(':') {
+                match k.trim() {
+                    "fill" => fill_s = Some(v.trim().to_string()),
+                    "stroke" => stroke_s = Some(v.trim().to_string()),
+                    "opacity" => opacity = parse_number(v).unwrap_or(opacity),
+                    "fill-opacity" => fill_opacity = parse_number(v).unwrap_or(fill_opacity),
+                    "stroke-opacity" => stroke_opacity = parse_number(v).unwrap_or(stroke_opacity),
+                    "stroke-width" => stroke_width = parse_length(v).unwrap_or(stroke_width),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let fill = match fill_s.as_deref() {
+        // SVG default fill is black.
+        None => Some(0xff00_0000),
+        Some(s) => parse_paint(s).unwrap_or(Some(0xff00_0000)),
+    }
+    .map(|c| apply_opacity(c, opacity * fill_opacity));
+    let stroke = stroke_s
+        .as_deref()
+        .and_then(parse_paint)
+        .flatten()
+        .map(|c| apply_opacity(c, opacity * stroke_opacity));
+    (fill, stroke, stroke_width.clamp(0.0, 10_000.0))
+}
+
+fn push_point(points: &mut Vec<(f32, f32)>, p: (f32, f32)) -> Result<(), String> {
+    if points.len() >= MAX_SVG_POINTS {
+        return Err(format!("SVG shape exceeds {MAX_SVG_POINTS} points"));
+    }
+    if finite_coord(p.0).is_none() || finite_coord(p.1).is_none() {
+        return Err("SVG coordinate is not finite/bounded".into());
+    }
+    // Skip exact duplicates (curve endpoints repeat).
+    if points.last() != Some(&p) {
+        points.push(p);
+    }
+    Ok(())
+}
+
+fn flatten_cubic(
+    points: &mut Vec<(f32, f32)>,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+) -> Result<(), String> {
+    for i in 1..=CURVE_SEGMENTS {
+        let t = i as f32 / CURVE_SEGMENTS as f32;
+        let u = 1.0 - t;
+        let x =
+            u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0;
+        let y =
+            u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1;
+        push_point(points, (x, y))?;
+    }
+    Ok(())
+}
+
+fn flatten_quad(
+    points: &mut Vec<(f32, f32)>,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+) -> Result<(), String> {
+    for i in 1..=CURVE_SEGMENTS {
+        let t = i as f32 / CURVE_SEGMENTS as f32;
+        let u = 1.0 - t;
+        push_point(
+            points,
+            (
+                u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0,
+                u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1,
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// Tokenise path data into commands and numbers. SVG number
+/// grammar allows `M10-20`, `.5.5`, `1e2-3` adjacency.
+fn tokenize_path(data: &str) -> Result<Vec<PathToken>, String> {
+    #[derive(Debug)]
+    enum Tok {
+        Cmd(u8),
+        Num(f32),
+    }
+    use Tok as PathTokenInner;
+    let bytes = data.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() || c == b',' {
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() {
+            out.push(PathTokenInner::Cmd(c));
+            i += 1;
+            continue;
+        }
+        let start = i;
+        if c == b'-' || c == b'+' {
+            i += 1;
+        }
+        let mut seen_dot = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            if bytes[i] == b'.' {
+                if seen_dot {
+                    break;
+                }
+                seen_dot = true;
+            }
+            i += 1;
+        }
+        if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+            let mut j = i + 1;
+            if j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'+') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j].is_ascii_digit() {
+                i = j;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+        }
+        if start == i {
+            return Err(format!("unexpected character {:?} in path data", c as char));
+        }
+        let v = parse_number(&data[start..i])
+            .ok_or_else(|| format!("bad number in path data: {}", &data[start..i]))?;
+        out.push(PathTokenInner::Num(v));
+        if out.len() > MAX_SVG_POINTS * 4 {
+            return Err("SVG path data is too large".into());
+        }
+    }
+    // Convert to the public-ish token type.
+    Ok(out
+        .into_iter()
+        .map(|t| match t {
+            PathTokenInner::Cmd(c) => PathToken::Cmd(c),
+            PathTokenInner::Num(v) => PathToken::Num(v),
+        })
+        .collect())
+}
+
+enum PathToken {
+    Cmd(u8),
+    Num(f32),
+}
+
+/// Parse one `d` attribute into one shape per subpath.
+/// Arc (`A`) segments are refused with a clear error
+/// (flattening arcs honestly needs endpoint-to-centre
+/// conversion; silently approximating would be worse).
+fn parse_path_data(
+    data: &str,
+    paint: (Option<u32>, Option<u32>, f32),
+) -> Result<Vec<SvgShape>, String> {
+    if data.len() > 256 * 1024 {
+        return Err("SVG path data exceeds the size cap".into());
+    }
+    let tokens = tokenize_path(data)?;
+    let mut contours: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut points: Vec<(f32, f32)> = Vec::new();
+    let mut closed = false;
+    let mut any_closed = false;
+    let mut cur = (0f32, 0f32);
+    let mut start = (0f32, 0f32);
+    let mut prev_cubic_ctrl: Option<(f32, f32)> = None;
+    let mut prev_quad_ctrl: Option<(f32, f32)> = None;
+    let mut cmd: Option<u8> = None;
+    let mut i = 0usize;
+
+    let finish = |points: &mut Vec<(f32, f32)>,
+                  closed: &mut bool,
+                  contours: &mut Vec<Vec<(f32, f32)>>,
+                  any_closed: &mut bool| {
+        if points.len() >= 2 {
+            contours.push(std::mem::take(points));
+            *any_closed = *any_closed || *closed;
+        } else {
+            points.clear();
+        }
+        *closed = false;
+    };
+
+    // Pull the next `n` numbers or fail.
+    macro_rules! nums {
+        ($n:expr) => {{
+            let mut vals = [0f32; 6];
+            for slot in vals.iter_mut().take($n) {
+                match tokens.get(i) {
+                    Some(PathToken::Num(v)) => {
+                        *slot = *v;
+                        i += 1;
+                    }
+                    _ => return Err("SVG path command is missing arguments".into()),
+                }
+            }
+            vals
+        }};
+    }
+
+    while i < tokens.len() {
+        if let PathToken::Cmd(c) = tokens[i] {
+            cmd = Some(c);
+            i += 1;
+            if c == b'Z' || c == b'z' {
+                closed = true;
+                cur = start;
+                finish(&mut points, &mut closed, &mut contours, &mut any_closed);
+                cmd = None;
+                prev_cubic_ctrl = None;
+                prev_quad_ctrl = None;
+                continue;
+            }
+        }
+        let Some(c) = cmd else {
+            return Err("SVG path data must start with a command".into());
+        };
+        let rel = c.is_ascii_lowercase();
+        let base = if rel { cur } else { (0.0, 0.0) };
+        match c.to_ascii_uppercase() {
+            b'M' => {
+                let v = nums!(2);
+                finish(&mut points, &mut closed, &mut contours, &mut any_closed);
+                cur = (base.0 + v[0], base.1 + v[1]);
+                start = cur;
+                push_point(&mut points, cur)?;
+                // Subsequent pairs are implicit lineto.
+                cmd = Some(if rel { b'l' } else { b'L' });
+                prev_cubic_ctrl = None;
+                prev_quad_ctrl = None;
+            }
+            b'L' => {
+                let v = nums!(2);
+                cur = (base.0 + v[0], base.1 + v[1]);
+                push_point(&mut points, cur)?;
+                prev_cubic_ctrl = None;
+                prev_quad_ctrl = None;
+            }
+            b'H' => {
+                let v = nums!(1);
+                cur = (base.0 + v[0], cur.1);
+                push_point(&mut points, cur)?;
+                prev_cubic_ctrl = None;
+                prev_quad_ctrl = None;
+            }
+            b'V' => {
+                let v = nums!(1);
+                cur = (cur.0, base.1 + v[0]);
+                push_point(&mut points, cur)?;
+                prev_cubic_ctrl = None;
+                prev_quad_ctrl = None;
+            }
+            b'C' => {
+                let v = nums!(6);
+                let p1 = (base.0 + v[0], base.1 + v[1]);
+                let p2 = (base.0 + v[2], base.1 + v[3]);
+                let p3 = (base.0 + v[4], base.1 + v[5]);
+                flatten_cubic(&mut points, cur, p1, p2, p3)?;
+                prev_cubic_ctrl = Some(p2);
+                prev_quad_ctrl = None;
+                cur = p3;
+            }
+            b'S' => {
+                let v = nums!(4);
+                let p1 = match prev_cubic_ctrl {
+                    Some(pc) => (2.0 * cur.0 - pc.0, 2.0 * cur.1 - pc.1),
+                    None => cur,
+                };
+                let p2 = (base.0 + v[0], base.1 + v[1]);
+                let p3 = (base.0 + v[2], base.1 + v[3]);
+                flatten_cubic(&mut points, cur, p1, p2, p3)?;
+                prev_cubic_ctrl = Some(p2);
+                prev_quad_ctrl = None;
+                cur = p3;
+            }
+            b'Q' => {
+                let v = nums!(4);
+                let p1 = (base.0 + v[0], base.1 + v[1]);
+                let p2 = (base.0 + v[2], base.1 + v[3]);
+                flatten_quad(&mut points, cur, p1, p2)?;
+                prev_quad_ctrl = Some(p1);
+                prev_cubic_ctrl = None;
+                cur = p2;
+            }
+            b'T' => {
+                let v = nums!(2);
+                let p1 = match prev_quad_ctrl {
+                    Some(pc) => (2.0 * cur.0 - pc.0, 2.0 * cur.1 - pc.1),
+                    None => cur,
+                };
+                let p2 = (base.0 + v[0], base.1 + v[1]);
+                flatten_quad(&mut points, cur, p1, p2)?;
+                prev_quad_ctrl = Some(p1);
+                prev_cubic_ctrl = None;
+                cur = p2;
+            }
+            b'A' => return Err("SVG arc (A) path segments are not supported".into()),
+            other => return Err(format!("unsupported SVG path command {:?}", other as char)),
+        }
+    }
+    finish(&mut points, &mut closed, &mut contours, &mut any_closed);
+    if contours.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![SvgShape {
+        contours,
+        closed: any_closed,
+        fill: paint.0,
+        stroke: paint.1,
+        stroke_width: paint.2,
+    }])
+}
+
+fn ellipse_points(cx: f32, cy: f32, rx: f32, ry: f32) -> Result<Vec<(f32, f32)>, String> {
+    if rx < 0.0 || ry < 0.0 {
+        return Err("SVG ellipse radius is negative".into());
+    }
+    let mut points = Vec::with_capacity(64);
+    for i in 0..64 {
+        let a = i as f32 / 64.0 * std::f32::consts::TAU;
+        push_point(&mut points, (cx + rx * a.cos(), cy + ry * a.sin()))?;
+    }
+    Ok(points)
+}
+
+fn shape_from_element(
+    name: &str,
+    attrs: &[(String, String)],
+) -> Result<Option<Vec<SvgShape>>, String> {
+    let paint = shape_paint(attrs);
+    let num = |key: &str, default: f32| -> f32 {
+        attr(attrs, key).and_then(parse_length).unwrap_or(default)
+    };
+    let one = |points: Vec<(f32, f32)>, closed: bool| {
+        Ok(Some(vec![SvgShape {
+            contours: vec![points],
+            closed,
+            fill: paint.0,
+            stroke: paint.1,
+            stroke_width: paint.2,
+        }]))
+    };
+    match name {
+        "rect" => {
+            let (x, y) = (num("x", 0.0), num("y", 0.0));
+            let (w, h) = (num("width", 0.0), num("height", 0.0));
+            if w < 0.0 || h < 0.0 {
+                return Err("SVG rect has a negative size".into());
+            }
+            let rx = num("rx", num("ry", 0.0)).clamp(0.0, w / 2.0);
+            let ry = num("ry", num("rx", 0.0)).clamp(0.0, h / 2.0);
+            if rx <= 0.0 || ry <= 0.0 {
+                let mut pts = Vec::new();
+                for p in [(x, y), (x + w, y), (x + w, y + h), (x, y + h)] {
+                    push_point(&mut pts, p)?;
+                }
+                one(pts, true)
+            } else {
+                // Rounded corners: quarter-ellipse arcs.
+                let mut pts = Vec::new();
+                let corners = [
+                    (x + w - rx, y + ry, -90.0f32),
+                    (x + w - rx, y + h - ry, 0.0),
+                    (x + rx, y + h - ry, 90.0),
+                    (x + rx, y + ry, 180.0),
+                ];
+                for (cx, cy, start_deg) in corners {
+                    for i in 0..=8 {
+                        let a = (start_deg + i as f32 * 11.25).to_radians();
+                        push_point(&mut pts, (cx + rx * a.cos(), cy + ry * a.sin()))?;
+                    }
+                }
+                one(pts, true)
+            }
+        }
+        "circle" => {
+            let r = num("r", 0.0);
+            one(ellipse_points(num("cx", 0.0), num("cy", 0.0), r, r)?, true)
+        }
+        "ellipse" => one(
+            ellipse_points(
+                num("cx", 0.0),
+                num("cy", 0.0),
+                num("rx", 0.0),
+                num("ry", 0.0),
+            )?,
+            true,
+        ),
+        "line" => {
+            let mut pts = Vec::new();
+            push_point(&mut pts, (num("x1", 0.0), num("y1", 0.0)))?;
+            push_point(&mut pts, (num("x2", 0.0), num("y2", 0.0)))?;
+            one(pts, false)
+        }
+        "polyline" | "polygon" => {
+            let Some(raw) = attr(attrs, "points") else {
+                return Ok(Some(Vec::new()));
+            };
+            if raw.len() > 256 * 1024 {
+                return Err("SVG points attribute exceeds the size cap".into());
+            }
+            let tokens = tokenize_path(raw)?;
+            let mut vals = Vec::new();
+            for t in tokens {
+                match t {
+                    PathToken::Num(v) => vals.push(v),
+                    PathToken::Cmd(_) => return Err("SVG points contains a command letter".into()),
+                }
+            }
+            if vals.len() % 2 != 0 {
+                return Err("SVG points has an odd coordinate count".into());
+            }
+            let mut pts = Vec::new();
+            for pair in vals.chunks_exact(2) {
+                push_point(&mut pts, (pair[0], pair[1]))?;
+            }
+            one(pts, name == "polygon")
+        }
+        "path" => {
+            let Some(d) = attr(attrs, "d") else {
+                return Ok(Some(Vec::new()));
+            };
+            Ok(Some(parse_path_data(d, paint)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn unescape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(512));
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if out.chars().count() >= 256 {
+            break;
+        }
+        if c != '&' {
+            if !c.is_control() {
+                out.push(c);
+            }
+            continue;
+        }
+        let rest: String = chars.clone().take(12).collect();
+        let Some(semi) = rest.find(';') else {
+            out.push('&');
+            continue;
+        };
+        let entity = &rest[..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix('#')
+                .and_then(|n| {
+                    if let Some(hex) = n.strip_prefix('x').or_else(|| n.strip_prefix('X')) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        n.parse::<u32>().ok()
+                    }
+                })
+                .and_then(char::from_u32)
+                .filter(|c| !c.is_control()),
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                for _ in 0..=semi {
+                    chars.next();
+                }
+            }
+            None => out.push('&'),
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Parse the supported SVG subset. `<g>` containers are
+/// descended into (their own paint attributes are *not*
+/// inherited — a documented limit); transforms are ignored
+/// and counted as skipped when present on a shape... in
+/// fact a shape carrying `transform` is skipped entirely,
+/// because drawing it untransformed would be wrong art.
+pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
+    if text.len() > MAX_SVG_BYTES {
+        return Err(format!("SVG input exceeds {MAX_SVG_BYTES} bytes"));
+    }
+    // Strip BOM / XML prolog / comments / doctype without
+    // ever expanding entities or fetching externals.
+    let mut doc = SvgDocument {
+        view_box: (0.0, 0.0, 100.0, 100.0),
+        shapes: Vec::new(),
+        skipped_elements: 0,
+        title: None,
+    };
+    let mut total_points = 0usize;
+    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut seen_svg = false;
+    let mut width_attr: Option<f32> = None;
+    let mut height_attr: Option<f32> = None;
+    loop {
+        let Some(open) = rest.find('<') else { break };
+        rest = &rest[open..];
+        if rest.starts_with("<!--") {
+            let Some(end) = rest.find("-->") else {
+                return Err("unterminated SVG comment".into());
+            };
+            rest = &rest[end + 3..];
+            continue;
+        }
+        if rest.starts_with("<?") || rest.starts_with("<!") {
+            let Some(end) = rest.find('>') else {
+                return Err("unterminated SVG prolog/doctype".into());
+            };
+            rest = &rest[end + 1..];
+            continue;
+        }
+        let Some(close) = rest.find('>') else {
+            return Err("unterminated SVG tag".into());
+        };
+        let tag = &rest[1..close];
+        let after = &rest[close + 1..];
+        if let Some(name) = tag.strip_prefix('/') {
+            // Closing tag: only </title> needs no handling
+            // here (title text was read at the open tag).
+            let _ = name;
+            rest = after;
+            continue;
+        }
+        let self_closing = tag.ends_with('/');
+        let body = tag.trim_end_matches('/');
+        let name_end = body
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(body.len());
+        let name = body[..name_end].to_ascii_lowercase();
+        let attrs = parse_attributes(&body[name_end..]);
+        match name.as_str() {
+            "svg" => {
+                seen_svg = true;
+                width_attr = attr(&attrs, "width").and_then(parse_length);
+                height_attr = attr(&attrs, "height").and_then(parse_length);
+                if let Some(vb) = attr(&attrs, "viewbox") {
+                    let tokens = tokenize_path(vb)?;
+                    let vals: Vec<f32> = tokens
+                        .iter()
+                        .filter_map(|t| match t {
+                            PathToken::Num(v) => Some(*v),
+                            PathToken::Cmd(_) => None,
+                        })
+                        .collect();
+                    if vals.len() == 4 && vals[2] > 0.0 && vals[3] > 0.0 {
+                        doc.view_box = (vals[0], vals[1], vals[2], vals[3]);
+                    } else {
+                        return Err("SVG viewBox must be four numbers with positive size".into());
+                    }
+                }
+                rest = after;
+            }
+            "title" => {
+                if self_closing {
+                    rest = after;
+                } else {
+                    let end = after.find('<').unwrap_or(after.len());
+                    let title = unescape_xml(&after[..end]);
+                    if !title.is_empty() {
+                        doc.title = Some(title);
+                    }
+                    rest = &after[end..];
+                }
+            }
+            "g" | "defs" => {
+                // Descend; defs content is not rendered in
+                // real SVG, but our subset has no use/refs,
+                // so shapes in defs would be wrong to draw.
+                if name == "defs" && !self_closing {
+                    // Skip to matching close (no nesting of
+                    // defs in practice; count it skipped).
+                    doc.skipped_elements += 1;
+                    match after.find("</defs>") {
+                        Some(end) => rest = &after[end + 7..],
+                        None => return Err("unterminated SVG defs".into()),
+                    }
+                } else {
+                    rest = after;
+                }
+            }
+            "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path" => {
+                if attr(&attrs, "transform").is_some() {
+                    doc.skipped_elements += 1;
+                    rest = after;
+                    continue;
+                }
+                if let Some(shapes) = shape_from_element(&name, &attrs)? {
+                    for shape in shapes {
+                        total_points += shape.point_count();
+                        if total_points > MAX_SVG_TOTAL_POINTS {
+                            return Err("SVG document exceeds the total point cap".into());
+                        }
+                        if doc.shapes.len() >= MAX_SVG_SHAPES {
+                            return Err(format!("SVG exceeds {MAX_SVG_SHAPES} shapes"));
+                        }
+                        if shape.point_count() >= 2 {
+                            doc.shapes.push(shape);
+                        }
+                    }
+                }
+                rest = after;
+            }
+            _ => {
+                doc.skipped_elements += 1;
+                rest = after;
+            }
+        }
+    }
+    if !seen_svg {
+        return Err("no <svg> element found".into());
+    }
+    if doc.view_box == (0.0, 0.0, 100.0, 100.0) {
+        if let (Some(w), Some(h)) = (width_attr, height_attr) {
+            if w > 0.0 && h > 0.0 {
+                doc.view_box = (0.0, 0.0, w, h);
+            }
+        }
+    }
+    Ok(doc)
+}
+
+/// Rasterise onto a fresh `width`x`height` canvas over
+/// `background`: even-odd scanline fill for closed shapes,
+/// distance-based stroke stamping along segments. Stroke
+/// width scales with the viewBox transform (mean axis).
+pub fn rasterize_svg(
+    doc: &SvgDocument,
+    width: u32,
+    height: u32,
+    background: u32,
+) -> Result<Canvas, String> {
+    if width == 0
+        || height == 0
+        || width > crate::canvas::MAX_CANVAS_DIM
+        || height > crate::canvas::MAX_CANVAS_DIM
+    {
+        return Err("raster size is outside the canvas cap".into());
+    }
+    if (width as u64) * (height as u64) > crate::codecs::MAX_CODEC_PIXELS {
+        return Err("raster size exceeds the pixel cap".into());
+    }
+    let (vx, vy, vw, vh) = doc.view_box;
+    if !(vw > 0.0 && vh > 0.0 && vw.is_finite() && vh.is_finite()) {
+        return Err("SVG viewBox is degenerate".into());
+    }
+    let sx = width as f32 / vw;
+    let sy = height as f32 / vh;
+    let map = |p: (f32, f32)| ((p.0 - vx) * sx, (p.1 - vy) * sy);
+    let mut canvas = Canvas::new(width, height, background);
+    for shape in &doc.shapes {
+        let contours: Vec<Vec<(f32, f32)>> = shape
+            .contours
+            .iter()
+            .map(|c| c.iter().map(|&p| map(p)).collect())
+            .collect();
+        if let (Some(fill), true) = (shape.fill, shape.closed) {
+            fill_contours_even_odd(&mut canvas, &contours, fill);
+        }
+        if let Some(stroke) = shape.stroke {
+            let radius = (shape.stroke_width * (sx + sy) / 2.0 / 2.0).max(0.5);
+            for pts in &contours {
+                let n = pts.len();
+                if n < 2 {
+                    continue;
+                }
+                let segments = if shape.closed { n } else { n - 1 };
+                for i in 0..segments {
+                    stroke_segment(&mut canvas, pts[i], pts[(i + 1) % n], radius, stroke);
+                }
+            }
+        }
+    }
+    Ok(canvas)
+}
+
+fn fill_contours_even_odd(canvas: &mut Canvas, contours: &[Vec<(f32, f32)>], color: u32) {
+    let pts: Vec<(f32, f32)> = contours.iter().flatten().copied().collect();
+    if pts.len() < 3 {
+        return;
+    }
+    let min_y = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+    let max_y = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+    let y0 = (min_y.floor() as i32).max(0);
+    let y1 = (max_y.ceil() as i32).min(canvas.height as i32 - 1);
+    let mut crossings: Vec<f32> = Vec::new();
+    for y in y0..=y1 {
+        let scan = y as f32 + 0.5;
+        crossings.clear();
+        for contour in contours {
+            if contour.len() < 2 {
+                continue;
+            }
+            for i in 0..contour.len() {
+                let a = contour[i];
+                let b = contour[(i + 1) % contour.len()];
+                if (a.1 <= scan && b.1 > scan) || (b.1 <= scan && a.1 > scan) {
+                    let t = (scan - a.1) / (b.1 - a.1);
+                    crossings.push(a.0 + t * (b.0 - a.0));
+                }
+            }
+        }
+        crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for pair in crossings.chunks_exact(2) {
+            // Pixel centres inside the span: x+0.5 in
+            // [left, right), so a 1px rect fills 1px.
+            let x0 = ((pair[0] - 0.5).ceil() as i32).max(0);
+            let x1 = ((pair[1] - 0.5).floor() as i32).min(canvas.width as i32 - 1);
+            for x in x0..=x1 {
+                let idx = (y as u32 * canvas.width + x as u32) as usize;
+                canvas.pixels[idx] = blend_over(canvas.pixels[idx], color);
+            }
+        }
+    }
+}
+
+fn stroke_segment(canvas: &mut Canvas, a: (f32, f32), b: (f32, f32), radius: f32, color: u32) {
+    let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+    let steps = (len.ceil() as usize).clamp(1, 65_536);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        canvas.stamp(
+            a.0 + (b.0 - a.0) * t,
+            a.1 + (b.1 - a.1) * t,
+            radius,
+            color,
+            1.0,
+        );
+    }
+}
+
+fn escape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars().take(256) {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn paint_attr(color: Option<u32>) -> String {
+    match color {
+        None => "none".to_string(),
+        Some(c) => format!("#{:06x}", c & 0x00ff_ffff),
+    }
+}
+
+fn opacity_attr(name: &str, color: Option<u32>) -> String {
+    match color {
+        Some(c) if c >> 24 != 0xff => {
+            format!(" {name}=\"{:.3}\"", (c >> 24) as f32 / 255.0)
+        }
+        _ => String::new(),
+    }
+}
+
+/// Serialise a document back to SVG text (polylines as
+/// paths). Round-trips through [`parse_svg`].
+pub fn export_svg(doc: &SvgDocument) -> String {
+    let (vx, vy, vw, vh) = doc.view_box;
+    let mut out = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{vx} {vy} {vw} {vh}\" width=\"{vw}\" height=\"{vh}\">\n"
+    );
+    if let Some(title) = &doc.title {
+        out.push_str(&format!("<title>{}</title>\n", escape_xml(title)));
+    }
+    for shape in &doc.shapes {
+        if shape.point_count() < 2 {
+            continue;
+        }
+        let mut d = String::new();
+        for contour in &shape.contours {
+            if contour.len() < 2 {
+                continue;
+            }
+            d.push_str(&format!("M{} {}", contour[0].0, contour[0].1));
+            for p in &contour[1..] {
+                d.push_str(&format!("L{} {}", p.0, p.1));
+            }
+            if shape.closed {
+                d.push('Z');
+            }
+        }
+        out.push_str(&format!(
+            "<path d=\"{d}\" fill=\"{}\"{} stroke=\"{}\"{} stroke-width=\"{}\" fill-rule=\"evenodd\"/>\n",
+            paint_attr(shape.fill),
+            opacity_attr("fill-opacity", shape.fill),
+            paint_attr(shape.stroke),
+            opacity_attr("stroke-opacity", shape.stroke),
+            shape.stroke_width,
+        ));
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
+/// Exact raster-to-SVG: one `<rect>` per horizontal run of
+/// identical colour (transparent runs skipped). Honest but
+/// verbose — capped, intended for icons/small artwork.
+pub const MAX_SVG_EXPORT_PIXELS: u64 = 1_048_576;
+
+pub fn canvas_to_svg(canvas: &Canvas, title: Option<&str>) -> Result<String, String> {
+    if !is_consistent_canvas(canvas) {
+        return Err("canvas dimensions do not match its pixel buffer".into());
+    }
+    if canvas.width as u64 * canvas.height as u64 > MAX_SVG_EXPORT_PIXELS {
+        return Err(format!(
+            "canvas exceeds the {MAX_SVG_EXPORT_PIXELS}-pixel SVG export cap"
+        ));
+    }
+    let mut out = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\">\n",
+        canvas.width, canvas.height, canvas.width, canvas.height
+    );
+    if let Some(title) = title {
+        out.push_str(&format!("<title>{}</title>\n", escape_xml(title)));
+    }
+    for y in 0..canvas.height {
+        let mut x = 0u32;
+        while x < canvas.width {
+            let color = canvas.pixels[(y * canvas.width + x) as usize];
+            let mut run = 1u32;
+            while x + run < canvas.width
+                && canvas.pixels[(y * canvas.width + x + run) as usize] == color
+            {
+                run += 1;
+            }
+            if color >> 24 != 0 {
+                out.push_str(&format!(
+                    "<rect x=\"{x}\" y=\"{y}\" width=\"{run}\" height=\"1\" fill=\"{}\"{} />\n",
+                    paint_attr(Some(color)),
+                    opacity_attr("fill-opacity", Some(color)),
+                ));
+            }
+            x += run;
+        }
+    }
+    out.push_str("</svg>\n");
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r##"<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
+<title>Test &amp; &lt;art&gt;</title>
+<rect x="10" y="10" width="80" height="80" fill="#ff0000"/>
+<circle cx="50" cy="50" r="20" fill="rgb(0,128,255)" fill-opacity="0.5"/>
+<path d="M10 90 L50 60 L90 90 Z" fill="none" stroke="black" stroke-width="2"/>
+<script>alert(1)</script>
+<text x="0" y="0">hi</text>
+</svg>"##;
+
+    #[test]
+    fn parse_and_rasterize_sample() {
+        let doc = parse_svg(SAMPLE).unwrap();
+        assert_eq!(doc.view_box, (0.0, 0.0, 100.0, 100.0));
+        assert_eq!(doc.title.as_deref(), Some("Test & <art>"));
+        assert_eq!(doc.shapes.len(), 3);
+        assert_eq!(doc.skipped_elements, 2); // script + text
+        assert_eq!(doc.shapes[0].fill, Some(0xffff_0000));
+        // 0.5 opacity -> alpha 128.
+        assert_eq!(doc.shapes[1].fill.map(|c| c >> 24), Some(128));
+        assert_eq!(doc.shapes[2].fill, None);
+        assert!(doc.shapes[2].closed);
+        let canvas = rasterize_svg(&doc, 100, 100, 0xffff_ffff).unwrap();
+        assert_eq!(canvas.get(15, 15), Some(0xffff_0000));
+        assert_eq!(canvas.get(5, 5), Some(0xffff_ffff));
+        // Centre: blue at 50% over red.
+        let centre = canvas.get(50, 50).unwrap();
+        assert!((centre >> 16) & 0xff > 100 && centre & 0xff > 100);
+    }
+
+    #[test]
+    fn path_commands_relative_curves_and_implicit() {
+        let doc = parse_svg(
+            r##"<svg viewBox="0 0 10 10"><path d="m1 1 2 0 0 2-2 0z" fill="#00ff00"/>
+            <path d="M0 0 C3 0 3 3 0 3 Q-3 0 0 0" fill="none" stroke="#000"/>
+            <path d="M0 5 H9 V9 h-9 Z"/></svg>"##,
+        )
+        .unwrap();
+        assert_eq!(doc.shapes.len(), 3);
+        assert!(doc.shapes[0].closed);
+        assert_eq!(doc.shapes[0].contours[0][0], (1.0, 1.0));
+        assert!(doc.shapes[1].point_count() > 40); // flattened curves
+        assert!(doc.shapes[2].closed);
+        // Smooth cubic S reflects the previous control point.
+        let smooth =
+            parse_svg(r#"<svg viewBox="0 0 10 10"><path d="M0 0 C1 1 2 1 3 0 S5 -1 6 0"/></svg>"#)
+                .unwrap();
+        assert_eq!(smooth.shapes[0].contours[0].last(), Some(&(6.0, 0.0)));
+    }
+
+    #[test]
+    fn export_round_trip_and_canvas_svg() {
+        let doc = parse_svg(SAMPLE).unwrap();
+        let text = export_svg(&doc);
+        let back = parse_svg(&text).unwrap();
+        assert_eq!(back.shapes.len(), doc.shapes.len());
+        assert_eq!(back.title, doc.title);
+        assert_eq!(back.shapes[0].fill, doc.shapes[0].fill);
+        // Canvas -> SVG -> raster is exact for opaque art.
+        let mut c = Canvas::new(4, 2, 0xffff_0000);
+        c.pixels[1] = 0xff00_ff00;
+        c.pixels[5] = 0x0000_0000;
+        let svg = canvas_to_svg(&c, Some("a<b")).unwrap();
+        assert!(svg.contains("a&lt;b"));
+        let doc2 = parse_svg(&svg).unwrap();
+        let back2 = rasterize_svg(&doc2, 4, 2, 0x0000_0000).unwrap();
+        assert_eq!(back2.pixels, c.pixels);
+    }
+
+    #[test]
+    fn hostile_svg_refused_or_skipped() {
+        assert!(parse_svg("<html></html>").is_err());
+        assert!(parse_svg("<svg viewBox=\"0 0 -1 10\"></svg>").is_err());
+        assert!(parse_svg("<svg><path d=\"M0 0 A1 1 0 0 1 2 2\"/></svg>").is_err());
+        assert!(parse_svg("<svg><path d=\"M1e999 0 L1 1\"/></svg>").is_err());
+        assert!(parse_svg("<svg><path d=\"M0\"/></svg>").is_err());
+        assert!(parse_svg(&format!("<svg>{}</svg>", "x".repeat(MAX_SVG_BYTES))).is_err());
+        // Transform shapes are skipped, not drawn wrong.
+        let doc = parse_svg(
+            r#"<svg viewBox="0 0 10 10"><rect x="0" y="0" width="5" height="5" transform="rotate(45)"/></svg>"#,
+        )
+        .unwrap();
+        assert!(doc.shapes.is_empty() && doc.skipped_elements == 1);
+        // defs content is not rendered.
+        let doc = parse_svg(
+            r#"<svg viewBox="0 0 10 10"><defs><rect x="0" y="0" width="5" height="5"/></defs></svg>"#,
+        )
+        .unwrap();
+        assert!(doc.shapes.is_empty());
+        // Even-odd: a donut path leaves the hole unfilled.
+        let doc = parse_svg(
+            r##"<svg viewBox="0 0 10 10"><path d="M0 0 H10 V10 H0 Z M3 3 H7 V7 H3 Z" fill="#ff0000"/></svg>"##,
+        )
+        .unwrap();
+        // One shape, two contours; even-odd leaves the
+        // hole unfilled when rasterised.
+        assert_eq!(doc.shapes.len(), 1);
+        assert_eq!(doc.shapes[0].contours.len(), 2);
+        let canvas = rasterize_svg(&doc, 10, 10, 0xffff_ffff).unwrap();
+        assert_eq!(canvas.get(5, 5), Some(0xffff_ffff));
+        assert_eq!(canvas.get(1, 1), Some(0xffff_0000));
+    }
+
+    #[test]
+    fn paint_and_length_parsing() {
+        assert_eq!(parse_paint("#f00"), Some(Some(0xffff_0000)));
+        assert_eq!(parse_paint("#ff000080"), Some(Some(0x80ff_0000)));
+        assert_eq!(parse_paint("rgba(255,0,0,0.5)"), Some(Some(0x80ff_0000)));
+        assert_eq!(parse_paint("none"), Some(None));
+        assert_eq!(parse_paint("url(#grad)"), None);
+        assert_eq!(parse_length("1in"), Some(96.0));
+        assert_eq!(parse_length("50%"), None);
+        assert_eq!(parse_number("nan"), None);
+        assert_eq!(parse_number("inf"), None);
+    }
+}
