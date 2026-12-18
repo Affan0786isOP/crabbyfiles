@@ -85,8 +85,18 @@ session desktop; Openbox remains only the WM.)
   + `lb build`, prints ISO size/sha256.
 - `live-build/config/package-lists/crabby.list.chroot` — minimal
   packages: Xorg, Openbox, LightDM (autologin live user),
-  NetworkManager, fonts, `libx11-6`, `live-boot`. No xterm and
-  no Firefox: Crabby Terminal/Browser are the defaults.
+  NetworkManager, fonts, `libx11-6`, `live-boot`, firmware/
+  microcode plus Wi-Fi/Bluetooth/audio userspace, and the
+  runtime tools the suite/installer/update paths invoke by
+  name (`polkitd`/`pkexec` for the staged helper policy,
+  `cryptsetup`, `efibootmgr`, GRUB/systemd-boot packages for
+  the installer's bootloader choices, ESP/root filesystem
+  tools, `snapper`/`timeshift` for the update snapshot gate,
+  `pactl`/`udisksctl`/`upower`/`rfkill`/`brightnessctl`
+  userspace, locale/keyboard/tzdata). Validator-pinned for
+  presence only; snapshot configuration, a real polkit run
+  and hardware function remain owed. No xterm and no Firefox:
+  Crabby Terminal/Browser are the defaults.
 - `includes.chroot/` — suite binaries + generated `.desktop`
   entries, skel `mimeapps.list` defaults, Crabby xsessions
   entry, Openbox autostart launching Crabby Shell and the
@@ -150,7 +160,8 @@ of this exact profile has not been observed yet.
 
 - Prototype ≠ distro. No own package repo and installer is
   dry-run only; the Debian base update channel is wired with a
-  gated plan/download/apply flow (`crabby-update`), but there is
+  gated plan/download/apply flow plus read-only status/rollback-plan
+  and a guarded apply journal (`crabby-update`), but there is
   no Crabby suite update channel inside the image yet, and
   update rollback is staged only (`crabby-snapshot-setup`
   snapper config on btrfs; subvolume conversion and real

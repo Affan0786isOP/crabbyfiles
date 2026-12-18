@@ -313,11 +313,23 @@ impl AgentApi {
             .filter(|n| parsed.tag_filters.iter().all(|t| n.tags.contains(t)))
             .filter(|n| !parsed.excluded_tags.iter().any(|t| n.tags.contains(t)))
             .filter(|n| {
-                let title = n.display_title().to_lowercase();
+                // Same term semantics as the full-text index
+                // (case-folded token prefix over title/tag
+                // tokens), judged on metadata only: a substring
+                // test here made the two searches disagree
+                // (`art` matching `party`, `strasse` missing
+                // `Straße`, tag suffix tokens unfindable).
                 let title_tokens = crate::search::tokenize(n.display_title());
+                let tag_tokens: Vec<String> = n
+                    .tags
+                    .iter()
+                    .flat_map(|tag| crate::search::tokenize(tag))
+                    .collect();
                 let term_hit = |t: &String| {
-                    title.contains(t.as_str())
-                        || n.tags.iter().any(|tag| tag.starts_with(t.as_str()))
+                    title_tokens
+                        .iter()
+                        .chain(tag_tokens.iter())
+                        .any(|token| token.starts_with(t.as_str()))
                 };
                 parsed.terms.iter().all(&term_hit)
                     && !parsed.excluded_terms.iter().any(&term_hit)
@@ -2527,5 +2539,24 @@ mod tests {
             .audit()
             .iter()
             .any(|e| e.action == "set_reminder" && e.ok));
+    }
+
+    #[test]
+    fn metadata_search_term_semantics_match_full_text() {
+        // Token-prefix + case folding on title/tags, same as the
+        // full-text index: no substring matches, ß folds to ss,
+        // and tag suffix tokens are findable.
+        let mut store = Store::new();
+        let a = store.create_note("Straße party", "hidden", None, 1_700_000_000);
+        store.add_tag(a, "deep-work", 1_700_000_000);
+        let mut api = AgentApi::new(store, AgentPermissions::default());
+        let now = 1_700_000_100;
+        assert_eq!(api.search_notes("strasse", now).unwrap().len(), 1);
+        assert_eq!(api.search_notes("work", now).unwrap().len(), 1);
+        assert!(
+            api.search_notes("art", now).unwrap().is_empty(),
+            "substring of `party` is not a token-prefix match"
+        );
+        assert!(api.search_notes("hidden", now).unwrap().is_empty());
     }
 }

@@ -79,20 +79,42 @@
 //! equalisation/CLAHE, Canny edges, print/poster/batch
 //! plans, `analyze`). All library/agent-API only; GUI
 //! wiring is owed integration.
+//!
+//! Leap-8 depth: mathematical morphology (erode/dilate/
+//! open/close/gradient/top-/black-hat, skeletonisation,
+//! reconstruction, `morphology`), segmentation & region
+//! analysis (Otsu/triangle/adaptive thresholds, connected
+//! components, boundary tracing, convex hull/solidity,
+//! exact distance transform, `segment`), content-aware
+//! seam-carving resize (`seam_carve`), print colour (CMYK
+//! separation with GCR + ink limiting, AM/FM halftone
+//! screening, channel split/merge, `cmyk`), convolution &
+//! edge-preserving filters (general/separable kernels,
+//! bilateral, anisotropic diffusion, Kuwahara, unsharp,
+//! high-pass, `filters`), and Burt–Adelson pyramids
+//! (Gaussian/Laplacian, mip chains + trilinear sampling,
+//! multi-scale blending, detail boost, `pyramid`). All
+//! library/agent-API only; GUI wiring is owed integration.
 
 pub mod access;
 pub mod agent;
 pub mod analyze;
 pub mod canvas;
+pub mod cmyk;
 pub mod codecs;
 pub mod document;
 pub mod effects;
+pub mod filters;
 pub mod font_picker;
 pub mod imaging;
+pub mod morphology;
 pub mod paint_ops;
 pub mod palette;
 pub mod pro_tools;
 pub mod project;
+pub mod pyramid;
+pub mod seam_carve;
+pub mod segment;
 pub mod selection_mask;
 pub mod strings;
 pub mod studio;
@@ -179,6 +201,11 @@ pub use analyze::{
     BatchInput, BatchItemPlan, BatchOp, BatchPlan, EdgeMap, PaperSize, PosterPlan, PrintFit,
     PrintPlan, Similarity, MAX_BATCH_ITEMS, MAX_TEMPLATE_CHARS,
 };
+pub use cmyk::{
+    cmyk_to_argb, halftone_plate, halftone_preview, limit_total_ink, merge_channels,
+    registration_black, rgb_to_cmyk, rich_black, separate, split_channels, Channel, Cmyk,
+    HalftoneMethod, InkCoverage, Separations, MAX_CMYK_PIXELS, MAX_HALFTONE_CELL, SCREEN_ANGLES,
+};
 pub use codecs::{
     decode_interchange, decode_netpbm, decode_qoi, decode_tga, encode_pgm, encode_ppm, encode_qoi,
     encode_tga, parse_png_metadata, sniff_format, ImageFormat, PngMetadata, PngTextEntry,
@@ -188,6 +215,32 @@ pub use effects::{
     apply_blend_if, apply_clipping_mask, apply_effects, drop_shadow, inner_shadow, outer_glow,
     stroke_outline, BlendIf, LayerEffect, StrokePosition, MAX_EFFECT_OFFSET, MAX_EFFECT_RADIUS,
     MAX_EFFECT_STACK,
+};
+pub use filters::{
+    anisotropic_diffusion, bilateral, box_kernel, convolve, convolve_separable, gaussian_kernel_1d,
+    high_pass, kuwahara, laplacian_kernel, motion_blur_kernel, sobel_kernel, unsharp_mask,
+    EdgeMode, MAX_DIFFUSION_ITERATIONS, MAX_FILTER_PIXELS, MAX_FILTER_RADIUS, MAX_FILTER_WORK,
+    MAX_KERNEL_SIDE,
+};
+pub use morphology::{
+    binarize, binary_morphology, dilate, erode, morphology, reconstruct_by_dilation, skeletonize,
+    MorphOp, StructuringElement, MAX_MORPH_ITERATIONS, MAX_MORPH_PIXELS, MAX_MORPH_RADIUS,
+    MAX_MORPH_WORK, MAX_SKELETON_PASSES,
+};
+pub use pyramid::{
+    detail_boost, gaussian_pyramid, laplacian_pyramid, max_levels, mip_chain, pyramid_blend,
+    reconstruct_laplacian, sample_mip, LapLevel, MAX_PYRAMID_LEVELS, MAX_PYRAMID_PIXELS,
+};
+pub use seam_carve::{
+    carve_resize, energy_map, find_horizontal_seam, find_vertical_seam, insert_vertical_seam,
+    remove_vertical_seam, CarveReport, EnergyMode, Seam, MAX_CARVE_DELTA, MAX_CARVE_PIXELS,
+    MAX_CARVE_WORK, PROTECT_ENERGY,
+};
+pub use segment::{
+    adaptive_threshold, colorize_labels, connected_components, convex_hull, distance_canvas,
+    distance_transform, foreground_solidity, otsu_threshold, polygon_area, trace_boundary,
+    triangle_threshold, AdaptiveMethod, ComponentMap, ComponentStats, Connectivity,
+    MAX_ADAPTIVE_RADIUS, MAX_BOUNDARY_POINTS, MAX_REPORTED_COMPONENTS, MAX_SEGMENT_PIXELS,
 };
 pub use svg::{
     canvas_to_svg, export_svg, parse_svg, rasterize_svg, SvgDocument, SvgShape, MAX_SVG_BYTES,

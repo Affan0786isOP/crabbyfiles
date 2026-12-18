@@ -1026,6 +1026,18 @@ app, the testing still owed before the app can be called done.
       installer 139 tests, install-step shots refreshed
 - [ ] Real polkit daemon run in live session (helper
       invocation through an actual auth_admin prompt)
+- [x] Live-image runtime dependency completeness
+      (2026-12-18, glint): package list now ships the tools
+      invoked/staged by name (polkitd/pkexec, cryptsetup,
+      efibootmgr, GRUB/systemd-boot, ESP/root fs tools,
+      snapper/timeshift, pactl/udisksctl/upower/rfkill/
+      brightnessctl userspace, locales/keyboard/tzdata),
+      validator presence-pinned in validate-distro
+- [ ] Snapshot tool configuration (snapper config or
+      timeshift.json) wired into installer/first-boot so
+      crabby-update's snapshot gate can pass without the
+      --i-understand-no-snapshot override; packages ship,
+      nothing configures or restores a snapshot yet
 - [x] Helper security review (2026-12-18, glint): validation
       core, sandbox executor, GUI client and wizard bridge
       reviewed; findings fixed with regression tests (see
@@ -1521,6 +1533,14 @@ app, the testing still owed before the app can be called done.
       actuators,
       per-module rendered proof that backend state shows
       in the page
+- [x] Applet backends round 4 planning/probe models
+      (2026-12-18, glint): `settings_applet_plans` (storage
+      pool plan, optimize eligibility, color assignment
+      plan) + `settings_applet_probes` (remote host/session
+      validation, modem inventory + dial plan, voice
+      inventory + calibration plan); bounded hostile-input
+      parsers, refusal-collecting validators, fixture tests.
+      Planning only; execution/enablement stays owed above
 
 ## Compat guest-agent binary (2026-12-18, glint)
 - [x] `crabby-guest-agent` session loop vs fixture host over
@@ -1534,6 +1554,85 @@ app, the testing still owed before the app can be called done.
       snapshot revert; native clipboard replacing the
       remaining seam (X11 + Wayland enumerators landed, see
       below)
+
+## Chief Leap-14 bundles + integration catalog wiring (2026-12-18, catalog 674 bundle -> 691 union)
+- [ ] Explorer Leap-14 transfer planner: transfer dialog
+      Light/Dark/Glass screenshots (conflict rows,
+      worker lanes, ETAs, verification plan, blocked/
+      skipped reasons); host-executor wiring proof
+      (confirmed plan executed through the journal with
+      undo, re-validation against changed source and
+      destination trees, resume from validated checkpoints
+      only, no copy released from a blocked plan); real
+      large-tree transfer on real Windows and macOS
+- [ ] Browser Leap-14 site-data planner: site-data panel
+      Light/Dark/Glass screenshots (usage rollups, quota
+      verdicts, cleanup preview, protected/persistence
+      exemptions); host wiring proof (real store inventory
+      feeding entries/policy, confirmed clear_data as the
+      only execution path, clear_site_data stays
+      unavailable under every grant incl. `*`); real
+      profile with partitioned third-party data on Win/Mac
+- [ ] Mail Leap-14 outbox + calendar Leap-14 series split:
+      outbox surface Light/Dark/Glass screenshots (release/
+      hold/defer/dead-letter rows, backoff and wake times);
+      host-executor wiring proof on a real mailbox (drain
+      plan drives the real sender, accepted recipients
+      never re-sent, auth hold respected); series-split
+      surface Light/Dark/Glass (kept/migrated counts,
+      truncation, override migration) with real timezone
+      input and confirmation flow on Win/Mac
+- [ ] Shell Leap-14 digest + search Leap-14 smart folders:
+      digest surface Light/Dark/Glass screenshots (due
+      sections, held items, bypass/exclusion counts);
+      host wiring proof (real local clock/timezone feeding
+      weekday/minute, due digest presented once, timer
+      armed for next release, bodies never shown);
+      smart-folder surface Light/Dark/Glass (criteria
+      editor, presets, match explanations, caps) with host
+      wiring proof (real index/filesystem entries feeding
+      evaluation, no directory created by evaluating)
+- [ ] Backup Leap-14 drill / office lint / store offline
+      bundle planners: drill panel Light/Dark/Glass
+      (due state, selected point, checklist, budgets) with
+      host wiring proof (real drill/verification/location
+      history feeding the planner, rehearsal restore into
+      scratch on real hardware); lint surface
+      Light/Dark/Glass (findings by kind/location, score)
+      with host wiring proof (fixes are confirmed edits
+      with undo, lint itself fixes nothing); offline-bundle
+      surface Light/Dark/Glass (items, volumes, blockers,
+      fingerprint) with real signed-manifest bundle
+      carried to an offline machine and contents verified
+      exact-match on Win/Mac
+- [ ] Paint Leap-5 imaging reads: image-stats/wand-probe
+      surfaces Light/Dark/Glass screenshots (dominant
+      colours, percentiles, wand bounds/perimeter); host
+      wiring proof on a real canvas (probe preview matches
+      the confirmed fill region exactly, stats match the
+      histogram surface)
+- [ ] Integration catalog wiring (691 union): agent-host GUI/MCP
+      discovery of the 18 Leap-14/Paint verbs plus the
+      4 Paint pro-tools and 7 Text Editor body reads with real
+      grants (readonly excludes sensitive outbox/series-
+      split-plan/digest/smart-folder/drill/lint reads;
+      split_series confirmation flow; clear_site_data
+      unavailable under `*`); real Windows/Mac/hardware/
+      network/mailbox proof for every planner surface
+      above (VM/headless evidence only so far)
+- [ ] Notifications catalog gate: host wiring proof for
+      list/upsert/remove focus schedules against the live
+      notification center (adapter state only so far;
+      readonly excludes list_schedules and the now-wired
+      sensitive metadata-only notifications.list_redacted);
+      host proof that list_redacted never returns titles/
+      bodies against the live center
+- [ ] Pre-existing failure on the Leap-14 base (not
+      introduced by catalog wiring):
+      suite::packaged_desktop_files_match_registry
+      (shell run: 617 tests, this 1 failure); fix the
+      packaging registry drift and re-run
+
 - [x] Native X11/EWMH enumerator (`x11_enum.rs` +
       `crabby-guest-agent feed --from x11 [--display DISPLAY]`,
       2026-12-18, glint): pure-std wire protocol over the
@@ -1662,3 +1761,19 @@ app, the testing still owed before the app can be called done.
       inbox, suffix-only resend, stale/active-state
       operator clearing); socket/socketpair evidence only
       so far
+- [x] Guest protocol malformed-frame + hostile-sequence
+      audit (2026-12-18, glint): deterministic mutation corpus
+      over the frame codec (~68k cases: every truncation,
+      byte flips, length lies incl. oversize refused from the
+      header, unknown kinds 0/19-255, inner field lies,
+      stream cap boundary 65536/65537; canonical re-encode
+      invariant) + session-validator hostile sequences and
+      48k-step seeded fuzz (caps escalation, transfer verb
+      abuse both directions, concurrency/window caps,
+      post-shutdown refusals). Holes fixed: `accept` re-runs
+      codec structural validation for constructed messages,
+      empty drag-drop offer refused on the wire,
+      `note_file_offer_sent` requires Ready,
+      double `note_file_complete_sent` refused; compat 281
+      lib + 12 + 12 audit tests. Fixture evidence only; live
+      guest proof stays owed above

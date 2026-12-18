@@ -9,9 +9,18 @@
 #
 #   crabby-update [--plan]     read-only: channel status + apt
 #                              simulation, parsed and gated
+#   crabby-update --status     read-only: channel, live session,
+#                              snapshot tool, kernels, last apply
+#   crabby-update --rollback-plan
+#                              read-only: exact manual rollback
+#                              steps for the configured snapshot
+#                              tool, or an honest refusal (exit 3)
+#                              when none exists; executes nothing
 #   crabby-update --download   fetch packages only (root)
 #   crabby-update --apply [--i-understand-no-snapshot]
-#                              apply the gated transaction (root)
+#                              apply the gated transaction (root);
+#                              records a guarded journal entry in
+#                              the state dir before apt runs
 #
 # The simulation gate refuses the whole transaction (exit 3) when
 # apt would downgrade any package, remove any package, install
@@ -26,7 +35,8 @@
 # Fixture seams (validator only): CRABBY_APT_SIM_FILE supplies
 # simulation output instead of running apt; CRABBY_APT_GET replaces
 # the apt-get binary; CRABBY_CMDLINE_FILE, CRABBY_BOOT_DIR,
-# CRABBY_SNAPSHOT_STATE and CRABBY_UID override host probes.
+# CRABBY_SNAPSHOT_STATE, CRABBY_UPDATE_STATE_DIR and CRABBY_UID
+# override host probes.
 set -u
 
 APT_GET="${CRABBY_APT_GET:-apt-get}"
@@ -34,9 +44,11 @@ SIM_FILE="${CRABBY_APT_SIM_FILE:-}"
 CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
 BOOT_DIR="${CRABBY_BOOT_DIR:-/boot}"
 UPDATE_CHECK="${CRABBY_UPDATE_CHECK_BIN:-/usr/local/bin/crabby-update-check}"
+STATE_DIR="${CRABBY_UPDATE_STATE_DIR:-/var/lib/crabby-update}"
+JOURNAL="$STATE_DIR/last-apply.txt"
 
 usage() {
-  echo "usage: crabby-update [--plan | --download | --apply [--i-understand-no-snapshot]]" >&2
+  echo "usage: crabby-update [--plan | --status | --rollback-plan | --download | --apply [--i-understand-no-snapshot]]" >&2
   exit 2
 }
 
@@ -46,7 +58,7 @@ case "$#" in
   0) ;;
   1)
     case "$1" in
-      --plan|--download|--apply) MODE="$1" ;;
+      --plan|--status|--rollback-plan|--download|--apply) MODE="$1" ;;
       *) usage ;;
     esac
     ;;
@@ -202,7 +214,106 @@ channel_status() {
   return 3
 }
 
+
+# Count existing kernels in BOOT_DIR (fallback boot entries).
+kernel_count() {
+  KERNELS=0
+  for img in "$BOOT_DIR"/vmlinuz-*; do
+    [ -f "$img" ] && KERNELS=$((KERNELS + 1))
+  done
+  printf '%s' "$KERNELS"
+}
+
+# Print the last-apply journal (bounded) or an honest absence.
+# The journal records apply *intent* written before apt runs; apt
+# replaces this process, so its exit status is never claimed here.
+print_journal() {
+  if [ -f "$JOURNAL" ] && [ ! -L "$JOURNAL" ]; then
+    echo "last apply journal ($JOURNAL):"
+    bounded_read "$JOURNAL" 4096 | sed 's/^/  /' || \
+      echo "  (journal unreadable, non-regular, or oversized)"
+  else
+    echo "last apply journal: none recorded"
+  fi
+}
+
+# Guarded journal write before apply execs apt. Refuses (exit 3)
+# on a symlinked state dir or journal so a planted link cannot
+# redirect a root write; writes via a same-dir temp + rename.
+write_journal() {
+  if [ -L "$STATE_DIR" ] || { [ -e "$STATE_DIR" ] && [ ! -d "$STATE_DIR" ]; }; then
+    echo "crabby-update --apply refused: state dir $STATE_DIR is a symlink or non-directory" >&2
+    exit 3
+  fi
+  mkdir -p "$STATE_DIR" 2>/dev/null || {
+    echo "crabby-update --apply refused: cannot create state dir $STATE_DIR" >&2
+    exit 3
+  }
+  if [ -L "$JOURNAL" ] || { [ -e "$JOURNAL" ] && [ ! -f "$JOURNAL" ]; }; then
+    echo "crabby-update --apply refused: journal $JOURNAL is a symlink or non-regular file" >&2
+    exit 3
+  fi
+  TMP_JOURNAL="$STATE_DIR/.last-apply.tmp.$$"
+  ( umask 077; printf 'apply started (apt exit not recorded): %s\nupgrades: %s\nnew installs: %s\nkernel update: %s\nsnapshot tool: %s\nchannel: debian base only\n' \
+      "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo unknown-time)" \
+      "$UPGRADES" "$NEW_INSTALLS" "$KERNEL_UPGRADE" "$(snapshot_state)" \
+      > "$TMP_JOURNAL" ) || {
+    rm -f "$TMP_JOURNAL"
+    echo "crabby-update --apply refused: cannot write journal in $STATE_DIR" >&2
+    exit 3
+  }
+  mv "$TMP_JOURNAL" "$JOURNAL" || {
+    rm -f "$TMP_JOURNAL"
+    echo "crabby-update --apply refused: cannot install journal $JOURNAL" >&2
+    exit 3
+  }
+}
+
 case "$MODE" in
+  --status)
+    channel_status
+    CHANNEL_RC=$?
+    if live_session; then
+      echo "session: live (updates by ISO replacement, persistence kept)"
+    else
+      echo "session: installed system"
+    fi
+    echo "snapshot tool: $(snapshot_state)"
+    echo "kernels in $BOOT_DIR: $(kernel_count) (previous boot entry kept as fallback)"
+    print_journal
+    [ "$CHANNEL_RC" = 0 ] || exit 3
+    exit 0
+    ;;
+  --rollback-plan)
+    if live_session; then
+      echo "rollback plan (live session): boot the previous ISO image; the persistence partition is untouched by system updates"
+      print_journal
+      exit 0
+    fi
+    SNAP=$(snapshot_state)
+    echo "kernels in $BOOT_DIR: $(kernel_count) (boot the previous kernel from the boot menu if a kernel update fails)"
+    print_journal
+    case "$SNAP" in
+      snapper)
+        echo "rollback plan (snapper, manual steps — nothing executed):"
+        echo "  1. snapper list            # find the pre-update snapshot"
+        echo "  2. snapper rollback <num>  # stage it as the default root"
+        echo "  3. reboot                  # verify, then snapper cleanup"
+        exit 0
+        ;;
+      timeshift)
+        echo "rollback plan (timeshift, manual steps — nothing executed):"
+        echo "  1. timeshift --list        # find the pre-update snapshot"
+        echo "  2. timeshift --restore --snapshot '<name>'"
+        echo "  3. reboot                  # verify the restored system"
+        exit 0
+        ;;
+      *)
+        echo "rollback plan: REFUSED (no snapshot tool configured; no system rollback exists — reinstall or restore from backup)" >&2
+        exit 3
+        ;;
+    esac
+    ;;
   --plan)
     channel_status
     CHANNEL_RC=$?
@@ -248,10 +359,7 @@ case "$MODE" in
         # Previous-boot-entry retention: at least one vmlinuz other
         # than the incoming one must already exist in /boot, and
         # the transaction (gated above) removes none.
-        KERNELS=0
-        for img in "$BOOT_DIR"/vmlinuz-*; do
-          [ -f "$img" ] && KERNELS=$((KERNELS + 1))
-        done
+        KERNELS=$(kernel_count)
         if [ "$KERNELS" -lt 1 ]; then
           echo "crabby-update --apply refused: kernel update planned but no existing kernel in $BOOT_DIR to fall back to" >&2
           exit 3
@@ -268,6 +376,7 @@ case "$MODE" in
       exec "$APT_GET" -y --download-only \
         -o APT::Get::AllowUnauthenticated=false upgrade
     else
+      write_journal
       DEBIAN_FRONTEND=noninteractive exec "$APT_GET" -y \
         -o APT::Get::AllowUnauthenticated=false \
         -o Dpkg::Options::=--force-confold upgrade
