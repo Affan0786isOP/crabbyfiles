@@ -1047,6 +1047,22 @@ def test_portable_zips(rows, tmp):
                    r"'^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'",
                    "$Version.Length -gt 64"):
         check(needle in ps1, f"package-zip.ps1 contains {needle!r}")
+    # Same dist/stage guard as package-zip.sh (#461): the stage
+    # dir is Remove-Item -Recurse'd, so a junction/symlink dist\
+    # or stage dir must throw before anything is built or
+    # removed, not redirect the recursive delete into its target.
+    for needle in ("[System.IO.FileAttributes]::ReparsePoint",
+                   "Assert-PlainDirectory $DistDir",
+                   "Assert-PlainDirectory $StageDir",
+                   "is a junction/symlink",
+                   "is not a directory"):
+        check(needle in ps1, f"package-zip.ps1 contains {needle!r}")
+    check(ps1.index("Assert-PlainDirectory $DistDir")
+          < ps1.index("cargo build --release"),
+          "package-zip.ps1 guards dist before building")
+    check(ps1.index("Assert-PlainDirectory $StageDir")
+          < ps1.index("Remove-Item $StageDir -Recurse"),
+          "package-zip.ps1 guards stage before recursive remove")
     # Every shipped .ps1 is an advanced script: without
     # [CmdletBinding()] an unknown/typoed named parameter silently
     # lands in $args instead of erroring (e.g. -SmokeTest typo
