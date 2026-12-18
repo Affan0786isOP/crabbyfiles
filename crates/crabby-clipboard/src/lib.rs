@@ -10,7 +10,13 @@
 //! forecasting, search diagnostics, detailed reporting and
 //! conversion-fidelity reports), and share-safety depth
 //! (redaction policies, snippet templates, format
-//! negotiation, import-conflict planning).
+//! negotiation, import-conflict planning), extra codecs
+//! (base32/58, Ascii85, quoted-printable, punycode, HTML
+//! entities), structured conversions (CSV/JSON/Markdown
+//! tables, XML, INI), text metrics/readability, tag
+//! collections with ranked search, diff/merge, retention
+//! and sync planners, MIME negotiation, and a11y
+//! announcements.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -22,13 +28,18 @@
 //! the agent API is a library facade, not a network endpoint.
 
 pub mod agent;
+pub mod codec;
+pub mod collections;
 pub mod exchange;
 pub mod i18n;
 pub mod insights;
+pub mod metrics;
+pub mod mime;
 pub mod model;
 pub mod persist;
 pub mod rich;
 pub mod share;
+pub mod structured;
 pub mod transform;
 pub use crabby_suite_ui::png;
 
@@ -80,3 +91,29 @@ pub fn now_unix() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
+
+pub use codec::{
+    ascii85_decode, ascii85_encode, base32_decode, base32_encode, base32hex_decode,
+    base32hex_encode, base58_decode, base58_encode, decode_looks_sensitive, html_entities_decode,
+    html_entities_encode, idna_label_decode, idna_label_encode, punycode_decode, punycode_encode,
+    quoted_printable_decode, quoted_printable_encode, MAX_CODEC_INPUT_BYTES,
+    MAX_CODEC_OUTPUT_BYTES,
+};
+pub use collections::{
+    announce, diff_entries, diff_lines, entry_fingerprint, merge_entries, normalize_tag,
+    plan_retention, plan_sync, ranked_search, sync_records, ClipboardOp, Collections, DiffLine,
+    MergeStrategy, PlannedExpiry, RankedHit, RetentionRules, SyncAction, SyncRecord,
+};
+pub use metrics::{
+    count_syllables, entry_metrics, entry_top_words, text_metrics, top_words, TextMetrics,
+};
+pub use mime::{
+    canonicalize_mime, extension_for, mime_for_extension, negotiate_mime, parse_accept,
+    same_format, AcceptEntry, MimeType, NegotiatedMime,
+};
+pub use structured::{
+    delimited_to_json, delimited_to_markdown, detect_delimiter, entry_delimited_to_json,
+    entry_ini_to_json, entry_json_to_csv, entry_xml_pretty, ini_to_json, json_to_csv,
+    json_to_table, markdown_to_csv, markdown_to_table, parse_delimited, parse_ini, parse_table,
+    table_to_delimited, table_to_json, table_to_markdown, xml_minify, xml_pretty, Delimiter, Table,
+};
