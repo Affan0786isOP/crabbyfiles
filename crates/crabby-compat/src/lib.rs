@@ -77,10 +77,10 @@ pub use profile::{
     ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
 };
 pub use vm::{
-    build_vm_plan, detect_qemu, hypervisor_caps, preferred_hypervisor, snapshot_plan_allowed,
-    validate_vm_spec, ClipboardPolicy, GuestOs, GuestWindowState, HostCaps, HostOs,
-    HypervisorAvailability, HypervisorCap, HypervisorKind, SeamlessVmSpec, SnapshotPolicy, VmPlan,
-    VmState,
+    build_vm_plan, detect_qemu, detect_virtiofsd, hypervisor_caps, preferred_hypervisor,
+    snapshot_plan_allowed, validate_vm_spec, virtiofs_socket_path, ClipboardPolicy, GuestOs,
+    GuestWindowState, HostCaps, HostOs, HypervisorAvailability, HypervisorCap, HypervisorKind,
+    SeamlessVmSpec, SharedFolder, SharedFolderBackend, SnapshotPolicy, VmPlan, VmState,
 };
 pub use vmimage::{
     inspect_image, parse_qcow2_header, parse_qemu_snapshot_list, reconcile_internal_snapshots,
