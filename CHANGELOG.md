@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Native X11 window-control apply (2026-12-18)
+- **Guest focus/close without wmctrl on X11 feeds**: new
+  `x11_window_control` module sends EWMH
+  `_NET_ACTIVE_WINDOW`/`_NET_CLOSE_WINDOW` client messages
+  to the root window over the existing pure-std X11 client
+  (local displays only, unknown ids refused never guessed,
+  GetInputFocus sync barrier before claiming applied), new
+  `crabby-guest-agent window-control --apply x11 --request
+  focus:ID|close:ID [--execute]` CLI (strict rc2 args,
+  dry-run plan default), and the sync loop now applies
+  x11-feed requests natively instead of shelling out to
+  wmctrl (wmctrl/sway feeds unchanged; Hyprland/native-
+  Wayland ids still counted unapplied). Fixture fake-X-
+  server/fake-agent evidence; live WM/guest proof owed.
+
 ### Session-services loop runner (2026-12-18)
 - **`session_services_loop` + `crabby-shell
   session-services` CLI**: the round-6 orchestrator now has

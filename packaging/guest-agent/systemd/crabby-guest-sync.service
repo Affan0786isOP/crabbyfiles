@@ -17,8 +17,10 @@ RuntimeDirectoryMode=0700
 # lists host offers. No real file-manager drag events are
 # captured; disable with --drag-drop none in a drop-in.
 # Host focus/close requests in
-# %t/crabby-guest/window-control.seam are applied via
-# wmctrl/swaymsg where the feed id maps directly;
+# %t/crabby-guest/window-control.seam are applied
+# natively via the agent for the x11 feed (no wmctrl
+# needed), via wmctrl/swaymsg for those feeds where
+# the id maps directly;
 # disable with --window-control none in a drop-in.
 ExecStart=/usr/local/lib/crabbyfiles/crabby-guest-sync.sh --loop --interval-ms 1000 --state-dir %t/crabby-guest --agent-bin /usr/local/bin/crabby-guest-agent --execute
 Restart=on-failure

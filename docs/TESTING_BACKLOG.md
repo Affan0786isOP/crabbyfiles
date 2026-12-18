@@ -1799,17 +1799,27 @@ app, the testing still owed before the app can be called done.
       counted not queued), host `guest-agent serve
       --focus-window/--close-window` queue (sent once
       after announcement, unsent counted, no resend
-      across sessions), sync-loop apply via wmctrl/swaymsg
-      with whole-seam validation + applied-seq state
-      (hyprland/native-Wayland counted unapplied), unit
-      wiring + checker/test-packaging pins; fixture/
-      fake-tool/socket evidence
+      across sessions), sync-loop apply via native X11/
+      wmctrl/swaymsg with whole-seam validation +
+      applied-seq state (hyprland/native-Wayland counted
+      unapplied), unit wiring + checker/test-packaging
+      pins; fixture/fake-tool/socket evidence
+- [x] Native X11 window-control apply (2026-12-18,
+      glint): `crabby-guest-agent window-control --apply
+      x11 --request focus:ID|close:ID --execute` (EWMH
+      client messages, unknown id refused still rc0,
+      dry-run plan without `--execute`), sync loop x11
+      feed applies natively with no wmctrl needed
+      (wmctrl feed still wmctrl, sway still swaymsg),
+      checker pins + test-packaging fake-agent argv/
+      failure-count fixtures; fixture evidence only,
+      live WM/guest proof still owed below
 - [ ] Window control against a live guest session (real
-      wmctrl/swaymsg focus+close, host confirmation via
-      announcements); native X11 `_NET_ACTIVE_WINDOW` /
-      Wayland foreign-toplevel activate/close apply paths
-      (connection-local handle ids need a same-connection
-      design)
+      native-X11/wmctrl/swaymsg focus+close against a
+      real window manager, host confirmation via
+      announcements); Wayland foreign-toplevel
+      activate/close apply path (connection-local handle
+      ids need a same-connection design)
 - [ ] Drag-drop seam against a real guest file manager /
       host drop target inside a live guest (fixture hosts
       only so far); real drag start/drop event capture
