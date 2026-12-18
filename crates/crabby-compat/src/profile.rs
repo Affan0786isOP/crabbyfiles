@@ -659,6 +659,119 @@ pub fn profile_templates() -> Vec<AppProfile> {
     vec![game, legacy, installer]
 }
 
+/// Profile stores are small hand-editable text; anything larger
+/// is not a store we wrote, so refuse rather than parse it.
+pub const MAX_PROFILE_STORE_BYTES: u64 = 1024 * 1024;
+
+/// Load a profile store file. A missing file is an empty store
+/// (`existed == false`), not an error, so first-run list/resolve
+/// work before anything is saved. Oversize and non-UTF-8 files
+/// are refused; corrupt lines are counted, not fatal, matching
+/// [`ProfileStore::parse`].
+pub fn load_profile_store_file(path: &Path) -> std::io::Result<(ProfileStore, usize, bool)> {
+    use std::io::Read;
+    // Mirror the save-side guards on load (Remy, #394): a
+    // symlinked store is not followed, and a FIFO/device at the
+    // path is refused instead of blocking in open() forever.
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((ProfileStore::new(), 0, false));
+        }
+        Err(e) => return Err(e),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to read profile store through a symlink",
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "profile store path exists and is not a file",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((ProfileStore::new(), 0, false));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_PROFILE_STORE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PROFILE_STORE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "profile store exceeds size cap; refusing to parse",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "profile store is not UTF-8",
+        )
+    })?;
+    let (store, skipped) = ProfileStore::parse(&text);
+    Ok((store, skipped, true))
+}
+
+/// Save a profile store file atomically (temp + rename, 0600 on
+/// Unix). A symlinked or non-file target is refused, mirroring
+/// the prefix/image/VM registries: writing through a symlink
+/// could clobber an unrelated file, and profiles can carry
+/// local paths and env values.
+pub fn save_profile_store_file(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write profile store through a symlink",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "profile store path exists and is not a file",
+            ));
+        }
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "profiles".to_string());
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Only remove the temp file if we created it: if create_new
+    // failed because something already sat at the predictable
+    // temp path, that pre-existing file is not ours to delete
+    // (Remy, #394).
+    let mut created = false;
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        created = true;
+        file.write_all(store.to_text().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if write.is_err() && created {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,5 +915,82 @@ mod tests {
         assert!(profile_templates()
             .iter()
             .all(|t| validate_settings(&t.settings).is_empty()));
+    }
+
+    #[test]
+    fn store_file_round_trip_and_refusals() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-profile-store-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.txt");
+
+        // Missing file: empty store, existed=false, nothing created.
+        let (loaded, skipped, existed) = load_profile_store_file(&path).unwrap();
+        assert!(!existed);
+        assert_eq!(skipped, 0);
+        assert!(loaded.profiles().is_empty());
+        assert!(!path.exists());
+
+        // Save + reload round-trips, atomically at 0600 on Unix.
+        save_profile_store_file(&path, &store()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let (loaded, skipped, existed) = load_profile_store_file(&path).unwrap();
+        assert!(existed);
+        assert_eq!(skipped, 0);
+        assert_eq!(loaded.profiles(), store().profiles());
+        assert_eq!(loaded.global, store().global);
+
+        // Non-UTF-8 and oversize files are refused, not parsed.
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(load_profile_store_file(&path).is_err());
+        std::fs::write(&path, vec![b'x'; (MAX_PROFILE_STORE_BYTES + 1) as usize]).unwrap();
+        assert!(load_profile_store_file(&path).is_err());
+
+        // Symlink target: save refuses and the target is untouched.
+        #[cfg(unix)]
+        {
+            let target = dir.join("elsewhere.txt");
+            std::fs::write(&target, "keep me").unwrap();
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(save_profile_store_file(&link, &store()).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+            // Load refuses the symlink too, and a directory.
+            assert!(load_profile_store_file(&link).is_err());
+            assert!(load_profile_store_file(&dir).is_err());
+        }
+
+        // Hostile id/name/notes (newline, tab) are escaped by
+        // to_text and round-trip exactly — no line injection.
+        let mut hostile = ProfileStore::new();
+        hostile
+            .add(AppProfile {
+                id: "evil\tid".into(),
+                name: "Evil\nA\tfake\tprofile".into(),
+                matcher: ProfileMatch::FileName("evil.exe".into()),
+                settings: CompatSettings::default(),
+                notes: "line1\nline2\ttabbed".into(),
+            })
+            .unwrap();
+        let text = hostile.to_text();
+        assert_eq!(text.lines().filter(|l| l.starts_with("A\t")).count(), 1);
+        let (loaded, skipped) = ProfileStore::parse(&text);
+        assert_eq!(skipped, 0);
+        assert_eq!(loaded.profiles(), hostile.profiles());
+
+        // A pre-existing file at the predictable temp path is
+        // not deleted when create_new refuses.
+        let stale = dir.join(format!(".profiles.txt.tmp-{}", std::process::id()));
+        std::fs::write(&stale, "not ours").unwrap();
+        assert!(save_profile_store_file(&path, &store()).is_err());
+        assert_eq!(std::fs::read_to_string(&stale).unwrap(), "not ours");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
