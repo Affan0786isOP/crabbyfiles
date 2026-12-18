@@ -8,6 +8,7 @@
 //! style windows|linux|crabby
 //! pin <app-id>
 //! usage <app-id> <launches> <last-launched-unix>
+//! group\t<escaped name>\t<app-id,app-id,...>   (pin groups)
 //! ```
 //! Unknown lines are ignored on load (forward compatibility);
 //! a bad header is an error.
@@ -15,6 +16,7 @@
 use std::path::Path;
 
 use crate::registry::{Registry, Usage};
+use crate::start::StartLayout;
 
 /// Customizable Start-menu presentation. The default follows
 /// the host OS convention (Windows style on Windows, Linux
@@ -81,6 +83,9 @@ pub struct LauncherPrefs {
     pub style: StartStyle,
     pub pinned: Vec<String>,
     pub usage: Vec<(String, Usage)>,
+    /// Start pin groups (folders); pruned against `pinned`
+    /// on apply so stale groups cannot resurrect unpinned apps.
+    pub layout: StartLayout,
 }
 
 impl Default for LauncherPrefs {
@@ -89,6 +94,7 @@ impl Default for LauncherPrefs {
             style: StartStyle::host_default(),
             pinned: Vec::new(),
             usage: Vec::new(),
+            layout: StartLayout::new(),
         }
     }
 }
@@ -100,6 +106,7 @@ impl LauncherPrefs {
             style,
             pinned: reg.pinned.clone(),
             usage: reg.usage.iter().map(|(id, u)| (id.clone(), *u)).collect(),
+            layout: StartLayout::new(),
         }
     }
 
@@ -134,6 +141,7 @@ impl LauncherPrefs {
                 u.launches, u.last_launched_unix
             ));
         }
+        out.push_str(&self.layout.serialize_lines());
         out
     }
 
@@ -141,6 +149,20 @@ impl LauncherPrefs {
         let mut prefs = LauncherPrefs::default();
         let mut saw_header = false;
         for raw in text.lines() {
+            if raw.starts_with("group\t") {
+                if let Some(group) = StartLayout::parse_line(raw) {
+                    if prefs.layout.groups.len() < crate::start::MAX_PIN_GROUPS
+                        && !prefs
+                            .layout
+                            .groups
+                            .iter()
+                            .any(|g| g.name.eq_ignore_ascii_case(&group.name))
+                    {
+                        prefs.layout.groups.push(group);
+                    }
+                }
+                continue;
+            }
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;

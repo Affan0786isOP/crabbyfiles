@@ -1,0 +1,1735 @@
+//! Shell core: the shared state machines every shell surface
+//! (desktop, taskbar, Start, search, quick settings,
+//! notifications, Alt-Tab, workspaces, login/lock entry points,
+//! agent approvals) agrees on, so the surfaces cannot drift.
+//!
+//! Before this module each surface kept its own ad-hoc rules in
+//! the GUI binary: flyouts were a single `View` enum with no
+//! exclusivity/modal precedence model, taskbar overflow and
+//! keyboard focus had no model at all, desktop icons had no
+//! persisted positions, agent approval requests had no inbox
+//! (the agent host could park a plan but the shell had nowhere
+//! to show it), shell chrome had no locale table, and there was
+//! no accessibility tree for the shell surfaces. This module is
+//! that missing layer: pure std, unit-tested, no I/O except the
+//! explicitly named persistence helpers.
+//!
+//! Honest limits: this is the model layer. Approving a request
+//! here records the human decision and returns it to the host;
+//! it does not itself execute the agent action (the agent host
+//! owns execution, tokens and undo). Power/session actions are
+//! plans with honest backend labels, never executed here.
+//! Desktop layout positions are grid cells, not free pixels, so
+//! they survive resolution and density changes.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+// ---------- panels / flyouts ----------
+
+/// A shell surface that can be open over the desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Panel {
+    Start,
+    Search,
+    QuickSettings,
+    Notifications,
+    Calendar,
+    Widgets,
+    TaskView,
+    AltTab,
+    ContextMenu,
+    ConfirmDialog,
+    ApprovalInbox,
+}
+
+impl Panel {
+    pub fn id(self) -> &'static str {
+        match self {
+            Panel::Start => "start",
+            Panel::Search => "search",
+            Panel::QuickSettings => "quick-settings",
+            Panel::Notifications => "notifications",
+            Panel::Calendar => "calendar",
+            Panel::Widgets => "widgets",
+            Panel::TaskView => "task-view",
+            Panel::AltTab => "alt-tab",
+            Panel::ContextMenu => "context-menu",
+            Panel::ConfirmDialog => "confirm",
+            Panel::ApprovalInbox => "approvals",
+        }
+    }
+    pub fn from_id(id: &str) -> Option<Panel> {
+        [
+            Panel::Start,
+            Panel::Search,
+            Panel::QuickSettings,
+            Panel::Notifications,
+            Panel::Calendar,
+            Panel::Widgets,
+            Panel::TaskView,
+            Panel::AltTab,
+            Panel::ContextMenu,
+            Panel::ConfirmDialog,
+            Panel::ApprovalInbox,
+        ]
+        .into_iter()
+        .find(|p| p.id() == id)
+    }
+    /// Flyouts are mutually exclusive: opening one closes the
+    /// previous flyout (Start vs Quick Settings vs Calendar...).
+    pub fn is_flyout(self) -> bool {
+        matches!(
+            self,
+            Panel::Start
+                | Panel::Search
+                | Panel::QuickSettings
+                | Panel::Notifications
+                | Panel::Calendar
+                | Panel::Widgets
+                | Panel::TaskView
+                | Panel::ApprovalInbox
+        )
+    }
+    /// Modal panels block opening anything else until resolved.
+    pub fn is_modal(self) -> bool {
+        matches!(self, Panel::ConfirmDialog)
+    }
+    /// Transient panels stack over a flyout and dismiss first.
+    pub fn is_transient(self) -> bool {
+        matches!(self, Panel::AltTab | Panel::ContextMenu)
+    }
+}
+
+/// What an Escape press did, so the GUI can restore focus to
+/// the right place instead of guessing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscapeOutcome {
+    /// Nothing was open; Escape belongs to the focused app.
+    NothingOpen,
+    /// A panel closed; focus returns to this panel (or desktop).
+    Closed(Panel, Option<Panel>),
+    /// A modal is open; Escape is its cancel, handled by it.
+    ModalCancel(Panel),
+}
+
+/// Open-panel stack with flyout exclusivity and modal gating.
+///
+/// Invariants: at most one flyout; transients only above the
+/// flyout (or desktop); a modal, when present, is on top and
+/// nothing else opens until it closes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PanelState {
+    stack: Vec<Panel>,
+}
+
+impl PanelState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn stack(&self) -> &[Panel] {
+        &self.stack
+    }
+    pub fn top(&self) -> Option<Panel> {
+        self.stack.last().copied()
+    }
+    pub fn is_open(&self, panel: Panel) -> bool {
+        self.stack.contains(&panel)
+    }
+    pub fn modal(&self) -> Option<Panel> {
+        self.stack.iter().copied().find(|p| p.is_modal())
+    }
+
+    /// Open a panel. Returns false when a modal blocks it.
+    /// Opening a flyout replaces any open flyout (and drops
+    /// transients that belonged to it).
+    pub fn open(&mut self, panel: Panel) -> bool {
+        if self.modal().is_some() && !panel.is_modal() {
+            return false;
+        }
+        if self.is_open(panel) {
+            return true;
+        }
+        if panel.is_flyout() {
+            self.stack.retain(|p| !p.is_flyout() && !p.is_transient());
+        }
+        if panel.is_modal() {
+            self.stack.retain(|p| !p.is_transient());
+        }
+        self.stack.push(panel);
+        true
+    }
+
+    /// Toggle a flyout from its taskbar button: open if closed,
+    /// close if it is the open flyout. Returns the new state.
+    pub fn toggle(&mut self, panel: Panel) -> bool {
+        if self.is_open(panel) && !panel.is_modal() {
+            self.close(panel);
+            false
+        } else {
+            self.open(panel)
+        }
+    }
+
+    pub fn close(&mut self, panel: Panel) -> bool {
+        let before = self.stack.len();
+        self.stack.retain(|p| *p != panel);
+        self.stack.len() != before
+    }
+
+    pub fn close_all(&mut self) {
+        self.stack.clear();
+    }
+
+    /// Escape closes the topmost non-modal panel; a modal
+    /// reports `ModalCancel` and stays until its owner resolves
+    /// it (so a confirmation can never be silently dropped).
+    pub fn escape(&mut self) -> EscapeOutcome {
+        match self.top() {
+            None => EscapeOutcome::NothingOpen,
+            Some(p) if p.is_modal() => EscapeOutcome::ModalCancel(p),
+            Some(p) => {
+                self.stack.pop();
+                EscapeOutcome::Closed(p, self.top())
+            }
+        }
+    }
+
+    /// Click on the desktop / another app: flyouts and
+    /// transients dismiss, modals do not.
+    pub fn outside_click(&mut self) -> Vec<Panel> {
+        if self.modal().is_some() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.stack)
+    }
+
+    /// Keyboard focus owner label for a11y / focus restore.
+    pub fn focus_owner(&self) -> &'static str {
+        match self.top() {
+            None => "desktop",
+            Some(p) => p.id(),
+        }
+    }
+}
+
+// ---------- taskbar model ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskbarItem {
+    pub id: String,
+    pub label: String,
+    pub pinned: bool,
+    pub running: bool,
+    pub focused: bool,
+    pub urgent: bool,
+    /// Unread/activity count; 0 = no badge.
+    pub badge: u32,
+}
+
+impl TaskbarItem {
+    pub fn new(id: &str, label: &str) -> Self {
+        TaskbarItem {
+            id: id.to_string(),
+            label: label.to_string(),
+            pinned: false,
+            running: false,
+            focused: false,
+            urgent: false,
+            badge: 0,
+        }
+    }
+}
+
+/// Merge pinned and running lists into taskbar order: pinned
+/// order first (running state folded in), then unpinned
+/// running apps in the order given. Duplicate ids fold into
+/// the first occurrence; urgent/focused/badge take the max.
+pub fn merge_taskbar(pinned: &[TaskbarItem], running: &[TaskbarItem]) -> Vec<TaskbarItem> {
+    let mut out: Vec<TaskbarItem> = Vec::new();
+    for item in pinned.iter().chain(running.iter()) {
+        if let Some(existing) = out.iter_mut().find(|e| e.id == item.id) {
+            existing.pinned |= item.pinned;
+            existing.running |= item.running;
+            existing.focused |= item.focused;
+            existing.urgent |= item.urgent;
+            existing.badge = existing.badge.max(item.badge);
+        } else {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+/// Split into (visible, overflow) for a bar that fits
+/// `capacity` buttons. Focused and urgent items are always
+/// kept visible, displacing the last non-priority items into
+/// overflow; relative order is preserved in both lists.
+pub fn taskbar_overflow(
+    items: &[TaskbarItem],
+    capacity: usize,
+) -> (Vec<TaskbarItem>, Vec<TaskbarItem>) {
+    if capacity == 0 {
+        return (Vec::new(), items.to_vec());
+    }
+    if items.len() <= capacity {
+        return (items.to_vec(), Vec::new());
+    }
+    let mut visible_idx: Vec<usize> = (0..capacity).collect();
+    for (i, item) in items.iter().enumerate().skip(capacity) {
+        if item.focused || item.urgent {
+            // Displace the last visible item that is neither
+            // focused nor urgent.
+            if let Some(pos) = visible_idx
+                .iter()
+                .rposition(|&j| !items[j].focused && !items[j].urgent)
+            {
+                visible_idx[pos] = i;
+            }
+        }
+    }
+    visible_idx.sort_unstable();
+    let mut visible = Vec::new();
+    let mut overflow = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if visible_idx.contains(&i) {
+            visible.push(item.clone());
+        } else {
+            overflow.push(item.clone());
+        }
+    }
+    (visible, overflow)
+}
+
+/// Badge text: empty for 0, the number up to 99, then "99+".
+pub fn badge_label(count: u32) -> String {
+    match count {
+        0 => String::new(),
+        1..=99 => count.to_string(),
+        _ => "99+".to_string(),
+    }
+}
+
+/// Roving keyboard focus over a row/grid of labelled items
+/// (taskbar buttons, Start grid, Alt-Tab strip). Wraps at the
+/// ends for rows; grids clamp vertically like Windows Start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusRing {
+    pub len: usize,
+    pub index: usize,
+    /// 1 = single row; >1 = grid with this many columns.
+    pub cols: usize,
+}
+
+impl FocusRing {
+    pub fn new(len: usize, cols: usize) -> Self {
+        FocusRing {
+            len,
+            index: 0,
+            cols: cols.max(1),
+        }
+    }
+    fn clamp(&mut self) {
+        if self.len == 0 {
+            self.index = 0;
+        } else if self.index >= self.len {
+            self.index = self.len - 1;
+        }
+    }
+    pub fn set_len(&mut self, len: usize) {
+        self.len = len;
+        self.clamp();
+    }
+    pub fn next(&mut self) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        self.index = (self.index + 1) % self.len;
+        Some(self.index)
+    }
+    pub fn prev(&mut self) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        self.index = (self.index + self.len - 1) % self.len;
+        Some(self.index)
+    }
+    pub fn home(&mut self) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        self.index = 0;
+        Some(0)
+    }
+    pub fn end(&mut self) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        self.index = self.len - 1;
+        Some(self.index)
+    }
+    /// Grid Down: same column, next row; clamps at the last
+    /// row (no wrap, matching Start/Explorer icon grids).
+    pub fn down(&mut self) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let target = self.index + self.cols;
+        if target < self.len {
+            self.index = target;
+        }
+        Some(self.index)
+    }
+    pub fn up(&mut self) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        if self.index >= self.cols {
+            self.index -= self.cols;
+        }
+        Some(self.index)
+    }
+    pub fn page_down(&mut self, rows: usize) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let step = self.cols.saturating_mul(rows.max(1));
+        self.index = (self.index + step).min(self.len - 1);
+        Some(self.index)
+    }
+    pub fn page_up(&mut self, rows: usize) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let step = self.cols.saturating_mul(rows.max(1));
+        self.index = self.index.saturating_sub(step);
+        Some(self.index)
+    }
+    /// Typeahead: jump to the next label starting with
+    /// `prefix` (case-insensitive), searching from just after
+    /// the current index and wrapping once.
+    pub fn typeahead(&mut self, labels: &[&str], prefix: &str) -> Option<usize> {
+        if labels.is_empty() || prefix.is_empty() {
+            return None;
+        }
+        let needle = prefix.to_lowercase();
+        for step in 1..=labels.len() {
+            let i = (self.index + step) % labels.len();
+            if labels[i].to_lowercase().starts_with(&needle) {
+                self.len = labels.len();
+                self.index = i;
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+// ---------- desktop icon layout persistence ----------
+
+fn escape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &s[i + 1..i + 3];
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v as char);
+                i += 3;
+                continue;
+            }
+        }
+        // Copy one UTF-8 char.
+        let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// Persisted desktop icon positions as grid cells (column,
+/// row), keyed by entry id (file name or suite app id).
+/// Column-major like Windows/Linux desktops.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopLayout {
+    pub positions: BTreeMap<String, (u16, u16)>,
+}
+
+pub const DESKTOP_LAYOUT_HEADER: &str = "crabby-desktop-layout\t1";
+
+impl DesktopLayout {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn occupied(&self, cell: (u16, u16), except: Option<&str>) -> bool {
+        self.positions
+            .iter()
+            .any(|(id, pos)| *pos == cell && Some(id.as_str()) != except)
+    }
+
+    /// Place `id` at (col,row) inside a cols x rows grid. On
+    /// collision (or out of bounds) the nearest free cell in
+    /// column-major order from the requested cell is used, so
+    /// a drop never stacks two icons. Returns the final cell,
+    /// or None when the grid is completely full.
+    pub fn place(
+        &mut self,
+        id: &str,
+        col: u16,
+        row: u16,
+        cols: u16,
+        rows: u16,
+    ) -> Option<(u16, u16)> {
+        if cols == 0 || rows == 0 || id.is_empty() {
+            return None;
+        }
+        let start = (col.min(cols - 1), row.min(rows - 1));
+        let total = cols as usize * rows as usize;
+        let start_idx = start.0 as usize * rows as usize + start.1 as usize;
+        for step in 0..total {
+            let idx = (start_idx + step) % total;
+            let cell = ((idx / rows as usize) as u16, (idx % rows as usize) as u16);
+            if !self.occupied(cell, Some(id)) {
+                self.positions.insert(id.to_string(), cell);
+                return Some(cell);
+            }
+        }
+        None
+    }
+
+    /// Give every id without a position the next free cell in
+    /// column-major order; existing positions are untouched.
+    /// Returns how many were newly placed.
+    pub fn assign_missing(&mut self, ids: &[&str], cols: u16, rows: u16) -> usize {
+        let mut placed = 0;
+        for id in ids {
+            if !self.positions.contains_key(*id)
+                && self.place(id, 0, 0, cols, rows).is_some()
+            {
+                placed += 1;
+            }
+        }
+        placed
+    }
+
+    /// Drop positions for ids that no longer exist. Returns
+    /// how many were pruned.
+    pub fn prune(&mut self, existing: &[&str]) -> usize {
+        let before = self.positions.len();
+        self.positions.retain(|id, _| existing.contains(&id.as_str()));
+        before - self.positions.len()
+    }
+
+    /// Resolve a saved layout against the current grid: cells
+    /// outside the grid or colliding after a shrink are
+    /// re-placed to the nearest free cell. Returns moved count.
+    pub fn fit_to_grid(&mut self, cols: u16, rows: u16) -> usize {
+        if cols == 0 || rows == 0 {
+            return 0;
+        }
+        let ids: Vec<String> = self.positions.keys().cloned().collect();
+        let mut seen: Vec<(u16, u16)> = Vec::new();
+        let mut moved = 0;
+        for id in ids {
+            let (col, row) = self.positions[&id];
+            if col < cols && row < rows && !seen.contains(&(col, row)) {
+                seen.push((col, row));
+            } else {
+                // Temporarily remove so place() can search.
+                self.positions.remove(&id);
+                if let Some(cell) = self.place(&id, col.min(cols - 1), row.min(rows - 1), cols, rows)
+                {
+                    seen.push(cell);
+                    moved += 1;
+                }
+            }
+        }
+        moved
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::from(DESKTOP_LAYOUT_HEADER);
+        out.push('\n');
+        for (id, (col, row)) in &self.positions {
+            out.push_str(&format!("{}\t{}\t{}\n", escape_field(id), col, row));
+        }
+        out
+    }
+
+    /// Tolerant parse: unknown/garbled lines are skipped, a
+    /// missing header yields an empty layout (never a panic,
+    /// never a half-applied file).
+    pub fn deserialize(text: &str) -> DesktopLayout {
+        let mut layout = DesktopLayout::new();
+        let mut lines = text.lines();
+        match lines.next() {
+            Some(h) if h == DESKTOP_LAYOUT_HEADER => {}
+            _ => return layout,
+        }
+        for line in lines {
+            let mut parts = line.split('\t');
+            let (Some(id), Some(col), Some(row)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if let (Ok(col), Ok(row)) = (col.parse::<u16>(), row.parse::<u16>()) {
+                let id = unescape_field(id);
+                if !id.is_empty() {
+                    layout.positions.insert(id, (col, row));
+                }
+            }
+        }
+        layout
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, self.serialize())?;
+        std::fs::rename(&tmp, path)
+    }
+
+    pub fn load_from(path: &Path) -> DesktopLayout {
+        std::fs::read_to_string(path)
+            .map(|t| DesktopLayout::deserialize(&t))
+            .unwrap_or_default()
+    }
+}
+
+pub fn desktop_layout_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("desktop-layout.tsv")
+}
+
+// ---------- agent approval inbox ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ApprovalRisk {
+    Low,
+    Normal,
+    High,
+    Critical,
+}
+
+impl ApprovalRisk {
+    pub fn label(self) -> &'static str {
+        match self {
+            ApprovalRisk::Low => "Low",
+            ApprovalRisk::Normal => "Normal",
+            ApprovalRisk::High => "High",
+            ApprovalRisk::Critical => "Critical",
+        }
+    }
+    pub fn parse(s: &str) -> Option<ApprovalRisk> {
+        match s.to_ascii_lowercase().as_str() {
+            "low" => Some(ApprovalRisk::Low),
+            "normal" => Some(ApprovalRisk::Normal),
+            "high" => Some(ApprovalRisk::High),
+            "critical" => Some(ApprovalRisk::Critical),
+            _ => None,
+        }
+    }
+}
+
+/// One agent action parked for human approval. Carries no
+/// credentials and no raw arguments: `summary` is the
+/// host-written, human-readable description of exactly what
+/// will happen, which is what the person approves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub actor: String,
+    pub action: String,
+    pub summary: String,
+    pub risk: ApprovalRisk,
+    pub requested_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approved,
+    Denied,
+    Expired,
+}
+
+impl ApprovalDecision {
+    pub fn label(self) -> &'static str {
+        match self {
+            ApprovalDecision::Approved => "Approved",
+            ApprovalDecision::Denied => "Denied",
+            ApprovalDecision::Expired => "Expired",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalAuditEntry {
+    pub request_id: String,
+    pub actor: String,
+    pub action: String,
+    pub decision: ApprovalDecision,
+    pub decided_at: i64,
+}
+
+pub const MAX_PENDING_APPROVALS: usize = 64;
+pub const MAX_APPROVAL_AUDIT: usize = 256;
+
+/// The shell-side inbox for agent approvals. Deny-by-default
+/// in the strongest sense: nothing here can auto-approve,
+/// expiry is a denial, and every decision is audited. The
+/// host executes (or not) based on the returned decision;
+/// this inbox never runs the action itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApprovalInbox {
+    pending: Vec<ApprovalRequest>,
+    audit: Vec<ApprovalAuditEntry>,
+}
+
+impl ApprovalInbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enqueue(&mut self, req: ApprovalRequest, now: i64) -> Result<(), String> {
+        if req.id.trim().is_empty() {
+            return Err("approval request has no id".into());
+        }
+        if req.actor.trim().is_empty() || req.action.trim().is_empty() {
+            return Err("approval request needs an actor and an action".into());
+        }
+        if req.summary.trim().is_empty() {
+            return Err(
+                "approval request needs a human-readable summary of what will happen".into(),
+            );
+        }
+        if req.expires_at <= now {
+            return Err("approval request is already expired".into());
+        }
+        if self.pending.iter().any(|p| p.id == req.id) {
+            return Err(format!("approval request {} is already pending", req.id));
+        }
+        if self.pending.len() >= MAX_PENDING_APPROVALS {
+            return Err(format!(
+                "approval inbox is full ({MAX_PENDING_APPROVALS} pending); decide or let some expire first"
+            ));
+        }
+        self.pending.push(req);
+        Ok(())
+    }
+
+    /// Pending requests, highest risk first, then soonest to
+    /// expire: the order the inbox surface presents them.
+    pub fn pending_sorted(&self) -> Vec<&ApprovalRequest> {
+        let mut out: Vec<&ApprovalRequest> = self.pending.iter().collect();
+        out.sort_by(|a, b| {
+            b.risk
+                .cmp(&a.risk)
+                .then(a.expires_at.cmp(&b.expires_at))
+                .then(a.requested_at.cmp(&b.requested_at))
+        });
+        out
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn audit(&self) -> &[ApprovalAuditEntry] {
+        &self.audit
+    }
+
+    fn record(&mut self, req: &ApprovalRequest, decision: ApprovalDecision, now: i64) {
+        self.audit.push(ApprovalAuditEntry {
+            request_id: req.id.clone(),
+            actor: req.actor.clone(),
+            action: req.action.clone(),
+            decision,
+            decided_at: now,
+        });
+        if self.audit.len() > MAX_APPROVAL_AUDIT {
+            let excess = self.audit.len() - MAX_APPROVAL_AUDIT;
+            self.audit.drain(..excess);
+        }
+    }
+
+    /// Human decision. Approving after expiry is refused and
+    /// recorded as expired: a stale approval must never run.
+    pub fn decide(
+        &mut self,
+        id: &str,
+        approve: bool,
+        now: i64,
+    ) -> Result<ApprovalDecision, String> {
+        let pos = self
+            .pending
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or_else(|| format!("no pending approval request {id}"))?;
+        let req = self.pending.remove(pos);
+        let decision = if now >= req.expires_at {
+            ApprovalDecision::Expired
+        } else if approve {
+            ApprovalDecision::Approved
+        } else {
+            ApprovalDecision::Denied
+        };
+        self.record(&req, decision, now);
+        Ok(decision)
+    }
+
+    /// Expire everything due; returns the expired ids.
+    pub fn expire_due(&mut self, now: i64) -> Vec<String> {
+        let mut expired = Vec::new();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if now >= self.pending[i].expires_at {
+                let req = self.pending.remove(i);
+                expired.push(req.id.clone());
+                self.record(&req, ApprovalDecision::Expired, now);
+            } else {
+                i += 1;
+            }
+        }
+        expired
+    }
+
+    pub fn summary_line(&self) -> String {
+        match self.pending.len() {
+            0 => "No agent actions waiting for approval".to_string(),
+            1 => "1 agent action waiting for approval".to_string(),
+            n => format!("{n} agent actions waiting for approval"),
+        }
+    }
+
+    /// Serialize pending + audit (tab-separated, escaped).
+    /// Pending requests survive a shell restart; expiry still
+    /// applies on load via `expire_due`.
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("crabby-approvals\t1\n");
+        for r in &self.pending {
+            out.push_str(&format!(
+                "pending\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                escape_field(&r.id),
+                escape_field(&r.actor),
+                escape_field(&r.action),
+                escape_field(&r.summary),
+                r.risk.label().to_ascii_lowercase(),
+                r.requested_at,
+                r.expires_at
+            ));
+        }
+        for a in &self.audit {
+            out.push_str(&format!(
+                "audit\t{}\t{}\t{}\t{}\t{}\n",
+                escape_field(&a.request_id),
+                escape_field(&a.actor),
+                escape_field(&a.action),
+                a.decision.label().to_ascii_lowercase(),
+                a.decided_at
+            ));
+        }
+        out
+    }
+
+    pub fn deserialize(text: &str) -> ApprovalInbox {
+        let mut inbox = ApprovalInbox::new();
+        let mut lines = text.lines();
+        match lines.next() {
+            Some("crabby-approvals\t1") => {}
+            _ => return inbox,
+        }
+        for line in lines {
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.first().copied() {
+                Some("pending") if parts.len() == 8 => {
+                    let (Ok(requested), Ok(expires)) =
+                        (parts[6].parse::<i64>(), parts[7].parse::<i64>())
+                    else {
+                        continue;
+                    };
+                    let Some(risk) = ApprovalRisk::parse(parts[5]) else {
+                        continue;
+                    };
+                    if inbox.pending.len() < MAX_PENDING_APPROVALS {
+                        inbox.pending.push(ApprovalRequest {
+                            id: unescape_field(parts[1]),
+                            actor: unescape_field(parts[2]),
+                            action: unescape_field(parts[3]),
+                            summary: unescape_field(parts[4]),
+                            risk,
+                            requested_at: requested,
+                            expires_at: expires,
+                        });
+                    }
+                }
+                Some("audit") if parts.len() == 6 => {
+                    let decision = match parts[4] {
+                        "approved" => ApprovalDecision::Approved,
+                        "denied" => ApprovalDecision::Denied,
+                        "expired" => ApprovalDecision::Expired,
+                        _ => continue,
+                    };
+                    let Ok(decided_at) = parts[5].parse::<i64>() else {
+                        continue;
+                    };
+                    inbox.audit.push(ApprovalAuditEntry {
+                        request_id: unescape_field(parts[1]),
+                        actor: unescape_field(parts[2]),
+                        action: unescape_field(parts[3]),
+                        decision,
+                        decided_at,
+                    });
+                }
+                _ => continue,
+            }
+        }
+        if inbox.audit.len() > MAX_APPROVAL_AUDIT {
+            let excess = inbox.audit.len() - MAX_APPROVAL_AUDIT;
+            inbox.audit.drain(..excess);
+        }
+        inbox
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, self.serialize())?;
+        std::fs::rename(&tmp, path)
+    }
+
+    pub fn load_from(path: &Path) -> ApprovalInbox {
+        std::fs::read_to_string(path)
+            .map(|t| ApprovalInbox::deserialize(&t))
+            .unwrap_or_default()
+    }
+}
+
+pub fn approvals_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("agent-approvals.tsv")
+}
+
+// ---------- session / power menu model ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionAction {
+    Lock,
+    SwitchUser,
+    SignOut,
+    Sleep,
+    Restart,
+    ShutDown,
+}
+
+impl SessionAction {
+    pub const ALL: [SessionAction; 6] = [
+        SessionAction::Lock,
+        SessionAction::SwitchUser,
+        SessionAction::SignOut,
+        SessionAction::Sleep,
+        SessionAction::Restart,
+        SessionAction::ShutDown,
+    ];
+    pub fn id(self) -> &'static str {
+        match self {
+            SessionAction::Lock => "lock",
+            SessionAction::SwitchUser => "switch-user",
+            SessionAction::SignOut => "sign-out",
+            SessionAction::Sleep => "sleep",
+            SessionAction::Restart => "restart",
+            SessionAction::ShutDown => "shut-down",
+        }
+    }
+    /// Actions that end the session or the machine always
+    /// confirm; lock/sleep/switch are reversible and do not.
+    pub fn requires_confirm(self) -> bool {
+        matches!(
+            self,
+            SessionAction::SignOut | SessionAction::Restart | SessionAction::ShutDown
+        )
+    }
+    pub fn destructive(self) -> bool {
+        matches!(self, SessionAction::Restart | SessionAction::ShutDown)
+    }
+    /// Honest backend plan: what a wired backend would call.
+    /// This module never executes any of it.
+    pub fn plan(self) -> &'static str {
+        match self {
+            SessionAction::Lock => {
+                "Ask the compositor/session to lock (ext-session-lock on Wayland, \
+                 LockWorkStation on Windows, CGSession on macOS); Crabby Lock is the surface"
+            }
+            SessionAction::SwitchUser => {
+                "Hand off to the display manager / fast user switching; the current \
+                 session keeps running"
+            }
+            SessionAction::SignOut => {
+                "End the user session via logind TerminateSession / ExitWindowsEx logoff; \
+                 unsaved work in apps is their own prompt"
+            }
+            SessionAction::Sleep => "logind Suspend / SetSuspendState; wake returns to lock",
+            SessionAction::Restart => "logind Reboot / ExitWindowsEx restart, after confirm",
+            SessionAction::ShutDown => "logind PowerOff / ExitWindowsEx shutdown, after confirm",
+        }
+    }
+}
+
+// ---------- shell chrome i18n ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellLocale {
+    En,
+    Fr,
+    Es,
+    De,
+    Ar,
+}
+
+impl ShellLocale {
+    pub const ALL: [ShellLocale; 5] = [
+        ShellLocale::En,
+        ShellLocale::Fr,
+        ShellLocale::Es,
+        ShellLocale::De,
+        ShellLocale::Ar,
+    ];
+    pub fn tag(self) -> &'static str {
+        match self {
+            ShellLocale::En => "en",
+            ShellLocale::Fr => "fr",
+            ShellLocale::Es => "es",
+            ShellLocale::De => "de",
+            ShellLocale::Ar => "ar",
+        }
+    }
+    pub fn is_rtl(self) -> bool {
+        matches!(self, ShellLocale::Ar)
+    }
+    /// Parse a BCP-47 / POSIX locale tag ("fr_FR.UTF-8",
+    /// "es-419", "ar_EG"); unknown falls back to English.
+    pub fn parse(tag: &str) -> ShellLocale {
+        let lang = tag
+            .split(['_', '-', '.', '@'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match lang.as_str() {
+            "fr" => ShellLocale::Fr,
+            "es" => ShellLocale::Es,
+            "de" => ShellLocale::De,
+            "ar" => ShellLocale::Ar,
+            _ => ShellLocale::En,
+        }
+    }
+    pub fn from_env() -> ShellLocale {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(v) = std::env::var(key) {
+                if !v.trim().is_empty() {
+                    return ShellLocale::parse(&v);
+                }
+            }
+        }
+        ShellLocale::En
+    }
+    /// Chrome string by key; unknown keys return "?" so a
+    /// missing string is visible, never blank.
+    pub fn t(self, key: &str) -> &'static str {
+        let table: &[(&str, &str)] = match self {
+            ShellLocale::En => EN,
+            ShellLocale::Fr => FR,
+            ShellLocale::Es => ES,
+            ShellLocale::De => DE,
+            ShellLocale::Ar => AR,
+        };
+        table
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+            .or_else(|| EN.iter().find(|(k, _)| *k == key).map(|(_, v)| *v))
+            .unwrap_or_else(|| {
+                // Leak-free fallback: keys are &'static in
+                // practice (CHROME_KEYS); unknown dynamic keys
+                // get a visible marker instead of a blank.
+                "?"
+            })
+    }
+}
+
+/// Every chrome key the shell surfaces use. Tests assert each
+/// locale covers all of them.
+pub const CHROME_KEYS: &[&str] = &[
+    "start",
+    "search",
+    "search.placeholder",
+    "pinned",
+    "recommended",
+    "all_apps",
+    "quick_settings",
+    "notifications",
+    "calendar",
+    "widgets",
+    "task_view",
+    "approvals",
+    "approve",
+    "deny",
+    "no_approvals",
+    "lock",
+    "switch_user",
+    "sign_out",
+    "sleep",
+    "restart",
+    "shut_down",
+    "settings",
+    "power",
+    "workspace",
+    "desktop",
+    "overflow",
+    "unread",
+    "clear_all",
+    "empty_desktop",
+    "type_to_search",
+];
+
+const EN: &[(&str, &str)] = &[
+    ("start", "Start"),
+    ("search", "Search"),
+    ("search.placeholder", "Search apps, files and settings"),
+    ("pinned", "Pinned"),
+    ("recommended", "Recommended"),
+    ("all_apps", "All apps"),
+    ("quick_settings", "Quick settings"),
+    ("notifications", "Notifications"),
+    ("calendar", "Calendar"),
+    ("widgets", "Widgets"),
+    ("task_view", "Task view"),
+    ("approvals", "Agent approvals"),
+    ("approve", "Approve"),
+    ("deny", "Deny"),
+    ("no_approvals", "No agent actions waiting for approval"),
+    ("lock", "Lock"),
+    ("switch_user", "Switch user"),
+    ("sign_out", "Sign out"),
+    ("sleep", "Sleep"),
+    ("restart", "Restart"),
+    ("shut_down", "Shut down"),
+    ("settings", "Settings"),
+    ("power", "Power"),
+    ("workspace", "Workspace"),
+    ("desktop", "Desktop"),
+    ("overflow", "More apps"),
+    ("unread", "unread"),
+    ("clear_all", "Clear all"),
+    ("empty_desktop", "Your desktop is empty"),
+    ("type_to_search", "Type to search"),
+];
+
+const FR: &[(&str, &str)] = &[
+    ("start", "Démarrer"),
+    ("search", "Rechercher"),
+    ("search.placeholder", "Rechercher des applications, fichiers et paramètres"),
+    ("pinned", "Épinglé"),
+    ("recommended", "Recommandé"),
+    ("all_apps", "Toutes les applications"),
+    ("quick_settings", "Paramètres rapides"),
+    ("notifications", "Notifications"),
+    ("calendar", "Calendrier"),
+    ("widgets", "Widgets"),
+    ("task_view", "Affichage des tâches"),
+    ("approvals", "Approbations d'agent"),
+    ("approve", "Approuver"),
+    ("deny", "Refuser"),
+    ("no_approvals", "Aucune action d'agent en attente d'approbation"),
+    ("lock", "Verrouiller"),
+    ("switch_user", "Changer d'utilisateur"),
+    ("sign_out", "Se déconnecter"),
+    ("sleep", "Veille"),
+    ("restart", "Redémarrer"),
+    ("shut_down", "Arrêter"),
+    ("settings", "Paramètres"),
+    ("power", "Alimentation"),
+    ("workspace", "Espace de travail"),
+    ("desktop", "Bureau"),
+    ("overflow", "Plus d'applications"),
+    ("unread", "non lues"),
+    ("clear_all", "Tout effacer"),
+    ("empty_desktop", "Votre bureau est vide"),
+    ("type_to_search", "Tapez pour rechercher"),
+];
+
+const ES: &[(&str, &str)] = &[
+    ("start", "Inicio"),
+    ("search", "Buscar"),
+    ("search.placeholder", "Buscar aplicaciones, archivos y configuración"),
+    ("pinned", "Anclado"),
+    ("recommended", "Recomendado"),
+    ("all_apps", "Todas las aplicaciones"),
+    ("quick_settings", "Configuración rápida"),
+    ("notifications", "Notificaciones"),
+    ("calendar", "Calendario"),
+    ("widgets", "Widgets"),
+    ("task_view", "Vista de tareas"),
+    ("approvals", "Aprobaciones del agente"),
+    ("approve", "Aprobar"),
+    ("deny", "Denegar"),
+    ("no_approvals", "Ninguna acción del agente espera aprobación"),
+    ("lock", "Bloquear"),
+    ("switch_user", "Cambiar de usuario"),
+    ("sign_out", "Cerrar sesión"),
+    ("sleep", "Suspender"),
+    ("restart", "Reiniciar"),
+    ("shut_down", "Apagar"),
+    ("settings", "Configuración"),
+    ("power", "Energía"),
+    ("workspace", "Espacio de trabajo"),
+    ("desktop", "Escritorio"),
+    ("overflow", "Más aplicaciones"),
+    ("unread", "sin leer"),
+    ("clear_all", "Borrar todo"),
+    ("empty_desktop", "Tu escritorio está vacío"),
+    ("type_to_search", "Escribe para buscar"),
+];
+
+const DE: &[(&str, &str)] = &[
+    ("start", "Start"),
+    ("search", "Suchen"),
+    ("search.placeholder", "Apps, Dateien und Einstellungen suchen"),
+    ("pinned", "Angeheftet"),
+    ("recommended", "Empfohlen"),
+    ("all_apps", "Alle Apps"),
+    ("quick_settings", "Schnelleinstellungen"),
+    ("notifications", "Benachrichtigungen"),
+    ("calendar", "Kalender"),
+    ("widgets", "Widgets"),
+    ("task_view", "Aufgabenansicht"),
+    ("approvals", "Agenten-Genehmigungen"),
+    ("approve", "Genehmigen"),
+    ("deny", "Ablehnen"),
+    ("no_approvals", "Keine Agentenaktionen warten auf Genehmigung"),
+    ("lock", "Sperren"),
+    ("switch_user", "Benutzer wechseln"),
+    ("sign_out", "Abmelden"),
+    ("sleep", "Energie sparen"),
+    ("restart", "Neu starten"),
+    ("shut_down", "Herunterfahren"),
+    ("settings", "Einstellungen"),
+    ("power", "Energie"),
+    ("workspace", "Arbeitsbereich"),
+    ("desktop", "Desktop"),
+    ("overflow", "Weitere Apps"),
+    ("unread", "ungelesen"),
+    ("clear_all", "Alle löschen"),
+    ("empty_desktop", "Ihr Desktop ist leer"),
+    ("type_to_search", "Zum Suchen tippen"),
+];
+
+const AR: &[(&str, &str)] = &[
+    ("start", "ابدأ"),
+    ("search", "بحث"),
+    ("search.placeholder", "ابحث في التطبيقات والملفات والإعدادات"),
+    ("pinned", "المثبتة"),
+    ("recommended", "الموصى بها"),
+    ("all_apps", "كل التطبيقات"),
+    ("quick_settings", "الإعدادات السريعة"),
+    ("notifications", "الإشعارات"),
+    ("calendar", "التقويم"),
+    ("widgets", "الأدوات"),
+    ("task_view", "عرض المهام"),
+    ("approvals", "موافقات الوكيل"),
+    ("approve", "موافقة"),
+    ("deny", "رفض"),
+    ("no_approvals", "لا توجد إجراءات وكيل بانتظار الموافقة"),
+    ("lock", "قفل"),
+    ("switch_user", "تبديل المستخدم"),
+    ("sign_out", "تسجيل الخروج"),
+    ("sleep", "سكون"),
+    ("restart", "إعادة التشغيل"),
+    ("shut_down", "إيقاف التشغيل"),
+    ("settings", "الإعدادات"),
+    ("power", "الطاقة"),
+    ("workspace", "مساحة العمل"),
+    ("desktop", "سطح المكتب"),
+    ("overflow", "مزيد من التطبيقات"),
+    ("unread", "غير مقروءة"),
+    ("clear_all", "مسح الكل"),
+    ("empty_desktop", "سطح المكتب فارغ"),
+    ("type_to_search", "اكتب للبحث"),
+];
+
+// ---------- shell accessibility tree ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellA11yNode {
+    pub role: &'static str,
+    pub label: String,
+    pub state: String,
+    pub children: Vec<ShellA11yNode>,
+}
+
+impl ShellA11yNode {
+    pub fn new(role: &'static str, label: impl Into<String>) -> Self {
+        ShellA11yNode {
+            role,
+            label: label.into(),
+            state: String::new(),
+            children: Vec::new(),
+        }
+    }
+    pub fn state(mut self, state: impl Into<String>) -> Self {
+        self.state = state.into();
+        self
+    }
+    pub fn child(mut self, child: ShellA11yNode) -> Self {
+        self.children.push(child);
+        self
+    }
+    /// Flatten to indented lines (screen-reader bridge input
+    /// and test evidence): "role: label [state]".
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.write_lines(0, &mut out);
+        out
+    }
+    fn write_lines(&self, depth: usize, out: &mut Vec<String>) {
+        let indent = "  ".repeat(depth);
+        if self.state.is_empty() {
+            out.push(format!("{indent}{}: {}", self.role, self.label));
+        } else {
+            out.push(format!("{indent}{}: {} [{}]", self.role, self.label, self.state));
+        }
+        for child in &self.children {
+            child.write_lines(depth + 1, out);
+        }
+    }
+}
+
+/// Build the accessibility tree for the shell chrome: taskbar
+/// (Start, search, app buttons with running/focused/badge
+/// state, tray flyout buttons), the open panel, workspace
+/// indicator and pending-approval count. Labels come from the
+/// locale table so the tree is localized with the chrome.
+pub fn shell_a11y_tree(
+    locale: ShellLocale,
+    panels: &PanelState,
+    taskbar: &[TaskbarItem],
+    unread_notifications: usize,
+    pending_approvals: usize,
+    workspace_current: usize,
+    workspace_count: usize,
+) -> ShellA11yNode {
+    let mut bar = ShellA11yNode::new("toolbar", "Taskbar");
+    bar = bar.child(
+        ShellA11yNode::new("button", locale.t("start"))
+            .state(if panels.is_open(Panel::Start) { "expanded" } else { "collapsed" }),
+    );
+    bar = bar.child(ShellA11yNode::new("searchbox", locale.t("search")));
+    for item in taskbar {
+        let mut states: Vec<&str> = Vec::new();
+        if item.pinned {
+            states.push("pinned");
+        }
+        if item.running {
+            states.push("running");
+        }
+        if item.focused {
+            states.push("focused");
+        }
+        if item.urgent {
+            states.push("urgent");
+        }
+        let mut node = ShellA11yNode::new("button", item.label.clone());
+        if item.badge > 0 {
+            node = node.state(format!(
+                "{}; {} {}",
+                states.join(", "),
+                item.badge,
+                locale.t("unread")
+            ));
+        } else if !states.is_empty() {
+            node = node.state(states.join(", "));
+        }
+        bar = bar.child(node);
+    }
+    bar = bar.child(
+        ShellA11yNode::new("button", locale.t("quick_settings")).state(
+            if panels.is_open(Panel::QuickSettings) {
+                "expanded"
+            } else {
+                "collapsed"
+            },
+        ),
+    );
+    bar = bar.child(
+        ShellA11yNode::new("button", locale.t("notifications")).state(format!(
+            "{} {}",
+            unread_notifications,
+            locale.t("unread")
+        )),
+    );
+    if pending_approvals > 0 {
+        bar = bar.child(
+            ShellA11yNode::new("button", locale.t("approvals"))
+                .state(format!("{pending_approvals} pending")),
+        );
+    }
+    bar = bar.child(
+        ShellA11yNode::new(
+            "button",
+            format!(
+                "{} {} {} {}",
+                locale.t("workspace"),
+                workspace_current + 1,
+                "/",
+                workspace_count.max(1)
+            ),
+        )
+        .state(if panels.is_open(Panel::TaskView) {
+            "expanded"
+        } else {
+            "collapsed"
+        }),
+    );
+
+    let mut root = ShellA11yNode::new("application", "Crabby Shell").child(bar);
+    if let Some(top) = panels.top() {
+        let label = match top {
+            Panel::Start => locale.t("start"),
+            Panel::Search => locale.t("search"),
+            Panel::QuickSettings => locale.t("quick_settings"),
+            Panel::Notifications => locale.t("notifications"),
+            Panel::Calendar => locale.t("calendar"),
+            Panel::Widgets => locale.t("widgets"),
+            Panel::TaskView => locale.t("task_view"),
+            Panel::ApprovalInbox => locale.t("approvals"),
+            Panel::AltTab => "Alt-Tab",
+            Panel::ContextMenu => "Menu",
+            Panel::ConfirmDialog => "Confirm",
+        };
+        root = root.child(
+            ShellA11yNode::new(if top.is_modal() { "alertdialog" } else { "dialog" }, label)
+                .state("open"),
+        );
+    }
+    root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flyouts_are_exclusive_and_toggle() {
+        let mut p = PanelState::new();
+        assert!(p.open(Panel::Start));
+        assert!(p.open(Panel::QuickSettings));
+        assert!(!p.is_open(Panel::Start));
+        assert!(p.is_open(Panel::QuickSettings));
+        assert!(!p.toggle(Panel::QuickSettings));
+        assert_eq!(p.top(), None);
+        assert!(p.toggle(Panel::Calendar));
+        assert_eq!(p.focus_owner(), "calendar");
+    }
+
+    #[test]
+    fn transient_stacks_and_escape_unwinds_in_order() {
+        let mut p = PanelState::new();
+        p.open(Panel::Start);
+        p.open(Panel::ContextMenu);
+        assert_eq!(
+            p.escape(),
+            EscapeOutcome::Closed(Panel::ContextMenu, Some(Panel::Start))
+        );
+        assert_eq!(p.escape(), EscapeOutcome::Closed(Panel::Start, None));
+        assert_eq!(p.escape(), EscapeOutcome::NothingOpen);
+    }
+
+    #[test]
+    fn modal_blocks_and_escape_is_cancel_not_close() {
+        let mut p = PanelState::new();
+        p.open(Panel::Start);
+        p.open(Panel::ConfirmDialog);
+        assert!(!p.open(Panel::Notifications));
+        assert_eq!(p.escape(), EscapeOutcome::ModalCancel(Panel::ConfirmDialog));
+        assert!(p.is_open(Panel::ConfirmDialog));
+        assert!(p.outside_click().is_empty());
+        assert!(p.close(Panel::ConfirmDialog));
+        assert!(p.open(Panel::Notifications));
+    }
+
+    #[test]
+    fn outside_click_dismisses_flyout() {
+        let mut p = PanelState::new();
+        p.open(Panel::Widgets);
+        assert_eq!(p.outside_click(), vec![Panel::Widgets]);
+        assert_eq!(p.top(), None);
+    }
+
+    #[test]
+    fn panel_ids_round_trip() {
+        for panel in [
+            Panel::Start,
+            Panel::Search,
+            Panel::QuickSettings,
+            Panel::Notifications,
+            Panel::Calendar,
+            Panel::Widgets,
+            Panel::TaskView,
+            Panel::AltTab,
+            Panel::ContextMenu,
+            Panel::ConfirmDialog,
+            Panel::ApprovalInbox,
+        ] {
+            assert_eq!(Panel::from_id(panel.id()), Some(panel));
+        }
+        assert_eq!(Panel::from_id("nope"), None);
+    }
+
+    fn item(id: &str) -> TaskbarItem {
+        TaskbarItem::new(id, id)
+    }
+
+    #[test]
+    fn taskbar_merge_folds_pinned_and_running() {
+        let mut pin = item("files");
+        pin.pinned = true;
+        let mut run = item("files");
+        run.running = true;
+        run.focused = true;
+        run.badge = 3;
+        let merged = merge_taskbar(&[pin, item("mail")], &[run, item("term")]);
+        assert_eq!(merged.len(), 3);
+        assert!(merged[0].pinned && merged[0].running && merged[0].focused);
+        assert_eq!(merged[0].badge, 3);
+        assert_eq!(merged[2].id, "term");
+    }
+
+    #[test]
+    fn overflow_keeps_focused_and_urgent_visible() {
+        let mut items: Vec<TaskbarItem> = (0..6).map(|i| item(&format!("app{i}"))).collect();
+        items[5].focused = true;
+        items[4].urgent = true;
+        let (visible, overflow) = taskbar_overflow(&items, 3);
+        let ids: Vec<&str> = visible.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["app0", "app4", "app5"]);
+        assert_eq!(overflow.len(), 3);
+        let (v, o) = taskbar_overflow(&items, 0);
+        assert!(v.is_empty() && o.len() == 6);
+        let (v, o) = taskbar_overflow(&items[..2], 5);
+        assert_eq!(v.len(), 2);
+        assert!(o.is_empty());
+    }
+
+    #[test]
+    fn badge_labels() {
+        assert_eq!(badge_label(0), "");
+        assert_eq!(badge_label(7), "7");
+        assert_eq!(badge_label(99), "99");
+        assert_eq!(badge_label(100), "99+");
+    }
+
+    #[test]
+    fn focus_ring_row_and_grid() {
+        let mut r = FocusRing::new(3, 1);
+        assert_eq!(r.next(), Some(1));
+        assert_eq!(r.next(), Some(2));
+        assert_eq!(r.next(), Some(0));
+        assert_eq!(r.prev(), Some(2));
+        assert_eq!(r.home(), Some(0));
+        assert_eq!(r.end(), Some(2));
+        let mut g = FocusRing::new(10, 4);
+        assert_eq!(g.down(), Some(4));
+        assert_eq!(g.down(), Some(8));
+        assert_eq!(g.down(), Some(8)); // clamp, no wrap
+        assert_eq!(g.up(), Some(4));
+        assert_eq!(g.page_down(2), Some(9));
+        assert_eq!(g.page_up(2), Some(1));
+        let mut empty = FocusRing::new(0, 4);
+        assert_eq!(empty.next(), None);
+        assert_eq!(empty.down(), None);
+    }
+
+    #[test]
+    fn focus_ring_typeahead_wraps() {
+        let labels = ["Files", "Mail", "Media", "Terminal"];
+        let mut r = FocusRing::new(4, 1);
+        assert_eq!(r.typeahead(&labels, "m"), Some(1));
+        assert_eq!(r.typeahead(&labels, "m"), Some(2));
+        assert_eq!(r.typeahead(&labels, "m"), Some(1));
+        assert_eq!(r.typeahead(&labels, "z"), None);
+        assert_eq!(r.typeahead(&labels, ""), None);
+    }
+
+    #[test]
+    fn desktop_layout_place_collision_and_assign() {
+        let mut l = DesktopLayout::new();
+        assert_eq!(l.place("a.txt", 0, 0, 4, 3), Some((0, 0)));
+        // Same cell: next free in column-major order.
+        assert_eq!(l.place("b.txt", 0, 0, 4, 3), Some((0, 1)));
+        // Out of bounds clamps then searches.
+        assert_eq!(l.place("c.txt", 99, 99, 4, 3), Some((3, 2)));
+        assert_eq!(l.assign_missing(&["a.txt", "d.txt"], 4, 3), 1);
+        assert_eq!(l.positions["d.txt"], (0, 2));
+        assert_eq!(l.prune(&["a.txt", "d.txt"]), 2);
+        assert_eq!(l.positions.len(), 2);
+    }
+
+    #[test]
+    fn desktop_layout_full_grid_and_fit() {
+        let mut l = DesktopLayout::new();
+        assert_eq!(l.assign_missing(&["a", "b", "c"], 1, 2), 2);
+        assert_eq!(l.place("c", 0, 0, 1, 2), None);
+        let mut big = DesktopLayout::new();
+        big.place("x", 5, 5, 8, 8);
+        big.place("y", 0, 0, 8, 8);
+        assert_eq!(big.fit_to_grid(2, 2), 1);
+        assert!(big.positions.values().all(|(c, r)| *c < 2 && *r < 2));
+        assert_ne!(big.positions["x"], big.positions["y"]);
+    }
+
+    #[test]
+    fn desktop_layout_serialize_round_trip_with_escapes() {
+        let mut l = DesktopLayout::new();
+        l.place("weird\tname%.txt", 1, 2, 4, 4);
+        l.place("plain", 0, 0, 4, 4);
+        let back = DesktopLayout::deserialize(&l.serialize());
+        assert_eq!(back, l);
+        assert!(DesktopLayout::deserialize("garbage").positions.is_empty());
+        assert!(DesktopLayout::deserialize("").positions.is_empty());
+    }
+
+    fn req(id: &str, risk: ApprovalRisk, expires: i64) -> ApprovalRequest {
+        ApprovalRequest {
+            id: id.into(),
+            actor: "agent".into(),
+            action: "files.delete".into(),
+            summary: "Delete 3 files in Downloads".into(),
+            risk,
+            requested_at: 100,
+            expires_at: expires,
+        }
+    }
+
+    #[test]
+    fn approval_inbox_decide_and_audit() {
+        let mut inbox = ApprovalInbox::new();
+        inbox.enqueue(req("r1", ApprovalRisk::High, 500), 100).unwrap();
+        inbox.enqueue(req("r2", ApprovalRisk::Low, 200), 100).unwrap();
+        // Highest risk first regardless of expiry.
+        assert_eq!(inbox.pending_sorted()[0].id, "r1");
+        assert_eq!(
+            inbox.decide("r1", true, 150).unwrap(),
+            ApprovalDecision::Approved
+        );
+        assert_eq!(
+            inbox.decide("r2", false, 150).unwrap(),
+            ApprovalDecision::Denied
+        );
+        assert_eq!(inbox.audit().len(), 2);
+        assert!(inbox.decide("r1", true, 150).is_err());
+        assert_eq!(inbox.summary_line(), "No agent actions waiting for approval");
+    }
+
+    #[test]
+    fn approval_expiry_is_denial_never_approval() {
+        let mut inbox = ApprovalInbox::new();
+        inbox.enqueue(req("r1", ApprovalRisk::Critical, 200), 100).unwrap();
+        // Approving after expiry records Expired, not Approved.
+        assert_eq!(
+            inbox.decide("r1", true, 250).unwrap(),
+            ApprovalDecision::Expired
+        );
+        inbox.enqueue(req("r2", ApprovalRisk::Normal, 200), 100).unwrap();
+        assert_eq!(inbox.expire_due(200), vec!["r2".to_string()]);
+        assert_eq!(inbox.pending_count(), 0);
+    }
+
+    #[test]
+    fn approval_enqueue_validation() {
+        let mut inbox = ApprovalInbox::new();
+        let mut bad = req("r1", ApprovalRisk::Low, 500);
+        bad.summary = "  ".into();
+        assert!(inbox.enqueue(bad, 100).is_err());
+        assert!(inbox.enqueue(req("r1", ApprovalRisk::Low, 50), 100).is_err());
+        inbox.enqueue(req("r1", ApprovalRisk::Low, 500), 100).unwrap();
+        assert!(inbox.enqueue(req("r1", ApprovalRisk::Low, 500), 100).is_err());
+    }
+
+    #[test]
+    fn approval_serialize_round_trip() {
+        let mut inbox = ApprovalInbox::new();
+        inbox.enqueue(req("r\t1", ApprovalRisk::High, 500), 100).unwrap();
+        inbox.enqueue(req("r2", ApprovalRisk::Low, 500), 100).unwrap();
+        inbox.decide("r2", false, 120).unwrap();
+        let back = ApprovalInbox::deserialize(&inbox.serialize());
+        assert_eq!(back, inbox);
+        assert_eq!(ApprovalInbox::deserialize("junk"), ApprovalInbox::new());
+    }
+
+    #[test]
+    fn session_actions_confirm_rules_and_plans() {
+        assert!(SessionAction::ShutDown.requires_confirm());
+        assert!(SessionAction::Restart.destructive());
+        assert!(!SessionAction::Lock.requires_confirm());
+        assert!(!SessionAction::Sleep.destructive());
+        for action in SessionAction::ALL {
+            assert!(!action.plan().is_empty());
+            assert!(!action.id().is_empty());
+        }
+    }
+
+    #[test]
+    fn chrome_locales_cover_all_keys() {
+        for locale in ShellLocale::ALL {
+            for key in CHROME_KEYS {
+                let s = locale.t(key);
+                assert!(!s.is_empty() && s != "?", "{} missing {key}", locale.tag());
+            }
+        }
+        assert_eq!(ShellLocale::parse("fr_FR.UTF-8"), ShellLocale::Fr);
+        assert_eq!(ShellLocale::parse("es-419"), ShellLocale::Es);
+        assert_eq!(ShellLocale::parse("ar_EG"), ShellLocale::Ar);
+        assert_eq!(ShellLocale::parse("xx_YY"), ShellLocale::En);
+        assert!(ShellLocale::Ar.is_rtl());
+        assert!(!ShellLocale::En.is_rtl());
+        assert_eq!(ShellLocale::Fr.t("start"), "Démarrer");
+    }
+
+    #[test]
+    fn a11y_tree_labels_states_and_localization() {
+        let mut panels = PanelState::new();
+        panels.open(Panel::Start);
+        let mut files = item("files");
+        files.label = "Files".into();
+        files.pinned = true;
+        files.running = true;
+        files.focused = true;
+        files.badge = 2;
+        let tree = shell_a11y_tree(ShellLocale::Fr, &panels, &[files], 3, 1, 1, 4);
+        let lines = tree.lines();
+        assert!(lines.iter().any(|l| l.contains("Démarrer") && l.contains("expanded")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Files") && l.contains("focused") && l.contains("2 non lues")));
+        assert!(lines.iter().any(|l| l.contains("Approbations")));
+        assert!(lines.iter().any(|l| l.contains("Espace de travail 2 / 4")));
+        assert!(lines.iter().any(|l| l.starts_with("  dialog:")));
+    }
+}

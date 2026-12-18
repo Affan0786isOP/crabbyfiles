@@ -19,6 +19,7 @@ pub mod agent;
 pub mod media;
 pub mod model;
 pub mod persist;
+pub mod scheduler;
 pub use crabby_suite_ui::png;
 pub mod suite_data;
 pub mod system;
@@ -33,6 +34,7 @@ pub use model::{
     Board, Placement, RefreshState, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize,
     BOARD_COLUMNS, MAX_WIDGETS,
 };
+pub use scheduler::{Freshness, RefreshScheduler};
 pub use persist::{
     default_store_path, default_store_path_from, deserialize_board, load_board,
     load_board_or_recover, save_board, serialize_board, BoardLoad, MAX_STORE_BYTES,

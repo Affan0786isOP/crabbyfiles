@@ -747,3 +747,51 @@ app, the testing still owed before the app can be called done.
       a11y labels; mirrored RTL (ar) chrome layout proof
 - [ ] Agent download SSRF guard adversarial pass (redirects to
       private hosts, DNS rebinding) beyond unit refusal tests
+
+## Leap 2 shell core (chief/leap2-shell-core, 2026-12-17)
+- [ ] Run new unit tests at end gate (written, not run during
+      bundle): crabby-shell core (panel/taskbar/desktop-layout/
+      approval-inbox/i18n/a11y), crabby-wm persist, launcher
+      start, search overlay, quicksettings backend,
+      notifications banner, login/lock persist, widgets
+      scheduler; then full workspace gate + clippy + fmt once
+- [ ] Approvals panel Light/Dark/Glass screenshot trio
+      (CRABBY_SHELL_VIEW=approvals render seed) + gallery index
+      fold-in by integrator; approve/deny click-through on a
+      real shell run; expiry-while-open behaviour
+- [ ] Quick Settings backend on real hardware: nmcli/
+      bluetoothctl/rfkill/wpctl/powerprofilesctl present and
+      absent paths, writable vs read-only sysfs backlight,
+      failure leaves model unchanged (VM may lack all of these)
+- [ ] WM session restore against a real EWMH sync (restored
+      model windows re-match or drop); shell save/load_session
+      wired into shell startup/shutdown by integrator if wanted
+- [ ] Desktop layout persistence wired into desktop icon
+      draw/drag (model + file format landed; GUI still
+      column-major by index); taskbar overflow + FocusRing
+      wired into taskbar draw/keyboard; PanelState as the
+      single flyout source in main (currently mirrored)
+- [ ] Search hotkey OS registration (RegisterHotKey/X11 grab/
+      Wayland portal) + conflict UX; Start pin groups and
+      Recommended rendered in launcher/shell Start; banner
+      queue driving real shell toasts; greeter/lock prefs
+      loaded by their GUIs; widget scheduler driving board
+      refresh + freshness labels on cards
+- [ ] Shell chrome locales (fr/es/de/ar) screenshot QA incl.
+      RTL mirroring; a11y tree bridge pass (Orca/UIA/VoiceOver)
+
+## Settings core LEAP 3 (2026-12-17, chief/leap3-settings-core)
+- [ ] End gate at integration: fmt, crabby-shell + crabby-agent
+      tests (catalog 414 unchanged), workspace check once
+- [ ] Light/Dark/Glass screenshot trio: Settings search with core
+      page hits (bundle + backend status), dispatched ext row
+      confirmation copy, es bundle labels; gallery recount once
+- [ ] Real hardware: dispatched ext writes (bluetooth, night
+      light, reduce motion, storage sense) apply via core
+      backends on Linux/Windows/macOS; sibling page launches
+      (devmgr/services/security/firewall/recovery) from search
+- [ ] Agent ext set/reset against a real profile (stored
+      override + dispatched) with host confirmation; undo token
+      round-trip for ext ids in shell_apps
+- [ ] Screen-reader/keyboard pass over search page hits;
+      per-page title i18n beyond bundle/chrome labels

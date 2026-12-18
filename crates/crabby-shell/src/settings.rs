@@ -3435,10 +3435,30 @@ fn toggle_label(id: &str) -> &'static str {
 /// exposure must gate these behind a granted permission, explicit
 /// per-action human confirmation, and an audit entry.
 pub fn is_sensitive(id: &str) -> bool {
-    matches!(
+    if matches!(
         id,
         "accounts.auto_login" | "privacy.location" | "privacy.microphone" | "privacy.camera"
-    )
+    ) {
+        return true;
+    }
+    // Extension rows are classified by id shape, like secrets:
+    // a sensor/auto-login/agent-access row is sensitive wherever
+    // it lives, not only under its core spelling.
+    let id = id.to_ascii_lowercase();
+    id.starts_with("ext.")
+        && [
+            "auto_login",
+            "autologin",
+            "location",
+            "microphone",
+            "camera",
+            "agent_access",
+            "agent.enabled",
+            "remote_desktop",
+            "hotspot",
+        ]
+        .iter()
+        .any(|needle| id.contains(needle))
 }
 
 /// Ids whose *value* is a secret and must never be returned to an
@@ -4995,8 +5015,30 @@ impl AgentApi {
                 options
             },
             writable,
-            requires_confirmation: id_requires_confirmation(&row.id),
+            // Every extension write confirms first (GUI rule);
+            // the agent facade must not be a softer path.
+            requires_confirmation: id_requires_confirmation(&row.id)
+                || crate::settings_registry::is_ext_id(&row.id),
         }
+    }
+
+    /// Extension-row descriptor (`ext.<module>.<native>`), or
+    /// `None` when no registered page renders that id. Reads go
+    /// through the registry so dispatched rows show the live
+    /// core value and stored rows show their override.
+    fn ext_descriptor(&self, id: &str) -> Option<SettingDescriptor> {
+        let cat = crate::settings_registry::category_for_ext_id(id)?;
+        let row = crate::settings_registry::category_rows(cat)
+            .into_iter()
+            .find(|r| r.id == id)?;
+        Some(self.descriptor(cat, &row))
+    }
+
+    fn ext_row(&self, id: &str) -> Option<Row> {
+        let cat = crate::settings_registry::category_for_ext_id(id)?;
+        crate::settings_registry::category_rows(cat)
+            .into_iter()
+            .find(|r| r.id == id)
     }
 
     /// All settings, or one category's when named.
@@ -5020,9 +5062,13 @@ impl AgentApi {
     }
 
     pub fn get(&self, id: &str) -> Result<SettingDescriptor, String> {
-        self.list(None)?
-            .into_iter()
-            .find(|d| d.id == id)
+        if let Some(d) = self.list(None)?.into_iter().find(|d| d.id == id) {
+            return Ok(d);
+        }
+        // Extension rows are reachable by id (search returns
+        // them); list() stays core-only so its size/shape is
+        // stable for existing consumers.
+        self.ext_descriptor(id)
             .ok_or_else(|| format!("no such setting: {id}"))
     }
 
@@ -5100,7 +5146,8 @@ impl AgentApi {
             }
             Some(id) => {
                 let desc = self.get(id)?;
-                if !category_setting_ids(Category::ALL[0]).contains(&id)
+                if !crate::settings_registry::is_ext_id(id)
+                    && !category_setting_ids(Category::ALL[0]).contains(&id)
                     && !Category::ALL
                         .iter()
                         .any(|c| category_setting_ids(*c).contains(&id))
@@ -5168,6 +5215,9 @@ impl AgentApi {
                 "confirmation required: {} (host must confirm this exact change)",
                 self.plan_set(id, value)?
             ));
+        }
+        if crate::settings_registry::is_ext_id(id) {
+            return self.set_ext(id, &desc, value, confirmed);
         }
         match desc.kind {
             "toggle" => {
@@ -5356,6 +5406,105 @@ impl AgentApi {
         }
     }
 
+    /// Set an extension row from a text value. Confirmation was
+    /// already enforced by the caller (every ext write requires
+    /// it; sensitive ext rows require it unconditionally).
+    /// Dispatched rows write through the core backend; the rest
+    /// persist as stored overrides — the status says which.
+    /// Button rows are never agent-pressable: a stored
+    /// "requested" with no executor would be a fake success.
+    fn set_ext(
+        &mut self,
+        id: &str,
+        desc: &SettingDescriptor,
+        value: &str,
+        _confirmed: bool,
+    ) -> Result<(Effect, String), String> {
+        let row = self
+            .ext_row(id)
+            .ok_or_else(|| format!("no such setting: {id}"))?;
+        let (action, choice_value) = match desc.kind {
+            "toggle" => {
+                let want = parse_bool(value)
+                    .ok_or_else(|| format!("expected on/off for {id}, got {value}"))?;
+                if (desc.value == "on") == want {
+                    return Ok((
+                        Effect::None,
+                        format!("{} already {}", desc.label, desc.value),
+                    ));
+                }
+                (Action::Toggle, None)
+            }
+            "choice" => {
+                let matched = desc
+                    .options
+                    .iter()
+                    .find(|o| o.eq_ignore_ascii_case(value.trim()))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "{value} is not an option for {id}: {}",
+                            desc.options.join(", ")
+                        )
+                    })?;
+                if matched == desc.value {
+                    return Ok((
+                        Effect::None,
+                        format!("{} already {}", desc.label, desc.value),
+                    ));
+                }
+                let index = desc
+                    .options
+                    .iter()
+                    .position(|o| o == &matched)
+                    .unwrap_or(0);
+                (Action::Choice(index), Some(matched))
+            }
+            "stepper" => {
+                let pct: i64 = value
+                    .trim()
+                    .trim_end_matches('%')
+                    .parse()
+                    .map_err(|_| format!("expected a percent for {id}, got {value}"))?;
+                let current: i64 = desc
+                    .value
+                    .trim()
+                    .trim_end_matches('%')
+                    .parse()
+                    .map_err(|_| format!("{id} is not a percent stepper"))?;
+                // Registry steppers move in 5% steps; translate
+                // the absolute target into steps (rounded).
+                let steps = ((pct.clamp(0, 100) - current) as f64 / 5.0).round() as i32;
+                if steps == 0 {
+                    return Ok((
+                        Effect::None,
+                        format!("{} already {}", desc.label, desc.value),
+                    ));
+                }
+                (Action::Step(steps), None)
+            }
+            _ => return Err(format!("{id} is not writable ({})", desc.kind)),
+        };
+        if !self.apply_system_writes
+            && crate::settings_registry::core_dispatch_target(id).is_some()
+        {
+            return Err(
+                "system writes disabled for agent: dispatched setting not changed".into(),
+            );
+        }
+        let status = crate::settings_registry::apply_write(
+            &row,
+            action,
+            choice_value.as_deref(),
+        )?;
+        // Keep the in-process core settings in sync for
+        // dispatched writes so later reads in this session agree.
+        if crate::settings_registry::core_dispatch_target(id).is_some() {
+            self.settings = Settings::load();
+        }
+        Ok((Effect::None, status))
+    }
+
     /// System write behind a confirmed dynamic choice; returns a
     /// status suffix saying honestly whether it landed.
     fn dynamic_backend(&self, id: &str, value: &str) -> String {
@@ -5411,6 +5560,25 @@ impl AgentApi {
                         "confirmation required: {} (host must confirm this exact change)",
                         self.plan_reset(Some(id))?
                     ));
+                }
+                if crate::settings_registry::is_ext_id(id) {
+                    // Dispatched rows reset the shared core
+                    // setting; stored rows clear their override.
+                    if let Some(core_id) =
+                        crate::settings_registry::core_dispatch_target(id)
+                    {
+                        if reset_setting(&mut self.settings, core_id) {
+                            return Ok(format!(
+                                "Reset {id} (shared {core_id}) to its default"
+                            ));
+                        }
+                        return Err(format!("{id} is not a resettable preference"));
+                    }
+                    return match crate::settings_registry::clear_override(id) {
+                        Ok(true) => Ok(format!("Reset {id} to its default")),
+                        Ok(false) => Ok(format!("{id} already at its default")),
+                        Err(e) => Err(e),
+                    };
                 }
                 if reset_setting(&mut self.settings, id) {
                     Ok(format!("Reset {id} to its default"))
@@ -6081,6 +6249,52 @@ mod tests {
         assert!(is_secret_id("account.api_key"));
         assert!(!is_secret_id("accounts.require_password_on_wake"));
         assert!(api.to_json().contains("\"sensitive\":true"));
+    }
+
+    #[test]
+    fn agent_ext_rows_get_plan_and_gates() {
+        // Extension rows are reachable by id through the same
+        // verbs; every ext write confirms, sensitive ext ids are
+        // classified by shape, and dispatched writes refuse when
+        // system writes are disabled (hermetic: nothing persists).
+        assert!(is_sensitive("ext.privacy_security.location.enabled"));
+        assert!(is_sensitive("ext.accounts.auto_login"));
+        assert!(is_sensitive("ext.network.hotspot.enabled"));
+        assert!(!is_sensitive("ext.gaming.game_mode"));
+        let mut api = AgentApi::new(
+            Settings::default(),
+            test_snapshot(),
+            AgentPermissions {
+                can_read: true,
+                can_write: true,
+                require_confirmation: true,
+            },
+        );
+        api.apply_system_writes = false;
+        api.settings.agent_access = true;
+        let d = api.get("ext.accessibility.vision.reduce_motion").unwrap();
+        assert_eq!(d.kind, "toggle");
+        assert!(d.writable && d.requires_confirmation);
+        assert!(api
+            .plan_set("ext.accessibility.vision.reduce_motion", "on")
+            .unwrap()
+            .contains("confirmation required"));
+        let want = if d.value == "on" { "off" } else { "on" };
+        assert!(api
+            .set("ext.accessibility.vision.reduce_motion", want, false)
+            .unwrap_err()
+            .contains("confirmation required"));
+        let err = api
+            .set("ext.accessibility.vision.reduce_motion", want, true)
+            .unwrap_err();
+        assert!(err.contains("system writes disabled"), "{err}");
+        // Unknown ext ids stay explicit errors; list stays core.
+        assert!(api.get("ext.gaming.no_such_row").is_err());
+        assert!(api
+            .list(None)
+            .unwrap()
+            .iter()
+            .all(|d| !d.id.starts_with("ext.")));
     }
 
     #[test]
