@@ -10,6 +10,12 @@
 //! shipping a guest-side agent remain owed, and nothing here
 //! spawns QEMU or a guest binary.
 //!
+//! File transfer (opt-in, see [`ServeFileOptions`]) receives
+//! guest files into a configured inbox and offers host files
+//! one at a time; storage/digest failures abort that transfer
+//! with a reason, never the session, and nothing is stored
+//! under an offered name until size and SHA-256 verify.
+//!
 //! Safety rules, enforced before any allocation is trusted:
 //! the 4-byte length header is checked against
 //! [`MAX_FRAME_BYTES`] before the payload buffer exists, every
@@ -21,19 +27,26 @@
 //! EOF exactly at a frame boundary after the hello is a clean
 //! disconnect; EOF mid-frame or before the hello is an error.
 
+use crate::file_transfer::{FileReceiver, FileSender};
 use crate::guest_agent::{
-    decode_frame, encode_message, AgentMessage, AgentSession, SessionState, MAX_FRAME_BYTES,
+    decode_frame, encode_message, AgentMessage, AgentSession, FileTransferPolicy, SessionState,
+    MAX_FRAME_BYTES,
 };
 use crate::vm::ClipboardPolicy;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 
 /// Default per-session inbound message cap. At the 1 MiB
 /// frame cap this still bounds total inbound bytes; callers
-/// running a real channel pass their own limit.
+/// running a real channel pass their own limit. File chunks
+/// count toward it, so a caller receiving large files raises
+/// it (a 512 MiB file at 256 KiB chunks is 2048 frames).
 pub const DEFAULT_MAX_MESSAGES: usize = 100_000;
 
 /// What one served session did, for the caller's report.
-/// Counts only — message contents are never retained.
+/// Counts and base names only — message contents are never
+/// retained.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransportReport {
     pub messages: usize,
@@ -43,6 +56,33 @@ pub struct TransportReport {
     /// cleanly at a frame boundary after the hello.
     pub clean_close: bool,
     pub final_state: SessionState,
+    /// Guest -> host files verified and stored in the inbox.
+    pub files_received: Vec<String>,
+    /// Host -> guest files the guest confirmed stored.
+    pub files_sent: Vec<String>,
+    /// Transfers aborted by either side (policy, storage,
+    /// digest, or guest refusal), counted once each.
+    pub files_aborted: usize,
+}
+
+/// File-transfer configuration for [`serve_session_with_files`].
+/// Both directions opt-in: no `inbox` = guest offers aborted
+/// with a reason; empty `send_files` = nothing offered.
+#[derive(Clone, Debug)]
+pub struct ServeFileOptions {
+    pub policy: FileTransferPolicy,
+    pub inbox: Option<PathBuf>,
+    pub send_files: Vec<PathBuf>,
+}
+
+impl Default for ServeFileOptions {
+    fn default() -> Self {
+        Self {
+            policy: FileTransferPolicy::disabled(),
+            inbox: None,
+            send_files: Vec::new(),
+        }
+    }
 }
 
 fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool, String> {
@@ -79,7 +119,8 @@ fn send<W: Write>(writer: &mut W, msg: &AgentMessage) -> Result<(), String> {
 /// stream. `on_message` is called with each accepted message
 /// (for logging/reporting); it cannot influence validation.
 /// Returns the report on clean close, or the refusal reason
-/// after sending one best-effort `Error` frame.
+/// after sending one best-effort `Error` frame. File transfer
+/// is disabled; see [`serve_session_with_files`].
 pub fn serve_session<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -87,26 +128,70 @@ pub fn serve_session<R: Read, W: Write>(
     max_messages: usize,
     on_message: &mut dyn FnMut(&AgentMessage),
 ) -> Result<TransportReport, String> {
+    serve_session_with_files(
+        reader,
+        writer,
+        policy,
+        &ServeFileOptions::default(),
+        max_messages,
+        on_message,
+    )
+}
+
+/// [`serve_session`] plus file transfer: guest offers are
+/// received into `files.inbox` (accepted only when the inbox
+/// is configured and the receiver can begin; otherwise
+/// aborted with a reason the guest can log), and each path in
+/// `files.send_files` is offered host -> guest one at a time
+/// after the hello, streaming on the guest's accept and
+/// counting as sent only on its `FileStored`. A guest abort
+/// of a sent file is recorded and the next file is offered;
+/// it does not kill the session. Receiver storage/digest
+/// failures abort that transfer, not the session; protocol
+/// violations still end it.
+pub fn serve_session_with_files<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    policy: &ClipboardPolicy,
+    files: &ServeFileOptions,
+    max_messages: usize,
+    on_message: &mut dyn FnMut(&AgentMessage),
+) -> Result<TransportReport, String> {
+    // Open (and hash) send files before the session starts so
+    // a bad path fails fast, not mid-handshake.
+    let mut senders = Vec::new();
+    for path in &files.send_files {
+        senders.push(FileSender::open(path, files.policy.max_file_bytes)?);
+    }
     let mut session = AgentSession::new();
-    let mut messages = 0usize;
-    let mut peak_windows = 0usize;
+    let mut state = ServeState {
+        messages: 0,
+        peak_windows: 0,
+        files_received: Vec::new(),
+        files_sent: Vec::new(),
+        files_aborted: 0,
+    };
     let result = serve_loop(
         reader,
         writer,
         policy,
+        files,
+        senders,
         max_messages,
         on_message,
         &mut session,
-        &mut messages,
-        &mut peak_windows,
+        &mut state,
     );
     match result {
         Ok(clean_close) => Ok(TransportReport {
-            messages,
+            messages: state.messages,
             negotiated_caps: session.negotiated_caps(),
-            peak_windows,
+            peak_windows: state.peak_windows,
             clean_close,
             final_state: session.state(),
+            files_received: state.files_received,
+            files_sent: state.files_sent,
+            files_aborted: state.files_aborted,
         }),
         Err(reason) => {
             // One best-effort error frame; the guest may
@@ -124,19 +209,38 @@ pub fn serve_session<R: Read, W: Write>(
     }
 }
 
+#[derive(Default)]
+struct ServeState {
+    messages: usize,
+    peak_windows: usize,
+    files_received: Vec<String>,
+    files_sent: Vec<String>,
+    files_aborted: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_loop<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
     policy: &ClipboardPolicy,
+    files: &ServeFileOptions,
+    mut senders: Vec<FileSender>,
     max_messages: usize,
     on_message: &mut dyn FnMut(&AgentMessage),
     session: &mut AgentSession,
-    messages: &mut usize,
-    peak_windows: &mut usize,
+    state: &mut ServeState,
 ) -> Result<bool, String> {
+    let mut receivers: BTreeMap<u32, FileReceiver> = BTreeMap::new();
+    // Host -> guest send queue: one active transfer at a time,
+    // offered after the hello-ack. Ids start high so they do
+    // not collide with a guest that counts from 1 (collision
+    // is still validated, never assumed away).
+    let mut next_send_id: u32 = 0x8000_0000;
+    let mut active_send: Option<(u32, FileSender)> = None;
+    let mut send_queue: std::collections::VecDeque<FileSender> = senders.drain(..).collect();
+
     loop {
-        if *messages >= max_messages {
+        if state.messages >= max_messages {
             return Err(format!(
                 "session message cap of {max_messages} reached; closing"
             ));
@@ -168,13 +272,156 @@ fn serve_loop<R: Read, W: Write>(
         }
         let (msg, consumed) = decode_frame(&frame)?;
         debug_assert_eq!(consumed, frame.len());
-        let ack = session.accept(&msg, policy)?;
-        *messages += 1;
-        *peak_windows = (*peak_windows).max(session.open_windows());
+        let ack = session.accept(&msg, policy, &files.policy)?;
+        state.messages += 1;
+        state.peak_windows = state.peak_windows.max(session.open_windows());
         on_message(&msg);
         if let Some(ack) = ack {
             send(writer, &ack)?;
         }
+
+        match &msg {
+            AgentMessage::FileOffer {
+                transfer_id,
+                name,
+                size,
+                sha256,
+                ..
+            } => {
+                let reply = match &files.inbox {
+                    Some(inbox) => match FileReceiver::begin(
+                        inbox,
+                        *transfer_id,
+                        name,
+                        *size,
+                        *sha256,
+                        files.policy.max_file_bytes,
+                    ) {
+                        Ok(receiver) => {
+                            session.accept_file_transfer(*transfer_id)?;
+                            receivers.insert(*transfer_id, receiver);
+                            AgentMessage::FileAccept {
+                                transfer_id: *transfer_id,
+                            }
+                        }
+                        Err(reason) => {
+                            session.abort_file_transfer(*transfer_id);
+                            state.files_aborted += 1;
+                            AgentMessage::FileAbort {
+                                transfer_id: *transfer_id,
+                                reason: reason.chars().take(200).collect(),
+                            }
+                        }
+                    },
+                    None => {
+                        session.abort_file_transfer(*transfer_id);
+                        state.files_aborted += 1;
+                        AgentMessage::FileAbort {
+                            transfer_id: *transfer_id,
+                            reason: "no file inbox configured".into(),
+                        }
+                    }
+                };
+                send(writer, &reply)?;
+            }
+            AgentMessage::FileChunk {
+                transfer_id,
+                offset,
+                data,
+            } => {
+                if let Some(receiver) = receivers.get_mut(transfer_id) {
+                    if let Err(reason) = receiver.write_chunk(*offset, data) {
+                        if let Some(receiver) = receivers.remove(transfer_id) {
+                            receiver.abort();
+                        }
+                        session.abort_file_transfer(*transfer_id);
+                        state.files_aborted += 1;
+                        send(
+                            writer,
+                            &AgentMessage::FileAbort {
+                                transfer_id: *transfer_id,
+                                reason: reason.chars().take(200).collect(),
+                            },
+                        )?;
+                    }
+                }
+            }
+            AgentMessage::FileComplete { transfer_id } => {
+                if let Some(receiver) = receivers.remove(transfer_id) {
+                    let name = receiver.name().to_string();
+                    let reply = match receiver.finish() {
+                        Ok(_) => {
+                            state.files_received.push(name);
+                            AgentMessage::FileStored {
+                                transfer_id: *transfer_id,
+                            }
+                        }
+                        Err(reason) => {
+                            state.files_aborted += 1;
+                            AgentMessage::FileAbort {
+                                transfer_id: *transfer_id,
+                                reason: reason.chars().take(200).collect(),
+                            }
+                        }
+                    };
+                    send(writer, &reply)?;
+                }
+            }
+            AgentMessage::FileAccept { transfer_id } => {
+                if let Some((active_id, sender)) = &mut active_send {
+                    if *active_id == *transfer_id {
+                        while let Some(chunk) = sender.next_chunk(*transfer_id) {
+                            let chunk = chunk?;
+                            if let AgentMessage::FileChunk { data, .. } = &chunk {
+                                session.note_file_chunk_sent(*transfer_id, data.len() as u64)?;
+                            }
+                            send(writer, &chunk)?;
+                        }
+                        session.note_file_complete_sent(*transfer_id)?;
+                        send(
+                            writer,
+                            &AgentMessage::FileComplete {
+                                transfer_id: *transfer_id,
+                            },
+                        )?;
+                    }
+                }
+            }
+            AgentMessage::FileStored { transfer_id } => {
+                if let Some((active_id, sender)) = &active_send {
+                    if *active_id == *transfer_id {
+                        state.files_sent.push(sender.name().to_string());
+                        active_send = None;
+                    }
+                }
+            }
+            AgentMessage::FileAbort { transfer_id, .. } => {
+                if let Some(receiver) = receivers.remove(transfer_id) {
+                    receiver.abort();
+                }
+                if let Some((active_id, _)) = &active_send {
+                    if *active_id == *transfer_id {
+                        active_send = None;
+                    }
+                }
+                state.files_aborted += 1;
+            }
+            _ => {}
+        }
+
+        // Offer the next queued host -> guest file once the
+        // session is ready and no send is active.
+        if session.state() == SessionState::Ready && active_send.is_none() {
+            if let Some(sender) = send_queue.pop_front() {
+                let id = next_send_id;
+                next_send_id = next_send_id.wrapping_add(1);
+                session.note_file_offer_sent(id, sender.size(), &files.policy)?;
+                let offer = sender.offer(id, false);
+                send(writer, &offer)?;
+                active_send = Some((id, sender));
+            }
+        }
+
         if session.state() == SessionState::Closed {
             return Ok(true);
         }

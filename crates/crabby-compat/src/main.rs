@@ -2918,7 +2918,7 @@ fn main() -> ExitCode {
             ));
             let mut session = AgentSession::new();
             for (i, msg) in messages.iter().enumerate() {
-                match session.accept(msg, &policy) {
+                match session.accept(msg, &policy, &crabby_compat::guest_agent::FileTransferPolicy::permissive()) {
                     Ok(ack) => {
                         println!("{i}: {}", msg.describe());
                         if let Some(ack) = ack {

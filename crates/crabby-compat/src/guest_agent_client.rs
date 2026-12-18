@@ -22,10 +22,10 @@
 //! servers, not a live virtio-serial/vdagent channel.
 
 use crate::guest_agent::{
-    caps, decode_frame, encode_message, AgentMessage, MAX_FRAME_BYTES, MAX_WINDOWS,
-    PROTOCOL_VERSION,
+    caps, decode_frame, encode_message, AgentMessage, MAX_CONCURRENT_TRANSFERS, MAX_FILE_BYTES,
+    MAX_FRAME_BYTES, MAX_WINDOWS, PROTOCOL_VERSION,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
@@ -48,9 +48,20 @@ pub const MAX_RECEIVED_MESSAGES: usize = 1024;
 /// truncated.
 pub const MAX_INBOUND_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
+/// One in-flight file transfer as the guest session tracks it
+/// (`moved` = bytes sent outbound / received inbound).
+#[derive(Debug)]
+struct ClientTransfer {
+    size: u64,
+    moved: u64,
+    accepted: bool,
+    completed: bool,
+}
+
 /// Guest-side session state: what was offered, what the host
 /// granted, and the lifecycle the guest must keep consistent
-/// (open windows, heartbeat sequence) before anything is sent.
+/// (open windows, heartbeat sequence, file transfers) before
+/// anything is sent.
 #[derive(Debug)]
 pub struct ClientSession {
     offered_caps: u32,
@@ -60,6 +71,10 @@ pub struct ClientSession {
     focused: Option<u32>,
     last_heartbeat: Option<u64>,
     closed: bool,
+    /// Guest -> host transfers the guest offered.
+    outbound_transfers: BTreeMap<u32, ClientTransfer>,
+    /// Host -> guest transfers the host offered.
+    inbound_transfers: BTreeMap<u32, ClientTransfer>,
 }
 
 impl ClientSession {
@@ -74,7 +89,14 @@ impl ClientSession {
             focused: None,
             last_heartbeat: None,
             closed: false,
+            outbound_transfers: BTreeMap::new(),
+            inbound_transfers: BTreeMap::new(),
         }
+    }
+
+    /// Transfers currently in flight, both directions.
+    pub fn active_transfers(&self) -> usize {
+        self.outbound_transfers.len() + self.inbound_transfers.len()
     }
 
     pub fn offered_caps(&self) -> u32 {
@@ -268,6 +290,127 @@ impl ClientSession {
                 self.last_heartbeat = Some(*seq);
                 Ok(())
             }
+            AgentMessage::FileOffer {
+                transfer_id,
+                guest_to_host,
+                size,
+                ..
+            } => {
+                self.require_cap(caps::FILE_TRANSFER, "file-offer")?;
+                if !guest_to_host {
+                    return Err("host->guest file offer is host-originated, refused outbound".into());
+                }
+                if self.outbound_transfers.contains_key(transfer_id)
+                    || self.inbound_transfers.contains_key(transfer_id)
+                {
+                    return Err(format!("file transfer id {transfer_id} already in use"));
+                }
+                if self.active_transfers() >= MAX_CONCURRENT_TRANSFERS {
+                    return Err(format!(
+                        "over the {MAX_CONCURRENT_TRANSFERS} concurrent-transfer cap"
+                    ));
+                }
+                encode_message(msg)?;
+                self.outbound_transfers.insert(
+                    *transfer_id,
+                    ClientTransfer {
+                        size: *size,
+                        moved: 0,
+                        accepted: false,
+                        completed: false,
+                    },
+                );
+                Ok(())
+            }
+            AgentMessage::FileAccept { transfer_id } => {
+                // Guest accepting a host -> guest offer.
+                self.require_cap(caps::FILE_TRANSFER, "file-accept")?;
+                match self.inbound_transfers.get_mut(transfer_id) {
+                    Some(state) if !state.accepted => {
+                        state.accepted = true;
+                        Ok(())
+                    }
+                    Some(_) => Err(format!("file transfer {transfer_id} accepted twice")),
+                    None => Err(format!("file-accept for unknown transfer {transfer_id}")),
+                }
+            }
+            AgentMessage::FileChunk {
+                transfer_id,
+                offset,
+                data,
+            } => {
+                self.require_cap(caps::FILE_TRANSFER, "file-chunk")?;
+                match self.outbound_transfers.get_mut(transfer_id) {
+                    Some(state) => {
+                        if !state.accepted {
+                            return Err(format!(
+                                "file chunk for transfer {transfer_id} before host accept"
+                            ));
+                        }
+                        if *offset != state.moved {
+                            return Err(format!(
+                                "file chunk offset {offset} does not continue transfer \
+                                 {transfer_id} at {}",
+                                state.moved
+                            ));
+                        }
+                        state.moved = state
+                            .moved
+                            .checked_add(data.len() as u64)
+                            .filter(|end| *end <= state.size)
+                            .ok_or_else(|| {
+                                format!(
+                                    "file chunk ends past transfer {transfer_id} size {}",
+                                    state.size
+                                )
+                            })?;
+                        encode_message(msg)?;
+                        Ok(())
+                    }
+                    None => Err(format!("file chunk for unknown transfer {transfer_id}")),
+                }
+            }
+            AgentMessage::FileComplete { transfer_id } => {
+                self.require_cap(caps::FILE_TRANSFER, "file-complete")?;
+                match self.outbound_transfers.get_mut(transfer_id) {
+                    Some(state) if state.accepted && state.moved == state.size => {
+                        state.completed = true;
+                        Ok(())
+                    }
+                    Some(state) => Err(format!(
+                        "file complete for transfer {transfer_id} with {} of {} bytes sent",
+                        state.moved, state.size
+                    )),
+                    None => Err(format!(
+                        "file complete for unknown transfer {transfer_id}"
+                    )),
+                }
+            }
+            AgentMessage::FileAbort { transfer_id, .. } => {
+                self.require_cap(caps::FILE_TRANSFER, "file-abort")?;
+                encode_message(msg)?;
+                if self.outbound_transfers.remove(transfer_id).is_none()
+                    && self.inbound_transfers.remove(transfer_id).is_none()
+                {
+                    return Err(format!("file abort for unknown transfer {transfer_id}"));
+                }
+                Ok(())
+            }
+            AgentMessage::FileStored { transfer_id } => {
+                // Guest confirming a host -> guest file stored;
+                // only after the host's complete arrived.
+                self.require_cap(caps::FILE_TRANSFER, "file-stored")?;
+                match self.inbound_transfers.get(transfer_id) {
+                    Some(state) if state.completed => {
+                        self.inbound_transfers.remove(transfer_id);
+                        Ok(())
+                    }
+                    Some(_) => Err(format!(
+                        "file stored for transfer {transfer_id} before complete"
+                    )),
+                    None => Err(format!("file stored for unknown transfer {transfer_id}")),
+                }
+            }
             AgentMessage::Shutdown { .. } => {
                 if self.negotiated_caps.is_none() {
                     return Err("shutdown before the hello handshake completed".into());
@@ -317,8 +460,132 @@ impl ClientSession {
                 }
                 Ok(())
             }
+            AgentMessage::FileOffer {
+                transfer_id,
+                guest_to_host,
+                size,
+                ..
+            } => {
+                self.require_cap(caps::FILE_TRANSFER, "file-offer")?;
+                if *guest_to_host {
+                    return Err(
+                        "guest->host file offer is guest-originated, refused inbound".into(),
+                    );
+                }
+                if *size > MAX_FILE_BYTES {
+                    return Err(format!(
+                        "file offer size {size} over the {MAX_FILE_BYTES}-byte protocol cap"
+                    ));
+                }
+                if self.outbound_transfers.contains_key(transfer_id)
+                    || self.inbound_transfers.contains_key(transfer_id)
+                {
+                    return Err(format!("file transfer id {transfer_id} already in use"));
+                }
+                if self.active_transfers() >= MAX_CONCURRENT_TRANSFERS {
+                    return Err(format!(
+                        "over the {MAX_CONCURRENT_TRANSFERS} concurrent-transfer cap"
+                    ));
+                }
+                self.inbound_transfers.insert(
+                    *transfer_id,
+                    ClientTransfer {
+                        size: *size,
+                        moved: 0,
+                        accepted: false,
+                        completed: false,
+                    },
+                );
+                Ok(())
+            }
+            AgentMessage::FileAccept { transfer_id } => {
+                self.require_cap(caps::FILE_TRANSFER, "file-accept")?;
+                match self.outbound_transfers.get_mut(transfer_id) {
+                    Some(state) if !state.accepted => {
+                        state.accepted = true;
+                        Ok(())
+                    }
+                    Some(_) => Err(format!("file transfer {transfer_id} accepted twice")),
+                    None => Err(format!("file-accept for unknown transfer {transfer_id}")),
+                }
+            }
+            AgentMessage::FileChunk {
+                transfer_id,
+                offset,
+                data,
+            } => {
+                self.require_cap(caps::FILE_TRANSFER, "file-chunk")?;
+                match self.inbound_transfers.get_mut(transfer_id) {
+                    Some(state) => {
+                        if !state.accepted {
+                            return Err(format!(
+                                "file chunk for transfer {transfer_id} before guest accept"
+                            ));
+                        }
+                        if *offset != state.moved {
+                            return Err(format!(
+                                "file chunk offset {offset} does not continue transfer \
+                                 {transfer_id} at {}",
+                                state.moved
+                            ));
+                        }
+                        state.moved = state
+                            .moved
+                            .checked_add(data.len() as u64)
+                            .filter(|end| *end <= state.size)
+                            .ok_or_else(|| {
+                                format!(
+                                    "file chunk ends past transfer {transfer_id} size {}",
+                                    state.size
+                                )
+                            })?;
+                        Ok(())
+                    }
+                    None => Err(format!("file chunk for unknown transfer {transfer_id}")),
+                }
+            }
+            AgentMessage::FileComplete { transfer_id } => {
+                self.require_cap(caps::FILE_TRANSFER, "file-complete")?;
+                match self.inbound_transfers.get_mut(transfer_id) {
+                    Some(state) if state.accepted && state.moved == state.size => {
+                        state.completed = true;
+                        Ok(())
+                    }
+                    Some(state) => Err(format!(
+                        "file complete for transfer {transfer_id} with {} of {} bytes received",
+                        state.moved, state.size
+                    )),
+                    None => Err(format!(
+                        "file complete for unknown transfer {transfer_id}"
+                    )),
+                }
+            }
+            AgentMessage::FileAbort { transfer_id, .. } => {
+                self.require_cap(caps::FILE_TRANSFER, "file-abort")?;
+                if self.outbound_transfers.remove(transfer_id).is_none()
+                    && self.inbound_transfers.remove(transfer_id).is_none()
+                {
+                    return Err(format!("file abort for unknown transfer {transfer_id}"));
+                }
+                Ok(())
+            }
+            AgentMessage::FileStored { transfer_id } => {
+                self.require_cap(caps::FILE_TRANSFER, "file-stored")?;
+                match self.outbound_transfers.get(transfer_id) {
+                    Some(state) if state.completed => {
+                        self.outbound_transfers.remove(transfer_id);
+                        Ok(())
+                    }
+                    Some(_) => Err(format!(
+                        "file stored for transfer {transfer_id} before complete"
+                    )),
+                    None => Err(format!("file stored for unknown transfer {transfer_id}")),
+                }
+            }
             AgentMessage::Shutdown { .. } | AgentMessage::Error { .. } => {
                 self.closed = true;
+                self.outbound_transfers.clear();
+                self.inbound_transfers.clear();
                 Ok(())
             }
             other => Err(format!(
@@ -330,12 +597,37 @@ impl ClientSession {
 }
 
 /// What a completed client run did, for CLI/report printing.
+/// File lists carry base names only, never contents.
 #[derive(Debug)]
 pub struct ClientReport {
     pub negotiated_caps: u32,
     pub clipboard_max_bytes: u32,
     pub sent: Vec<String>,
     pub received: Vec<String>,
+    /// Files the host confirmed stored (`FileStored`).
+    pub files_sent: Vec<String>,
+    /// Files received and stored in the configured inbox.
+    pub files_received: Vec<String>,
+}
+
+/// File-transfer options for [`run_client_with_files`]. Both
+/// directions are opt-in: no `send_file` = nothing offered, no
+/// `inbox` = host offers are aborted with a reason.
+#[derive(Clone, Debug)]
+pub struct ClientFileOptions {
+    pub send_file: Option<std::path::PathBuf>,
+    pub inbox: Option<std::path::PathBuf>,
+    pub max_file_bytes: u64,
+}
+
+impl Default for ClientFileOptions {
+    fn default() -> Self {
+        Self {
+            send_file: None,
+            inbox: None,
+            max_file_bytes: MAX_FILE_BYTES,
+        }
+    }
 }
 
 /// Why reading a frame failed. A wait timeout is distinguished
@@ -444,6 +736,38 @@ pub fn run_client(
     timeout: Duration,
     wait: Duration,
 ) -> Result<ClientReport, String> {
+    run_client_with_files(
+        socket,
+        agent_name,
+        offered_caps,
+        script,
+        timeout,
+        wait,
+        &ClientFileOptions::default(),
+    )
+}
+
+/// [`run_client`] plus file transfer: after the script, offer
+/// `files.send_file` (guest -> host) and drive it to the
+/// host's stored/abort verdict, and receive host -> guest
+/// offers into `files.inbox` during the collection wait
+/// (offers are aborted with a reason when no inbox is
+/// configured). The send verdict wait is bounded by
+/// `timeout` even when `wait` is zero; a host abort of the
+/// sent file is an error, never a silent success.
+#[cfg(unix)]
+pub fn run_client_with_files(
+    socket: &Path,
+    agent_name: &str,
+    offered_caps: u32,
+    script: &[AgentMessage],
+    timeout: Duration,
+    wait: Duration,
+    files: &ClientFileOptions,
+) -> Result<ClientReport, String> {
+    use crate::file_transfer::{FileReceiver, FileSender};
+    use std::collections::BTreeMap;
+
     let metadata =
         std::fs::metadata(socket).map_err(|e| format!("cannot stat {}: {e}", socket.display()))?;
     if !metadata.file_type().is_socket() {
@@ -452,6 +776,12 @@ pub fn run_client(
             socket.display()
         ));
     }
+    // Open (and hash) the send file before connecting, so a
+    // bad path fails without a half-open session.
+    let mut sender = match &files.send_file {
+        Some(path) => Some(FileSender::open(path, files.max_file_bytes)?),
+        None => None,
+    };
     let mut session = ClientSession::new(offered_caps);
     let hello = session.hello(agent_name)?;
     let mut stream = UnixStream::connect(socket)
@@ -479,38 +809,203 @@ pub fn run_client(
         }
     }
 
+    // Offer the send file under an id the script did not use.
+    let mut send_id: Option<u32> = None;
+    let mut send_done = sender.is_none();
+    if let Some(tx) = &sender {
+        if session.is_closed() {
+            return Err("session closed before the file could be offered".into());
+        }
+        let mut id = 1u32;
+        while session.outbound_transfers.contains_key(&id)
+            || session.inbound_transfers.contains_key(&id)
+        {
+            id = id.checked_add(1).ok_or("no free transfer id")?;
+        }
+        let offer = tx.offer(id, true);
+        session.check_outbound(&offer)?;
+        write_frame(&mut stream, &offer)?;
+        sent.push(offer.describe());
+        send_id = Some(id);
+    }
+
     let mut received = Vec::new();
-    if !wait.is_zero() && !session.is_closed() {
-        let deadline = Instant::now() + wait;
+    let mut files_sent = Vec::new();
+    let mut files_received = Vec::new();
+    let mut receivers: BTreeMap<u32, FileReceiver> = BTreeMap::new();
+    let collect_for = if send_done {
+        wait
+    } else {
+        wait.max(timeout)
+    };
+    if !collect_for.is_zero() && !session.is_closed() {
+        let deadline = Instant::now() + collect_for;
+        let mut control_messages = 0usize;
         loop {
-            if received.len() >= MAX_RECEIVED_MESSAGES {
+            if send_done && Instant::now() >= deadline {
+                break;
+            }
+            if control_messages >= MAX_RECEIVED_MESSAGES {
                 return Err(format!(
                     "host sent over the {MAX_RECEIVED_MESSAGES}-message collection cap"
                 ));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                break;
+                if send_done {
+                    break;
+                }
+                return Err("timed out waiting for the host file verdict".into());
             }
             stream
                 .set_read_timeout(Some(remaining))
                 .map_err(|e| format!("cannot set wait timeout: {e}"))?;
-            match read_frame(&mut stream) {
-                Ok(Some(msg)) => {
-                    session.accept_inbound(&msg)?;
-                    received.push(msg.describe());
-                    if session.is_closed() {
+            let msg = match read_frame(&mut stream) {
+                Ok(Some(msg)) => msg,
+                Ok(None) => {
+                    if send_done {
+                        break;
+                    }
+                    return Err("host closed the connection during file transfer".into());
+                }
+                Err(FrameReadError::Timeout { partial: false }) => {
+                    if send_done {
+                        break;
+                    }
+                    return Err("timed out waiting for the host file verdict".into());
+                }
+                Err(e) => return Err(e.into_message()),
+            };
+            let is_chunk = matches!(msg, AgentMessage::FileChunk { .. });
+            session.accept_inbound(&msg)?;
+            if !is_chunk {
+                control_messages += 1;
+                received.push(msg.describe());
+            }
+            match &msg {
+                AgentMessage::FileAccept { transfer_id } if Some(*transfer_id) == send_id => {
+                    let tx = sender.as_mut().expect("sender present while send pending");
+                    while let Some(chunk) = tx.next_chunk(*transfer_id) {
+                        let chunk = chunk?;
+                        session.check_outbound(&chunk)?;
+                        write_frame(&mut stream, &chunk)?;
+                    }
+                    let complete = AgentMessage::FileComplete {
+                        transfer_id: *transfer_id,
+                    };
+                    session.check_outbound(&complete)?;
+                    write_frame(&mut stream, &complete)?;
+                    sent.push(complete.describe());
+                }
+                AgentMessage::FileStored { transfer_id } if Some(*transfer_id) == send_id => {
+                    if let Some(tx) = &sender {
+                        files_sent.push(tx.name().to_string());
+                    }
+                    send_done = true;
+                    if wait.is_zero() {
                         break;
                     }
                 }
-                // Clean EOF, or a timeout at a frame boundary,
-                // ends collection normally. A mid-frame timeout
-                // is a truncated host frame: an error.
-                Ok(None) => break,
-                Err(FrameReadError::Timeout { partial: false }) => break,
-                Err(e) => return Err(e.into_message()),
+                AgentMessage::FileAbort {
+                    transfer_id,
+                    reason,
+                } if Some(*transfer_id) == send_id => {
+                    return Err(format!(
+                        "host aborted the file transfer: {reason}"
+                    ));
+                }
+                AgentMessage::FileOffer {
+                    transfer_id,
+                    name,
+                    size,
+                    sha256,
+                    ..
+                } => {
+                    let reply = match &files.inbox {
+                        Some(inbox) => {
+                            match FileReceiver::begin(
+                                inbox,
+                                *transfer_id,
+                                name,
+                                *size,
+                                *sha256,
+                                files.max_file_bytes,
+                            ) {
+                                Ok(receiver) => {
+                                    receivers.insert(*transfer_id, receiver);
+                                    AgentMessage::FileAccept {
+                                        transfer_id: *transfer_id,
+                                    }
+                                }
+                                Err(reason) => AgentMessage::FileAbort {
+                                    transfer_id: *transfer_id,
+                                    reason: reason.chars().take(200).collect(),
+                                },
+                            }
+                        }
+                        None => AgentMessage::FileAbort {
+                            transfer_id: *transfer_id,
+                            reason: "no file inbox configured".into(),
+                        },
+                    };
+                    session.check_outbound(&reply)?;
+                    write_frame(&mut stream, &reply)?;
+                    sent.push(reply.describe());
+                }
+                AgentMessage::FileChunk {
+                    transfer_id,
+                    offset,
+                    data,
+                } => {
+                    if let Some(receiver) = receivers.get_mut(transfer_id) {
+                        if let Err(reason) = receiver.write_chunk(*offset, data) {
+                            if let Some(receiver) = receivers.remove(transfer_id) {
+                                receiver.abort();
+                            }
+                            let abort = AgentMessage::FileAbort {
+                                transfer_id: *transfer_id,
+                                reason: reason.chars().take(200).collect(),
+                            };
+                            session.check_outbound(&abort)?;
+                            write_frame(&mut stream, &abort)?;
+                            sent.push(abort.describe());
+                        }
+                    }
+                }
+                AgentMessage::FileComplete { transfer_id } => {
+                    if let Some(receiver) = receivers.remove(transfer_id) {
+                        let name = receiver.name().to_string();
+                        let reply = match receiver.finish() {
+                            Ok(_) => {
+                                files_received.push(name);
+                                AgentMessage::FileStored {
+                                    transfer_id: *transfer_id,
+                                }
+                            }
+                            Err(reason) => AgentMessage::FileAbort {
+                                transfer_id: *transfer_id,
+                                reason: reason.chars().take(200).collect(),
+                            },
+                        };
+                        session.check_outbound(&reply)?;
+                        write_frame(&mut stream, &reply)?;
+                        sent.push(reply.describe());
+                    }
+                }
+                AgentMessage::FileAbort { transfer_id, .. } => {
+                    if let Some(receiver) = receivers.remove(transfer_id) {
+                        receiver.abort();
+                    }
+                }
+                _ => {}
+            }
+            if session.is_closed() {
+                break;
             }
         }
+    }
+    if !send_done {
+        return Err("host never confirmed the file stored".into());
     }
 
     Ok(ClientReport {
@@ -518,6 +1013,8 @@ pub fn run_client(
         clipboard_max_bytes: session.clipboard_max_bytes(),
         sent,
         received,
+        files_sent,
+        files_received,
     })
 }
 
@@ -532,6 +1029,21 @@ pub fn run_client(
     _script: &[AgentMessage],
     _timeout: Duration,
     _wait: Duration,
+) -> Result<ClientReport, String> {
+    Err("guest-agent client Unix-socket transport is only available on Unix hosts".into())
+}
+
+
+/// Non-Unix stub, same treatment as [`run_client`].
+#[cfg(not(unix))]
+pub fn run_client_with_files(
+    _socket: &Path,
+    _agent_name: &str,
+    _offered_caps: u32,
+    _script: &[AgentMessage],
+    _timeout: Duration,
+    _wait: Duration,
+    _files: &ClientFileOptions,
 ) -> Result<ClientReport, String> {
     Err("guest-agent client Unix-socket transport is only available on Unix hosts".into())
 }
