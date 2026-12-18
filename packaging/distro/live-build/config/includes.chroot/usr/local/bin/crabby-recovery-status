@@ -19,11 +19,6 @@ if [ "$#" -gt 1 ]; then
   exit 2
 fi
 MODE_OUT="text"
-if [ "$#" -gt 1 ]; then
-  echo "usage: crabby-recovery-status [--status | --json]" >&2
-  echo "restore/reset execution is refused in this prototype" >&2
-  exit 2
-fi
 case "${1:---status}" in
   --status) ;;
   --json) MODE_OUT="json" ;;
@@ -56,23 +51,58 @@ if [ ! -r "$CMDLINE_FILE" ]; then
   exit 3
 fi
 live=0; persistence=0; smoke=0
-rec_on=0; rec_off=0; rec_bad=0; root=""; root_conflict=0
-# Word-splitting the command line is the point here; quoted values
-# with spaces are a Rust-parser refinement the fallback omits.
-# shellcheck disable=SC2013
-for tok in $(cat "$CMDLINE_FILE" 2>/dev/null); do
+rec_on=0; rec_off=0; rec_bad=0; root=""; root_seen=0; root_conflict=0
+# Tokenize like the Rust parser (boot_mode::parse_cmdline): capped
+# at 16384 bytes / 512 tokens, double quotes group a value with
+# spaces and are stripped, whitespace separates. Plain word
+# splitting diverged: `label="x crabby.recovery=1 y"` falsely
+# classified recovery, `crabby.recovery="1"` read as ambiguous,
+# and unquoted expansion globbed tokens against the cwd.
+TAB=$(printf '\t'); CR=$(printf '\r')
+rest=$(head -c 16384 "$CMDLINE_FILE" 2>/dev/null)
+set -f
+set --
+tok=""; has_tok=0; in_quotes=0
+while [ -n "$rest" ]; do
+  c=${rest%"${rest#?}"}
+  rest=${rest#?}
+  if [ "$in_quotes" = 1 ]; then
+    if [ "$c" = '"' ]; then in_quotes=0; else tok="$tok$c"; fi
+    continue
+  fi
+  case "$c" in
+    '"') in_quotes=1; has_tok=1 ;;
+    ' '|"$TAB"|"$CR"|'
+')
+      if [ "$has_tok" = 1 ]; then
+        set -- "$@" "$tok"; tok=""; has_tok=0
+        [ "$#" -ge 512 ] && break
+      fi
+      ;;
+    *) tok="$tok$c"; has_tok=1 ;;
+  esac
+done
+if [ "$has_tok" = 1 ] && [ "$#" -lt 512 ]; then set -- "$@" "$tok"; fi
+for tok in "$@"; do
   case "$tok" in
-    boot=live) live=1 ;;
-    persistence|persistence-encryption=*|persistence-media=*|persistence-path=*|persistence-label=*)
+    *=*) key=${tok%%=*}; val=${tok#*=} ;;
+    *) key=$tok; val="" ;;
+  esac
+  case "$key" in
+    boot) [ "$val" = "live" ] && live=1 ;;
+    persistence|persistence-encryption|persistence-media|persistence-path|persistence-label)
       persistence=1 ;;
-    crabby.smoke=1) smoke=1 ;;
-    crabby.recovery=1) rec_on=1 ;;
-    crabby.recovery=0) rec_off=1 ;;
-    crabby.recovery|crabby.recovery=*) rec_bad=1 ;;
-    root=*)
-      v="${tok#root=}"
-      if [ -z "$root" ]; then root="$v";
-      elif [ "$root" != "$v" ]; then root_conflict=1; fi
+    crabby.smoke) [ "$val" = "1" ] && smoke=1 ;;
+    crabby.recovery)
+      case "$val" in
+        1) rec_on=1 ;;
+        0) rec_off=1 ;;
+        *) rec_bad=1 ;;
+      esac
+      ;;
+    root)
+      if [ "$root_seen" = 0 ]; then root_seen=1; root="$val";
+      elif [ "$root" != "$val" ]; then root_conflict=1; fi
       ;;
   esac
 done
