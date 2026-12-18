@@ -44,12 +44,14 @@ use crate::verify_plan::{
 };
 use crate::{
     apply_retention, compare_snapshots, execute_bundle_import, execute_restore,
-    execute_shared_store_migration, export_bundle, inspect_bundle, list_snapshots, load_history,
-    plan_bundle_import, plan_gc, plan_restore, plan_shared_store_for_jobs, run_backup,
-    verify_snapshot, BackupJob, BundleImportPlan, BundleImportReport, BundleInfo, ChainHealth,
-    Churn, ConflictPolicy, DeletedFile, FileEntry, FileVersion, GcPlan, GfsDecision, HistoryEntry,
-    JobDraft, QuotaForecast, RestorePlan, RestoreReport, RunReport, SharedStorePlan,
-    SharedStorePolicy, SnapshotDiff, SnapshotGrowth, Timeline, TimelineRestorePlan, VerifyReport,
+    execute_shared_store_gc, execute_shared_store_migration, export_bundle, inspect_bundle,
+    list_snapshots, load_history, plan_bundle_import, plan_gc, plan_restore,
+    plan_shared_store_for_jobs, plan_shared_store_gc, run_backup, verify_snapshot, BackupJob,
+    BundleImportPlan, BundleImportReport, BundleInfo, ChainHealth, Churn, ConflictPolicy,
+    DeletedFile, FileEntry, FileVersion, GcPlan, GfsDecision, HistoryEntry, JobDraft,
+    QuotaForecast, RestorePlan, RestoreReport, RunReport, SharedGcPlan, SharedGcReport,
+    SharedStorePlan, SharedStorePolicy, SnapshotDiff, SnapshotGrowth, Timeline,
+    TimelineRestorePlan, VerifyReport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -315,12 +317,19 @@ struct PendingSharedStore {
     fingerprint: String,
 }
 
+struct PendingSharedGc {
+    job_ids: Vec<String>,
+    shared_store: PathBuf,
+    fingerprint: String,
+}
+
 pub struct AgentApi {
     pub jobs: Vec<BackupJob>,
     pending_restore: Option<RestorePlan>,
     pending_bundle_import: Option<PendingBundleImport>,
     pending_repair: Option<PendingRepair>,
     pending_shared_store: Option<PendingSharedStore>,
+    pending_shared_gc: Option<PendingSharedGc>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
@@ -333,6 +342,7 @@ impl AgentApi {
             pending_bundle_import: None,
             pending_repair: None,
             pending_shared_store: None,
+            pending_shared_gc: None,
             permissions,
             audit: Vec::new(),
         }
@@ -1830,6 +1840,125 @@ impl AgentApi {
         }
     }
 
+    /// Plan shared-store chunk GC (Leap-21) for `job_ids`
+    /// (every marker-named job must be listed). Read-only,
+    /// audited; stores the fingerprint for one confirmed
+    /// `execute_shared_gc`. Bounded lists in the returned
+    /// plan; counts/bytes exact.
+    pub fn plan_shared_gc(
+        &mut self,
+        job_ids: &[String],
+        shared_store: &Path,
+        now: i64,
+    ) -> Result<SharedGcPlan, String> {
+        self.read_gate("plan_shared_gc", now)?;
+        let jobs = match self.jobs_for(job_ids) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                self.log(now, "plan_shared_gc", e.clone(), false, "no state changed");
+                return Err(e);
+            }
+        };
+        match plan_shared_store_gc(&jobs, shared_store) {
+            Ok(mut plan) => {
+                self.log(
+                    now,
+                    "plan_shared_gc",
+                    format!("{}: {}", shared_store.display(), plan.summary()),
+                    true,
+                    "planning deletes nothing; execute_shared_gc is the deleting step",
+                );
+                self.pending_shared_gc = Some(PendingSharedGc {
+                    job_ids: job_ids.to_vec(),
+                    shared_store: shared_store.to_path_buf(),
+                    fingerprint: plan.fingerprint.clone(),
+                });
+                plan.missing_referenced.truncate(MAX_AGENT_LIST);
+                plan.corrupt_referenced.truncate(MAX_AGENT_LIST);
+                plan.unreferenced.truncate(MAX_AGENT_LIST);
+                plan.invalid_entries.truncate(MAX_AGENT_LIST);
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "plan_shared_gc",
+                    format!("{}: {e}", shared_store.display()),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Execute the pending shared-store GC exactly once
+    /// (Leap-21). Control + confirmation + prune grant
+    /// (it deletes chunks); the engine re-plans under every
+    /// job lock and refuses a changed inventory.
+    pub fn execute_shared_gc(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SharedGcReport, String> {
+        self.gate("execute_shared_gc", confirmed, now)?;
+        if !self.permissions.can_prune {
+            self.log(
+                now,
+                "execute_shared_gc",
+                "refused: shared-store GC deletes chunks and needs can_prune".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: shared-store GC needs can_prune".into());
+        }
+        let Some(pending) = self.pending_shared_gc.take() else {
+            self.log(
+                now,
+                "execute_shared_gc",
+                "refused: no pending plan".into(),
+                false,
+                "no state changed",
+            );
+            return Err("no pending shared-store GC plan; call plan_shared_gc first".into());
+        };
+        let jobs = match self.jobs_for(&pending.job_ids) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                self.log(
+                    now,
+                    "execute_shared_gc",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        match execute_shared_store_gc(&jobs, &pending.shared_store, &pending.fingerprint) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "execute_shared_gc",
+                    report.summary(),
+                    true,
+                    "only union-unreferenced chunks deleted; referenced chunks kept",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "execute_shared_gc",
+                    format!("{}: {e}", pending.shared_store.display()),
+                    false,
+                    "refusals delete nothing",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
     /// Re-hash a snapshot. Read-only, but touches every backed-up
     /// file, so it is audited.
     pub fn verify(
@@ -2184,6 +2313,13 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             mk(
+                "plan_shared_gc",
+                "Plan shared-store chunk GC over every marker-named job, deletes nothing; stores the plan",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
                 "plan_repair",
                 "Plan snapshot repair from verified donors, writes nothing; stores the plan",
                 self.permissions.can_read,
@@ -2286,6 +2422,17 @@ impl AgentApi {
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 control_reason.clone(),
+            ),
+            mk(
+                "execute_shared_gc",
+                "Execute the pending shared-store GC (needs can_prune; re-planned under every job lock)",
+                self.permissions.can_control && self.permissions.can_prune,
+                self.permissions.require_confirmation,
+                if !self.permissions.can_prune {
+                    "permission denied: shared-store GC needs can_prune".into()
+                } else {
+                    control_reason.clone()
+                },
             ),
             mk(
                 "apply_retention",
