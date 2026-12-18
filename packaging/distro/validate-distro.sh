@@ -787,6 +787,17 @@ CRABBY_RECOVERY_BIN="$REC_TMP/crabby-recovery" CRABBY_CMDLINE_FILE="$REC_TMP/cmd
 rm -rf "$REC_TMP"
 echo "recovery status: normal/recovery/inconsistent/unknown verdicts, plan + refusals, delegation"
 
+# --- build-iso.sh strict args/env/workdir ---
+set +e
+sh "$DISTRO/build-iso.sh" a b >/dev/null 2>&1
+[ "$?" = "2" ] || err "build-iso.sh accepted extra positional args"
+sh "$DISTRO/build-iso.sh" /etc >/dev/null 2>&1
+[ "$?" = "2" ] || err "build-iso.sh accepted a system dir as workdir"
+SKIP_CARGO=yes sh "$DISTRO/build-iso.sh" >/dev/null 2>&1
+[ "$?" = "2" ] || err "build-iso.sh accepted SKIP_CARGO=yes"
+set -e
+echo "build-iso strict: extra args/system workdir/bad SKIP_CARGO refused rc2"
+
 # --- prose drift (current-state docs vs tree) ---
 python3 "$DISTRO/check-doc-drift.py" || FAIL=1
 python3 "$DISTRO/check-doc-drift.py" --self-test || FAIL=1

@@ -13,8 +13,21 @@
 # system-wide. Prototype live ISO only: installer is dry-run
 # only (docs/DISTRO_INSTALLER.md), persistence setup refused.
 set -eu
+[ $# -le 1 ] || { echo "usage: $0 [workdir]" >&2; exit 2; }
+case "${SKIP_CARGO:-}" in
+  ''|0|1) ;;
+  *) echo "SKIP_CARGO must be unset, 0, or 1 (got: $SKIP_CARGO)" >&2; exit 2 ;;
+esac
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="${1:-$ROOT/target/distro-build}"
+# The workdir gets mkdir -p, a profile copy, and `lb build` run
+# inside it (as root in CI): never a system directory.
+case "$WORK" in
+  /|/bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|\
+  /lib64|/lib64/*|/proc|/proc/*|/root|/root/*|/sbin|/sbin/*|\
+  /sys|/sys/*|/usr|/usr/*|/var|/var/*)
+    echo "refusing system directory as build workdir: $WORK" >&2; exit 2 ;;
+esac
 PROFILE="$ROOT/packaging/distro/live-build"
 MANIFEST="$ROOT/packaging/suite-apps.tsv"
 
