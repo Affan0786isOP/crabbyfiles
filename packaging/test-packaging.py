@@ -912,6 +912,68 @@ def test_workflow_paths():
         "workflow path pin catches missing path + dead glob")
 
 
+# Extensions whose bytes EOL conversion would corrupt. Every such
+# type present in the tree must be marked binary explicitly;
+# `* text=auto eol=lf` alone leaves the decision to git's content
+# sniffing, which a header-only fixture can fool.
+BINARY_EXTS = {
+    "png", "ico", "jpg", "jpeg", "gif", "webp", "opus", "mp4",
+    "m4a", "aac", "wav", "pdf", "woff", "woff2", "ttf", "otf",
+    "elf", "zip", "gz", "xz", "zst", "7z", "dmg", "msi", "exe",
+    "dll", "so", "dylib", "wasm",
+}
+
+
+def gitattributes_problems(root):
+    """Binary file types present under root that .gitattributes
+    does not mark binary, plus a missing LF pin for text."""
+    attrs = root / ".gitattributes"
+    if not attrs.exists():
+        return [".gitattributes missing"]
+    marked = set()
+    lf_pinned = False
+    for line in attrs.read_text().splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "binary" \
+                and parts[0].startswith("*."):
+            marked.add(parts[0][2:].lower())
+        if parts[:1] == ["*"] and "eol=lf" in parts:
+            lf_pinned = True
+    present = set()
+    for path in root.rglob("*"):
+        if ".git" in path.parts or "target" in path.parts:
+            continue
+        ext = path.suffix[1:].lower()
+        if ext in BINARY_EXTS and path.is_file():
+            present.add(ext)
+    problems = [f"*.{ext} present but not marked binary"
+                for ext in sorted(present - marked)]
+    if not lf_pinned:
+        problems.append("* eol=lf pin missing")
+    return problems
+
+
+def test_gitattributes(tmp):
+    problems = gitattributes_problems(ROOT)
+    check(not problems,
+          "every binary file type in tree marked binary"
+          + (f" ({'; '.join(problems)})" if problems else ""))
+    # The guard itself: an unmarked mp4 fixture is caught, and a
+    # fully marked fixture passes.
+    fixture = tmp / "gitattributes-fixture"
+    fixture.mkdir()
+    (fixture / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftyp")
+    (fixture / ".gitattributes").write_text(
+        "* text=auto eol=lf\n*.png binary\n")
+    check(gitattributes_problems(fixture) ==
+          ["*.mp4 present but not marked binary"],
+          "gitattributes pin catches unmarked binary type")
+    (fixture / ".gitattributes").write_text(
+        "* text=auto eol=lf\n*.mp4 binary\n")
+    check(gitattributes_problems(fixture) == [],
+          "gitattributes pin passes marked binary type")
+
+
 def main():
     rows = catalog()
     check(len(rows) == 40, f"catalog has 40 rows (got {len(rows)})")
@@ -920,6 +982,7 @@ def main():
         test_checker(rows, tmp)
         test_workflow_wiring()
         test_workflow_paths()
+        test_gitattributes(tmp)
         test_linux(rows, tmp)
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)
