@@ -481,6 +481,62 @@ pub struct Download {
     /// Where the completed file was saved (real downloads);
     /// None for list-only/legacy entries.
     pub saved_path: Option<String>,
+    /// HTTP validators from the response that produced the
+    /// bytes held so far. Resume is only safe with one of
+    /// these (`If-Range`); without, a retry must restart.
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    /// Fetch attempts so far (1 = first try). Bounded by
+    /// [`MAX_DOWNLOAD_ATTEMPTS`] so retry cannot loop forever.
+    pub attempts: u32,
+    /// SHA-256 (lowercase hex) of the saved bytes, recorded
+    /// only after verification at completion.
+    pub sha256: Option<String>,
+    /// Optional caller-pinned SHA-256 the saved bytes must
+    /// match; a mismatch fails the download before saving.
+    pub expected_sha256: Option<String>,
+}
+
+/// Retry bound: a download that keeps failing stays failed
+/// instead of hammering the server on every resume click.
+pub const MAX_DOWNLOAD_ATTEMPTS: u32 = 5;
+/// Validator strings are server-controlled; cap them.
+pub const MAX_VALIDATOR_CHARS: usize = 256;
+
+/// Clean an HTTP validator (ETag / Last-Modified) for storage
+/// and later `If-Range` use: control/bidi chars stripped,
+/// length capped, empty becomes None. Weak ETags (`W/"..."`)
+/// are kept verbatim -- If-Range must send the exact value,
+/// and the resume planner refuses weak validators (RFC 9110:
+/// If-Range requires a strong validator).
+pub fn clean_validator(value: Option<&str>) -> Option<String> {
+    let cleaned = clean_display_text(value?, MAX_VALIDATOR_CHARS);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// A validated SHA-256 pin: exactly 64 hex chars, normalized
+/// to lowercase. Anything else is refused, never stored.
+pub fn clean_sha256(value: &str) -> Option<String> {
+    let v = value.trim();
+    (v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())).then(|| v.to_ascii_lowercase())
+}
+
+/// How a paused/failed download may continue. The fetch layer
+/// is whole-body today, so this is the contract a streaming
+/// resume must obey; it is also what `retry` uses to decide
+/// whether held bytes may be kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResumePlan {
+    /// Nothing held (or nothing trustworthy): fetch from byte 0.
+    Fresh { reason: &'static str },
+    /// Send `Range: bytes=<from>-` with `If-Range: <validator>`.
+    /// A 200 (not 206) answer means the resource changed:
+    /// discard held bytes, never append.
+    Range { from: u64, if_range: String },
+    /// All bytes already held; only verification remains.
+    VerifyOnly,
+    /// Complete/cancelled/attempts exhausted: no resume.
+    NotResumable { reason: &'static str },
 }
 
 impl Download {
@@ -499,6 +555,62 @@ impl Download {
         }
         Some(total.saturating_sub(self.received_bytes) / bytes_per_sec)
     }
+    /// Strong validator usable for If-Range: a strong ETag
+    /// first, else Last-Modified. Weak ETags never qualify.
+    pub fn strong_validator(&self) -> Option<&str> {
+        if let Some(etag) = &self.etag {
+            if !etag.starts_with("W/") {
+                return Some(etag);
+            }
+        }
+        self.last_modified.as_deref()
+    }
+
+    pub fn resume_plan(&self) -> ResumePlan {
+        match self.state {
+            DownloadState::Complete => {
+                return ResumePlan::NotResumable {
+                    reason: "already complete",
+                }
+            }
+            DownloadState::Cancelled => {
+                return ResumePlan::NotResumable {
+                    reason: "cancelled downloads restart as a new download",
+                }
+            }
+            DownloadState::Active | DownloadState::Queued => {
+                return ResumePlan::NotResumable {
+                    reason: "already in progress",
+                }
+            }
+            DownloadState::Paused | DownloadState::Failed => {}
+        }
+        if self.attempts >= MAX_DOWNLOAD_ATTEMPTS {
+            return ResumePlan::NotResumable {
+                reason: "retry limit reached",
+            };
+        }
+        if self.received_bytes == 0 {
+            return ResumePlan::Fresh {
+                reason: "no bytes held",
+            };
+        }
+        if let Some(total) = self.total_bytes {
+            if self.received_bytes >= total {
+                return ResumePlan::VerifyOnly;
+            }
+        }
+        match self.strong_validator() {
+            Some(v) => ResumePlan::Range {
+                from: self.received_bytes,
+                if_range: v.to_string(),
+            },
+            None => ResumePlan::Fresh {
+                reason: "no strong validator; appending could splice two versions",
+            },
+        }
+    }
+
     pub fn size_label(&self) -> String {
         match self.total_bytes {
             Some(total) => format!(
@@ -686,6 +798,11 @@ impl Downloads {
                 started: now,
                 error: None,
                 saved_path: None,
+                etag: None,
+                last_modified: None,
+                attempts: 1,
+                sha256: None,
+                expected_sha256: None,
             },
         );
         id
@@ -707,23 +824,185 @@ impl Downloads {
         id
     }
 
-    /// Mark complete with the path the bytes were saved to.
-    pub fn complete(&mut self, id: u64, received: u64, saved_path: &str) -> bool {
+    /// Record response metadata (total + validators) for a
+    /// download in flight. Validators are cleaned/capped;
+    /// a later response replaces them (the bytes held then
+    /// belong to that response).
+    pub fn note_response(
+        &mut self,
+        id: u64,
+        total_bytes: Option<u64>,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> bool {
         match self.get_mut(id) {
             Some(d) if !d.state.is_finished() => {
-                d.received_bytes = received;
-                d.total_bytes = Some(received);
-                d.state = DownloadState::Complete;
-                d.saved_path = Some(saved_path.to_string());
-                d.error = None;
-                // The saved name may differ (collision suffix).
-                if let Some(name) = std::path::Path::new(saved_path).file_name() {
-                    d.filename = name.to_string_lossy().into_owned();
+                if total_bytes.is_some() {
+                    d.total_bytes = total_bytes;
+                }
+                if let Some(v) = clean_validator(etag) {
+                    d.etag = Some(v);
+                }
+                if let Some(v) = clean_validator(last_modified) {
+                    d.last_modified = Some(v);
                 }
                 true
             }
             _ => false,
         }
+    }
+
+    /// Pin the SHA-256 the finished bytes must match.
+    /// Refused (false) for malformed pins or finished rows.
+    pub fn set_expected_sha256(&mut self, id: u64, hex: &str) -> bool {
+        let Some(pin) = clean_sha256(hex) else {
+            return false;
+        };
+        match self.get_mut(id) {
+            Some(d) if !d.state.is_finished() => {
+                d.expected_sha256 = Some(pin);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Verify candidate bytes against the recorded total and
+    /// the optional SHA-256 pin BEFORE they are saved.
+    /// Returns the bytes' SHA-256 hex on success; on failure
+    /// the download is marked Failed with the reason and
+    /// nothing may be saved. This is what stops a truncated
+    /// or substituted body from being recorded Complete.
+    pub fn verify_bytes(&mut self, id: u64, bytes: &[u8]) -> Result<String, String> {
+        let Some(d) = self.get_mut(id) else {
+            return Err(format!("no download with id {id}"));
+        };
+        if d.state.is_finished() {
+            return Err(format!("download {id} is already finished"));
+        }
+        let digest = crate::downloads::sha256_hex(bytes);
+        let problem = if let Some(total) = d.total_bytes {
+            (bytes.len() as u64 != total).then(|| {
+                format!(
+                    "size mismatch: server promised {} but {} arrived; nothing was saved",
+                    human_bytes(total),
+                    human_bytes(bytes.len() as u64)
+                )
+            })
+        } else {
+            None
+        }
+        .or_else(|| {
+            d.expected_sha256
+                .as_ref()
+                .filter(|pin| *pin != &digest)
+                .map(|pin| {
+                    format!("SHA-256 mismatch: expected {pin}, got {digest}; nothing was saved")
+                })
+        });
+        match problem {
+            Some(msg) => {
+                d.state = DownloadState::Failed;
+                d.error = Some(clean_display_text(&msg, MAX_TITLE_CHARS));
+                Err(msg)
+            }
+            None => Ok(digest),
+        }
+    }
+
+    /// Mark complete with the path the bytes were saved to.
+    /// A known total that disagrees with `received` is a
+    /// truncation, not a completion: the row fails instead
+    /// of silently rewriting the total to whatever arrived.
+    pub fn complete(&mut self, id: u64, received: u64, saved_path: &str) -> bool {
+        self.complete_verified(id, received, saved_path, None)
+    }
+
+    /// [`complete`](Self::complete) plus the verified SHA-256
+    /// of the saved bytes (from [`verify_bytes`](Self::verify_bytes)).
+    /// A digest that contradicts a pinned expectation fails
+    /// the row even if the caller skipped verification.
+    pub fn complete_verified(
+        &mut self,
+        id: u64,
+        received: u64,
+        saved_path: &str,
+        sha256: Option<&str>,
+    ) -> bool {
+        let Some(d) = self.get_mut(id) else {
+            return false;
+        };
+        if d.state.is_finished() {
+            return false;
+        }
+        let digest = sha256.and_then(clean_sha256);
+        let problem = if let Some(total) = d.total_bytes {
+            (received != total).then(|| {
+                format!(
+                    "size mismatch: expected {} but {} was saved",
+                    human_bytes(total),
+                    human_bytes(received)
+                )
+            })
+        } else {
+            None
+        }
+        .or_else(|| match (&d.expected_sha256, &digest) {
+            (Some(pin), Some(got)) if pin != got => {
+                Some(format!("SHA-256 mismatch: expected {pin}, got {got}"))
+            }
+            (Some(_), None) => {
+                Some("a SHA-256 was pinned but completion carried no verified digest".into())
+            }
+            _ => None,
+        });
+        if let Some(msg) = problem {
+            d.state = DownloadState::Failed;
+            d.error = Some(clean_display_text(&msg, MAX_TITLE_CHARS));
+            return false;
+        }
+        d.received_bytes = received;
+        d.total_bytes = Some(received);
+        d.state = DownloadState::Complete;
+        d.saved_path = Some(saved_path.to_string());
+        d.error = None;
+        if digest.is_some() {
+            d.sha256 = digest;
+        }
+        // The saved name may differ (collision suffix).
+        if let Some(name) = std::path::Path::new(saved_path).file_name() {
+            d.filename = name.to_string_lossy().into_owned();
+        }
+        true
+    }
+
+    /// Retry a paused/failed download within the attempt
+    /// bound. Held bytes are kept only when the resume plan
+    /// can range-request them safely; otherwise the retry
+    /// restarts from byte 0 (validators dropped with them).
+    /// Returns the plan the fetch layer must follow.
+    pub fn retry(&mut self, id: u64) -> Option<ResumePlan> {
+        let plan = self.items.iter().find(|d| d.id == id)?.resume_plan();
+        if matches!(plan, ResumePlan::NotResumable { .. }) {
+            return None;
+        }
+        let d = self.get_mut(id)?;
+        d.attempts = d.attempts.saturating_add(1);
+        d.error = None;
+        d.state = DownloadState::Queued;
+        if matches!(plan, ResumePlan::Fresh { .. }) {
+            d.received_bytes = 0;
+            d.etag = None;
+            d.last_modified = None;
+        }
+        Some(plan)
+    }
+
+    pub fn resume_plan(&self, id: u64) -> Option<ResumePlan> {
+        self.items
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.resume_plan())
     }
 
     pub fn items(&self) -> &[Download] {
@@ -750,9 +1029,12 @@ impl Downloads {
     pub fn advance(&mut self, id: u64, received: u64) {
         if let Some(d) = self.get_mut(id) {
             if d.state == DownloadState::Active {
-                d.received_bytes = received;
+                // Progress never regresses: a stale/duplicate
+                // report must not rewind held bytes (resume
+                // planning trusts this number).
+                d.received_bytes = d.received_bytes.max(received);
                 if let Some(total) = d.total_bytes {
-                    if received >= total {
+                    if d.received_bytes >= total {
                         d.received_bytes = total;
                         d.state = DownloadState::Complete;
                     }
@@ -832,8 +1114,26 @@ impl Downloads {
                 d.source_url = storable_url(&d.source_url, false)
                     .unwrap_or_else(|| "data: (embedded download)".to_string());
                 d.error = d.error.map(|e| clean_display_text(&e, MAX_TITLE_CHARS));
+                d.etag = clean_validator(d.etag.as_deref());
+                d.last_modified = clean_validator(d.last_modified.as_deref());
+                d.sha256 = d.sha256.as_deref().and_then(clean_sha256);
+                d.expected_sha256 = d.expected_sha256.as_deref().and_then(clean_sha256);
+                d.attempts = d.attempts.clamp(1, MAX_DOWNLOAD_ATTEMPTS);
                 if d.state == DownloadState::Active {
                     d.state = DownloadState::Paused;
+                }
+                // Held bytes cannot exceed the promised total,
+                // and a Complete row whose sizes disagree is a
+                // truncated save, not a completion.
+                if let Some(total) = d.total_bytes {
+                    if d.state == DownloadState::Complete && d.received_bytes != total {
+                        d.state = DownloadState::Failed;
+                        d.error = Some(
+                            "restored as failed: saved size disagrees with the recorded total"
+                                .into(),
+                        );
+                    }
+                    d.received_bytes = d.received_bytes.min(total);
                 }
                 d
             })
@@ -995,5 +1295,113 @@ mod tests {
         assert_eq!(sanitize_filename("CONIN$.txt"), "_CONIN$.txt");
         assert!(!sanitize_filename("report\u{202e}fdp.exe").contains('\u{202e}'));
         assert_eq!(sanitize_filename("name.txt. ."), "name.txt");
+    }
+
+    #[test]
+    fn leap3_resume_plan_and_retry_bounds() {
+        let mut d = Downloads::new();
+        let id = d.start("https://example.com/big.zip", Some(1000), 1);
+        d.advance(id, 400);
+        d.advance(id, 100); // regression ignored
+        assert_eq!(d.items()[0].received_bytes, 400);
+        assert!(d.pause(id));
+        // No validator: appending could splice versions.
+        assert!(matches!(d.resume_plan(id), Some(ResumePlan::Fresh { .. })));
+        // Weak ETag does not qualify for If-Range.
+        assert!(d.note_response(id, None, Some("W/\"abc\""), None));
+        assert!(matches!(d.resume_plan(id), Some(ResumePlan::Fresh { .. })));
+        // Strong ETag: range resume from held offset.
+        assert!(d.note_response(id, None, Some("\"abc\""), None));
+        assert_eq!(
+            d.resume_plan(id),
+            Some(ResumePlan::Range {
+                from: 400,
+                if_range: "\"abc\"".into()
+            })
+        );
+        let plan = d.retry(id).unwrap();
+        assert!(matches!(plan, ResumePlan::Range { from: 400, .. }));
+        assert_eq!(d.items()[0].state, DownloadState::Queued);
+        assert_eq!(d.items()[0].received_bytes, 400);
+        assert_eq!(d.items()[0].attempts, 2);
+        // Exhaust attempts: no further retry.
+        for _ in 0..MAX_DOWNLOAD_ATTEMPTS {
+            d.fail(id, "boom");
+            let _ = d.retry(id);
+        }
+        d.fail(id, "boom");
+        assert!(d.retry(id).is_none());
+        assert!(matches!(
+            d.resume_plan(id),
+            Some(ResumePlan::NotResumable { .. })
+        ));
+        // Fresh retry drops held bytes and validators.
+        let mut d2 = Downloads::new();
+        let id2 = d2.start("https://example.com/a.bin", Some(10), 1);
+        d2.advance(id2, 5);
+        d2.fail(id2, "net");
+        assert!(matches!(d2.retry(id2), Some(ResumePlan::Fresh { .. })));
+        assert_eq!(d2.items()[0].received_bytes, 0);
+        assert!(d2.items()[0].error.is_none());
+    }
+
+    #[test]
+    fn leap3_verification_gates_completion() {
+        let mut d = Downloads::new();
+        let id = d.start("https://example.com/f.bin", Some(5), 1);
+        // Truncated body: verification fails, row Failed.
+        assert!(d.verify_bytes(id, b"abc").is_err());
+        assert_eq!(d.items()[0].state, DownloadState::Failed);
+        // complete() no longer rewrites the total to hide it.
+        let id2 = d.start("https://example.com/g.bin", Some(5), 2);
+        assert!(!d.complete(id2, 3, "/tmp/g.bin"));
+        assert_eq!(d.items()[0].state, DownloadState::Failed);
+        assert_eq!(d.items()[0].total_bytes, Some(5));
+        // Pinned digest: wrong bytes refused, right bytes pass
+        // and the digest is recorded.
+        let id3 = d.start("https://example.com/h.bin", Some(3), 3);
+        let good = crate::downloads::sha256_hex(b"abc");
+        assert!(!d.set_expected_sha256(id3, "not-hex"));
+        assert!(d.set_expected_sha256(id3, &good.to_uppercase()));
+        assert!(d.verify_bytes(id3, b"xyz").is_err());
+        let id4 = d.start("https://example.com/h.bin", Some(3), 4);
+        assert!(d.set_expected_sha256(id4, &good));
+        let digest = d.verify_bytes(id4, b"abc").unwrap();
+        assert_eq!(digest, good);
+        assert!(d.complete_verified(id4, 3, "/tmp/h.bin", Some(&digest)));
+        assert_eq!(d.items()[0].sha256.as_deref(), Some(good.as_str()));
+        // Pinned but no digest at completion: refused.
+        let id5 = d.start("https://example.com/i.bin", Some(3), 5);
+        assert!(d.set_expected_sha256(id5, &good));
+        assert!(!d.complete(id5, 3, "/tmp/i.bin"));
+    }
+
+    #[test]
+    fn leap3_restore_sanitizes_resume_state() {
+        let mut d = Downloads::new();
+        d.restore(vec![Download {
+            id: 9,
+            filename: "x.zip".into(),
+            source_url: "https://example.com/x.zip".into(),
+            total_bytes: Some(100),
+            received_bytes: 500,
+            state: DownloadState::Complete,
+            started: 1,
+            error: None,
+            saved_path: Some("/tmp/x.zip".into()),
+            etag: Some("bad\u{202e}etag".into()),
+            last_modified: None,
+            attempts: 99,
+            sha256: Some("zz".into()),
+            expected_sha256: None,
+        }]);
+        let item = &d.items()[0];
+        // Complete-but-size-disagreeing restores as Failed,
+        // held bytes clamp, attempts clamp, bad digest drops.
+        assert_eq!(item.state, DownloadState::Failed);
+        assert_eq!(item.received_bytes, 100);
+        assert_eq!(item.attempts, MAX_DOWNLOAD_ATTEMPTS);
+        assert!(item.sha256.is_none());
+        assert!(!item.etag.as_deref().unwrap_or("").contains('\u{202e}'));
     }
 }

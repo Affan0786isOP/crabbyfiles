@@ -38,6 +38,15 @@ what is real today; this file is the owed list.
   (`health`, `activate_tab`, `toggle_pin_tab`,
   `restore_closed_tab`) in `crates/crabby-agent` (shared
   lane); facade methods + gating/audit are in and tested.
+- Download resume is a verified model, not yet a streaming
+  fetch: validators (ETag/Last-Modified), Range/If-Range
+  resume planning, 206-vs-200 verdicts, bounded retry and
+  size/SHA-256 verification before save are in and tested,
+  and completed downloads record their SHA-256; but the
+  fetch itself is still whole-body synchronous, so a retry
+  re-fetches rather than appending a ranged body, and the
+  GUI pause button only flips model state. Agent catalog
+  wiring owed for `retry_download` (shared lane).
 - Live host wiring owed: agent facade is a library over
   in-process models; the running GUI does not yet serve the
   agent bus live (host opt-in), and tab open/navigate record
