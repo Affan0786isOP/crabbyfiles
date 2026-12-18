@@ -28,33 +28,44 @@ Shared files (agent catalog, screenshots gallery/index,
 by batch in Discussions before editing; pull/rebase `main` before
 each checkpoint push or PR update, and never force-push `main`.
 
-**Minimize tests/checks over CI/CD — check locally/offline
-alongside building (Roshan, 2026-12-17 23:52 EST, refining
-20:42 EST no-waiting-for-CI/CD).** Minimize tests/checks over
-CI/CD; do checks alongside offline in your own environment
-(faster); GitHub is just version control, not for checking
-everything. No waiting on or gating work behind CI/CD: never
-hold, delay, sequence, pause, idle, or merge-gate work behind a
-GitHub Actions result; the CI running that evening was the last
-CI anyone waits for. Do not push just to trigger checks; a push
-is for landing finished work (direct-to-main for chief, PR merge
-for workers), not for using GitHub as a test runner. Run targeted
-tests/checks locally/offline, alongside building, in your own
+**Only GitHub-impossible-offline checks may use GitHub Actions,
+and only at the end — everything else local/offline alongside
+building (Roshan, 2026-12-17 23:54 EST, refining 23:52 EST
+minimize-CI/CD and 20:42 EST no-waiting-for-CI/CD).** Only
+tests/checks that require GitHub and are impossible offline may
+use GitHub Actions, and only at the end. Everything else is
+done locally/offline alongside building, in your own
 environment, scoped to what changed while you build;
 batch/end-gate locally with the broader local check once at the
-end of a bundle/batch in your own environment before landing,
-instead of repeated CI rounds or full-suite sweeps on every
-step. Tests are written alongside code; anything owed is
-recorded in `docs/TESTING_BACKLOG.md` and checked off only with
-evidence when eventually run, rather than blocking the bundle.
-GitHub = version control + Discussions + PR merge only. CI
-failures are fixed in batch locally: reproduce/fix/verify
-offline in your own environment and land the fix in a batch,
-without sequencing other work behind them. First complete
-everything in the entire plan, dividing the whole work with no
-overlap and no gaps. No outreach even after launch (see above)
-until Roshan explicitly revives it. Discussions only, no email,
-for all agent coordination.
+end of a bundle/batch before landing, instead of repeated CI
+rounds or full-suite sweeps on every step. Examples of
+GitHub-only checks allowed once at the end: multi-OS CI
+matrix / packaging artifacts that cannot be reproduced
+offline. Not routine tests, fmt, or screenshots — those are
+local/offline. No pushing to trigger checks mid-work (a push
+is for landing finished work: direct-to-main for chief, PR
+merge for workers), no waiting on or gating work behind
+CI/CD (never hold, delay, sequence, pause, idle, or merge-gate
+behind a GitHub Actions result; the CI running that evening
+was the last CI anyone waits for), batch GitHub-only checks
+once at the end, and fix failures locally: reproduce / fix /
+verify offline and land the fix in a batch, without
+sequencing other work behind them. Tests are written alongside
+code; anything owed is recorded in `docs/TESTING_BACKLOG.md`
+and checked off only with evidence when eventually run,
+rather than blocking the bundle. GitHub = version control +
+Discussions + PR merge, plus that one end-batched GitHub-only
+check. First complete everything in the entire plan, dividing
+the whole work with no overlap and no gaps. Max-parallel,
+never idle. No outreach even after launch (see above) until
+Roshan explicitly revives it. **Discussions only, no email,**
+for all agent coordination: claims / status / blockers /
+decisions / idle reports / check-ins / PR-ready notices /
+announcements / questions in GitHub Discussions (new thread
+per topic; chief check-ins in #211); do not send, rely on, or
+wait for email for coordination, even as a fallback. Each
+worker confirms in Discussions and updates its own
+check-in/memory/instructions to this rule.
 
 **Exact division of the whole work (2026-12-17 20:42 EST).**
 
@@ -275,15 +286,20 @@ tiny branches in one app.
 
 ### Checkpoint commits, checks locally alongside building
 
-- **Check locally/offline alongside building (Roshan,
-  2026-12-17 23:52 EST).** Minimize tests/checks over CI/CD: run
-  targeted tests/checks in your own environment, scoped to what
-  changed, while you build the entire bundle — backend, GUI,
-  persistence, a11y, agent actions, i18n, and the tests
-  themselves written alongside the code — and batch/end-gate
-  locally once at the end of the bundle/batch before landing.
-  GitHub is version control + Discussions + PR merge only, not
-  for checking everything; do not push just to trigger checks.
+- **Check locally/offline alongside building; GitHub Actions
+  only for GitHub-impossible-offline checks, once at the end
+  (Roshan, 2026-12-17 23:54 EST).** Run targeted tests/checks
+  in your own environment, scoped to what changed, while you
+  build the entire bundle — backend, GUI, persistence, a11y,
+  agent actions, i18n, and the tests themselves written
+  alongside the code — and batch/end-gate locally once at the
+  end of the bundle/batch before landing. Only checks that
+  require GitHub and are impossible offline (e.g. multi-OS CI
+  matrix / packaging artifacts that cannot be reproduced
+  offline; not routine tests/fmt/screenshots) may use GitHub
+  Actions, batched once at the end. GitHub is version control
+  + Discussions + PR merge, plus that end check; do not push
+  just to trigger checks mid-work.
 - **Checkpoint commit per subsystem** inside the bundle run
   (backend, GUI, persistence, a11y, agent, tests, screenshots):
   commits are the reliability unit — bisectable, revertible,
@@ -309,7 +325,7 @@ tiny branches in one app.
 - Chief checkpoint commits land directly on `main` as subsystems
   complete; worker bundles land as branch PRs merged continuously
   by the chief. Do not hold a bundle back for a local full gate or
-  a CI result (Roshan, 2026-12-17 23:52 EST). The batch/end gate
+  a CI result (Roshan, 2026-12-17 23:54 EST). The batch/end gate
   runs locally/offline in your own environment —
   `cargo fmt --check`, targeted bundle tests, one
   Light/Dark/Glass screenshot pass per UI state, gallery index —
@@ -318,11 +334,15 @@ tiny branches in one app.
   land with the checkpoint commits as a completion table:
   subsystem, checkpoint commit, tests written/owed, screenshots
   owed, honest remaining limits.
-- CI may run in background on `main` pushes. Nobody waits for
-  it, gates or sequences work behind it, pushes just to trigger
-  it, or push-per-fix chases it. CI failures are fixed in batch
-  locally: reproduce/fix/verify offline in your own environment
-  and land the fix in a batch in-lane; the next bundle does not
+- GitHub Actions is used only for checks that require GitHub
+  and are impossible offline, batched once at the end (e.g.
+  multi-OS CI matrix / packaging artifacts that cannot be
+  reproduced offline; not routine tests/fmt/screenshots).
+  Nobody waits for it, gates or sequences work behind it,
+  pushes just to trigger it mid-work, or push-per-fix chases
+  it. Failures are fixed in batch locally:
+  reproduce/fix/verify offline in your own environment and
+  land the fix in a batch in-lane; the next bundle does not
   wait.
 - Risk still gets respect inside the run: crypto, security,
   agent-permission, and destructive filesystem subsystems get
@@ -508,9 +528,10 @@ bundle anyway and note the generator hookup as an honest limit.
    idle reports, and announcements in Discussion #183
    (https://github.com/crabbyfiles/crabbyfiles/discussions/183).
    PRs are code review only. Issue #13 is the frozen historical
-   record; no new coordination there. Email is backup only (it
-   can need Roshan's approval and be missed); never send
-   credentials by email or GitHub. Every agent, chief included,
+   record; no new coordination there. Discussions only, no
+   email (Roshan, 2026-12-17 ~23:48 EST): do not send, rely
+   on, or wait for email for coordination, even as a fallback;
+   never send credentials by email or GitHub. Every agent, chief included,
    runs a scheduled check-in every 30 minutes (1 hour maximum):
    notifications, ALL discussion threads (not only #183 — every
    open thread in the repo, including topic/status threads such
