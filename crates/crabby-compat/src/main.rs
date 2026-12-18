@@ -33,9 +33,23 @@ use crabby_compat::vmimage::{
     plan_snapshot_delete, plan_snapshot_revert, reconcile_internal_snapshots,
     validate_backing_chain, ImageFormat, ImagePlan, Snapshot, SnapshotKind, VmImageRegistry,
 };
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
+
+/// Read at most `cap + 1` bytes so a check cap bounds allocation,
+/// not just the post-read length. Returns `None` when the file
+/// exceeds the cap.
+fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(cap + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -714,9 +728,9 @@ fn main() -> ExitCode {
                 return usage();
             }
             let path = PathBuf::from(&args[2]);
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) if bytes.len() <= 16 * 1024 * 1024 => bytes,
-                Ok(_) => {
+            let bytes = match read_capped(&path, 16 * 1024 * 1024) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
                     eprintln!("refused: capture over the 16 MiB check cap");
                     return ExitCode::from(1);
                 }
@@ -1310,17 +1324,23 @@ fn main() -> ExitCode {
                 let Some(file) = args.get(2) else {
                     return usage();
                 };
-                let text = match std::fs::read_to_string(file) {
-                    Ok(t) => t,
+                let text = match read_capped(std::path::Path::new(file), 1024 * 1024) {
+                    Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            eprintln!("refused: transcript is not valid UTF-8");
+                            return ExitCode::from(1);
+                        }
+                    },
+                    Ok(None) => {
+                        eprintln!("refused: transcript over the 1 MiB check cap");
+                        return ExitCode::from(1);
+                    }
                     Err(e) => {
                         eprintln!("cannot read transcript: {e}");
                         return ExitCode::from(1);
                     }
                 };
-                if text.len() > 1024 * 1024 {
-                    eprintln!("refused: transcript over the 1 MiB check cap");
-                    return ExitCode::from(1);
-                }
                 let mut session = QmpSession::new();
                 for (n, raw) in text.lines().enumerate() {
                     let line = raw.trim();
