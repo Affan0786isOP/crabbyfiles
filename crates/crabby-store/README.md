@@ -143,7 +143,19 @@ missing/revoked blockers, satisfied dependencies not
 force-updated, batch download/peak totals with disk preflight
 (`preflight::assess_batch`). It installs and removes nothing; a
 conflict with an installed app blocks instead of proposing an
-uninstall. Agent `health` verb reports catalog/install counts,
+uninstall. Leap-6 wired it into the CLI
+(`--resolve-install --request <app>... [--depends
+<app>:<dep>[@<min>] ...] [--conflicts <app>:<other> ...]
+[--manifest-file <signed> --pubkey <hex>] [--installed ...]
+[--free-disk-bytes <n>]`, plan only, exits nonzero when
+blocked or short on disk) and the agent facade
+(`resolve_plan`, read-only, audited, oversized inputs
+refused). Offered versions/sizes/revocation come solely from
+the signature-verified manifest — with none loaded that is an
+explicit blocker and only already-satisfied installed apps
+resolve; relations stay caller-declared until the signed
+manifest carries dependency lines. GUI wiring and bus
+registration are still owed. Agent `health` verb reports catalog/install counts,
 update/revocation state and honest blockers (no pinned key / no
 verified manifest / expired manifest). Manifest validation caps
 aggregate artifact bytes (32 GiB), artifact URL length, and
