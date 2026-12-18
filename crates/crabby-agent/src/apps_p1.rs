@@ -246,6 +246,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // URLs+titles (history only with its facade
                 // grant, but the rows are sensitive either way).
                 | "suggestions"
+                // Group names are user text and member indices
+                // map the open-tab strip: sensitive like
+                // list_tabs, not a readonly freebie.
+                | "list_tab_groups"
         ) | (
             "mail",
             "read_message"
@@ -255,6 +259,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "export_message_eml"
                 | "export_folder_mbox"
                 | "unsubscribe_actions"
+                // From/authserv/reply-to domains and recorded
+                // identities are address metadata.
+                | "sender_authentication"
                 | "calendar_invite"
                 | "sieve_preview"
                 | "generate_sieve_from_rules"
@@ -495,6 +502,34 @@ fn tab_json(t: &crabby_browser::TabView) -> Json {
         ("pinned", Json::Bool(t.pinned)),
         ("active", Json::Bool(t.active)),
         ("load_state", Json::s(t.load_state)),
+        (
+            "group_id",
+            t.group_id
+                .map(|id| Json::Num(id as f64))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "group_name",
+            t.group_name.as_ref().map(Json::s).unwrap_or(Json::Null),
+        ),
+    ])
+}
+
+fn tab_group_json(g: &crabby_browser::TabGroupView) -> Json {
+    Json::obj(vec![
+        ("id", Json::Num(g.id as f64)),
+        ("name", Json::s(&g.name)),
+        ("color", Json::s(g.color)),
+        ("collapsed", Json::Bool(g.collapsed)),
+        (
+            "member_indices",
+            Json::Arr(
+                g.member_indices
+                    .iter()
+                    .map(|i| Json::Num(*i as f64))
+                    .collect(),
+            ),
+        ),
     ])
 }
 
@@ -504,6 +539,25 @@ fn history_json(h: &crabby_browser::HistoryEntry) -> Json {
         ("title", Json::s(&h.title)),
         ("last_visited", Json::Num(h.last_visited as f64)),
         ("visit_count", Json::Num(h.visit_count as f64)),
+    ])
+}
+
+/// Undo payload restoring one tab's prior group membership.
+/// `group_id` 0 means ungrouped; name/color/collapsed ride
+/// along so a group pruned as empty by the original move can
+/// be recreated (with a fresh id) on undo.
+fn membership_payload(tab_id: u64, prior: Option<(u64, String, &'static str, bool)>) -> Json {
+    let (group_id, name, color, collapsed) = match prior {
+        Some((id, name, color, collapsed)) => (id, name, color, collapsed),
+        None => (0, String::new(), "grey", false),
+    };
+    Json::obj(vec![
+        ("op", Json::s("restore_tab_group_membership")),
+        ("tab_id", Json::Num(tab_id as f64)),
+        ("group_id", Json::Num(group_id as f64)),
+        ("name", Json::s(name)),
+        ("color", Json::s(color)),
+        ("collapsed", Json::Bool(collapsed)),
     ])
 }
 
@@ -536,6 +590,44 @@ impl SemanticApp for BrowserApp {
                 verb("close_tab", true, &[("index", "integer", true)]),
                 verb("activate_tab", true, &[("index", "integer", true)]),
                 verb("toggle_pin_tab", true, &[("index", "integer", true)]),
+                // Leap-8 tab groups: gate classes exactly as
+                // the facade declares them (list = can_read;
+                // the eight edits = control + confirmation;
+                // close = destructive, always confirmed).
+                verb("list_tab_groups", false, &[]),
+                verb(
+                    "create_tab_group",
+                    true,
+                    &[
+                        ("indices", "array", true),
+                        ("name", "string", false),
+                        ("color", "string", false),
+                    ],
+                ),
+                verb(
+                    "rename_tab_group",
+                    true,
+                    &[("id", "integer", true), ("name", "string", true)],
+                ),
+                verb(
+                    "set_tab_group_color",
+                    true,
+                    &[("id", "integer", true), ("color", "string", true)],
+                ),
+                verb(
+                    "toggle_tab_group_collapsed",
+                    true,
+                    &[("id", "integer", true)],
+                ),
+                verb(
+                    "add_tab_to_group",
+                    true,
+                    &[("index", "integer", true), ("group_id", "integer", true)],
+                ),
+                verb("remove_tab_from_group", true, &[("index", "integer", true)]),
+                verb("ungroup_tabs", true, &[("id", "integer", true)]),
+                verb("group_tabs_by_site", true, &[]),
+                destructive("close_tab_group", &[("id", "integer", true)]),
                 verb("restore_closed_tab", true, &[]),
                 verb(
                     "add_bookmark",
@@ -747,6 +839,8 @@ impl SemanticApp for BrowserApp {
                 ok_read(Json::obj(vec![
                     ("tabs", Json::Num(h.tabs as f64)),
                     ("pinned_tabs", Json::Num(h.pinned_tabs as f64)),
+                    ("tab_groups", Json::Num(h.tab_groups as f64)),
+                    ("grouped_tabs", Json::Num(h.grouped_tabs as f64)),
                     ("active_index", Json::Num(h.active_index as f64)),
                     ("recently_closed", Json::Num(h.recently_closed as f64)),
                     ("bookmarks", Json::Num(h.bookmarks as f64)),
@@ -874,6 +968,244 @@ impl SemanticApp for BrowserApp {
                         ("op", Json::s("toggle_pin_tab_id")),
                         ("id", Json::Num(tab.id as f64)),
                     ]),
+                )
+            }
+            "list_tab_groups" => {
+                let groups: Vec<Json> = self
+                    .api
+                    .list_tab_groups()
+                    .map_err(classify)?
+                    .iter()
+                    .map(tab_group_json)
+                    .collect();
+                ok_read(Json::obj(vec![("groups", Json::Arr(groups))]))
+            }
+            "create_tab_group" => {
+                let indices =
+                    opt_u64_arr(args, "indices").ok_or_else(|| BusError::InvalidInput {
+                        reason: "missing integer-array argument \"indices\"".into(),
+                    })?;
+                let group = self
+                    .api
+                    .create_tab_group(
+                        &indices,
+                        opt_str(args, "name").unwrap_or(""),
+                        opt_str(args, "color"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("group", tab_group_json(&group))]),
+                    format!("Ungroup tab group {} (tabs stay open)", group.id),
+                    Json::obj(vec![
+                        ("op", Json::s("ungroup_tab_group")),
+                        ("id", Json::Num(group.id as f64)),
+                    ]),
+                )
+            }
+            "rename_tab_group" => {
+                let id = arg_u64(args, "id")?;
+                let previous = self.api.session.group(id).map(|g| g.name.clone());
+                let group = self
+                    .api
+                    .rename_tab_group(id, arg_str(args, "name")?, confirmed, now)
+                    .map_err(classify)?;
+                match previous {
+                    Some(name) => ok_undoable(
+                        Json::obj(vec![("group", tab_group_json(&group))]),
+                        format!("Rename tab group {id} back"),
+                        Json::obj(vec![
+                            ("op", Json::s("rename_tab_group")),
+                            ("id", Json::Num(id as f64)),
+                            ("name", Json::s(name)),
+                        ]),
+                    ),
+                    None => ok_mutated(
+                        Json::obj(vec![("group", tab_group_json(&group))]),
+                        "rename the group again to undo",
+                    ),
+                }
+            }
+            "set_tab_group_color" => {
+                let id = arg_u64(args, "id")?;
+                let previous = self.api.session.group(id).map(|g| g.color.name());
+                let group = self
+                    .api
+                    .set_tab_group_color(id, arg_str(args, "color")?, confirmed, now)
+                    .map_err(classify)?;
+                match previous {
+                    Some(color) => ok_undoable(
+                        Json::obj(vec![("group", tab_group_json(&group))]),
+                        format!("Restore tab group {id} color {color}"),
+                        Json::obj(vec![
+                            ("op", Json::s("set_tab_group_color")),
+                            ("id", Json::Num(id as f64)),
+                            ("color", Json::s(color)),
+                        ]),
+                    ),
+                    None => ok_mutated(
+                        Json::obj(vec![("group", tab_group_json(&group))]),
+                        "set another color to undo",
+                    ),
+                }
+            }
+            "toggle_tab_group_collapsed" => {
+                let id = arg_u64(args, "id")?;
+                let group = self
+                    .api
+                    .toggle_tab_group_collapsed(id, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("group", tab_group_json(&group))]),
+                    format!("Toggle tab group {id} collapsed back"),
+                    Json::obj(vec![
+                        ("op", Json::s("toggle_tab_group_collapsed")),
+                        ("id", Json::Num(id as f64)),
+                    ]),
+                )
+            }
+            "add_tab_to_group" => {
+                let index = arg_u64(args, "index")? as usize;
+                let group_id = arg_u64(args, "group_id")?;
+                // Snapshot prior membership (by tab id: adding
+                // gathers the group and may reorder the strip)
+                // so undo restores it exactly, recreating a
+                // prior group that the move pruned as empty.
+                let prior = self.api.session.tabs().get(index).map(|t| {
+                    let group = t
+                        .group_id
+                        .and_then(|gid| self.api.session.group(gid))
+                        .map(|g| (g.id, g.name.clone(), g.color.name(), g.collapsed));
+                    (t.id, group)
+                });
+                let group = self
+                    .api
+                    .add_tab_to_group(index, group_id, confirmed, now)
+                    .map_err(classify)?;
+                match prior {
+                    Some((tab_id, prior_group)) => ok_undoable(
+                        Json::obj(vec![("group", tab_group_json(&group))]),
+                        format!("Restore tab {tab_id} prior group membership"),
+                        membership_payload(tab_id, prior_group),
+                    ),
+                    None => ok_mutated(
+                        Json::obj(vec![("group", tab_group_json(&group))]),
+                        "remove the tab from the group to undo",
+                    ),
+                }
+            }
+            "remove_tab_from_group" => {
+                let index = arg_u64(args, "index")? as usize;
+                let prior = self.api.session.tabs().get(index).map(|t| {
+                    let group = t
+                        .group_id
+                        .and_then(|gid| self.api.session.group(gid))
+                        .map(|g| (g.id, g.name.clone(), g.color.name(), g.collapsed));
+                    (t.id, group)
+                });
+                let tab = self
+                    .api
+                    .remove_tab_from_group(index, confirmed, now)
+                    .map_err(classify)?;
+                match prior {
+                    Some((tab_id, Some(prior_group))) => ok_undoable(
+                        Json::obj(vec![("tab", tab_json(&tab))]),
+                        format!("Restore tab {tab_id} to its group"),
+                        membership_payload(tab_id, Some(prior_group)),
+                    ),
+                    _ => ok_mutated(
+                        Json::obj(vec![("tab", tab_json(&tab))]),
+                        "add the tab back to a group to undo",
+                    ),
+                }
+            }
+            "ungroup_tabs" => {
+                let id = arg_u64(args, "id")?;
+                let snapshot = self.api.session.group(id).map(|g| {
+                    (
+                        g.name.clone(),
+                        g.color.name(),
+                        g.collapsed,
+                        self.api
+                            .session
+                            .group_members(id)
+                            .iter()
+                            .filter_map(|i| self.api.session.tabs().get(*i))
+                            .map(|t| t.id)
+                            .collect::<Vec<u64>>(),
+                    )
+                });
+                let freed = self
+                    .api
+                    .ungroup_tabs(id, confirmed, now)
+                    .map_err(classify)?;
+                match snapshot {
+                    Some((name, color, collapsed, tab_ids)) => ok_undoable(
+                        Json::obj(vec![("freed", Json::Num(freed as f64))]),
+                        format!("Recreate tab group {id} from its {freed} tab(s)"),
+                        Json::obj(vec![
+                            ("op", Json::s("recreate_tab_group")),
+                            (
+                                "tab_ids",
+                                Json::Arr(tab_ids.iter().map(|t| Json::Num(*t as f64)).collect()),
+                            ),
+                            ("name", Json::s(name)),
+                            ("color", Json::s(color)),
+                            ("collapsed", Json::Bool(collapsed)),
+                        ]),
+                    ),
+                    None => ok_mutated(
+                        Json::obj(vec![("freed", Json::Num(freed as f64))]),
+                        "create the group again to undo",
+                    ),
+                }
+            }
+            "group_tabs_by_site" => {
+                let before: Vec<u64> = self.api.session.groups().iter().map(|g| g.id).collect();
+                let groups = self
+                    .api
+                    .group_tabs_by_site(confirmed, now)
+                    .map_err(classify)?;
+                let created: Vec<u64> = groups
+                    .iter()
+                    .map(|g| g.id)
+                    .filter(|id| !before.contains(id))
+                    .collect();
+                let result = Json::obj(vec![
+                    (
+                        "groups",
+                        Json::Arr(groups.iter().map(tab_group_json).collect()),
+                    ),
+                    ("created", Json::Num(created.len() as f64)),
+                ]);
+                if created.is_empty() {
+                    ok_mutated(result, "no site had 2+ ungrouped tabs; nothing changed")
+                } else {
+                    ok_undoable(
+                        result,
+                        format!("Ungroup the {} site group(s) just created", created.len()),
+                        Json::obj(vec![
+                            ("op", Json::s("ungroup_tab_groups")),
+                            (
+                                "ids",
+                                Json::Arr(created.iter().map(|id| Json::Num(*id as f64)).collect()),
+                            ),
+                        ]),
+                    )
+                }
+            }
+            "close_tab_group" => {
+                // Destructive class: confirmation always
+                // required (descriptor + facade gate agree).
+                let id = arg_u64(args, "id")?;
+                let closed = self
+                    .api
+                    .close_tab_group(id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("closed", Json::Num(closed as f64))]),
+                    "restore_closed_tab brings tabs back one at a time; the group itself is not restored",
                 )
             }
             "restore_closed_tab" => {
@@ -1453,6 +1785,129 @@ impl SemanticApp for BrowserApp {
                 self.api.history.restore(entries);
                 Ok(Json::obj(vec![("url", Json::s(url))]))
             }
+            Some("ungroup_tab_group") => {
+                let id = arg_u64(payload, "id")?;
+                let freed = self.api.ungroup_tabs(id, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("freed", Json::Num(freed as f64))]))
+            }
+            Some("ungroup_tab_groups") => {
+                let ids = opt_u64_arr(payload, "ids").unwrap_or_default();
+                let mut freed = 0usize;
+                for id in ids {
+                    // A group already dissolved since is not a
+                    // failure: undo's end state already holds.
+                    if self.api.session.group(id as u64).is_some() {
+                        freed += self
+                            .api
+                            .ungroup_tabs(id as u64, true, now)
+                            .map_err(classify)?;
+                    }
+                }
+                Ok(Json::obj(vec![("freed", Json::Num(freed as f64))]))
+            }
+            Some("rename_tab_group") => {
+                let id = arg_u64(payload, "id")?;
+                let group = self
+                    .api
+                    .rename_tab_group(id, &str_arg("name"), true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("group", tab_group_json(&group))]))
+            }
+            Some("set_tab_group_color") => {
+                let id = arg_u64(payload, "id")?;
+                let group = self
+                    .api
+                    .set_tab_group_color(id, &str_arg("color"), true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("group", tab_group_json(&group))]))
+            }
+            Some("toggle_tab_group_collapsed") => {
+                let id = arg_u64(payload, "id")?;
+                let group = self
+                    .api
+                    .toggle_tab_group_collapsed(id, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("group", tab_group_json(&group))]))
+            }
+            Some("restore_tab_group_membership") => {
+                let tab_id = arg_u64(payload, "tab_id")?;
+                let group_id = arg_u64(payload, "group_id")?;
+                let index = self
+                    .api
+                    .session
+                    .tabs()
+                    .iter()
+                    .position(|t| t.id == tab_id)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: format!("tab {tab_id} no longer exists"),
+                    })?;
+                if group_id == 0 {
+                    if self.api.session.tabs()[index].group_id.is_some() {
+                        self.api
+                            .remove_tab_from_group(index, true, now)
+                            .map_err(classify)?;
+                    }
+                    return Ok(Json::obj(vec![("tab_id", Json::Num(tab_id as f64))]));
+                }
+                let group = if self.api.session.group(group_id).is_some() {
+                    self.api
+                        .add_tab_to_group(index, group_id, true, now)
+                        .map_err(classify)?
+                } else {
+                    // Prior group was pruned as empty: recreate
+                    // it around this tab (fresh id).
+                    let color = str_arg("color");
+                    let created = self
+                        .api
+                        .create_tab_group(
+                            &[index],
+                            &str_arg("name"),
+                            Some(color.as_str()),
+                            true,
+                            now,
+                        )
+                        .map_err(classify)?;
+                    if opt_bool(payload, "collapsed", false) {
+                        self.api
+                            .toggle_tab_group_collapsed(created.id, true, now)
+                            .map_err(classify)?
+                    } else {
+                        created
+                    }
+                };
+                Ok(Json::obj(vec![("group", tab_group_json(&group))]))
+            }
+            Some("recreate_tab_group") => {
+                let tab_ids = opt_u64_arr(payload, "tab_ids").unwrap_or_default();
+                let indices: Vec<usize> = tab_ids
+                    .iter()
+                    .filter_map(|tab_id| {
+                        self.api
+                            .session
+                            .tabs()
+                            .iter()
+                            .position(|t| t.id == *tab_id as u64)
+                    })
+                    .collect();
+                if indices.is_empty() {
+                    return Err(BusError::Failed {
+                        reason: "none of the group's tabs still exist".into(),
+                    });
+                }
+                let color = str_arg("color");
+                let group = self
+                    .api
+                    .create_tab_group(&indices, &str_arg("name"), Some(color.as_str()), true, now)
+                    .map_err(classify)?;
+                let group = if opt_bool(payload, "collapsed", false) {
+                    self.api
+                        .toggle_tab_group_collapsed(group.id, true, now)
+                        .map_err(classify)?
+                } else {
+                    group
+                };
+                Ok(Json::obj(vec![("group", tab_group_json(&group))]))
+            }
             _ => Err(BusError::Failed {
                 reason: "unknown browser undo token".into(),
             }),
@@ -1605,6 +2060,9 @@ impl SemanticApp for MailApp {
                     ],
                 ),
                 verb("unsubscribe_actions", false, &[("id", "string", true)]),
+                // Leap-8: can_read header metadata, read-only
+                // (sensitive at the bus: domains/identities).
+                verb("sender_authentication", false, &[("id", "string", true)]),
                 verb("calendar_invite", false, &[("id", "string", true)]),
                 verb(
                     "create_rsvp_draft",
@@ -2023,6 +2481,72 @@ impl SemanticApp for MailApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("actions", Json::Arr(items))]))
+            }
+            "sender_authentication" => {
+                // Header metadata under can_read (facade);
+                // sensitive at the bus because domains and
+                // recorded identities ride along. None (no auth
+                // headers at import) is a result, not an error.
+                let auth = self
+                    .api
+                    .sender_authentication(arg_str(args, "id")?)
+                    .map_err(classify)?;
+                let method_json = |m: &crabby_mail::MethodOutcome| {
+                    Json::obj(vec![
+                        ("method", Json::s(&m.method)),
+                        ("result", Json::s(m.result.as_str())),
+                        (
+                            "domain",
+                            m.domain.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "identity",
+                            m.identity.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                    ])
+                };
+                let value = match &auth {
+                    None => Json::Null,
+                    Some(a) => Json::obj(vec![
+                        ("verdict", Json::s(a.verdict.as_str())),
+                        ("summary", Json::s(a.summary_line())),
+                        (
+                            "authserv_id",
+                            a.authserv_id.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        ("from_domain", Json::s(&a.from_domain)),
+                        (
+                            "spf",
+                            a.spf.as_ref().map(&method_json).unwrap_or(Json::Null),
+                        ),
+                        ("dkim", Json::Arr(a.dkim.iter().map(&method_json).collect())),
+                        (
+                            "dmarc",
+                            a.dmarc.as_ref().map(&method_json).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "other_methods",
+                            Json::Arr(a.other_methods.iter().map(&method_json).collect()),
+                        ),
+                        (
+                            "dkim_signature_domains",
+                            strs_json(&a.dkim_signature_domains),
+                        ),
+                        ("display_name_warning", Json::Bool(a.display_name_warning)),
+                        (
+                            "reply_to_domain",
+                            a.reply_to_domain
+                                .as_ref()
+                                .map(Json::s)
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "reasons",
+                            Json::Arr(a.reasons.iter().map(|r| Json::s(r.as_str())).collect()),
+                        ),
+                    ]),
+                };
+                ok_read(Json::obj(vec![("authentication", value)]))
             }
             "calendar_invite" => {
                 let invite = self
