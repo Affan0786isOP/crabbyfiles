@@ -132,8 +132,14 @@ impl Default for SilentOptions {
 }
 
 impl SilentOptions {
+    /// Strict parsing: a repeated switch, conflicting
+    /// scope/silence switches, a value on a boolean switch, or
+    /// an empty value are refused instead of silently
+    /// last-winning — `/DIR=a /DIR=b` must never quietly
+    /// retarget an install or uninstall.
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut o = SilentOptions::default();
+        let mut seen: Vec<&'static str> = Vec::new();
         for arg in args {
             let body = arg
                 .strip_prefix('/')
@@ -143,42 +149,118 @@ impl SilentOptions {
                 Some((n, v)) => (n, Some(v.trim_matches('"').to_string())),
                 None => (body, None),
             };
-            let need = |v: &Option<String>| {
-                v.clone()
-                    .ok_or_else(|| format!("/{name} needs a value, e.g. /{name}=..."))
+            // Canonical name for repeat detection (aliases share one).
+            let canon: &'static str = match name.to_ascii_uppercase().as_str() {
+                "SILENT" => "SILENT",
+                "VERYSILENT" => "VERYSILENT",
+                "SUPPRESSMSGBOXES" => "SUPPRESSMSGBOXES",
+                "NORESTART" => "NORESTART",
+                "DRYRUN" | "DRY-RUN" => "DRYRUN",
+                "FORCE" => "FORCE",
+                "CURRENTUSER" => "CURRENTUSER",
+                "ALLUSERS" => "ALLUSERS",
+                "TYPE" => "TYPE",
+                "COMPONENTS" => "COMPONENTS",
+                "TASKS" => "TASKS",
+                "DIR" => "DIR",
+                "LOG" => "LOG",
+                other => return Err(format!("unknown switch /{other} (see --help)")),
             };
-            match name.to_ascii_uppercase().as_str() {
-                "SILENT" => o.silent = true,
+            if seen.contains(&canon) {
+                return Err(format!("repeated switch /{canon} (see --help)"));
+            }
+            seen.push(canon);
+            let need = |v: &Option<String>| match v {
+                Some(v) if !v.is_empty() => Ok(v.clone()),
+                _ => Err(format!("/{canon} needs a value, e.g. /{canon}=...")),
+            };
+            let no_value = |v: &Option<String>| match v {
+                None => Ok(()),
+                Some(_) => Err(format!("/{canon} takes no value (see --help)")),
+            };
+            match canon {
+                "SILENT" => {
+                    no_value(&value)?;
+                    if seen.contains(&"VERYSILENT") {
+                        return Err("/SILENT and /VERYSILENT conflict (pick one)".into());
+                    }
+                    o.silent = true;
+                }
                 "VERYSILENT" => {
+                    no_value(&value)?;
+                    if seen.contains(&"SILENT") {
+                        return Err("/SILENT and /VERYSILENT conflict (pick one)".into());
+                    }
                     o.silent = true;
                     o.very_silent = true;
                 }
-                "SUPPRESSMSGBOXES" => o.suppress_msg_boxes = true,
-                "NORESTART" => o.no_restart = true,
-                "DRYRUN" | "DRY-RUN" => o.dry_run = true,
-                "FORCE" => o.force = true,
-                "CURRENTUSER" => o.scope = Scope::CurrentUser,
-                "ALLUSERS" => o.scope = Scope::AllUsers,
+                "SUPPRESSMSGBOXES" => {
+                    no_value(&value)?;
+                    o.suppress_msg_boxes = true;
+                }
+                "NORESTART" => {
+                    no_value(&value)?;
+                    o.no_restart = true;
+                }
+                "DRYRUN" => {
+                    no_value(&value)?;
+                    o.dry_run = true;
+                }
+                "FORCE" => {
+                    no_value(&value)?;
+                    o.force = true;
+                }
+                "CURRENTUSER" => {
+                    no_value(&value)?;
+                    if seen.contains(&"ALLUSERS") {
+                        return Err("/CURRENTUSER and /ALLUSERS conflict (pick one)".into());
+                    }
+                    o.scope = Scope::CurrentUser;
+                }
+                "ALLUSERS" => {
+                    no_value(&value)?;
+                    if seen.contains(&"CURRENTUSER") {
+                        return Err("/CURRENTUSER and /ALLUSERS conflict (pick one)".into());
+                    }
+                    o.scope = Scope::AllUsers;
+                }
                 "TYPE" => {
-                    o.install_type = Some(match need(&value)?.to_ascii_lowercase().as_str() {
+                    let t = match need(&value)?.to_ascii_lowercase().as_str() {
                         "full" => InstallType::Full,
                         "compact" => InstallType::Compact,
                         "custom" => InstallType::Custom,
                         other => {
                             return Err(format!("unknown /TYPE={other} (full|compact|custom)"))
                         }
-                    })
+                    };
+                    if o.components.is_some() && t != InstallType::Custom {
+                        return Err("/COMPONENTS needs /TYPE=custom (or no /TYPE)".into());
+                    }
+                    o.install_type = Some(t);
                 }
                 "COMPONENTS" => {
-                    o.components = Some(split_list(&need(&value)?));
+                    if matches!(o.install_type, Some(t) if t != InstallType::Custom) {
+                        return Err("/COMPONENTS needs /TYPE=custom (or no /TYPE)".into());
+                    }
+                    let list = split_list(&need(&value)?);
+                    if list.is_empty() {
+                        return Err("/COMPONENTS needs at least one component".into());
+                    }
+                    o.components = Some(list);
                     if o.install_type.is_none() {
                         o.install_type = Some(InstallType::Custom);
                     }
                 }
-                "TASKS" => o.tasks = split_list(&need(&value)?),
+                "TASKS" => {
+                    let list = split_list(&need(&value)?);
+                    if list.is_empty() {
+                        return Err("/TASKS needs at least one task".into());
+                    }
+                    o.tasks = list;
+                }
                 "DIR" => o.dir = Some(PathBuf::from(need(&value)?)),
                 "LOG" => o.log = Some(PathBuf::from(need(&value)?)),
-                other => return Err(format!("unknown switch /{other} (see --help)")),
+                _ => unreachable!("canon checked above"),
             }
         }
         Ok(o)
@@ -1622,6 +1704,36 @@ mod tests {
         assert!(SilentOptions::parse(&["plain".into()]).is_err());
         let c = SilentOptions::parse(&["/COMPONENTS=core,apps\\terminal".into()]).unwrap();
         assert_eq!(c.install_type, Some(InstallType::Custom));
+        // /TYPE=custom + /COMPONENTS (the round-trip shape) stays valid.
+        assert!(SilentOptions::parse(&["/TYPE=custom".into(), "/COMPONENTS=core".into(),]).is_ok());
+    }
+
+    #[test]
+    fn silent_switches_repeats_and_conflicts_refused() {
+        for args in [
+            vec!["/DIR=/a", "/DIR=/b"],
+            vec!["/TYPE=full", "/TYPE=compact"],
+            vec!["/COMPONENTS=core", "/COMPONENTS=shell"],
+            vec!["/TASKS=desktopicon", "/TASKS=folderassoc"],
+            vec!["/LOG=/a.log", "/LOG=/b.log"],
+            vec!["/VERYSILENT", "/VERYSILENT"],
+            vec!["/DRYRUN", "/DRY-RUN"],
+            vec!["/CURRENTUSER", "/ALLUSERS"],
+            vec!["/ALLUSERS", "/CURRENTUSER"],
+            vec!["/SILENT", "/VERYSILENT"],
+            vec!["/VERYSILENT", "/SILENT"],
+            vec!["/FORCE=yes"],
+            vec!["/DIR="],
+            vec!["/DIR=\"\""],
+            vec!["/LOG="],
+            vec!["/COMPONENTS="],
+            vec!["/TASKS=,"],
+            vec!["/TYPE=full", "/COMPONENTS=core"],
+            vec!["/COMPONENTS=core", "/TYPE=full"],
+        ] {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            assert!(SilentOptions::parse(&args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
