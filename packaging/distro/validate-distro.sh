@@ -327,6 +327,24 @@ grep -qx 'label crabby-persistent' "$GRUB_TMP/isolinux/live.cfg" \
   || err "boot-menu hook did not add the persistent isolinux label"
 [ "$(grep -c 'label crabby-persistent' "$GRUB_TMP/isolinux/live.cfg")" = "1" ] \
   || err "persistent isolinux label duplicated (hook not idempotent)"
+# Recovery entry: exactly one per bootloader, crabby.recovery=1,
+# and never any persistent-storage params on the rescue line.
+grep -qx 'menuentry "Crabby Linux (recovery, prototype)" {' "$GRUB_TMP/boot/grub/grub.cfg" \
+  || err "boot-menu hook did not add the recovery GRUB entry"
+[ "$(grep -c 'Crabby Linux (recovery' "$GRUB_TMP/boot/grub/grub.cfg")" = "1" ] \
+  || err "recovery GRUB entry duplicated (hook not idempotent)"
+grep -q 'crabby.recovery=1' "$GRUB_TMP/boot/grub/grub.cfg" \
+  || err "recovery GRUB entry lacks crabby.recovery=1"
+if grep 'crabby.recovery=1' "$GRUB_TMP/boot/grub/grub.cfg" | grep -q 'persistence'; then
+  err "recovery GRUB entry carries persistence params (rescue must not mount persistent volume)"
+fi
+grep -qx 'label crabby-recovery' "$GRUB_TMP/isolinux/live.cfg" \
+  || err "boot-menu hook did not add the recovery isolinux label"
+[ "$(grep -c 'label crabby-recovery' "$GRUB_TMP/isolinux/live.cfg")" = "1" ] \
+  || err "recovery isolinux label duplicated (hook not idempotent)"
+if grep 'crabby.recovery=1' "$GRUB_TMP/isolinux/live.cfg" | grep -q 'persistence'; then
+  err "recovery isolinux label carries persistence params"
+fi
 # Without the theme file the hook must be a harmless no-op.
 rm -rf "$GRUB_TMP/boot/grub/themes"
 printf 'menuentry "Debian GNU/Linux live" { }\n' > "$GRUB_TMP/boot/grub/grub.cfg"
@@ -338,7 +356,7 @@ if grep -q 'persistent' "$GRUB_TMP/boot/grub/grub.cfg"; then
   err "boot-menu hook added persistence without a live entry to derive from"
 fi
 rm -rf "$GRUB_TMP"
-echo "grub hook: wires theme once, rebrands, opt-in persistent entry once, no-op without theme/live entry"
+echo "grub hook: wires theme once, rebrands, opt-in persistent + recovery entries once, no-op without theme/live entry"
 
 # --- boot smoke: gated, wired, never on the normal boot line ---
 grep -qx 'ConditionKernelCommandLine=crabby.smoke=1' \

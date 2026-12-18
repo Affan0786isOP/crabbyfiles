@@ -90,7 +90,9 @@ session desktop; Openbox remains only the WM.)
   branding (hostname `crabby`, os-release overlay hook).
 - Boot: BIOS + UEFI (live-build default), live user `crabby`
   autologin; isolinux splash + GRUB theme wired by the guarded
-  0910 hook, which also derives the opt-in persistent entry.
+  0910 hook, which also derives the opt-in persistent entry
+  and a prototype recovery entry (`crabby.recovery=1`, never
+  persistence params; recovery session tooling still owed).
 - Installer: `crabby-installer`, Calamares-style and dry-run
   only (not Calamares itself; see `docs/DISTRO_INSTALLER.md`
   for why). Real install is gated on the helper/QEMU/hardware
