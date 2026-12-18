@@ -486,9 +486,15 @@ impl SemanticApp for BrowserApp {
                 verb("privacy_settings", false, &[]),
                 verb("search_history", false, &[("query", "string", true)]),
                 verb("top_sites", false, &[("limit", "integer", false)]),
+                // Counts-only, no URLs/titles/history contents:
+                // plain readonly, not sensitive.
+                verb("health", false, &[]),
                 verb("open_tab", true, &[("input", "string", true)]),
                 verb("navigate_active", true, &[("input", "string", true)]),
                 verb("close_tab", true, &[("index", "integer", true)]),
+                verb("activate_tab", true, &[("index", "integer", true)]),
+                verb("toggle_pin_tab", true, &[("index", "integer", true)]),
+                verb("restore_closed_tab", true, &[]),
                 verb(
                     "add_bookmark",
                     true,
@@ -617,6 +623,38 @@ impl SemanticApp for BrowserApp {
                     .collect();
                 ok_read(Json::obj(vec![("history", Json::Arr(items))]))
             }
+            "health" => {
+                let h = self.api.health().map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("tabs", Json::Num(h.tabs as f64)),
+                    ("pinned_tabs", Json::Num(h.pinned_tabs as f64)),
+                    ("active_index", Json::Num(h.active_index as f64)),
+                    ("recently_closed", Json::Num(h.recently_closed as f64)),
+                    ("bookmarks", Json::Num(h.bookmarks as f64)),
+                    ("downloads_total", Json::Num(h.downloads_total as f64)),
+                    ("downloads_active", Json::Num(h.downloads_active as f64)),
+                    ("downloads_complete", Json::Num(h.downloads_complete as f64)),
+                    ("downloads_failed", Json::Num(h.downloads_failed as f64)),
+                    (
+                        "history_entries",
+                        h.history_entries
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("audit_entries", Json::Num(h.audit_entries as f64)),
+                    ("audit_dropped", Json::Num(h.audit_dropped as f64)),
+                    ("https_only", Json::Bool(h.https_only)),
+                    (
+                        "block_third_party_cookies",
+                        Json::Bool(h.block_third_party_cookies),
+                    ),
+                    ("clear_on_exit", Json::Bool(h.clear_on_exit)),
+                    ("can_read", Json::Bool(h.can_read)),
+                    ("can_read_history", Json::Bool(h.can_read_history)),
+                    ("can_control", Json::Bool(h.can_control)),
+                    ("require_confirmation", Json::Bool(h.require_confirmation)),
+                ]))
+            }
             "open_tab" => {
                 let tab = self
                     .api
@@ -668,6 +706,66 @@ impl SemanticApp for BrowserApp {
                     Json::obj(vec![
                         ("op", Json::s("restore_closed")),
                         ("title", Json::s(title)),
+                    ]),
+                )
+            }
+            "activate_tab" => {
+                let index = arg_u64(args, "index")? as usize;
+                let previous_id = self
+                    .api
+                    .session
+                    .tabs()
+                    .get(self.api.session.active_index())
+                    .map(|t| t.id);
+                let tab = self
+                    .api
+                    .activate_tab(index, confirmed, now)
+                    .map_err(classify)?;
+                match previous_id {
+                    Some(id) if id != tab.id => ok_undoable(
+                        Json::obj(vec![("tab", tab_json(&tab))]),
+                        format!("Re-activate tab {id}"),
+                        Json::obj(vec![
+                            ("op", Json::s("activate_tab_id")),
+                            ("id", Json::Num(id as f64)),
+                        ]),
+                    ),
+                    _ => ok_mutated(
+                        Json::obj(vec![("tab", tab_json(&tab))]),
+                        "tab was already active",
+                    ),
+                }
+            }
+            "toggle_pin_tab" => {
+                let index = arg_u64(args, "index")? as usize;
+                let tab = self
+                    .api
+                    .toggle_pin_tab(index, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("tab", tab_json(&tab))]),
+                    format!(
+                        "{} tab {}",
+                        if tab.pinned { "Unpin" } else { "Pin" },
+                        tab.id
+                    ),
+                    Json::obj(vec![
+                        ("op", Json::s("toggle_pin_tab_id")),
+                        ("id", Json::Num(tab.id as f64)),
+                    ]),
+                )
+            }
+            "restore_closed_tab" => {
+                let tab = self
+                    .api
+                    .restore_closed_tab(confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("tab", tab_json(&tab))]),
+                    format!("Close restored tab {} ({})", tab.id, tab.url),
+                    Json::obj(vec![
+                        ("op", Json::s("close_tab_id")),
+                        ("id", Json::Num(tab.id as f64)),
                     ]),
                 )
             }
@@ -891,6 +989,37 @@ impl SemanticApp for BrowserApp {
                 let title = self.api.close_tab(index, true, now).map_err(classify)?;
                 Ok(Json::obj(vec![("closed_title", Json::s(title))]))
             }
+            Some("activate_tab_id") => {
+                let id = arg_u64(payload, "id")?;
+                let index = self
+                    .api
+                    .session
+                    .tabs()
+                    .iter()
+                    .position(|t| t.id == id)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: format!("tab {id} no longer exists"),
+                    })?;
+                let tab = self.api.activate_tab(index, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("tab", tab_json(&tab))]))
+            }
+            Some("toggle_pin_tab_id") => {
+                let id = arg_u64(payload, "id")?;
+                let index = self
+                    .api
+                    .session
+                    .tabs()
+                    .iter()
+                    .position(|t| t.id == id)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: format!("tab {id} no longer exists"),
+                    })?;
+                let tab = self
+                    .api
+                    .toggle_pin_tab(index, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("tab", tab_json(&tab))]))
+            }
             Some("go_back") => {
                 let id = arg_u64(payload, "id")?;
                 let url = str_arg("url");
@@ -1072,6 +1201,9 @@ impl SemanticApp for MailApp {
             "mail",
             self.catalog(),
             &[
+                // Counts-only, no subjects/addresses/folder
+                // names: plain readonly, not sensitive.
+                verb("health", false, &[]),
                 verb("list_folders", false, &[]),
                 verb("list_messages", false, &[("folder_id", "string", true)]),
                 verb(
@@ -1154,6 +1286,38 @@ impl SemanticApp for MailApp {
         now: i64,
     ) -> Result<CallOutcome, BusError> {
         match action {
+            "health" => {
+                let h = self.api.health().map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("accounts", Json::Num(h.accounts as f64)),
+                    (
+                        "configured_accounts",
+                        Json::Num(h.configured_accounts as f64),
+                    ),
+                    ("folders", Json::Num(h.folders as f64)),
+                    ("messages", Json::Num(h.messages as f64)),
+                    ("unread", Json::Num(h.unread as f64)),
+                    ("flagged", Json::Num(h.flagged as f64)),
+                    ("drafts", Json::Num(h.drafts as f64)),
+                    ("rules", Json::Num(h.rules as f64)),
+                    ("enabled_rules", Json::Num(h.enabled_rules as f64)),
+                    ("outbox_queued", Json::Num(h.outbox_queued as f64)),
+                    ("outbox_failed", Json::Num(h.outbox_failed as f64)),
+                    (
+                        "pending_flag_changes",
+                        Json::Num(h.pending_flag_changes as f64),
+                    ),
+                    ("pending_expunges", Json::Num(h.pending_expunges as f64)),
+                    ("pending_appends", Json::Num(h.pending_appends as f64)),
+                    ("audit_entries", Json::Num(h.audit_entries as f64)),
+                    ("audit_dropped", Json::Num(h.audit_dropped as f64)),
+                    ("can_read", Json::Bool(h.can_read)),
+                    ("can_read_body", Json::Bool(h.can_read_body)),
+                    ("can_control", Json::Bool(h.can_control)),
+                    ("can_send", Json::Bool(h.can_send)),
+                    ("require_confirmation", Json::Bool(h.require_confirmation)),
+                ]))
+            }
             "list_folders" => {
                 let items: Vec<Json> = self
                     .api
@@ -4332,6 +4496,41 @@ impl SemanticApp for ArchiveApp {
 
 // ----------------------------------------------------------------- backup
 
+fn backup_health_json(h: &crabby_backup::agent::HealthView) -> Json {
+    Json::obj(vec![
+        ("job_id", Json::s(&h.job_id)),
+        ("enabled", Json::Bool(h.enabled)),
+        ("due_state", Json::s(&h.due_state)),
+        ("due_label", Json::s(&h.due_label)),
+        ("missed_occurrences", Json::Num(h.missed_occurrences as f64)),
+        (
+            "next_run_unix",
+            h.next_run_unix
+                .map(|v| Json::Num(v as f64))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "last_success_unix",
+            h.last_success_unix
+                .map(|v| Json::Num(v as f64))
+                .unwrap_or(Json::Null),
+        ),
+        ("snapshots", Json::Num(h.snapshots as f64)),
+        (
+            "latest_snapshot_id",
+            h.latest_snapshot_id
+                .as_deref()
+                .map(Json::s)
+                .unwrap_or(Json::Null),
+        ),
+        ("latest_files", Json::Num(h.latest_files as f64)),
+        ("latest_bytes", Json::Num(h.latest_bytes as f64)),
+        ("chain_sound", Json::Bool(h.chain_sound)),
+        ("chain_issues", Json::Num(h.chain_issues as f64)),
+        ("chain_warnings", Json::Num(h.chain_warnings as f64)),
+    ])
+}
+
 pub struct BackupApp {
     api: crabby_backup::agent::AgentApi,
 }
@@ -4400,6 +4599,7 @@ impl SemanticApp for BackupApp {
                     ],
                 ),
                 verb("health", false, &[("job_id", "string", true)]),
+                verb("health_all", false, &[]),
                 verb(
                     "compare",
                     false,
@@ -4568,38 +4768,17 @@ impl SemanticApp for BackupApp {
                     .api
                     .health(arg_str(args, "job_id")?, now)
                     .map_err(classify)?;
-                ok_read(Json::obj(vec![
-                    ("job_id", Json::s(&h.job_id)),
-                    ("enabled", Json::Bool(h.enabled)),
-                    ("due_state", Json::s(&h.due_state)),
-                    ("due_label", Json::s(&h.due_label)),
-                    ("missed_occurrences", Json::Num(h.missed_occurrences as f64)),
-                    (
-                        "next_run_unix",
-                        h.next_run_unix
-                            .map(|v| Json::Num(v as f64))
-                            .unwrap_or(Json::Null),
-                    ),
-                    (
-                        "last_success_unix",
-                        h.last_success_unix
-                            .map(|v| Json::Num(v as f64))
-                            .unwrap_or(Json::Null),
-                    ),
-                    ("snapshots", Json::Num(h.snapshots as f64)),
-                    (
-                        "latest_snapshot_id",
-                        h.latest_snapshot_id
-                            .as_deref()
-                            .map(Json::s)
-                            .unwrap_or(Json::Null),
-                    ),
-                    ("latest_files", Json::Num(h.latest_files as f64)),
-                    ("latest_bytes", Json::Num(h.latest_bytes as f64)),
-                    ("chain_sound", Json::Bool(h.chain_sound)),
-                    ("chain_issues", Json::Num(h.chain_issues as f64)),
-                    ("chain_warnings", Json::Num(h.chain_warnings as f64)),
-                ]))
+                ok_read(backup_health_json(&h))
+            }
+            "health_all" => {
+                let items: Vec<Json> = self
+                    .api
+                    .health_all(now)
+                    .map_err(classify)?
+                    .iter()
+                    .map(backup_health_json)
+                    .collect();
+                ok_read(Json::obj(vec![("jobs", Json::Arr(items))]))
             }
             "compare" => {
                 let diff = self
@@ -4987,6 +5166,7 @@ impl SemanticApp for StoreApp {
                 verb("catalog", false, &[]),
                 verb("search", false, &[("query", "string", false)]),
                 verb("install_plan", false, &[("app_id", "string", true)]),
+                verb("health", false, &[]),
                 verb("installed", false, &[]),
                 verb("update_offers", false, &[]),
                 verb("revoked_installed", false, &[]),
@@ -5079,6 +5259,39 @@ impl SemanticApp for StoreApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("apps", Json::Arr(items))]))
+            }
+            "health" => {
+                let h = self.api.health(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("catalog_apps", Json::Num(h.catalog_apps as f64)),
+                    ("installed_apps", Json::Num(h.installed_apps as f64)),
+                    ("updates_pending", Json::Num(h.updates_pending as f64)),
+                    ("revoked_installed", Json::Num(h.revoked_installed as f64)),
+                    ("pinned_key_configured", Json::Bool(h.pinned_key_configured)),
+                    ("expected_channel", Json::s(&h.expected_channel)),
+                    (
+                        "verified_manifest",
+                        h.verified_manifest
+                            .as_ref()
+                            .map(|m| {
+                                Json::obj(vec![
+                                    ("channel", Json::s(&m.channel)),
+                                    ("generated_at", Json::s(&m.generated_at)),
+                                    (
+                                        "expires_at",
+                                        m.expires_at.as_deref().map(Json::s).unwrap_or(Json::Null),
+                                    ),
+                                    ("entries", Json::Num(m.entries as f64)),
+                                    ("rollout_percent", Json::Num(m.rollout_percent as f64)),
+                                    ("digest_hex", Json::s(&m.digest_hex)),
+                                ])
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("manifest_expired", Json::Bool(h.manifest_expired)),
+                    ("audit_entries", Json::Num(h.audit_entries as f64)),
+                    ("blockers", strs_json(&h.blockers)),
+                ]))
             }
             "catalog" => {
                 let (source, apps) = self.api.catalog().map_err(classify)?;
