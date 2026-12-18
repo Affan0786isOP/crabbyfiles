@@ -73,6 +73,21 @@ version (currently 0.2.0, pre-release; packaging prep on
   0600 + parent-dir sync; scanned pages capped at 100,000
   with honest `scan.error`.
 
+### Browser Leap-1 finalization (chief, 2026-12-17)
+- **Browser**: manifest hand-written long description +
+  generated listing/website JSON (check 19/0/0), honest
+  no-default-handler associations. Chrome i18n depth: 41 new
+  keys (63 total) en/es/fr/de/ar wired through menu, a11y
+  labels, page titles, find bar, settings rows, theme labels
+  and status strings; deeper text stays English, mirrored RTL
+  chrome owed. `crabby-browser --version`/`-V` added; desktop
+  file declares HTML MIME types without claiming default
+  handler. Agent surface documented (16 `browser.*` verbs,
+  `set_privacy_settings` never grantable; agent downloads
+  public-only with SSRF guard). `crates/crabby-browser/GAPS.md`
+  added; About version line now reads the crate version (was
+  stale 0.1.3). Not standalone-released; engine/JS remain an
+  own slice, not Chrome/Firefox parity.
 ### Tasks / export hardening (2026-12-17)
 - **Startup scans bounded**: XDG/LaunchAgent/Windows folder
   scans cap entries per folder (1024) and items examined,

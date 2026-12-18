@@ -1,0 +1,42 @@
+# Crabby Browser -- honest gaps
+
+What this browser is not yet, stated plainly. README.md covers
+what is real today; this file is the owed list.
+
+## Engine / JS limits
+- Own HTML/CSS engine slice, not the full web platform:
+  complex sites will not render like Chrome/Firefox. No
+  transforms; flex/grid, `@media`/`@supports`/`@layer`/
+  `@container` are subsets/approximations (see README).
+- JavaScript is a subset interpreter (classes/modules/regex/
+  async slices); many web apps will not run, heavy JS sites
+  may render partially. Not Chrome/Firefox parity, and not
+  claimed as such anywhere.
+- Print paginates reader text extraction: layout/images not
+  reproduced, no OS print spooler, non-Latin-1 becomes `?`.
+- No service-worker push, no WebRTC/media capture, no
+  extensions, no sync account, no password manager.
+
+## Localization / accessibility
+- Chrome i18n is partial: 63 keys en/es/fr/de/ar; dialog
+  bodies, engine/error text and long status strings remain
+  English (fallback, labeled in the settings language row).
+- Mirrored RTL chrome layout owed: Arabic sets RTL tab order
+  only; chrome does not mirror.
+- Screen-reader bridge owed: semantic labels/roles exist
+  (SuiteA11y), but no Orca/UIA/VoiceOver proof yet.
+
+## Platform / release
+- Not yet released as a standalone download; suite member
+  only. No http/https default-handler claim; manifest
+  associations are proposed, unregistered. Desktop file
+  declares HTML MIME types but `Exec=` passes no file/URL
+  argument yet (`%u` owed with the handler decision).
+- Live host wiring owed: agent facade is a library over
+  in-process models; the running GUI does not yet serve the
+  agent bus live (host opt-in), and tab open/navigate record
+  the address without fetching (GUI renders).
+- Real Windows/macOS proof owed (CI/headless only so far):
+  native window behavior, downloads to real profile folders,
+  print/PDF on real systems, high-DPI.
+- No code signing yet (suite-wide; unsigned artifacts).

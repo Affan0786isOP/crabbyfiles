@@ -1099,7 +1099,7 @@ impl App {
                         "Loaded {}; following script navigation to {target}",
                         fetched.final_url
                     )
-                } else if fetched.truncated {
+                } else if fetched.body_truncated {
                     format!(
                         "Loaded {} (truncated at 2 MiB engine limit)",
                         fetched.final_url
@@ -1123,7 +1123,7 @@ impl App {
                 self.page = Some(LoadedPage {
                     url: fetched.final_url,
                     doc,
-                    truncated: fetched.truncated,
+                    truncated: fetched.body_truncated,
                     runtime,
                 });
                 Some((final_url, title))
@@ -1794,7 +1794,7 @@ impl App {
             (tab.current.url.clone(), tab.zoom)
         };
         self.site_zoom.set(&url, zoom);
-        self.status = format!("Zoom {}", self.session.active().zoom_label());
+        self.status = format!("{} {}", self.tr("zoom"), self.session.active().zoom_label());
     }
 
     /// Title + paragraphs the print model paginates: reader
@@ -2282,7 +2282,7 @@ impl App {
                 self.page_scroll_x = 0.0;
                 self.address_focused = true;
                 self.address.clear();
-                self.status = "New tab".into();
+                self.status = self.tr("new_tab");
             }
             Action::Back => self.go(-1),
             Action::Forward => self.go(1),
@@ -2336,7 +2336,7 @@ impl App {
             Action::MenuToggle => self.menu_open = !self.menu_open,
             Action::Theme(kind) => {
                 self.theme = theme_for(kind);
-                self.status = format!("Theme: {:?}", kind);
+                self.status = format!("{}: {:?}", self.tr("theme"), kind);
             }
             Action::Bookmark(url) | Action::Tile(url) | Action::HistoryOpen(url) => {
                 self.navigate_input(&url)
@@ -2367,10 +2367,10 @@ impl App {
                     "clear" => self.clear_dialog = Some(ClearSelection::default()),
                     "restore" => {
                         if self.session.restore_closed().is_some() {
-                            self.status = "Restored closed tab".into();
+                            self.status = self.tr("restored_tab");
                             self.sync_address();
                         } else {
-                            self.status = "No closed tabs to restore".into();
+                            self.status = self.tr("no_closed_tabs");
                         }
                     }
                     _ => {}
@@ -2715,18 +2715,18 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
                 .unwrap_or_default();
             (title, Role::Tab)
         }
-        Action::CloseTab(_) => ("Close tab".into(), Role::Button),
+        Action::CloseTab(_) => (app.tr("close_tab"), Role::Button),
         Action::NewTab => (app.tr("new_tab"), Role::Button),
         Action::Back => (app.tr("back"), Role::Button),
         Action::Forward => (app.tr("forward"), Role::Button),
         Action::Reload => (app.tr("reload"), Role::Button),
         Action::Home => (app.tr("home"), Role::Button),
         Action::AddressFocus => (app.tr("address_placeholder"), Role::TextField),
-        Action::Star => ("Bookmark this page".into(), Role::ToggleButton),
+        Action::Star => (app.tr("bookmark_this"), Role::ToggleButton),
         Action::FindToggle => (app.tr("find"), Role::Button),
         Action::DownloadsPage => (app.tr("downloads"), Role::Button),
         Action::MenuToggle => (app.tr("menu"), Role::Button),
-        Action::Theme(kind) => (format!("Theme {kind:?}"), Role::RadioButton),
+        Action::Theme(kind) => (format!("{} {kind:?}", app.tr("theme")), Role::RadioButton),
         Action::Bookmark(url) | Action::Tile(url) | Action::HistoryOpen(url) => {
             (url.clone(), Role::Link)
         }
@@ -2743,28 +2743,28 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
         Action::ClearCancel | Action::PickerCancel | Action::PrintClose => {
             (app.tr("cancel"), Role::Button)
         }
-        Action::FindNext => ("Next match".into(), Role::Button),
-        Action::FindPrev => ("Previous match".into(), Role::Button),
-        Action::FindClose => ("Close find".into(), Role::Button),
-        Action::ReaderOpen => ("Reader mode".into(), Role::Button),
-        Action::ReaderClose => ("Close reader".into(), Role::Button),
+        Action::FindNext => (app.tr("next_match"), Role::Button),
+        Action::FindPrev => (app.tr("prev_match"), Role::Button),
+        Action::FindClose => (app.tr("close_find"), Role::Button),
+        Action::ReaderOpen => (app.tr("reader_mode"), Role::Button),
+        Action::ReaderClose => (app.tr("close_reader"), Role::Button),
         Action::AutofillClose => ("Close autofill".into(), Role::Button),
-        Action::HistoryRemove(_) => ("Remove from history".into(), Role::Button),
-        Action::BookmarkRemove(_) => ("Remove bookmark".into(), Role::Button),
-        Action::DownloadPauseResume(_) => ("Pause or resume download".into(), Role::Button),
-        Action::DownloadCancel(_) => ("Cancel download".into(), Role::Button),
-        Action::ClearFinishedDownloads => ("Clear finished downloads".into(), Role::Button),
+        Action::HistoryRemove(_) => (app.tr("remove_history"), Role::Button),
+        Action::BookmarkRemove(_) => (app.tr("remove_bookmark"), Role::Button),
+        Action::DownloadPauseResume(_) => (app.tr("pause_resume_download"), Role::Button),
+        Action::DownloadCancel(_) => (app.tr("cancel_download"), Role::Button),
+        Action::ClearFinishedDownloads => (app.tr("clear_finished_downloads"), Role::Button),
         Action::SettingsPage => (app.tr("settings"), Role::Button),
         Action::Link { url, .. } => (url.clone(), Role::Link),
-        Action::PrintOpen => ("Print".into(), Role::Button),
-        Action::PrintSavePdf => ("Save as PDF".into(), Role::Button),
+        Action::PrintOpen => (app.tr("print"), Role::Button),
+        Action::PrintSavePdf => (app.tr("save_pdf"), Role::Button),
         Action::PrintCycle(name) => (name.replace('-', " "), Role::Button),
         Action::PrintScale(_) => ("Print scale".into(), Role::Button),
-        Action::FindCase => ("Match case".into(), Role::CheckBox),
-        Action::FindWord => ("Whole word".into(), Role::CheckBox),
+        Action::FindCase => (app.tr("match_case"), Role::CheckBox),
+        Action::FindWord => (app.tr("whole_word"), Role::CheckBox),
         Action::ReaderAdjust(name) => (name.replace('-', " "), Role::Button),
-        Action::ManagerFocus => ("Search".into(), Role::TextField),
-        Action::ZoomStep(_) | Action::ZoomReset => ("Zoom".into(), Role::Button),
+        Action::ManagerFocus => (app.tr("search"), Role::TextField),
+        Action::ZoomStep(_) | Action::ZoomReset => (app.tr("zoom"), Role::Button),
         Action::PickerOption(_) => ("Option".into(), Role::ListItem),
         Action::PickerColor(color) => (format!("Color {color}"), Role::Button),
         Action::PickerFileRow(_) => ("File".into(), Role::ListItem),
@@ -3396,9 +3396,9 @@ fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     p.rounded_rect(track, 8.0, t.control);
     p.border(track, 8.0, 1.0, t.border);
     for (i, (kind, label)) in [
-        (ThemeKind::Light, "Light"),
-        (ThemeKind::Dark, "Dark"),
-        (ThemeKind::Glass, "Glass"),
+        (ThemeKind::Light, "theme_light"),
+        (ThemeKind::Dark, "theme_dark"),
+        (ThemeKind::Glass, "theme_glass"),
     ]
     .iter()
     .enumerate()
@@ -3414,7 +3414,7 @@ fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             );
             text.draw_center(
                 p,
-                label,
+                &app.tr(label),
                 rect.center().x,
                 rect.center().y + 4.5,
                 12.5,
@@ -3423,7 +3423,7 @@ fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         } else {
             text.draw_center(
                 p,
-                label,
+                &app.tr(label),
                 rect.center().x,
                 rect.center().y + 4.5,
                 12.5,
@@ -3753,12 +3753,13 @@ fn manager_search(
 fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 920.0);
+    let title = app.tr("history");
     let mut y = page_title(
         app,
         text,
         p,
         col,
-        "History",
+        &title,
         "Stored only on this device. Internal pages are not recorded.",
     );
     let clear_btn = Rect::new(col.right() - 170.0, content.y() + 30.0, 170.0, 36.0);
@@ -3767,7 +3768,7 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         text,
         p,
         clear_btn,
-        "Clear browsing data",
+        &app.tr("clear_data"),
         false,
         Action::ClearOpen,
     );
@@ -3804,10 +3805,11 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             14.0,
             t.text_faint,
         );
+        let no_matches = app.tr("no_matches");
         let (head, sub) = if total == 0 {
             ("No history yet", "Pages you open will appear here.")
         } else {
-            ("No matches", "Try a different search.")
+            (no_matches.as_str(), "Try a different search.")
         };
         text.draw_center(p, head, rect.center().x, rect.y() + 82.0, 15.0, t.text);
         text.draw_center(
@@ -3867,12 +3869,13 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
 fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 920.0);
+    let title = app.tr("bookmarks");
     let mut y = page_title(
         app,
         text,
         p,
         col,
-        "Bookmarks",
+        &title,
         "Star a page to save it. Import/export uses the standard Netscape HTML format.",
     );
     let total = app.bookmarks.len();
@@ -3905,10 +3908,11 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
         text.draw_center(
             p,
             if total == 0 {
-                "No bookmarks yet"
+                "No bookmarks yet".to_string()
             } else {
-                "No matches"
-            },
+                app.tr("no_matches")
+            }
+            .as_str(),
             rect.center().x,
             rect.y() + 82.0,
             15.0,
@@ -3940,12 +3944,13 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
 fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 920.0);
+    let title = app.tr("downloads");
     let mut y = page_title(
         app,
         text,
         p,
         col,
-        "Downloads",
+        &title,
         "Files save to your Downloads folder. Completed rows show the saved path.",
     );
     let clear_btn = Rect::new(col.right() - 190.0, content.y() + 30.0, 190.0, 36.0);
@@ -3954,7 +3959,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         text,
         p,
         clear_btn,
-        "Clear finished",
+        &app.tr("clear_finished"),
         false,
         Action::ClearFinishedDownloads,
     );
@@ -4005,10 +4010,11 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         text.draw_center(
             p,
             if total == 0 {
-                "No downloads yet"
+                "No downloads yet".to_string()
             } else {
-                "No matches"
-            },
+                app.tr("no_matches")
+            }
+            .as_str(),
             rect.center().x,
             rect.y() + 82.0,
             15.0,
@@ -4225,7 +4231,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     );
     text.draw(
         p,
-        "Tracking protection",
+        &app.tr("tracking_protection"),
         card1.x() + 50.0,
         card1.y() + 35.0,
         15.5,
@@ -4258,27 +4264,27 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     // Toggles card.
     let card2 = Rect::new(col.x(), y, col.width(), 4.0 * 52.0 + 16.0);
     card(p, app, card2);
-    let rows: [(&str, &str, bool, &'static str); 4] = [
+    let rows: [(String, &str, bool, &'static str); 4] = [
         (
-            "Block third-party cookies",
+            app.tr("block_cookies"),
             "Sites cannot set cookies for other sites",
             app.privacy.block_third_party_cookies,
             "cookies",
         ),
         (
-            "Send Do Not Track",
+            app.tr("do_not_track"),
             "Ask sites not to track you (sites may ignore it)",
             app.privacy.do_not_track,
             "dnt",
         ),
         (
-            "HTTPS-only mode",
+            app.tr("https_only"),
             "Upgrade http addresses to https, except localhost",
             app.privacy.https_only,
             "https",
         ),
         (
-            "Clear data on exit",
+            app.tr("clear_on_exit"),
             "History, cookies and cache are cleared when the browser closes",
             app.privacy.clear_on_exit,
             "exit",
@@ -4306,7 +4312,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     card(p, app, card3);
     text.draw(
         p,
-        "Search engine",
+        &app.tr("search_engine"),
         card3.x() + 24.0,
         card3.y() + 32.0,
         15.5,
@@ -5191,7 +5197,11 @@ fn draw_about(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     );
     text.draw_center(
         p,
-        "Version 0.1.3  ·  Pure Rust  ·  Own UI engine  ·  No webview",
+        &format!(
+            "{} {}  ·  Pure Rust  ·  Own UI engine  ·  No webview",
+            app.tr("about_version"),
+            env!("CARGO_PKG_VERSION")
+        ),
         rect.center().x,
         rect.y() + 192.0,
         13.5,
@@ -5321,8 +5331,9 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     );
     p.push_clip(inner);
     let mut y = inner.y() + 26.0 - app.reader_scroll;
+    let reader_view = app.tr("reader_view");
     let heading = if title.is_empty() {
-        "Reader view"
+        reader_view.as_str()
     } else {
         &title
     };
@@ -5364,7 +5375,7 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         t.text_muted,
     );
     let (shown, color) = if app.find.query.is_empty() {
-        ("Find in page".to_string(), t.text_faint)
+        (app.tr("find_placeholder"), t.text_faint)
     } else {
         (app.find.query.clone(), t.text)
     };
@@ -5377,7 +5388,14 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         14.0,
         color,
     );
+    // tools::FindState label is English; localize its one
+    // fixed string here ("n of m" is locale-neutral).
     let label = app.find.label();
+    let label = if label == "No results" {
+        app.tr("no_results")
+    } else {
+        label
+    };
     if !label.is_empty() {
         text.draw(
             p,
@@ -5461,18 +5479,19 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 
 fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
+    // (action key, i18n label key, shortcut)
     let items: [(&str, &str, &str); 11] = [
-        ("history", "History", "Ctrl+H"),
-        ("bookmarks", "Bookmarks", "Ctrl+D"),
-        ("downloads", "Downloads", "Ctrl+J"),
-        ("find", "Find in page", "Ctrl+F"),
-        ("reader", "Reader view", ""),
-        ("autofill", "Autofill profile", ""),
-        ("print", "Print / Save as PDF", "Ctrl+P"),
-        ("restore", "Restore closed tab", "Ctrl+Shift+T"),
-        ("close-others", "Close other tabs", ""),
-        ("clear", "Clear browsing data", ""),
-        ("settings", "Settings", ""),
+        ("history", "history", "Ctrl+H"),
+        ("bookmarks", "bookmarks", "Ctrl+D"),
+        ("downloads", "downloads", "Ctrl+J"),
+        ("find", "find", "Ctrl+F"),
+        ("reader", "reader_view", ""),
+        ("autofill", "autofill_profile", ""),
+        ("print", "print_pdf", "Ctrl+P"),
+        ("restore", "restore_tab", "Ctrl+Shift+T"),
+        ("close-others", "close_others", ""),
+        ("clear", "clear_data", ""),
+        ("settings", "settings", ""),
     ];
     let rect = Rect::new(
         w - 272.0,
@@ -5511,7 +5530,14 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             "clear" => icon_shield(p, c, 8.0, t.text_muted),
             _ => icon_globe(p, c, 8.0, t.text_muted),
         }
-        text.draw(p, label, row.x() + 40.0, row.center().y + 4.5, 13.5, t.text);
+        text.draw(
+            p,
+            &app.tr(label),
+            row.x() + 40.0,
+            row.center().y + 4.5,
+            13.5,
+            t.text,
+        );
         if !shortcut.is_empty() {
             text.draw_right(
                 p,
@@ -5530,7 +5556,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         Rect::new(rect.x() + 12.0, zy - 2.0, rect.width() - 24.0, 1.0),
         t.border,
     );
-    text.draw(p, "Zoom", rect.x() + 18.0, zy + 26.0, 13.5, t.text);
+    text.draw(p, &app.tr("zoom"), rect.x() + 18.0, zy + 26.0, 13.5, t.text);
     let minus = Rect::new(rect.right() - 148.0, zy + 4.0, 36.0, 32.0);
     button(app, text, p, minus, "-", false, Action::ZoomStep(-1));
     text.draw_center(
@@ -5583,7 +5609,7 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
     draw_crab(p, rect.x() + 38.0, rect.y() + 40.0, 14.0, CRAB);
     text.draw(
         p,
-        "Autofill profile",
+        &app.tr("autofill_profile"),
         rect.x() + 66.0,
         rect.y() + 38.0,
         19.0,
@@ -5716,7 +5742,15 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
         t.text_muted,
     );
     let done = Rect::new(rect.right() - 140.0, rect.bottom() - 56.0, 112.0, 38.0);
-    button(app, text, p, done, "Done", true, Action::AutofillClose);
+    button(
+        app,
+        text,
+        p,
+        done,
+        &app.tr("done"),
+        true,
+        Action::AutofillClose,
+    );
 }
 
 // ---------- form-control pickers (select / color / file) ----------
@@ -6188,7 +6222,15 @@ fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             }
             if multiple {
                 let done = Rect::new(rect.right() - 132.0, rect.bottom() - 52.0, 112.0, 38.0);
-                button(app, text, p, done, "Done", true, Action::PickerCancel);
+                button(
+                    app,
+                    text,
+                    p,
+                    done,
+                    &app.tr("done"),
+                    true,
+                    Action::PickerCancel,
+                );
             }
         }
         Some(Picker::Color { current, hex, .. }) => {
@@ -6579,11 +6621,13 @@ struct Args {
     demo: bool,
     once: bool,
     help: bool,
+    version: bool,
     url: Option<String>,
 }
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
-Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
+Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
+       crabby-browser --version | -V\n\
        crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
@@ -6608,12 +6652,14 @@ fn parse_args() -> Args {
         demo: false,
         once: false,
         help: false,
+        version: false,
         url: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--help" | "-h" => args.help = true,
+            "--version" | "-V" => args.version = true,
             "--lang" => args.lang = it.next(),
             "--once" => args.once = true,
             "--demo" => args.demo = true,
@@ -6863,6 +6909,10 @@ fn main() {
     let args = parse_args();
     if args.help {
         print!("{HELP}");
+        return;
+    }
+    if args.version {
+        println!("crabby-browser {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     let kind = args
