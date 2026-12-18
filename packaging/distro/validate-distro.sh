@@ -340,6 +340,41 @@ rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
 [ "$rc" = 2 ] || err "stage-suite.sh wrote through symlinked desktop rc=$rc"
 [ "$(cat "$STAGE_TMP/victim.desktop")" = victim ] \
   || err "stage-suite.sh truncated symlinked desktop target"
+# Spelled parents count too: a symlinked parent of the includes
+# dir stages into the link target, and a symlinked release dir
+# ships the target's binaries under the catalog names.
+mkdir -p "$STAGE_TMP/victim2/includes/etc/skel/.config"
+cp "$CFG/includes.chroot/etc/skel/.config/mimeapps.list" \
+   "$STAGE_TMP/victim2/includes/etc/skel/.config/mimeapps.list"
+ln -s "$STAGE_TMP/victim2" "$STAGE_TMP/parent-link"
+rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
+  "$STAGE_TMP/parent-link/includes" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "stage-suite.sh staged through symlinked includes parent rc=$rc"
+[ ! -e "$STAGE_TMP/victim2/includes/usr" ] \
+  || err "stage-suite.sh wrote through symlinked includes parent"
+ln -s "$STAGE_TMP/release" "$STAGE_TMP/release-link"
+mkdir -p "$STAGE_TMP/inc-binlink"
+rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release-link" \
+  "$STAGE_TMP/inc-binlink" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "stage-suite.sh staged from symlinked release dir rc=$rc"
+[ ! -e "$STAGE_TMP/inc-binlink/usr" ] \
+  || err "stage-suite.sh staged from symlinked release dir"
+# Icon sources are checked like binaries: run a fixture copy of
+# the script whose suite SVG is a symlink to outside content.
+mkdir -p "$STAGE_TMP/fixroot/packaging/distro" \
+         "$STAGE_TMP/fixroot/assets/icons/suite" \
+         "$STAGE_TMP/inc-iconlink"
+cp "$DISTRO/stage-suite.sh" "$STAGE_TMP/fixroot/packaging/distro/"
+cp "$ROOT/packaging/suite-apps.tsv" "$STAGE_TMP/fixroot/packaging/"
+echo '<svg>outside</svg>' > "$STAGE_TMP/outside.svg"
+ln -s "$STAGE_TMP/outside.svg" \
+  "$STAGE_TMP/fixroot/assets/icons/suite/crabby-agent.svg"
+touch "$STAGE_TMP/fixroot/assets/icons/crabbyfiles-256.png"
+rc=0; sh "$STAGE_TMP/fixroot/packaging/distro/stage-suite.sh" \
+  "$STAGE_TMP/release" "$STAGE_TMP/inc-iconlink" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "stage-suite.sh staged symlinked icon source rc=$rc"
+[ ! -e "$STAGE_TMP/inc-iconlink/usr" ] \
+  || err "stage-suite.sh staged a partial suite before refusing icon"
 rc=0; sh "$DISTRO/qemu-boot-test.sh" a b c 2>/dev/null || rc=$?
 [ "$rc" = 2 ] || err "qemu-boot-test.sh extra arg rc=$rc, want 2"
 rc=0; QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$?

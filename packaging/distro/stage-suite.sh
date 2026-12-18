@@ -46,6 +46,29 @@ check_no_symlink() { # path
     echo "FAIL: refusing to stage through symlink: '$1'" >&2; exit 2
   fi
 }
+# The same applies to the spelled parents of both arguments:
+# staging into /tmp/link/includes where link is a symlink writes
+# into the link target, and a symlinked release dir ships whatever
+# binaries the target holds under the catalog names. Walk every
+# spelled component of each path and refuse a linked one.
+check_path_components() { # path
+  _rest=${1%/}
+  case "$_rest" in
+    /*) _acc="" ;;
+    *) _acc="." ;;
+  esac
+  while [ -n "$_rest" ]; do
+    case "$_rest" in
+      */*) _comp=${_rest%%/*}; _rest=${_rest#*/} ;;
+      *) _comp=$_rest; _rest="" ;;
+    esac
+    case "$_comp" in ''|.) continue ;; esac
+    if [ "$_acc" = "." ]; then _acc=$_comp; else _acc="$_acc/$_comp"; fi
+    check_no_symlink "$_acc"
+  done
+}
+check_path_components "$INC"
+check_path_components "$BIN_DIR"
 for comp in "" usr usr/local usr/local/bin usr/share \
             usr/share/applications usr/share/icons \
             usr/share/icons/hicolor \
@@ -56,30 +79,6 @@ for comp in "" usr usr/local usr/local/bin usr/share \
             etc etc/skel etc/skel/.config etc/skel/.config/openbox; do
   check_no_symlink "$INC${comp:+/$comp}"
 done
-# Preflight every catalog binary before staging anything, so a
-# missing or linked binary never leaves a partial suite behind.
-# A symlinked release binary would be copied by content: whatever
-# it points at would ship in the ISO under the catalog name.
-MISSING=""
-while IFS="$(printf '\037')" read -r id bin _rest; do
-  case "$id" in ''|'#'*|id) continue ;; esac
-  if [ -L "$BIN_DIR/$bin" ] || [ ! -f "$BIN_DIR/$bin" ] \
-     || [ ! -x "$BIN_DIR/$bin" ]; then
-    MISSING="$MISSING $bin"
-  fi
-done <<EOF
-$(tr '\t' '\037' < "$MANIFEST")
-EOF
-if [ -n "$MISSING" ]; then
-  echo "missing suite binaries in $BIN_DIR:$MISSING" >&2
-  exit 1
-fi
-
-mkdir -p "$INC/usr/local/bin" "$INC/usr/share/applications" \
-         "$INC/usr/share/icons/hicolor/256x256/apps" \
-         "$INC/usr/share/icons/hicolor/scalable/apps" \
-         "$INC/etc/skel/.config"
-
 icon_asset_for() { # binary -> suite SVG basename (no ext), or empty
   # Same mapping as packaging/linux/install.sh: per-app icons live
   # in assets/icons/suite/, a few asset names differ from the
@@ -94,6 +93,37 @@ icon_asset_for() { # binary -> suite SVG basename (no ext), or empty
   [ -f "$ROOT/assets/icons/suite/$asset.svg" ] && echo "$asset"
   return 0
 }
+
+# Preflight every catalog binary before staging anything, so a
+# missing or linked binary never leaves a partial suite behind.
+# A symlinked release binary would be copied by content: whatever
+# it points at would ship in the ISO under the catalog name. The
+# same holds for icon sources: a linked suite SVG or shared PNG
+# would ship outside content under the catalog icon name.
+check_no_symlink "$ROOT/assets/icons/crabbyfiles-256.png"
+MISSING=""
+while IFS="$(printf '\037')" read -r id bin _rest; do
+  case "$id" in ''|'#'*|id) continue ;; esac
+  if [ -L "$BIN_DIR/$bin" ] || [ ! -f "$BIN_DIR/$bin" ] \
+     || [ ! -x "$BIN_DIR/$bin" ]; then
+    MISSING="$MISSING $bin"
+  fi
+  icon_asset="$(icon_asset_for "$bin")"
+  if [ -n "$icon_asset" ]; then
+    check_no_symlink "$ROOT/assets/icons/suite/$icon_asset.svg"
+  fi
+done <<EOF
+$(tr '\t' '\037' < "$MANIFEST")
+EOF
+if [ -n "$MISSING" ]; then
+  echo "missing suite binaries in $BIN_DIR:$MISSING" >&2
+  exit 1
+fi
+
+mkdir -p "$INC/usr/local/bin" "$INC/usr/share/applications" \
+         "$INC/usr/share/icons/hicolor/256x256/apps" \
+         "$INC/usr/share/icons/hicolor/scalable/apps" \
+         "$INC/etc/skel/.config"
 
 # \037 separator: tab is IFS whitespace and would collapse the
 # catalog's empty MimeType/ExecArgs fields.
