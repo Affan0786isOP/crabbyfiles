@@ -1051,8 +1051,13 @@ impl History {
     /// Search: whitespace-separated terms, AND semantics,
     /// Unicode case-insensitive substring over text and kind
     /// label, plus `"quoted phrases"`, `-exclude` terms,
-    /// `#pin`, `kind:url` (also `kind:color`) and
-    /// `source:manual` filters — the same grammar as
+    /// `#pin`, `kind:url` (also `kind:color`),
+    /// `source:manual`, and the metadata filters
+    /// `before:YYYY-MM-DD`, `after:YYYY-MM-DD` (UTC day
+    /// boundaries; `after:` is inclusive, `before:` is
+    /// exclusive, so the pair partitions history),
+    /// `mincopies:N`, `minbytes:N`, `maxbytes:N` and
+    /// `minlines:N` — the same grammar as
     /// `search_ranked`, minus fuzzy matching. Sensitive text
     /// is not searched (only its kind label), so a query
     /// cannot probe secret contents.
@@ -1239,9 +1244,10 @@ impl History {
         (added, skipped)
     }
 
-    /// Ranked search: like `search`, plus `"quoted phrases"`,
-    /// `-exclude` terms, `source:captured|manual|agent|demo`,
-    /// and fuzzy subsequence matching as a fallback. Results
+    /// Ranked search: like `search` (including the
+    /// `before:`/`after:`/`mincopies:`/`minbytes:`/
+    /// `maxbytes:`/`minlines:` metadata filters), plus fuzzy
+    /// subsequence matching as a fallback. Results
     /// are scored (exact substring > phrase > fuzzy, pinned
     /// and recently copied boosted) and returned best-first.
     /// Sensitive text is still never searched: a query cannot
@@ -1344,6 +1350,48 @@ fn term_score(entry: &Entry, lower_text: &str, term: &str, fuzzy: bool) -> Optio
             None
         };
     }
+    // Metadata filters: like kind:/source: they match
+    // sensitive entries too, since they reveal nothing the
+    // masked list view does not already show (age, size,
+    // copy count). A malformed value matches nothing rather
+    // than being treated as a text term, so a typo cannot
+    // silently widen the result set.
+    if let Some(date) = term.strip_prefix("before:") {
+        return match day_start_unix(date) {
+            Some(start) if entry.created_unix < start => Some(5),
+            _ => None,
+        };
+    }
+    if let Some(date) = term.strip_prefix("after:") {
+        return match day_start_unix(date) {
+            Some(start) if entry.created_unix >= start => Some(5),
+            _ => None,
+        };
+    }
+    if let Some(n) = term.strip_prefix("mincopies:") {
+        return match n.parse::<u32>() {
+            Ok(n) if entry.copy_count >= n => Some(5),
+            _ => None,
+        };
+    }
+    if let Some(n) = term.strip_prefix("minbytes:") {
+        return match n.parse::<usize>() {
+            Ok(n) if entry.text.len() >= n => Some(5),
+            _ => None,
+        };
+    }
+    if let Some(n) = term.strip_prefix("maxbytes:") {
+        return match n.parse::<usize>() {
+            Ok(n) if entry.text.len() <= n => Some(5),
+            _ => None,
+        };
+    }
+    if let Some(n) = term.strip_prefix("minlines:") {
+        return match n.parse::<usize>() {
+            Ok(n) if entry.line_count() >= n => Some(5),
+            _ => None,
+        };
+    }
     if entry.is_sensitive() {
         // Only the kind label is searchable, as in `search`.
         return if entry.kind.label().to_ascii_lowercase().contains(term) {
@@ -1371,6 +1419,53 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
     needle
         .chars()
         .all(|want| chars.by_ref().any(|got| got == want))
+}
+
+/// UTC day start (Unix seconds) for a strict `YYYY-MM-DD`
+/// search-filter date, or `None` for anything malformed or
+/// out of range (month/day validated, leap years included).
+fn day_start_unix(date: &str) -> Option<i64> {
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let field = |range: std::ops::Range<usize>| -> Option<i64> {
+        let part = &date[range];
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse().ok()
+        } else {
+            None
+        }
+    };
+    let (year, month, day) = (field(0..4)?, field(5..7)?, field(8..10)?);
+    if !(1900..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+    };
+    if day < 1 || day > days_in_month {
+        return None;
+    }
+    // Days-from-civil (Howard Hinnant's algorithm), the
+    // inverse of the conversion in `relative_time`.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400)
 }
 
 /// `just now`, `5 min ago`, `3 h ago`, `2 d ago`, or a date.
@@ -2015,5 +2110,65 @@ mod tests {
         assert_eq!(loaded.entries.len(), 1);
         assert!(loaded.entries[0].pinned);
         assert_eq!(loaded.entries[0].copy_count, 9);
+    }
+
+    #[test]
+    fn search_metadata_filters() {
+        // 2026-12-01T00:00:00Z and one second before it.
+        let dec1 = day_start_unix("2026-12-01").unwrap();
+        assert_eq!(dec1, 1_796_083_200);
+        assert_eq!(day_start_unix("1970-01-01"), Some(0));
+        assert_eq!(
+            day_start_unix("2024-02-29").map(|t| t / 86_400),
+            Some(19_782)
+        );
+        for bad in [
+            "2026-13-01",
+            "2026-02-30",
+            "2023-02-29",
+            "2026-1-1",
+            "x",
+            "2026/12/01",
+            "1899-12-31",
+        ] {
+            assert_eq!(day_start_unix(bad), None, "{bad}");
+        }
+        let mut h = History::new(50);
+        h.add("old short", Source::Manual, dec1 - 1);
+        h.add("new longer entry\nwith lines", Source::Manual, dec1);
+        if let Some(e) = h.entries.iter_mut().find(|e| e.text.starts_with("new")) {
+            e.copy_count = 5;
+        }
+        let texts = |h: &History, q: &str| {
+            h.search(q)
+                .iter()
+                .map(|e| e.text.lines().next().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+        };
+        // after: inclusive, before: exclusive: a partition.
+        assert_eq!(texts(&h, "after:2026-12-01"), vec!["new longer entry"]);
+        assert_eq!(texts(&h, "before:2026-12-01"), vec!["old short"]);
+        assert_eq!(texts(&h, "mincopies:5"), vec!["new longer entry"]);
+        assert_eq!(texts(&h, "mincopies:6").len(), 0);
+        assert_eq!(texts(&h, "minlines:2"), vec!["new longer entry"]);
+        assert_eq!(texts(&h, "maxbytes:9"), vec!["old short"]);
+        assert_eq!(texts(&h, "minbytes:10"), vec!["new longer entry"]);
+        // Malformed filter values match nothing, never widen.
+        assert!(texts(&h, "after:not-a-date").is_empty());
+        assert!(texts(&h, "mincopies:many").is_empty());
+        assert!(texts(&h, "minbytes:-1").is_empty());
+        // Exclusion composes, and ranked search agrees.
+        assert_eq!(texts(&h, "-after:2026-12-01"), vec!["old short"]);
+        assert_eq!(h.search_ranked("after:2026-12-01").len(), 1);
+        // Metadata filters may match sensitive entries (they
+        // expose only what the masked view shows); content
+        // terms still cannot probe them.
+        h.add(
+            "ghp_1234567890abcdefghij1234567890abcd",
+            Source::Captured,
+            dec1,
+        );
+        assert_eq!(texts(&h, "after:2026-12-01").len(), 2);
+        assert!(texts(&h, "ghp_1234").is_empty());
     }
 }

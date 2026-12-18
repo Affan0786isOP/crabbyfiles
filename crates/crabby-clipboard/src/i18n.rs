@@ -107,7 +107,7 @@ type Row = (
 
 const CATALOG: &[Row] = &[
     ("subtitle", "History with search, pins and sensitive-entry masking", "Historique avec recherche, épingles et masquage des entrées sensibles", "Verlauf mit Suche, Pins und Maskierung sensibler Einträge", "Historial con búsqueda, fijados y enmascarado de entradas sensibles"),
-    ("search_placeholder", "Search history  (kind:url, #pin, \"phrase\", -exclude)", "Rechercher  (kind:url, #pin, \"phrase\", -exclure)", "Verlauf suchen  (kind:url, #pin, \"Phrase\", -ausschließen)", "Buscar en el historial  (kind:url, #pin, \"frase\", -excluir)"),
+    ("search_placeholder", "Search history  (kind:url, #pin, after:2026-12-01, -exclude)", "Rechercher  (kind:url, #pin, after:2026-12-01, -exclure)", "Verlauf suchen  (kind:url, #pin, after:2026-12-01, -ausschließen)", "Buscar en el historial  (kind:url, #pin, after:2026-12-01, -excluir)"),
     ("search_history", "Search history", "Rechercher dans l'historique", "Verlauf durchsuchen", "Buscar en el historial"),
     ("search_query", "Search history, {query}", "Recherche : {query}", "Verlaufssuche: {query}", "Búsqueda en el historial: {query}"),
     ("search_sensitive", "Search history, sensitive-looking text (masked)", "Recherche : texte sensible (masqué)", "Verlaufssuche: sensibler Text (maskiert)", "Búsqueda: texto sensible (enmascarado)"),
