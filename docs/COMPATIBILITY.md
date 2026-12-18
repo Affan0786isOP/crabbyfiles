@@ -119,7 +119,13 @@ refuse to launch, and `assoc decide` stays decision-only.
   (`prefix registry list|add|remove|orphans <registry.txt>`:
   atomic 0600 save, symlink/non-file target refused, add inspects
   first and refuses missing/foreign directories, remove
-  unregisters only and leaves the directory untouched). Create/delete/drive-mapping
+  unregisters only and leaves the directory untouched). Recorded
+  prefix lifecycles persist the same way (`prefix lifecycle
+  list|register|remove|reconcile|adopt <ledger.txt> [registry.txt]`:
+  capped load, atomic 0600 save, symlink refused; reconcile is a
+  read-only drift report against re-inspection, and adopting the
+  observed state after external drift is an explicit step, never
+  silent). Create/delete/drive-mapping
   are plans with hard refusals (shallow paths, foreign
   directories, remapping `c:`); Proton compatdata honestly has no
   init command — it initializes on first launch. Creation also

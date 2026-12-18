@@ -88,7 +88,8 @@ pub use learning::{
     FailureStore, LearningConsent, Recommendation, Suggestion, MAX_STORE_BYTES,
 };
 pub use lifecycle::{
-    observed_state, LifecycleLedger, LifecycleState, PrefixLifecycle, ReconcileReport,
+    load_ledger_file, observed_state, save_ledger_file, LifecycleLedger, LifecycleState,
+    PrefixLifecycle, ReconcileReport, MAX_LEDGER_BYTES,
 };
 pub use looking_glass::{
     client_present_in, plan_looking_glass, prepare_shm_file, shm_size_mib, LookingGlassPlan,

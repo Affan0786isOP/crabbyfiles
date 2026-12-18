@@ -421,6 +421,83 @@ impl LifecycleLedger {
     }
 }
 
+/// Cap on a lifecycle ledger file, mirroring the registries.
+pub const MAX_LEDGER_BYTES: u64 = 1024 * 1024;
+
+/// Load a ledger file. Missing = empty with `existed == false`;
+/// oversized or non-UTF-8 is an error, never a partial parse.
+pub fn load_ledger_file(path: &std::path::Path) -> std::io::Result<(LifecycleLedger, usize, bool)> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((LifecycleLedger::new(), 0, false));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_LEDGER_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_LEDGER_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "lifecycle ledger exceeds size cap; refusing to parse",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "lifecycle ledger is not UTF-8",
+        )
+    })?;
+    let (ledger, skipped) = LifecycleLedger::parse(&text);
+    Ok((ledger, skipped, true))
+}
+
+/// Save a ledger atomically (temp + rename, 0600 on Unix); a
+/// symlinked or non-file target is refused, like the registries.
+pub fn save_ledger_file(path: &std::path::Path, ledger: &LifecycleLedger) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write lifecycle ledger through a symlink",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lifecycle ledger path exists and is not a file",
+            ));
+        }
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ledger".to_string());
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(ledger.to_text().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +657,38 @@ mod tests {
         assert_eq!(skipped, 2); // garbage + duplicate id
         assert_eq!(back.entries(), ledger.entries());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ledger_file_round_trip_and_refusals() {
+        let dir = fixture_dir("lifecycle-ledger-file");
+        let file = dir.join("ledger.txt");
+        let (ledger, skipped, existed) = load_ledger_file(&file).unwrap();
+        assert!(!existed && skipped == 0 && ledger.entries().is_empty());
+        let mut ledger = LifecycleLedger::new();
+        ledger.register("game", 100).unwrap();
+        save_ledger_file(&file, &ledger).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let (back, skipped, existed) = load_ledger_file(&file).unwrap();
+        assert!(existed && skipped == 0);
+        assert_eq!(back.get("game").unwrap().state, LifecycleState::Planned);
+        // Non-UTF-8 and directory targets are refused.
+        std::fs::write(&file, [0xff, 0xfe]).unwrap();
+        assert!(load_ledger_file(&file).is_err());
+        assert!(save_ledger_file(&dir, &ledger).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(save_ledger_file(&link, &ledger).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
