@@ -309,6 +309,45 @@ usage), never silently ignored. `--help` prints usage;
   reported as the known failure it is. Not yet wired into
   the pane palette.
 
+- **Input/host protocol depth** (Leap-6): an incremental,
+  split-chunk-safe mode tracker (`src/input.rs`) runs over
+  PTY output per pane, so DEC private modes are actually
+  honoured instead of silently ignored: mouse tracking
+  (1000/1002/1003) with X10/UTF-8 (1005)/SGR (1006)/urxvt
+  (1015)/SGR-pixels (1016) report encodings, focus reporting
+  (1004, `CSI I`/`CSI O` only when asked), synchronised
+  output (2026, render-deferral state machine with a 1s
+  timeout so a dead program cannot freeze the pane),
+  alternate-scroll, cursor/keypad application modes, and
+  honest DECRQM answers for every tracked mode.
+  **Kitty keyboard protocol** (`src/keyboard.rs`): flag
+  push/pop/set/query stack (`CSI >`/`<`/`=`/`? … u`, query
+  answered), report encoding with event types, alternate
+  keys and associated text, functional-key table, strict
+  bounded decoding; xterm **modifyOtherKeys** levels 1–2
+  with query. `TabSession::send_key` uses the negotiated
+  encoding for keys legacy cannot express (Ctrl+I no longer
+  collapses to Tab once a program asks); plain text stays
+  on the text path, functional keys keep legacy CSI forms,
+  and key-release reporting awaits platform release events.
+  **Host OSC** (`src/host_osc.rs`): desktop notifications
+  OSC 9 / 777 / 99 (kitty metadata + chunked title/body
+  assembly, base64 payloads) sanitised at parse time and
+  gated (unfocused-only by default, rate-limited, duplicates
+  coalesced) before the window drains them; OSC 9;4
+  progress; dynamic colours OSC 4/10/11/12/17/19 with X11
+  colour specs, query responses (light/dark detection works)
+  and 104/110/111/112 resets; OSC 22 pointer shapes.
+  **Accessibility announcements** (`src/announce.rs`): a
+  bounded live-region queue with politeness, coalescing
+  with repeat counts, polite spacing, expiry and
+  escape/bidi sanitising, fed by notifications today and
+  ready for bell/command-finished/search events. Window
+  wiring still owed: mouse-event routing from the event
+  loop, desktop-notification presentation, progress in the
+  tab strip, and speaking announcements through the AT
+  bridge.
+
 ## Architecture / honest caveats
 
 - The VT grid/parser is the CrabbyFiles embedded-terminal model,

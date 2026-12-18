@@ -9,8 +9,28 @@
 //! tracking for the tab strip, respawn snapshots for
 //! reopen-closed/duplicate-tab, and transcript /
 //! last-command-output extraction for copy and export.
+//!
+//! Leap-6 host/input depth: the incremental mode tracker
+//! (`crate::input`) runs over PTY output alongside the OSC
+//! shell scanner, so DEC private modes (mouse/focus/sync),
+//! kitty keyboard flags, modifyOtherKeys, notifications,
+//! progress and dynamic colours are tracked per pane and
+//! answered where the protocol has a reply channel.
 
+use crate::announce::{AnnounceCategory, Announcer, Politeness};
+use crate::color_scheme::Rgb;
 use crate::core::TermGrid;
+use crate::host_osc::{
+    parse_notification, parse_pointer_shape, parse_progress, HostColors, Notification,
+    NotificationAssembler, NotificationGate, Progress,
+};
+use crate::input::{
+    encode_focus, encode_mouse, InputModes, ModeEvent, ModeTracker, MouseEvent, SyncOutput,
+};
+use crate::keyboard::{
+    encode_modify_other_keys, encode_report, FunctionalKey, KeyEventType, KeyMods, KeyReport,
+    KittyFlags, KittyStack, ModifyOtherKeys, ModifyOtherKeysCommand,
+};
 use crate::profiles::{ProfileKind, ResolvedProfile};
 use crate::shell_integration::ShellIntegration;
 use platform::{Key, Modifiers};
@@ -54,6 +74,10 @@ pub const ACTIVITY_GRACE_MS: u64 = 1500;
 /// (2,000 lines), so this only bites at extreme grid widths;
 /// the most recent lines are kept and truncation is reported.
 pub const MAX_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
+/// Desktop notifications queued per pane for the window to
+/// drain. Past this the oldest is dropped: program output
+/// must not accumulate unbounded host requests.
+pub const MAX_PENDING_NOTIFICATIONS: usize = 16;
 
 /// Everything needed to respawn a tab like this one: profile,
 /// working directory and titles. Honest scope: the running
@@ -233,6 +257,19 @@ pub struct TabSession {
     /// string payloads do not count; see `BellScanner`).
     unseen_bell: bool,
     bell_scanner: BellScanner,
+    /// Leap-6 input/host state (see module docs).
+    pub input_modes: InputModes,
+    pub kitty: KittyStack,
+    pub modify_other_keys: ModifyOtherKeys,
+    pub sync_output: SyncOutput,
+    pub progress: Option<Progress>,
+    pub announcer: Announcer,
+    pub host_colors: HostColors,
+    pub pointer_shape: Option<String>,
+    mode_tracker: ModeTracker,
+    notification_assembler: NotificationAssembler,
+    notification_gate: NotificationGate,
+    notifications: VecDeque<Notification>,
 }
 
 impl TabSession {
@@ -313,6 +350,21 @@ impl TabSession {
             unseen_output: false,
             unseen_bell: false,
             bell_scanner: BellScanner::default(),
+            input_modes: InputModes::new(),
+            kitty: KittyStack::new(),
+            modify_other_keys: ModifyOtherKeys::OFF,
+            sync_output: SyncOutput::new(),
+            progress: None,
+            announcer: Announcer::new(),
+            // Pane foreground from the shared grid; the pane
+            // surface is dark in every chrome theme. The
+            // window may correct both via `set_default_colors`.
+            host_colors: HostColors::new(Rgb::new(214, 222, 235), Rgb::new(16, 18, 24)),
+            pointer_shape: None,
+            mode_tracker: ModeTracker::new(),
+            notification_assembler: NotificationAssembler::new(),
+            notification_gate: NotificationGate::new(),
+            notifications: VecDeque::new(),
         }
     }
 
@@ -687,6 +739,7 @@ impl TabSession {
                 self.unseen_bell = true;
             }
         }
+        self.track_input_modes(bytes);
         let mut buf = std::mem::take(&mut self.osc_carry);
         buf.extend_from_slice(bytes);
         let base_line = self.grid.scrollback_len() + self.grid.cursor_y;
@@ -764,6 +817,167 @@ impl TabSession {
         }
     }
 
+    /// Leap-6: consume mode/host events from one output chunk.
+    /// Responses (kitty query, DECRQM, colour query,
+    /// modifyOtherKeys query) are queued to the PTY in stream
+    /// order; notifications/progress/announcements are stored
+    /// for the window to drain.
+    fn track_input_modes(&mut self, bytes: &[u8]) {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let mut responses: Vec<u8> = Vec::new();
+        for event in self.mode_tracker.feed(bytes) {
+            match event {
+                ModeEvent::DecMode { mode, set } => {
+                    self.input_modes.apply_dec_mode(mode, set);
+                    if mode == 2026 {
+                        if set {
+                            self.sync_output.begin(now_ms);
+                        } else {
+                            self.sync_output.end();
+                        }
+                    }
+                }
+                ModeEvent::DecrqmQuery { mode } => {
+                    responses.extend_from_slice(&self.input_modes.decrqm_response(mode));
+                }
+                ModeEvent::Kitty(command) => {
+                    if let Some(response) = self.kitty.apply(command) {
+                        responses.extend_from_slice(&response);
+                    }
+                }
+                ModeEvent::ModifyOtherKeys(command) => match command {
+                    ModifyOtherKeysCommand::Set(level) => {
+                        self.modify_other_keys = level;
+                        self.input_modes.modify_other_keys = level.level();
+                    }
+                    ModifyOtherKeysCommand::Query => {
+                        responses.extend_from_slice(&self.modify_other_keys.query_response());
+                    }
+                },
+                ModeEvent::KeypadApplication(on) => {
+                    self.input_modes.keypad_application = on;
+                }
+                ModeEvent::FullReset => {
+                    self.input_modes.reset();
+                    self.kitty.reset();
+                    self.modify_other_keys = ModifyOtherKeys::OFF;
+                    self.sync_output.reset();
+                    self.progress = None;
+                    self.host_colors.reset_all();
+                }
+                ModeEvent::Osc(payload) => {
+                    self.handle_host_osc(&payload, now_ms, &mut responses);
+                }
+            }
+        }
+        if !responses.is_empty() {
+            self.queue_write(&responses);
+            self.flush_write_queue();
+        }
+    }
+
+    fn handle_host_osc(&mut self, payload: &str, now_ms: u64, responses: &mut Vec<u8>) {
+        if let Some(progress) = parse_progress(payload) {
+            self.progress = if progress.is_active() {
+                Some(progress)
+            } else {
+                None
+            };
+            return;
+        }
+        let notification = if let Some(rest) = payload.strip_prefix("99;") {
+            self.notification_assembler.feed_osc99(rest)
+        } else {
+            parse_notification(payload)
+        };
+        if let Some(notification) = notification {
+            self.announcer.announce(
+                &notification.summary(),
+                Politeness::Polite,
+                AnnounceCategory::Notification,
+                now_ms,
+            );
+            if self.notifications.len() >= MAX_PENDING_NOTIFICATIONS {
+                self.notifications.pop_front();
+            }
+            self.notifications.push_back(notification);
+            return;
+        }
+        if let Some(shape) = parse_pointer_shape(payload) {
+            if shape != "?" {
+                self.pointer_shape = Some(shape);
+            }
+            return;
+        }
+        let color_responses = self.host_colors.apply_payload(payload);
+        responses.extend_from_slice(&color_responses);
+    }
+
+    /// Drain queued desktop notifications through the policy
+    /// gate. `focused` is whether this pane is the one the
+    /// user is looking at; refused notifications are dropped
+    /// (and counted in the gate), never queued for later.
+    pub fn drain_notifications(&mut self, focused: bool, now_ms: u64) -> Vec<Notification> {
+        let mut allowed = Vec::new();
+        while let Some(notification) = self.notifications.pop_front() {
+            if self
+                .notification_gate
+                .evaluate(&notification, focused, now_ms)
+                .is_ok()
+            {
+                allowed.push(notification);
+            }
+        }
+        allowed
+    }
+
+    pub fn pending_notifications(&self) -> usize {
+        self.notifications.len()
+    }
+
+    /// Correct the default dynamic colours (OSC 10/11 query
+    /// answers) to the window's actual pane colours.
+    pub fn set_default_colors(&mut self, foreground: Rgb, background: Rgb) {
+        self.host_colors = HostColors::new(foreground, background);
+    }
+
+    /// One-line input/host summary for status and diagnostics.
+    pub fn input_summary(&self) -> String {
+        let kitty = self.kitty.current();
+        if kitty.is_empty() {
+            self.input_modes.summary()
+        } else {
+            format!(
+                "{}, kitty-keyboard [{}]",
+                self.input_modes.summary(),
+                kitty.names().join(" ")
+            )
+        }
+    }
+
+    /// Send one mouse event to the program, encoded under
+    /// the modes it requested. False when the program did
+    /// not ask for this class of event.
+    pub fn send_mouse(&mut self, event: &MouseEvent) -> bool {
+        let Some(bytes) = encode_mouse(&self.input_modes, event) else {
+            return false;
+        };
+        self.queue_write(&bytes);
+        self.flush_write_queue();
+        true
+    }
+
+    /// Send a focus in/out report when the program enabled
+    /// DECSET 1004. False when it did not ask.
+    pub fn send_focus(&mut self, focused: bool) -> bool {
+        let Some(bytes) = encode_focus(&self.input_modes, focused) else {
+            return false;
+        };
+        self.queue_write(&bytes);
+        self.flush_write_queue();
+        true
+    }
+
     /// Whether the foreground program in this pane enabled
     /// bracketed paste (DECSET 2004, tracked by the VT grid).
     pub fn bracketed_paste(&self) -> bool {
@@ -821,6 +1035,12 @@ impl TabSession {
                 _ => {}
             }
         }
+        if let Some(bytes) = self.encode_negotiated_key(key, mods) {
+            self.scroll_offset = 0;
+            self.queue_write(&bytes);
+            self.flush_write_queue();
+            return true;
+        }
         let Some(bytes) = encode_key(key, mods) else {
             return false;
         };
@@ -828,6 +1048,68 @@ impl TabSession {
         self.queue_write(&bytes);
         self.flush_write_queue();
         true
+    }
+
+    /// Kitty-keyboard / modifyOtherKeys encoding for the keys
+    /// legacy encoding cannot express unambiguously (modified
+    /// character keys, Enter/Tab/Backspace/Escape under
+    /// report-all). Functional keys keep their legacy CSI
+    /// forms, which are already unambiguous for presses; the
+    /// platform layer does not deliver release events here.
+    /// `None` falls through to the legacy encoder.
+    fn encode_negotiated_key(&self, key: Key, mods: Modifiers) -> Option<Vec<u8>> {
+        let flags = self.kitty.current();
+        if flags.is_empty() && !self.modify_other_keys.is_on() {
+            return None;
+        }
+        let key_mods = KeyMods {
+            shift: mods.shift,
+            alt: mods.alt,
+            ctrl: mods.ctrl,
+            ..KeyMods::NONE
+        };
+        // Plain/shifted text keys arrive again as a Text
+        // event, which the window sends via `send_text`;
+        // reporting them here too would double the input.
+        // They stay on the text path even under report-all
+        // until the window routes text through this encoder.
+        if matches!(key, Key::Char(_) | Key::Space) && !key_mods.needs_disambiguation() {
+            return None;
+        }
+        let (codepoint, shifted) = match key {
+            Key::Char(c) => {
+                let shifted = if mods.shift && c.is_ascii_lowercase() {
+                    Some(c.to_ascii_uppercase() as u32)
+                } else {
+                    None
+                };
+                (c.to_ascii_lowercase() as u32, shifted)
+            }
+            Key::Space => (' ' as u32, None),
+            Key::Enter => (FunctionalKey::Enter.codepoint(), None),
+            Key::Tab => (FunctionalKey::Tab.codepoint(), None),
+            Key::Backspace => (FunctionalKey::Backspace.codepoint(), None),
+            Key::Escape => (FunctionalKey::Escape.codepoint(), None),
+            _ => return None,
+        };
+        if !flags.is_empty() {
+            let mut report = KeyReport::new(codepoint, key_mods);
+            report.shifted = shifted;
+            report.event = KeyEventType::Press;
+            // Enter/Tab/Backspace/Escape are functional keys:
+            // only report-all (or a disambiguating modifier)
+            // moves them off their legacy bytes.
+            let functional = FunctionalKey::from_codepoint(codepoint).is_some();
+            if !functional
+                || flags.contains(KittyFlags::REPORT_ALL_KEYS)
+                || key_mods.needs_disambiguation()
+            {
+                if let Some(bytes) = encode_report(&report, flags) {
+                    return Some(bytes);
+                }
+            }
+        }
+        encode_modify_other_keys(codepoint, key_mods, self.modify_other_keys)
     }
 
     /// Every line find can see, oldest scrollback first and the
@@ -2108,6 +2390,105 @@ mod tests {
         assert!(!tab.bracketed_paste());
         // Empty-after-sanitize paste sends nothing.
         assert_eq!(tab.paste_text("\x1b\x07"), None);
+    }
+
+    #[test]
+    fn leap6_modes_tracked_from_output_split_chunks() {
+        let mut tab = TabSession::spawn(ProfileKind::Bash, None, Path::new("/"), 80, 24);
+        // Split inside the CSI: tracker state carries across.
+        tab.feed_output(b"\x1b[?1000;10");
+        tab.feed_output(b"06h\x1b[?1004h\x1b[>1u");
+        assert_eq!(
+            tab.input_modes.mouse_tracking,
+            crate::input::MouseTracking::Normal
+        );
+        assert_eq!(
+            tab.input_modes.mouse_encoding,
+            crate::input::MouseEncoding::Sgr
+        );
+        assert!(tab.input_modes.focus_reporting);
+        assert_eq!(tab.kitty.current(), KittyFlags::DISAMBIGUATE);
+        assert!(tab.input_summary().contains("kitty-keyboard"));
+        // Mouse/focus senders honour the negotiated modes.
+        assert!(tab.send_mouse(&crate::input::MouseEvent::press(
+            crate::input::MouseButtonKind::Left,
+            3,
+            2
+        )));
+        assert!(tab.send_focus(true));
+        tab.feed_output(b"\x1b[?1000l\x1b[?1004l\x1b[<u");
+        assert!(!tab.send_mouse(&crate::input::MouseEvent::press(
+            crate::input::MouseButtonKind::Left,
+            3,
+            2
+        )));
+        assert!(!tab.send_focus(true));
+        assert!(tab.kitty.current().is_empty());
+    }
+
+    #[test]
+    fn leap6_kitty_and_modify_other_keys_key_encoding() {
+        let mut tab = TabSession::spawn(ProfileKind::Bash, None, Path::new("/"), 80, 24);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        // Legacy until negotiated.
+        assert_eq!(tab.encode_negotiated_key(Key::Char('i'), ctrl), None);
+        tab.feed_output(b"\x1b[>1u");
+        assert_eq!(
+            tab.encode_negotiated_key(Key::Char('i'), ctrl).unwrap(),
+            b"\x1b[105;5u"
+        );
+        // Plain text stays on the Text path (no double input).
+        assert_eq!(
+            tab.encode_negotiated_key(Key::Char('a'), Modifiers::default()),
+            None
+        );
+        // Functional keys keep legacy forms under disambiguate.
+        assert_eq!(tab.encode_negotiated_key(Key::Left, ctrl), None);
+        tab.feed_output(b"\x1b[<u\x1b[>4;2m");
+        assert_eq!(tab.modify_other_keys.level(), 2);
+        assert_eq!(
+            tab.encode_negotiated_key(Key::Char('a'), ctrl).unwrap(),
+            b"\x1b[27;5;97~"
+        );
+        // RIS resets negotiated state.
+        tab.feed_output(b"\x1bc");
+        assert_eq!(tab.modify_other_keys.level(), 0);
+        assert_eq!(tab.encode_negotiated_key(Key::Char('a'), ctrl), None);
+    }
+
+    #[test]
+    fn leap6_notifications_progress_and_colors() {
+        let mut tab = TabSession::spawn(ProfileKind::Bash, None, Path::new("/"), 80, 24);
+        tab.feed_output(b"\x1b]9;Build done\x07\x1b]9;4;1;42\x07");
+        assert_eq!(tab.pending_notifications(), 1);
+        assert_eq!(tab.progress.map(|p| p.percent), Some(42));
+        // Focused drain is refused by the default gate policy.
+        assert!(tab.drain_notifications(true, 0).is_empty());
+        tab.feed_output(b"\x1b]777;notify;Tests;passed\x07");
+        let allowed = tab.drain_notifications(false, 1000);
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].summary(), "Tests \u{2014} passed");
+        // Progress removal clears.
+        tab.feed_output(b"\x1b]9;4;0;0\x07");
+        assert_eq!(tab.progress, None);
+        // Dynamic colour set/reset through output.
+        tab.feed_output(b"\x1b]11;rgb:ff/ff/ff\x07");
+        assert_eq!(
+            tab.host_colors
+                .effective(crate::host_osc::ColorSlot::Background),
+            Some(Rgb::WHITE)
+        );
+        tab.feed_output(b"\x1b]111\x07");
+        assert_ne!(
+            tab.host_colors
+                .effective(crate::host_osc::ColorSlot::Background),
+            Some(Rgb::WHITE)
+        );
+        // Announcement was queued for the notification.
+        assert!(tab.announcer.summary().queued >= 1);
     }
 
     fn cleared_tab(cols: usize, rows: usize) -> TabSession {
