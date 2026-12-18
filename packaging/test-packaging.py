@@ -1626,6 +1626,40 @@ def test_checker_strict_args(tmp):
     check(proc.returncode == 0
           and (tmp / "icons/crabbyfiles-16.png").is_file(),
           "make-icon valid invocation still writes the icon")
+    # Output-destination guard: a symlinked icon file or output
+    # dir must not be written through, and system/spelled output
+    # dirs refuse before anything is created.
+    victim = tmp / "icon-victim.png"
+    victim.write_text("victim\n")
+    link_out = tmp / "icon-link-out"
+    link_out.mkdir()
+    (link_out / "crabbyfiles-16.png").symlink_to(victim)
+    proc = run([sys.executable, "tools/make-icon.py",
+                str(link_out), "16", "24"])
+    check(proc.returncode == 2
+          and victim.read_text() == "victim\n"
+          and not (link_out / "crabbyfiles-24.png").exists(),
+          "make-icon refuses symlinked icon destination, "
+          "victim intact, no partial set")
+    victim_dir = tmp / "icon-victim-dir"
+    victim_dir.mkdir()
+    dir_link = tmp / "icon-dir-link"
+    dir_link.symlink_to(victim_dir, target_is_directory=True)
+    proc = run([sys.executable, "tools/make-icon.py",
+                str(dir_link), "16"])
+    check(proc.returncode == 2
+          and not (victim_dir / "crabbyfiles-16.png").exists(),
+          "make-icon refuses symlinked output dir")
+    for bad_out in ("/etc/crabby-icons", "//etc/crabby-icons",
+                    str(tmp / ".." / "icons")):
+        proc = run([sys.executable, "tools/make-icon.py",
+                    bad_out, "16"])
+        check(proc.returncode == 2,
+              f"make-icon refuses output dir {bad_out!r} rc2")
+    proc = run([sys.executable, "tools/make-icon.py",
+                str(tmp / "icons"), "16"])
+    check(proc.returncode == 0,
+          "make-icon regeneration over regular icon still works")
 
 
 def main():
