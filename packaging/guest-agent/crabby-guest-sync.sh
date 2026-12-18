@@ -20,6 +20,14 @@
 # executed — the apply plan is validated, then the writer is
 # invoked directly with fixed arguments).
 #
+# Drag-drop is names only: each cycle the agent syncs the
+# watched drop dir ($state_dir/drag-drop/drop — files placed
+# there are offered to the host by base name) into the seam
+# outbox and writes host offers to
+# $state_dir/drag-drop/received.names. No real file-manager
+# drag events are captured or claimed; file contents never
+# move through this seam, and names are never printed here.
+#
 # Echo safety: a private copy of the last applied seam is
 # kept in the state dir. A seam that differs from it was
 # written by the host and is applied; clipboard intake that
@@ -37,6 +45,7 @@ usage() {
 usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
                             [--feed wayland|x11|wmctrl|sway|hyprland|none]
                             [--clipboard wayland|x11|xclip|xsel|wl|none]
+                            [--drag-drop watch|none]
                             [--interval-ms N] [--agent-bin PATH]
                             [--execute]
 
@@ -54,6 +63,9 @@ usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
                    data-control client on Wayland, x11 native
                    selection client on X11, else xclip,
                    else xsel; wl pipes wl-paste/wl-copy)
+  --drag-drop MODE watch (default): sync the watched drop dir
+                   drag-drop/drop into the drag-drop seam by
+                   name each cycle; none disables it
   --interval-ms N  loop interval, 100..60000 (default 1000)
   --agent-bin PATH crabby-guest-agent binary (default: PATH lookup)
   --execute        actually sync; without it, print the plan only
@@ -74,6 +86,7 @@ mode=once
 state_dir=
 feed_src=
 clip_tool=
+drag_drop=watch
 interval_ms=1000
 agent_bin=${CRABBY_GUEST_AGENT_BIN:-}
 execute=0
@@ -91,7 +104,7 @@ while [ $# -gt 0 ]; do
                 --help|-h) usage; exit 0 ;;
             esac
             ;;
-        --state-dir|--feed|--clipboard|--interval-ms|--agent-bin)
+        --state-dir|--feed|--clipboard|--drag-drop|--interval-ms|--agent-bin)
             seen="$seen $arg"
             [ $# -ge 1 ] || usage_die "$arg needs a value"
             val=$1; shift
@@ -99,6 +112,7 @@ while [ $# -gt 0 ]; do
                 --state-dir) state_dir=$val ;;
                 --feed) feed_src=$val ;;
                 --clipboard) clip_tool=$val ;;
+                --drag-drop) drag_drop=$val ;;
                 --interval-ms) interval_ms=$val ;;
                 --agent-bin) agent_bin=$val ;;
             esac
@@ -118,6 +132,8 @@ case $feed_src in ''|wayland|x11|wmctrl|sway|hyprland|none) ;; *)
     usage_die "--feed needs wayland, x11, wmctrl, sway, hyprland, or none" ;; esac
 case $clip_tool in ''|wayland|x11|xclip|xsel|wl|none) ;; *)
     usage_die "--clipboard needs wayland, x11, xclip, xsel, wl, or none" ;; esac
+case $drag_drop in watch|none) ;; *)
+    usage_die "--drag-drop needs watch or none" ;; esac
 
 # Auto-detect from the session environment. Detection only
 # picks which fixed command runs; nothing from the
@@ -153,11 +169,14 @@ seam_file=$state_dir/clipboard.seam
 applied_file=$state_dir/clipboard.applied
 refused_file=$state_dir/clipboard.refused
 intake_file=$state_dir/clipboard.intake
+drag_dir=$state_dir/drag-drop
+drop_dir=$drag_dir/drop
 
 if [ "$execute" -eq 0 ]; then
     echo "dry run: state dir $state_dir"
     echo "feed: $feed_src -> $feed_file"
     echo "clipboard: $clip_tool <-> $seam_file"
+    echo "drag-drop: $drag_drop <-> $drag_dir (drop dir $drop_dir, names only)"
     echo "agent binary: ${agent_bin:-not found on PATH}"
     echo "mode: $mode (interval ${interval_ms}ms)"
     echo "re-run with --execute to sync"
@@ -192,10 +211,32 @@ done
 for f in "$feed_file" "$seam_file" "$applied_file" "$refused_file" "$intake_file" \
          "$state_dir/.feed.raw" "$state_dir/.feed.err" "$state_dir/.apply.err" \
          "$state_dir/.clip.raw" "$state_dir/.clip.err" \
+         "$state_dir/.drag.err" \
          "$state_dir/.serve.err"; do
     if [ -L "$f" ]; then die "$f is a symlink; refusing"; fi
     if [ -e "$f" ] && [ ! -f "$f" ]; then die "$f is not a regular file; refusing"; fi
 done
+
+# Drag-drop seam + watched drop dir: same private,
+# never-through-a-symlink rules as the state dir. The state
+# dir component walk above covers every parent; check the
+# two components below it (seam, then drop) explicitly.
+if [ "$drag_drop" = watch ]; then
+    for d in "$drag_dir" "$drop_dir"; do
+        if [ -L "$d" ]; then
+            die "drag-drop dir $d is a symlink; refusing"
+        fi
+        if [ -e "$d" ] && [ ! -d "$d" ]; then
+            die "drag-drop dir $d is not a directory; refusing"
+        fi
+        if [ ! -d "$d" ]; then
+            mkdir "$d" 2>/dev/null || die "cannot create drag-drop dir $d"
+            [ ! -L "$d" ] \
+                || die "drag-drop dir $d became a symlink; refusing"
+        fi
+        chmod 700 "$d" 2>/dev/null || die "cannot chmod 700 $d"
+    done
+fi
 
 tool_bin() {
     # $1 = override value, $2 = default name. Overrides must
@@ -436,10 +477,37 @@ sync_clipboard() {
     return $rc
 }
 
+sync_drag_drop() {
+    [ "$drag_drop" = watch ] || return 0
+    # Re-check per cycle: a seam/drop dir swapped for a
+    # symlink mid-loop must not be followed; keep the last
+    # offer and let the loop continue.
+    if [ -L "$drag_dir" ] || [ -L "$drop_dir" ]; then
+        log "drag-drop dir is a symlink; refusing, keeping last offer"
+        return 1
+    fi
+    # One names-only pass in the Rust producer: drop dir
+    # names -> seam outbox offer/clear, seam inbox ->
+    # received.names. Its stdout is counts only and is
+    # discarded; names/contents are never printed here.
+    "$agent_bin" drag-drop --dir "$drag_dir" \
+        --sync-drop "$drop_dir" --execute \
+        >/dev/null 2>"$state_dir/.drag.err"
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        log "drag-drop sync failed (rc=$rc), keeping last offer: $(head -n 1 "$state_dir/.drag.err" 2>/dev/null | head -c 200)"
+        rm -f "$state_dir/.drag.err"
+        return 1
+    fi
+    rm -f "$state_dir/.drag.err"
+    return 0
+}
+
 cycle() {
     rc=0
     sync_feed || rc=1
     sync_clipboard || rc=1
+    sync_drag_drop || rc=1
     return $rc
 }
 

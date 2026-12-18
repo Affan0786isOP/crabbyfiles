@@ -756,12 +756,24 @@ app, the testing still owed before the app can be called done.
 - [ ] Screen-reader pass; wire i18n label model into GUI chrome
 ## Standalone app.toml manifests (2026-12-17, PR #232)
 
-- [ ] Validator/generator drift check wired into CI or the
-      integration gate (generated listing/website metadata
-      regenerated and diffed, not just produced once)
-- [ ] Manifest claims audited per app against shipped
-      binaries (status/URL vocabulary, entry points exist,
-      no capability claimed that the app does not have)
+- [x] Validator/generator drift check wired into the
+      integration gate: `app_manifest.py check-generated`
+      (also part of `check`, run by packaging.yml and
+      packaging/test-packaging.py) regenerates all 19 apps'
+      listing/website JSON in memory and byte-diffs the
+      committed pairs; missing/stale/extra/symlinked entries
+      fail, with fixture cases in test-packaging.py
+      (2026-12-18, glint/app-manifest-drift-gate)
+- [x] Manifest claims audited per app against shipped
+      binaries, as far as offline proof goes: status/URL
+      vocabulary, icon/crate existence, and association
+      format pinned by the schema; crate_name pinned to the
+      suite-catalog binary/package row (four documented
+      naming-drift exceptions, stale-exception check);
+      entry point exists ([[bin]] name/path or implicit
+      src/main.rs). Capability claims (pitch/associations
+      vs a running binary) are not offline-provable and
+      stay review + honest-limits; see APP_MANIFEST.md
 - [ ] Store/website consumption of generated metadata
       verified end to end once a consumer exists; until
       then manifests are schema proof, not a live listing
@@ -1572,6 +1584,17 @@ app, the testing still owed before the app can be called done.
       snapshot revert; native clipboard replacing the
       remaining seam (X11 + Wayland enumerators landed, see
       below)
+- [x] Host multi-session serve (`guest-agent serve
+      --max-sessions N [--accept-timeout-secs N]`,
+      2026-12-18, glint): default stays one session;
+      sequential fresh sessions on one listener, a session
+      error does not stop later sessions, accept wait
+      bounded per connection (default the io timeout),
+      `--send-file` re-offered until the guest confirms
+      storage so an interrupted transfer can resume on the
+      next connection; fixture/socket evidence. Live guest
+      reconnect across snapshot revert still owed (item
+      above)
 
 ## Chief Leap-14 bundles + integration catalog wiring (2026-12-18, catalog 674 bundle -> 691 union)
 - [ ] Explorer Leap-14 transfer planner: transfer dialog
@@ -1734,10 +1757,21 @@ app, the testing still owed before the app can be called done.
       0600 to inbox and never materialized; producer/
       consumer CLI strict args, dry-run default; compat
       223 lib tests incl. fake-host session
+- [x] Drag-drop service-unit sync loop (2026-12-18, glint):
+      watched drop directory bridge (`drag_drop.rs`
+      scan/sync + `drag-drop --sync-drop`, sync script
+      `--drag-drop watch|none` default watch, agent unit
+      `--drag-drop-dir`, checker + test-packaging pins);
+      sorted regular file/dir base names offered, dotfile/
+      symlink/other skipped+counted, hostile/over-64/
+      over-256 listings refuse whole, torn seam untouched,
+      inbox mirrored to `received.names`, names only;
+      fixture/fake-agent evidence
 - [ ] Drag-drop seam against a real guest file manager /
       host drop target inside a live guest (fixture hosts
-      only so far); service-unit loop bridging real drag
-      start/drop events to the seam
+      only so far); real drag start/drop event capture
+      (the watched directory is an operator bridge, not a
+      display-protocol drag source)
 - [x] Guest-agent file transfer (2026-12-18, glint):
       protocol kinds 12-17 + `FILE_TRANSFER` cap
       (offer = base name/size/SHA-256, accept before

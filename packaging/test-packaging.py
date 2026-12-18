@@ -9,6 +9,10 @@ where:
 - check-suite-catalog.py passes, and fails on a mutated fixture
   (catalog row removed, stale exe added to the .iss) so the
   drift guard itself is tested, not just trusted;
+- app_manifest.py check + check-generated pass (19 manifests,
+  generated pair per app byte-diffed, suite-catalog/entry-point
+  claims audit), and the drift gate fails on stale/missing/
+  extra/symlinked generated fixtures and catalog mutations;
 - assets/check-icons.py passes, and fails on a fixture with a
   wrong-size ladder PNG and a missing suite SVG;
 - packaging/distro/validate-distro.sh passes;
@@ -1476,6 +1480,16 @@ def test_guest_agent(tmp):
         "def val(flag):\n"
         "    return args[args.index(flag) + 1] if flag in args else None\n"
         "clip = pathlib.Path(os.environ['CRABBY_FAKE_CLIPBOARD'])\n"
+        "if args and args[0] == 'drag-drop':\n"
+        "    log = os.environ.get('CRABBY_FAKE_DRAG_LOG')\n"
+        "    if log:\n"
+        "        with open(log, 'a') as fh:\n"
+        "            fh.write(' '.join(args) + '\\n')\n"
+        "    if os.environ.get('CRABBY_FAKE_DRAG_FAIL'):\n"
+        "        print('fake drag-drop refusal', file=sys.stderr)\n"
+        "        print('second line must not be logged', file=sys.stderr)\n"
+        "        sys.exit(1)\n"
+        "    sys.exit(0)\n"
         "if '--apply' in args:\n"
         "    seam = pathlib.Path(val('--seam'))\n"
         "    if not (seam.is_file() and seam.stat().st_size):\n"
@@ -1646,9 +1660,65 @@ def test_guest_agent(tmp):
           and clip_state.read_text() == "liveness host"
           and (lstate / "clipboard.seam").read_text() == "liveness host",
           "guest sync loop re-applies seam after serve death")
+    # Drag-drop watch (default): seam + drop dirs created
+    # 0700, agent invoked names-only via --sync-drop; the
+    # script never prints dropped names.
+    drag_log = tmp / "fake-drag.log"
+    denv = dict(env)
+    denv["CRABBY_FAKE_DRAG_LOG"] = str(drag_log)
+    dstate = tmp / "guest-state-drag"
+    dbase = [str(script), "--once", "--state-dir", str(dstate),
+             "--feed", "none", "--clipboard", "none",
+             "--agent-bin", str(fake_agent)]
+    proc = run(dbase, env=denv)
+    check(proc.returncode == 0 and not dstate.exists()
+          and "drag-drop: watch" in proc.stdout,
+          "guest sync drag-drop dry run prints plan, creates no state")
+    proc = run([*dbase, "--execute"], env=denv)
+    drop = dstate / "drag-drop" / "drop"
+    check(proc.returncode == 0 and drop.is_dir()
+          and oct((dstate / "drag-drop").stat().st_mode)[-3:] == "700"
+          and oct(drop.stat().st_mode)[-3:] == "700"
+          and drag_log.read_text().strip() == (
+              f"drag-drop --dir {dstate / 'drag-drop'} "
+              f"--sync-drop {drop} --execute"),
+          f"guest sync drag-drop creates 0700 dirs and syncs "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    # --drag-drop none: no dirs, no invocation.
+    nstate = tmp / "guest-state-drag-none"
+    drag_log.write_text("")
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(nstate), "--feed", "none",
+                "--clipboard", "none", "--drag-drop", "none",
+                "--agent-bin", str(fake_agent)], env=denv)
+    check(proc.returncode == 0
+          and not (nstate / "drag-drop").exists()
+          and drag_log.read_text() == "",
+          "guest sync --drag-drop none skips seam entirely")
+    # Agent failure: cycle rc1, first error line only,
+    # last offer kept (dirs untouched).
+    fenv = dict(denv)
+    fenv["CRABBY_FAKE_DRAG_FAIL"] = "1"
+    proc = run([*dbase, "--execute"], env=fenv)
+    check(proc.returncode == 1
+          and "keeping last offer" in proc.stderr
+          and "fake drag-drop refusal" in proc.stderr
+          and "second line" not in proc.stderr
+          and drop.is_dir(),
+          "guest sync drag-drop failure rc1, bounded first line")
+    # Symlinked drop dir refused, victim intact.
+    dvictim = tmp / "drag-victim"
+    dvictim.mkdir()
+    drop.rmdir()
+    drop.symlink_to(dvictim, target_is_directory=True)
+    proc = run([*dbase, "--execute"], env=denv)
+    check(proc.returncode == 1 and not any(dvictim.iterdir()),
+          "guest sync refuses symlinked drag-drop drop dir")
     for bad in (["--bogus"], ["--once", "--once"],
                 ["--interval-ms", "5"], ["--feed", "bogus"],
-                ["--clipboard", "bogus"]):
+                ["--clipboard", "bogus"],
+                ["--drag-drop", "bogus"],
+                ["--drag-drop", "watch", "--drag-drop", "none"]):
         proc = run([str(script), *bad], env=env)
         check(proc.returncode == 2,
               f"guest sync {bad} refused rc2 (got {proc.returncode})")
@@ -2315,6 +2385,8 @@ def test_app_manifest_args():
     # manifest load, and `generate <slug> extra` writes nothing.
     script = [sys.executable, "tools/app-manifest/app_manifest.py"]
     for args in (["check", "extra"], ["summary", "extra"],
+                 ["check-generated", "extra"],
+                 ["check-generated", "check-generated"],
                  ["generate", "files", "extra"], ["generate"],
                  ["--bogus"], ["check", "check"]):
         proc = run(script + args)
@@ -2324,6 +2396,10 @@ def test_app_manifest_args():
     proc = run(script + ["check"])
     check(proc.returncode == 0,
           f"app_manifest check still passes (got {proc.returncode})")
+    proc = run(script + ["check-generated"])
+    check(proc.returncode == 0,
+          "app_manifest check-generated drift gate passes on tree "
+          f"(got {proc.returncode})")
     # Generate destination guard: a symlinked generated/ component
     # or generated file must refuse before any write, so generate
     # never overwrites through a link (victim stays intact).
@@ -2336,8 +2412,100 @@ def test_app_manifest_args():
     saved_apps_dir = mod.APPS_DIR
     try:
         _app_manifest_guard_cases(mod, names)
+        _app_manifest_drift_cases(mod)
     finally:
         mod.APPS_DIR = saved_apps_dir
+
+
+def _app_manifest_drift_cases(mod):
+    # Generated-metadata drift gate + claims audit, on temp copies:
+    # the gate itself is tested, not just trusted to pass on tree.
+    import copy
+    mod.APPS_DIR = ROOT / "apps"  # guard cases left it on a temp tree
+    manifests, errors = mod.load_manifests()
+    check(not errors and len(manifests) == 19,
+          "app_manifest drift fixtures load the 19 real manifests")
+    check(mod.check_suite_catalog(manifests) == []
+          and mod.check_entry_points(manifests) == [],
+          "app_manifest suite-catalog + entry-point audit passes "
+          "on tree (four documented naming-drift apps included)")
+    catalog = (ROOT / "packaging/suite-apps.tsv").read_text()
+    mutated = catalog.replace("\tcrabby-archive\tCrabby Archive\t",
+                                "\tcrabby-archiver\tCrabby Archive\t", 1)
+    check(mutated != catalog
+          and any("archive" in e
+                  for e in mod.check_suite_catalog(manifests, mutated)),
+          "app_manifest audit fails when catalog binary drifts "
+          "from the manifest crate")
+    dropped = "\n".join(line for line in catalog.splitlines()
+                          if not line.startswith("task-manager\t")) + "\n"
+    check(any("tasks" in e
+              for e in mod.check_suite_catalog(manifests, dropped)),
+          "app_manifest audit fails when a manifest app has no "
+          "suite catalog row")
+    undocumented = copy.deepcopy(manifests)
+    undocumented["archive"][1]["binary"]["crate_name"] = "crabby-archiver"
+    check(any("no documented naming-drift" in e
+              for e in mod.check_suite_catalog(undocumented, catalog)),
+          "app_manifest audit fails on undocumented crate/package "
+          "naming drift")
+    no_entry = copy.deepcopy(manifests)
+    no_entry["archive"][1]["binary"]["crate_path"] = "crates/core"
+    no_entry["archive"][1]["binary"]["crate_name"] = "crabby-core"
+    check(any("entry point" in e
+              for e in mod.check_entry_points(
+                  {"archive": no_entry["archive"]})),
+          "app_manifest audit fails when the crate has no binary "
+          "entry point")
+    one = {"files": manifests["files"]}
+    expected = mod.generated_files(manifests["files"][1])
+    with tempfile.TemporaryDirectory(prefix="crabby-amdrift-") as td:
+        base = pathlib.Path(td)
+        apps = base / "apps"
+        generated = apps / "files" / "generated"
+        generated.mkdir(parents=True)
+        mod.APPS_DIR = apps
+
+        def write_pair():
+            for filename, content in expected.items():
+                dest = generated / filename
+                if dest.is_symlink() or dest.exists():
+                    dest.unlink()
+                dest.write_text(content)
+
+        write_pair()
+        check(mod.check_generated(one) == [],
+              "app_manifest drift gate passes on a fresh generated pair")
+        (generated / "website-page.json").write_text("{}\n")
+        check(any("drifted" in e for e in mod.check_generated(one)),
+              "app_manifest drift gate fails on a stale generated file")
+        write_pair()
+        (generated / "listing-metadata.json").unlink()
+        check(any("missing" in e for e in mod.check_generated(one)),
+              "app_manifest drift gate fails on a missing generated file")
+        write_pair()
+        (generated / "extra.json").write_text("{}\n")
+        check(any("extra file" in e for e in mod.check_generated(one)),
+              "app_manifest drift gate fails on an extra generated file")
+        (generated / "extra.json").unlink()
+        victim = base / "victim.json"
+        victim.write_text(expected["website-page.json"])
+        (generated / "website-page.json").unlink()
+        (generated / "website-page.json").symlink_to(victim)
+        check(any("symlinked" in e for e in mod.check_generated(one)),
+              "app_manifest drift gate fails on a symlinked generated "
+              "file even when its bytes match")
+        write_pair()
+        (apps / "rogue" / "generated").mkdir(parents=True)
+        check(any("no app.toml" in e for e in mod.check_generated(one)),
+              "app_manifest drift gate fails on an app directory "
+              "with no manifest")
+        shutil.rmtree(apps / "rogue")
+        shutil.rmtree(generated)
+        generated.symlink_to(base, target_is_directory=True)
+        check(any("symlinked" in e for e in mod.check_generated(one)),
+              "app_manifest drift gate fails on a symlinked "
+              "generated/ directory")
 
 
 def _app_manifest_guard_cases(mod, names):

@@ -17,7 +17,7 @@ use crabby_compat::clipboard_bridge::{
     clipboard_apply_plan, read_clipboard_input, validate_clipboard_bytes, write_clipboard_seam,
     ClipboardTool,
 };
-use crabby_compat::drag_drop::{read_drag_inbox, write_drag_outbox};
+use crabby_compat::drag_drop::{plan_drop_sync, read_drag_inbox, sync_drop_dir, write_drag_outbox};
 use crabby_compat::guest_agent::{caps, MAX_FILE_BYTES};
 use crabby_compat::guest_agent_daemon::{
     offered_caps, probe_environment, run_guest_agent, EndReason, GuestAgentConfig,
@@ -59,6 +59,7 @@ usage:
   crabby-guest-agent drag-drop --dir DIR --offer NAME [NAME...] [--execute]
   crabby-guest-agent drag-drop --dir DIR --clear [--execute]
   crabby-guest-agent drag-drop --dir DIR --show-inbox
+  crabby-guest-agent drag-drop --dir DIR --sync-drop DROP_DIR [--execute]
   crabby-guest-agent --help
 
   --socket PATH        connect to an existing Unix socket (host serve end)
@@ -122,9 +123,15 @@ a clipboard tool itself.
 drag-drop: bridge the --drag-drop-dir seam. --offer records base
 names (never paths) as the current guest->host offer in
 DIR/outbox; --clear empties it; --show-inbox prints the recorded
-host->guest offer names from DIR/inbox. Dry run validates and
-prints the names without writing; --execute writes atomically
-(0600). Names only: nothing is materialized as files.
+host->guest offer names from DIR/inbox; --sync-drop mirrors a
+watched drop directory into DIR/outbox (base names of regular
+files and directories, sorted; dotfiles and symlinks skipped;
+hostile or over-cap listings refused whole; an empty drop
+directory clears the offer) and mirrors a non-empty DIR/inbox
+into DIR/received.names. Dry run validates and prints the plan
+without writing; --execute writes atomically (0600), sync
+printing counts only. Names only: nothing is materialized as
+files.
 
 Without seams only the heartbeat cap is offered: this build has
 no display protocol, and the agent never invents windows,
@@ -918,6 +925,11 @@ enum DragDropMode {
     ShowInbox {
         dir: PathBuf,
     },
+    SyncDrop {
+        dir: PathBuf,
+        drop_dir: PathBuf,
+        execute: bool,
+    },
 }
 
 fn parse_drag_drop_args(args: &[String]) -> Result<DragDropMode, String> {
@@ -925,6 +937,7 @@ fn parse_drag_drop_args(args: &[String]) -> Result<DragDropMode, String> {
     let mut offer: Option<Vec<String>> = None;
     let mut clear = false;
     let mut show_inbox = false;
+    let mut sync_drop: Option<PathBuf> = None;
     let mut execute = false;
     let mut i = 0;
     while i < args.len() {
@@ -974,6 +987,17 @@ fn parse_drag_drop_args(args: &[String]) -> Result<DragDropMode, String> {
                 }
                 show_inbox = true;
             }
+            "--sync-drop" => {
+                if sync_drop.is_some() {
+                    return Err("--sync-drop given twice".into());
+                }
+                i += 1;
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| "--sync-drop needs a value".to_string())?;
+                sync_drop = Some(PathBuf::from(v));
+            }
             "--execute" => {
                 if execute {
                     return Err("--execute given twice".into());
@@ -985,9 +1009,11 @@ fn parse_drag_drop_args(args: &[String]) -> Result<DragDropMode, String> {
         i += 1;
     }
     let dir = dir.ok_or("drag-drop needs --dir DIR")?;
-    let modes = offer.is_some() as u8 + clear as u8 + show_inbox as u8;
+    let modes = offer.is_some() as u8 + clear as u8 + show_inbox as u8 + sync_drop.is_some() as u8;
     if modes != 1 {
-        return Err("drag-drop takes exactly one of --offer, --clear, --show-inbox".into());
+        return Err(
+            "drag-drop takes exactly one of --offer, --clear, --show-inbox, --sync-drop".into(),
+        );
     }
     if show_inbox && execute {
         return Err("drag-drop --show-inbox only reads; --execute does not apply".into());
@@ -1003,6 +1029,12 @@ fn parse_drag_drop_args(args: &[String]) -> Result<DragDropMode, String> {
         })
     } else if clear {
         Ok(DragDropMode::Clear { dir, execute })
+    } else if let Some(drop_dir) = sync_drop {
+        Ok(DragDropMode::SyncDrop {
+            dir,
+            drop_dir,
+            execute,
+        })
     } else {
         Ok(DragDropMode::ShowInbox { dir })
     }
@@ -1084,6 +1116,79 @@ fn run_drag_drop(args: &[String]) -> ExitCode {
                     dir.display()
                 );
                 ExitCode::SUCCESS
+            }
+        }
+        DragDropMode::SyncDrop {
+            dir,
+            drop_dir,
+            execute,
+        } => {
+            // Counts only, never names or contents: the
+            // drop directory is the operator's own, but a
+            // sync run on a timer should not spray file
+            // names into logs.
+            if execute {
+                match sync_drop_dir(&dir, &drop_dir) {
+                    Ok(report) => {
+                        println!(
+                            "synced drag-drop: offered {} name(s) ({} skipped, outbox {}), \
+                             received {} name(s) (received.names {})",
+                            report.offered,
+                            report.skipped,
+                            if report.changed {
+                                "changed"
+                            } else {
+                                "unchanged"
+                            },
+                            report.received,
+                            if report.received_changed {
+                                "changed"
+                            } else {
+                                "unchanged"
+                            },
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("crabby-guest-agent drag-drop: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                match plan_drop_sync(&dir, &drop_dir) {
+                    Ok(plan) => {
+                        let outbox_plan = if !plan.changed {
+                            format!("{}/outbox already matches", dir.display())
+                        } else if plan.offered == 0 {
+                            format!("would clear {}/outbox", dir.display())
+                        } else {
+                            format!(
+                                "would offer {} name(s) in {}/outbox",
+                                plan.offered,
+                                dir.display()
+                            )
+                        };
+                        eprintln!(
+                            "dry run: scan of {}: {} offerable name(s), {} skipped; \
+                             {outbox_plan}; {} received name(s), received.names {}; \
+                             re-run with --execute",
+                            drop_dir.display(),
+                            plan.offered,
+                            plan.skipped,
+                            plan.received,
+                            if plan.received_changed {
+                                "would change"
+                            } else {
+                                "unchanged"
+                            },
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("crabby-guest-agent drag-drop: {e}");
+                        ExitCode::from(1)
+                    }
+                }
             }
         }
     }
@@ -1358,6 +1463,37 @@ mod tests {
             }
             _ => panic!("expected offer mode"),
         }
+        let ok = parse_drag_drop_args(&[
+            "--dir".into(),
+            "/tmp/drag".into(),
+            "--sync-drop".into(),
+            "/tmp/drop".into(),
+        ])
+        .unwrap();
+        match ok {
+            DragDropMode::SyncDrop {
+                dir,
+                drop_dir,
+                execute,
+            } => {
+                assert_eq!(dir, PathBuf::from("/tmp/drag"));
+                assert_eq!(drop_dir, PathBuf::from("/tmp/drop"));
+                assert!(!execute, "dry run by default");
+            }
+            _ => panic!("expected sync-drop mode"),
+        }
+        let ok = parse_drag_drop_args(&[
+            "--sync-drop".into(),
+            "/tmp/drop".into(),
+            "--execute".into(),
+            "--dir".into(),
+            "/tmp/drag".into(),
+        ])
+        .unwrap();
+        match ok {
+            DragDropMode::SyncDrop { execute, .. } => assert!(execute),
+            _ => panic!("expected sync-drop mode"),
+        }
         for bad in [
             vec!["--offer".into(), "a.txt".into()],
             vec!["--dir".into(), "/tmp/drag".into()],
@@ -1381,6 +1517,48 @@ mod tests {
             ],
             vec!["--dir".into(), "/tmp/drag".into(), "--bogus".into()],
             vec!["--dir".into()],
+            // --sync-drop: exactly one mode, value
+            // required, never repeated, --dir required.
+            vec!["--sync-drop".into(), "/tmp/drop".into()],
+            vec![
+                "--dir".into(),
+                "/tmp/drag".into(),
+                "--sync-drop".into(),
+                "/tmp/drop".into(),
+                "--clear".into(),
+            ],
+            vec![
+                "--dir".into(),
+                "/tmp/drag".into(),
+                "--sync-drop".into(),
+                "/tmp/drop".into(),
+                "--show-inbox".into(),
+            ],
+            vec![
+                "--dir".into(),
+                "/tmp/drag".into(),
+                "--offer".into(),
+                "a.txt".into(),
+                "--sync-drop".into(),
+                "/tmp/drop".into(),
+            ],
+            vec![
+                "--dir".into(),
+                "/tmp/drag".into(),
+                "--sync-drop".into(),
+                "/tmp/drop".into(),
+                "--sync-drop".into(),
+                "/tmp/drop2".into(),
+            ],
+            vec!["--dir".into(), "/tmp/drag".into(), "--sync-drop".into()],
+            vec![
+                "--dir".into(),
+                "/tmp/drag".into(),
+                "--sync-drop".into(),
+                "/tmp/drop".into(),
+                "--execute".into(),
+                "--execute".into(),
+            ],
         ] {
             assert!(parse_drag_drop_args(&bad).is_err(), "must refuse {bad:?}");
         }

@@ -370,7 +370,26 @@ refuse to launch, and `assoc decide` stays decision-only.
   header before allocation, every frame session-validated,
   one best-effort `Error` frame on violation, message cap,
   socket removed on exit — proven against a fake guest over
-  a real socket. The codec and session validator carry a
+  a real socket. The serve is one session by default;
+  `--max-sessions N` (1..=10000) keeps it listening for up
+  to N sequential sessions, each on a fresh connection
+  with fresh validator state, and a session error does not
+  stop later sessions — so the host end survives a guest
+  reboot or snapshot revert that drops and re-dials the
+  channel, matching the daemon's bounded reconnect. Each
+  connection wait is bounded by `--accept-timeout-secs N`
+  (1..=86400, defaulting to the `--timeout-secs` io
+  timeout); a wait that times out ends the serve, as does
+  reaching the session cap, and exit is success iff at
+  least one session completed cleanly. A `--send-file`
+  offer is re-offered on later sessions until the guest
+  confirms it stored (files already confirmed stored are
+  not re-offered), so a transfer interrupted by a
+  disconnect can resume on the next connection when
+  resume is negotiated instead of being lost. The
+  multi-session sequence is proven over fixture sockets;
+  no live guest reconnect across a snapshot revert has
+  been verified yet. The codec and session validator carry a
   deterministic malformed-frame/hostile-sequence audit
   (`tests/guest_protocol_audit.rs`,
   `tests/guest_session_audit.rs`): mutations never panic and
@@ -452,7 +471,19 @@ refuse to launch, and `assoc decide` stays decision-only.
   validated against exactly what the daemon will announce and
   written atomically at 0600 with symlinked parent/target
   refusal; the consumer prints recorded inbox names and
-  creates nothing. File-content transfer is a separate
+  creates nothing. The packaged sync loop bridges a watched
+  drop directory to the seam (`drag-drop --sync-drop DROP`,
+  `--drag-drop watch|none` in `crabby-guest-sync.sh`, on by
+  default; the agent unit passes `--drag-drop-dir`): base
+  names of regular files/directories placed in
+  `drag-drop/drop` become the current offer (sorted,
+  dotfiles/symlinks/other types skipped and counted,
+  hostile/over-cap listings refuse whole, emptying the
+  directory clears), and host offers are mirrored to
+  `drag-drop/received.names` for an operator/file-manager
+  bridge — still names only, nothing materialized, and no
+  real file-manager drag start/drop events are captured or
+  claimed. File-content transfer is a separate
   negotiated capability (`caps::FILE_TRANSFER`, kinds 12-18:
   `FileOffer`/`FileAccept`/`FileChunk`/`FileComplete`/
   `FileAbort`/`FileStored`/`FileResume`; `file_transfer.rs`
@@ -512,7 +543,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   proven over a local Unix socket by an ignored soak test
   (`soak_512mib`, run explicitly); no live guest channel
   has carried a resumed or ceiling-size file yet.
-  Surfaces: host `guest-agent serve --file-inbox DIR
+  Surfaces: host `guest-agent serve [--max-sessions N]
+  [--accept-timeout-secs N] --file-inbox DIR
   [--send-file PATH]... [--file-max-mib N]`, guest-side
   `guest-agent client --caps ...,file [--send-file PATH]
   [--file-inbox DIR] [--file-max-mib N]` (dry run prints the

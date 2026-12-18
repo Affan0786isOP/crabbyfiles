@@ -290,6 +290,110 @@ pub fn serve_session_with_files<R: Read, W: Write>(
     }
 }
 
+/// Why [`serve_session_sequence`] stopped accepting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SequenceStop {
+    /// `max_sessions` sessions were served; no further
+    /// connection was accepted.
+    MaxSessions,
+    /// The accept closure reported no more connections
+    /// (for example an accept-wait timeout elapsed).
+    NoMoreConnections,
+}
+
+/// Outcome of [`serve_session_sequence`]: one entry per
+/// served session, in order, plus why accepting stopped.
+#[derive(Debug)]
+pub struct SessionSequenceReport {
+    pub sessions: Vec<Result<TransportReport, String>>,
+    pub stopped: SequenceStop,
+}
+
+/// Drop send files the guest confirmed stored from the
+/// remaining queue, matching by base name and removing
+/// only the first remaining path per stored name, so a
+/// second queued file that happens to share the name is
+/// still offered. Files not in `files_sent` (aborted, or
+/// retained by the guest for a later resume) stay queued.
+fn drop_stored_send_files(remaining: &mut Vec<PathBuf>, files_sent: &[String]) {
+    for name in files_sent {
+        if let Some(pos) = remaining
+            .iter()
+            .position(|path| path.file_name().is_some_and(|base| base == name.as_str()))
+        {
+            remaining.remove(pos);
+        }
+    }
+}
+
+/// Serve a sequence of guest-agent sessions back to back,
+/// accepting one connection per session from `accept`
+/// (`Ok(None)` means no more connections, for example an
+/// accept-wait timeout; an `Err` is a host-side failure and
+/// propagates immediately). Each connection is a fresh
+/// [`serve_session_with_files`] session — fresh validator
+/// and negotiated caps — so a guest reboot simply starts
+/// over with a new hello. A session that ends in error
+/// (guest dropped mid-frame, protocol refusal, message
+/// cap) is recorded and the sequence continues with the
+/// next connection; only the accept closure can end the
+/// sequence early. Stops after `max_sessions` sessions
+/// without accepting again; `max_sessions == 0` is refused
+/// before any accept call.
+///
+/// `policy`, the file inbox/policy in `files`, and
+/// `max_messages` are passed through unchanged to every
+/// session. Send files are re-offered each session so a
+/// transfer interrupted by a drop can resume, except files
+/// the guest already confirmed stored (`files_sent` in a
+/// session report): those are removed from the queue and
+/// never re-offered. `on_session_message` receives the
+/// 0-based session index with each accepted message.
+pub fn serve_session_sequence<R: Read, W: Write, A>(
+    mut accept: A,
+    max_sessions: usize,
+    policy: &ClipboardPolicy,
+    files: &ServeFileOptions,
+    max_messages: usize,
+    on_session_message: &mut dyn FnMut(usize, &AgentMessage),
+) -> Result<SessionSequenceReport, String>
+where
+    A: FnMut() -> Result<Option<(R, W)>, String>,
+{
+    if max_sessions == 0 {
+        return Err("max_sessions must be at least 1".into());
+    }
+    let mut remaining_send_files = files.send_files.clone();
+    let mut sessions = Vec::new();
+    while sessions.len() < max_sessions {
+        let Some((mut reader, mut writer)) = accept()? else {
+            return Ok(SessionSequenceReport {
+                sessions,
+                stopped: SequenceStop::NoMoreConnections,
+            });
+        };
+        let index = sessions.len();
+        let mut session_files = files.clone();
+        session_files.send_files = remaining_send_files.clone();
+        let result = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            policy,
+            &session_files,
+            max_messages,
+            &mut |msg| on_session_message(index, msg),
+        );
+        if let Ok(report) = &result {
+            drop_stored_send_files(&mut remaining_send_files, &report.files_sent);
+        }
+        sessions.push(result);
+    }
+    Ok(SessionSequenceReport {
+        sessions,
+        stopped: SequenceStop::MaxSessions,
+    })
+}
+
 #[derive(Default)]
 struct ServeState {
     messages: usize,
@@ -696,7 +800,10 @@ pub fn remove_guest_socket(path: &std::path::Path) {
 mod tests {
     use super::*;
     use crate::guest_agent::{caps, ClipboardFormat, PROTOCOL_VERSION};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::io::Cursor;
+    use std::rc::Rc;
 
     fn policy() -> ClipboardPolicy {
         ClipboardPolicy {
@@ -1530,6 +1637,317 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("offset"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writer whose bytes stay inspectable after the
+    /// session that owned it ends.
+    #[derive(Clone, Default)]
+    struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Accept closure serving one scripted inbound stream
+    /// per entry (`None` = no more connections), plus the
+    /// writers it handed out and its call count.
+    #[allow(clippy::type_complexity)]
+    fn scripted_accept(
+        scripts: Vec<Option<Vec<u8>>>,
+    ) -> (
+        impl FnMut() -> Result<Option<(Cursor<Vec<u8>>, SharedWriter)>, String>,
+        Rc<RefCell<Vec<SharedWriter>>>,
+        Rc<RefCell<usize>>,
+    ) {
+        let mut queue: VecDeque<Option<Vec<u8>>> = scripts.into_iter().collect();
+        let writers = Rc::new(RefCell::new(Vec::new()));
+        let calls = Rc::new(RefCell::new(0usize));
+        let writers_seen = writers.clone();
+        let calls_seen = calls.clone();
+        let accept = move || {
+            *calls.borrow_mut() += 1;
+            Ok(queue.pop_front().unwrap_or(None).map(|inbound| {
+                let writer = SharedWriter::default();
+                writers.borrow_mut().push(writer.clone());
+                (Cursor::new(inbound), writer)
+            }))
+        };
+        (accept, writers_seen, calls_seen)
+    }
+
+    fn clean_script() -> Vec<u8> {
+        stream(&[
+            hello(),
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ])
+    }
+
+    #[test]
+    fn sequence_two_clean_sessions_stop_at_max() {
+        let first = stream(&[
+            hello(),
+            AgentMessage::Heartbeat { seq: 1 },
+            AgentMessage::Shutdown {
+                reason: "rebooting".into(),
+            },
+        ]);
+        // A third script is queued but must never be
+        // accepted once max_sessions is reached.
+        let (accept, _writers, calls) = scripted_accept(vec![
+            Some(first),
+            Some(clean_script()),
+            Some(clean_script()),
+        ]);
+        let mut indices = Vec::new();
+        let report = serve_session_sequence(
+            accept,
+            2,
+            &policy(),
+            &ServeFileOptions::default(),
+            DEFAULT_MAX_MESSAGES,
+            &mut |index, _msg| indices.push(index),
+        )
+        .unwrap();
+        assert_eq!(report.stopped, SequenceStop::MaxSessions);
+        assert_eq!(report.sessions.len(), 2);
+        for session in &report.sessions {
+            let session = session.as_ref().unwrap();
+            assert!(session.clean_close);
+            // Fresh validator per session: the second hello
+            // is accepted, not refused as a duplicate.
+            assert_eq!(session.negotiated_caps, caps::KNOWN);
+        }
+        assert_eq!(report.sessions[0].as_ref().unwrap().messages, 3);
+        assert_eq!(report.sessions[1].as_ref().unwrap().messages, 2);
+        assert_eq!(indices, vec![0, 0, 0, 1, 1]);
+        assert_eq!(*calls.borrow(), 2, "no accept past max_sessions");
+    }
+
+    #[test]
+    fn sequence_continues_after_session_error() {
+        // Guest drops mid-frame (reboot), then reconnects
+        // and serves cleanly: the error is recorded, the
+        // host sequence is not killed by it.
+        let mut truncated = stream(&[hello()]);
+        truncated.truncate(truncated.len() - 2);
+        let (accept, _writers, _calls) =
+            scripted_accept(vec![Some(truncated), Some(clean_script())]);
+        let mut indices = Vec::new();
+        let report = serve_session_sequence(
+            accept,
+            2,
+            &policy(),
+            &ServeFileOptions::default(),
+            DEFAULT_MAX_MESSAGES,
+            &mut |index, _msg| indices.push(index),
+        )
+        .unwrap();
+        assert_eq!(report.stopped, SequenceStop::MaxSessions);
+        assert_eq!(report.sessions.len(), 2);
+        let err = report.sessions[0].as_ref().unwrap_err();
+        assert!(err.contains("mid-frame"), "{err}");
+        assert!(report.sessions[1].as_ref().unwrap().clean_close);
+        assert_eq!(indices, vec![1, 1]);
+    }
+
+    #[test]
+    fn sequence_accept_none_stops_keeping_prior_sessions() {
+        let (accept, _writers, calls) =
+            scripted_accept(vec![Some(clean_script()), None, Some(clean_script())]);
+        let report = serve_session_sequence(
+            accept,
+            5,
+            &policy(),
+            &ServeFileOptions::default(),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.stopped, SequenceStop::NoMoreConnections);
+        assert_eq!(report.sessions.len(), 1);
+        assert!(report.sessions[0].as_ref().unwrap().clean_close);
+        assert_eq!(*calls.borrow(), 2);
+    }
+
+    #[test]
+    fn sequence_zero_max_sessions_refused_without_accept() {
+        let (accept, _writers, calls) = scripted_accept(vec![Some(clean_script())]);
+        let err = serve_session_sequence(
+            accept,
+            0,
+            &policy(),
+            &ServeFileOptions::default(),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("max_sessions"), "{err}");
+        assert_eq!(*calls.borrow(), 0);
+    }
+
+    #[test]
+    fn sequence_accept_error_propagates() {
+        let mut accepted = 0usize;
+        let inbound = clean_script();
+        let accept = move || {
+            accepted += 1;
+            if accepted == 1 {
+                Ok(Some((
+                    Cursor::new(inbound.clone()),
+                    SharedWriter::default(),
+                )))
+            } else {
+                Err("listener gone".to_string())
+            }
+        };
+        let err = serve_session_sequence(
+            accept,
+            5,
+            &policy(),
+            &ServeFileOptions::default(),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("listener gone"), "{err}");
+    }
+
+    #[test]
+    fn drop_stored_send_files_removes_first_name_match_only() {
+        let mut remaining = vec![
+            PathBuf::from("/a/host.bin"),
+            PathBuf::from("/b/host.bin"),
+            PathBuf::from("/c/other.bin"),
+        ];
+        drop_stored_send_files(&mut remaining, &["host.bin".to_string()]);
+        // The second host.bin and the unstored other.bin
+        // stay queued for the next session.
+        assert_eq!(
+            remaining,
+            vec![PathBuf::from("/b/host.bin"), PathBuf::from("/c/other.bin")]
+        );
+        drop_stored_send_files(&mut remaining, &["missing.bin".to_string()]);
+        assert_eq!(remaining.len(), 2);
+    }
+
+    #[test]
+    fn sequence_stored_send_file_not_reoffered_next_session() {
+        let dir = temp_dir("sequence-send");
+        let path = dir.join("host.bin");
+        std::fs::write(&path, b"host bytes").unwrap();
+        let stored = stream(&[
+            hello_with_caps(caps::FILE_TRANSFER),
+            AgentMessage::FileAccept {
+                transfer_id: 0x8000_0000,
+            },
+            AgentMessage::FileStored {
+                transfer_id: 0x8000_0000,
+            },
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let idle = stream(&[
+            hello_with_caps(caps::FILE_TRANSFER),
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let (accept, writers, _calls) = scripted_accept(vec![Some(stored), Some(idle)]);
+        let report = serve_session_sequence(
+            accept,
+            2,
+            &policy(),
+            &file_options(None, vec![path]),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.stopped, SequenceStop::MaxSessions);
+        assert_eq!(
+            report.sessions[0].as_ref().unwrap().files_sent,
+            vec!["host.bin".to_string()]
+        );
+        assert!(report.sessions[1].as_ref().unwrap().files_sent.is_empty());
+        let writers = writers.borrow();
+        let first = crate::guest_agent::decode_stream(&writers[0].0.borrow()).unwrap();
+        assert!(first.iter().any(|frame| matches!(
+            frame,
+            AgentMessage::FileOffer { name, .. } if name == "host.bin"
+        )));
+        // Session 2 got only the hello ack: the stored file
+        // was not offered again.
+        let second = crate::guest_agent::decode_stream(&writers[1].0.borrow()).unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(matches!(second[0], AgentMessage::HelloAck { .. }));
+        drop(writers);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sequence_aborted_send_file_reoffered_next_session() {
+        let dir = temp_dir("sequence-reoffer");
+        let path = dir.join("host.bin");
+        std::fs::write(&path, b"host bytes").unwrap();
+        let aborted = stream(&[
+            hello_with_caps(caps::FILE_TRANSFER),
+            AgentMessage::FileAbort {
+                transfer_id: 0x8000_0000,
+                reason: "not now".into(),
+            },
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let stored = stream(&[
+            hello_with_caps(caps::FILE_TRANSFER),
+            AgentMessage::FileAccept {
+                transfer_id: 0x8000_0000,
+            },
+            AgentMessage::FileStored {
+                transfer_id: 0x8000_0000,
+            },
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let (accept, writers, _calls) = scripted_accept(vec![Some(aborted), Some(stored)]);
+        let report = serve_session_sequence(
+            accept,
+            2,
+            &policy(),
+            &file_options(None, vec![path]),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let first = report.sessions[0].as_ref().unwrap();
+        assert!(first.files_sent.is_empty());
+        assert_eq!(first.files_aborted, 1);
+        assert_eq!(
+            report.sessions[1].as_ref().unwrap().files_sent,
+            vec!["host.bin".to_string()],
+            "aborted file stays queued and is stored next session"
+        );
+        let writers = writers.borrow();
+        for writer in writers.iter() {
+            let frames = crate::guest_agent::decode_stream(&writer.0.borrow()).unwrap();
+            assert!(frames.iter().any(|frame| matches!(
+                frame,
+                AgentMessage::FileOffer { name, .. } if name == "host.bin"
+            )));
+        }
+        drop(writers);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
