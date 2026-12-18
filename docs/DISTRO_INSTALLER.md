@@ -218,7 +218,9 @@ Implements `packaging/distro/PERSISTENCE.md` as code
 ## First-boot wizard
 
 `crabby-installer --first-boot` is the OS-level OOBE: Welcome →
-Appearance (Light/Dark/Glass + accent, applied live) → Default
+Language & region (language/keyboard/time zone from the installer
+lists, saved to user settings; system locale/keymap apply not
+wired yet) → Appearance (Light/Dark/Glass + accent, applied live) → Default
 apps (Browser/Mail defaults keep-or-drop, honestly labelled) →
 Privacy (telemetry locked off; recent files, clipboard history,
 agent access deny-by-default) → Updates (stable/manual, never
@@ -248,7 +250,7 @@ Light/Dark/Glass for partitions and Light for every step:
 
 ## Tests
 
-- `cargo test -p crabby-installer` — 92 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts (audio/Bluetooth categories, vendor-aware Wi-Fi 0280, modalias parsing, driver→firmware-package hints, read-only SecureBoot efivar + TPM presence), probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback), per-partition size/mounted-fs/by-label/by-uuid identity + fs magic fixtures (ext4/ext2-3/vfat/ntfs/LUKS/swap/iso9660, truncation-safe), sandbox executor (image-only deterministic layout metadata; device/symlink/virtual-path/system-dir/mounted/too-small/digest-mismatch refusals, refusal writes nothing), install-probe token marker writer (installed-root identity, symlink/traversal and bad-token refusals)
+- `cargo test -p crabby-installer` — 93 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts (audio/Bluetooth categories, vendor-aware Wi-Fi 0280, modalias parsing, driver→firmware-package hints, read-only SecureBoot efivar + TPM presence), probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback), per-partition size/mounted-fs/by-label/by-uuid identity + fs magic fixtures (ext4/ext2-3/vfat/ntfs/LUKS/swap/iso9660, truncation-safe), sandbox executor (image-only deterministic layout metadata; device/symlink/virtual-path/system-dir/mounted/too-small/digest-mismatch refusals, refusal writes nothing), install-probe token marker writer (installed-root identity, symlink/traversal and bad-token refusals)
   and install lock, boot-medium/small-disk refusal, layout sums,
   alongside/manual rules, user/password rules, erase
   acknowledgement, Calamares-shaped plan + password non-leak,

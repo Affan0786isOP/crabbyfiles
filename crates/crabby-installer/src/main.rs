@@ -5,7 +5,7 @@
 //!                    [--step welcome|location|keyboard|partitions|
 //!                            users|summary|install|finished]
 //!                    [--render out.png]
-//!   crabby-installer --first-boot [--fb-step welcome|appearance|
+//!   crabby-installer --first-boot [--fb-step welcome|locale|appearance|
 //!                    defaults|privacy|updates|done] [--render out.png]
 //!   crabby-installer --dry-run-plan [--json]
 //!   crabby-installer --persistence-plan
@@ -238,6 +238,9 @@ impl App {
             "fb:recent" => self.fb.recent_files = !self.fb.recent_files,
             "fb:clipboard" => self.fb.clipboard_history = !self.fb.clipboard_history,
             "fb:agent" => self.fb.agent_access = !self.fb.agent_access,
+            "fb:locale-language" => self.fb.cycle_locale("language"),
+            "fb:locale-keyboard" => self.fb.cycle_locale("keyboard"),
+            "fb:locale-timezone" => self.fb.cycle_locale("timezone"),
             "fb:updates-stable" => self.fb.updates = UpdateChannel::Stable,
             "fb:updates-manual" => self.fb.updates = UpdateChannel::Manual,
             _ => {
@@ -1728,7 +1731,7 @@ fn draw_firstboot(
             );
             for (i, line) in text
                 .wrap(
-                    "A few choices and you are done: appearance, default apps, privacy and updates. This runs once for your home folder; you can change everything later in Settings.",
+                    "A few choices and you are done: language and region, appearance, default apps, privacy and updates. This runs once for your home folder; you can change everything later in Settings.",
                     13.5,
                     cw - 180.0,
                     4,
@@ -1737,6 +1740,50 @@ fn draw_firstboot(
                 .enumerate()
             {
                 text.draw_center(p, line, card.center().x, y + 226.0 + i as f32 * 20.0, 13.5, pal.muted, false);
+            }
+        }
+        FirstBootStep::Locale => {
+            text.draw(
+                p,
+                "Saved to your user settings. System locale and keymap apply is not wired yet; tap a row to change it.",
+                x,
+                y + 6.0,
+                13.0,
+                pal.muted,
+            );
+            y += 52.0;
+            let rows: [(&str, String, &str); 3] = [
+                (
+                    "Language",
+                    app.fb.language_choice().0.to_string(),
+                    "fb:locale-language",
+                ),
+                (
+                    "Keyboard",
+                    app.fb.keyboard_choice().0.to_string(),
+                    "fb:locale-keyboard",
+                ),
+                (
+                    "Time zone",
+                    app.fb.timezone_choice().1.to_string(),
+                    "fb:locale-timezone",
+                ),
+            ];
+            for (label, detail, id) in rows {
+                let r = Rect::new(x, y, cw, 58.0);
+                row(
+                    text,
+                    p,
+                    r,
+                    label,
+                    &detail,
+                    false,
+                    pal,
+                    app.hover,
+                    &mut app.hits,
+                    id,
+                );
+                y += 72.0;
             }
         }
         FirstBootStep::Appearance => {
