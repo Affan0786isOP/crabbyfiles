@@ -545,6 +545,46 @@ for needle in '/etc/hostname' '/etc/issue.net' '/etc/motd'; do
     || err "branding hook missing $needle"
 done
 echo "branding: os-release, hostname, issue/issue.net, motd, autologin wired"
+# Branding hook never writes through symlinks: Debian's /etc/os-release
+# is a link to ../usr/lib/os-release, so `cat >` would overwrite
+# Debian's own file; a planted link at any destination would redirect
+# the root write. Fixture: symlinked destinations are replaced with
+# regular files, targets intact; symlinked lightdm conf.d refuses.
+BRAND_TMP="$(mktemp -d)"
+mkdir -p "$BRAND_TMP/root/etc" "$BRAND_TMP/victim"
+printf 'ID=debian\n' > "$BRAND_TMP/victim/os-release"
+printf 'victim\n' > "$BRAND_TMP/victim/issue.net"
+printf 'victim\n' > "$BRAND_TMP/victim/hostname"
+ln -s "$BRAND_TMP/victim/os-release" "$BRAND_TMP/root/etc/os-release"
+ln -s "$BRAND_TMP/victim/issue.net" "$BRAND_TMP/root/etc/issue.net"
+ln -s "$BRAND_TMP/victim/hostname" "$BRAND_TMP/root/etc/hostname"
+CRABBY_BRANDING_ROOT="$BRAND_TMP/root" \
+  sh "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
+  || err "branding hook failed on symlinked-destination fixture"
+[ "$(cat "$BRAND_TMP/victim/os-release")" = "ID=debian" ] \
+  || err "branding hook wrote through symlinked os-release"
+[ "$(cat "$BRAND_TMP/victim/issue.net")" = "victim" ] \
+  || err "branding hook wrote through symlinked issue.net"
+[ "$(cat "$BRAND_TMP/victim/hostname")" = "victim" ] \
+  || err "branding hook wrote through symlinked hostname"
+[ ! -L "$BRAND_TMP/root/etc/os-release" ] \
+  && grep -q '^ID=crabby$' "$BRAND_TMP/root/etc/os-release" \
+  || err "branding hook did not replace os-release link with crabby file"
+[ "$(cat "$BRAND_TMP/root/etc/hostname")" = "crabby" ] \
+  || err "branding hook hostname wrong on fixture"
+grep -q 'autologin-user=crabby' \
+  "$BRAND_TMP/root/etc/lightdm/lightdm.conf.d/10-crabby-autologin.conf" \
+  || err "branding hook autologin missing on fixture"
+mkdir -p "$BRAND_TMP/root2/etc/lightdm" "$BRAND_TMP/victim/conf.d"
+ln -s "$BRAND_TMP/victim/conf.d" "$BRAND_TMP/root2/etc/lightdm/lightdm.conf.d"
+rc=0; CRABBY_BRANDING_ROOT="$BRAND_TMP/root2" \
+  sh "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
+  >/dev/null 2>&1 || rc=$?
+[ "$rc" != "0" ] || err "branding hook accepted symlinked lightdm conf.d"
+[ ! -e "$BRAND_TMP/victim/conf.d/10-crabby-autologin.conf" ] \
+  || err "branding hook wrote autologin through symlinked conf.d"
+rm -rf "$BRAND_TMP"
+echo "branding hook: symlinked destinations replaced, conf.d link refused"
 
 # --- GRUB theme + boot-menu hook (fixture, idempotent) ---
 python3 - "$CFG/includes.binary/boot/grub/themes/crabby" <<'PYEOF' || FAIL=1

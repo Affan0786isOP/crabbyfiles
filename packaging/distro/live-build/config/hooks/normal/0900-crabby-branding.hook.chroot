@@ -1,7 +1,21 @@
 #!/bin/sh
 # Branding + autologin for the live prototype. Honest: based on Debian.
 set -e
-cat > /etc/os-release <<'OSR'
+# ROOT is empty in the build chroot; the validator sets it to a fixture
+# tree so the hook can be exercised without touching the host /etc.
+ROOT="${CRABBY_BRANDING_ROOT:-}"
+# Never write through a symlink: Debian ships /etc/os-release as a link
+# to ../usr/lib/os-release, so a plain `cat >` would overwrite Debian's
+# own file instead of replacing the link, and a planted link at any
+# branding destination would redirect this root write. Replace a
+# symlinked destination with a regular file first.
+write_plain() {
+  if [ -L "$1" ]; then
+    rm -f "$1"
+  fi
+  cat > "$1"
+}
+write_plain "$ROOT/etc/os-release" <<'OSR'
 PRETTY_NAME="Crabby Linux (prototype, based on Debian)"
 NAME="Crabby Linux"
 ID=crabby
@@ -12,35 +26,51 @@ HOME_URL="https://crabbyfiles.com"
 SUPPORT_URL="https://crabbyfiles.com"
 BUG_REPORT_URL="https://github.com/crabbyfiles/crabbyfiles/issues"
 OSR
-cat > /etc/issue <<'ISSUE'
+write_plain "$ROOT/etc/issue" <<'ISSUE'
 Crabby Linux (prototype, based on Debian) \n \l
 
 ISSUE
 # Console/network login banners + hostname file, so branding holds
 # even where the live boot parameters are not applied (installed
 # system, recovery shell, ssh). Honest prototype wording throughout.
-cp /etc/issue /etc/issue.net
-cat > /etc/motd <<'MOTD'
+if [ -L "$ROOT/etc/issue.net" ]; then
+  rm -f "$ROOT/etc/issue.net"
+fi
+cp "$ROOT/etc/issue" "$ROOT/etc/issue.net"
+write_plain "$ROOT/etc/motd" <<'MOTD'
 Welcome to Crabby Linux (prototype, based on Debian trixie).
 First-boot setup runs once per home; re-run it by removing
 ~/.config/crabby/first-boot-done and logging in again.
 MOTD
-echo crabby > /etc/hostname
-mkdir -p /etc/lightdm/lightdm.conf.d
-cat > /etc/lightdm/lightdm.conf.d/10-crabby-autologin.conf <<'LDM'
+printf 'crabby\n' | write_plain "$ROOT/etc/hostname"
+# A symlinked lightdm dir would redirect the autologin config (and
+# anything else dropped in conf.d) outside the image tree: refuse.
+if [ -L "$ROOT/etc/lightdm" ] || [ -L "$ROOT/etc/lightdm/lightdm.conf.d" ]; then
+  echo "branding hook: refusing symlinked lightdm config directory" >&2
+  exit 1
+fi
+mkdir -p "$ROOT/etc/lightdm/lightdm.conf.d"
+write_plain "$ROOT/etc/lightdm/lightdm.conf.d/10-crabby-autologin.conf" <<'LDM'
 [Seat:*]
 autologin-user=crabby
 autologin-session=crabby
 LDM
-chmod +x /etc/skel/.config/openbox/autostart || true
-chmod +x /usr/local/bin/crabby-first-boot || true
-chmod +x /usr/local/bin/crabby-boot-smoke || true
+for f in "$ROOT/etc/skel/.config/openbox/autostart" \
+         "$ROOT/usr/local/bin/crabby-first-boot" \
+         "$ROOT/usr/local/bin/crabby-boot-smoke"; do
+  if [ ! -L "$f" ]; then
+    chmod +x "$f" || true
+  fi
+done
 # Register the suite desktop entries + icon with freedesktop caches so
 # launchers (Crabby Shell reads the .desktop files directly; others use
-# the cache) and mime defaults resolve on first boot.
-if command -v update-desktop-database >/dev/null 2>&1; then
-  update-desktop-database /usr/share/applications || true
-fi
-if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-  gtk-update-icon-cache -f /usr/share/icons/hicolor || true
+# the cache) and mime defaults resolve on first boot. Chroot only:
+# these tools write caches into the tree they are pointed at.
+if [ -z "$ROOT" ]; then
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f /usr/share/icons/hicolor || true
+  fi
 fi
