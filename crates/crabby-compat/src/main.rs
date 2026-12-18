@@ -65,6 +65,7 @@ use crabby_compat::vmimage::{
     Snapshot, SnapshotKind,
 };
 use crabby_compat::vmstore::{load_vm_registry_file, save_vm_registry_file};
+use crabby_compat::{read_bounded_text, read_head_bytes, MAX_TEXT_INPUT_BYTES};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -1622,8 +1623,8 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
-            let head = std::fs::read(&program).unwrap_or_default();
-            let head = &head[..head.len().min(4096)];
+            let head = read_head_bytes(&program, 4096);
+            let head = &head[..];
             let (kind, arch) = classify_windows_binary(&program, head);
             println!(
                 "program: {} ({kind:?}{})",
@@ -3873,8 +3874,12 @@ fn main() -> ExitCode {
                 Some("--write") if args.len() == 6 => true,
                 _ => return usage(),
             };
-            let Ok(list_text) = std::fs::read_to_string(list_file) else {
-                eprintln!("cannot read snapshot-list file");
+            let Ok(list_text) =
+                read_bounded_text(std::path::Path::new(list_file), MAX_TEXT_INPUT_BYTES)
+            else {
+                eprintln!(
+                    "cannot read snapshot-list file (missing, non-regular, or over the size limit)"
+                );
                 return ExitCode::from(1);
             };
             let (mut registry, skipped_lines, existed) =
@@ -4189,7 +4194,7 @@ fn main() -> ExitCode {
                 eprintln!("--execute needs --store FILE (nothing else is written)");
                 return usage();
             }
-            let text = match std::fs::read_to_string(file) {
+            let text = match read_bounded_text(std::path::Path::new(file), MAX_TEXT_INPUT_BYTES) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("cannot read {file}: {e}");

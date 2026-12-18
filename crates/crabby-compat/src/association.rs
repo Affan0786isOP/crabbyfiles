@@ -19,6 +19,7 @@
 
 use crate::detection::{classify_windows_binary, BinaryKind, PeArch};
 use crate::profile::ProfileStore;
+use crate::textfmt::{read_bounded_text, MAX_TEXT_INPUT_BYTES};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,7 +367,7 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, Vec<String>)> {
 /// matching freedesktop lookup closely enough for display).
 pub fn current_default(config_dirs: &[PathBuf], mime: &str) -> Option<String> {
     for dir in config_dirs {
-        if let Ok(text) = std::fs::read_to_string(dir.join("mimeapps.list")) {
+        if let Ok(text) = read_bounded_text(&dir.join("mimeapps.list"), MAX_TEXT_INPUT_BYTES) {
             for (m, ids) in parse_mimeapps(&text) {
                 if m == mime {
                     if let Some(first) = ids.first() {
@@ -520,7 +521,7 @@ impl AssociationStatus {
 /// Read-only status for a config directory. Creates nothing.
 pub fn association_status(config_dir: &Path) -> AssociationStatus {
     let desktop_path = config_dir.join("applications").join(DESKTOP_ID);
-    let entry = std::fs::read_to_string(&desktop_path).ok();
+    let entry = read_bounded_text(&desktop_path, MAX_TEXT_INPUT_BYTES).ok();
     let desktop_present = entry.is_some() || std::fs::symlink_metadata(&desktop_path).is_ok();
     let exec_line = entry.as_ref().and_then(|text| {
         text.lines()
@@ -669,7 +670,11 @@ pub fn install_association(config_dir: &Path, exec_path: &Path) -> std::io::Resu
     refuse_symlink_or_nonfile(&mimeapps_path, "mimeapps.list")?;
     std::fs::create_dir_all(&apps_dir)?;
     write_atomic(&desktop_path, &render_desktop_entry(exec_path))?;
-    let existing = std::fs::read_to_string(&mimeapps_path).unwrap_or_default();
+    let existing = match read_bounded_text(&mimeapps_path, MAX_TEXT_INPUT_BYTES) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     write_atomic(&mimeapps_path, &patch_mimeapps(&existing, DESKTOP_ID))?;
     Ok(vec![desktop_path, mimeapps_path])
 }
@@ -698,7 +703,12 @@ pub fn uninstall_association(config_dir: &Path) -> std::io::Result<Vec<PathBuf>>
         changed.push(desktop_path);
     }
     let mimeapps_path = config_dir.join("mimeapps.list");
-    if let Ok(existing) = std::fs::read_to_string(&mimeapps_path) {
+    let existing = match read_bounded_text(&mimeapps_path, MAX_TEXT_INPUT_BYTES) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(existing) = existing {
         let patched = unpatch_mimeapps(&existing, DESKTOP_ID);
         if patched != existing {
             refuse_symlink_or_nonfile(&mimeapps_path, "mimeapps.list")?;

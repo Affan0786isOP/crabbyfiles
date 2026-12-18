@@ -75,7 +75,12 @@ refuse to launch, and `assoc decide` stays decision-only.
   symlinked target or symlinked parent directory (shared guard
   across the compat text stores: learning, profiles, gaming,
   lifecycle, prefix/image/VM registries), and reads are capped
-  at 1 MiB.
+  at 1 MiB. Other compat text inputs share the cap and refuse
+  non-regular files (`image reconcile` snapshot listing,
+  `gaming import` settings, association mimeapps/desktop
+  reads — install/uninstall refuse an oversized mimeapps.list
+  instead of overwriting it), and `plan` classifies from a
+  4096-byte head read instead of loading the whole program.
 - **Seamless VM subset**: spec validation against host caps
   (KVM, RAM, CPUs, QEMU presence), a QEMU dry-run argv (q35,
   KVM or honest TCG downgrade with warning, QXL + SPICE display
