@@ -20,6 +20,7 @@
 
 pub mod agent;
 pub mod discover;
+pub mod index_health;
 pub mod launch;
 pub mod lnk;
 pub mod persist;

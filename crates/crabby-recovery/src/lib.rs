@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod boot_mode;
+pub mod drill;
 pub mod i18n;
 pub mod prefs;
 pub mod snapshot_plan;

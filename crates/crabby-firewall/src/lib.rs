@@ -22,6 +22,7 @@ use std::collections::BTreeSet;
 
 pub mod analysis;
 pub mod bundle;
+pub mod exposure;
 mod winmac;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
