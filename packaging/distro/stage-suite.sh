@@ -18,7 +18,23 @@ INC="${2:?usage: stage-suite.sh <release-bin-dir> <includes.chroot-dir>}"
 
 mkdir -p "$INC/usr/local/bin" "$INC/usr/share/applications" \
          "$INC/usr/share/icons/hicolor/256x256/apps" \
+         "$INC/usr/share/icons/hicolor/scalable/apps" \
          "$INC/etc/skel/.config"
+
+icon_asset_for() { # binary -> suite SVG basename (no ext), or empty
+  # Same mapping as packaging/linux/install.sh: per-app icons live
+  # in assets/icons/suite/, a few asset names differ from the
+  # binary/desktop Icon name they serve.
+  case "$1" in
+    crabby-devmgr) asset=crabby-device-manager ;;
+    crabby-diskmgr) asset=crabby-disk-management ;;
+    crabby-eventviewer) asset=crabby-event-viewer ;;
+    crabby-wm) asset=crabby-window-management ;;
+    *) asset="$1" ;;
+  esac
+  [ -f "$ROOT/assets/icons/suite/$asset.svg" ] && echo "$asset"
+  return 0
+}
 
 MISSING=""
 # \037 separator: tab is IFS whitespace and would collapse the
@@ -34,6 +50,15 @@ while IFS="$(printf '\037')" read -r id bin name group cats comment \
     continue
   fi
   install -m755 "$BIN_DIR/$bin" "$INC/usr/local/bin/$bin"
+  # Per-app icon when a suite SVG exists, installed under the
+  # binary name the desktop entry uses; otherwise the shared icon.
+  icon_asset="$(icon_asset_for "$bin")"
+  icon_name=crabbyfiles
+  if [ -n "$icon_asset" ]; then
+    install -m644 "$ROOT/assets/icons/suite/$icon_asset.svg" \
+      "$INC/usr/share/icons/hicolor/scalable/apps/$bin.svg"
+    icon_name="$bin"
+  fi
   # Generated desktop entry: launcher registration for the whole suite.
   {
     echo "[Desktop Entry]"
@@ -43,7 +68,7 @@ while IFS="$(printf '\037')" read -r id bin name group cats comment \
     echo "GenericName=$generic"
     echo "Comment=$comment"
     if [ -n "$args" ]; then echo "Exec=$bin $args"; else echo "Exec=$bin"; fi
-    echo "Icon=crabbyfiles"
+    echo "Icon=$icon_name"
     echo "Terminal=$terminal"
     echo "Categories=$cats"
     [ -n "$mime" ] && echo "MimeType=$mime"

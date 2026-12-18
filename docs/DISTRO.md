@@ -42,7 +42,8 @@ markers, workflow, package list).
   been observed yet.
 - Still honest gaps: no real install, no Crabby update
   channel, no secure lock/greeter (login/lock/WM are NoDisplay
-  previews), shared icon for all apps, GRUB theme rendering on
+  previews), per-app suite icons where an SVG exists (shared
+  icon fallback), GRUB theme rendering on
   real UEFI firmware unverified.
 <!-- current-state:end -->
 
@@ -251,7 +252,8 @@ http/mailto → suite apps). First-boot hook `crabby-first-boot` opens
 the CrabbyFiles welcome wizard once per home. Boot branding:
 isolinux splash + guarded menu-title rewrite hook (no custom
 bootloader templates). Still prototype: no installer, no update
-channel, shared icon for all apps, Browser/Mail defaults despite
+channel, per-app suite icons where an SVG exists (shared icon
+fallback), Browser/Mail defaults despite
 shell/stub limits, GRUB splash unthemed. Detail + gaps:
 `packaging/distro/README.md`.
 
