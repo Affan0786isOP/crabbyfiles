@@ -804,6 +804,21 @@ def test_portable_zips(rows, tmp):
           .is_file(),
           "windows zip: VERSION override names the zip")
 
+    # Strict args/env: extra args, a typoed SKIP_BUILD, and a
+    # path-shaped VERSION (it names the rm -rf'd stage dir) are
+    # refused rc2 before anything is built or removed.
+    for label, argv, extra in (
+            ("extra arg", ["bash", win, "--bogus"], {}),
+            ("SKIP_BUILD typo", ["bash", win],
+             {"SKIP_BUILD": "yes"}),
+            ("path VERSION", ["bash", win],
+             {"VERSION": "../../etc"}),
+            ("slash VERSION", ["bash", win],
+             {"VERSION": "1/2"})):
+        proc = run(argv, env=dict(env, **extra))
+        check(proc.returncode == 2,
+              f"windows zip: {label} refused rc2")
+
     # The .ps1 twin cannot run here; pin it to the same staged
     # set, version source, and SHA line as the .sh.
     ps1 = (ROOT / "packaging/windows/package-zip.ps1").read_text()
