@@ -379,6 +379,25 @@ pub enum AgentRequest {
         stale_days: Option<u32>,
         limit: Option<usize>,
     },
+    /// Plan an organize-by-rules run under a folder (Leap-13,
+    /// read-only): validated rules, collision analysis against
+    /// the visible snapshot, chain/cycle ordering, dry-run diff,
+    /// undo plan and confirmation token
+    /// (`crate::organize_plan`). Nothing is moved; execution
+    /// stays with the host after confirmation, or with the
+    /// individual move verb. Destination templates are relative
+    /// to `path` and cannot traverse out of it. Credential-named,
+    /// denied-subtree, and (unless asked) hidden entries are
+    /// excluded before planning and counted, never named;
+    /// candidates are files only, symlinks are never planned as moves and a link escaping
+    /// the grant is excluded entirely. `limit` caps listed moves.
+    OrganizePlan {
+        path: PathBuf,
+        include_hidden: bool,
+        rules: Vec<crate::organize_plan::OrganizeRuleSpec>,
+        collision: crate::organize_plan::OrganizeCollision,
+        limit: Option<usize>,
+    },
     /// Move to the agent trash. Needs the trash grant. Undoable.
     Trash { path: PathBuf },
     /// Undo the most recent mutation by this agent.
@@ -407,6 +426,7 @@ impl AgentRequest {
             AgentRequest::DuplicatesFind { .. } => "duplicates_find",
             AgentRequest::DuplicatesDetectPlan { .. } => "duplicates_detect_plan",
             AgentRequest::StorageAnalyze { .. } => "storage_analyze",
+            AgentRequest::OrganizePlan { .. } => "organize_plan",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
             AgentRequest::Redo => "redo",
@@ -427,6 +447,7 @@ impl AgentRequest {
                 | AgentRequest::DuplicatesFind { .. }
                 | AgentRequest::DuplicatesDetectPlan { .. }
                 | AgentRequest::StorageAnalyze { .. }
+                | AgentRequest::OrganizePlan { .. }
                 | AgentRequest::BatchRenamePlan { .. }
         )
     }
@@ -444,6 +465,7 @@ impl AgentRequest {
             | AgentRequest::DuplicatesFind { path, .. }
             | AgentRequest::DuplicatesDetectPlan { path, .. }
             | AgentRequest::StorageAnalyze { path, .. }
+            | AgentRequest::OrganizePlan { path, .. }
             | AgentRequest::Trash { path } => vec![path.clone()],
             AgentRequest::Search { root, .. } => vec![root.clone()],
             AgentRequest::Copy { src, dest, .. } | AgentRequest::Move { src, dest, .. } => {
@@ -676,6 +698,20 @@ pub enum AgentResponse {
         stale_count: u64,
         stale_bytes: u64,
     },
+    /// Outcome of `OrganizePlan` (read-only dry run). The plan's
+    /// ready moves are released only against its confirmation
+    /// token; nothing was moved or created.
+    OrganizePlanned {
+        root: PathBuf,
+        plan: crate::organize_plan::OrganizePlanReport,
+        /// Entries examined by the bounded walk.
+        files_scanned: usize,
+        /// Entries excluded by policy (sensitive/denied/hidden/
+        /// escaping links), counted only, never named.
+        excluded_entries: usize,
+        /// Walk or plan hit a bound: results may be incomplete.
+        truncated: bool,
+    },
     Trashed {
         original: PathBuf,
         trashed: PathBuf,
@@ -825,6 +861,13 @@ enum Validated {
         stale_days: u32,
         limit: usize,
     },
+    OrganizePlan {
+        root: PathBuf,
+        include_hidden: bool,
+        rules: Vec<crate::organize_plan::OrganizeRuleSpec>,
+        collision: crate::organize_plan::OrganizeCollision,
+        limit: usize,
+    },
     Trash {
         path: PathBuf,
     },
@@ -922,6 +965,14 @@ impl Validated {
                 format!(
                     "Analyze storage under {} (stale after {stale_days} days, read-only)",
                     root.display()
+                ),
+                vec![root.clone()],
+            ),
+            Validated::OrganizePlan { root, rules, .. } => (
+                format!(
+                    "Plan organize under {} ({} rule(s), read-only dry run)",
+                    root.display(),
+                    rules.len()
                 ),
                 vec![root.clone()],
             ),
@@ -1409,6 +1460,12 @@ impl Agent {
                     } => format!(
                         "Analyze storage under {} ({files} files, {unique_bytes} unique bytes)",
                         root.display()
+                    ),
+                    AgentResponse::OrganizePlanned { root, plan, .. } => format!(
+                        "Plan organize under {} ({} ready, {} blocked, read-only)",
+                        root.display(),
+                        plan.summary.ready,
+                        plan.summary.blocked
                     ),
                     AgentResponse::Trashed { original, trashed } => {
                         format!("Trash {} -> {}", original.display(), trashed.display())
@@ -2176,6 +2233,47 @@ impl Agent {
                     limit: self.cap(*limit),
                 })
             }
+            AgentRequest::OrganizePlan {
+                path,
+                include_hidden,
+                rules,
+                collision,
+                limit,
+            } => {
+                let root = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&root)?;
+                if !root.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a directory: {}", root.display()),
+                    });
+                }
+                if rules.is_empty() {
+                    return Err(AgentError::InvalidInput {
+                        reason: "organize plan needs at least one rule".to_string(),
+                    });
+                }
+                if rules.len() > crate::organize_plan::MAX_ORGANIZE_RULES {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!(
+                            "organize plan of {} rules exceeds cap {}",
+                            rules.len(),
+                            crate::organize_plan::MAX_ORGANIZE_RULES
+                        ),
+                    });
+                }
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::OrganizePlan {
+                    root,
+                    include_hidden: *include_hidden,
+                    rules: rules.clone(),
+                    collision: *collision,
+                    limit: self.cap(*limit),
+                })
+            }
             AgentRequest::Trash { path } => {
                 if !self.policy.allow_trash {
                     return Err(AgentError::PermissionDenied {
@@ -2416,6 +2514,13 @@ impl Agent {
                 stale_days,
                 limit,
             } => Ok(self.run_storage_analyze(root, include_hidden, stale_days, limit)),
+            Validated::OrganizePlan {
+                root,
+                include_hidden,
+                rules,
+                collision,
+                limit,
+            } => Ok(self.run_organize_plan(root, include_hidden, &rules, collision, limit)),
             Validated::Trash { path } => {
                 let trashed = self.move_into_trash(&path)?;
                 self.push_record(Record::Trash {
@@ -2869,6 +2974,142 @@ impl Agent {
             plan,
             files_scanned: visited,
             excluded_copies,
+            truncated,
+        }
+    }
+
+    /// Bounded metadata-only walk feeding the Leap-13 organize
+    /// planner. Policy filtering happens during the walk, before
+    /// planning: denied subtrees are not descended,
+    /// credential-named / Windows-unsafe / (unless asked) hidden
+    /// entries are excluded and counted only (and withheld from
+    /// the collision snapshot, so their existence is not probed;
+    /// execution re-validates, as with any snapshot), and a
+    /// symlink is judged by its target (escaping, denied, or
+    /// credential-named targets exclude the link entirely).
+    /// Visible symlinks reach the planner as symlink candidates
+    /// so the plan reports them excluded; they are never
+    /// followed or moved. Candidates are files only; folders
+    /// enter the snapshot as existing directories. No file
+    /// content is read and nothing is moved or created.
+    fn run_organize_plan(
+        &self,
+        root: PathBuf,
+        include_hidden: bool,
+        rules: &[crate::organize_plan::OrganizeRuleSpec],
+        collision: crate::organize_plan::OrganizeCollision,
+        limit: usize,
+    ) -> AgentResponse {
+        let mut candidates: Vec<crate::organize_plan::OrganizeCandidate> = Vec::new();
+        let mut existing_paths: Vec<PathBuf> = vec![root.clone()];
+        let mut existing_dirs: Vec<PathBuf> = vec![root.clone()];
+        let mut excluded_entries = 0usize;
+        let mut visited = 0usize;
+        let mut truncated = false;
+        let mut stack: Vec<PathBuf> = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let read = match fs::read_dir(&dir) {
+                Ok(read) => read,
+                Err(_) => {
+                    excluded_entries += 1;
+                    continue;
+                }
+            };
+            let mut entries: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
+            entries.sort();
+            let mut subdirs: Vec<PathBuf> = Vec::new();
+            for path in entries {
+                if visited >= self.policy.max_search_visited {
+                    truncated = true;
+                    break;
+                }
+                visited += 1;
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let hidden = name.starts_with('.') && name.len() > 1;
+                if (hidden && !include_hidden)
+                    || !self
+                        .access_for(&path)
+                        .is_some_and(|a| a.allows(Access::ReadOnly))
+                    || (!self.policy.allow_sensitive_read
+                        && crabby_agent_types::is_sensitive_file_name(&name))
+                    || crabby_agent_types::windows_unsafe_name_reason(&name).is_some()
+                {
+                    excluded_entries += 1;
+                    continue;
+                }
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(_) => {
+                        excluded_entries += 1;
+                        continue;
+                    }
+                };
+                if meta.file_type().is_symlink() {
+                    let visible = fs::canonicalize(&path).is_ok_and(|target| {
+                        self.access_for(&target)
+                            .is_some_and(|a| a.allows(Access::ReadOnly))
+                            && self.check_not_sensitive(&target).is_ok()
+                    });
+                    if !visible {
+                        excluded_entries += 1;
+                        continue;
+                    }
+                    existing_paths.push(path.clone());
+                    candidates.push(
+                        crate::organize_plan::OrganizeCandidate::new(path, meta.len())
+                            .kind(crate::organize_plan::OrganizeKind::Symlink),
+                    );
+                } else if meta.is_dir() {
+                    existing_paths.push(path.clone());
+                    existing_dirs.push(path.clone());
+                    subdirs.push(path);
+                } else if meta.is_file() {
+                    existing_paths.push(path.clone());
+                    let mut candidate =
+                        crate::organize_plan::OrganizeCandidate::new(path, meta.len());
+                    candidate.modified_unix = meta.modified().ok().and_then(|when| {
+                        when.duration_since(std::time::UNIX_EPOCH)
+                            .ok()
+                            .and_then(|d| i64::try_from(d.as_secs()).ok())
+                    });
+                    candidates.push(candidate);
+                } else {
+                    existing_paths.push(path.clone());
+                    candidates.push(
+                        crate::organize_plan::OrganizeCandidate::new(path, meta.len())
+                            .kind(crate::organize_plan::OrganizeKind::Other),
+                    );
+                }
+            }
+            subdirs.reverse();
+            stack.extend(subdirs);
+            if truncated {
+                break;
+            }
+        }
+        let plan = crate::organize_plan::plan_organize_rules(
+            &candidates,
+            rules,
+            &crate::organize_plan::OrganizeOptions {
+                base: root.clone(),
+                now_unix: now_unix(),
+                include_hidden,
+                collision,
+                max_candidates: self.policy.max_search_visited,
+                max_moves: limit,
+                existing_paths,
+                existing_dirs,
+            },
+        );
+        let truncated = truncated || plan.summary.input_truncated || plan.summary.output_truncated;
+        AgentResponse::OrganizePlanned {
+            root,
+            plan,
+            files_scanned: visited,
+            excluded_entries,
             truncated,
         }
     }
@@ -4909,6 +5150,100 @@ mod tests {
                 path: f.root.clone(),
                 include_hidden: false,
                 keeper: crate::dup_detect::KeeperPolicy::Newest,
+                limit: Some(0),
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn organize_plan_is_read_only_dry_run() {
+        let f = fixture("agent-organize");
+        fs::write(f.root.join("cat.jpg"), vec![1u8; 10]).unwrap();
+        fs::write(f.root.join("report.pdf"), vec![2u8; 20]).unwrap();
+        fs::create_dir(f.root.join("Documents")).unwrap();
+        fs::write(f.root.join("Documents/report.pdf"), vec![3u8; 20]).unwrap();
+        // Credential-named file: excluded, never named in the plan.
+        fs::write(f.root.join(".env"), vec![4u8; 5]).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(f.outside.join("x"), f.root.join("escape-link")).unwrap();
+            std::os::unix::fs::symlink(f.root.join("cat.jpg"), f.root.join("ok-link")).unwrap();
+        }
+        let mut agent =
+            Agent::new("test-agent", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        let rules = vec![
+            crate::organize_plan::OrganizeRuleSpec::new("images", "Images")
+                .with_extensions(&["jpg"]),
+            crate::organize_plan::OrganizeRuleSpec::new("docs", "Documents")
+                .with_extensions(&["pdf"]),
+        ];
+        let request = AgentRequest::OrganizePlan {
+            path: f.root.clone(),
+            include_hidden: true,
+            rules: rules.clone(),
+            collision: crate::organize_plan::OrganizeCollision::Block,
+            limit: None,
+        };
+        assert!(!request.is_mutation());
+        assert_eq!(request.kind(), "organize_plan");
+        let plan = agent.plan(&request).unwrap();
+        assert!(!plan.mutates && !plan.requires_confirmation);
+        match agent.execute(request).unwrap() {
+            AgentResponse::OrganizePlanned {
+                plan,
+                excluded_entries,
+                truncated,
+                ..
+            } => {
+                // cat.jpg ready; report.pdf blocked by the existing
+                // Documents/report.pdf; the existing copy itself is
+                // unchanged; visible link excluded by the planner.
+                assert_eq!(plan.summary.ready, 1);
+                assert_eq!(plan.summary.blocked, 1);
+                assert_eq!(plan.summary.unchanged, 1);
+                assert!(excluded_entries >= 1, ".env excluded, unnamed");
+                assert!(!truncated);
+                assert_eq!(plan.dirs_to_create, [f.root.join("Images")]);
+                let rendered = format!("{plan:?}");
+                assert!(!rendered.contains(".env"), "{rendered}");
+                assert!(!rendered.contains("escape-link"), "{rendered}");
+                let token = plan.confirmation_token();
+                assert_eq!(
+                    plan.confirmed_moves(&token).unwrap(),
+                    [(f.root.join("cat.jpg"), f.root.join("Images/cat.jpg"))]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Read-only: nothing moved or created, audit names the verb.
+        assert!(f.root.join("cat.jpg").exists());
+        assert!(!f.root.join("Images").exists());
+        assert!(agent.audit_jsonl().contains("organize_plan"));
+        // Outside the grant denied; empty rules and zero limit refused.
+        assert!(agent
+            .execute(AgentRequest::OrganizePlan {
+                path: f.outside.clone(),
+                include_hidden: false,
+                rules: rules.clone(),
+                collision: crate::organize_plan::OrganizeCollision::Block,
+                limit: None,
+            })
+            .is_err());
+        assert!(agent
+            .execute(AgentRequest::OrganizePlan {
+                path: f.root.clone(),
+                include_hidden: false,
+                rules: vec![],
+                collision: crate::organize_plan::OrganizeCollision::Block,
+                limit: None,
+            })
+            .is_err());
+        assert!(agent
+            .execute(AgentRequest::OrganizePlan {
+                path: f.root.clone(),
+                include_hidden: false,
+                rules,
+                collision: crate::organize_plan::OrganizeCollision::Block,
                 limit: Some(0),
             })
             .is_err());

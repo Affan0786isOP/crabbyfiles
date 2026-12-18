@@ -21,6 +21,9 @@
 //! - [`ntfs_acl`]: Windows NTFS DACL model (allow/deny, inheritance,
 //!   validation, SDDL) with a cfg(windows) read/apply path
 //! - [`rename`]: batch rename with pattern placeholders and find/replace
+//! - [`organize_plan`]: organize-by-rules dry-run planner
+//!   (validated rules, collision policies, chain/cycle ordering,
+//!   dry-run diff, undo plan, confirmation token; pure metadata)
 //! - [`opjournal`]: explicit-mapping batch rename planner (chains,
 //!   cycles, collision policies, rollback) + persistent operation
 //!   journal with crash-recovery and undo/redo planning
@@ -96,6 +99,7 @@ pub mod namecheck;
 pub mod net;
 pub mod ntfs_acl;
 pub mod opjournal;
+pub mod organize_plan;
 pub mod opqueue;
 pub mod ops;
 pub mod password_prompt;
@@ -204,6 +208,16 @@ pub use opjournal::{
     RenameIssue, RenameRequest, StepAssessment, StepKind, StepState, StepVerdict,
     TransactionState, UndoPlan, MAX_BATCH_RENAMES, MAX_JOURNAL_BYTES, MAX_JOURNAL_STEPS,
     MAX_JOURNAL_TRANSACTIONS,
+};
+pub use organize_plan::{
+    format_organize_plan_text, organize_category_for_extension, organize_extension_of,
+    plan_organize_rules, validate_organize_rules, OrganizeBlockReason, OrganizeCandidate,
+    OrganizeCollision, OrganizeExcludeReason, OrganizeExcluded, OrganizeFolderSummary,
+    OrganizeKind, OrganizeMoveStatus, OrganizeOptions, OrganizePlanReport, OrganizeRuleIssue,
+    OrganizeRuleIssueKind, OrganizeRuleReport, OrganizeRuleSpec, OrganizeSummary,
+    PlannedOrganizeMove, MAX_ORGANIZE_CANDIDATES, MAX_ORGANIZE_DEST_DEPTH,
+    MAX_ORGANIZE_EXISTING, MAX_ORGANIZE_EXTENSIONS, MAX_ORGANIZE_LISTED, MAX_ORGANIZE_MOVES,
+    MAX_ORGANIZE_PATH_BYTES, MAX_ORGANIZE_RULES, MAX_ORGANIZE_TEMPLATE_BYTES,
 };
 pub use opqueue::{
     default_copy_workers, ConflictAnswer, ConflictChoice, JobControl, JobKind, JobOutcome, OpEvent,
